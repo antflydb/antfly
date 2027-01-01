@@ -870,9 +870,13 @@ Use `--first-archive afe` to start the first pair with encrypted restore.
 
 For QuePaxa, the benchmark can reselect the metadata owner up to twice
 when the CLI reports the specific pre-admission owner rejection and
-emits no receipt. It reuses the published backup and restore idempotency
-key. Lost replies, generic HTTP 503 errors and failures after a receipt
-stop the sample. When a retry occurs, `restore.admission_retries` records
+emits no receipt. It reuses the backup, restore idempotency key and
+SHA-256 digest of the exact table manifest staged by the first request.
+A lost reply, generic HTTP 503 error or even a partial receipt stops
+submission. Each successful sample records the job ID, creation time and
+manifest digest under `restore_job`. A later status response can supply
+diagnostics only for the same admission.
+When a retry occurs, `restore.admission_retries` records
 the count. Elapsed time includes owner discovery between attempts, CPU
 time sums all CLI attempts and peak RSS is the largest CLI peak.
 
@@ -908,8 +912,10 @@ Raft binds each WAL to the voter root, group and node. QuePaxa binds
 it to the catalog incarnation, application, group, original membership
 epoch and voter. After removing the archive, recovery key and restore
 repository, the benchmark reopens the data voters and verifies every row.
-It then stops the voters and repeats the envelope and canary checks. For each authenticated owner, the store
-ID must match the one observed before restart. Every portable restore must
+It then stops the voters and repeats the envelope and canary checks.
+Every injected crash requires live processes and the expected termination
+status for each voter. For each authenticated owner, the store ID must
+match the one observed before restart. Every portable restore must
 use distinct store IDs from the protected source and earlier restores.
 The JSON report counts verified directories without collecting key
 material. The totals include WALs. The `source_verified_store_counts`

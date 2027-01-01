@@ -23,7 +23,9 @@ import json
 import math
 import os
 import random
+import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -73,6 +75,7 @@ from test_encrypted_volume_recovery import keyring  # noqa: E402
 
 
 BACKUP_ID = "paired"
+RESTORE_KEY = "paired-restore"
 ARCHIVE_KEY_ID = "wrapping"
 OWNER_REJECTION = b'API error 503: {"error":"metadata worker unavailable"}'
 SERVER_RSS_INTERVAL_SECONDS = 0.25
@@ -93,7 +96,11 @@ def running_cluster(args, root, *, protect_replicas):
     )
     with pytest.MonkeyPatch.context() as patch:
         _isolate_owner_workspace(patch, workspace)
+        # Protected cluster roots hold keyrings outside the trial directory.
+        # Keep cleanup enabled even if cluster construction fails.
         for setting in (
+            "ANTFLY_E2E_PRESERVE_ROOT",
+            "ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE",
             "ANTFLY_RAFT_CHECKPOINT_ENTRIES",
             "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE",
             "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE",
@@ -333,6 +340,69 @@ def checked_inspection(report, mode, rows, size, digest, expected_bundle):
     return bundle, evidence
 
 
+def staged_restore_pin(repository, table):
+    # --input publishes a create-only manifest rebased to the target table.
+    # The pin covers that file's exact bytes after staging.
+    path = repository / f"{BACKUP_ID}-metadata.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing staged restore manifest")
+    check = generation_guard([path], "staged restore manifest")
+    size = path.stat().st_size
+    if not 0 < size <= 16 * 1024 * 1024:  # backups.max_backup_manifest_bytes
+        raise ValueError("invalid staged restore manifest size")
+    with path.open("rb") as stream:
+        encoded = stream.read(size)
+    check()
+    manifest = json.loads(encoded, object_pairs_hook=unique_fields)
+    if (
+        len(encoded) != size
+        or not isinstance(manifest, dict)
+        or manifest.get("backup_id") != BACKUP_ID
+        or manifest.get("table_name") != table
+    ):
+        raise ValueError("wrong staged restore manifest")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def restore_identity(job, table, pin):
+    # Mirror the CLI's opaque job IDs and nullable portable table_name.
+    # A reused idempotency key can produce the same ID after expiry, so
+    # identify an admission by its creation time as well as its job ID.
+    if not isinstance(job, dict):
+        raise ValueError("invalid restore receipt")
+    job_id = job.get("job_id")
+    if not isinstance(job_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", job_id):
+        raise ValueError("invalid restore job_id")
+    if type(job.get("created_at_ms")) is not int:
+        raise ValueError("invalid restore created_at_ms")
+    if job.get("table_name") not in (None, table):
+        raise ValueError("wrong restore table_name")
+    for field, expected in (
+        ("scope", "table"),
+        ("backup_id", BACKUP_ID),
+        ("idempotency_key", RESTORE_KEY),
+        ("table_manifest_sha256", pin),
+    ):
+        if job.get(field) != expected:
+            raise ValueError(f"wrong restore {field}")
+    return job_id, job["created_at_ms"], job.get("table_name")
+
+
+def checked_restore_job(job, repository, table):
+    restore_identity(job, table, staged_restore_pin(repository, table))
+    for field, expected in (
+        ("phase", "succeeded"),
+        ("cancel_requested", False),
+        ("published_table_count", 1),
+        ("completed_table_count", 1),
+        ("durability_pending_table_count", 0),
+    ):
+        if type(job.get(field)) is not type(expected) or job[field] != expected:
+            raise ValueError(f"invalid restore {field}")
+    fields = ("job_id", "created_at_ms", "table_manifest_sha256")
+    return {key: job[key] for key in fields}
+
+
 def measure_restore(
     args, cluster, url, archive, scratch, key_args, repository, table, receipt
 ):
@@ -349,12 +419,13 @@ def measure_restore(
         "--table",
         table,
         "--idempotency-key",
-        "paired-restore",
+        RESTORE_KEY,
         "--wait",
         "--wait-timeout",
         args.restore_wait_seconds,
     ]
     stage = ["--input", archive, "--staging-dir", scratch, *key_args]
+    pin = None
     attempts = []
     start = time.monotonic()
     for attempt in range(3):
@@ -398,23 +469,31 @@ def measure_restore(
                 diagnostics.seek(0)
                 while block := diagnostics.read(65536):
                     sys.stderr.write(block.decode(errors="replace"))
-        stage = []
+        # The direct --input request pinned the bytes it staged. Preserve
+        # that requirement even though a retry no longer supplies --input.
+        current = staged_restore_pin(repository, table)
+        if pin is not None and current != pin:
+            raise ValueError("staged restore manifest changed during owner handoff")
+        pin = current
+        stage = ["--table-manifest-sha256", pin]
         url = coordinator_url(cluster, restore=True)
 
 
-def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root):
+def add_restore_failure_evidence(exc, binary, coordinators, receipt, repository, table):
     receipt.seek(0)
     try:
-        admitted = json.load(receipt)
-    except json.JSONDecodeError:
+        admitted = json.load(receipt, object_pairs_hook=unique_fields)
+        pin = staged_restore_pin(repository, table)
+        identity = restore_identity(admitted, table, pin)
+    except (OSError, ValueError):
+        # The CLI may have stopped mid-receipt. Its outcome is uncertain.
+        # Do not resubmit or attach observations from another admission.
         return
-    job_id = admitted.get("job_id") if isinstance(admitted, dict) else None
-    if not isinstance(job_id, str) or not job_id:
-        return
+    job_id = identity[0]
     exc.add_note(f"Restore admitted as job {job_id}")
     failures = []
     for url in coordinators:
-        with tempfile.TemporaryFile(dir=sample_root) as observation:
+        with tempfile.TemporaryFile(dir=repository.parent) as observation:
             try:
                 measure_cli(
                     binary,
@@ -426,14 +505,12 @@ def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root
                     stdout=observation,
                 )
                 observation.seek(0)
-                job = json.load(observation)
-            except (
-                subprocess.CalledProcessError,
-                json.JSONDecodeError,
-            ) as observation_error:
+                job = json.load(observation, object_pairs_hook=unique_fields)
+                observed = restore_identity(job, table, pin)
+            except (subprocess.CalledProcessError, ValueError) as observation_error:
                 failures.append(f"{url}: {type(observation_error).__name__}")
                 continue
-        if isinstance(job, dict) and job.get("job_id") == job_id:
+        if observed == identity:
             break
         failures.append(f"{url}: response did not identify the admitted job")
     else:
@@ -889,7 +966,12 @@ def run(args, root, report):
                                 (url, *cluster.metadata_admin_urls)
                             )
                             job = add_restore_failure_evidence(
-                                exc, args.binary, coordinators, receipt, sample_root
+                                exc,
+                                args.binary,
+                                coordinators,
+                                receipt,
+                                restore_repository,
+                                restored,
                             )
                             if job is not None:
                                 incomplete["restore_job"] = job
@@ -907,10 +989,7 @@ def run(args, root, report):
                         job = json.load(receipt, object_pairs_hook=unique_fields)
                     check_binary()
                     check_archive()
-                    assert job["phase"] == "succeeded", job
-                    assert job["published_table_count"] == 1, job
-                    assert job["completed_table_count"] == 1, job
-                    assert job["durability_pending_table_count"] == 0, job
+                    restore_job = checked_restore_job(job, restore_repository, restored)
                     if cluster.backend == "raft":
                         assert wait_until(
                             lambda: cluster.refresh_table_identity(restored),
@@ -957,6 +1036,7 @@ def run(args, root, report):
                     "export": export,
                     "inspect": inspection,
                     "restore": restore | server_rss,
+                    "restore_job": restore_job,
                     "cold_recovery_seconds": cold_recovery_seconds,
                     "verified_replica_rows": verified_replica_rows,
                 }
@@ -982,10 +1062,18 @@ def run(args, root, report):
 
 
 def stop_data_voters(cluster):
+    cluster.assert_processes_alive()
     for process in cluster.data_procs:
         process.kill()
-    for process in cluster.data_procs:
-        process.wait(timeout=30)
+    # Popen.kill uses SIGKILL on POSIX and TerminateProcess(..., 1) on Windows.
+    # Reap every voter before reporting a process that raced the kill.
+    expected = -signal.SIGKILL if os.name == "posix" else 1
+    exits = {
+        node: process.wait(timeout=30)
+        for node, process in zip(cluster.data_node_ids, cluster.data_procs, strict=True)
+    }
+    if any(code != expected for code in exits.values()):
+        raise RuntimeError(f"unexpected data voter exit during injection: {exits}")
 
 
 def parse_args(argv=None):
