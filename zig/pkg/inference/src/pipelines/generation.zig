@@ -2321,12 +2321,13 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
     if (plannedStepsFixed(backend, config)) return true;
-    // On Metal every Gemma 4 layout the plain-KV step serves takes it; the
-    // others (31B dense) have no other Metal decode since the live executor
-    // was deleted.
+    // On Metal every Gemma 4 layout the plain-KV step serves takes it too:
+    // the dense layouts without shared KV (31B) have no other Metal decode
+    // since the live executor was deleted.
     return config.family != .gemma or
         std.mem.eql(u8, choice, "1") or
-        (backend == .metal and gpt_arch.plainKvServes(config));
+        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
+            gemma4_runtime.hasQualifiedA4bDecoder(config.*) or gpt_arch.plainKvServes(config)));
 }
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
