@@ -1659,6 +1659,14 @@ pub const Store = struct {
         return if (self.write_gate != null) .intrinsic else self.write_serialization;
     }
 
+    /// Scheduling hint for optional observations only. Writers can enter
+    /// immediately after this sample. It grants no read or write authority.
+    pub fn writeLeaseHeld(self: *const Store) bool {
+        if (self.write_gate) |gate| if (@atomicLoad(std.atomic.Mutex, gate, .monotonic) != .unlocked) return true;
+        if (self.projection_gate) |gate| if (@atomicLoad(std.atomic.Mutex, gate, .monotonic) != .unlocked) return true;
+        return false;
+    }
+
     pub const ReplayCallback = *const fn (*anyopaque, u64, []const u8) anyerror!void;
 
     /// Synchronous borrowed replay delivery across archive boundaries. Zig

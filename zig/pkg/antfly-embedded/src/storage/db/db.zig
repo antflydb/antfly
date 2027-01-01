@@ -58479,8 +58479,9 @@ pub const DB = struct {
                 self.core.unlockApplyShared();
                 if (trace) |t| t.report(lock_id, end);
             }
+            if (self.deferStatusPoll()) return null;
             const stats_value = (try self.tryStatsLocked(alloc, trace)) orelse return null;
-            if (self.core.apply_mutex.exclusiveAdmissionClosed()) {
+            if (self.deferStatusPoll()) {
                 types.freeDBStats(alloc, stats_value);
                 return null;
             }
@@ -61031,8 +61032,15 @@ pub const DB = struct {
     };
     threadlocal var status_test_pause: if (builtin.is_test) ?*StatusTestPause else void = if (builtin.is_test) null else {};
 
+    // A projection can publish independently of ordered apply. Avoid
+    // starting a backend probe behind that writer while retaining shared
+    // apply admission. Required observations still take a complete cut.
+    fn deferStatusPoll(self: *DB) bool {
+        return self.core.apply_mutex.exclusiveAdmissionClosed() or self.core.store.runtime_store.writeLeaseHeld();
+    }
+
     fn checkStatusAdmission(self: *DB, comptime optional: bool) !void {
-        if (optional and self.core.apply_mutex.exclusiveAdmissionClosed()) return error.StatusObservationDeferred;
+        if (optional and self.deferStatusPoll()) return error.StatusObservationDeferred;
     }
 
     fn captureStatsLocked(self: *DB, alloc: Allocator, configs: []const types.IndexConfig, comptime optional: bool, trace: ?*StatusPollProfile) !types.DBStats {
@@ -201767,6 +201775,35 @@ test "independent maintenance status observation skips a busy publisher without 
     try std.testing.expect(admitted);
     const fresh = (try db.runtimeStatusStatsConsistentIfAvailable(a)) orelse return error.MissingStatus;
     defer types.freeDBStats(a, fresh);
+}
+
+test "independent maintenance status poll defers during primary and projection publication" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("status-write-lease");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const store = &db.core.store.runtime_store;
+    const primary = store.write_gate orelse return error.MissingPrimaryGate;
+    const projection = store.projection_gate orelse return error.MissingProjectionGate;
+    try std.testing.expect(primary != projection);
+    for ([_]*std.atomic.Mutex{ primary, projection }) |gate| {
+        const before = db.status_publication_revision;
+        {
+            try std.testing.expect(gate.tryLock());
+            defer gate.unlock();
+            if (try db.runtimeStatusStatsConsistentIfAvailable(a)) |stats| {
+                types.freeDBStats(a, stats);
+                return error.CapturedDuringWriteLease;
+            }
+            try std.testing.expectEqual(before, db.status_publication_revision);
+            try std.testing.expect(db.core.apply_mutex.tryLockExclusive());
+            db.core.apply_mutex.unlockExclusive();
+        }
+        const fresh = (try db.runtimeStatusStatsConsistentIfAvailable(a)) orelse return error.MissingStatus;
+        defer types.freeDBStats(a, fresh);
+        try std.testing.expect(db.status_publication_revision > before);
+    }
 }
 
 test "independent maintenance status poll discards partial index stats for an arriving writer" {
