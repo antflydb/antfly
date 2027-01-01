@@ -523,6 +523,26 @@ results. The transport and release tests passed 2,542 cases
 public v0.3.12 files in bundle `5203813e0383`. Discovery matched all
 349 selected cases.
 
+### Scratch and prepared statement coverage
+
+The [release contract](../../scripts/recovery/encryption_qualification.py)
+at `2f48a4b6a3` adds 22 named checks for encrypted scratch. It requires
+the storage, Lite and SQL results even when the larger target succeeds.
+Missing and skipped results both fail verification. The gate now requires
+363 named results. The release and SQL selection passed 782 checks
+(log `936a82f2b7f0`). The architecture, validation scope, retained
+receipt and storage adapter tests passed all 452 (log `a1f4bcb1fa8a`).
+
+The [managed SQL fixture](../../zig/e2e/antfly/test_managed_enrollment.py)
+at `6c83822205` requires a separate receipt for a prepared query with a
+protected grouping key and a public count. Earlier managed SQL results
+do not cover this case.
+
+The second Mac matched 660 source pins and eight public v0.3.12 inputs
+in bundle `eb732e4a17d5`. Discovery matched 358 of 358 selections
+(`b31bf8095c33`). The combined transport suite collected the expected
+92 server and 19 embedded cases. Collection does not establish a live pass.
+
 ### Component checks for CLI `39347131ab42`
 
 The stripped Debug [build](https://github.com/antflydb/antfly/commit/ed50866479)
@@ -782,6 +802,23 @@ transport and release suites passed 2,499 tests in 236.64 s (log
 `2ab650400c9a`). Two focused checks also confirmed that missing vectors
 stop a live run before dispatch and that auditing a pinned report can
 proceed without access to the original vectors.
+
+### Released signatures and recovery policy
+
+The 19-case verifier run on CLI `e96cfb2468e1` used the eight public
+v0.3.12 inputs with combined SHA-256 prefix `750c742a1468`
+(report `435fe8bf86ac`). Five cases used those released proofs directly.
+
+- The [store-root command](../../zig/e2e/antfly/test_cli.py) accepted
+  status verification and rejected enrollment with the historical signature.
+- [Child and foreign-key receipts](../../zig/e2e/antfly/test_released_root_proofs.py)
+  verified under their own enrollments. Substituting the other enrollment failed.
+- [Archive recovery](../../zig/e2e/antfly/test_released_enrollment_archive.py)
+  exercised both historical enrollments and their hybrid successors.
+
+The [proof inventory](#december-28-utc-proof-inventory-and-activation)
+tracks domain and policy checks separately. Verifying a historical
+receipt grants no authority to sign a new operation.
 
 ### Released inputs for #2341
 
