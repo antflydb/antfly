@@ -5,6 +5,11 @@ and canonical documents. Colony supplies encrypted credentials, durable jobs,
 staging, permissions, and publication. Antfly stores documents and the source
 catalog; grepaf searches the same contracts for every provider.
 
+This document covers indexed acquisition. See the
+[federated search proposal](federated-source-search.md) for user-delegated
+Slack search without ingestion. Live search consent alone grants no authority
+to schedule history collection or persist messages.
+
 ## Connections and source selection
 
 Expose one **Google Workspace** connection. Drive is a resource within that

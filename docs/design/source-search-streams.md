@@ -5,6 +5,10 @@ indexes consume those artifacts. Source management declares discovery bindings,
 not an alternate processing engine. The same Go contract is used by standalone
 `antfly-source` and Colony. Provider connectors never run inference.
 
+The [federated search proposal](federated-source-search.md) uses these ranked
+streams for the indexed part of a mixed query. Live providers have their own
+capability contract and do not require native artifacts or indexes.
+
 ## Wire versions and compatibility
 
 `search_version` absent or 1 keeps the version 1 stream contract: textual
