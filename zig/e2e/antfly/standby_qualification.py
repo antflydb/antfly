@@ -95,7 +95,7 @@ def _seed(cluster, workload, ring, evidence):
     checkpoint = json.loads(complete.read_bytes())
     assert all(checkpoint[k] == v for k, v in cluster.seed_identity().items())
     content = Path(capture["content_root"])
-    retained = ha._audit_metadata_seed(
+    retained, capture_audit = ha._audit_metadata_seed(
         primary.binary, cluster.root, content, generation, ring
     )
     seed = content / "standalone-metadata.afe"
@@ -107,7 +107,12 @@ def _seed(cluster, workload, ring, evidence):
         "seed", generation=generation, checkpoint_lsn=lsn, rows=len(workload.rows)
     )
     evidence.record(
-        "checkpoints", generation=generation, sha256=digest, size_bytes=size
+        "checkpoints",
+        generation=generation,
+        sha256=digest,
+        size_bytes=size,
+        topology_sha256=capture_audit["topology_sha256"],
+        checkpoint_sha256=capture_audit["checkpoint_sha256"],
     )
     # Pin the archive independently while the just-installed seed is live.
     receipt = cluster.root / "standby-staging" / ".antfly-ha-seed-receipt.json"
@@ -279,6 +284,7 @@ def _audit_live_key(
     profiles=None,
     retained_roots=None,
     standby_scope=None,
+    recovered=None,
 ):
     """Replay a real dependency first and require clearance on the recovered pair."""
     blocked = profiles is None
@@ -362,6 +368,23 @@ def _audit_live_key(
         retained_roots=retained_roots,
     )
     (scope,) = proof["scopes"]
+    if not blocked:
+        # Compare both immutable copies to the worker's cold recovery. A key
+        # index alone only proves that they depend on the same wrapping key.
+        assert recovered is not None
+        seeds = [
+            row
+            for row in scope["resources"]
+            if row["resource"]["format"] == "metadata_seed"
+        ]
+        assert len(seeds) == 2
+        assert {row["resource"]["ref"] for row in seeds} == expected["metadata"]
+        for row in seeds:
+            assert row["sha256"] == recovered["metadata_sha256"]
+            assert row["standby_seed"] == {
+                field: recovered[field]
+                for field in ("generation", "topology_sha256", "checkpoint_sha256")
+            }
     assert {
         (key["key_reference"], key["key_version"]): {
             scope["resources"][use["resource_index"]]["resource"]["ref"]
@@ -780,6 +803,7 @@ def _retained(cluster, seed, stores, ring, successors, live, evidence):
         profiles=ring.parent / "metadata-profiles.json",
         retained_roots=standby_seed_roots(retained, stores[1], generation),
         standby_scope=standby_scope,
+        recovered=verified,
     )
     evidence.record(
         "archives", generation=generation, sha256=digest, copies=len(refs["metadata"])
@@ -806,6 +830,8 @@ def _retained(cluster, seed, stores, ring, successors, live, evidence):
         verified_copies=audited,
         inventory_sha256=file_sha256(manifest).hex(),
         archive_sha256=verified["metadata_sha256"],
+        topology_sha256=verified["topology_sha256"],
+        checkpoint_sha256=verified["checkpoint_sha256"],
         fence_sha256=verified["fence_sha256"],
         durable_lsn=evidence.observations["restart"]["durable_lsn"],
     )

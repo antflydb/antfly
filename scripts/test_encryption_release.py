@@ -1120,6 +1120,23 @@ def test_cold_standby_requires_both_fences_and_both_live_root_inventories(node):
 
 
 @pytest.mark.parametrize("node", STANDBY)
+@pytest.mark.parametrize("field", ["checkpoint_sha256", "topology_sha256"])
+def test_cold_standby_reproduces_the_captured_metadata_and_topology(node, field):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    # A worker reporting another plausible digest cannot discharge this seed.
+    facts["post_recovery"][field] = "ab" * 32
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+    # Matching reports still cannot substitute a ciphertext digest for either.
+    facts["checkpoints"][field] = facts["post_recovery"][field] = facts["archives"][
+        "sha256"
+    ]
+    with pytest.raises(ValueError, match="standby seed"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
 def test_standby_page_token_does_not_prove_the_resumed_rows(node):
     report = migration_evidence(node)
     facts = report["observations"]

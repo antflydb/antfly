@@ -420,7 +420,13 @@ def migration_evidence(name):
                 metadata_verified=True,
             ),
             journals=dict(files=5, encrypted_volume=True),
-            checkpoints=dict(generation=generation, sha256=pin("seed"), size_bytes=821),
+            checkpoints=dict(
+                generation=generation,
+                sha256=pin("seed"),
+                size_bytes=821,
+                topology_sha256=pin("seed-topology"),
+                checkpoint_sha256=pin("seed-checkpoint"),
+            ),
             artifacts=dict(
                 authenticated=True,
                 metadata_key_id="metadata",
@@ -485,6 +491,8 @@ def migration_evidence(name):
                 verified_copies=8,
                 inventory_sha256=pin("standby-inventory"),
                 archive_sha256=pin("seed"),
+                topology_sha256=pin("seed-topology"),
+                checkpoint_sha256=pin("seed-checkpoint"),
                 fence_sha256="b" * 64,
                 durable_lsn=6,
             ),

@@ -1203,8 +1203,18 @@ def _validate_standby(expect, row, mode):
         "checkpoints",
         generation=generation,
         sha256=valid_nonempty_pin,
+        topology_sha256=valid_nonempty_pin,
+        checkpoint_sha256=valid_nonempty_pin,
         size_bytes=_positive,
     )
+    capture = row["checkpoints"]
+    if (
+        len({capture[k] for k in ("sha256", "topology_sha256", "checkpoint_sha256")})
+        != 3
+    ):
+        raise ValueError(
+            "standby seed must identify distinct archive, topology and checkpoint"
+        )
     expect(
         "enrollment",
         method="restore_and_seed",
@@ -1292,6 +1302,8 @@ def _validate_standby(expect, row, mode):
         verified_copies=row["retained"]["dependencies"],
         inventory_sha256=valid_nonempty_pin,
         archive_sha256=row["archives"]["sha256"],
+        topology_sha256=capture["topology_sha256"],
+        checkpoint_sha256=capture["checkpoint_sha256"],
         fence_sha256=row["fencing"]["fence_sha256"],
         durable_lsn=row["restart"]["durable_lsn"],
     )

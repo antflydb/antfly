@@ -2583,7 +2583,7 @@ def _audit_metadata_seed(binary, root, content, generation, ring):
     destination.mkdir(parents=True)
     for path in (seed, content / "TOPOLOGY.json"):
         shutil.copy2(path, destination / path.name)
-    return retained
+    return retained, row
 
 
 def test_standby_metadata_seed_activation_and_retirement(ha_cluster, monkeypatch):
@@ -2636,7 +2636,7 @@ def test_standby_metadata_seed_activation_and_retirement(ha_cluster, monkeypatch
             )
             assert refused.returncode > 0 and not refused.stdout
         assert mount.is_mount() and file_sha256(ring) == expected
-    retained = _audit_metadata_seed(
+    retained, _ = _audit_metadata_seed(
         primary.binary, cluster.root, content, generation, ring
     )
     lsn = _start_captured_standby(cluster, capture, generation, binding)
