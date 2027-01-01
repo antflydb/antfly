@@ -7514,6 +7514,7 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
     log.write_text(
         "".join(checks[1:] if fault == "absent-reader" else checks)
         + "Build Summary: 15/15 steps succeeded\n"
+        + f"antfly-encryption-release candidate_sha256={digest}\n"
     )
     cases = list(local.migration.NODES)
     auxiliary = list(gate.rolling.CASES)

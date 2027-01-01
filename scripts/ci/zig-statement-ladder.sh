@@ -721,6 +721,17 @@ if [[ "$stage" == release ]]; then
     # The engine receipt below requires individual outcomes from this run.
     "${build[@]}" sql-protected-plan-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     cat "$reports/cli.log" "$reports/maintenance.log" "$reports/recovery.log" >> "$reports/component.log"
+    # Bind this native run to the freshly installed executable before any drills.
+    python3 -B - "$prefix/bin/antfly" >> "$reports/component.log" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as binary:
+    for block in iter(lambda: binary.read(1 << 20), b""):
+        digest.update(block)
+print(f"antfly-encryption-release candidate_sha256={digest.hexdigest()}")
+PY
 fi
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.

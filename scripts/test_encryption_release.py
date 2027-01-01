@@ -146,6 +146,14 @@ def test_release_requires_named_engine_results_in_the_statement_ladder():
         if line.strip().startswith('cat "$reports/cli.log"')
         and line.endswith('>> "$reports/component.log"')
     )
+    binding = 'python3 -B - "$prefix/bin/antfly" >> "$reports/component.log"'
+    assert ladder.count(binding) == 1
+    assert (
+        ladder.index(combined)
+        < ladder.index(binding)
+        < ladder.index('require_tests_passed "$reports/component.log"')
+    )
+    assert ladder.count("antfly-encryption-release candidate_sha256=") == 1
     for log in ("cli", "recovery"):
         assert f'"$reports/{log}.log"' in combined
         names.extend(shlex.split(assertions(log)))
@@ -503,9 +511,12 @@ def test_release_checks_archive_independence_before_the_next_drill(
 ):
     binary = tmp_path / "candidate"
     binary.write_bytes(b"offline")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     log = tmp_path / "component.log"
     log.write_text(
-        "".join(_engine_results().values()) + "Build Summary: 1/1 steps succeeded\n"
+        "".join(_engine_results().values())
+        + "Build Summary: 1/1 steps succeeded\n"
+        + f"antfly-encryption-release candidate_sha256={digest}\n"
     )
     records = {node: migration_evidence(node) for node in migration.NODES}
     first, second = (records[node]["observations"] for node in VOTERS[:2])
@@ -994,6 +1005,53 @@ def _save_report(path, report):
     # Pin the exact bytes independently, including non-canonical whitespace.
     path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("absent", "missing release candidate binding"),
+        ("duplicate", "duplicate release candidate binding"),
+        ("malformed", "malformed release candidate binding"),
+        ("uppercase", "malformed release candidate binding"),
+        ("truncated", "malformed release candidate binding"),
+        ("trailing", "release candidate binding must be final"),
+        ("mismatch", "candidate digest mismatch"),
+    ],
+)
+def test_release_requires_native_candidate_before_dispatch_and_audit(
+    tmp_path, monkeypatch, change, reason
+):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    report = gate.qualify(binary, log)
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("ran a drill without matching native evidence")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    monkeypatch.setattr(gate.rolling, "qualify", no_dispatch)
+    digest = report["sha256"]["antfly"]
+    marker = f"antfly-encryption-release candidate_sha256={digest}\n"
+    raw = log.read_text()
+    assert raw.endswith(marker)
+    replacement = {
+        "absent": "",
+        "duplicate": marker * 2,
+        "malformed": marker.replace(digest, digest[:-1]),
+        "uppercase": marker.replace(digest, digest.upper()),
+        "truncated": marker.removesuffix("\n"),
+        "trailing": marker + "Build Summary: 1/1 steps succeeded\n",
+        "mismatch": marker.replace(digest, "0" * 64),
+    }[change]
+    log.write_text(raw.removesuffix(marker) + replacement)
+    with pytest.raises(ValueError, match=reason):
+        gate.qualify(binary, log)
+    # Even a newly pinned report and complete native pass list cannot
+    # associate this log with the binary in the absence of a valid binding.
+    report["sha256"]["components"] = hashlib.sha256(log.read_bytes()).hexdigest()
+    path = tmp_path / "release.json"
+    with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
 
 
 @pytest.mark.parametrize("name", [name for name, _, _ in gate._DRILLS])
