@@ -1320,6 +1320,7 @@ fn transient(err: anyerror) bool {
         // the last checkpoint so a later explicit advance can retry it.
         error.ConnectionRefused,
         error.GeneratorConnectionRefused,
+        error.GeneratorOutboundOverloaded,
         error.RateLimit,
         error.GenerationCapacityUnavailable,
         error.GenerateRequestFailed,
@@ -1417,6 +1418,9 @@ pub fn advanceClaimed(
         current = (try store.checkpoint(arena, claimed, outcome, lease_ms)) orelse
             return store.finish(arena, claimed, try outcome.forRelease(query_runner));
         if (current.terminal()) return current;
+        // All researchers have joined and the next claim will resume from
+        // this checkpoint. Prior phases can no longer be replayed.
+        generator.checkpointSaved();
     }
 }
 
