@@ -5642,7 +5642,7 @@ export interface paths {
         put?: never;
         /**
          * Generate text using LLM (OpenAI-compatible)
-         * @description Generates text using local LLM models (e.g., Gemma 3).
+         * @description Generates text using local LLM models (e.g., Gemma 4).
          *     Fully compatible with the OpenAI Chat Completions API.
          *
          *     ## Models
@@ -27666,7 +27666,7 @@ export interface components {
         InferenceGenerateRequest: {
             /**
              * @description Name of the generator model from models_dir/generators/
-             * @example google/gemma-3-1b-it
+             * @example google/gemma-4-E2B-it-qat-q4_0-gguf
              */
             model: string;
             memory_module?: components["schemas"]["InferenceMemoryModuleOptions"];

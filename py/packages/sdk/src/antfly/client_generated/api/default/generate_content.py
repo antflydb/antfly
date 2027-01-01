@@ -108,7 +108,7 @@ def sync_detailed(
 ) -> Response[InferenceError | InferenceGenerateResponse | InferenceTransientCapacityError]:
     """Generate text using LLM (OpenAI-compatible)
 
-     Generates text using local LLM models (e.g., Gemma 3).
+     Generates text using local LLM models (e.g., Gemma 4).
     Fully compatible with the OpenAI Chat Completions API.
 
     ## Models
@@ -180,7 +180,7 @@ def sync(
 ) -> InferenceError | InferenceGenerateResponse | InferenceTransientCapacityError | None:
     """Generate text using LLM (OpenAI-compatible)
 
-     Generates text using local LLM models (e.g., Gemma 3).
+     Generates text using local LLM models (e.g., Gemma 4).
     Fully compatible with the OpenAI Chat Completions API.
 
     ## Models
@@ -247,7 +247,7 @@ async def asyncio_detailed(
 ) -> Response[InferenceError | InferenceGenerateResponse | InferenceTransientCapacityError]:
     """Generate text using LLM (OpenAI-compatible)
 
-     Generates text using local LLM models (e.g., Gemma 3).
+     Generates text using local LLM models (e.g., Gemma 4).
     Fully compatible with the OpenAI Chat Completions API.
 
     ## Models
@@ -317,7 +317,7 @@ async def asyncio(
 ) -> InferenceError | InferenceGenerateResponse | InferenceTransientCapacityError | None:
     """Generate text using LLM (OpenAI-compatible)
 
-     Generates text using local LLM models (e.g., Gemma 3).
+     Generates text using local LLM models (e.g., Gemma 4).
     Fully compatible with the OpenAI Chat Completions API.
 
     ## Models
