@@ -27447,10 +27447,183 @@ qualified device" and "soft-signal projection records in a CUDA plan"
 pass. Timing was not rerun: the served routes are the previous defaults.
 
 Still not done for DiffusionGemma on CUDA: whole 512-token requests 1.3 to
-3.4 times vLLM, memory +14 to 17% at long context, image and video 2.9 to
-5.3 times slower (source tower F32 reference arithmetic), and the opt-in
-8 GiB temporary cache still to be replaced by size-bucketed reuse or
-planned workspaces.
+3.4 times vLLM, memory +14 to 17% at long context, and the opt-in 8 GiB
+temporary cache still to be replaced by size-bucketed reuse or planned
+workspaces. (Image and video: see "DiffusionGemma on CUDA: the shared
+planned tower, source tower deleted" below.)
+
+### DiffusionGemma on CUDA: the shared planned tower, source tower deleted
+
+Branch `plan-2106-gemma-cuda4` (on plan-2106 `abae7de6ca`).
+
+**What was slow.** DiffusionGemma's CUDA images and video ran the source
+vision tower: reference arithmetic that rounds to BF16 after every
+operation and keeps padded 2,520-row planes (`diffusion_source`). The
+planned alternative (`ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER=1`) wrapped the
+Gemma 4 tower's ops in a second, DiffusionGemma-owned plan around the
+shared tower's own plan, and was measured 1.6 to 1.7 times slower on
+2026-12-27, before the shared tower's replay, fused norm-rope and compact
+BF16 work landed. DiffusionGemma's tower is the Gemma 4 26B-A4B tower
+shape, which the shared planned tower already serves for A4B.
+
+**Change.**
+
+- `ProjectorStore.openDiffusion` no longer selects the source arithmetic.
+  A DiffusionGemma image or clip on CUDA takes the shared planned tower
+  (`sandwichTowerSelected`), the one A4B uses. What is specific to the
+  checkpoint stays keyed on `diffusion_checkpoint`: torchvision bicubic
+  resampling and portable video decoding (the processor's frame sampling).
+- The session sets `gemma4.projector_residency` on its CUDA device, so the
+  tower's weights are projector constants (`modelConstantOp`): uploaded
+  once, borrowed by every later request, and the tower's recorded forward
+  replays. Before, only the `.gemma4` capability profile kept them; a
+  DiffusionGemma device would have uploaded about 1.1 GB each request.
+- Deleted: the source tower's CUDA branches in `gemma4_projector.zig`
+  (`diffusionSource`, the resident BF16 source weights and
+  `releaseResidentWeights`, the shared-input source projections, the padded
+  planes, the source workspace estimate), `PlannedTowerWeights` and
+  `ops_tower`, `Planned.attachProjector` / `projectImages` and
+  `ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER`. Metal's MPS source tower
+  (`metalDiffusionSource`) is untouched.
+
+**Accuracy.** The checkpoint reference is Transformers 5.25.1 in F32 on
+CUDA for the committed invoice (270 rows; the file records a BF16-against-F32
+relative L2 of 0.0917). GB10, Debug test binary:
+
+| Tower | relative L2 to the F32 reference | against the source tower |
+|---|---|---|
+| source (before) | 0.0904 | |
+| shared planned (now) | **0.0284** | invoice 0.0867, clip 0.0666 |
+
+The source tower matched Transformers' BF16 run, not the F32 one; the
+shared tower is three times closer to F32. The fixture test "DiffusionGemma
+vision projector matches checkpoint image embeddings" (bound 0.03) now
+passes; before it could only pass with the fixture unset.
+
+**Served** (GB10, ReleaseFast full builds, exclusive priority lane, quiet
+GPU before each server, no gate window; `diffusion_media_bench.py`, one
+server at a time in the order base, new, base, new, two requests a case
+after a warm-up; medians of total ms. Base is the `~/g3/srv` build of the
+plan-2106 base tree: source tower, non-plan. New is `9f88b2b44b`: shared
+planned tower. vLLM is the 2026-12-27 section's column, measured in an
+earlier session with the same script and media, not rerun here.) Every
+answer was the expected one in every arm.
+
+| Case | Prompt tokens | Base | New | vLLM | New / vLLM |
+|---|---:|---:|---:|---:|---:|
+| invoice | 297 | 1,626 / 1,688 | **1,103 / 1,153** | 1,163 | 0.95-0.99x |
+| 4 images | 1,081 | 2,536 / 2,677 | **1,507 / 1,438** | 1,768 | 0.81-0.85x |
+| 8 images | 2,129 | 4,639 / 4,612 | **2,647 / 2,607** | 2,796 | 0.93-0.95x |
+| video, 4 frames | 326 | 1,089 / 1,048 | 1,084 / 1,083 | **1,017** | 1.06x |
+| video, 16 frames | 1,202 | 2,282 / 2,272 | **1,576 / 1,568** | 1,644 | 0.95-0.96x |
+
+Device peak (nvidia-smi, the server's session) is level: 51.2 to 52.8 GB in
+both builds (vLLM's derived use was 52.1 to 52.3 GB). Server RSS fell from
+2.1-2.2 GB to 1.1 GB: the source tower's host-side state is gone.
+
+The tower was the media gap: images are now ahead of vLLM, and 8 images
+went from 1.83x to 0.94x. The 4-frame clip is still 6% behind (its tower is
+small; what remains is prompt prefill and refinement).
+
+### E2B and E4B on CUDA: what the planned prefill runs, and the grouped prefill block
+
+**Fusion (census, not a timing).** `ANTFLY_INFERENCE_PLAN_STATS=1` on an
+~800-token prompt (pruned dev CLI of the base tree, shared lane, first
+forward of the process) lists the planned prefill's ops:
+
+| Model | layers | `linearNoBiasQkv` | `gatedFfnNoBias` | `linearNoBiasPairActivation` | `linearNoBias` |
+|---|---|---|---|---|---|
+| E2B | 35 | 14 | 14 | 19 | 125 |
+| E4B | 42 | 23 | 23 | 17 | 144 |
+
+E4B takes the fused Q/K/V projection in every layer that owns its keys and
+values (the shared-KV layers project only Q), and a fused gated FFN or a
+fused gate/up pair with its activation elsewhere, exactly as E2B does. The
+"separate Q/K/V and unfused gate/up/down" of the 2026-12-26 section was the
+CLI path of that time; the planned prefill has no such gap. Nothing to change.
+
+**The grouped-query prefill block.** The flash prefill kernels the planned
+chunks reach for 512 rows and more (`groupedFlashPrefillEligible`,
+`attention.grouped_flash`) already group where grouping pays:
+
+- Width 512 (the global layers, the ones that see every key at depth): a
+  CTA's 32 rows are (row, query head) pairs of one KV head, query heads
+  fastest, so the query heads of a KV head share every staged key and value
+  tile.
+- Width 256 (the sliding layers): a CTA takes 128 rows of one query head and
+  the query heads of a KV head run as adjacent CTAs (L2). Packing heads into
+  those 128 rows would not read a key tile fewer times: a causal chunk of R
+  rows over G query heads still needs R·G/128 CTAs per KV head either way.
+  The one-head layout only costs where R is small (decode), which the
+  grouped decode entries already cover.
+
+So the depth gap that remains (A4B 262k) is not a missing grouped block.
+What would cut key reads is more rows per width-512 CTA (64 pairs instead
+of 32): per-row arithmetic unchanged, so bit-identical, but it needs 16
+warps or two m-tiles a warp, which hits the register file (about 110
+registers a thread now). Not tried here; it needs a per-kernel profile first
+(glowworm's CUPTI is restricted).
+
+**Media first token against llama.cpp** (the queued `mm.sh` runs, GB10,
+exclusive lane, warm `llama-server` v1.2.0 with `--mmproj` against our base
+build's server, interleaved, one pixel or sample changed per request, 3
+warm-ups then 10 requests, one-token answers; ms medians). llama.cpp's second
+round repeated the first round's inputs and hit its media cache (44 to 51 ms),
+so only its first round counts; ours has no media cache and both rounds
+count. Prompt tokens 288-291 ours, 295-298 llama.cpp (its template adds the
+channel tokens). All rows are the planned route.
+
+| Model | Input | Ours (two rounds) | llama.cpp |
+|---|---|---|---|
+| E4B | invoice 1440 x 432 | **118.4 / 118.2** | 156.9 |
+| E4B | jfk.wav (11 s) | **79.6 / 83.1** | 112.9 |
+| E2B | invoice 1440 x 432 | **96.1 / 95.2** | 107.2 |
+| E2B | jfk.wav | **58.9 / 57.9** | 66.4 |
+
+The E4B image first token of about 340 ms was an older build; the planned
+tower and media prefill are ahead of llama.cpp for both models and both
+inputs. Device peak was not captured: the script sampled the server's
+parent pid, and the device memory belongs to its worker.
+
+**Still open on Gemma 4 CUDA (not started this round).**
+
+- E2B/E4B prompt chunks: the 8 to 11 ms a chunk beyond its rows was
+  measured on the pre-plan CLI path (2026-12-26); the planned chunks since
+  run in the plan arena. It was not re-measured.
+- A4B at 262,144 tokens: prefill 15% behind llama.cpp (see the grouped
+  block above for what would cut the width-512 key reads).
+- The resumed checkpoint step (about 27 ms at 8k, measured on E4B in
+  "Gemma 4 native KV checkpoints on CUDA") was not profiled.
+- DiffusionGemma text (whole 512-token requests 1.3 to 3.4 times vLLM, pass
+  counts at long prompts) and its long-context memory.
+
+**Resident weights.** Without `projector_residency` the same tower took
+1.2 to 1.3 s an invoice in the Debug test binary (the weights were uploaded
+every request and nothing replayed; source tower 0.61 s). With it, the test
+"DiffusionGemma CUDA tower keeps its weights resident and replays" gives
+pass 0 3,325 ms (732 constant misses: the upload and recording), then 243,
+231 and 229 ms with 0 misses and rows identical to pass 0.
+
+**Tests** (GB10, pruned `diffusion_gemma,gpt` Debug test binary of
+`b5a4e3b333`, shared lane, fixtures set including
+`ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE`; filters `DiffusionGemma`, `CUDA
+temporary cache`, `Gemma 4 vision tower`, `gemma4 video`): 65 selected, 50
+passed, 15 skipped (Metal or fixture-gated), 0 failed; peak RSS 0.9 GB. A
+first run of the same set hit `CUDA_ERROR_OUT_OF_MEMORY` at context creation
+while other users held the device and was rerun. `zig build check
+-Dstrip=true` with and without `-Dcuda=true` on the final head `1434385f8f`
+pass, and `scripts/check_pruned_builds.sh --jobs 2` on it: 68 builds, 0 failed. The previous head (`abae7de6ca`) also passed the sweep (68, 0 failed), and stinkbug's Metal check plus the A4B filter (pruned `gpt` test binary, 66 passed, 4 skipped) confirmed 137987d363.
+
+**Not done (this section).**
+
+- vLLM was not rerun in this session; its column is the 2026-12-27 one.
+- The 4-frame clip is 6% behind vLLM.
+- CUDA still serves 280-token images only; the shared tower serves 1,120 on
+  A4B, but DiffusionGemma has no reference at that budget.
+- The session still widens the temporary cache during media
+  (`MediaTemporaries`, 3 GiB, sized for the source tower's score planes).
+  The device peak is level with the base, so it was left; it is the next
+  candidate for the memory item below.
 
 ### Not done
 

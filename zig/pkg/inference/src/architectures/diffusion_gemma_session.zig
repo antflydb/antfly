@@ -149,8 +149,8 @@ test "DiffusionGemma resident video checks image attachments before projector ad
 /// else the checkpoint processor's `image_processor.max_soft_tokens`
 /// (`processor_config.json` beside the GGUF, where Transformers and vLLM read
 /// their default), else 280, that processor's default. Each must be one of
-/// the processor's budgets (70, 140, 280, 560, 1,120). CUDA serves 280: its
-/// source tower's padded planes and workspace are qualified at 280 only.
+/// the processor's budgets (70, 140, 280, 560, 1,120). CUDA serves 280, the
+/// budget its tower was checked against the checkpoint reference at.
 fn imageTokenBudget(a: std.mem.Allocator, gguf_path: []const u8, kind: backends.BackendType) !usize {
     const env = @import("antfly_platform").env;
     const requested: usize = if (env.getenv("ANTFLY_DIFFUSIONGEMMA_MAX_IMAGE_TOKENS")) |text|
@@ -159,7 +159,7 @@ fn imageTokenBudget(a: std.mem.Allocator, gguf_path: []const u8, kind: backends.
         try processorImageTokenBudget(a, std.fs.path.dirname(gguf_path) orelse ".") orelse projector_mod.default_max_image_tokens;
     if (!projector_mod.isImageTokenBudget(requested)) return error.InvalidImageTokenBudget;
     if (kind == .cuda and requested != projector_mod.default_max_image_tokens) {
-        std.log.warn("DiffusionGemma CUDA serves {d}-token images; the {d}-token budget is qualified on Metal only", .{ projector_mod.default_max_image_tokens, requested });
+        std.log.warn("DiffusionGemma CUDA serves {d}-token images; the {d}-token budget is checked on Metal only", .{ projector_mod.default_max_image_tokens, requested });
         return projector_mod.default_max_image_tokens;
     }
     return requested;
@@ -370,17 +370,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (backend_kind == .metal) self.device.deinit(self.allocator) else self.device.deinit();
         }
 
-        /// The vision tower keeps one copy of its weights on the device, as the
-        /// projector stores them (BF16 matrices), and every image or video
-        /// request borrows them instead of uploading and widening the
-        /// projector again. The source linear consumes a BF16 matrix as it
-        /// would its packed F32 copy, so the tower's output bits do not
-        /// change.
-        fn configureResidentVision(projector: *projector_mod.ProjectorStore) void {
-            if (comptime backend_kind != .cuda) @compileError("CUDA only");
-            projector.cuda_resident_bf16_vision = projector.diffusion_source;
-        }
-
         /// The temporary cache's policy while the vision tower runs, put back
         /// by `restore` once it is done, so prompt prefill, refinement and the
         /// idle server keep the ordinary policy (both measured slower with the
@@ -476,7 +465,9 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
                 self.projector.?.max_image_tokens = try imageTokenBudget(a, path, backend_kind);
-                if (comptime backend_kind == .cuda) configureResidentVision(self.projector.?);
+                // The shared Gemma 4 tower keeps its weights resident as
+                // projector constants and replays its recorded forward.
+                if (comptime backend_kind == .cuda) self.device.gemma4.projector_residency = true;
             }
             errdefer if (self.projector) |source| source.close();
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
@@ -493,8 +484,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             }
             self.planned = try planned_forward.Planned.create(a, self.device.computeBackend(), &self.weights);
             errdefer self.planned.destroy();
-            if (self.projector) |projector| try self.planned.attachProjector(projector);
-            std.log.info("diffusion text forward: planned, tower {s}", .{if (self.planned.hasTower()) "planned" else "source"});
+            std.log.info("diffusion text forward: planned", .{});
             return self.asSession();
         }
 
@@ -550,11 +540,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             defer _ = enterMemorySite(previous_site);
             var temporaries: MediaTemporaries = if (comptime backend_kind == .cuda) .widen(&self.device, has_media) else .{};
             errdefer if (comptime backend_kind == .cuda) temporaries.restore(&self.device);
-            const planned_tower = self.planned.hasTower();
             var images = if (prepared.images.items.len == 0)
                 null
-            else if (planned_tower)
-                try self.planned.projectImages(a, prepared.images.items, .torchvision_bicubic)
             else
                 try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic);
             defer if (images) |*rows| rows.deinit();
@@ -613,7 +600,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.planned.destroy();
             self.weights.deinit(&self.device.computeBackend());
             if (self.source_provider) |*provider| provider.close();
-            if (self.projector) |source| source.releaseResidentWeights(&self.device.computeBackend());
             self.deinitDevice();
             if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(self.allocator);
             if (self.projector) |source| source.close();

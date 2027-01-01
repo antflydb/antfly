@@ -47,7 +47,6 @@ const ComputeBackend = ops.ComputeBackend;
 const model = @import("diffusion_gemma.zig");
 const plan_mod = @import("../plan/root.zig");
 const block_diffusion = @import("../pipelines/block_diffusion.zig");
-const projector_mod = @import("gemma4_projector.zig");
 const roundBf16Value = @import("antfly_tile").fexpr.roundBf16Value;
 
 /// Whether `text` can run here: grouped attention, device routes and BF16
@@ -171,9 +170,6 @@ pub const Planned = struct {
     /// The largest live activation bytes the plan's memory planner measured
     /// for each phase (`phase_peaks`), from recorded forwards.
     measured: [phase_count]u64 = @splat(0),
-    /// The vision tower's own plan and resident weights (`attachProjector`).
-    vision_plan: ?*plan_mod.PlanCompute = null,
-    vision_weights: ?*projector_mod.PlannedTowerWeights = null,
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend, text: *const model.TextModel) !*Planned {
         const self = try allocator.create(Planned);
@@ -224,11 +220,6 @@ pub const Planned = struct {
     pub fn destroy(self: *Planned) void {
         if (plan_mod.stats_requested()) plan_mod.logStats(self.plan);
         self.plan.destroy();
-        if (self.vision_plan) |vision| vision.destroy();
-        if (self.vision_weights) |weights| {
-            weights.deinit();
-            self.allocator.destroy(weights);
-        }
         for (self.expert_scales) |t| self.cb.free(t);
         self.allocator.free(self.expert_scales);
         if (self.streamed) |banks| {
@@ -312,52 +303,6 @@ pub const Planned = struct {
             // The sampler's host rows of one canvas.
             .host_metadata_bytes = block_diffusion.canvas_length * cfg.vocab_size * 4,
         };
-    }
-
-    /// Serve image requests' vision tower from a planned forward over the
-    /// Gemma 4 tower's backend ops, with its weights resident on the wrapped
-    /// backend (`ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER=1`). Off by default: on
-    /// the GB10 it gives the same answers but projects an image 1.6 to 1.7
-    /// times slower than the source tower (invoice 721 against 425 ms).
-    pub fn attachProjector(self: *Planned, projector: *projector_mod.ProjectorStore) !void {
-        if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER", false)) return;
-        const weights = try self.allocator.create(projector_mod.PlannedTowerWeights);
-        errdefer self.allocator.destroy(weights);
-        weights.* = .init(&self.cb, self.allocator, projector);
-        errdefer weights.deinit();
-        var options = plan_mod.optionsFor(&self.cb);
-        options.adopt_foreign = true;
-        self.vision_plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options);
-        self.vision_weights = weights;
-    }
-
-    pub fn hasTower(self: *const Planned) bool {
-        return self.vision_plan != null;
-    }
-
-    /// Project `images` through the planned tower (`attachProjector`).
-    pub fn projectImages(self: *Planned, allocator: std.mem.Allocator, images: []const []const u8, resample: ?@import("../pipelines/image.zig").Resample) !projector_mod.ProjectedImages {
-        const plan = self.vision_plan orelse return error.UnsupportedBackendOp;
-        var attempt: usize = 0;
-        while (true) : (attempt += 1) {
-            const guided_before = plan.stats.guided_forwards;
-            plan.begin(plan_mod.key("diffusiongemma-tower", &.{images.len}));
-            var forward = plan.backend();
-            const failure: anyerror = blk: {
-                var projected = projector_mod.encodeProjectedImagesThrough(&forward, allocator, self.vision_weights.?, images, resample) catch |err| break :blk err;
-                plan.end() catch |err| {
-                    projected.deinit();
-                    break :blk err;
-                };
-                self.notePeak(plan, .tower, guided_before);
-                if (plan_mod.stats_requested()) plan_mod.logStats(plan);
-                return projected;
-            };
-            plan.abandon();
-            if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
-            if (failure == error.PlanDiverged and attempt == 0) continue;
-            return failure;
-        }
     }
 
     /// Encode prompt or committed rows at the cache's positions, in planned

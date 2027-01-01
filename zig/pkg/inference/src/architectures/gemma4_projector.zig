@@ -729,7 +729,7 @@ pub const PortableVideoFrames = struct {
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, frames: usize) !PortableVideoFrames {
         var result = try initMetadata(cb, allocator, &projector.gguf.parsed, frames);
         result.weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
-        if ((cb.kind() == .cuda and projector.diffusion_source) or result.weights.?.metalDiffusionSource()) result.resample = .torchvision_bicubic;
+        if ((cb.kind() == .cuda and projector.diffusion_checkpoint) or result.weights.?.metalDiffusionSource()) result.resample = .torchvision_bicubic;
         return result;
     }
 
@@ -1013,7 +1013,6 @@ pub const ProjectorStore = struct {
     path: []u8,
     gguf: *tensor_store_mod.GgufStore,
     owns_gguf: bool = true,
-    diffusion_source: bool = false,
     diffusion_checkpoint: bool = false,
     /// Run the tower on the shared vision encoder block's RMS sandwich
     /// layers through a plan; null takes the backend's default
@@ -1038,17 +1037,6 @@ pub const ProjectorStore = struct {
     /// copying and preparing every matrix again for each media request.
     provider_slot_sources: bool = false,
     source_identities: std.StringHashMapUnmanaged(u64) = .empty,
-    /// Set by a CUDA model that keeps this store open for its lifetime: the
-    /// source-arithmetic tower uploads each weight once (BF16 matrices as
-    /// stored, small tensors widened as before) into `resident_weights`, and
-    /// every request borrows them. The source linear packs F32 weights to
-    /// BF16 before its GEMM, so a stored BF16 matrix gives the same bits
-    /// without the widened copy. The owner calls `releaseResidentWeights`
-    /// before its device goes away.
-    cuda_resident_bf16_vision: bool = false,
-    resident_weights: std.StringHashMapUnmanaged(CT) = .empty,
-    resident_bytes: usize = 0,
-    resident_mutex: std.atomic.Mutex = .unlocked,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const gguf = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
@@ -1061,7 +1049,6 @@ pub const ProjectorStore = struct {
     pub fn openDiffusion(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const self = try open(allocator, path);
         self.diffusion_checkpoint = true;
-        self.diffusion_source = @import("diffusion_gemma_arithmetic.zig").cudaEnabled();
         return self;
     }
 
@@ -1073,22 +1060,8 @@ pub const ProjectorStore = struct {
         return 0;
     }
 
-    /// Free the weights `cuda_resident_bf16_vision` kept; borrowers still
-    /// alive keep their own reference until they are freed.
-    pub fn releaseResidentWeights(self: *ProjectorStore, cb: *const ComputeBackend) void {
-        var it = self.resident_weights.iterator();
-        while (it.next()) |entry| {
-            cb.free(entry.value_ptr.*);
-            self.allocator.free(entry.key_ptr.*);
-        }
-        self.resident_weights.deinit(self.allocator);
-        self.resident_weights = .empty;
-        self.resident_bytes = 0;
-    }
-
     pub fn close(self: *ProjectorStore) void {
         const allocator = self.allocator;
-        std.debug.assert(self.resident_weights.count() == 0);
         var it = self.clamp_specs.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.clamp_specs.deinit(allocator);
@@ -1152,9 +1125,6 @@ const ProjectorWeights = struct {
     /// The model-owned store when the request has one (its clamp-bound
     /// cache); null for callers that bring a bare GGUF store.
     owner: ?*ProjectorStore,
-    /// Run the Gemma 4 tower's backend ops even for a DiffusionGemma store
-    /// whose own requests take the source arithmetic (`PlannedTowerWeights`).
-    ops_tower: bool = false,
     entries: std.StringHashMapUnmanaged(CT) = .empty,
     compact_bf16_projections: std.StringHashMapUnmanaged(@import("../backends/metal_tensor.zig").MetalTensor) = .empty,
 
@@ -1163,12 +1133,8 @@ const ProjectorWeights = struct {
     }
 
     fn metalDiffusionSource(self: *const ProjectorWeights) bool {
-        return !self.ops_tower and self.cb.kind() == .metal and self.owner != null and self.owner.?.diffusion_checkpoint and
+        return self.cb.kind() == .metal and self.owner != null and self.owner.?.diffusion_checkpoint and
             @import("diffusion_gemma_mps_reference.zig").active();
-    }
-
-    fn diffusionSource(self: *const ProjectorWeights) bool {
-        return !self.ops_tower and self.cb.kind() == .cuda and self.owner != null and self.owner.?.diffusion_source;
     }
 
     fn source(self: *const ProjectorWeights) ProjectorWeightSource {
@@ -1197,7 +1163,6 @@ const ProjectorWeights = struct {
         const owner = self.owner orelse return null;
         const gguf = self.gguf orelse return null;
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
-        if (owner.cuda_resident_bf16_vision and self.diffusionSource()) return try self.residentSourceWeight(owner, gguf, name, linear_shape);
         if (!compute.gemma4.projector_cache_enabled or owner.cache_identity == 0) return null;
         var key_buffer: [384]u8 = undefined;
         const dims = linear_shape orelse .{ 0, 0 };
@@ -1209,33 +1174,6 @@ const ProjectorWeights = struct {
             try loadWeightCt(self.cb, self.allocator, gguf, name);
         compute.retainGemma4ProjectorWeight(key, weight);
         return weight;
-    }
-
-    /// One device copy per projector tensor, kept by the model-owned store
-    /// (`cuda_resident_bf16_vision`); the request gets a borrowed view.
-    fn residentSourceWeight(self: *ProjectorWeights, owner: *ProjectorStore, gguf: *tensor_store_mod.GgufStore, name: []const u8, linear_shape: ?[2]usize) !CT {
-        if (comptime !@import("build_options").enable_cuda) unreachable;
-        const cuda = @import("../ops/cuda/cuda_compute.zig");
-        const compute: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
-        var key_buffer: [320]u8 = undefined;
-        const dims = linear_shape orelse .{ 0, 0 };
-        const key = try std.fmt.bufPrint(&key_buffer, "{d}:{d}:{s}", .{ dims[0], dims[1], name });
-        platform.sync.lockYielding(&owner.resident_mutex);
-        defer owner.resident_mutex.unlock();
-        if (owner.resident_weights.get(key)) |parent| return cuda.borrowModelConstant(compute, cuda.tensorFromCt(parent));
-        try owner.resident_weights.ensureUnusedCapacity(owner.allocator, 1);
-        const weight = if (linear_shape) |shape|
-            try loadProjectorLinearWeight(self.cb, self.allocator, gguf, name, shape[0], shape[1], true)
-        else
-            try loadWeightCt(self.cb, self.allocator, gguf, name);
-        errdefer self.cb.free(weight);
-        const owned_key = try owner.allocator.dupe(u8, key);
-        errdefer owner.allocator.free(owned_key);
-        const view = try cuda.borrowModelConstant(compute, cuda.tensorFromCt(weight));
-        owner.resident_weights.putAssumeCapacityNoClobber(owned_key, weight);
-        const tensor = cuda.tensorFromCt(weight);
-        owner.resident_bytes += tensor.elem_count * tensor.dtype.byteSize();
-        return view;
     }
 
     fn weightCt(self: *ProjectorWeights, tensor_name: []const u8) !CT {
@@ -1548,18 +1486,6 @@ fn diffusionRotaryTableBytes(cfg: Config, patches: usize) !usize {
     if (cfg.head_count == 0) return error.InvalidTensorShape;
     const dim = cfg.vision_hidden / cfg.head_count;
     return std.math.mul(usize, try std.math.mul(usize, patches, dim), 2 * @sizeOf(f32));
-}
-
-/// Source attention keeps the full padded head planes. During each cuBLAS
-/// product a packed BF16 score plane can coexist with its widened F32 owner.
-pub fn diffusionSourceVisionWorkspace(source: *const ProjectorStore, video: bool) !usize {
-    var cfg = try parseConfig(&source.gguf.parsed);
-    if (video) cfg.max_image_tokens = video_tokens_per_frame;
-    const rows = cfg.maxPatchCount();
-    const scores = try std.math.mul(usize, try std.math.mul(usize, rows, rows), cfg.head_count);
-    const per_frame = try std.math.add(usize, try imageLayerScratchBytes(cfg, rows), try std.math.mul(usize, scores, @sizeOf(u16)));
-    const batch_workspace = try std.math.mul(usize, per_frame, if (video) (ImageBatchOptions{}).max_batch else 1);
-    return std.math.add(usize, batch_workspace, try diffusionRotaryTableBytes(cfg, rows));
 }
 
 /// The MPS softmax stages the source and result on the host and binds a
@@ -2442,36 +2368,6 @@ fn encodeProjectedImagesWithWeights(
         .batches_executed = batches_executed,
         .max_batch_executed = max_batch_executed,
     };
-}
-
-/// The tower's weights for forwards that run on another backend than the one
-/// that holds them (a `PlanCompute` wrapping it): loaded once, on the wrapped
-/// backend, by the first request and borrowed by every later one. The tower
-/// takes the Gemma 4 backend ops (`ops_tower`), never the source arithmetic.
-pub const PlannedTowerWeights = struct {
-    weights: ProjectorWeights,
-
-    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore) PlannedTowerWeights {
-        var weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
-        weights.ops_tower = true;
-        return .{ .weights = weights };
-    }
-
-    pub fn deinit(self: *PlannedTowerWeights) void {
-        self.weights.deinit();
-    }
-};
-
-/// `encodeProjectedImagesWithResample` with the tower's operations on
-/// `forward` (a plan over the backend that holds `weights`).
-pub fn encodeProjectedImagesThrough(
-    forward: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    weights: *PlannedTowerWeights,
-    images: []const []const u8,
-    resample: ?image.Resample,
-) !ProjectedImages {
-    return encodeProjectedImagesWithWeights(forward, allocator, &weights.weights, images, resample);
 }
 
 pub fn encodeProjectedAudio(
@@ -5412,7 +5308,7 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
         hidden = tower;
     } else {
         if (source_sequence != null) return error.SourceStorageUnavailable;
-        var rotary: ?AxialRotaryTables = if (store.diffusionSource() or store.metalDiffusionSource())
+        var rotary: ?AxialRotaryTables = if (store.metalDiffusionSource())
             try AxialRotaryTables.init(cb, allocator, geometry.grid_x, geometry.grid_y, cfg.vision_hidden / cfg.head_count, cfg.rope_theta)
         else
             null;
@@ -5457,21 +5353,15 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
     } else if (chained) try Submission.beginPipelined(cb) else try beginVisionBoundary(cb, store, cfg);
     defer projector_frame.deinit();
     // Preserve the source GEMM's physical reduction extent until pooling.
-    const source_bf16 = store.diffusionSource() or (sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear)));
+    const source_bf16 = sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear));
     if (@import("build_options").enable_cuda and !source_bf16) if (source_sequence) |physical| {
         const logical = geometry.grid_x * geometry.grid_y;
         const compact = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.sourceImageRows(cb, hidden, batch, physical, logical, logical, cfg.vision_hidden, 0);
         cb.free(hidden);
         hidden = compact;
     };
-    const pool_physical = if (store.diffusionSource()) cfg.maxPatchCount() else if (source_bf16) source_sequence else null;
-    const pool_rows = geometry.grid_x * geometry.grid_y;
-    const padded = if (store.diffusionSource() and cfg.maxPatchCount() > pool_rows)
-        try @import("diffusion_gemma_vision.zig").padRows(cb, allocator, hidden, batch, pool_rows, cfg.maxPatchCount(), cfg.vision_hidden)
-    else
-        null;
-    defer if (padded) |plane| cb.free(plane);
-    const standardized = try prepareSpatialProjector(cb, allocator, store, padded orelse hidden, cfg, geometry, batch, source_bf16, pool_physical);
+    const pool_physical = if (source_bf16) source_sequence else null;
+    const standardized = try prepareSpatialProjector(cb, allocator, store, hidden, cfg, geometry, batch, source_bf16, pool_physical);
     cb.free(hidden);
     hidden_live = false;
     defer cb.free(standardized);
@@ -8117,9 +8007,7 @@ fn patchEmbedBatchTensor(
     geometry: Geometry,
     batch: usize,
 ) !CT {
-    if (store.diffusionSource() or store.metalDiffusionSource()) {
-        if (comptime @import("build_options").enable_cuda) if (store.diffusionSource())
-            try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+    if (store.metalDiffusionSource()) {
         const rows = batch * geometry.grid_x * geometry.grid_y;
         const width = cfg.patch_size * cfg.patch_size * 3;
         const pixels = try hfPatchRows(allocator, pixel_values, cfg, geometry, batch, .bf16);
@@ -8515,7 +8403,7 @@ fn visionNorm(cb: *const ComputeBackend, cfg: Config, store: *ProjectorWeights, 
     if (visionFollowup(cb, store, cfg)) {
         if (residual) |res| if (try cb.rmsNormResidual(input, weight, res, cfg.vision_hidden, cfg.layer_norm_eps, 1, 1)) |out| return out;
     }
-    if (store.diffusionSource() or store.metalDiffusionSource()) {
+    if (store.metalDiffusionSource()) {
         const normed = try @import("diffusion_gemma_vision.zig").normalize(cb, input, weight, cfg.vision_hidden, cfg.layer_norm_eps);
         if (residual) |res| {
             defer cb.free(normed);
@@ -8615,14 +8503,9 @@ fn selfAttentionBatch(
         var count: usize = 0;
         defer for (projected[0..count]) |t| cb.free(t);
         const projections = [_][]const u8{ "attn_q", "attn_k", "attn_v" };
-        // One packed input serves the three projections (the same bits as
-        // packing it per projection).
-        const shared = try tryUnclippedSourceProjections(3, cb, allocator, store, input, total, cfg.vision_hidden, cfg.vision_hidden, layer, projections);
-        defer if (shared) |values| for (values) |value| cb.free(value);
-        if (shared != null) try profile.phase(cb, "attention_qkv_linear");
         for (projections, 0..) |name, index| {
-            const raw = if (shared) |values| values[index] else try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.{s}", .{ layer, name }), total, cfg.vision_hidden, cfg.vision_hidden);
-            defer if (shared == null) cb.free(raw);
+            const raw = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.{s}", .{ layer, name }), total, cfg.vision_hidden, cfg.vision_hidden);
+            defer cb.free(raw);
             if (diffusionVisionTraceLayer(layer)) try diffusionVisionTestStage(cb, allocator, store, try fmt(buf, "layer{d}_{s}_linear", .{ layer, name }), raw);
             const weight = if (index < 2) try store.cachedWeightCt(try fmt(buf, "v.blk.{d}.{s}_norm.weight", .{ layer, name })) else null;
             const normed = try source.normalizeHeads(cb, raw, weight, total, cfg.head_count, head_dim, cfg.layer_norm_eps);
@@ -8847,44 +8730,8 @@ fn apply2dRope(
     }
 }
 
-fn tryUnclippedSourceProjections(
-    comptime count: usize,
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    store: *ProjectorWeights,
-    input: CT,
-    rows: usize,
-    width: usize,
-    columns: usize,
-    layer: usize,
-    names: [count][]const u8,
-) !?[count]CT {
-    if (comptime !@import("build_options").enable_cuda) return null;
-    if (cb.kind() != .cuda or !store.diffusionSource()) return null;
-    const owner = store.owner orelse return null;
-    var weights: [count]CT = undefined;
-    for (names, &weights) |projection, *weight| {
-        var prefix_buf: [128]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.{s}", .{ layer, projection });
-        const bounds = (try owner.clampSpec(prefix)) orelse return null;
-        if (bounds.clipsInput() or bounds.clipsOutput()) return null;
-        var weight_buf: [128]u8 = undefined;
-        const name = try std.fmt.bufPrint(&weight_buf, "{s}.weight", .{prefix});
-        weight.* = try projectorLinearWeightCt(cb, allocator, store, name, width, columns);
-    }
-    const result = try @import("../ops/cuda/cuda_compute.zig").sourceLinearSharedInput(count, cb, input, weights, rows, width, columns, true);
-    if (result != null and platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
-        std.log.info("shared BF16 vision input projections={d} rows={d}", .{ count, rows });
-    return result;
-}
-
 // The CUDA paired BF16 path packs the shared input once for both GEMMs.
 fn tryVisionGateUpPair(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, total: usize, layer: usize) !?ops.LinearNoBiasPairResult {
-    if (store.diffusionSource()) {
-        // Same bits as two separate projections, with one packed input.
-        const pair = (try tryUnclippedSourceProjections(2, cb, allocator, store, input, total, cfg.vision_hidden, cfg.intermediate_size, layer, .{ "ffn_gate", "ffn_up" })) orelse return null;
-        return .{ .first = pair[0], .second = pair[1] };
-    }
     if (cb.kind() != .cuda or store.gguf == null or cfg.embedding_gemma2_f32_attention or
         !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP") or audioHostOps().clamp) return null;
     const owner = store.owner orelse return null;
@@ -8913,7 +8760,7 @@ fn feedForward(
 ) !CT {
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const select_cuda_layer = @import("build_options").enable_cuda and cb.kind() == .cuda and
-        total == 2268 and cfg.vision_hidden == 1152 and cfg.intermediate_size == 4304 and !store.diffusionSource();
+        total == 2268 and cfg.vision_hidden == 1152 and cfg.intermediate_size == 4304;
     const previous_layer = if (select_cuda_layer) cuda.setVideoFfnProjectionLayer(layer) else null;
     defer if (select_cuda_layer) {
         _ = cuda.setVideoFfnProjectionLayer(previous_layer);
@@ -8952,7 +8799,7 @@ fn feedForward(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_gate", gate);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_up", up);
 
-    const gated = if (store.diffusionSource() or store.metalDiffusionSource()) source: {
+    const gated = if (store.metalDiffusionSource()) source: {
         const activated = try publishSourceStoredTensor(cb, .bf16, try cb.geluNew(gate));
         defer cb.free(activated);
         break :source try publishSourceStoredTensor(cb, .bf16, try cb.multiply(activated, up));
@@ -8991,7 +8838,7 @@ fn addPositionEmbeddingsTensor(cb: *const ComputeBackend, allocator: std.mem.All
 }
 
 fn addPositionEmbeddingsBatchTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize) !CT {
-    if (store.diffusionSource() or store.metalDiffusionSource()) {
+    if (store.metalDiffusionSource()) {
         const g = geometry;
         const rows = g.grid_x * g.grid_y;
         const offsets = try allocator.alloc(f32, rows * cfg.vision_hidden);
@@ -9272,7 +9119,7 @@ fn prepareSpatialProjector(cb: *const ComputeBackend, allocator: std.mem.Allocat
                 scale = try deviceResidentFromFloat32(cb, sc.?.data, &.{@intCast(cfg.vision_hidden)});
             }
         }
-        if (try cb.spatialPoolPrepare(input, bias, scale, .{ .batch = @intCast(batch), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .publication = if (source_bf16 or metal_source) .bf16_mean_scaled else .full_f32, .physical_rows = @intCast(physical_rows orelse 0), .batched_source_gemm = store.diffusionSource() and batch > 1 })) |result| return result;
+        if (try cb.spatialPoolPrepare(input, bias, scale, .{ .batch = @intCast(batch), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .publication = if (source_bf16 or metal_source) .bf16_mean_scaled else .full_f32, .physical_rows = @intCast(physical_rows orelse 0), .batched_source_gemm = false })) |result| return result;
     }
     if (metal_source) {
         const tokens = geometry.tokenCount();
@@ -9511,25 +9358,6 @@ fn linearNoBiasMaybeClippedInternal(
 ) !CT {
     const weight_name = try std.fmt.allocPrint(allocator, "{s}.weight", .{prefix});
     defer allocator.free(weight_name);
-    if (store.diffusionSource()) {
-        const spec = (try store.owner.?.clampSpec(prefix)) orelse return error.UnsupportedDiffusionVisionBounds;
-        const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
-        return (try cb.tryBf16SourceOperation(&.{
-            .linear = .{
-                .input = input,
-                .weight = weight,
-                // The packed operands and vendor workspace come from the ordinary
-                // temporary cache: otherwise every tower linear allocated and freed
-                // its own (two driver calls each, about 190 a request).
-                .cache_workspace = true,
-                .rows = rows,
-                .width = in_dim,
-                .columns = out_dim,
-                .input_bounds = .{ .min = spec.input_min, .max = spec.input_max },
-                .epilogue = .{ .bounds = .{ .min = spec.output_min, .max = spec.output_max } },
-            },
-        })) orelse error.SourceArithmeticUnavailable;
-    }
     if (!audioHostOps().clamp) {
         const scalar_spec = if (store.owner) |owner| try owner.clampSpec(prefix) else if (store.huggingface and cb.kind() == .cuda) resident: {
             switch (try loadResidentScalarClampSpec(cb, prefix)) {
@@ -14925,7 +14753,7 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
 fn sandwichTowerSelected(store: *const ProjectorWeights, cfg: Config) bool {
     const owner = store.owner orelse return false;
     if (!(owner.sandwich_tower orelse sandwichTowerDefault(store.cb.kind()))) return false;
-    return store.gguf != null and !store.huggingface and !store.diffusionSource() and !store.metalDiffusionSource() and
+    return store.gguf != null and !store.huggingface and !store.metalDiffusionSource() and
         !cfg.embedding_gemma2_f32_attention and !cfg.require_prepared_vision and !cfg.direct_unified;
 }
 

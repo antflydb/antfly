@@ -33,7 +33,6 @@ pub fn projectorMemory(source: *projector.ProjectorStore) !struct { host: usize,
 pub const ProjectionBackend = enum { metal, metal_mps, cuda };
 
 pub fn videoPlan(source: *projector.ProjectorStore, backend: ProjectionBackend) !struct { host: usize, workspace: usize } {
-    if (backend == .cuda and source.diffusion_source) return .{ .host = 0, .workspace = try projector.diffusionSourceVisionWorkspace(source, true) };
     const workspace = try projector.videoProjectionWorkspace(&source.gguf.parsed);
     if (backend == .metal_mps) {
         const staging = try projector.diffusionMpsAttentionStaging(source, null);
@@ -52,7 +51,7 @@ pub fn imagePlan(source: *projector.ProjectorStore, bytes: []const u8, backend: 
     if (backend == .cuda) return .{
         .tokens = shape.tokenCount(),
         .host = pixels,
-        .workspace = if (source.diffusion_source) try projector.diffusionSourceVisionWorkspace(source, false) else try projector.imageTensorWorkspace(&source.gguf.parsed, shape.width, shape.height, 1),
+        .workspace = try projector.imageTensorWorkspace(&source.gguf.parsed, shape.width, shape.height, 1),
         .geometry = shape,
         .pixels = pixels,
     };
