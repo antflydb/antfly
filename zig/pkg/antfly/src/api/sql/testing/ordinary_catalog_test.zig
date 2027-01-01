@@ -47,7 +47,7 @@ const Source = struct {
     lost_reply_pending: bool = false,
     journal_reads_after_loss: usize = 0,
     locked: bool = false,
-    lose: enum { none, before, after, superseded } = .none,
+    lose: enum { none, before, after, superseded, decoder_before, decoder_after } = .none,
     hide: bool = false,
     fail_result_after_apply: ?*std.testing.FailingAllocator = null,
     forge_relation_placement: bool = false,
@@ -126,6 +126,7 @@ const Source = struct {
         if (loss == .superseded) return error.MetadataMutationNotApplied;
         try self.apply(a, command);
         self.applied += 1;
+        if (loss == .decoder_after) return error.TableTopologyProtocolUpgradeRequired;
         if (self.fail_result_after_apply) |allocator| {
             allocator.fail_index = allocator.alloc_index;
             allocator.resize_fail_index = allocator.resize_index;
@@ -154,7 +155,13 @@ const Source = struct {
                 parsed.value.sql_relation.?.change.definition.table.placement_role = "forged-role";
                 break :blk std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
             },
-            .sql_catalog_mutate => |command| @import("../../../system_catalog/operations.zig").mutateSqlCatalog(self, alloc, context, command),
+            .sql_catalog_mutate => |command| blk: {
+                if (self.lose == .decoder_before) {
+                    self.lose = .none;
+                    return error.TableTopologyProtocolUpgradeRequired;
+                }
+                break :blk @import("../../../system_catalog/operations.zig").mutateSqlCatalog(self, alloc, context, command);
+            },
             .sql_catalog_outcome => |request| blk: {
                 self.observations += 1;
                 if (self.unavailable_reads != 0) {
@@ -433,6 +440,51 @@ test "SQL catalog ordinary constrained create preserves activation receipts with
             try std.testing.expectEqual(catalog.MutationOutcome.committed_pending, outcome.mutation_outcome.?);
         }
     }
+}
+
+test "SQL catalog ordinary decoder rejection requires a submission witness" {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try storage.RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/decoder-rejection", .{tmp.sub_path}) });
+    defer store.deinit();
+    var source: Source = .{ .store = &store, .replicated = true };
+    const fence = try source.setup(alloc);
+    const context: Context = .{ .sql_command_fence = &fence };
+    var server = source.server();
+    defer server.deinit();
+    const create = "CREATE SCHEMA decoder_rejection";
+
+    // Without submission tracking even a familiar error cannot rule out
+    // delivery. Look up the exact request and never send another proposal.
+    source.lose = .decoder_before;
+    const uncertain = try executeSql(&server, alloc, context, create);
+    try std.testing.expectEqual(.unknown, uncertain.catalog_receipt.?.state);
+    try std.testing.expectEqual(@as(usize, 3), source.observations);
+
+    var tracked = server.source.vtable.*;
+    tracked.tracks_sql_submission = true;
+    server.source.vtable = &tracked;
+    try std.testing.expect(server.source.supports(.tracks_sql_submission));
+    source.lose = .decoder_before;
+    source.observations = 0;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, executeSql(&server, alloc, context, create));
+    try std.testing.expectEqual(@as(usize, 0), source.attempts);
+    try std.testing.expectEqual(@as(usize, 0), source.observations);
+
+    // A matching error after possible submission is still ambiguous.
+    // Only the journal establishes that the namespace was created.
+    source.lose = .decoder_after;
+    var submitted = false;
+    var observed = context;
+    observed.sql_completion_submission = &submitted;
+    const recovered = try executeSql(&server, alloc, observed, create);
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(.committed, recovered.catalog_receipt.?.state);
+    try std.testing.expectEqual(@as(usize, 1), source.attempts);
+    try std.testing.expectEqual(@as(usize, 1), source.observations);
 }
 
 test "SQL catalog ordinary interrupted submission polls only a missing exact receipt within the read budget" {
