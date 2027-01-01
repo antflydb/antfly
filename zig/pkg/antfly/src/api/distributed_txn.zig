@@ -7281,7 +7281,7 @@ pub fn prepareFailureAfterAbort(err: anyerror) anyerror {
 }
 
 test "distributed txn routing failures need pre-dispatch or durable abort evidence" {
-    for ([_]anyerror{ error.HttpConnectionClosing, error.EndOfStream, error.UpstreamResponseTruncated, error.ConnectionResetByPeer, error.BrokenPipe }) |err| {
+    for ([_]anyerror{ error.AddressUnavailable, error.HttpConnectionClosing, error.EndOfStream, error.UpstreamResponseTruncated, error.ConnectionResetByPeer, error.BrokenPipe }) |err| {
         // Neither a broken stream nor an unavailable response establishes
         // whether the remote BEGIN reached the participant.
         try std.testing.expect(retainedBeginOutcomeUnknown(err));
@@ -9244,7 +9244,11 @@ fn confirmCoordinatorAbort(
             err == error.Timeout or err == error.DeadlineExceeded or err == error.RaftBatchWriteOutcomeUnknown;
         while (true) {
             const status = worker.statusGroupWithRequest(alloc, group, table, probe, if (bounded) deadline else null) catch |status_err| {
-                if (bounded and decisionPlacementUnavailable(status_err) and waitForDecisionPlacement(deadline, &delay)) continue;
+                // A failed status connection gives no evidence about the
+                // decision. Retry only this read against the same identity
+                // and deadline. Another abort requires a fresh pending status.
+                if (bounded and (decisionPlacementUnavailable(status_err) or write_outcome.isPeerConnectionFailure(status_err)) and
+                    waitForDecisionPlacement(deadline, &delay)) continue;
                 return error.AbortDecisionNotDurable;
             };
             switch (status) {
@@ -13362,6 +13366,8 @@ fn consumerTests() type {
         test "distributed txn coordinator abort retries only a confirmed pending decision within one deadline" {
             const Recorder = struct {
                 const Status = db_mod.types.TxnStatus;
+                const Disconnect = enum { none, local, remote };
+                disconnect: Disconnect = .none,
                 first: Status = .pending,
                 last: Status = .aborted,
                 first_code: u16 = 504,
@@ -13392,7 +13398,12 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
-                    const probe = if (self.moving) self.calls == 2 or self.calls == 3 or self.calls == 5 else self.calls % 2 == 0;
+                    const probe = if (self.disconnect != .none)
+                        self.calls == 2 or self.calls == 3
+                    else if (self.moving)
+                        self.calls == 2 or self.calls == 3 or self.calls == 5
+                    else
+                        self.calls % 2 == 0;
                     const expected = if (probe)
                         try encodeTxnStatusRequestWithScope(alloc, .{
                             .txn_id = @splat(3),
@@ -13417,6 +13428,13 @@ fn consumerTests() type {
                         if (remaining == 0 or remaining > self.remaining) self.valid = false;
                         self.remaining = remaining;
                     }
+                    if (self.disconnect != .none) {
+                        if (self.calls == 1) {
+                            if (self.disconnect == .local) return error.AddressUnavailable;
+                            return http_route_helpers.textResponseWithHeaders(alloc, 504, "transaction outcome unknown", &.{.{ .name = internal_batch_forwarding.outcome_header, .value = internal_batch_forwarding.outcome_unknown_v1 }});
+                        }
+                        if (self.calls == 2) return error.AddressUnavailable;
+                    }
                     if (self.calls == 1) return .{ .status = self.first_code, .body = try alloc.dupe(u8, self.first_body) };
                     if (self.moving and (self.calls == 2 or self.calls == 4))
                         return .{ .status = 503, .body = try alloc.dupe(u8, "group leader unavailable") };
@@ -13429,6 +13447,15 @@ fn consumerTests() type {
                 }
             };
             for ([_]bool{ false, true }) |scoped| {
+                // Losing both the abort reply and the first status reply
+                // permits a second read. Only pending permits a second abort.
+                for ([_]Recorder.Disconnect{ .local, .remote }) |disconnect| {
+                    for ([_]Recorder.Status{ .aborted, .pending, .committed }) |status| {
+                        var reconnect: Recorder = .{ .scoped = scoped, .disconnect = disconnect, .last = status };
+                        if (status == .committed) try std.testing.expectError(error.AbortDecisionNotDurable, reconnect.run()) else try reconnect.run();
+                        try std.testing.expectEqual(@as(usize, if (status == .pending) 4 else 3), reconnect.calls);
+                    }
+                }
                 var recovered: Recorder = .{ .scoped = scoped };
                 try recovered.run();
                 try std.testing.expectEqual(@as(usize, 3), recovered.calls);

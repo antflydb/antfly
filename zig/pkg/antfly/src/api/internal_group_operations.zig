@@ -21,6 +21,7 @@ const record_reader = @import("antfly-json").records;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const distributed_txn = @import("distributed_txn.zig");
+const write_outcome = @import("../replication/write_outcome.zig");
 const distributed_graph = @import("distributed_graph.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.selected_db;
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
@@ -450,23 +451,32 @@ test "participant resolution separates admission from ambiguous delivery across 
     try std.testing.expectEqual(native, fixture.observed.?);
 }
 
-test "participant resolution separates admission from ambiguous delivery on status denial" {
+test "distributed txn participant resolution separates admission from ambiguous delivery on status denial and connection failure" {
     const Fixture = struct {
         calls: usize = 0,
-        fn denied(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64) anyerror!?db_mod.types.TxnStatus {
+        failure: anyerror = error.RowPolicyDenied,
+        fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64) anyerror!?db_mod.types.TxnStatus {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
-            return error.RowPolicyDenied;
+            return self.failure;
         }
     };
     var fixture: Fixture = .{};
     const local = Operations{
         .reads = null,
         .shard_db_adapter = null,
-        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.denied } },
+        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.status } },
     };
     try std.testing.expectError(error.Forbidden, local.txnStatus(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, 7, "docs", @splat(1)));
     try std.testing.expectEqual(1, fixture.calls);
+    for ([_]anyerror{ error.AddressUnavailable, error.ConnectionResetByPeer, error.BrokenPipe }) |failure| {
+        fixture.failure = failure;
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, local.txnStatus(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, 7, "docs", @splat(1)));
+        for ([_]bool{ false, true }) |committed|
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, Operations.resolutionFailure(failure, committed));
+        try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, Operations.acknowledgementFailure(failure));
+    }
+    try std.testing.expectEqual(4, fixture.calls);
     try std.testing.expectEqual(error.Forbidden, Operations.resolutionFailure(error.AccessDenied, true));
     try std.testing.expectEqual(error.Forbidden, Operations.acknowledgementFailure(error.Unauthorized));
 }
@@ -1249,6 +1259,9 @@ pub const Operations = struct {
 
     fn resolutionFailure(err: anyerror, committed: bool) Error {
         if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return error.Forbidden;
+        // The caller cannot tell which hop failed or whether the decision
+        // was already durable. Require a status proof before resubmission.
+        if (write_outcome.isPeerConnectionFailure(err)) return error.RaftBatchWriteOutcomeUnknown;
         return switch (err) {
             error.OnlineSourcePinPending => error.EnrichmentRetryInProgress,
             error.RetainedEffectsFull, error.HistoryFull => if (committed) error.EnrichmentRetryInProgress else error.Unavailable,
@@ -1331,7 +1344,11 @@ pub const Operations = struct {
             error.Canceled, error.Cancelled => return error.Canceled,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            else => return if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) error.Forbidden else error.Internal,
+            else => {
+                // A status probe is read-only, even if its response was lost.
+                if (write_outcome.isPeerConnectionFailure(err)) return error.StorageReadTemporarilyUnavailable;
+                return if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) error.Forbidden else error.Internal;
+            },
         }) orelse error.NotFound;
     }
 
