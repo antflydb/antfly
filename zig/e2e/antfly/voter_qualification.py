@@ -1548,6 +1548,8 @@ class Migration:
     def _stop_for_rewrap(
         self, target, topology, rows, index, indexes, controller, markers
     ):
+        if indexes is None:
+            assert self.workload.mode == "relational", "missing document index probes"
         node = target.data_node_ids[index]
         live = tuple(i for i in range(len(target.data_node_ids)) if i != index)
         controller.before = controller.observe()
@@ -1558,8 +1560,6 @@ class Migration:
         backup._assert_group_local_rows(
             target, topology, rows, voters=live, consistency="read_index"
         )
-        if not indexes:
-            return
         # Scan the actual crash cut before the owner can reclaim any staged
         # files. Never infer publication from temporary names or elapsed time.
         backup.assert_voter_no_cleartext(target._data_volume(node), node, markers)
@@ -1569,17 +1569,22 @@ class Migration:
             backup._assert_group_local_rows(
                 target, topology, rows, consistency="read_index"
             )
-            indexes.check(
-                target,
-                topology[1],
-                indexes.redirected,
-                receiver=(node, target.data_api_urls[index]),
-            )
+            if indexes is not None:
+                indexes.check(
+                    target,
+                    topology[1],
+                    indexes.redirected,
+                    receiver=(node, target.data_api_urls[index]),
+                )
+            # A relational by_body publication can also be interrupted. Reopen
+            # and drain its owner under the predecessor before planning rewrap.
             controller.before = controller.observe()
             drain_index_writers((node,), (target.data_procs[index],))
             backup._assert_group_local_rows(
                 target, topology, rows, voters=live, consistency="read_index"
             )
+            if indexes is None:
+                return
             notes = {}
             pending = indexes.audit(target, topology[1], [node], recovery_notes=notes)
             if not pending:
