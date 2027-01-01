@@ -76,6 +76,7 @@ from test_post_quantum_ingress import (
     _require_tls_support,
     _tls_certificate,
 )
+from urllib3.util import Timeout
 
 
 def _managed_write_headers():
@@ -276,7 +277,14 @@ def test_managed_point_receipt_reconciles_only_the_original_operation(monkeypatc
 
 
 def _managed_document_get(
-    client, url, *, params=None, auth=None, private_values=(), timeout_s=30
+    client,
+    url,
+    *,
+    params=None,
+    auth=None,
+    private_values=(),
+    timeout_s=30,
+    read_timeout_s=5,
 ):
     """Retry an unavailable read across handoff. Every access decision is final."""
     deadline = time.monotonic() + timeout_s
@@ -288,7 +296,11 @@ def _managed_document_get(
             return None
         try:
             result = client.get(
-                url, auth=auth, params=params, timeout=min(5, remaining)
+                url,
+                auth=auth,
+                params=params,
+                allow_redirects=False,
+                timeout=Timeout(total=remaining, connect=5, read=read_timeout_s),
             )
         except (requests.Timeout, requests.ConnectionError) as error:
             attempts[type(error).__name__] += 1
@@ -311,13 +323,14 @@ def _managed_document_get(
 
 
 def test_managed_document_get_preserves_the_first_access_decision():
-    for status in (200, 403, 404, 409, 500):
+    for status in (200, 307, 403, 404, 409, 500):
         client = Mock()
         decision = requests.Response()
         decision.status_code = status
         client.get.side_effect = [requests.ReadTimeout(), decision]
         assert _managed_document_get(client, "http://fixture", timeout_s=3) is decision
         assert client.get.call_count == 2
+        assert client.get.call_args.kwargs["allow_redirects"] is False
     for status in (503, 504):
         client = Mock()
         client.get.return_value = Mock(status_code=status, text="sensitive")
@@ -326,6 +339,27 @@ def test_managed_document_get_preserves_the_first_access_decision():
                 client, "http://fixture", private_values=("sensitive",)
             )
         assert client.get.call_count == 1
+
+
+def test_managed_document_get_caps_cold_reads_by_the_remaining_window(monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    client = Mock()
+    refusal = requests.Response()
+    refusal.status_code = 403
+    client.get.side_effect = [requests.ReadTimeout(), refusal]
+    clock.monotonic.side_effect = [100, 101, 138]
+    result = _managed_document_get(
+        client, "http://fixture", timeout_s=40, read_timeout_s=30
+    )
+    assert result is refusal
+    first, last = (c.kwargs["timeout"] for c in client.get.call_args_list)
+    assert first.total == 39 and first.connect_timeout == 5
+    first.start_connect()
+    assert first.read_timeout == 30
+    assert last.total == last.connect_timeout == 2
+    last.start_connect()
+    assert 0 < last.read_timeout <= 2
 
 
 def _submit_document_batch(send, *, timeout_s):
@@ -430,8 +464,14 @@ class _CheckpointDocumentReceipts:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise AssertionError("checkpoint read deadline expired")
+                # A cold GET can make two 12 s catalog reads before the
+                # point exchange. Keep the 5 s connect cap without canceling
+                # an admitted read while the voter finishes routing.
                 response = read_document(
-                    tables + f"/documents/{key}", params, timeout_s=remaining
+                    tables + f"/documents/{key}",
+                    params,
+                    timeout_s=remaining,
+                    read_timeout_s=30,
                 )
                 self.check_cold_row(key, response, expected, decrypted=decrypted)
                 if time.monotonic() >= deadline:
@@ -693,7 +733,7 @@ def test_checkpoint_document_recovery_shares_one_deadline_across_rows(monkeypatc
         with pytest.raises(AssertionError, match="deadline expired"):
             receipts.check_cold_rows(keys, read, "/t", expected, decrypted=True)
         read.assert_called_once_with(
-            "/t/documents/prefix", {"decrypt": "true"}, timeout_s=119
+            "/t/documents/prefix", {"decrypt": "true"}, timeout_s=119, read_timeout_s=30
         )
 
     read.reset_mock()
@@ -3153,13 +3193,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert public.headers["Cache-Control"] == "private, no-store"
             assert int(public.headers["X-Antfly-Version"]) > 0
 
-            def read_document(url, params=None, *, timeout_s=30):
+            def read_document(url, params=None, *, timeout_s=30, read_timeout_s=5):
                 return _managed_document_get(
                     session,
                     url,
                     params=params,
                     private_values=(notes, diagnosis),
                     timeout_s=timeout_s,
+                    read_timeout_s=read_timeout_s,
                 )
 
             def check_projection(fields, expected, endpoint=document, *, decrypt=True):

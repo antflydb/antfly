@@ -1136,6 +1136,7 @@ jobs:
             test_tenant_failover.py::test_large_tenant_restore_keeps_enrolled_gateway_across_metadata_election
             test_managed_enrollment.py::test_managed_point_receipt_reconciles_only_the_original_operation
             test_managed_enrollment.py::test_managed_document_get_preserves_the_first_access_decision
+            test_managed_enrollment.py::test_managed_document_get_caps_cold_reads_by_the_remaining_window
             test_managed_enrollment.py::test_managed_document_batch_never_retries_an_ambiguous_reply
             test_managed_enrollment.py::test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe
             test_managed_enrollment.py::test_checkpoint_data_leader_surfaces_failed_authorization

@@ -74,9 +74,13 @@ shares 120 seconds across all rows and reports the row position,
 process exits and error classes on failure. The first access decision
 is final. Successful decryption still requires the exact version and
 contents of each recovered row. The fixture never replays an uncertain
-write. The focused suite passed 44 cases (log `49b90a176248`). The
-offline CI list passed 405 cases in 18.45 s with network calls and
-child processes disabled (log `ea83424bec0f`). A live rerun is required.
+write. The former five-second socket timeout could abandon either of
+two catalog calls with 12-second budgets. A cold GET now allows up to
+30 seconds to read, with a five-second connection cap and the remaining
+pass budget applied to both. It never follows a redirect. The focused
+suite passed 45 cases (log `6bb30099e6cb`). The offline CI list passed
+406 cases in 50.25 s with network calls and child processes disabled
+(log `90aaea7aed8e`). A live rerun is required.
 
 On CLI `712570ccae2d`, 32 of 33 SQL owner cases passed. The remaining
 case encountered local address exhaustion while reading boot status
