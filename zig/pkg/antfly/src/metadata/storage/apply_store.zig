@@ -25685,6 +25685,15 @@ test "metadata HA proof policy keeps protected checkpoints private across direct
     const seed = try std.fs.path.join(scratch, &.{ root, "standalone-metadata.afe" });
     const large = try scratch.alloc(u8, 320 * 1024 + 11);
     @memset(large, 'S');
+    const LogicalCheckpoint = struct {
+        hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
+
+        pub fn write(self: *@This(), bytes: []const u8) !void {
+            self.hash.update(bytes);
+        }
+    };
+    var logical: LogicalCheckpoint = .{};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&logical));
     const artifact = capture: {
         var source = try ApplyStore.init(a, .{
             .root_dir = try std.fs.path.join(scratch, &.{ root, "source" }),
@@ -25702,6 +25711,16 @@ test "metadata HA proof policy keeps protected checkpoints private across direct
         try source.replaceStandaloneCatalog(group_ids.main_metadata_group_id, 0, &.{}, &.{}, "{}");
         try source.store.put(key, marker);
         try source.store.put(large_key, large);
+        {
+            // Hash the public writer's byte sequence without exporting a
+            // plaintext checkpoint from the protected store. The large row
+            // crosses authenticated frame boundaries.
+            var txn = try source.pinHotStandbyCheckpoint(io);
+            defer txn.abort();
+            const policies = try source.hotStandbyProofPolicies(&txn);
+            try logical.write(policies.checkpointMagic());
+            try codec.writeRows(&txn, &logical);
+        }
         const captured = try source.captureProtectedHotStandbyCatalogCheckpoint(a, io, group_ids.main_metadata_group_id, seed, generation, seed_path);
         defer captured.deinit(a);
         const catalog = try std.json.parseFromSliceLeaky(std.json.Value, scratch, captured.catalog_json, .{});
@@ -25721,6 +25740,9 @@ test "metadata HA proof policy keeps protected checkpoints private across direct
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, report, .{});
     try t.expectEqualStrings("metadata_seed", parsed.object.get("format").?.string);
     try t.expect(parsed.object.get("metadata_validated").?.bool);
+    const checkpoint = parsed.object.get("checkpoint_sha256").?.string;
+    try t.expectEqualStrings(&std.fmt.bytesToHex(logical.hash.finalResult(), .lower), checkpoint);
+    try t.expect(!std.mem.eql(u8, parsed.object.get("sha256").?.string, checkpoint));
     try t.expectEqual(@as(i64, 8), parsed.object.get("manifest_bytes").?.integer);
     try t.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.object.get("sha256").?.string);
     const dependency = parsed.object.get("key_dependency").?.object;

@@ -230,7 +230,17 @@ pub fn observeRow(policies: effects.ProofPolicies, seen: *effects.ProofPolicies,
     if (previous) |before| if (!std.mem.lessThan(u8, before, row.key)) return invalid;
 }
 
-fn checkRows(a: Allocator, _: std.Io, policies: effects.ProofPolicies, rows: *Rows) !void {
+const Check = struct {
+    allocator: Allocator,
+    checkpoint: ?*Sha = null,
+};
+
+fn checkRows(check: Check, _: std.Io, policies: effects.ProofPolicies, rows: *Rows) !void {
+    const a = check.allocator;
+    // AFVER001 names the logical checkpoint, whereas the retained file
+    // identity covers the entire encrypted stream. Reconstruct the former
+    // only for the verifier, using the original eight policy bytes.
+    if (check.checkpoint) |hash| hash.update(rows.stream.manifest.bytes);
     var seen: effects.ProofPolicies = .{};
     var previous: ?[]u8 = null;
     defer if (previous) |key| {
@@ -240,6 +250,11 @@ fn checkRows(a: Allocator, _: std.Io, policies: effects.ProofPolicies, rows: *Ro
     while (try rows.next(a)) |row| {
         defer row.release(a);
         try observeRow(policies, &seen, row, previous);
+        if (check.checkpoint) |hash| {
+            hash.update(&try effects.checkpointHeader(row.key.len, row.value.len));
+            hash.update(row.key);
+            hash.update(row.value);
+        }
         const next_key = try a.dupe(u8, row.key);
         if (previous) |key| {
             std.crypto.secureZero(u8, key);
@@ -251,19 +266,23 @@ fn checkRows(a: Allocator, _: std.Io, policies: effects.ProofPolicies, rows: *Ro
 }
 
 pub fn openRetained(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8, size_bytes: u64, sha256: []const u8) !Receipt {
-    const checked = try scan(a, io, path, generation, keyring_path, size_bytes, null, a, checkRows);
+    const checked = try scan(a, io, path, generation, keyring_path, size_bytes, null, Check{ .allocator = a }, checkRows);
     if (checked.size_bytes != size_bytes) return invalid;
     try checked.receipt.require(generation, sha256);
     return checked.receipt;
 }
 
 pub fn verify(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8, max_input_bytes: u64) ![]u8 {
-    const checked = try scan(a, io, path, generation, keyring_path, max_input_bytes, null, a, checkRows);
+    var checkpoint = Sha.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&checkpoint));
+    const checked = try scan(a, io, path, generation, keyring_path, max_input_bytes, null, Check{ .allocator = a, .checkpoint = &checkpoint }, checkRows);
+    const logical = std.fmt.bytesToHex(checkpoint.finalResult(), .lower);
     const dependency = checked.receipt.envelope.dependency();
     const digest = std.fmt.bytesToHex(checked.receipt.sha256, .lower);
     return dependency.reportJson(a, .backup_stream, .{
         .format = "metadata_seed",
         .metadata_validated = true,
+        .checkpoint_sha256 = logical[0..],
         .generation = generation,
         .size_bytes = checked.size_bytes,
         .sha256 = digest[0..],
