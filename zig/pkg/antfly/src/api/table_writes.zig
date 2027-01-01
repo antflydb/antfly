@@ -48367,28 +48367,33 @@ fn implementationTests() type {
         }
 
         test "bound source admission only certifies stale catalog rejection before BEGIN" {
-            const Stale = struct {
-                fn capture(_: *anyopaque) anyerror!metadata_api.AdminSnapshot {
-                    return error.TopologyChanged;
+            const Refusal = struct {
+                fn capture(raw: *anyopaque) anyerror!metadata_api.AdminSnapshot {
+                    const failure: *const anyerror = @ptrCast(@alignCast(raw));
+                    return failure.*;
                 }
                 fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {
                     unreachable;
                 }
             };
+            var failure: anyerror = error.TopologyChanged;
             var source = ProvisionedTableWriteSource.init("unused-begin-admission", .{
-                .ptr = undefined,
-                .vtable = &.{ .admin_snapshot = Stale.capture, .free_admin_snapshot = Stale.release },
+                .ptr = &failure,
+                .vtable = &.{ .admin_snapshot = Refusal.capture, .free_admin_snapshot = Refusal.release },
             });
             defer source.deinit();
             const writes = source.source();
             const alloc = std.testing.allocator;
-            try std.testing.expectError(error.GroupLeaderUnavailable, writes.txnBeginGroupLocalWithPreDecisionContext(alloc, 7, "docs", @splat(1), 1, 2, false, &.{"participant"}, .{ .source_producer = .ordinary }));
-            try std.testing.expectError(error.TopologyChanged, writes.txnPrepareGroupLocal(alloc, 7, "docs", @splat(1), 2, .{
-                .writes = &.{.{ .key = "k", .value = "{}" }},
-            }));
-            try std.testing.expect(table_catalog.catalogAdmissionFailure(false, error.TopologyChanged) == error.TopologyChanged);
-            try std.testing.expect(table_catalog.catalogAdmissionFailure(true, error.RaftBatchWriteOutcomeUnknown) == error.RaftBatchWriteOutcomeUnknown);
-            try std.testing.expect(table_catalog.catalogAdmissionFailure(true, error.Canceled) == error.Canceled);
+            for ([_]anyerror{ error.TopologyChanged, error.CatalogRoutingSnapshotTimeout }) |err| {
+                failure = err;
+                try std.testing.expectError(error.GroupLeaderUnavailable, writes.txnBeginGroupLocalWithPreDecisionContext(alloc, 7, "docs", @splat(1), 1, 2, false, &.{"participant"}, .{ .source_producer = .ordinary }));
+                try std.testing.expectError(err, writes.txnPrepareGroupLocal(alloc, 7, "docs", @splat(1), 2, .{
+                    .writes = &.{.{ .key = "k", .value = "{}" }},
+                }));
+                try std.testing.expectEqual(err, table_catalog.catalogAdmissionFailure(false, err));
+            }
+            for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Canceled, error.Timeout, error.DeadlineExceeded }) |err|
+                try std.testing.expectEqual(err, table_catalog.catalogAdmissionFailure(true, err));
         }
 
         test "bound source admission survives receipt eviction and restart without repeating transforms" {

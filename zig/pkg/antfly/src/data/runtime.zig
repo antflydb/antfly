@@ -36214,7 +36214,7 @@ pub const DataServer = struct {
                 owner.loadDecisionDescriptor(alloc, table, &candidate, .{ .refresh = refresh_projection, .peer_routes = if (req.transaction.? == .resolve) &peer_routes else null }, owner_budget)
             else
                 owner.loadDescriptorWithContext(alloc, group, table, observation_context)) catch |err| {
-                const observation = recovery_api.beforeMountedProposal(err);
+                const observation = recovery_api.beforeMountedMutation(&req, err);
                 if (observation != error.MountedOwnerPending) return recovery_api.mountedAdmissionFailure(begins, observation);
                 self.waitForStatementObservation(&budget, observation) catch |failure| return recovery_api.mountedAdmissionFailure(begins, failure);
                 continue;
@@ -36241,7 +36241,7 @@ pub const DataServer = struct {
                 .expired_coordinator = if (recovery) |operation| operation.expired else null,
             }, deadline, null, &peer_routes) catch |err| {
                 desc.deinit(alloc);
-                const observation = recovery_api.beforeMountedProposal(err);
+                const observation = recovery_api.beforeMountedMutation(&req, err);
                 if (observation != error.MountedOwnerPending) return recovery_api.mountedAdmissionFailure(begins, observation);
                 self.waitForStatementObservation(&budget, observation) catch |failure| return recovery_api.mountedAdmissionFailure(begins, failure);
                 continue;
@@ -40590,7 +40590,8 @@ pub const DataServer = struct {
                 const topology_control = @import("quepaxa_table.zig").TableHost.routedTopology(incoming_req);
                 if (incoming_req.transaction == null and !incoming_req.activate_range_tracking and !topology_control)
                     return error.UnsupportedTableCommand;
-                const fence = route.write_route_fence orelse try captureShardWriteFence(alloc, source, group_id, table_name, budget);
+                const fence = route.write_route_fence orelse captureShardWriteFence(alloc, source, group_id, table_name, budget) catch |err|
+                    return antfly.public_api.table_catalog.catalogAdmissionFailure(incoming_req.transaction != null and incoming_req.transaction.? == .begin, err);
                 var bounded = fence;
                 bounded.admission_deadline_ns = @min(source.routeFenceDeadline(fence) orelse std.math.maxInt(u64), budget.deadline_ns.?);
                 bounded.admission_deadline_io = budget.io;

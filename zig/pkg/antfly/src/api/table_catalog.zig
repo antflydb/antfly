@@ -2867,20 +2867,23 @@ fn bindDecisionProjection(fence: *metadata_api.CatalogRouteFence, admitted_revis
     return true;
 }
 
-/// Only call at the catalog check before admitting a BEGIN. A stale owner
-/// cannot accept that route. GroupLeaderUnavailable carries the existing local
-/// and RPC proof that no proposal was sent. Never classify an apply failure,
-/// PREPARE or RESOLVE this way, even if it reports the same topology error.
+/// Only a catalog check before dispatch can certify that a fresh BEGIN
+/// created no state. An expired routing snapshot and a stale route both
+/// leave the coordinator free to try another voter within its budget.
+/// A later phase or a failed delivery cannot supply that evidence.
 pub fn catalogAdmissionFailure(is_begin: bool, err: anyerror) anyerror {
-    if (is_begin and err == error.TopologyChanged) return error.GroupLeaderUnavailable;
-    return err;
+    if (!is_begin) return err;
+    return switch (err) {
+        error.TopologyChanged, error.CatalogRoutingSnapshotTimeout => error.GroupLeaderUnavailable,
+        else => err,
+    };
 }
 
 /// The data owner samples the prefix before checking the catalog again.
 /// This is still pre-dispatch. Once proposal starts the same errors cannot
 /// certify that a fresh transaction left no state.
 pub fn validateRaftBegin(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, epoch: u64, budget: RoutingBudget) !void {
-    try budget.checkpoint();
+    budget.checkpoint() catch |err| return catalogAdmissionFailure(true, err);
     if (epoch != fence.topology_epoch) return error.GroupLeaderUnavailable;
     validateRaftDecision(source, table_name, fence, budget) catch |err| return catalogAdmissionFailure(true, err);
 }
@@ -5727,6 +5730,8 @@ fn consumerTests() type {
             try std.testing.expectError(error.TopologyChanged, validateRaftDecision(source, "rows", fence, source.budget(null)));
             try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch, source.budget(null)));
             try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch +% 1, source.budget(null)));
+            try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch, source.budget(0)));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, validateRaftDecision(source, "rows", fence, source.budget(0)));
             try std.testing.expectError(error.GroupLeaderUnavailable, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .begin));
             try std.testing.expectError(error.TopologyChanged, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .ordinary));
             // The kernel owner validates under its writer lease. The changed
