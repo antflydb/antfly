@@ -21724,8 +21724,9 @@ Other changes in this step:
   hit it, base included. A full queue now decodes its oldest batch in the
   caller.
 - **Stacked sequences without the position cache.** When the position
-  cache cannot hold them, shorter stacked sequences now project their own
-  positions instead of failing with `UnsupportedOperation`.
+  cache cannot hold a batch, each layer projects the table over the longest
+  sequence once and the shorter ones read its center rows, as they would
+  from the cache, instead of failing with `UnsupportedOperation`.
 
 Metal, stinkbug (M4 Max, 36 GB):
 
@@ -21842,9 +21843,9 @@ filterbank products on `inference_linalg`'s GEMM.
 Not done:
 
 - A timing of the log-mel change in the served path.
-- With `--max-chunk-seconds 60`, the 60 min clip fails with
-  `UnsupportedOperation` in both arms. Whether the stacked-positions change
-  covers it is not verified.
+- `--max-chunk-seconds 60` on the 60 min clip failed with
+  `UnsupportedOperation` in both timed arms, which predate the
+  stacked-positions change; not timed again since.
 - The model CLI's direct call still cuts at fixed lengths. Cutting at
   pauses as the served path does would bring its word error in line.
 - The remaining encoders, in the order above.
