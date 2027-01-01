@@ -119,10 +119,19 @@ pub fn reclaimUnusedProcessMemory() bool {
     if (comptime is_glibc) {
         return glibc.malloc_trim(0) != 0;
     }
+    if (comptime is_darwin_libc) {
+        // Freed large blocks stay dirty in the default zone's cache (and in
+        // the process footprint) until a pressure event; release them now.
+        return darwin.malloc_zone_pressure_relief(null, 0) != 0;
+    }
     return false;
 }
 
 const is_glibc = builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu();
+const is_darwin_libc = builtin.os.tag.isDarwin() and builtin.link_libc;
+const darwin = if (is_darwin_libc) struct {
+    extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
+} else struct {};
 const glibc = if (is_glibc) struct {
     const M_TRIM_THRESHOLD = -1;
     const M_MMAP_THRESHOLD = -3;

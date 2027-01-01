@@ -786,38 +786,126 @@ pub const HfTokenizer = struct {
     /// Byte-indexed trie used for Unigram Viterbi. A single forward walk from
     /// `word[start]` enumerates every vocab token starting at that position,
     /// avoiding the O(max_token_len) hashmap probe-and-miss inner loop.
+    ///
+    /// The trie is built once from the whole vocabulary into three contiguous
+    /// tables (nodes, edge bytes, edge children), so a 262,144-piece
+    /// vocabulary costs a few large allocations instead of one hash map per
+    /// node. A node's edges are sorted by byte; the root has a direct table.
     const VocabTrie = struct {
-        nodes: std.ArrayListUnmanaged(Node) = .empty,
+        nodes: []Node = &.{},
+        edge_bytes: []u8 = &.{},
+        edge_children: []u32 = &.{},
+        /// Child of the root for each byte; 0 (the root itself) means none.
+        root: [256]u32 = @splat(0),
 
         const Node = struct {
-            children: std.AutoHashMapUnmanaged(u8, u32) = .{},
+            first_edge: u32 = 0,
+            edge_count: u32 = 0,
             token_id: i32 = -1,
         };
 
-        fn init(allocator: std.mem.Allocator) !VocabTrie {
-            var t: VocabTrie = .{};
-            try t.nodes.append(allocator, .{});
-            return t;
+        const Entry = struct {
+            token: []const u8,
+            id: i32,
+            /// Insertion order: of equal spellings the last one inserted wins.
+            order: u32,
+
+            fn lessThan(_: void, a: Entry, b: Entry) bool {
+                return switch (std.mem.order(u8, a.token, b.token)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => a.order < b.order,
+                };
+            }
+        };
+
+        const Range = struct { lo: u32, hi: u32, depth: u32 };
+
+        /// Builds the trie over `entries` (reordered in place). Empty tokens
+        /// are skipped; a repeated spelling keeps the id inserted last.
+        /// Working tables are sized once from the total token length (a node
+        /// and an edge per byte at most), so the allocation count does not
+        /// depend on whether the allocator can grow or shrink in place.
+        fn build(allocator: std.mem.Allocator, entries: []Entry) !VocabTrie {
+            std.mem.sortUnstable(Entry, entries, {}, Entry.lessThan);
+            var bytes_total: usize = 0;
+            for (entries) |entry| bytes_total = std.math.add(usize, bytes_total, entry.token.len) catch return error.OutOfMemory;
+            const capacity = std.math.add(usize, bytes_total, 1) catch return error.OutOfMemory;
+            if (capacity > std.math.maxInt(u32)) return error.OutOfMemory;
+            const nodes = try allocator.alloc(Node, capacity);
+            defer allocator.free(nodes);
+            const ranges = try allocator.alloc(Range, capacity);
+            defer allocator.free(ranges);
+            const edge_bytes = try allocator.alloc(u8, capacity);
+            defer allocator.free(edge_bytes);
+            const edge_children = try allocator.alloc(u32, capacity);
+            defer allocator.free(edge_children);
+            nodes[0] = .{};
+            ranges[0] = .{ .lo = 0, .hi = std.math.cast(u32, entries.len) orelse return error.OutOfMemory, .depth = 0 };
+            var node_count: u32 = 1;
+            var edge_count: u32 = 0;
+            // Breadth first: a node's children are appended together, so its
+            // edges are contiguous and already sorted by byte.
+            var index: u32 = 0;
+            while (index < node_count) : (index += 1) {
+                const range = ranges[index];
+                var lo = range.lo;
+                var token_id: i32 = -1;
+                while (lo < range.hi and entries[lo].token.len == range.depth) : (lo += 1) {
+                    if (range.depth != 0) token_id = entries[lo].id;
+                }
+                const first_edge = edge_count;
+                while (lo < range.hi) {
+                    const byte = entries[lo].token[range.depth];
+                    var hi = lo + 1;
+                    while (hi < range.hi and entries[hi].token[range.depth] == byte) hi += 1;
+                    edge_bytes[edge_count] = byte;
+                    edge_children[edge_count] = node_count;
+                    edge_count += 1;
+                    ranges[node_count] = .{ .lo = lo, .hi = hi, .depth = range.depth + 1 };
+                    node_count += 1;
+                    lo = hi;
+                }
+                nodes[index] = .{ .first_edge = first_edge, .edge_count = edge_count - first_edge, .token_id = token_id };
+            }
+            var trie: VocabTrie = .{};
+            const root = nodes[0];
+            for (edge_bytes[root.first_edge..][0..root.edge_count], edge_children[root.first_edge..][0..root.edge_count]) |byte, next_node| {
+                trie.root[byte] = next_node;
+            }
+            trie.nodes = try allocator.dupe(Node, nodes[0..node_count]);
+            errdefer allocator.free(trie.nodes);
+            trie.edge_bytes = try allocator.dupe(u8, edge_bytes[0..edge_count]);
+            errdefer allocator.free(trie.edge_bytes);
+            trie.edge_children = try allocator.dupe(u32, edge_children[0..edge_count]);
+            return trie;
         }
 
         pub fn deinit(self: *VocabTrie, allocator: std.mem.Allocator) void {
-            for (self.nodes.items) |*n| n.children.deinit(allocator);
-            self.nodes.deinit(allocator);
+            allocator.free(self.nodes);
+            allocator.free(self.edge_bytes);
+            allocator.free(self.edge_children);
+            self.* = .{};
         }
 
-        fn insert(self: *VocabTrie, allocator: std.mem.Allocator, token: []const u8, id: i32) !void {
-            if (token.len == 0) return;
-            var cur: u32 = 0;
-            for (token) |b| {
-                const entry = try self.nodes.items[cur].children.getOrPut(allocator, b);
-                if (!entry.found_existing) {
-                    const new_idx: u32 = @intCast(self.nodes.items.len);
-                    try self.nodes.append(allocator, .{});
-                    entry.value_ptr.* = new_idx;
-                }
-                cur = entry.value_ptr.*;
+        /// Child of `node` along `byte`, if any.
+        inline fn child(self: *const VocabTrie, node: u32, byte: u8) ?u32 {
+            if (node == 0) {
+                const next = self.root[byte];
+                return if (next == 0) null else next;
             }
-            self.nodes.items[cur].token_id = id;
+            const n = self.nodes[node];
+            const bytes = self.edge_bytes[n.first_edge..][0..n.edge_count];
+            for (bytes, 0..) |edge, k| {
+                if (edge == byte) return self.edge_children[n.first_edge + k];
+                if (edge > byte) return null;
+            }
+            return null;
+        }
+
+        /// Vocabulary id ending at `node`, or -1.
+        inline fn tokenId(self: *const VocabTrie, node: u32) i32 {
+            return self.nodes[node].token_id;
         }
     };
 
@@ -1045,7 +1133,6 @@ pub const HfTokenizer = struct {
             self.string_storage = allocator.alloc(u8, options.string_storage_bytes) catch &.{};
         }
         self.added_trie = try AddedTokenTrie.init(allocator);
-        self.unigram_trie = try VocabTrie.init(allocator);
 
         // Detect model type first. Some Hugging Face tokenizer.json files omit
         // `model.type`, so infer from the model payload shape when necessary.
@@ -1117,13 +1204,14 @@ pub const HfTokenizer = struct {
         // longest-match-from-vocab path. We can only decide this after the
         // pre-tokenizer, model, and normalizer fields are all populated.
         if (self.shouldPreferDirectBpePieces()) {
-            var trie = try VocabTrie.init(allocator);
-            errdefer trie.deinit(allocator);
+            const entries = try allocator.alloc(VocabTrie.Entry, self.vocab.count());
+            defer allocator.free(entries);
             var it = self.vocab.iterator();
-            while (it.next()) |entry| {
-                try trie.insert(allocator, entry.key_ptr.*, entry.value_ptr.*);
+            var order: u32 = 0;
+            while (it.next()) |entry| : (order += 1) {
+                entries[order] = .{ .token = entry.key_ptr.*, .id = entry.value_ptr.*, .order = order };
             }
-            self.bpe_direct_trie = trie;
+            self.bpe_direct_trie = try VocabTrie.build(allocator, entries);
         }
 
         return self;
@@ -1460,7 +1548,15 @@ pub const HfTokenizer = struct {
             });
             try self.vocab.put(self.allocator, token, id);
             try self.id_to_token.put(self.allocator, id, token);
-            try self.unigram_trie.insert(self.allocator, token, id);
+        }
+        {
+            const entries = try self.allocator.alloc(VocabTrie.Entry, self.unigram_vocab.items.len);
+            defer self.allocator.free(entries);
+            for (self.unigram_vocab.items, entries, 0..) |piece, *entry, order| {
+                entry.* = .{ .token = piece.token, .id = piece.id, .order = @intCast(order) };
+            }
+            self.unigram_trie.deinit(self.allocator);
+            self.unigram_trie = try VocabTrie.build(self.allocator, entries);
         }
 
         // Set unk special token
@@ -7340,7 +7436,6 @@ pub const HfTokenizer = struct {
             t
         else
             return self.bpeEncodeByDirectPiecesFallback(allocator, word, ids);
-        const trie_nodes = trie.nodes.items;
 
         var start: usize = 0;
         while (start < word.len) {
@@ -7351,9 +7446,8 @@ pub const HfTokenizer = struct {
             var best_end: usize = start;
             var i = start;
             while (i < word.len) : (i += 1) {
-                const child = trie_nodes[node_idx].children.get(word[i]) orelse break;
-                node_idx = child;
-                const tok_id = trie_nodes[node_idx].token_id;
+                node_idx = trie.child(node_idx, word[i]) orelse break;
+                const tok_id = trie.tokenId(node_idx);
                 if (tok_id >= 0) {
                     best_id = tok_id;
                     best_end = i + 1;
@@ -7660,8 +7754,8 @@ pub const HfTokenizer = struct {
             const limit = @min(word.len - start, 128);
             var len: usize = 0;
             while (len < limit) : (len += 1) {
-                node_index = self.unigram_trie.nodes.items[node_index].children.get(word[start + len]) orelse break;
-                const id = self.unigram_trie.nodes.items[node_index].token_id;
+                node_index = self.unigram_trie.child(node_index, word[start + len]) orelse break;
+                const id = self.unigram_trie.tokenId(node_index);
                 if (id < 0) continue;
                 const score = self.unigram_vocab.items[@intCast(id)].legacy_score;
                 const end = start + len + 1;
@@ -7719,8 +7813,8 @@ pub const HfTokenizer = struct {
             var node_index: u32 = 0;
             var position = start;
             while (position < word.len) : (position += 1) {
-                node_index = self.unigram_trie.nodes.items[node_index].children.get(word[position]) orelse break;
-                const id = self.unigram_trie.nodes.items[node_index].token_id;
+                node_index = self.unigram_trie.child(node_index, word[position]) orelse break;
+                const id = self.unigram_trie.tokenId(node_index);
                 if (id < 0) continue;
                 const end = position + 1;
                 const score = nodes[start].score + self.unigram_vocab.items[@intCast(id)].score;
@@ -13229,4 +13323,40 @@ test "WordPiece identity profiles preserve added-token phases across encoding pa
         try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, &offsets.offsets.items[0]);
         try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, &offsets.offsets.items[1]);
     }
+}
+
+test "vocab trie walks every prefix and keeps the last id of a repeated spelling" {
+    const allocator = std.testing.allocator;
+    var entries = [_]HfTokenizer.VocabTrie.Entry{
+        .{ .token = "ab", .id = 3, .order = 0 },
+        .{ .token = "a", .id = 1, .order = 1 },
+        .{ .token = "", .id = 9, .order = 2 },
+        .{ .token = "abc", .id = 4, .order = 3 },
+        .{ .token = "b", .id = 2, .order = 4 },
+        .{ .token = "ab", .id = 5, .order = 5 },
+        .{ .token = "\xff\x00", .id = 6, .order = 6 },
+    };
+    var trie = try HfTokenizer.VocabTrie.build(allocator, &entries);
+    defer trie.deinit(allocator);
+    const Walk = struct {
+        fn id(t: *const HfTokenizer.VocabTrie, word: []const u8) ?i32 {
+            var node: u32 = 0;
+            for (word) |byte| node = t.child(node, byte) orelse return null;
+            return t.tokenId(node);
+        }
+    };
+    try std.testing.expectEqual(@as(?i32, 1), Walk.id(&trie, "a"));
+    try std.testing.expectEqual(@as(?i32, 5), Walk.id(&trie, "ab"));
+    try std.testing.expectEqual(@as(?i32, 4), Walk.id(&trie, "abc"));
+    try std.testing.expectEqual(@as(?i32, 2), Walk.id(&trie, "b"));
+    try std.testing.expectEqual(@as(?i32, 6), Walk.id(&trie, "\xff\x00"));
+    try std.testing.expectEqual(@as(?i32, -1), Walk.id(&trie, "\xff"));
+    try std.testing.expectEqual(@as(?i32, null), Walk.id(&trie, "c"));
+    try std.testing.expectEqual(@as(?i32, null), Walk.id(&trie, "abd"));
+    // Root, a, ab, abc, b, 0xff, 0xff 0x00.
+    try std.testing.expectEqual(@as(usize, 7), trie.nodes.len);
+
+    var empty: HfTokenizer.VocabTrie = .{};
+    try std.testing.expectEqual(@as(?u32, null), empty.child(0, 'a'));
+    empty.deinit(allocator);
 }
