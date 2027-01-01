@@ -3876,3 +3876,82 @@ matched their respective archived ordered digests. The fixture exercises
 filtering and projections at effort 0.50. It cannot establish post-ingestion
 HTTP latency, ingestion throughput, independent recall or restart safety.
 Keep the cache allocator opt-in pending those checks.
+
+### Combining cache slabs and compact metadata reads
+
+With `--layout`, the retained observer also groups the slowest 5% of
+each pass and the remaining requests under `by_latency`. It rounds up
+to 21 of 408, breaks ties in arrival order, and omits this split if the
+smaller group would contain fewer than ten requests. Each group's stage
+counts describe the same requests. The reporter checks that both groups
+account for the entire pass. Neither group contains request identifiers.
+
+The following fixed-tree comparison ran on the same 2 GiB configuration
+as the cache experiment above. Each fresh worker used mapped postings,
+hash prefixes, compact vector references and the cache slab allocator.
+The only switch varied was `ANTFLY_EXPERIMENT_COMPACT_METADATA_READS`,
+which changes read planning for cold HBC metadata. The compact reference
+column remained enabled. All 3,264 ordered checks matched.
+
+| Metadata reads in run order | First / repeat p95 ms | First / repeat p99 ms | First / repeat requests above 795 ms | First / repeat device reads |
+|---|---:|---:|---:|---:|
+| Ordinary | 463 / 220 | 3,211 / 1,076 | 9 / 6 | 578,466 / 310,667 |
+| Compact | 454 / 312 | 2,398 / 1,119 | 12 / 6 | 577,476 / 310,320 |
+| Compact | 417 / 332 | 2,088 / 1,258 | 12 / 8 | 577,452 / 310,359 |
+| Ordinary | 405 / 223 | 3,583 / 686 | 9 / 4 | 577,362 / 310,517 |
+
+Compact metadata reads lowered average first-pass p99 by 34%, but saved
+less than 0.1% of reads and raised average repeat p95 by 45%. Traversal
+accounted for 74–77% of reads across the slowest 21 first-pass requests.
+These are two runs per setting. The p99 is the fifth slowest request.
+We kept compact metadata reads off for the HTTP trial.
+
+### Combined settings through fresh ingestion and restart
+
+The v0.3.x Linux ARM64 server at `c8e0b4b7fd` used the following settings
+on a 4-vCPU, 8 GiB VM with 6,000 read IOPS. Both the earlier mapped
+control at `6ab8a77a0f` and this candidate used four-bit cosine HBC,
+effort 0.50 and the frozen scoped workload. Only the first setting
+below was explicit in the earlier control. The candidate ran from a
+read-only tmpfs mount, adding a 248 MiB executable to guest memory.
+The earlier executable was in a container image.
+
+```sh
+ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0
+ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES=1
+ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES=1
+ANTFLY_EXPERIMENT_LSM_CACHE_SLABS=1
+ANTFLY_EXPERIMENT_IO_PRESSURE=1
+ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION=0
+```
+
+| Metric | Earlier mapped control | Combined |
+|---|---:|---:|
+| Replacement rows/s through readiness | 929 | 855 |
+| Rows/s over the final 250,007 acknowledgements | 761 | 977 |
+| Write p95 ms | 202 | 223 |
+| Scheduled reads completed during migration | 8,400 / 8,400 | 9,132 / 9,132 |
+| Concurrent search p95 ms | 293 | 297 |
+| Dense first pass p50 / p95 / p99 ms | 326 / 1,121 / 1,701 | 220 / 1,305 / 1,707 |
+| Dense first pass seconds | 204.2 | 173.3 |
+| Dense first pass read operations | 900,370 | 642,816 |
+| Anonymous MiB after dense pass | 5,127 | 4,766 |
+| Dense recall@20 | 26.21% | 26.82% |
+| Pooled post-restart repeats 2 and 3 p95 ms | 330 | 490 |
+
+Both builds converged and passed ordered recovery checks. In the new
+run, 60 of the 64 first-pass requests above 795 ms came from the
+270-request three-copy cohort. All 37 such observations on repeats
+two and three came from that cohort, but only one request exceeded the
+threshold on both repeats. This association alone cannot identify the
+source of the stalls.
+
+The two independently built trees agreed on 27 of 408 ordered lists.
+Resampling the 90 question groups in 5,000 paired draws gave a 95%
+interval of −4.5% to +28.2% for the first-pass p95 change and −1.27 to
++2.56 percentage points for recall@20. The warm p95 interval spanned
+−60.4% to +333.7%. These intervals describe variation across questions
+within one pair of builds. They cannot separate tree geometry, runtime
+placement and ingestion timing from the allocator and lookup settings.
+Keep the new settings experimental. The observed 8% throughput loss and
+1,305 ms dense p95 both missed the qualification targets.

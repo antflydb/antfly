@@ -548,6 +548,11 @@ def summarize_groups(groups):
     return out
 
 
+def tail_size(n):
+    """Round up to include 21 of 408 requests, even when times tie."""
+    return (n + 19) // 20
+
+
 def location_profile(rows, copies):
     """Separate early faults from sustained work without emitting request traces."""
     result = {"layout": layout_totals(rows, copies)}
@@ -555,6 +560,14 @@ def location_profile(rows, copies):
     if cut >= 10:
         result["by_position"] = summarize_groups(
             {"first_quarter": rows[:cut], "remainder": rows[cut:]}
+        )
+    tail = tail_size(len(rows))
+    if tail >= 10:
+        # A stable sort breaks ties by arrival order. Keep the original
+        # order for the other cohorts and the ordered-result check.
+        ranked = sorted(rows, key=lambda r: r["elapsed_ns"], reverse=True)
+        result["by_latency"] = summarize_groups(
+            {"slowest": ranked[:tail], "remainder": ranked[tail:]}
         )
     return result
 

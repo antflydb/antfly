@@ -26,6 +26,7 @@ from passage_retained_pressure import (
     posting_profile,
     stage_layout,
     stage_totals,
+    tail_size,
     validate_admission,
     validate_backing,
     validate_memory,
@@ -86,10 +87,20 @@ def posting_counts(pass_data):
 
 
 def verified_layout(sample, *, by_position=False):
-    groups = sample.get("by_position" if by_position else "layout")
+    if by_position:
+        return verified_partition(sample, "by_position", "first_quarter", "remainder")
+    return verified_partition(sample, "layout", "pair", "triple")
+
+
+def verified_latency(sample):
+    return verified_partition(sample, "by_latency", "slowest", "remainder")
+
+
+def verified_partition(sample, field, left, right):
+    groups = sample.get(field)
     if groups is None:
         return None
-    names = {"first_quarter", "remainder"} if by_position else {"pair", "triple"}
+    names = {left, right}
     if not isinstance(groups, dict) or groups.keys() != names:
         raise ValueError("incomplete posting layout")
     summed = {
@@ -138,8 +149,20 @@ def verified_layout(sample, *, by_position=False):
         sum(g["requests"] for g in groups.values()) != sample["requests"]
         or summed != sample["stage_io"]
         or (
-            by_position
+            field == "by_position"
             and groups["first_quarter"]["requests"] != sample["requests"] // 4
+        )
+        or (
+            field == "by_latency"
+            and (
+                groups["slowest"]["requests"] != tail_size(sample["requests"])
+                or groups["slowest"]["p95_ns"] < groups["remainder"]["p95_ns"]
+                or (
+                    groups["remainder"]["over_795_ms"]
+                    and groups["slowest"]["over_795_ms"]
+                    != groups["slowest"]["requests"]
+                )
+            )
         )
     ):
         raise ValueError("inconsistent layout totals")
@@ -299,6 +322,7 @@ def summarize_probe(probe):
                 },
                 layout=verified_layout(p),
                 by_position=verified_layout(p, by_position=True),
+                by_latency=verified_latency(p),
                 stage_io=stage_totals([p]),
                 lookup_stats=lookup_totals([p]),
                 posting_requests=posting_counts(p),
@@ -433,6 +457,8 @@ def comparison(probes):
         != 1
     ):
         raise ValueError("inconsistent position sampling")
+    if len({p.get("by_latency") is not None for x in probes for p in x["passes"]}) != 1:
+        raise ValueError("inconsistent latency sampling")
     if (
         len({p.get("lookup_stats") is not None for x in probes for p in x["passes"]})
         != 1
