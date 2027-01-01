@@ -28838,3 +28838,132 @@ passed except four, none in code this round touched:
 - "native model cache retirement and foreign dequant payload unwind every
   allocation failure": the Q4_K prepared-panel case on ARM, where Q4_K builds
   no prepared copies.
+
+## Native CPU kernels, round 10, 2027-01-01
+
+stinkbug M4 Max CPU (`-Dmetal=false`), ReleaseFast pruned dev CLI
+(`-Ddev-architectures=gpt`). Base is plan-2106 9c9f5930b0. Base and head ran
+interleaved, each model and prompt in one hold of the host's GPU lock and the
+timing slot, second of two passes; llama.cpp 1.2.0 is `llama-server -ngl 0
+--device none -t 10` in the same session (raw prompts: 15 tokens for Qwen3,
+17 for E2B). Every number of ours is a planned route. `gpt generate --repeat`
+loads the model again for every pass, so a layout prepared at first use is
+prepared again inside every pass's prefill.
+
+### LightOnOCR-3 prefill: the chunk's convolution ran on one core
+
+Round 9 put LightOnOCR-3's 6-13% prefill gap on the BF16 attention schedule.
+That schedule does not exist on macOS: `bf16_gemm.compiled` is Linux-only, so
+stinkbug never ran it, before or after round 8. Plan statistics at ~1k
+tokens (base) gave `gatedDeltaStep` 685 ms, `linearNoBias` 573, pairs 244 and
+`cacheAttention` 40 ms. Inside `gatedDeltaStep` the host form ran the causal
+depthwise convolution (1,080 x 6,144 outputs a layer) and the gated RMS norm
+on one core; the recurrence itself already split value heads over the pool.
+Both now split rows over the kernel pool (`DepthwiseConvRows`,
+`qwen35RmsNormGatedHost`); each element keeps its operation order and SiLU runs
+on whole rows whose starts are multiples of its vector width, so the bits are
+the serial loop's. Token ids are identical in every row below.
+
+| LightOnOCR-3 0.8B BF16 | round 7 (76664c16da) | base | head | decode tok/s base / head |
+|---|---|---|---|---|
+| short (28) | 340 ms | 377-378 ms | 376-380 ms | 70-74 / 69-70 |
+| ~1k | 1,499 ms | 1,580-1,589 ms | 1,171-1,177 ms | 70 / 69-70 |
+| ~3k | 3,485-3,499 ms | 3,590-3,635 ms | 2,591-2,601 ms | 66 / 67-69 |
+
+(Round 7's column and the first base run are one session (l1); base and head
+are the f1 session; round 7's decode is its eager 4.7 tok/s. The head column
+is 25dd593c0d's build, which also carried the held repack; LightOnOCR-3 is
+BF16 and does not reach it.) The short prompt is unchanged: its chunk is below
+the split's 32-row floor and its time is in the BF16 projections.
+
+The BF16 schedule itself (Linux ARM with BF16) now runs on fixed tiles, as
+asked: query tiles of 8 rows at absolute positions and every key from position
+0 (`attention_bf16.causalGrouped256Rows`), for every prompt chunk of two rows
+or more of a width-256, four-heads-per-KV-head layer without a window
+(`tryBf16CausalPagedPrefill`). A row's tile, key extent, softmax length and
+value sum are functions of its position alone, so a cold prompt and its warm
+suffix give the same bits. Tests: "BF16 causal grouped attention gives a row
+the same bits whichever chunk computes it" (linalg; cuts off the tile grid,
+two-row chunks) and "Native BF16 paged prefill gives a prompt row the same bits
+whichever chunk computes it" (300 rows, F16 KV, the round 8 cuts). Both skip on
+macOS. It was not timed on Linux.
+
+### Q4_0 layer matrices repacked into SMMLA column pairs (held)
+
+On branch `plan-2106-native10-repack` (305d90fce2), not in this head. ARM Q4_0
+`blk.*` matrices are repacked at first use into column pairs whose
+quant bytes are interleaved in eight-byte chunks (`pair_interleaved`,
+`Q4_0Pairs`): one 16-byte load holds two SMMLA weight operands (low and high
+nibbles), row pairs read activations quantized straight into SMMLA row-pair
+order, and the one-row form folds two pairs' float steps into one vector.
+Every element keeps `Q4_0Raw`'s expression, so outputs are bit-identical at
+every row count (test "Q4_0 pair-interleaved matrices give the GGUF-block
+program's bits at every row count", and the storage-route test). Embedding
+tables (gathered rows, including a tied head) keep their GGUF blocks. The
+repack replaces the mapped blocks in the budget; the mapped pages are advised
+away, which on macOS does not lower RSS.
+
+Plan statistics, 15-row prefill, one request: E2B `linearNoBias` 27.8 ms and
+`linearNoBiasPair` 20.0 ms (base) against 18.7 and 7.8 ms (head).
+
+Gemma 4 E2B Q4_0, base against the repack branch (f2 session; llama.cpp from
+the f1 session an hour earlier on the same host):
+
+| Prompt | Prefill ms base / repack / llama.cpp | Decode tok/s base / repack / llama.cpp | Peak RSS GiB base / repack / llama-server |
+|---|---|---|---|
+| short (15; llama 17) | 59-60 / 96-97 / 20.1 | 98.5-98.8 / 94.3-96.0 / 123.9 | 1.62 / 2.60-2.61 / 4.83 |
+| ~1k | 967-973 / 839-843 / 1,031 | 87.2-87.4 / 84.9-85.3 / 92.7 | 2.10-2.30 / 3.08-3.21 |
+
+Ids are identical. The repack runs inside the first request after each load
+(split over the pool it costs about 37 ms for E2B; single-threaded it was 86
+ms), which is why the short prefill is slower here while its projections are
+45% faster in the plan; the one-row form is 2-4% slower than `Q4_0Raw`'s; and
+the mapped pages stay resident on macOS (+1 GiB, still below llama-server's
+4.83). It is held until the repack moves to load time, the one-row form
+matches, and the mapped pages are released.
+
+K-quants: the held repack (`plan-2106-native7-repack`, pair-interleaved Q4_K/
+Q5_K/Q6_K, both programs) was ported with the one-row form's scaled dots kept
+in lanes. Ids were identical, but the one-row pair form decoded slower
+(Qwen3 0.6B Q4_K_M short 264-282 against 228-237 tok/s, ~1k 147-154 against
+134-138), so it is not kept; K-quants read their GGUF blocks as before.
+
+### Test failures from round 9
+
+- The three `metal_runtime` `FileNotFound` failures were the test binary run
+  outside `zig/pkg/inference`: those tests read `src/backends/metal_kernels.m`
+  from the working directory. From the source directory they pass on macOS.
+  Two others, "A4B exact-shape expert kernels have an umbrella gate and
+  rollback" and "metal Q4_0 pair activation portfolios are exact gated and
+  observable", fail on macOS and on Linux, and on the base binary on Linux
+  (source-text expectations in Metal code; not this area).
+- "native model cache retirement and foreign dequant payload unwind every
+  allocation failure", "prepared q5_k headers preserve quantized linear
+  output", "prepared q5_k packed qkv panel16 mr2 uses packed cache" and the two
+  "native origin ... packed quantized groups validate actual sibling storages"
+  tests failed on ARM on base: they test the prepared K-quant programs, which
+  ARM builds only under `preparedQ4KCopiesForTest()`. They now take it and
+  pass.
+- On Linux with `-Dcpu=native` (glowworm), "Native BF16 decoder prefill uses
+  stored weights and respects strict activation precision" and "Native
+  quantized BF16 prefill agrees with independently rounded GGUF rows" fail on
+  base and head alike (BF16 projection tests, not touched).
+
+### Not done
+
+- Short prompts against llama.cpp are unchanged in this head (same session,
+  f2): Qwen3 0.6B Q4_K_M 27 against 13.1 ms prefill and 276-284 against 327
+  tok/s decode; E2B 59-60 against 20.1 ms and 98.5-98.8 against 123.9 tok/s.
+  At ~1k both are ahead of llama.cpp on prefill (Qwen3 1,165-1,171 against
+  1,341 ms; E2B 967-973 against 1,031) and decode (Qwen3 154-157 against 111;
+  E2B 85-87 against 93 is behind).
+- Q8_0 one-copy layout (task 3): not started. `Q4_0Pairs` would serve Q8_0
+  with its operand decode replaced by loads (68-byte pair blocks), but the
+  Q8_0 programs' float association differs from the pair program's, so ids
+  would change and need a TVD check.
+- The eager native decoder (task 4) is not deleted; the three routes that
+  reach it (contiguous states, declined `plainKvStepServes`, the scheduler's
+  mixed prefill batches) were not moved.
+- Preparation at first use: every prepared layout is built inside the first
+  request after a load (the dev CLI reloads per pass). A load-time
+  preparation pass would take it out of the first request.
