@@ -26,6 +26,16 @@ pub const Label = struct {
     namespace: []const u8 = "public",
     /// Equality predicates defining a logical label over stored fields.
     predicate: []const values.Entry = &.{},
+    /// Names the label this one overlays. A document in this table replaces
+    /// the document with the same key in every statement that reads the named
+    /// label; the overlay label itself cannot appear in a pattern. Overlays
+    /// of one label apply in definition order, first on top.
+    overlay_of: []const u8 = "",
+    /// Property of an overlay document. Boolean true hides the key.
+    tombstone: []const u8 = "",
+    pub fn sameTable(self: Label, other: Label) bool {
+        return std.mem.eql(u8, self.table, other.table) and std.mem.eql(u8, self.database, other.database) and std.mem.eql(u8, self.namespace, other.namespace);
+    }
 };
 pub const IndexIdentity = struct { incarnation: u64, config_hash: u64 };
 pub const Relationship = struct {
@@ -37,7 +47,7 @@ pub const Relationship = struct {
     identity: ?IndexIdentity = null,
 };
 pub const Definition = struct {
-    labels: []const struct { name: []const u8, table: std.json.Value, where: ?std.json.Value = null },
+    labels: []const struct { name: []const u8, table: std.json.Value, where: ?std.json.Value = null, overlay_of: []const u8 = "", tombstone: []const u8 = "" },
     relationships: []const struct { name: []const u8, index: []const u8, source_label: []const u8, target_label: []const u8, stored_type: []const u8 } = &.{},
 };
 
@@ -55,7 +65,7 @@ pub fn parseDefinition(a: std.mem.Allocator, name: []const u8, incarnation: u64,
             .object => try std.json.parseFromValueLeaky(Target, a, label_value.table, .{ .allocate = .alloc_always }),
             else => return error.InvalidGraphDefinition,
         };
-        out.* = .{ .name = label_value.name, .table = target.table, .logical_table = target.table, .database = target.database, .namespace = target.namespace, .predicate = predicate.map };
+        out.* = .{ .name = label_value.name, .table = target.table, .logical_table = target.table, .database = target.database, .namespace = target.namespace, .predicate = predicate.map, .overlay_of = label_value.overlay_of, .tombstone = label_value.tombstone };
     }
     const relationships = try a.alloc(Relationship, wire.relationships.len);
     for (wire.relationships, relationships) |input, *out| out.* = .{ .name = input.name, .index = input.index, .source_label = input.source_label, .target_label = input.target_label, .stored_type = input.stored_type };
@@ -77,7 +87,7 @@ pub const Graph = struct {
         const labels = try a.alloc(Label, self.labels.len);
         for (self.labels, labels) |label_value, *out| {
             out.* = label_value;
-            inline for (.{ "name", "table", "logical_table", "database", "namespace" }) |field| @field(out, field) = try a.dupe(u8, @field(label_value, field));
+            inline for (.{ "name", "table", "logical_table", "database", "namespace", "overlay_of", "tombstone" }) |field| @field(out, field) = try a.dupe(u8, @field(label_value, field));
             out.predicate = (try (values.Value{ .map = label_value.predicate }).clone(a)).map;
         }
         result.labels = labels;
@@ -102,6 +112,17 @@ pub const Graph = struct {
         for (self.labels, 0..) |l, i| {
             if (l.name.len == 0 or l.table.len == 0 or l.database.len == 0 or l.namespace.len == 0) return error.InvalidGraphDefinition;
             for (self.labels[0..i]) |other| if (std.mem.eql(u8, l.name, other.name)) return error.DuplicateGraphLabel;
+            if (l.overlay_of.len == 0) {
+                if (l.tombstone.len != 0) return error.InvalidGraphDefinition;
+                continue;
+            }
+            // Layers are keyed by table: one base label, plain overlays.
+            const base = self.label(l.overlay_of) orelse return error.InvalidGraphDefinition;
+            if (base.overlay_of.len != 0 or l.predicate.len != 0 or !std.mem.eql(u8, base.database, l.database) or !std.mem.eql(u8, base.namespace, l.namespace)) return error.InvalidGraphDefinition;
+            for (self.labels) |other| {
+                if (std.mem.eql(u8, other.name, l.name)) continue;
+                if (other.sameTable(l) or (other.sameTable(base) and !std.mem.eql(u8, other.name, base.name))) return error.InvalidGraphDefinition;
+            }
         }
         for (self.relationships, 0..) |r, i| {
             if (r.name.len == 0 or r.index.len == 0 or r.stored_type.len == 0 or self.label(r.source_label) == null or self.label(r.target_label) == null) return error.InvalidGraphDefinition;
@@ -116,7 +137,36 @@ pub const Graph = struct {
                     std.mem.eql(u8, source.table, previous.table) and std.mem.eql(u8, source.database, previous.database) and std.mem.eql(u8, source.namespace, previous.namespace)) return error.AmbiguousGraphRelationship;
             }
             if (r.identity) |identity| if (identity.incarnation == 0 or identity.config_hash == 0) return error.InvalidGraphDefinition;
+            // Edges live on their source document. Every layer of a source
+            // label must map the same stored edges, or documents in that
+            // layer would silently lose their relationships.
+            const target = self.label(r.target_label).?;
+            if (source.overlay_of.len != 0) {
+                var mapped = false;
+                for (self.relationships) |other| {
+                    if (!std.mem.eql(u8, other.source_label, source.overlay_of) or !std.mem.eql(u8, other.index, r.index) or !std.mem.eql(u8, other.stored_type, r.stored_type)) continue;
+                    mapped = std.mem.eql(u8, other.target_label, r.target_label) or std.mem.eql(u8, other.target_label, target.overlay_of);
+                }
+                if (!mapped) return error.InvalidGraphDefinition;
+            } else {
+                if (target.overlay_of.len != 0) return error.InvalidGraphDefinition;
+                for (self.labels) |layer| if (std.mem.eql(u8, layer.overlay_of, source.name)) {
+                    if (self.layerRelationship(r, layer) == null) return error.InvalidGraphDefinition;
+                };
+            }
         }
+    }
+    /// The mapping of `relationship`'s stored edges in one overlay of its
+    /// source label.
+    pub fn layerRelationship(self: Graph, mapping: Relationship, layer: Label) ?Relationship {
+        for (self.relationships) |r| {
+            if (std.mem.eql(u8, r.source_label, layer.name) and std.mem.eql(u8, r.index, mapping.index) and std.mem.eql(u8, r.stored_type, mapping.stored_type)) return r;
+        }
+        return null;
+    }
+    pub fn layered(self: Graph) bool {
+        for (self.labels) |l| if (l.overlay_of.len != 0) return true;
+        return false;
     }
     pub fn admits(self: Graph, node: *const values.Node, label_name: []const u8, work: *@import("value_work.zig").Work) !bool {
         const l = self.label(label_name) orelse return false;

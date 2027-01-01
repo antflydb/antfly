@@ -23,11 +23,22 @@ class GraphLabelMapping:
         table (CatalogTableTarget | str): A literal default.public table name or an explicitly scoped table target.
             Bindings retain the physical table incarnation through renames.
         where (GraphLabelMappingWhere | Unset): Equality predicates defining this label over stored document properties.
+        overlay_of (str | Unset): Names another label of this graph and makes this label an overlay of it. A document in
+            this
+            label's table replaces the document with the same key wherever a statement reads the named
+            label, and relationships are read from the replacing document. Overlays of one label apply
+            in definition order, the first on top. An overlay label cannot be named in a statement, and
+            each relationship of the overlaid label needs a relationship with the same `index` and
+            `stored_type` whose `source_label` is the overlay. Graphs with overlays are read-only.
+        tombstone (str | Unset): Property of an overlay document. When it is boolean true the document hides its key
+            instead of replacing it. Only valid with `overlay_of`.
     """
 
     name: str
     table: CatalogTableTarget | str
     where: GraphLabelMappingWhere | Unset = UNSET
+    overlay_of: str | Unset = UNSET
+    tombstone: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.catalog_table_target import CatalogTableTarget
@@ -44,6 +55,10 @@ class GraphLabelMapping:
         if not isinstance(self.where, Unset):
             where = self.where.to_dict()
 
+        overlay_of = self.overlay_of
+
+        tombstone = self.tombstone
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -54,6 +69,10 @@ class GraphLabelMapping:
         )
         if where is not UNSET:
             field_dict["where"] = where
+        if overlay_of is not UNSET:
+            field_dict["overlay_of"] = overlay_of
+        if tombstone is not UNSET:
+            field_dict["tombstone"] = tombstone
 
         return field_dict
 
@@ -85,10 +104,16 @@ class GraphLabelMapping:
         else:
             where = GraphLabelMappingWhere.from_dict(_where)
 
+        overlay_of = d.pop("overlay_of", UNSET)
+
+        tombstone = d.pop("tombstone", UNSET)
+
         graph_label_mapping = cls(
             name=name,
             table=table,
             where=where,
+            overlay_of=overlay_of,
+            tombstone=tombstone,
         )
 
         return graph_label_mapping

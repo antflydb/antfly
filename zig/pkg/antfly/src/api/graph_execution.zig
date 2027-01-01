@@ -145,7 +145,13 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
     var tables: std.ArrayList(port.GraphTable) = .empty;
     const resolved = try sql.resolveMany(scratch, selection.targets, if (writes and !compiled.query.explain) .read_write else .read);
     const binding = try selection.bind(scratch, resolved);
-    const graph = binding.graph;
+    // Owners bind every layer of the definition. The statement binds the
+    // view without overlay labels and reads through the layer adapter.
+    const definition = binding.graph;
+    const layered = definition.layered();
+    if (layered and writes) return error.CypherMutationsUnavailable;
+    const graph = if (layered) try cypher.layers.view(scratch, definition) else definition;
+    var layer_view: cypher.layers.Layers = undefined;
     const resolved_record = binding.record;
     var receipt_names: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (resolved, selection.targets) |table, target| {
@@ -169,14 +175,18 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
     const needed = try cypher.dependencies.required(scratch, compiled.query, graph);
     const domains = try readDomains(scratch, graph, compiled.query, request.parameters, context);
     var read_tables: std.ArrayList(port.GraphTable) = .empty;
-    for (tables.items) |table| if (cypher.dependencies.contains(needed, table.name)) {
+    for (tables.items) |table| {
+        // An overlay table is read wherever its base table is, through the
+        // same graph indexes. Key domains describe one table's keys.
+        const read_as = cypher.layers.baseTable(definition, table.name);
+        if (!cypher.dependencies.contains(needed, read_as)) continue;
         var selected = table;
-        selected.indexes = if (writes) null else try cypher.dependencies.indexesForTable(scratch, compiled.query, graph, table.name);
-        if (!writes) if (domains.table(table.name)) |key_domain| {
+        selected.indexes = if (writes) null else try cypher.dependencies.indexesForTable(scratch, compiled.query, graph, read_as);
+        if (!writes and !layered) if (domains.table(table.name)) |key_domain| {
             selected.keys = key_domain.keys;
         };
         try read_tables.append(scratch, selected);
-    };
+    }
     if (!compiled.query.explain and read_tables.items.len != 0) {
         const source = server.table_reads orelse return error.CypherSnapshotRequired;
         var nonce: [32]u8 = undefined;
@@ -191,6 +201,10 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
         channel.read = &read.?;
         client = .{ .channel = channel.rpcChannel(), .incarnation = graph.incarnation, .revision = graph.revision };
         provider = client.backend();
+        if (layered) {
+            layer_view = .{ .base = provider, .graph = definition };
+            provider = layer_view.backend();
+        }
     }
     provider.index_attribution = .{ .ptr = &channel, .snapshot = AuthorityChannel.indexSnapshot };
     var writer: @import("graph_write_execution.zig").Provider = .{ .server = server, .context = context, .identity = identity, .request_id = request.write_request_id, .receipt_names = receipt_names, .graph = graph, .tables = read_tables.items, .release_read = AuthorityChannel.releaseRead, .channel = channel.rpcChannel() };

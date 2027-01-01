@@ -116,7 +116,8 @@ pub fn get(a: A, context: anytype, name: []const u8) !Record {
 }
 pub fn graph(a: A, record: Record) !cypher.catalog.Graph {
     const result = try cypher.catalog.parseDefinition(a, record.name, record.incarnation, record.revision, record.definition_json);
-    if (result.labels.len != record.tables.len or result.relationships.len != record.indexes.len) return error.InvalidGraphDefinition;
+    // Overlay labels are read through the server's layer adapter only.
+    if (result.layered() or result.labels.len != record.tables.len or result.relationships.len != record.indexes.len) return error.InvalidGraphDefinition;
     for (@constCast(result.labels), record.tables) |*label, id| label.table_id = id;
     for (@constCast(result.relationships), record.indexes) |*mapping, identity| mapping.identity = identity;
     return result;

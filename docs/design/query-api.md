@@ -469,6 +469,16 @@ In Cypher, a graph definition maps a relationship onto the index:
 carry the artifact's public payload as properties, so a label can select them with a
 `where` on payload fields (`{"unit_type": "page"}`).
 
+A label can read through an overlay table, for a branch or draft that differs from a
+large table in a few documents. Give the overlay its own label with
+`"overlay_of": "<label>"`, and for each relationship of that label add one with the
+same `index` and `stored_type` whose `source_label` is the overlay. A document in the
+overlay replaces the document with the same key, with its own relationships; a
+document whose `tombstone` property is true hides the key. Statements name only the
+overlaid label. Such graphs are read-only in Cypher and unavailable to SQL
+`GRAPH_TABLE`. Dropping the graph and the overlay table discards the branch; writing
+the overlay's documents and deletions to the base table merges it.
+
 On several shards a derivation lives with its source document: the coordinator routes
 each edge read to the group that owns the source, and distributed Cypher asks every
 owner of the table for artifact nodes and `_hierarchy` adjacency, which only the

@@ -1902,6 +1902,8 @@ pub const Adapter = struct {
         const record = state.find(.graph, 0, definition.name.table) orelse return error.CatalogNotFound;
         const cypher = @import("cypher");
         var graph = try system_catalog.graphForExecution(alloc, record);
+        // GRAPH_TABLE reads label tables directly and has no layer adapter.
+        if (graph.layered()) return error.UnsupportedQueryRequest;
         const logical = try cypher.catalog.parseDefinition(alloc, record.name, graph.incarnation, graph.revision, record.source_json);
         var targets: std.ArrayList(system_catalog.Target) = .empty;
         const positions = try alloc.alloc(usize, logical.labels.len);

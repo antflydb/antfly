@@ -5336,12 +5336,18 @@ pub const GraphLabelMapping = struct {
     table: std.json.Value,
     /// Equality predicates defining this label over stored document properties.
     where: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Names another label of this graph and makes this label an overlay of it. A document in this label's table replaces the document with the same key wherever a statement reads the named label, and relationships are read from the replacing document. Overlays of one label apply in definition order, the first on top. An overlay label cannot be named in a statement, and each relationship of the overlaid label needs a relationship with the same `index` and `stored_type` whose `source_label` is the overlay. Graphs with overlays are read-only.
+    overlay_of: ?[]const u8 = null,
+    /// Property of an overlay document. When it is boolean true the document hides its key instead of replacing it. Only valid with `overlay_of`.
+    tombstone: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "name", "name", false },
         .{ "table", "table", false },
         .{ "where", "where", true },
+        .{ "overlay_of", "overlay_of", true },
+        .{ "tombstone", "tombstone", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {

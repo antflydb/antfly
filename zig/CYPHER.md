@@ -26,18 +26,45 @@ Mixed or rounding-sensitive operands stay residual. Without a usable index,
 execution keeps a budgeted primary scan.
 
 On a document-mode table, an equality between a top-level property and a string
-starts from the table's keyword index instead. A read-only graph statement
-retains the default search index beside its primary snapshot when that index is
-fully built and has replayed every write the snapshot holds, then reads term
-candidates from the retained generation; no full statement cut is opened. The
-keyword representation is used only when every document schema maps the
-property to it. Candidates are loaded at the statement's snapshot and the
-original predicate stays a residual check. Statements that already run on a
-full statement cut, such as those calling `antfly.search`, use that cut's
+starts from the table's keyword index instead. A read-only graph statement pins
+the default search index beside its primary snapshot, under the same statement
+fence, and reads term candidates from that reader; no full statement cut is
+opened. The pair is accepted by the rule ranked statements use for a text cut:
+the index apply lock is free, and the pinned transaction's journal holds no
+search record between the index cursor and its head. Writes to other indexes
+therefore do not count as lag. The reader keeps its own deletion cells, so a
+later delete cannot hide a posting the pinned primary still has. The keyword
+representation is used only when every document schema maps the property to
+it. Candidates are loaded at the statement's snapshot and the original
+predicate stays a residual check. Statements that already run on a full
+statement cut, such as those calling `antfly.search`, use that cut's
 exact-value search. The anchor serves at most 1,023 candidates. A less
-selective value, a property without a keyword mapping, a non-string operand, a
-search index that is still catching up, or an owner-side `count` keeps the
-primary scan.
+selective value, a property without a keyword mapping, a non-string operand or
+an owner-side `count` keeps the primary scan. When the search index had not
+reached the pinned head, a table of more than 10,000 documents answers with the
+retryable not-ready error and a smaller one scans.
+
+A label may be read through overlay tables. `overlay_of` on a label names
+another label of the graph; a document in the overlay's table replaces the
+document with the same key wherever a statement reads the named label, and a
+document whose `tombstone` property is true hides the key. Relationships are
+stored on their source document, so a relationship exists when the winning
+version of its source holds it: each relationship of the overlaid label needs a
+relationship with the same index and stored type whose source label is the
+overlay. Statements bind against the definition without overlay labels, and
+node and relationship identities always carry the overlaid label's table.
+Owners keep the full definition, where every layer is an ordinary table with an
+ordinary mapping; the coordinator merges them (`lib/cypher/layers.zig`). A scan
+pages each layer in turn and drops a lower version by presence of the key
+above it, never by the pushed filter, because the replacing version may no
+longer match. Outgoing edges are read from the layer that holds the source;
+incoming edges are read from every layer and dropped when a higher layer holds
+their source. Graphs with overlays are read-only in Cypher and are rejected by
+SQL `GRAPH_TABLE` and embedded Lite. Ordered scans, counts, pair seeks,
+batched expansion and `antfly.search` have no layered form yet and use the
+general paths. A row policy that hides an overlay document exposes the version
+below it, so overlay tables should carry the same policy as the table they
+overlay.
 
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees

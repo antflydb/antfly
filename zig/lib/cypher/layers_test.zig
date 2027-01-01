@@ -1,0 +1,186 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const root = @import("root.zig");
+const b = root.backend;
+const v = root.value;
+const A = std.mem.Allocator;
+
+const definition =
+    \\{"labels":[
+    \\  {"name":"Node","table":"base"},
+    \\  {"name":"NodeBranch","table":"branch","overlay_of":"Node","tombstone":"deleted"}],
+    \\ "relationships":[
+    \\  {"name":"CALLS","index":"g","source_label":"Node","target_label":"Node","stored_type":"calls"},
+    \\  {"name":"CALLS_BRANCH","index":"g","source_label":"NodeBranch","target_label":"Node","stored_type":"calls"}]}
+;
+
+/// Two physical tables behind one owner interface. Pages hold two items so
+/// every statement crosses native page and layer boundaries.
+const Fixture = struct {
+    const Edge = struct { table: []const u8, source: []const u8, target: []const u8 };
+    graph: root.catalog.Graph,
+    nodes: []const v.Node,
+    edges: []const Edge,
+    filtered_scans: usize = 0,
+
+    fn cast(ptr: *anyopaque) *Fixture {
+        return @ptrCast(@alignCast(ptr));
+    }
+    fn bind(ptr: *anyopaque, _: A, graph: root.catalog.Graph) !void {
+        // Owners must see every layer, not the statement's view.
+        if (graph.labels.len != cast(ptr).graph.labels.len) return error.CatalogGenerationChanged;
+    }
+    fn checkpoint(_: *anyopaque) !void {}
+    fn offset(after: ?[]const u8) !usize {
+        return if (after) |text| try std.fmt.parseInt(usize, text, 10) else 0;
+    }
+    fn page(comptime T: type, a: A, all: []const T, after: ?[]const u8) !b.Page(T) {
+        const start = try offset(after);
+        const end = @min(all.len, start + 2);
+        return .{ .items = all[start..end], .next = if (end < all.len) try std.fmt.allocPrint(a, "{d}", .{end}) else null };
+    }
+    fn scan(ptr: *anyopaque, a: A, table: []const u8, after: ?[]const u8, _: usize) !b.Page(*const v.Node) {
+        return scanWhere(ptr, a, table, &.{}, after, 0);
+    }
+    fn scanWhere(ptr: *anyopaque, a: A, table: []const u8, filters: []const b.PropertyFilter, after: ?[]const u8, _: usize) !b.Page(*const v.Node) {
+        const self = cast(ptr);
+        if (filters.len != 0) self.filtered_scans += 1;
+        var out: std.ArrayList(*const v.Node) = .empty;
+        next: for (self.nodes) |*node| {
+            if (!std.mem.eql(u8, node.identity.table, table)) continue;
+            for (filters) |filter| {
+                const value = (v.Value{ .node = node }).property(filter.property);
+                if (filter.op != .eq or filter.value != .string or value != .string or !std.mem.eql(u8, value.string, filter.value.string)) continue :next;
+            }
+            try out.append(a, node);
+        }
+        return page(*const v.Node, a, try out.toOwnedSlice(a), after);
+    }
+    fn get(ptr: *anyopaque, _: A, identity: v.Identity) !?*const v.Node {
+        for (cast(ptr).nodes) |*node| if (node.identity.eql(identity)) return node;
+        return null;
+    }
+    fn expand(ptr: *anyopaque, a: A, mapping: root.catalog.Relationship, identity: v.Identity, direction: root.ast.Direction, after: ?[]const u8, _: usize) !b.Page(*const v.Relationship) {
+        const self = cast(ptr);
+        const source_table = self.graph.label(mapping.source_label).?.table;
+        const target_table = self.graph.label(mapping.target_label).?.table;
+        var out: std.ArrayList(*const v.Relationship) = .empty;
+        for (self.edges) |edge| {
+            if (!std.mem.eql(u8, edge.table, source_table)) continue;
+            const outgoing = direction != .in and std.mem.eql(u8, identity.table, source_table) and std.mem.eql(u8, identity.key, edge.source);
+            const incoming = direction != .out and std.mem.eql(u8, identity.table, target_table) and std.mem.eql(u8, identity.key, edge.target);
+            if (!outgoing and !incoming) continue;
+            const relationship = try a.create(v.Relationship);
+            relationship.* = .{ .identity = .{ .table = source_table, .key = try std.fmt.allocPrint(a, "{s}>{s}", .{ edge.source, edge.target }) }, .index = mapping.index, .type = mapping.name, .source = .{ .table = source_table, .key = edge.source }, .target = .{ .table = target_table, .key = edge.target } };
+            try out.append(a, relationship);
+        }
+        return page(*const v.Relationship, a, try out.toOwnedSlice(a), after);
+    }
+    fn backend(self: *Fixture) b.Backend {
+        return .{ .ptr = self, .vtable = &.{ .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .get = get, .expand = expand } };
+    }
+};
+
+fn doc(a: A, table: []const u8, key: []const u8, name: []const u8) !v.Node {
+    return .{ .identity = .{ .table = table, .key = key }, .labels = try a.dupe([]const u8, &.{if (std.mem.eql(u8, table, "base")) "Node" else "NodeBranch"}), .properties = try a.dupe(v.Entry, &.{.{ .name = "name", .value = .{ .string = name } }}) };
+}
+
+fn expectNames(fixture: *Fixture, text: []const u8, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var layers: root.layers.Layers = .{ .base = fixture.backend(), .graph = fixture.graph };
+    var diagnostic: root.compiler.Diagnostic = .{};
+    var compiled = try root.compiler.compile(std.testing.allocator, text, .{}, &diagnostic);
+    defer compiled.deinit();
+    var result = try root.runtime.execute(std.testing.allocator, layers.backend(), try root.layers.view(arena.allocator(), fixture.graph), &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(expected.len, result.rows.len);
+    for (expected, result.rows) |name, row| try std.testing.expectEqualStrings(name, row[0].string);
+}
+
+test "layered label reads the top version of each key and the edges of that version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{
+        .graph = try root.catalog.parseDefinition(a, "code", 1, 1, definition),
+        .nodes = &.{
+            try doc(a, "base", "a", "a"),
+            try doc(a, "base", "b", "b"),
+            try doc(a, "base", "c", "c"),
+            try doc(a, "base", "d", "d"),
+            try doc(a, "base", "f", "f"),
+            // The branch renames a and drops its call to b, deletes d, adds e.
+            try doc(a, "branch", "a", "a2"),
+            .{ .identity = .{ .table = "branch", .key = "d" }, .labels = &.{"NodeBranch"}, .properties = &.{.{ .name = "deleted", .value = .{ .boolean = true } }} },
+            try doc(a, "branch", "e", "e"),
+        },
+        .edges = &.{
+            .{ .table = "base", .source = "a", .target = "b" },
+            .{ .table = "base", .source = "a", .target = "c" },
+            .{ .table = "base", .source = "c", .target = "b" },
+            .{ .table = "base", .source = "d", .target = "b" },
+            .{ .table = "base", .source = "f", .target = "b" },
+            .{ .table = "base", .source = "f", .target = "d" },
+            .{ .table = "base", .source = "b", .target = "b" },
+            .{ .table = "branch", .source = "a", .target = "c" },
+            .{ .table = "branch", .source = "e", .target = "b" },
+        },
+    };
+    const view = try root.layers.view(a, fixture.graph);
+    try std.testing.expectEqual(@as(usize, 1), view.labels.len);
+    try std.testing.expectEqual(@as(usize, 1), view.relationships.len);
+    try std.testing.expectEqualStrings("base", root.layers.baseTable(fixture.graph, "branch"));
+    try std.testing.expectEqual(@as(usize, 1), (try root.layers.overlayTables(a, fixture.graph, "base")).len);
+
+    try expectNames(&fixture, "MATCH (n:Node) RETURN n.name ORDER BY n.name", &.{ "a2", "b", "c", "e", "f" });
+    // The base version of a still matches the filter; the branch replaced it.
+    try expectNames(&fixture, "MATCH (n:Node {name:'a'}) RETURN n.name", &.{});
+    try expectNames(&fixture, "MATCH (n:Node {name:'a2'}) RETURN n.name", &.{"a2"});
+    try expectNames(&fixture, "MATCH (n:Node {name:'d'}) RETURN n.name", &.{});
+    try std.testing.expect(fixture.filtered_scans != 0);
+    // a's edges come from its branch version, d's are gone with d.
+    try expectNames(&fixture, "MATCH (x:Node)-[:CALLS]->(y:Node {name:'b'}) RETURN x.name ORDER BY x.name", &.{ "b", "c", "e", "f" });
+    try expectNames(&fixture, "MATCH (x:Node {name:'a2'})-[:CALLS]->(y:Node) RETURN y.name", &.{"c"});
+    // An edge to a deleted target has no endpoint.
+    try expectNames(&fixture, "MATCH (x:Node {name:'f'})-[:CALLS]->(y:Node) RETURN y.name", &.{"b"});
+    try expectNames(&fixture, "MATCH (x:Node {name:'c'})-[:CALLS]-(y:Node) RETURN y.name ORDER BY y.name", &.{ "a2", "b" });
+    try expectNames(&fixture, "MATCH (x:Node {name:'b'})-[:CALLS]-(y:Node) RETURN y.name ORDER BY y.name", &.{ "b", "c", "e", "f" });
+    try expectNames(&fixture, "MATCH (x:Node {name:'e'})-[:CALLS*1..2]->(y:Node) RETURN DISTINCT y.name", &.{"b"});
+    try expectNames(&fixture, "MATCH (x:Node)-[r:CALLS]->(y:Node {name:'c'}) RETURN type(r)", &.{"CALLS"});
+    // Overlay labels and mappings are not part of the statement's graph.
+    try std.testing.expectError(error.UnknownGraphLabel, expectNames(&fixture, "MATCH (n:NodeBranch) RETURN n.name", &.{}));
+}
+
+test "overlay definitions must map every stored relationship of the label they overlay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = root.catalog.parseDefinition;
+    const labels = "{\"labels\":[{\"name\":\"Node\",\"table\":\"base\"},{\"name\":\"NodeBranch\",\"table\":\"branch\",\"overlay_of\":\"Node\"}";
+    const base = "{\"name\":\"CALLS\",\"index\":\"g\",\"source_label\":\"Node\",\"target_label\":\"Node\",\"stored_type\":\"calls\"}";
+    try std.testing.expect((try parse(a, "g", 1, 1, labels ++ "]}")).layered());
+    // The overlay has no mapping for the base label's edges.
+    try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, labels ++ "],\"relationships\":[" ++ base ++ "]}"));
+    // An overlay mapping without a base counterpart.
+    try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, labels ++ "],\"relationships\":[{\"name\":\"X\",\"index\":\"g\",\"source_label\":\"NodeBranch\",\"target_label\":\"Node\",\"stored_type\":\"calls\"}]}"));
+    try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, "{\"labels\":[{\"name\":\"Node\",\"table\":\"base\"},{\"name\":\"A\",\"table\":\"x\",\"overlay_of\":\"Missing\"}]}"));
+    try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, "{\"labels\":[{\"name\":\"Node\",\"table\":\"base\",\"tombstone\":\"deleted\"}]}"));
+    // Overlays do not stack on overlays, and a layer's table has one label.
+    try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, labels ++ ",{\"name\":\"B\",\"table\":\"y\",\"overlay_of\":\"NodeBranch\"}]}"));
+    try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, labels ++ ",{\"name\":\"Other\",\"table\":\"base\"}]}"));
+}

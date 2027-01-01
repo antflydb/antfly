@@ -12478,6 +12478,20 @@ components:
           type: object
           additionalProperties: true
           description: Equality predicates defining this label over stored document properties.
+        overlay_of:
+          type: string
+          minLength: 1
+          description: |
+            Names another label of this graph and makes this label an overlay of it. A document in this
+            label's table replaces the document with the same key wherever a statement reads the named
+            label, and relationships are read from the replacing document. Overlays of one label apply
+            in definition order, the first on top. An overlay label cannot be named in a statement, and
+            each relationship of the overlaid label needs a relationship with the same `index` and
+            `stored_type` whose `source_label` is the overlay. Graphs with overlays are read-only.
+        tombstone:
+          type: string
+          minLength: 1
+          description: Property of an overlay document. When it is boolean true the document hides its key instead of replacing it. Only valid with `overlay_of`.
     GraphRelationshipMapping:
       type: object
       additionalProperties: false
