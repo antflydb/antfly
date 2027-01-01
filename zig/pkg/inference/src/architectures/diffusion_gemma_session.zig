@@ -493,8 +493,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             }
             self.planned = try planned_forward.Planned.create(a, self.device.computeBackend(), &self.weights);
             errdefer self.planned.destroy();
-            if (self.projector) |projector| try self.planned.attachProjector(projector);
-            std.log.info("diffusion text forward: planned, tower {s}", .{if (self.planned.hasTower()) "planned" else "source"});
+            std.log.info("diffusion text forward: planned", .{});
             return self.asSession();
         }
 
@@ -550,11 +549,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             defer _ = enterMemorySite(previous_site);
             var temporaries: MediaTemporaries = if (comptime backend_kind == .cuda) .widen(&self.device, has_media) else .{};
             errdefer if (comptime backend_kind == .cuda) temporaries.restore(&self.device);
-            const planned_tower = self.planned.hasTower();
             var images = if (prepared.images.items.len == 0)
                 null
-            else if (planned_tower)
-                try self.planned.projectImages(a, prepared.images.items, .torchvision_bicubic)
             else
                 try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic);
             defer if (images) |*rows| rows.deinit();

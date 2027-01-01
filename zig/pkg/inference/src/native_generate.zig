@@ -8409,7 +8409,6 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                 if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
                     _ = arithmetic.setResidentText(true);
                     compute.pinned_bf16_file_upload = true;
-                    if (media_inputs.projector) |projector| projector.diffusion_source = true;
                     std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
                 } else |err| std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
             }

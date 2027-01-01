@@ -729,7 +729,7 @@ pub const PortableVideoFrames = struct {
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, frames: usize) !PortableVideoFrames {
         var result = try initMetadata(cb, allocator, &projector.gguf.parsed, frames);
         result.weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
-        if ((cb.kind() == .cuda and projector.diffusion_source) or result.weights.?.metalDiffusionSource()) result.resample = .torchvision_bicubic;
+        if ((cb.kind() == .cuda and projector.diffusion_checkpoint) or result.weights.?.metalDiffusionSource()) result.resample = .torchvision_bicubic;
         return result;
     }
 
@@ -1061,7 +1061,6 @@ pub const ProjectorStore = struct {
     pub fn openDiffusion(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const self = try open(allocator, path);
         self.diffusion_checkpoint = true;
-        self.diffusion_source = @import("diffusion_gemma_arithmetic.zig").cudaEnabled();
         return self;
     }
 

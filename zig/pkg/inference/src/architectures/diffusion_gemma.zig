@@ -946,7 +946,7 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
     const baseline = baseline: {
         const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
         defer store.close();
-        try std.testing.expect(store.diffusion_source);
+        store.diffusion_source = true;
         break :baseline try projectSourceVision(cb, allocator, store);
     };
     defer baseline.deinit(allocator);
@@ -955,6 +955,7 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
     const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
     defer store.close();
     defer store.releaseResidentWeights(cb);
+    store.diffusion_source = true;
     store.cuda_resident_bf16_vision = true;
     for ([_][]const u8{ "resident BF16 weights, first request", "resident BF16 weights, second request" }, 0..) |name, request| {
         const uploads = compute.stats.device_alloc_calls;
@@ -964,6 +965,50 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         std.debug.print("DiffusionGemma source vision {s}: {d} resident tensors, {d} MiB, {d} device allocations\n", .{ name, store.resident_weights.count(), store.resident_bytes >> 20, compute.stats.device_alloc_calls - uploads });
         if (request == 0) try std.testing.expect(store.resident_bytes > 1 << 30);
     }
+}
+
+test "DiffusionGemma CUDA shared planned tower against the source tower" {
+    try built_architectures.skipUnless(.diffusion_gemma);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    try checkOnDevice(projector, compareSharedTower);
+}
+
+/// The source tower (resident BF16 weights) and the shared planned tower on
+/// the committed invoice and clip: their distance to each other and to the
+/// checkpoint reference, and the time of a warm image and clip projection.
+fn compareSharedTower(cb: *const ops.ComputeBackend, projector: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const vision = @import("gemma4_projector.zig");
+    const previous = arithmetic.setResidentText(true);
+    defer _ = arithmetic.setResidentText(previous);
+    const passes = 5;
+    var arms: [2]SourceVisionRows = undefined;
+    var made: usize = 0;
+    defer for (arms[0..made]) |rows| rows.deinit(allocator);
+    for ([_]bool{ true, false }, 0..) |source, arm| {
+        const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+        defer store.close();
+        defer store.releaseResidentWeights(cb);
+        store.diffusion_source = source;
+        store.cuda_resident_bf16_vision = source;
+        var pass: usize = 0;
+        while (pass < passes) : (pass += 1) {
+            try cb.synchronize();
+            const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            var image = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{@embedFile("../models/testdata/lightonocr3/invoice.png")}, .torchvision_bicubic);
+            try cb.synchronize();
+            const image_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started;
+            image.deinit();
+            std.debug.print("DiffusionGemma tower {s} pass {d}: invoice {d} ms\n", .{ if (source) "source" else "shared", pass, @divTrunc(image_ns, std.time.ns_per_ms) });
+        }
+        arms[arm] = try projectSourceVision(cb, allocator, store);
+        made += 1;
+    }
+    _ = reportSourceVision("source tower", arms[0], arms[0]);
+    _ = reportSourceVision("shared planned tower against the source tower", arms[1], arms[0]);
 }
 
 test "DiffusionGemma finds each image span after its start marker" {
