@@ -4916,10 +4916,10 @@ components:
         model:
           type: string
           maxLength: 256
-          description: Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+          description: Provider model ID. An Antfly registry model accepts an optional inline @ pin.
         revision:
           type: string
-          description: Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision.
+          description: Optional registry or hosted caption deployment revision. Omit when the ID includes a version.
         reprocess:
           $ref: "#/components/schemas/ModelReprocessOptions"
     ModelReprocessOptions:

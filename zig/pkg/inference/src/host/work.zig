@@ -1057,6 +1057,9 @@ pub const InferenceCapabilities = struct {
     /// The HTTP embed executor enforces model_revision and acknowledges it
     /// for JSON and numeric results. Catalog identity alone is not this promise.
     model_revision_pinning: bool = false,
+    /// Local cache segregation only. A catalog without execution fencing
+    /// can report a change but cannot certify which weights ran.
+    observed_model_revision: ?[32]u8 = null,
     dense_output: ?DenseEmbeddingOutput = null,
     task: Task,
     input_modalities: Modalities,

@@ -10688,9 +10688,9 @@ export interface components {
             role?: "reader" | "recovery" | "detector" | "captioner" | "generator" | "extractor" | "classifier" | "reviewer" | "transcriber";
             /** @description Existing provider for this role. */
             provider: string;
-            /** @description Provider model ID. An Antfly registry model requires a revision or an inline @ pin. */
+            /** @description Provider model ID. An Antfly registry model accepts an optional inline @ pin. */
             model: string;
-            /** @description Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision. */
+            /** @description Optional registry or hosted caption deployment revision. Omit when the ID includes a version. */
             revision?: string;
             reprocess?: components["schemas"]["ModelReprocessOptions"];
         };
@@ -19725,7 +19725,7 @@ export interface components {
              * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
              */
             max_encoded_bytes_per_attachment?: number;
-            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
+            /** @description Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
             max_ocr_recovery_regions?: number;
         };
         /** @description Independent generated visual evidence for PDF pages. Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each artifact independently after creation. */
@@ -19770,22 +19770,22 @@ export interface components {
              * @enum {string}
              */
             caption_format?: "grounding" | "regions" | "page";
-            /** @description Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead. */
+            /** @description Optional external deployment revision. Antfly selectors accept an optional inline revision. */
             caption_revision?: string;
             /** @description Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts. */
             prompt?: string;
             render?: components["schemas"]["DocumentExtractionRenderConfig"];
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
-            /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
+            /** @description Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
-            /** @description Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
+            /** @description Optional Antfly vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
             recovery_generator?: components["schemas"]["AntflyGeneratorConfig"];
             detector?: components["schemas"]["DocumentExtractionReaderConfig"];
             /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
             content_aware?: boolean;
-            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review. */
+            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires an Antfly reader. Disagreements require review. */
             preserve_from?: string;
-            /** @description Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
+            /** @description Frozen PDF producers used only to flag literal disagreements during grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
             compare_with?: string[];
             recovery_render?: components["schemas"]["DocumentExtractionRenderConfig"];
         };

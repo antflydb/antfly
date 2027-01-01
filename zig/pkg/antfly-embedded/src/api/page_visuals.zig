@@ -87,9 +87,13 @@ pub fn attach(a: Allocator, literal: *V, visual: V, artifact: []const u8) !void 
         const regions = try field(r, "text_regions");
         if (regions != .array or regions.array.items.len == 0 or regions.array.items.len > 8 or (page and regions.array.items.len != 1)) return invalid;
         const model = try string(r, "reader_model");
-        const revision = try string(r, "reader_revision");
-        if (model.len == 0 or (revision.len != 40 and revision.len != 64)) return invalid;
-        for (revision) |c| if (!std.ascii.isHex(c)) return invalid;
+        if (model.len == 0 or model.len > 512) return invalid;
+        const revision: ?[]const u8 = if (r.object.get("reader_revision")) |value| blk: {
+            if (value == .null) break :blk null;
+            if (value != .string or (value.string.len != 40 and value.string.len != 64)) return invalid;
+            for (value.string) |c| if (!std.ascii.isHex(c)) return invalid;
+            break :blk value.string;
+        } else null;
         var offset: usize = 0;
         for (regions.array.items) |region| {
             const box = try record_reader.parseFromValueLeaky([4]f64, a, try field(region, "bbox"), .{});

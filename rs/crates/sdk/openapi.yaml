@@ -31309,12 +31309,11 @@ components:
         model:
           type: string
           maxLength: 256
-          description: Provider model ID. An Antfly registry model requires a revision or an inline @
-            pin.
+          description: Provider model ID. An Antfly registry model accepts an optional inline @ pin.
         revision:
           type: string
-          description: Registry revision, omitted for a model ID that already includes its version. Hosted
-            visual descriptions require an explicit revision.
+          description: Optional registry or hosted caption deployment revision. Omit when the ID includes
+            a version.
         reprocess:
           $ref: '#/components/schemas/ModelReprocessOptions'
     ModelReprocessOptions:
@@ -46767,7 +46766,7 @@ components:
           type: integer
           minimum: 1
           maximum: 8
-          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
+          description: Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits
             additional reader calls per affected page. Requires visible marks separable by whitespace
             and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
             to disable. Changing this execution limit preserves published generations.
@@ -46873,8 +46872,8 @@ components:
         caption_revision:
           type: string
           pattern: ^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$
-          description: Operator-declared revision of an external vision deployment. Required for external
-            captions. Antfly models use the immutable model reference instead.
+          description: Optional external deployment revision. Antfly selectors accept an optional inline
+            revision.
         prompt:
           type: string
           description: Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple
@@ -46885,14 +46884,14 @@ components:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
         recovery_model:
           type: string
-          description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires
-            a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
+          description: Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires
+            an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
             the primary endpoint and effective request settings. Part of the extraction recipe.
         recovery_generator:
           $ref: '#/components/schemas/AntflyGeneratorConfig'
-          description: Optional revision-pinned vision generator for bounded crop transcription after
-            the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
-            corroborate the source before publication.
+          description: Optional Antfly vision generator for bounded crop transcription after the primary
+            Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate
+            the source before publication.
         detector:
           $ref: '#/components/schemas/DocumentExtractionReaderConfig'
         content_aware:
@@ -46903,11 +46902,11 @@ components:
         preserve_from:
           type: string
           description: Frozen PDF producer to preserve verified literal OCR during a grounded migration.
-            Requires a pinned reader. Disagreements require review.
+            Requires an Antfly reader. Disagreements require review.
         compare_with:
           type: array
-          description: Frozen PDF producers used only to flag literal disagreements during pinned grounded
-            OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+          description: Frozen PDF producers used only to flag literal disagreements during grounded OCR.
+            No text is copied from these producers. Keep the optional preservation producer separate.
           minItems: 1
           maxItems: 4
           uniqueItems: true

@@ -11800,6 +11800,10 @@ pub const Node = struct {
         return self.readImagesDirectWithControl(allocator, model_name, request, .{});
     }
 
+    fn requireReaderPublication(expected: ?[32]u8, selected: ?[32]u8) !void {
+        if (expected != null and !std.meta.eql(expected, selected)) return error.ModelArtifactsChanging;
+    }
+
     pub fn readImagesDirectWithControl(
         self: *Node,
         allocator: std.mem.Allocator,
@@ -11811,6 +11815,7 @@ pub const Node = struct {
         try control.check();
         if (request.task == .detect and (request.audio != null or request.documents.len != 0)) return error.InvalidDocumentSource;
         if (request.audio) |audio| {
+            try requireReaderPublication(control.expected_reader_publication, null);
             if (request.images.len > 0 or request.documents.len > 0) return error.InvalidDocumentSource;
             const raw = try std.json.Stringify.valueAlloc(allocator, api.ReadRequest{ .model = model_name, .audio = audio, .audio_options = request.audio_options, .prompt = request.prompt, .max_tokens = request.max_tokens }, .{ .emit_null_optional_fields = false });
             defer allocator.free(raw);
@@ -11824,6 +11829,7 @@ pub const Node = struct {
         const definition = try self.documentDefinition(allocator, model_name, .read);
         defer if (definition) |bytes| allocator.free(bytes);
         if (request.documents.len > 0 or definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
+            try requireReaderPublication(control.expected_reader_publication, null);
             if (request.task == .detect or (request.documents.len > 0 and request.images.len > 0)) return error.InvalidDocumentSource;
             const Image = struct { url: []const u8 };
             const images = try allocator.alloc(Image, request.images.len);
@@ -11867,6 +11873,8 @@ pub const Node = struct {
 
         control = model_path_selection.bind(control);
         defer self.allocator.free(model_path);
+        try requireReaderPublication(control.expected_reader_publication, model_path_selection.publication);
+        control.expected_reader_publication = null;
         var admission_manifest = try self.readAdmissionManifest(allocator, model_path_selection, control);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
@@ -12152,6 +12160,7 @@ pub const Node = struct {
             const definition = try self.documentDefinition(allocator, model_name, .read);
             defer if (definition) |bytes| allocator.free(bytes);
             if (definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
+                try requireReaderPublication(execution_control.expected_reader_publication, null);
                 if (request.task == .detect) return error.InvalidModelForReading;
                 const result = try self.documentOperationJson(allocator, model_name, execution_control, .read, .{ .images = request });
                 defer allocator.free(result);
@@ -12210,6 +12219,8 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         execution_control = model_path_selection.bind(execution_control);
         defer self.allocator.free(model_path);
+        try requireReaderPublication(execution_control.expected_reader_publication, model_path_selection.publication);
+        execution_control.expected_reader_publication = null;
         try execution_control.check();
 
         // Generator-backed readers execute serially through the same resident
@@ -12490,6 +12501,7 @@ pub const Node = struct {
             model_name,
             request,
             null,
+            null,
             .{},
         );
     }
@@ -12499,6 +12511,7 @@ pub const Node = struct {
         allocator: std.mem.Allocator,
         model_name: []const u8,
         request: readers_api.RasterRequest,
+        expected_reader_publication: ?[32]u8,
         deadline_ns: ?u64,
         cancellation: ExecutorCancellation,
     ) !readers_api.BatchResult {
@@ -12548,6 +12561,7 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         execution_control = model_path_selection.bind(execution_control);
         defer self.allocator.free(model_path);
+        try requireReaderPublication(expected_reader_publication, model_path_selection.publication);
         try execution_control.check();
 
         // Keep renderer-owned raster bytes borrowed while compatible pages
@@ -31212,7 +31226,7 @@ pub const Node = struct {
                     // weights or advertising a pin for mutable aliases.
                     var info = descriptor;
                     if (std.mem.eql(u8, task, "readers") and info == .object and
-                        std.mem.indexOfScalar(u8, selector, '@') != null and !composite_readers.contains(entry.path))
+                        !composite_readers.contains(entry.path))
                     {
                         if (entry.publication) |revision| {
                             info.object = try descriptor.object.clone(ca);
@@ -61890,11 +61904,16 @@ test "model selection reader aliases follow execution scopes and reject cross-sc
     defer catalog.deinit();
     for (selectors) |selector| {
         const info = catalog.value.object.get("readers").?.object.get(selector).?;
-        if (std.mem.indexOfScalar(u8, selector, '@') != null) {
+        {
             const actual = try node.resolveReadModelSelection(io, selector);
             defer a.free(actual.path);
             try std.testing.expectEqualStrings(&std.fmt.bytesToHex(actual.publication.?, .lower), info.object.get("model_revision").?.string);
-        } else try std.testing.expect(!info.object.contains("model_revision"));
+            try Node.requireReaderPublication(actual.publication, actual.publication);
+            try std.testing.expectError(error.ModelArtifactsChanging, Node.requireReaderPublication(actual.publication, null));
+            var other = actual.publication.?;
+            other[0] ^= 1;
+            try std.testing.expectError(error.ModelArtifactsChanging, Node.requireReaderPublication(other, actual.publication));
+        }
         const selected = try node.resolveReadingPath(a, io, selector, true);
         a.free(selected);
     }

@@ -485,10 +485,10 @@ type corpusIndexOptions struct {
 // Loading and staging use the same model references. Only migration may
 // supply comparison artifacts or retain evidence from a previous producer.
 func (o *corpusIndexOptions) bindReaderFlags(f *flag.FlagSet) *string {
-	f.StringVar(&o.RecoveryModel, "recovery-model", "", "Pinned alternate Antfly OCR reader")
-	f.BoolVar(&o.ContentAware, "content-aware", false, "Enable content-aware PDF routing with pinned readers")
-	f.BoolVar(&o.Grounding, "grounding", false, "Separate literal PDF text and descriptions with pinned readers")
-	f.StringVar(&o.DetectorModel, "detector-model", "", "Optional pinned Antfly text detector for PDF routing")
+	f.StringVar(&o.RecoveryModel, "recovery-model", "", "Alternate Antfly OCR reader (optional @revision)")
+	f.BoolVar(&o.ContentAware, "content-aware", false, "Enable content-aware PDF routing with Antfly readers")
+	f.BoolVar(&o.Grounding, "grounding", false, "Separate literal PDF text and descriptions with Antfly readers")
+	f.StringVar(&o.DetectorModel, "detector-model", "", "Optional Antfly text detector for PDF routing")
 	return f.String("reader-config", "", "Primary OCR reader JSON file")
 }
 
@@ -514,11 +514,11 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 		return nil, err
 	}
 	if options.RecoveryModel != "" || options.ContentAware || options.Grounding || options.DetectorModel != "" {
-		if profile.Name != "pdf" || language == "" || !pinnedReader(options.RecoveryModel) {
-			return nil, fmt.Errorf("PDF routing requires the pdf profile, --reader-config and a pinned --recovery-model")
+		if profile.Name != "pdf" || language == "" || !validAntflyModel(options.RecoveryModel) {
+			return nil, fmt.Errorf("PDF routing requires the pdf profile, --reader-config and --recovery-model")
 		}
-		if options.DetectorModel != "" && !pinnedReader(options.DetectorModel) {
-			return nil, fmt.Errorf("--detector-model requires a pinned Antfly detector")
+		if options.DetectorModel != "" && !validAntflyModel(options.DetectorModel) {
+			return nil, fmt.Errorf("--detector-model requires an Antfly detector")
 		}
 	}
 	if profile.Name == "transcription" && language != "" {
@@ -575,8 +575,8 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
 		if options.RecoveryModel != "" {
 			primary, _ := reader["model"].(string)
-			if reader["provider"] != "antfly" || !pinnedReader(primary) {
-				return nil, fmt.Errorf("PDF recovery requires pinned Antfly primary and recovery readers")
+			if reader["provider"] != "antfly" || !validAntflyModel(primary) {
+				return nil, fmt.Errorf("PDF recovery requires Antfly primary and recovery readers")
 			}
 			ocr["recovery_model"] = options.RecoveryModel
 			if options.ContentAware || options.Grounding || options.DetectorModel != "" {
@@ -946,7 +946,7 @@ func corpusLoadCmd(args []string) error {
 		return fmt.Errorf("load accepts only named flags")
 	}
 	if (flagChanged(flags, "recovery-model") && options.RecoveryModel == "") || (flagChanged(flags, "detector-model") && options.DetectorModel == "") {
-		return fmt.Errorf("provide a pinned model for each selected PDF reader or detector")
+		return fmt.Errorf("provide a model for each selected PDF reader or detector")
 	}
 	if *substring && !*create {
 		return fmt.Errorf("--substring-index requires --create-table; use grepstein plan-search to preview an existing table")

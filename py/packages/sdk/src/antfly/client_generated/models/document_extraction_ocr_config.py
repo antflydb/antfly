@@ -38,17 +38,17 @@ class DocumentExtractionOcrConfig:
             caption_format (DocumentExtractionOcrConfigCaptionFormat | Unset): Visual descriptions only. Reader-native
                 grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without
                 inferred object coordinates.
-            caption_revision (str | Unset): Operator-declared revision of an external vision deployment. Required for
-                external captions. Antfly models use the immutable model reference instead.
+            caption_revision (str | Unset): Optional external deployment revision. Antfly selectors accept an optional
+                inline revision.
             prompt (str | Unset): Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers
                 reject prompts.
             render (DocumentExtractionRenderConfig | Unset): How PDF pages are rasterized for OCR.
             quality (DocumentExtractionTextQualityConfig | Unset): Text-quality thresholds. `native_text.quality` assesses
                 native document text and selects fallback independently of whether OCR is configured; `ocr.quality` assesses OCR
                 output. Quality flags are not guarantees of correct reading order or complete document semantics.
-            recovery_model (str | Unset): Immutable Antfly reader model for bounded PDF OCR recovery after truncation.
-                Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the
-                primary endpoint and effective request settings. Part of the extraction recipe.
+            recovery_model (str | Unset): Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires
+                an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint
+                and effective request settings. Part of the extraction recipe.
             recovery_generator (AntflyGeneratorConfig | Unset): Configuration for the Antfly inference generative AI
                 provider.
             detector (DocumentExtractionReaderConfig | Unset): Reader provider for OCR. Every provider except `apple`
@@ -56,9 +56,9 @@ class DocumentExtractionOcrConfig:
             content_aware (bool | Unset): Opt in to conservative PDF text detection before automatic OCR. Skip verified
                 blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
             preserve_from (str | Unset): Frozen PDF producer to preserve verified literal OCR during a grounded migration.
-                Requires a pinned reader. Disagreements require review.
-            compare_with (list[str] | Unset): Frozen PDF producers used only to flag literal disagreements during pinned
-                grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+                Requires an Antfly reader. Disagreements require review.
+            compare_with (list[str] | Unset): Frozen PDF producers used only to flag literal disagreements during grounded
+                OCR. No text is copied from these producers. Keep the optional preservation producer separate.
             recovery_render (DocumentExtractionRenderConfig | Unset): How PDF pages are rasterized for OCR.
     """
 

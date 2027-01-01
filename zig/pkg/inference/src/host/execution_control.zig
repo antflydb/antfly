@@ -52,6 +52,8 @@ pub const ProgressSink = struct {
 /// callback boundaries. It borrows its cancellation and progress targets for
 /// the duration of one admitted invocation.
 pub const RequestContext = struct {
+    /// Ephemeral guard for a speculative image read. Never a model selector.
+    expected_reader_publication: ?[32]u8 = null,
     io: std.Io,
     deadline_ns: ?u64,
     cancellation: ?CancellationToken = null,

@@ -477,9 +477,9 @@ func TestExternalCaptionDeployment(t *testing.T) {
 	for _, executor := range []string{"reader", "generator"} {
 		for _, revision := range []string{"", "latest", strings.Repeat("a", 64)} {
 			err := configureCaptions(units, "vision-model", "", "", "", executor, "page", "openai", revision, 512)
-			if len(revision) != 64 {
+			if revision == "latest" {
 				if err == nil {
-					t.Fatal("accepted unpinned external deployment")
+					t.Fatal("accepted malformed external deployment revision")
 				}
 				continue
 			}
@@ -743,5 +743,34 @@ func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
 	}
 	if err := migrateCmd(args[:len(args)-2]); err != nil || writes.Load() != 4 {
 		t.Fatal(err, writes.Load())
+	}
+}
+
+func TestRollingAntflyOCRSelectorsStayRolling(t *testing.T) {
+	reader := filepath.Join(t.TempDir(), "reader.json")
+	if err := atomicCorpusJSON(reader, map[string]string{"provider": "antfly", "model": "org/base:safetensors"}); err != nil {
+		t.Fatal(err)
+	}
+	indexes, err := corpusIndexes("", "", "", reader, false, false, corpusIndexOptions{Grounding: true, RecoveryModel: "backup", DetectorModel: "org/det"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	units := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)[0].(map[string]any)
+	config := units["producer"].(map[string]any)["config"].(map[string]any)
+	ocr := config["ocr"].(map[string]any)
+	if ocr["reader"].(map[string]any)["model"] != "org/base:safetensors" || ocr["recovery_model"] != "backup" || ocr["detector"].(map[string]any)["model"] != "org/det" {
+		t.Fatal(ocr)
+	}
+	if err := configureCaptions(units, "primary", "backup", "", "", "reader", "grounding", "antfly", "", 1024); err != nil {
+		t.Fatal(err)
+	}
+	caption := config["captioning"].(map[string]any)
+	if caption["revision"] != nil || caption["reader"].(map[string]any)["model"] != "org/base:safetensors" {
+		t.Fatal(caption)
+	}
+	for _, bad := range []string{"", "x@main", "alias@" + strings.Repeat("1", 40), "../x", "hf:", "x/./a", "connections/x/models/a", "/tmp/path"} {
+		if validAntflyModel(bad) {
+			t.Errorf("accepted %q", bad)
+		}
 	}
 }

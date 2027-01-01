@@ -407,7 +407,7 @@ func TestCandidateEvidence(t *testing.T) {
 func TestCaptionQualification(t *testing.T) {
 	digest := strings.Repeat("b", 64)
 	source := "gs://originals/" + digest + ".pdf?generation=1"
-	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "attempt", "missing", "count", "null", "digest", "no-digest"} {
+	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "selector", "bad-revision", "attempt", "missing", "count", "null", "digest", "no-digest"} {
 		t.Run(problem, func(t *testing.T) {
 			page := func(n int, method, state, text string) map[string]any {
 				return map[string]any{"_id": method, "_source": map[string]any{"text": text, "provenance": map[string]any{"source_sha256": digest, "source_url": source, "page_number": n, "method": method, "ocr_attempted": method != "visual_skipped", "extraction_status": state}}}
@@ -441,6 +441,10 @@ func TestCaptionQualification(t *testing.T) {
 			case "failed":
 				state = "failed_ocr"
 			case "unbound":
+				delete(prov, "reader_model")
+			case "bad-revision":
+				prov["reader_revision"] = "latest"
+			case "selector":
 				delete(prov, "reader_revision")
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -449,7 +453,7 @@ func TestCaptionQualification(t *testing.T) {
 			}))
 			defer server.Close()
 			count, err := walkQualifiedUnits(context.Background(), server.Client(), server.URL, "test", source, 3, captionProfile(), "document_units_captions_v1", nil, attempts, true)
-			if (err == nil) != (problem == "") || err == nil && count != 1 {
+			if (err == nil) != (problem == "" || problem == "selector") || err == nil && count != 1 {
 				t.Fatalf("count=%d err=%v", count, err)
 			}
 		})

@@ -132,6 +132,8 @@ pub const DocumentDiagnostic = struct {
 /// monotonic clock domain. The legacy check hook is retained so existing
 /// callers can migrate without weakening cancellation coverage.
 pub const InferenceExecutionControl = struct {
+    /// Linked image read only. Cleared before nested model execution.
+    expected_reader_publication: ?[32]u8 = null,
     document_diagnostic: ?*DocumentDiagnostic = null,
     /// False only for Node-owned startup/offline work with no request waiter.
     request_owned: bool = true,

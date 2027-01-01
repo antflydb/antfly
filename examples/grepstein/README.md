@@ -203,12 +203,13 @@ coverage, not OCR transcription accuracy, source authorization or public readine
 
 ### Start a fresh PDF table with grounded recovery
 
-To process a sealed PDF publication directly with the pinned 0.8B reader
+To process a sealed PDF publication directly with the 0.8B reader
 and selective 4B recovery, use a fresh state directory and table. The
 first generation owns `document_units_v1`, `document_chunks_v1` and
 `document_text`. It has no dependency on historical readings or decisions.
-The reader file and recovery model below are the same pins used for
-migration. Supply the server's source connection and inference settings
+The fresh-load example follows the models served by your provider.
+For exact replay use `migration-reader.example.json` and specify an
+explicit revision for each additional model. Supply the server's source connection and inference settings
 for your deployment.
 
 ```bash
@@ -217,8 +218,8 @@ load_pdf() {
     --source-connection "$GCS_SOURCE_CONNECTION" \
     --inference-url "$ANTFLY_INFERENCE_URL" \
     --inference-secret antfly.antfly_inference.api_key \
-    --reader-config migration-reader.example.json --grounding \
-    --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a \
+    --reader-config reader.example.json --grounding \
+    --recovery-model lightonai/LightOnOCR-3-4B:safetensors \
     "$@"
 }
 load_pdf --create-table --create-only
@@ -228,7 +229,7 @@ load_pdf
   --concurrency 2 --output "$STATE/extraction-qualification.json"
 ```
 
-Run `load_pdf` again after an interruption. Keep the same model revisions,
+Run `load_pdf` again after an interruption. Keep the same model selectors,
 connections and routing flags on resume and when loading a new publication
 with `--append-only`. The client checks the recipe before inserting records.
 Keep the original publication and checkpoint together.
@@ -238,9 +239,9 @@ generated descriptions. For this recipe the primary render is bounded at
 150 dpi, 1,600 pixels on the long edge and 2 MP. Recovery uses 240 dpi,
 2,880 pixels and 6 MP. Execution allows one image per batch, 8,192 output
 tokens per item and up to four recovery regions. The optional
-`--detector-model` takes a pinned detector. For content-aware routing
+`--detector-model` takes a detector model name or pin. For content-aware routing
 without grounding, replace `--grounding` with `--content-aware`. All of
-these routing options require pinned Antfly readers and the PDF profile.
+these routing options require Antfly readers and the PDF profile.
 
 Measure the first pass before reviewing any pages. Save the source hashes,
 window boundaries, model revisions, execution settings and qualification
@@ -406,7 +407,7 @@ do not count as labels. This heuristic can flag unlabeled galleries. Compare
 the original before making a correction. Previously published pages retain
 their stored classifications until refreshed.
 
-With a pinned reader, alternate OCR model and positive region budget, eligible
+With an Antfly reader, alternate OCR model and positive region budget, eligible
 contact sheets get one full-page alternate read within that budget. Existing
 native tables and grounded spans are protected. Acceptance requires preserving
 the original tokens in order and a visible numbered label for each image. If
@@ -1105,7 +1106,7 @@ not implement that engine feature.
 ## Grow the qualified table without repeating sample OCR
 
 See [ingestion throughput](benchmarks/ingestion-throughput.md) for five-minute
-completion checks, bounded handoff, pinned reader overlap, the footer recovery
+completion checks, bounded handoff, reader overlap, the footer recovery
 benchmark and optional parallel archive downloads with `--range-streams`.
 
 Keep the sample's table, state directory, sealed publication, document IDs,
@@ -1683,14 +1684,14 @@ pilot can be reused. Job success alone does not prove coverage.
 
 To evaluate a new literal pipeline, give it an unused suffix. The `stage`
 command above also accepts `--content-aware`, `--grounding` and
-`--detector-model` with an immutable detector revision. Grounding and
-detection each enable content-aware routing. They require the pinned
-reader and recovery configuration. Omit those flags to retain the
+`--detector-model` with a detector name or pin. Grounding and
+detection each enable content-aware routing. They support plain names and pinned
+reader and recovery configurations. Omit those flags to retain the
 existing recipe.
 
 For a new grounded stage, freeze both physical producers
 `document_units_v1` and `document_units_v2` and the source window.
-Use `--pipeline v3_preserved --grounding` with pinned readers on a
+Use `--pipeline v3_preserved --grounding` with your selected readers on a
 runtime supporting PDF comparison protocol 28. This isolates the stage
 from v3 and leaves the serving alias on v1. By default the candidate
 uses its own text and checks both frozen transcripts. V2 has not passed
@@ -2005,7 +2006,7 @@ independently versioned literal and visual artifacts. The companion name is
 `<name>_visuals`. For a standalone caption pipeline use the declared name.
 Update each artifact separately. The legacy visual configuration still works.
 
-Choose one pinned reader or vision generator. With `granularity: auto`, a reader
+Choose one reader or vision generator by name or explicit revision. With `granularity: auto`, a reader
 uses grounded regions and a generator gives a page description. Use `region`
 for grounded output or `page` for a single description. Selection defaults to
 `auto`. Use `all` for every eligible page or `explicit` with up to 4,096 sorted,
@@ -2062,7 +2063,7 @@ grounding` for native reader grounding, `regions` for prompted boxes, or
 `page` for a whole-page description without localized evidence. For example,
 to use a hosted image generator with server-configured credentials, pass
 `--caption-provider openai --caption-model "$MODEL" --caption-revision "$REVISION" --caption-format page`.
-Record the deployment's immutable 40- or 64-digit lowercase hex revision.
+Omit `--caption-revision` for a rolling deployment. If supplied, use a 40- or 64-digit hex revision.
 Use the native artifact configuration for providers that require additional
 settings such as a project ID. Keep Antfly routing options off external requests.
 

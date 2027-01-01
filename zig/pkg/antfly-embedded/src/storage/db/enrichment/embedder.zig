@@ -115,6 +115,9 @@ pub const DenseEmbedder = struct {
     dense_embed_fn: DenseEmbedFn,
     /// Stable effective provider/model/credential identity plus exact text and
     /// dimensions. Opaque custom providers opt out by leaving this null.
+    /// Resolve once per batch. This opaque cache namespace never enters a
+    /// request or an execution receipt. Custom per-item keys remain supported.
+    computation_namespace_fn: ?*const fn (*anyopaque, Allocator, []const u8, ?inference_work.CapabilityLease) anyerror!?[32]u8 = null,
     computation_key_fn: ?*const fn (*anyopaque, []const u8, []const u8, u32) anyerror!?[32]u8 = null,
     dense_embed_batch_fn: ?DenseEmbedBatchFn = null,
     /// Execute against the supplied immutable model generation/route, or reject
@@ -160,7 +163,7 @@ pub const DenseEmbedder = struct {
     cache_revision_fn: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!?[32]u8 = null,
     /// Derive the effective cache identity from an already resolved model.
     /// Implementations must not perform provider discovery or inference.
-    cache_revision_from_model_fn: ?*const fn (*anyopaque, Allocator, []const u8, [32]u8) anyerror!?[32]u8 = null,
+    cache_revision_from_model_fn: ?*const fn (*anyopaque, Allocator, []const u8, ?[32]u8) anyerror!?[32]u8 = null,
     recovery_identity_fn: ?EmbedRecoveryIdentityFn = null,
     /// The implementation guarantees that each provider invocation has its
     /// own finite deadline. Foreground post-commit replay rejects legacy
@@ -168,7 +171,37 @@ pub const DenseEmbedder = struct {
     /// remains source-compatible.
     foreground_bounded: bool = false,
 
-    pub const TextGeneration = struct { revision: ?[32]u8 = null, lease: ?inference_work.CapabilityLease = null };
+    pub const TextGeneration = struct {
+        revision: ?[32]u8 = null,
+        lease: ?inference_work.CapabilityLease = null,
+
+        /// An observation partitions transient work, but is never a pin or
+        /// part of the persistent artifact identity.
+        pub fn cacheRevision(self: TextGeneration) ?[32]u8 {
+            if (self.revision) |revision| return revision;
+            const lease = self.lease orelse return null;
+            const caps = lease.capabilities orelse return null;
+            return caps.observed_model_revision;
+        }
+
+        pub fn matches(self: TextGeneration, other: TextGeneration) bool {
+            return std.meta.eql(self.revision, other.revision) and
+                std.meta.eql(self.cacheRevision(), other.cacheRevision());
+        }
+    };
+
+    test "forced dense generations separate observed versions without pinning" {
+        var alias = TextGeneration{ .lease = .{ .capabilities = .{ .task = .embed, .input_modalities = .{ .text = true }, .input_granularity = .chunk, .output = .embedding } } };
+        const unknown = alias;
+        try std.testing.expect(alias.matches(unknown));
+        alias.lease.?.capabilities.?.observed_model_revision = @splat(1);
+        try std.testing.expect(alias.revision == null);
+        try std.testing.expect(!alias.matches(unknown));
+        const first = alias;
+        alias.lease.?.capabilities.?.observed_model_revision = @splat(2);
+        try std.testing.expect(!alias.matches(first));
+        try std.testing.expect(!alias.matches(.{ .revision = alias.cacheRevision() }));
+    }
 
     /// Resolve before execution. Managed Antfly providers carry this immutable
     /// lease through native/HTTP execution, rather than observing a later alias.
@@ -203,7 +236,7 @@ pub const DenseEmbedder = struct {
         var current = self;
         current.part_lease = null;
         const observed = try current.captureTextGeneration(a, name);
-        if (!std.meta.eql(generation.revision, observed.revision)) return error.EnrichmentSourceChanged;
+        if (!generation.matches(observed)) return error.EnrichmentSourceChanged;
     }
     pub fn requireTextGenerationWithContext(self: DenseEmbedder, a: Allocator, name: []const u8, generation: TextGeneration, context: RequestContext) !void {
         var controlled = self;
@@ -928,7 +961,11 @@ pub const SparseEmbedder = struct {
     pub fn requireRevision(self: SparseEmbedder, a: Allocator, name: []const u8, revision: ?[32]u8) !void {
         var current = self;
         current.captured_generation = null;
-        if (!std.meta.eql(revision, try current.captureRevision(a, name))) return error.EnrichmentSourceChanged;
+        const now = try current.captureGeneration(a, name);
+        if (!std.meta.eql(revision, now.revision)) return error.EnrichmentSourceChanged;
+        if (self.captured_generation) |planned| {
+            if (!planned.matches(now)) return error.EnrichmentSourceChanged;
+        }
     }
 
     pub fn embedSparse(self: SparseEmbedder, alloc: Allocator, embedding_name: []const u8, text: []const u8) !SparseEmbedding {
@@ -2119,6 +2156,21 @@ test "commit requirements sparse execution pins one generation across partitions
     try std.testing.expectError(error.EnrichmentSourceChanged, pinned.requireRevision(a, "sparse", generation.revision));
     probe.revision = 1;
     try pinned.requireRevision(a, "sparse", generation.revision);
+    const Observed = struct {
+        fn resolve(ptr: *anyopaque, alloc: Allocator, name: []const u8, context: ?RequestContext) !SparseEmbedder.Generation {
+            var observation = try Probe.resolve(ptr, alloc, name, context);
+            observation.lease.?.capabilities.?.observed_model_revision = observation.revision;
+            observation.lease.?.capabilities.?.model_revision = null;
+            observation.revision = null;
+            return observation;
+        }
+    };
+    var floating = provider;
+    floating.resolve_generation_fn = Observed.resolve;
+    const planned = floating.withGeneration(try floating.captureGeneration(a, "sparse"));
+    try planned.requireRevision(a, "sparse", null);
+    probe.revision = 2;
+    try std.testing.expectError(error.EnrichmentSourceChanged, planned.requireRevision(a, "sparse", null));
     var unqualified = pinned;
     unqualified.sparse_embed_batch_planned_fn = null;
     try std.testing.expectError(error.CommitRequirementUnavailable, unqualified.embedSparse(a, "sparse", "reject"));
