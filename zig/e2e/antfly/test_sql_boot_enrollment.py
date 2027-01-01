@@ -1664,6 +1664,96 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     assert sql("SELECT parent_id FROM remote_child")["rows"] == [["43"]]
 
 
+def _replacement_boot(metadata, node, old_boot, *, require_fk=False):
+    current = _boot_observation(metadata, node=node)
+    if not current or not current["registration_current"]:
+        return None
+    previous = old_boot["record"]
+    boot = current.get("record")
+    if not boot or boot["generation"] <= previous["generation"]:
+        return None
+    assert boot["node_id"] == previous["node_id"] == node
+    assert boot["identity"] == previous["identity"]
+    assert boot["unclean_restart"] and boot["instance"] != previous["instance"]
+    assert boot["phase"] in {"recovering", "ready"}
+    assert current["sql_binding_pq_key_id"] == old_boot["sql_binding_pq_key_id"]
+    if require_fk:
+        pin = current.get("fk_generation_pq_key_id")
+        if not pin:
+            return None
+        assert pin == old_boot["fk_generation_pq_key_id"]
+    return boot
+
+
+def _restart_private_fk_owner(cluster, index, metadata, previous, gate):
+    cluster.restart_crashed_node(metadata=False, index=index)
+    if gate is None:
+        return None
+    # SIGKILL cannot fence the old boot in the catalog. A surviving worker
+    # can still submit publish_child with the already released image until
+    # the catalog admits the next boot. Recovery may need the gate open
+    # before it can move from recovering to ready.
+    node = cluster.data_node_ids[index]
+    after = wait_until(
+        lambda: _replacement_boot(metadata, node, previous), timeout_s=60
+    )
+    assert after, cluster.debug_logs()
+    gate.heal()
+    return after
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_private_fk_publication_waits_for_replacement_boot(monkeypatch, index):
+    from types import SimpleNamespace
+
+    nodes = [101, 102]
+    node = nodes[index]
+    old = dict(node_id=node, generation=2, identity={"node_id": node}, instance=[1])
+    previous = dict(
+        record=old, sql_binding_pq_key_id="owner", registration_current=True
+    )
+    replacement = dict(
+        old, generation=3, instance=[2], unclean_restart=True, phase="recovering"
+    )
+    current = dict(previous, record=replacement)
+    states = iter([None, previous, dict(current, registration_current=False), current])
+    steps = []
+
+    def observe(url, *, node):
+        assert url == "metadata" and node == nodes[index]
+        steps.append("read")
+        return next(states)
+
+    def wait(check, *, timeout_s):
+        assert timeout_s > 0
+        for _ in range(3):
+            assert check() is None
+        return check()
+
+    monkeypatch.setitem(globals(), "_boot_observation", observe)
+    monkeypatch.setitem(globals(), "wait_until", wait)
+    cluster = SimpleNamespace(
+        data_node_ids=nodes,
+        restart_crashed_node=lambda metadata, index: steps.append((metadata, index)),
+    )
+    gate = SimpleNamespace(heal=lambda: steps.append("heal"))
+    assert (
+        _restart_private_fk_owner(cluster, index, "metadata", previous, gate)
+        == replacement
+    )
+    assert steps == [(False, index), "read", "read", "read", "read", "heal"]
+
+    for bad in (
+        dict(current, sql_binding_pq_key_id="changed"),
+        dict(current, record=dict(replacement, instance=old["instance"])),
+        dict(current, record=dict(replacement, unclean_restart=False)),
+        dict(current, record=dict(replacement, identity={"node_id": 99})),
+    ):
+        monkeypatch.setitem(globals(), "_boot_observation", lambda *a, **k: bad)
+        with pytest.raises(AssertionError):
+            _replacement_boot("metadata", node, previous)
+
+
 _PARENT_STOPS = {
     "replicated-stage": ("initial_fk_parent_receipt", "staging_parents"),
     "replicated-activated": ("initial_fk_activated", "acknowledging_parents"),
@@ -1676,7 +1766,7 @@ _PARENT_STOPS = {
 
 @pytest.fixture
 def private_child_gate(request, monkeypatch):
-    """Hold the requested transition until the private child owner stops."""
+    """Hold the transition through the replacement owner's catalog claim."""
     if request.node.callspec.params["scenario"] == "before-stamp":
         yield None
         return
@@ -1943,7 +2033,6 @@ def test_encrypted_private_fk_owner_loss(
                 statement,
             )
             return
-        private_child_gate.heal()
     pending_tables = [parent["table"]["table_id"] for parent in job["plan"]["parents"]]
     assert set(pending_tables) == set(parent_owners) | (
         {other_id} if replicated else set()
@@ -1993,7 +2082,7 @@ def test_encrypted_private_fk_owner_loss(
             parent_process = cluster.data_procs[parent_owners[table_id][0]]
             parent_process.send_signal(signal.SIGSTOP)
             held.callback(parent_process.send_signal, signal.SIGCONT)
-        cluster.restart_crashed_node(metadata=False, index=0)
+        _restart_private_fk_owner(cluster, 0, metadata, before, private_child_gate)
         if remote:
 
             def canceling():
@@ -2232,30 +2321,7 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
             json.loads(Path(ring).read_text())["active"],
         )
 
-    cluster.restart_crashed_node(metadata=False, index=1)
-
-    def replacement(*, require_fk=False):
-        current = _boot_observation(metadata, node=parent_node)
-        if not current or not current["registration_current"]:
-            return None
-        boot = current.get("record")
-        if not boot or boot["generation"] <= old_boot["record"]["generation"]:
-            return None
-        assert current["sql_binding_pq_key_id"] == old_boot["sql_binding_pq_key_id"]
-        if require_fk:
-            pin = current.get("fk_generation_pq_key_id")
-            if not pin:
-                return None
-            assert pin == old_boot["fk_generation_pq_key_id"]
-        assert (
-            boot["unclean_restart"]
-            and boot["instance"] != old_boot["record"]["instance"]
-        )
-        return boot
-
-    after = wait_until(replacement, timeout_s=60)
-    assert after, cluster.debug_logs()
-    gate.heal()
+    after = _restart_private_fk_owner(cluster, 1, metadata, old_boot, gate)
     published = job["phase"] == "publishing_child"
 
     def terminal():
@@ -2292,7 +2358,9 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
         assert not settled["child_released"]
 
     def parent_ready():
-        state = replacement(require_fk=not published)
+        state = _replacement_boot(
+            metadata, parent_node, old_boot, require_fk=not published
+        )
         if not state or state["phase"] != "ready":
             return False
         assert state["generation"] == after["generation"]
