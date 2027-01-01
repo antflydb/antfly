@@ -1714,7 +1714,6 @@ def test_partition_birth_fault_targets_only_new_child_receipts():
 class OcrPublicationFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
-        self.block_decoder = threading.Event()
         self.hold_extraction = threading.Event()
         self.extraction_append = None
         self.extraction_publisher = None
@@ -1758,11 +1757,6 @@ class OcrPublicationFault(OwnerLinkFault):
         if path != "/quepaxa/v1/peer" or len(body) < 45:
             return False
         sender = int.from_bytes(body[5:13], "little")
-        receiver = int.from_bytes(body[13:21], "little")
-        if self.block_decoder.is_set():
-            # Only voter 6's capability checks fail. Ordinary replication
-            # and maintenance stay live.
-            return body[:5] == b"QPN1\x13" and 6 in (sender, receiver)
         if not self.hold_extraction.is_set():
             return False
         mode = self.extraction_mode(body)
@@ -2804,7 +2798,7 @@ def inject_owner_link_fault(window, params, monkeypatch):
         fault_type = BackupReplyFault
     elif window == "partition_child_receipt":
         fault_type = PartitionBirthFault
-    elif window in ("ocr_decoder", "ocr_stage"):
+    elif window == "ocr_stage":
         fault_type = OcrPublicationFault
     elif window.startswith("cdc_"):
         fault_type = CdcUploadFault
@@ -2876,7 +2870,7 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     proxy_raft = (
         peers_only
         or params.get("crash") == "raft_quorum"
-        or window in ("initial_fk_child_provision", "ocr_decoder", "ocr_stage")
+        or window in ("initial_fk_child_provision", "ocr_stage")
     )
     proxy_catalog = (
         window

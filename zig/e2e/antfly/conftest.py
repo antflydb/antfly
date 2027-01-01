@@ -2119,6 +2119,7 @@ class PdfOcrE2EServer:
         self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
+        self.before_png: Callable[[], None] | None = None
         self._png_hashes: set[str] = set()
         self.recovery_model: str | None = None
         self.generator_model: str | None = None
@@ -2315,6 +2316,8 @@ class PdfOcrE2EServer:
                         digest = hashlib.sha256(decoded).hexdigest()
                         width = int.from_bytes(decoded[16:20], "big")
                         height = int.from_bytes(decoded[20:24], "big")
+                        if outer.before_png is not None:
+                            outer.before_png()
                         with outer._lock:
                             outer._png_hashes.add(digest)
                             page_number = (

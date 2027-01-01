@@ -23057,6 +23057,16 @@ pub const DataServer = struct {
     fn submitArtifactCatalog(job: *ArtifactPublicationJob, catalog: @import("antfly_local_sources").storage_db_artifact_inventory.Command, control_route: DataRaftBatchRoute) !void {
         const publication = @import("antfly_local_sources").storage_db_artifact_publication;
         if (!std.mem.eql(u8, &catalog.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
+        if (comptime statement_test_faults) {
+            // An installed statement barrier already covers the OCR decoder.
+            // Refuse the reader upgrade before either engine admits the catalog.
+            if (catalog.binding.effect_protocol == @import("antfly_local_sources").storage_db_artifact_inventory.ocr_recovery_protocol) {
+                job.server.requireTestDelivery("ANTFLY_TEST_UNAVAILABLE_OCR_DECODER") catch |err| {
+                    job.failure_phase = .submit;
+                    return if (err == error.ReadUnavailable) error.ApplicationDecoderUnavailable else err;
+                };
+            }
+        }
         try submitArtifactPublicationBatch(job, .{ .artifact_catalog = catalog, .sync_level = .write }, control_route);
         // Protocol 16 and later install the authority, obligations and
         // validation in stageOrdered. A second proposal can arrive after
