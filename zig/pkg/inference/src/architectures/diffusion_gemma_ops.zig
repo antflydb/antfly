@@ -106,14 +106,14 @@ const StreamedBanks = struct {
     }
 };
 
-/// One layer's retained keys and values: token-major F32 `[kept,
-/// kv_heads * dim]` each, the last `window - 1` rows on sliding layers.
+/// One layer's retained keys and values, token-major `[kept, kv_heads *
+/// dim]` each, the last `window - 1` rows on sliding layers: the F16
+/// attention operands where the backend keeps them
+/// (`groupedAttentionRetainF16`; every refinement pass reads them in
+/// place), else F32 rows.
 pub const LayerCache = struct {
     key: ?CT = null,
     value: ?CT = null,
-    /// The same rows as the F16 attention operands
-    /// (`groupedAttentionKeysF16`), made once at encode: every refinement
-    /// pass reads them in place. Null where the backend has no such form.
     key16: ?CT = null,
     value16: ?CT = null,
     kept: usize = 0,
@@ -259,10 +259,11 @@ pub const Planned = struct {
         const r: u64 = rows;
         const keys: u64 = @as(u64, prefix) + r;
         const routes = r * cfg.num_experts_per_tok;
+        const kept_bytes: u64 = self.retainedElementBytes();
         const layer_bytes = r * (6 * width + q_width + 3 * kv_width + 2 * shared) * 4 +
             keys * kv_width * 2 * 2 + // F16 key and value rows
             routes * (3 * inner + width) * 4 + routes * 8 + // per-route rows, ids and weights
-            keys * kv_width * 4 * 2; // the joined, retained keys and values
+            keys * kv_width * kept_bytes * 2; // the new retained keys and values
         const logits: u64 = if (phase == .refine) 3 * r * cfg.vocab_size * 4 else 0;
         const bound = switch (phase) {
             .tower => tower_bytes,
@@ -271,8 +272,14 @@ pub const Planned = struct {
         return @max(bound, self.measured[@backingInt(phase)]);
     }
 
+    /// Bytes a retained key or value element takes: F16 where the backend
+    /// keeps the attention's F16 rows (`groupedAttentionRetainF16`), else F32.
+    fn retainedElementBytes(self: *const Planned) u64 {
+        return if (self.cb.vtable.groupedAttentionRetainF16 != null) 2 else 4;
+    }
+
     /// The request's admission from the phases' workspace: the encoded
-    /// prefix's keys and values (F32, both, on every layer, the last
+    /// prefix's keys and values (both, on every layer, the last
     /// `window - 1` rows on sliding layers) and, as scratch, the largest
     /// phase. Phases run one after another, so the tower's workspace is
     /// charged against the text phases', not added to them.
@@ -286,7 +293,7 @@ pub const Planned = struct {
             const att = layer.attention;
             const kept: u64 = if (att.sliding_window != 0) @min(context, att.sliding_window - 1) else context;
             if (att.sliding_window != 0) window_prefix = @min(window_prefix, att.sliding_window - 1);
-            kv += kept * att.kv_heads * att.dim * 4 * 2;
+            kv += kept * att.kv_heads * att.dim * self.retainedElementBytes() * 2;
         }
         const prefill = self.phaseWorkspace(.prefill, chunk, if (prompt_tokens > chunk) prompt_tokens - chunk else 0, 0);
         const refinement = self.phaseWorkspace(.refine, block_diffusion.canvas_length, context, 0);
@@ -415,17 +422,16 @@ pub const Planned = struct {
             const result = try self.layerForward(f, layer, i, hidden, ids.len, real, prior.positions, adopted, .encoder, spans, i + 1 < text.layers.len);
             f.free(hidden);
             hidden = result.hidden;
-            pair.* = .{ result.key, result.value, null, null };
-            // The F16 operands of the retained rows, once per encode.
-            pair[2] = try f.groupedAttentionKeysF16(result.key);
-            if (pair[2] != null) pair[3] = try f.groupedAttentionKeysF16(result.value);
+            pair.* = if (result.f16) .{ null, null, result.key, result.value } else .{ result.key, result.value, null, null };
             out.kept = result.kept;
         }
         for (made.layers, pending) |*out, *pair| {
-            out.key = try self.plan.detach(pair[0].?);
-            pair[0] = null;
-            out.value = try self.plan.detach(pair[1].?);
-            pair[1] = null;
+            if (pair[0] != null and pair[1] != null) {
+                out.key = try self.plan.detach(pair[0].?);
+                pair[0] = null;
+                out.value = try self.plan.detach(pair[1].?);
+                pair[1] = null;
+            }
             if (pair[2] != null and pair[3] != null) {
                 out.key16 = try self.plan.detach(pair[2].?);
                 pair[2] = null;
@@ -513,7 +519,7 @@ pub const Planned = struct {
         var hidden = try roundBf16(f, try selfConditioning(f, text, embeddings, projected, rows));
         defer f.free(hidden);
         for (text.layers, cache.layers, 0..) |layer, entry, i| {
-            if (entry.key == null or entry.value == null) return error.InvalidCheckpoint;
+            if (entry.kept == 0 or (entry.key == null and entry.key16 == null)) return error.InvalidCheckpoint;
             // Named by layer, as the prompt chunks name it: every request's
             // passes at one position read the same.
             const adopted = try self.adoptPrefix(entry, i);
@@ -545,7 +551,8 @@ pub const Planned = struct {
         return scaled(f, capped, cap);
     }
 
-    const LayerResult = struct { hidden: CT, key: CT, value: CT, kept: usize };
+    /// `key` and `value` are F16 rows with `f16`, else F32.
+    const LayerResult = struct { hidden: CT, key: CT, value: CT, kept: usize, f16: bool = false };
 
     /// One decoder layer. The encoder side attends causally over the
     /// retained prefix and the new rows and returns the new retained
@@ -584,10 +591,14 @@ pub const Planned = struct {
         var keys: [2]CT = undefined;
         var values: [2]CT = undefined;
         var segments: usize = 0;
-        if (prefix.key) |k| {
-            // The F16 operands when the encode made them: read in place.
-            keys[0] = prefix.key16 orelse k;
-            values[0] = if (prefix.key16 != null) prefix.value16.? else prefix.value.?;
+        if (prefix.key16) |k| {
+            // The F16 operands the encode kept: read in place.
+            keys[0] = k;
+            values[0] = prefix.value16.?;
+            segments = 1;
+        } else if (prefix.key) |k| {
+            keys[0] = k;
+            values[0] = prefix.value.?;
             segments = 1;
         }
         keys[segments] = key;
@@ -655,6 +666,25 @@ pub const Planned = struct {
         // Padding rows (a bucketed prompt chunk) leave the retained rows.
         var cut: [2]?CT = .{ null, null };
         defer for (cut) |maybe| if (maybe) |t| f.free(t);
+        // The new retained prefix: the old rows then these, cut to the
+        // window's last `window - 1` on sliding layers.
+        const total = prefix.kept + rows;
+        const keep = if (att.sliding_window != 0) @min(total, att.sliding_window - 1) else total;
+        // As the F16 rows attention reads, where the backend keeps them: no
+        // F32 copy of the cache is retained.
+        if (prefix.key == null) f16: {
+            var request: ops.GroupedAttentionRetainF16Request = .{ .prefix = prefix.key16, .prefix_rows = if (prefix.key16 != null) prefix.kept else 0, .rows = padded_key, .real = rows, .width = kv_width, .keep = keep };
+            const key16 = (try f.groupedAttentionRetainF16(&request)) orelse break :f16;
+            errdefer f.free(key16);
+            request.prefix = prefix.value16;
+            request.rows = padded_value;
+            const value16 = (try f.groupedAttentionRetainF16(&request)) orelse return error.UnsupportedBackendOp;
+            f.free(padded_key);
+            key_owned.* = false;
+            f.free(padded_value);
+            value_owned.* = false;
+            return .{ .hidden = hidden, .key = key16, .value = value16, .kept = keep, .f16 = true };
+        }
         if (rows != padded_rows) {
             const shape = [2]i64{ @intCast(padded_rows), @intCast(kv_width) };
             for ([_]CT{ padded_key, padded_value }, &cut) |source, *out|
@@ -662,10 +692,6 @@ pub const Planned = struct {
         }
         const key = cut[0] orelse padded_key;
         const value = cut[1] orelse padded_value;
-        // The new retained prefix: the old rows then these, cut to the
-        // window's last `window - 1` on sliding layers.
-        const total = prefix.kept + rows;
-        const keep = if (att.sliding_window != 0) @min(total, att.sliding_window - 1) else total;
         var retained: [2]CT = undefined;
         var made: usize = 0;
         errdefer for (retained[0..made]) |t| f.free(t);
