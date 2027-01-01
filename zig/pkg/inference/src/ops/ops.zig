@@ -635,6 +635,29 @@ test "transposed convolution dimensions reject arithmetic overflow" {
     try std.testing.expectEqual(@as(?usize, null), convTransposeOutputDim(maximum, maximum, maximum, .{ 0, 0 }, maximum, 0));
 }
 
+/// Scalar clip bounds, each side optional.
+pub const ScalarBounds = struct {
+    min: ?f32 = null,
+    max: ?f32 = null,
+
+    pub fn any(self: ScalarBounds) bool {
+        return self.min != null or self.max != null;
+    }
+};
+
+/// `clip(activation(clip(gate, gate_bounds)) * clip(up, up_bounds),
+/// output_bounds)`, elementwise over equal-shaped F32 rows. Each clip is
+/// `min(max(x, lo), hi)` for the sides present, as a separate clip pass
+/// computes it.
+pub const ActivationMultiplyBoundedRequest = struct {
+    gate: CT,
+    up: CT,
+    activation: DecoderRuntimeActivationKind,
+    gate_bounds: ScalarBounds = .{},
+    up_bounds: ScalarBounds = .{},
+    output_bounds: ScalarBounds = .{},
+};
+
 /// Gemma 4's parallel FFN epilogue normalizes the shared and routed branches,
 /// adds them, normalizes the sum, then adds the attention residual. Backends
 /// may execute the full chain without materializing its four intermediates.
@@ -4683,6 +4706,10 @@ pub const ComputeBackend = struct {
         embeddingPerLayerInput: ?*const fn (ctx: *anyopaque, layer: usize, hidden: CT, embeddings: CT, params: EmbeddingPerLayerParams) anyerror!?CT = null,
         packedGeluMultiply: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT = null,
         activationMultiply: ?*const fn (ctx: *anyopaque, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+        /// `clip(activation(clip(gate)) * clip(up))` with scalar bounds per
+        /// operand and on the product (a clipped gated FFN's gate and up
+        /// output clips and its down projection's input clip) in one pass.
+        activationMultiplyBounded: ?*const fn (ctx: *anyopaque, request: *const ActivationMultiplyBoundedRequest) anyerror!?CT = null,
 
         /// Y = activation(gate) * sliceLastDim(source, start, stop).
         /// Backends may fuse Gemma4 per-layer input conditioning without
@@ -8282,6 +8309,11 @@ pub const ComputeBackend = struct {
     pub fn activationMultiply(self: *const ComputeBackend, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) !?CT {
         const op = self.vtable.activationMultiply orelse return null;
         return op(self.ptr, gate, up, activation);
+    }
+
+    pub fn activationMultiplyBounded(self: *const ComputeBackend, request: *const ActivationMultiplyBoundedRequest) !?CT {
+        const op = self.vtable.activationMultiplyBounded orelse return null;
+        return op(self.ptr, request);
     }
 
     pub fn activationMultiplySliceLastDim(self: *const ComputeBackend, gate: CT, source: CT, start: usize, stop: usize, activation: DecoderRuntimeActivationKind) !?CT {

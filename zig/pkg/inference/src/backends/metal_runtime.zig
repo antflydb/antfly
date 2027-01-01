@@ -10429,6 +10429,68 @@ pub fn decoderRuntimeApplyActivationMultiply(
     return null;
 }
 
+pub extern fn antfly_metal_decode_runtime_apply_activation_multiply_bounded_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    activation_kind: u32,
+    gate_handle: ?*anyopaque,
+    gate_offset: usize,
+    up_handle: ?*anyopaque,
+    up_offset: usize,
+    total: usize,
+    flags: u32,
+    bounds: *const [6]f32,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+
+/// `clip(activation(clip(gate)) * clip(up))` of equal-shaped device rows in
+/// one pass; null where the runtime declines.
+pub fn decoderRuntimeApplyActivationMultiplyBounded(
+    self: anytype,
+    gate: MetalTensor,
+    up: MetalTensor,
+    activation: ops.DecoderRuntimeActivationKind,
+    gate_bounds: ops.ScalarBounds,
+    up_bounds: ops.ScalarBounds,
+    output_bounds: ops.ScalarBounds,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (!gate.isDevice() or !up.isDevice() or gate.dtype != .f32 or up.dtype != .f32) return null;
+    const total = gate.elemCount();
+    if (total == 0 or up.elemCount() != total) return null;
+    var flags: u32 = 0;
+    var bounds: [6]f32 = @splat(0);
+    for ([_]ops.ScalarBounds{ gate_bounds, up_bounds, output_bounds }, 0..) |b, i| {
+        if (b.min) |v| {
+            flags |= @as(u32, 1) << @intCast(2 * i);
+            bounds[2 * i] = v;
+        }
+        if (b.max) |v| {
+            flags |= @as(u32, 2) << @intCast(2 * i);
+            bounds[2 * i + 1] = v;
+        }
+    }
+    var output = try MetalTensor.deviceAllocate(runtime, total * @sizeOf(f32), .private, gate.shape());
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_apply_activation_multiply_bounded_device(
+        runtime,
+        @backingInt(activation),
+        gate.deviceHandle(),
+        gate.deviceByteOffset(),
+        up.deviceHandle(),
+        up.deviceByteOffset(),
+        total,
+        flags,
+        &bounds,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    if (rc == 0) return output;
+    output.deinit();
+    return null;
+}
+
 pub fn decoderRuntimeApplyActivationMultiplyInto(
     self: anytype,
     gate: MetalTensor,

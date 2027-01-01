@@ -623,13 +623,42 @@ pub const Encoder = struct {
         };
         defer cb.free(after_attention);
         const normalized = try cb.rmsNorm(after_attention, l.mlp_norm, w, c.epsilon);
+        // A backend with the bounded product applies the gate and up output
+        // clips and the down projection's input clip in the product's pass.
+        const bounded = cb.vtable.activationMultiplyBounded != null and
+            (l.gate.clipsOutput() or l.up.clipsOutput() or l.down.clipsInput());
+        var down_linear = l.down;
         const gated = blk: {
             defer cb.free(normalized);
             var gate_up: [2]CT = undefined;
-            try self.sharedClippedProjections(normalized, &.{ l.gate, l.up }, rows, w, c.inner, &gate_up);
+            var gate_linear = l.gate;
+            var up_linear = l.up;
+            if (bounded) {
+                gate_linear.output_min = null;
+                gate_linear.output_max = null;
+                up_linear.output_min = null;
+                up_linear.output_max = null;
+            }
+            try self.sharedClippedProjections(normalized, &.{ gate_linear, up_linear }, rows, w, c.inner, &gate_up);
             defer for (gate_up) |t| cb.free(t);
-            const gate = gate_up[0];
-            const up = gate_up[1];
+            if (bounded) {
+                if (try cb.activationMultiplyBounded(&.{
+                    .gate = gate_up[0],
+                    .up = gate_up[1],
+                    .activation = .gelu,
+                    .gate_bounds = .{ .min = l.gate.output_min, .max = l.gate.output_max },
+                    .up_bounds = .{ .min = l.up.output_min, .max = l.up.output_max },
+                    .output_bounds = .{ .min = l.down.input_min, .max = l.down.input_max },
+                })) |product| {
+                    down_linear.input_min = null;
+                    down_linear.input_max = null;
+                    break :blk product;
+                }
+            }
+            const gate = if (bounded and l.gate.clipsOutput()) (try cb.clampScalar(gate_up[0], l.gate.output_min, l.gate.output_max)) orelse return error.UnsupportedOperation else gate_up[0];
+            defer if (gate != gate_up[0]) cb.free(gate);
+            const up = if (bounded and l.up.clipsOutput()) (try cb.clampScalar(gate_up[1], l.up.output_min, l.up.output_max)) orelse return error.UnsupportedOperation else gate_up[1];
+            defer if (up != gate_up[1]) cb.free(up);
             if (try cb.activationMultiply(gate, up, .gelu)) |product| break :blk product;
             const activated = try cb.gelu(gate);
             defer cb.free(activated);
@@ -637,7 +666,7 @@ pub const Encoder = struct {
         };
         const down = blk: {
             defer cb.free(gated);
-            break :blk try self.clippedProjection(gated, l.down, rows, c.inner, w);
+            break :blk try self.clippedProjection(gated, down_linear, rows, c.inner, w);
         };
         defer cb.free(down);
         self.mark(.projections);

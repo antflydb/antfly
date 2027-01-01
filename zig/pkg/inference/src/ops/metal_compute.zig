@@ -34773,6 +34773,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(output);
     }
 
+    fn activationMultiplyBoundedOp(ctx: *anyopaque, request: *const ops.ActivationMultiplyBoundedRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const gate_tensor = denseDeviceF32(request.gate) orelse return null;
+        const up_tensor = denseDeviceF32(request.up) orelse return null;
+        const output = (try metal_runtime.decoderRuntimeApplyActivationMultiplyBounded(
+            self.provider_impl,
+            gate_tensor,
+            up_tensor,
+            request.activation,
+            request.gate_bounds,
+            request.up_bounds,
+            request.output_bounds,
+        )) orelse return null;
+        return self.takeTensor(output);
+    }
+
     /// `(activation(x G^T) * rhs) P^T` for one row whose two weights are
     /// Q4_0 (the plan's `gated-rhs-projection` rewrite): two launches
     /// through the weights' linear slots, the gate's activation and
@@ -42987,6 +43003,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // Consume packed gate/up rows on device without separate slice buffers.
         vt.packedGeluMultiply = packedGeluMultiplyOp;
         vt.activationMultiply = activationMultiplyOp;
+        vt.activationMultiplyBounded = activationMultiplyBoundedOp;
         vt.debugTimingSnapshot = debugTimingSnapshotOp;
         vt.directFamilyTimingSnapshot = directFamilyTimingSnapshotOp;
         vt.resetDebugTimingStats = resetDebugTimingStatsOp;

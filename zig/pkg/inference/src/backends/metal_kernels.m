@@ -2536,6 +2536,7 @@ typedef struct antfly_metal_decode_runtime {
     uint8_t a4b_specialized_id_reported;
     bool routed_gate_four_simdgroups;
     bool routed_down_four_simdgroups;
+    id<MTLComputePipelineState> activation_multiply_bounded_pipeline;
     // Set for frames whose model has no ordered-sum history to keep (plan
     // frames): single rows reduce across a SIMD group instead of one lane.
     bool parallel_row_kernels;
@@ -15325,6 +15326,18 @@ static NSString *antfly_metal_shader_source(void) {
            "    uint total = p.rows * p.dim; if (gid >= total) return;\n"
            "    float y = antfly_apply_activation_scalar(gate[gid], p.activation_kind);\n"
            "    output[gid] = y == 0.0f ? 0.0f : y * up[gid];\n"
+           "}\n"
+           "// Clipped gated product: each operand, then the product, clipped as a\n"
+           "// separate clip pass would (max with the lower bound, then min with the\n"
+           "// upper; `flags` bits 0-5 mark gate, up and output lower/upper bounds).\n"
+           "kernel void antfly_apply_activation_multiply_bounded_1x(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device float *output [[buffer(2)]], constant float *bounds [[buffer(3)]], constant uint *meta [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    if (gid >= meta[0]) return; const uint flags = meta[1];\n"
+           "    float g = gate[gid]; if ((flags & 1u) != 0u) g = max(g, bounds[0]); if ((flags & 2u) != 0u) g = min(g, bounds[1]);\n"
+           "    float u = up[gid]; if ((flags & 4u) != 0u) u = max(u, bounds[2]); if ((flags & 8u) != 0u) u = min(u, bounds[3]);\n"
+           "    float y = antfly_apply_activation_scalar(g, meta[2]);\n"
+           "    float v = y == 0.0f ? 0.0f : y * u;\n"
+           "    if ((flags & 16u) != 0u) v = max(v, bounds[4]); if ((flags & 32u) != 0u) v = min(v, bounds[5]);\n"
+           "    output[gid] = v;\n"
            "}\n"
            "kernel void antfly_apply_activation_multiply_ordered_f32(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_apply_activation_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.rows * p.dim; if (gid >= total) return;\n"
@@ -72252,6 +72265,62 @@ int antfly_metal_decode_runtime_apply_activation_multiply_device(
         NSUInteger thread_width = runtime->activation_multiply_pipeline.maxTotalThreadsPerThreadgroup;
         if (thread_width == 0) thread_width = 64;
         if (thread_width > total && total > 0) thread_width = total;
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(thread_width, 1, 1));
+        if (!planned_encoder) [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
+    }
+}
+
+// `clip(activation(clip(gate)) * clip(up))` in one pass (flags bits 0-5:
+// gate, up and output lower/upper bounds in `bounds[0..6]`).
+int antfly_metal_decode_runtime_apply_activation_multiply_bounded_device(
+    antfly_metal_decode_runtime *runtime,
+    uint32_t activation_kind,
+    void *gate_handle,
+    size_t gate_offset,
+    void *up_handle,
+    size_t up_offset,
+    size_t total,
+    uint32_t flags,
+    const float *bounds,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || gate_handle == NULL || up_handle == NULL || output_handle == NULL || bounds == NULL) return -1;
+    if (runtime->activation_multiply_bounded_pipeline == nil && runtime->precise_library != nil)
+        runtime->activation_multiply_bounded_pipeline = antfly_metal_make_pipeline(runtime->device, runtime->precise_library, @"antfly_apply_activation_multiply_bounded_1x");
+    if (runtime->activation_multiply_bounded_pipeline == nil) return -2;
+    if (total == 0 || total > UINT32_MAX || flags > 63u) return -3;
+    @autoreleasepool {
+        id<MTLBuffer> gate_buffer = (__bridge id<MTLBuffer>)gate_handle;
+        id<MTLBuffer> up_buffer = (__bridge id<MTLBuffer>)up_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        const size_t bytes = total * sizeof(float);
+        if (gate_offset > gate_buffer.length || bytes > gate_buffer.length - gate_offset) return -6;
+        if (up_offset > up_buffer.length || bytes > up_buffer.length - up_offset) return -7;
+        if (output_offset > output_buffer.length || bytes > output_buffer.length - output_offset) return -8;
+        if (antfly_metal_decode_runtime_prepare_planned_compute_binary_accesses(
+                runtime, gate_buffer, gate_offset, bytes, up_buffer, up_offset, bytes,
+                output_buffer, output_offset, bytes, -9) != 0) return -9;
+        float bound_values[6];
+        memcpy(bound_values, bounds, sizeof(bound_values));
+        const uint32_t meta[4] = { (uint32_t)total, flags, activation_kind, 0u };
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command_buffer == nil) return -10;
+        id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+        const BOOL planned_encoder = (encoder != nil);
+        if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder(command_buffer);
+        if (encoder == nil) return -11;
+        antfly_metal_set_compute_pipeline(encoder, runtime->activation_multiply_bounded_pipeline);
+        [encoder setBuffer:gate_buffer offset:gate_offset atIndex:0];
+        [encoder setBuffer:up_buffer offset:up_offset atIndex:1];
+        [encoder setBuffer:output_buffer offset:output_offset atIndex:2];
+        [encoder setBytes:bound_values length:sizeof(bound_values) atIndex:3];
+        [encoder setBytes:meta length:sizeof(meta) atIndex:4];
+        NSUInteger thread_width = runtime->activation_multiply_bounded_pipeline.maxTotalThreadsPerThreadgroup;
+        if (thread_width == 0) thread_width = 64;
+        if (thread_width > total) thread_width = total;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(thread_width, 1, 1));
         if (!planned_encoder) [encoder endEncoding];
         return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
