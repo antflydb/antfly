@@ -10168,6 +10168,13 @@ pub const HostedProvisionedTableReadSource = struct {
     fn retryReadIndexLookup(opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency, err: anyerror) !void {
         if (!opts.retry_remote_read_index or consistency != .read_index) return err;
         switch (err) {
+            // A local owner may exhaust its half of a captured read's
+            // budget while revalidating the catalog. The next voter still
+            // has to check the same fence and complete its own ReadIndex.
+            error.CatalogRoutingSnapshotTimeout => {
+                if (!opts.route_captured_group or opts.execution_deadline_ns == null) return err;
+                try checkLookupOptionsActive(opts);
+            },
             error.Timeout,
             // The catalog already selected this group. A voter that has
             // unmounted it cannot establish either a result or absence.
@@ -10339,8 +10346,8 @@ pub const HostedProvisionedTableReadSource = struct {
     fn destinationLookupOptions(self: *HostedProvisionedTableReadSource, opts: db_mod.types.LookupOptions, remote: bool) !db_mod.types.LookupOptions {
         if (!opts.route_captured_group) return opts;
         if (remote) {
-            const secret = self.internal_service_secret orelse return error.StorageReadTemporarilyUnavailable;
-            if (secret.len == 0) return error.StorageReadTemporarilyUnavailable;
+            const secret = self.internal_service_secret orelse return error.InternalServiceSecretMissing;
+            if (secret.len == 0) return error.InternalServiceSecretMissing;
         }
         var forwarded = opts;
         forwarded.route_captured_group = false;
@@ -27788,6 +27795,7 @@ fn consumerTests() type {
                 route_unavailable: bool = false,
                 catalog_route_missing: bool = false,
                 captured_only: bool = false,
+                catalog_stalls: u8 = 0,
                 local_first: bool = false,
                 cancel_on_reply: ?*std.atomic.Value(bool) = null,
                 projection_error: ?anyerror = null,
@@ -27903,6 +27911,10 @@ fn consumerTests() type {
                 fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.captured_only and (query != .group or query.group != 7)) return error.UnexpectedKeyRouting;
+                    if (self.catalog_stalls != 0) {
+                        self.catalog_stalls -= 1;
+                        return .timed_out;
+                    }
                     if (self.catalog_route_missing) return .not_found;
                     const groups = try alloc.alloc(table_catalog.CatalogGroupRoute, 1);
                     groups[0] = .{ .group_id = 7, .range_id = 7, .identity_namespace = .{ .table_id = 1, .shard_id = 7, .range_id = 7 } };
@@ -28062,6 +28074,29 @@ fn consumerTests() type {
                 var stale = cut;
                 stale.topology_epoch += 1;
                 try std.testing.expectError(error.TopologyChanged, coordinator.source().lookupCapturedGroup(a, stale, "rows", "", options, .read_index));
+                // A captured read can lose a catalog probe before contacting
+                // any voter. Revalidate only this same cut, once. A second
+                // stall or a topology change must still fail closed.
+                {
+                    const saved = fixture;
+                    defer fixture = saved;
+                    fixture.reads = 0;
+                    fixture.catalog_stalls = 2;
+                    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, coordinator.source().lookupCapturedGroup(a, cut, "rows", "", options, .read_index));
+                    try std.testing.expectEqual(1, fixture.catalog_stalls);
+                    var bounded = options;
+                    bounded.execution_deadline_ns = bounded.executionNowNs() +| 5 * std.time.ns_per_s;
+                    fixture.catalog_stalls = 3;
+                    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, coordinator.source().lookupCapturedGroup(a, cut, "rows", "", bounded, .read_index));
+                    try std.testing.expectEqual(1, fixture.catalog_stalls);
+                    try std.testing.expectError(error.TopologyChanged, coordinator.source().lookupCapturedGroup(a, stale, "rows", "", bounded, .read_index));
+                    try std.testing.expectEqual(0, fixture.reads);
+                    fixture.catalog_stalls = 1;
+                    var resumed = (try coordinator.source().lookupCapturedGroup(a, cut, "rows", "", bounded, .read_index)) orelse return error.MissingEvidence;
+                    defer resumed.deinit(a);
+                    try std.testing.expectEqualStrings("[]", resumed.json);
+                    try std.testing.expectEqual(2, fixture.reads);
+                }
                 var expired = cut;
                 expired.admission_deadline_ns = 0;
                 try std.testing.expectError(error.Timeout, coordinator.source().lookupCapturedGroup(a, expired, "rows", "", options, .read_index));
@@ -28099,9 +28134,12 @@ fn consumerTests() type {
                     control.execution_deadline_ns = control.executionNowNs() +| 5 * std.time.ns_per_s;
                     signal.store(false, .release);
                     request_signal.store(false, .release);
-                    fallback.internal_service_secret = null;
-                    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index));
-                    try std.testing.expectEqual(local_count, fixture.reads);
+                    for ([_]?[]const u8{ null, "" }) |missing| {
+                        fixture.reads = 0;
+                        fallback.internal_service_secret = missing;
+                        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index));
+                        try std.testing.expectEqual(local_count, fixture.reads);
+                    }
                     fallback.internal_service_secret = Fixture.captured_key;
                     for ([_]u16{ 401, 403 }) |status| {
                         fixture.status = status;
@@ -28132,10 +28170,11 @@ fn consumerTests() type {
                     // captured five-second audience budget.
                     fixture.cancel_on_reply = null;
                     fixture.status = 200;
-                    for ([_]bool{ false, true }) |stall| {
+                    for ([_]anyerror{ error.ReadIndexTimeout, error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout }) |failure| {
+                        const stall = failure == error.ReadUnavailable;
                         fixture.reads = 0;
                         fixture.first_attempt_ms = null;
-                        fixture.failure = if (stall) error.ReadUnavailable else error.ReadIndexTimeout;
+                        fixture.failure = failure;
                         fixture.unavailable = if (stall) 0 else local_count + 1;
                         fixture.timeouts = if (stall) local_count + 1 else 0;
                         var evidence = (try fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index)) orelse return error.MissingEvidence;
