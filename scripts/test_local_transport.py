@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 
 from recovery import local_transport as local
-from recovery import loopback_storage, quepaxa_qualification
+from recovery import loopback_storage, quepaxa_qualification, tenant_qualification
 from recovery.evidence import canonical_json_sha256
 
 
@@ -4642,6 +4642,175 @@ def test_tenant_phase_evidence(tmp_path, bad):
         local.verify_results(path, matrix)
 
 
+@pytest.fixture
+def tenant_reports(tools, monkeypatch):
+    # Exercise the real JUnit reader and package fingerprinting for every drill.
+    def run(command, *, env, **kwargs):
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        results(
+            Path(junit.split("=", 1)[1]),
+            local.expected_cases(local.FOCUSED[focus]),
+            volume=env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1",
+        )
+
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
+    monkeypatch.setattr(local.subprocess, "run", run)
+    reports = {}
+    for focus in local.TENANT_FOCUSES:
+        reports[focus] = local.qualify_focused(tools[0], focus)
+    return reports
+
+
+def _tenant_inputs(tmp_path, reports):
+    receipts = []
+    for name, report in reports.items():
+        path = tmp_path / f"{name}.json"
+        raw = json.dumps(report, sort_keys=True).encode() + b"\n"
+        path.write_bytes(raw)
+        receipts.append((path, hashlib.sha256(raw).hexdigest()))
+    return dict(
+        receipts=receipts,
+        binary_sha256=local.fingerprint(tmp_path / "antfly")[1],
+        probe_sha256=local.fingerprint(tmp_path / "utility")[1],
+        max_age_seconds=600,
+    )
+
+
+def test_tenant_suite_reconciles_reordered_reports(tmp_path, tenant_reports, capsys):
+    inputs = _tenant_inputs(tmp_path, tenant_reports)
+    argv = [
+        "--binary-sha256",
+        inputs["binary_sha256"],
+        "--probe-sha256",
+        inputs["probe_sha256"],
+        "--max-age-seconds",
+        str(inputs["max_age_seconds"]),
+    ]
+    for path, digest in reversed(inputs["receipts"]):
+        argv.extend(["--receipt", str(path), digest])
+    tenant_qualification.main(argv)
+    summary = json.loads(capsys.readouterr().out)
+    counts = {
+        "encrypted-tenant-sdk": 6,
+        "protected-tenant-recovery": 2,
+        "tenant-chain-recovery": 2,
+        "tenant-fleet-recovery": 4,
+        "mounted-tenant-recovery": 2,
+    }
+    assert summary == {
+        "scope": "local-loopback/tenant-recovery-suite",
+        "status": "consistent",
+        "sha256": {
+            "antfly": inputs["binary_sha256"],
+            "tenant_sdk": inputs["probe_sha256"],
+        },
+        "started_at": min(r["started_at"] for r in tenant_reports.values()),
+        "finished_at": max(r["finished_at"] for r in tenant_reports.values()),
+        "drills": {
+            path.stem: {"cases": counts[path.stem], "report_sha256": digest}
+            for path, digest in inputs["receipts"]
+        },
+    }
+    assert summary["drills"].keys() == counts.keys()
+
+
+@pytest.mark.parametrize(
+    "focus,field,value,error",
+    [
+        (local.TENANT_STORAGE_FOCUS, "sha256.antfly", "a" * 64, "package evidence"),
+        (local.TENANT_CHAIN_FOCUS, "sha256.tenant_sdk", "b" * 64, "package evidence"),
+        (local.TENANT_VOLUME_FOCUS, "passed", [], "package evidence"),
+        (local.TENANT_STORAGE_FOCUS, "selection", {}, "package evidence"),
+        (local.TENANT_FLEET_FOCUS, "scope", "local-loopback/other", "tenant scope"),
+        (local.TENANT_CHAIN_FOCUS, "status", "failed", "evidence fields"),
+        (local.TENANT_CHAIN_FOCUS, "started_at", "2000-01-01T00:00:00+00:00", "window"),
+        (local.TENANT_FOCUS, "finished_at", "2100-01-01T00:00:00+00:00", "interval"),
+        (local.TENANT_VOLUME_FOCUS, "volume_recovery.verified_remounts", 5, "receipts"),
+        (
+            local.TENANT_VOLUME_FOCUS,
+            "raft_to_raft_tenant_recovery.source_detached",
+            True,
+            "receipts",
+        ),
+        (
+            local.TENANT_FLEET_FOCUS,
+            "raft_tenant_fleet_recovery.chain.admitted_members",
+            1,
+            "receipts",
+        ),
+        (
+            local.TENANT_FLEET_FOCUS,
+            "quepaxa_tenant_fleet_recovery.merged.target_backend",
+            "raft",
+            "receipts",
+        ),
+        (local.TENANT_FOCUS, "tenant_restore.verify.readback_rows", 8193.0, "readback"),
+        (local.TENANT_FOCUS, "tenant_restore.verify.readback_rows", 8192, "readback"),
+        (local.TENANT_FOCUS, "tenant_restore.verify.source_status", "403", "status"),
+        (local.TENANT_FOCUS, "tenant_restore.resume.source_status", 200, "status"),
+        (local.TENANT_FOCUS, "tenant_cold_recovery.source_status", 403.0, "receipts"),
+    ],
+)
+def test_tenant_suite_rechecks_pinned_observations(
+    tmp_path, tenant_reports, focus, field, value, error
+):
+    row = tenant_reports[focus]
+    *parents, name = field.split(".")
+    for parent in parents:
+        row = row[parent]
+    row[name] = value
+    with pytest.raises(ValueError, match=error):
+        tenant_qualification.qualify_suite(**_tenant_inputs(tmp_path, tenant_reports))
+
+
+def test_tenant_suite_rejects_single_generation_in_chain(tmp_path, tenant_reports):
+    # The same backend and field name carry different obligations in these scopes.
+    key = "quepaxa_to_quepaxa_tenant_recovery"
+    protected = tenant_reports[local.TENANT_STORAGE_FOCUS]
+    tenant_reports[local.TENANT_CHAIN_FOCUS][key] = protected[key]
+    with pytest.raises(ValueError, match="inconsistent tenant receipts"):
+        tenant_qualification.qualify_suite(**_tenant_inputs(tmp_path, tenant_reports))
+
+
+@pytest.mark.parametrize(
+    "fault,error",
+    [
+        ("missing", "all tenant reports"),
+        ("duplicate", "repeated tenant scope"),
+        ("oversized", "metadata too large"),
+        ("changed", "approved digest"),
+        ("replaced", "changed during verification"),
+    ],
+)
+def test_tenant_suite_requires_distinct_unchanged_files(
+    tmp_path, tenant_reports, monkeypatch, fault, error
+):
+    inputs = _tenant_inputs(tmp_path, tenant_reports)
+    receipts = inputs["receipts"]
+    path, _ = receipts[0]
+    if fault == "missing":
+        receipts.pop()
+    elif fault == "duplicate":
+        receipts[-1] = receipts[0]
+    elif fault == "oversized":
+        path.write_bytes(b" " * ((1 << 20) + 1))
+    elif fault == "changed":
+        path.write_bytes(path.read_bytes() + b"\n")
+    else:
+        check = tenant_qualification.current_generations
+
+        def replace_first(*args, **kwargs):
+            # Same bytes and approved digest, different physical generation.
+            successor = tmp_path / "replacement"
+            successor.write_bytes(path.read_bytes())
+            successor.replace(path)
+            return check(*args, **kwargs)
+
+        monkeypatch.setattr(tenant_qualification, "current_generations", replace_first)
+    with pytest.raises(ValueError, match=error):
+        tenant_qualification.qualify_suite(**inputs)
+
+
 @pytest.mark.parametrize(
     "focus,setting",
     [
@@ -7137,7 +7306,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 276
+    assert len(_engine_results()) == 285
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
