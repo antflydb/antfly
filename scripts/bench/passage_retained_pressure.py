@@ -20,11 +20,13 @@ request plan, per-query traces and ordered-result hashes stay on the test host.
 """
 
 import argparse
+import copy
 import hashlib
 import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -467,23 +469,56 @@ def lookup_totals(rows):
     return totals
 
 
-def layout_selection(plan, manifest, count):
-    """Bind private copy multiplicities to the exact plan the worker samples."""
-    raw = plan.read_bytes()
+def selected_layout(raw, manifest, count):
+    """Select requests and labels from the same verified bytes."""
     spec = json.loads(manifest.read_bytes())
+    source = json.loads(raw)
     copies = spec["copies"]
     if (
         spec["plan_sha256"] != hashlib.sha256(raw).hexdigest()
+        or not isinstance(source, list)
         or not isinstance(copies, list)
-        or len(copies) != len(json.loads(raw))
+        or len(copies) != len(source)
         or not 0 < count <= len(copies)
         or any(type(n) is not int or n not in (2, 3) for n in copies)
     ):
         raise ValueError("unmatched posting layout")
-    selected = [copies[i * len(copies) // count] for i in range(count)]
+    indices = [i * len(copies) // count for i in range(count)]
+    selected = [copies[i] for i in indices]
     if min(selected.count(n) for n in (2, 3)) < 10:
         raise ValueError("insufficient layout samples")
-    return selected
+    return [source[i] for i in indices], selected
+
+
+def filter_pairs(selected, copies):
+    """Keep the first request of each layout per shared vector, in plan order."""
+    groups = {}
+    for query, label in zip(selected, copies, strict=True):
+        vector = query["vector"]
+        if len(vector) != 768 or any(
+            type(x) not in (float, int) or not math.isfinite(x) for x in vector
+        ):
+            raise ValueError("invalid paired vector")
+        # Match the Zig worker's f32 inputs, including the sign of zero.
+        key = struct.pack("<768f", *vector)
+        groups.setdefault(key, {}).setdefault(label, query)
+    pairs = []
+    for group in groups.values():
+        if len(group) != 2:
+            continue
+        a, b = group[2], group[3]
+        if a["filter"] == b["filter"] or set(a["eligible"]) == set(b["eligible"]):
+            raise ValueError("indistinguishable paired scopes")
+        pairs.extend((a, b))
+    if len(pairs) < 20:
+        raise ValueError("insufficient shared vectors")
+    return pairs
+
+
+def swap_neighbors(values):
+    if len(values) % 2:
+        raise ValueError("incomplete pair")
+    return [values[i ^ 1] for i in range(len(values))]
 
 
 ORDINAL_TIMERS = ("resolution_ns", "hbc_ns", "leaf_lookup_ns", "rerank_ns")
@@ -736,8 +771,10 @@ def incomplete_receipt(rc, opened, passes, partial, before, after):
     )
 
 
-def ordered_digest(digests, reverse):
+def ordered_digest(digests, reverse, pair_order=None):
     """Bind results to the original selected plan, even when dispatch is reversed."""
+    if pair_order == "three-first":
+        digests = swap_neighbors(digests)
     return hashlib.sha256(
         b"".join(reversed(digests) if reverse else digests)
     ).hexdigest()
@@ -745,22 +782,57 @@ def ordered_digest(digests, reverse):
 
 def measure(args):
     copies = None
+    order = args.pair_order
     if args.layout:
         if os.environ.get("ANTFLY_BENCH_RETAINED_STAGE_IO") != "1":
             raise ValueError("layout requires stage instrumentation")
-        copies = layout_selection(args.plan, args.layout, args.queries)
-    if not args.reverse:
+        selected, copies = selected_layout(
+            args.plan.read_bytes(), args.layout, args.queries
+        )
+    if not args.reverse and not order:
+        if copies:
+            del selected
         return run_probe(args, args.plan, copies)
     if not copies:
-        raise ValueError("reverse requires an authenticated layout")
-    # Select before reversing so a non-divisible stride still compares the
-    # same requests. Keep even the temporary private plan beside its source.
-    source = json.loads(args.plan.read_bytes())
-    selected = [source[i * len(source) // args.queries] for i in range(args.queries)]
+        raise ValueError("reordering requires an authenticated layout")
+    if order:
+        if args.reverse or order not in ("two-first", "three-first"):
+            raise ValueError("invalid paired dispatch")
+        selected = filter_pairs(selected, copies)
+        args = copy.copy(args)
+        args.queries = len(selected)
+        args.pair_digest = hashlib.sha256(
+            json.dumps(selected, allow_nan=False).encode()
+        ).hexdigest()
+        copies = [2, 3] * (len(selected) // 2)
+        if order == "three-first":
+            selected, copies = swap_neighbors(selected), swap_neighbors(copies)
+    else:
+        selected.reverse()
+        copies.reverse()
+    # Never write a private subset outside the source directory.
     with tempfile.TemporaryDirectory(dir=args.plan.parent) as work:
-        plan = Path(work) / "reverse.json"
-        plan.write_text(json.dumps(selected[::-1], allow_nan=False))
-        return run_probe(args, plan, copies[::-1])
+        plan = Path(work) / "dispatch.json"
+        plan.write_text(json.dumps(selected, allow_nan=False))
+        del selected
+        return run_probe(args, plan, copies)
+
+
+def paired_environment(binary):
+    """Fingerprint the worker, resource limits and experimental overrides locally."""
+    with binary.open("rb") as f:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    envelope = {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith(("ANTFLY_EXPERIMENT_", "ANTFLY_BENCH_"))
+    }
+    for name in ("memory.max", "memory.swap.max", "cpu.max", "io.max"):
+        envelope[name] = (Path("/sys/fs/cgroup") / name).read_text()
+    digest.update(json.dumps(envelope, sort_keys=True).encode())
+    return digest.hexdigest()
 
 
 def run_probe(args, plan, copies):
@@ -806,6 +878,7 @@ def run_probe(args, plan, copies):
         row.split()[0] == dev and f"riops={args.iops}" in row.split() for row in caps
     ):
         raise ValueError("unverified read cap")
+    envelope = paired_environment(args.binary) if args.pair_order else None
     # Advisory eviction is local to the stopped disposable fixture only.
     if args.cold:
         for path in root.rglob("*"):
@@ -949,7 +1022,9 @@ def run_probe(args, plan, copies):
                         passes.append(
                             summarize(rows, copies)
                             | {
-                                "digest": ordered_digest(digests, args.reverse),
+                                "digest": ordered_digest(
+                                    digests, args.reverse, args.pair_order
+                                ),
                                 "posting_requests": posting.totals(),
                             }
                         )
@@ -989,6 +1064,11 @@ def run_probe(args, plan, copies):
         # Keep the assignment hash in the private receipt only. Equal
         # cohort sizes alone cannot detect a different label order.
         reversed_plan=args.reverse,
+        pair_order=args.pair_order,
+        pair_digest=getattr(args, "pair_digest", None),
+        pair_environment=envelope,
+        cold=args.cold,
+        iops=args.iops,
         layout_digest=hashlib.sha256(bytes(copies)).hexdigest() if copies else None,
         navigation=navigation,
         release_ns=release_ns,
@@ -1020,8 +1100,14 @@ if __name__ == "__main__":
     for name in ("binary", "root", "plan"):
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--queries", type=int, default=408)
-    ap.add_argument(
+    dispatch = ap.add_mutually_exclusive_group()
+    dispatch.add_argument(
         "--reverse", action="store_true", help="Reverse the sampled request order"
+    )
+    dispatch.add_argument(
+        "--pair-order",
+        choices=("two-first", "three-first"),
+        help="Compare one request per copy count for every shared vector",
     )
     ap.add_argument(
         "--layout", type=Path, help="Private plan-bound copy multiplicities"

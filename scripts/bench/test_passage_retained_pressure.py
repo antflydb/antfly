@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
 import copy
 import hashlib
 import json
@@ -27,6 +28,7 @@ import passage_retained_pressure as pressure
 from passage_retained_report import (
     admission_burst,
     comparison,
+    filter_crossover,
     verified_latency,
     verified_layout,
 )
@@ -227,7 +229,9 @@ class RetainedPressureTest(unittest.TestCase):
                     }
                 )
             )
-            args = mock.Mock(plan=plan, layout=layout, reverse=True, queries=23)
+            args = argparse.Namespace(
+                plan=plan, layout=layout, reverse=True, queries=23, pair_order=None
+            )
 
             def check(_, path, copies):
                 self.assertEqual(json.loads(path.read_text()), source[44::-2])
@@ -258,12 +262,130 @@ class RetainedPressureTest(unittest.TestCase):
                     }
                 )
             )
-            self.assertEqual(pressure.layout_selection(plan, manifest, 20), [2, 3] * 10)
+            self.assertEqual(
+                pressure.selected_layout(plan.read_bytes(), manifest, 20)[1],
+                [2, 3] * 10,
+            )
             with self.assertRaises(ValueError):
-                pressure.layout_selection(plan, manifest, 10)
+                pressure.selected_layout(plan.read_bytes(), manifest, 10)
             plan.write_text(json.dumps([{"changed": True}] * 40))
             with self.assertRaises(ValueError):
-                pressure.layout_selection(plan, manifest, 20)
+                pressure.selected_layout(plan.read_bytes(), manifest, 20)
+
+    def test_swap_filters_keeps_vector_order_and_results(self):
+        with tempfile.TemporaryDirectory() as root:
+            plan = pathlib.Path(root) / "plan"
+            layout = pathlib.Path(root) / "layout"
+            # Different first occurrence order, duplicate three-copy scope,
+            # and one unmatched vector. Only ten questions can be paired.
+            source = [
+                {"vector": [i] * 768, "filter": str(c), "eligible": [str(c)]}
+                for c, indices in ((3, range(11)), (2, reversed(range(10))), (3, [1]))
+                for i in indices
+            ]
+            plan.write_text(json.dumps(source))
+            layout.write_text(
+                json.dumps(
+                    {
+                        "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+                        "copies": [int(q["filter"]) for q in source],
+                    }
+                )
+            )
+            args = argparse.Namespace(
+                plan=plan, layout=layout, reverse=False, queries=len(source)
+            )
+
+            def check(opts, path, copies):
+                selected = json.loads(path.read_text())
+                self.assertEqual(
+                    [q["vector"][0] for q in selected], [i // 2 for i in range(20)]
+                )
+                self.assertEqual([int(q["filter"]) for q in selected], copies)
+                self.assertEqual(opts.queries, 20)
+                digests = [
+                    hashlib.sha256(json.dumps(q).encode()).digest() for q in selected
+                ]
+                return (
+                    path,
+                    copies,
+                    opts.pair_digest,
+                    pressure.ordered_digest(digests, False, opts.pair_order),
+                )
+
+            with (
+                mock.patch.dict(
+                    pressure.os.environ, ANTFLY_BENCH_RETAINED_STAGE_IO="1"
+                ),
+                mock.patch.object(pressure, "run_probe", side_effect=check),
+            ):
+                args.pair_order = "two-first"
+                a = pressure.measure(args)
+                args.pair_order = "three-first"
+                b = pressure.measure(args)
+                self.assertEqual(a[1], [2, 3] * 10)
+                self.assertEqual(b[1], [3, 2] * 10)
+                self.assertEqual(a[2:], b[2:])
+                self.assertFalse(a[0].exists() or b[0].exists())
+                self.assertEqual(json.loads(plan.read_text()), source)
+                self.assertEqual(args.queries, len(source))
+                args.reverse = True
+                with self.assertRaises(ValueError):
+                    pressure.measure(args)
+            with self.assertRaisesRegex(ValueError, "insufficient shared"):
+                pressure.filter_pairs(source[:11], [3] * 11)
+            with self.assertRaisesRegex(ValueError, "indistinguishable"):
+                pressure.filter_pairs(source[:1] * 2, [2, 3])
+
+    def test_crossover_requires_the_same_work_and_resource_limits(self):
+        def probe(order, labels):
+            result = fixture()
+            result.update(
+                pair_order=order,
+                pair_digest="a" * 64,
+                pair_environment="b" * 64,
+                layout_digest=hashlib.sha256(bytes(labels * 10)).hexdigest(),
+                reversed_plan=False,
+                cold=True,
+                iops=6000,
+                cache_mib=0,
+                domain=None,
+                stride=10,
+            )
+            for sample in result["samples"]:
+                sample["completed"] *= 10
+            row = self.layout_row()
+            for sample in result["passes"]:
+                sample.update(
+                    pressure.location_profile([row] * 20, labels * 10),
+                    requests=20,
+                    stage_io=pressure.stage_totals([row] * 20),
+                    io={k: v * 20 for k, v in row["io"].items()},
+                )
+            return result
+
+        a = probe("two-first", [2, 3])
+        b = probe("three-first", [3, 2])
+        reports = filter_crossover(a, b)
+        self.assertEqual(reports[1]["passes"][0]["layout"]["triple"]["requests"], 10)
+        self.assertNotIn("private", json.dumps(reports))
+        self.assertNotIn(a["pair_digest"], json.dumps(reports))
+        with self.assertRaises(ValueError):
+            comparison([a, b])
+        for key, value in (
+            ("pair_digest", "c" * 64),
+            ("pair_environment", "d" * 64),
+            ("layout_digest", a["layout_digest"]),
+            ("pair_order", "two-first"),
+            ("iops", 300),
+            ("cold", False),
+            ("stamp", "other"),
+        ):
+            with self.assertRaises(ValueError):
+                filter_crossover(a, b | {key: value})
+        b["passes"][1]["digest"] = "changed"
+        with self.assertRaises(ValueError):
+            filter_crossover(a, b)
 
     def layout_row(self):
         stages = {

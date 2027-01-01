@@ -15,7 +15,9 @@
 
 """Aggregate-only comparison for verified retained-tree probes."""
 
+import hashlib
 import math
+import re
 
 from passage_retained_pressure import (
     DEVICE_STAGES,
@@ -465,7 +467,54 @@ def summarize_probe(probe):
     )
 
 
+def filter_crossover(two_first, three_first):
+    """Compare only the intentional adjacent swaps in two cold runs."""
+    for probe, order, labels in (
+        (two_first, "two-first", [2, 3]),
+        (three_first, "three-first", [3, 2]),
+    ):
+        if (
+            probe.get("pair_order") != order
+            or probe.get("cold") is not True
+            or probe.get("reversed_plan") is not False
+            or not probe.get("passes")
+            or not all(
+                re.fullmatch("[0-9a-f]{64}", probe.get(k) or "")
+                for k in ("pair_digest", "pair_environment")
+            )
+        ):
+            raise ValueError("missing cold paired schedule")
+        for sample in probe["passes"]:
+            n = sample["requests"]
+            if (
+                n < 20
+                or n % 2
+                or n > 4096
+                or probe["layout_digest"]
+                != hashlib.sha256(bytes(labels * (n // 2))).hexdigest()
+                or sample["ordered_mismatches"] != 0
+                or sample["digest"] != probe["passes"][0]["digest"]
+                or any(
+                    sample["layout"][k]["requests"] != n // 2
+                    for k in ("pair", "triple")
+                )
+            ):
+                raise ValueError("invalid filter pairs")
+    if any(
+        two_first[k] != three_first[k]
+        for k in ("pair_environment", "iops", "cache_mib", "domain")
+    ):
+        raise ValueError("different crossover settings")
+    # Only the label order differs. The results and selected requests
+    # have already been bound in canonical two-then-three order.
+    return _compare([two_first, three_first], crossover=True)
+
+
 def comparison(probes):
+    return _compare(probes, crossover=False)
+
+
+def _compare(probes, *, crossover):
     if not probes:
         raise ValueError("no probes")
     if len({x.get("domain") is not None for x in probes}) != 1:
@@ -510,7 +559,16 @@ def comparison(probes):
         if (
             item["stamp"] != first["stamp"]
             or item.get("reversed_plan", False) != first.get("reversed_plan", False)
-            or item.get("layout_digest") != first.get("layout_digest")
+            or item.get("pair_digest") != first.get("pair_digest")
+            or item.get("iops") != first.get("iops")
+            or item.get("cold") != first.get("cold")
+            or (
+                not crossover
+                and (
+                    item.get("pair_order") != first.get("pair_order")
+                    or item.get("layout_digest") != first.get("layout_digest")
+                )
+            )
             or any(
                 (p.get("layout") is not None) != bool(item.get("layout_digest"))
                 for p in item["passes"]
@@ -527,9 +585,11 @@ def comparison(probes):
             raise ValueError("different tree, observation schedule or results")
     reports = [summarize_probe(p) for p in probes]
     populations = {
-        tuple(p["layout"][key]["requests"] for key in ("pair", "triple"))
-        if p["layout"]
-        else None
+        (
+            tuple(p["layout"][key]["requests"] for key in ("pair", "triple"))
+            if p["layout"]
+            else None
+        )
         for r in reports
         for p in r["passes"]
     }
