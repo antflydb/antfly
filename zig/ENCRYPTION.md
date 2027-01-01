@@ -146,9 +146,13 @@ A prepared statement groups by the length of a protected column and
 returns only counts. Revoking the decrypt grant must deny both a populated
 and an empty result on the same connection, while public reads continue
 to work. A second prepared count takes the intersection of protected
-values from two tables. It needs both grants even if one input is empty.
-The fixture checks each withdrawal separately and verifies access after
-regrant and across an election.
+values from two tables. The fixture also compares `EXCEPT` with
+`EXCEPT ALL` on duplicate values and an empty right input. A `UNION ALL`
+projects two unused protected expressions that would divide by zero if
+evaluated. The planner must check both source grants before pruning those
+expressions. Each prepared statement needs both grants even for an empty
+result. The fixture checks each withdrawal separately and verifies access
+after regrant and across an election.
 
 ### Verify statement proof paging
 

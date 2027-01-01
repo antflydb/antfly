@@ -84,6 +84,8 @@ MANAGED_SQL_GRANTS = {
         "set-projection-grants",
         "shared-projection-grants",
         "two-source-set-grants",
+        "two-source-union-all-grants",
+        "two-source-except-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
@@ -4473,7 +4475,15 @@ def test_managed_rotation_rejects_reused_cluster(tmp_path):
         local.verify_results(path, matrix)
 
 
-@pytest.mark.parametrize("marker", ["hidden-group-grants", "two-source-set-grants"])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "hidden-group-grants",
+        "two-source-set-grants",
+        "two-source-union-all-grants",
+        "two-source-except-grants",
+    ],
+)
 def test_managed_sql_rejects_range_evidence_without_nested_grants(tmp_path, marker):
     path = tmp_path / "results.xml"
     suite = results(path, MANAGED_SQL_GRANTS, volume=True)

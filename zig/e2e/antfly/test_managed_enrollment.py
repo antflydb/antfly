@@ -11112,16 +11112,55 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
-        def check_private_intersection_granted():
-            # The lower record and the upper label share one value. The
-            # negative visits in the wide fixture never enter either input.
-            assert read_mixed(private_intersection_count, 3) == [(1,)]
-            assert read_mixed(private_intersection_count, 100) == [(0,)]
+        def unused_two_source_union(record_visits, label_visits):
+            # Both divisions would fail on the selected rows. Binding must
+            # check each table's grant even though execution drops both outputs.
+            return reads.execute(
+                "SELECT sum(d.n), count(*) FROM ("
+                "SELECT visits AS n, octet_length(notes)/(visits-3) AS ignored "
+                "FROM range_records WHERE _id = '0-lower' AND visits = %s UNION ALL "
+                "SELECT visits AS other, octet_length(notes)/(visits-13) AS unused "
+                "FROM range_labels WHERE _id = '0-lower' AND visits = %s) d",
+                (record_visits, label_visits),
+                prepare=True,
+            ).fetchall()
 
-        def check_private_intersection_revoked():
-            for minimum in (3, 100):
+        def private_difference_count(minimum, keep_duplicates):
+            # Restrict the inputs to the original fixture even in the wide run.
+            # Two labels share one value across shards. A different label
+            # matches the lower record, unless the right predicate excludes it.
+            difference = "EXCEPT ALL" if keep_duplicates else "EXCEPT"
+            return reads.execute(
+                "SELECT count(*) FROM ("
+                "SELECT notes FROM range_labels WHERE _id IN "
+                "('0-lower', 'z-upper', 'label-only', 'y-duplicate') "
+                f"{difference} SELECT notes FROM range_records "
+                "WHERE _id = '0-lower' AND visits >= %s) q",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def check_two_source_sets(*, granted):
+            # Reuse the same prepared statements on both sides of each grant
+            # change. Only successful reads may use the admission retry helper.
+            for query, args, expected in (
+                (private_intersection_count, (3,), (1,)),
+                (private_intersection_count, (100,), (0,)),
+                (unused_two_source_union, (3, 13), (16, 2)),
+                (unused_two_source_union, (100, 100), (None, 0)),
+                (private_difference_count, (3, False), (2,)),
+                (private_difference_count, (100, False), (3,)),
+                (private_difference_count, (3, True), (3,)),
+                (private_difference_count, (100, True), (4,)),
+            ):
+                if granted:
+                    assert read_mixed(query, *args) == [expected], (
+                        query.__name__,
+                        args,
+                    )
+                    continue
                 with pytest.raises(psycopg.errors.InsufficientPrivilege) as denied:
-                    private_intersection_count(minimum)
+                    query(*args)
                 assert denied.value.sqlstate == "42501"
 
         def nested_rank(minimum=5):
@@ -13497,9 +13536,9 @@ def test_clustered_managed_relational_range_reads(
             )
         for analyze in (False, True):
             read_mixed(explain_mixed, analyze)
-        check_private_intersection_granted()
+        check_two_source_sets(granted=True)
         change_grant(4, grant=False)
-        check_private_intersection_revoked()
+        check_two_source_sets(granted=False)
         assert read_mixed(private_rows) == rows
         assert read_mixed(public_links) == expected_links
         check_link_denied()
@@ -14395,9 +14434,9 @@ def test_clustered_managed_relational_range_reads(
             assert read_mixed(wide_conditional) == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
         check_hidden_group_granted()
-        check_private_intersection_granted()
+        check_two_source_sets(granted=True)
         change_grant(2, grant=False)
-        check_private_intersection_revoked()
+        check_two_source_sets(granted=False)
         check_hidden_group_revoked()
         _managed_sql_check(record_property, "hidden-group-grants")
         check_link_denied()
@@ -14413,6 +14452,8 @@ def test_clustered_managed_relational_range_reads(
                 explain_mixed(analyze)
         assert read_mixed(label_pairs) == expected_pairs
         _managed_sql_check(record_property, "two-source-set-grants")
+        _managed_sql_check(record_property, "two-source-union-all-grants")
+        _managed_sql_check(record_property, "two-source-except-grants")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             ambiguous_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

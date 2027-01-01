@@ -66,6 +66,8 @@ MANAGED_SQL_CHECKS = {
         "set-projection-grants",
         "shared-projection-grants",
         "two-source-set-grants",
+        "two-source-union-all-grants",
+        "two-source-except-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
