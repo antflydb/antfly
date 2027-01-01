@@ -4151,8 +4151,12 @@ The [runner](../scripts/recovery/sdk_packages.py) packages the Go module
 as a local pre-release ZIP, installs the wheel in an isolated Python
 environment, imports the installed npm tarball through both ESM and
 CommonJS, and builds the replay example from Cargo's unpacked crate.
-The CLI and all five SDK entry points each create a distinct portable
-backup of the encrypted document table. The CLI authenticates each
+The runner builds the packages once and uses them in two independent
+signed cold-worker runs. One uses Raft and one uses QuePaxa. Each run
+keeps its original replication mode throughout.
+
+In each run, the CLI and all five SDK entry points create distinct portable
+backups of the encrypted document table. The CLI authenticates each
 catalog and shard with its respective keyring. The signed cold-worker
 test restores the Go module's archive. Every client must observe the
 original job, backup ID, idempotency key, manifest digest, verifier policy
@@ -4165,10 +4169,12 @@ original row and version, waits for lease release, stops all three data
 voters and scans each destination replica for plaintext markers. It then
 restarts the voters and reads each restored row and version again.
 
-The report includes the package and executable digests. A skipped test
-or a missing, duplicate or unexpected client for any operation fails the run.
+The report includes the package and executable digests. Each backend
+must report all six clients separately for backup, replay and admission.
+A skipped case or a missing, duplicate, misplaced or unexpected client
+fails verification. Results from one backend cannot fill gaps in the other.
 Temporary installs live under `zig/zig-out` and are removed after the run.
-The local macOS run on 2026-12-20 passed backup, replay and fresh
+The local Raft run on macOS on 2026-12-20 passed backup, replay and fresh
 admission for all six clients. All 18 destination replica directories
 passed the marker scan and all six destinations returned the original
 row and version after restart. Metadata logs included transient read
@@ -4195,8 +4201,8 @@ PYTHONPATH=scripts uv run --project zig/e2e/antfly --extra lake \
   > zig/zig-out/sdk-released-reader.json
 ```
 
-The six local clients still own backup, replay and admission. After a cold
-restart the additional reader checks every restored document and its exact
+The six local clients still own backup, replay and admission. After each
+backend's cold restart the reader checks every restored document and its exact
 version, plus each completed job's identity, destination policy and manifest
 evidence. The report lists the supplied reader, its digest, verified
 operations and observed writers separately under `released_python`.
