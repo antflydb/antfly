@@ -35,6 +35,44 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Passage authorization after #2105
+
+[The merge of #2105](https://github.com/antflydb/antfly/commit/6a039643c8)
+brought a new generation path for retrieved passages. The merged engine
+error table matched the generator, including the two standby recovery
+errors. [The authorization change](https://github.com/antflydb/antfly/commit/86bd5557de)
+connects foreground requests, background jobs and A2A calls to the same
+queue, source grant and delivery record.
+
+The stripped Debug generation and retrieval run, log `dd63faada0b7`,
+recorded 18 and 33 passes with no skips, failures or leaks. The counts
+overlap. It matched all five new release checks, including a linked test
+target for three runner configurations, provider cancellation, selected
+field and span verification, research evidence, and revocation between
+the answer and its citations. The linked target does not exercise a
+deployed inference service. The build checked 7,562 source files against
+manifest `81bd6eded6cf`, with local inference disabled.
+
+The release contract now requires 374 named engine results. At
+[`35f934a4ca`](https://github.com/antflydb/antfly/commit/35f934a4ca)
+both hosts matched 668 fixture files, eight v0.3.12 inputs and 360 case
+IDs. Fixture digest `fd2baad1672e` replaces `b0f1c0391d71`. The SDK
+package drill separately requires all six clients on each of Raft and
+QuePaxa. Its 28 offline tests passed.
+
+### SQL regressions before #2105
+
+The stripped Debug CLI `a78022f51d89` and library `10ef6a3863be` matched
+the 7,344 native inputs at [`ce5b727dec`](https://github.com/antflydb/antfly/commit/ce5b727dec).
+Component log `e8ca856d8b91` recorded 986 passes across the focused
+suites. All seven selected proof and activation checks passed. The
+embedded SQL file passed 56 tests. Ten focused checks and 66 further
+SQL and graph cases passed, including integer averages, materialized
+projections and compressed graph reductions. The counts overlap.
+Logs `8f55495d1ebb`, `927d59d2b091` and `87417d7c3696` used the same
+library. These results address the original regressions independently
+of the post-merge build.
+
 ### Post-merge checks on macOS arm64
 
 The stripped Debug CLI `ba506484c0a4` and embedded library
