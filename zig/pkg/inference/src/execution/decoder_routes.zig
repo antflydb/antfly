@@ -206,42 +206,6 @@ test "verified pair route checks the released decoder geometry and resident stat
     try std.testing.expect(!supportsCudaVerifiedGreedyPair(&large));
 }
 
-pub fn shouldUseCudaPendingTokenReadback(
-    backend_kind: ops.BackendKind,
-    enabled: bool,
-    pure_greedy: bool,
-    use_speculative: bool,
-    has_grammar: bool,
-    graph_runtime_present: bool,
-    execution_lock_present: bool,
-    max_tokens: usize,
-) bool {
-    return enabled and
-        backend_kind == .cuda and
-        pure_greedy and
-        !use_speculative and
-        !has_grammar and
-        !graph_runtime_present and
-        !execution_lock_present and
-        max_tokens >= 2;
-}
-
-pub fn requiresCudaDecodeGraphBeforeEagerFallback(
-    backend_kind: ops.BackendKind,
-    graph_replay_required: bool,
-    pure_greedy: bool,
-    query_seq_len: usize,
-    has_external_graph_runtime: bool,
-    has_grammar: bool,
-) bool {
-    return graph_replay_required and
-        backend_kind == .cuda and
-        pure_greedy and
-        query_seq_len == 1 and
-        !has_external_graph_runtime and
-        !has_grammar;
-}
-
 pub fn prefillOutputIntent(is_final_chunk: bool, use_greedy_token: bool, capture_last_hidden: bool) PrefillOutputIntent {
     if (!is_final_chunk) return .kv_only;
     if (use_greedy_token) return if (capture_last_hidden) .greedy_token_and_hidden else .greedy_token;

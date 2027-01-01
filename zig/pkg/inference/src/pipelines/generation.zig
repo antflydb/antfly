@@ -5576,16 +5576,6 @@ pub const NativeGenerationPipeline = struct {
         finish_reason: []const u8,
     };
 
-    fn noteDecodeProgressNoMicrobatch(self: *NativeGenerationPipeline, tokens_generated: usize) void {
-        if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
-        if (self.scheduler) |scheduler| {
-            if (self.scheduler_lease) |lease| {
-                scheduler.noteDecodeProgress(lease, tokens_generated);
-                scheduler.finishTurn(lease, .decode);
-            }
-        }
-    }
-
     fn resolveFinalChannelEndTokenId(self: *NativeGenerationPipeline) !?i32 {
         if (!self.gpt_config.usesGemma4Channels()) return null;
         return resolveTokenId(self.tokenizer, self.allocator, "<channel|>");

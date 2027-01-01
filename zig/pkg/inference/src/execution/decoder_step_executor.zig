@@ -63,7 +63,6 @@ fn plan_mod_stats() bool {
 }
 const buildOwnedMixedBatchDecodeContextLayout = decode_batch.buildLayout;
 pub const packed_head_rows = @import("../graph/packed_head_rows.zig");
-const max_gpu_token_burst_width = 8;
 pub const Result = Executor.StepForwardResult;
 
 fn packedQwenPrefillItemLimit(backend: ops.BackendKind, wide: bool) usize {
