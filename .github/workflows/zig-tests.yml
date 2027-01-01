@@ -2771,8 +2771,8 @@ jobs:
           sparse-checkout: |
             scripts/ci/install_ubuntu_packages.sh
           sparse-checkout-cone-mode: false
-      - name: Install Nix archive tools
-        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh xz-utils
+      - name: Install archive and verifier tools
+        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh xz-utils patchelf
       - name: Install Nix
         uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
@@ -2787,9 +2787,18 @@ jobs:
           openssl_lib="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; lib.getLib openssl')"
           export ANTFLY_PQ_OPENSSL="$openssl_bin/bin/openssl"
           "$ANTFLY_PQ_OPENSSL" version
+          # Antfly uses the runner's glibc. The Nix RUNPATH would also load
+          # Nix's libdl and libpthread, which require a newer glibc ABI.
+          # Only the verifier copy uses the host's system libraries. Keep
+          # the signer and its Nix closure intact.
+          verifier="$RUNNER_TEMP/signed-native-libcrypto.so.3"
+          install -m 600 "$openssl_lib/lib/libcrypto.so.3" "$verifier"
+          patchelf --remove-rpath "$verifier"
+          sha256sum "$openssl_lib/lib/libcrypto.so.3" "$verifier"
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$verifier"
           uv run --locked --project zig/e2e/antfly python -m recovery.local_transport \
             --focus signed-native-primary --binary zig/zig-out/bin/antfly \
-            --openssl-library "$openssl_lib/lib/libcrypto.so.3" \
+            --openssl-library "$verifier" \
             > "$RUNNER_TEMP/signed-native-primary.json"
       - name: Retain native manifest recovery evidence and tool digests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

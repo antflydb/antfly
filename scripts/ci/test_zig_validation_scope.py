@@ -835,11 +835,22 @@ class ZigValidationScopeTests(unittest.TestCase):
         )
         signed = blocks["signed-native-primary"]
         self.assertLess(
-            signed.index("install_ubuntu_packages.sh xz-utils"),
+            signed.index("install_ubuntu_packages.sh xz-utils patchelf"),
             signed.index("uses: cachix/install-nix-action@"),
         )
         self.assertIn("--focus signed-native-primary", signed)
-        self.assertIn('--openssl-library "$openssl_lib/lib/libcrypto.so.3"', signed)
+        # The signer is a Nix executable. The verifier loads inside the
+        # Ubuntu-linked Antfly process and must use that process's libc.
+        copy = signed.index(
+            'install -m 600 "$openssl_lib/lib/libcrypto.so.3" "$verifier"'
+        )
+        prepare = signed.index('patchelf --remove-rpath "$verifier"')
+        preflight = signed.index("ctypes.CDLL(sys.argv[1])")
+        dispatch = signed.index('--openssl-library "$verifier"')
+        self.assertLess(copy, prepare)
+        self.assertLess(prepare, preflight)
+        self.assertLess(preflight, dispatch)
+        self.assertNotIn("LD_LIBRARY_PATH", signed)
         self.assertIn('ANTFLY_PQ_OPENSSL="$openssl_bin/bin/openssl"', signed)
         self.assertTrue(selected("pgwire-driver-conformance"))
         self.assertTrue(selected("pgwire-driver-conformance", full=True))
