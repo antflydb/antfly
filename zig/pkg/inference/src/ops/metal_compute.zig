@@ -65550,6 +65550,81 @@ fn testQ8Blocks(a: std.mem.Allocator, values: []const u16) ![]u8 {
     return out;
 }
 
+test "metal_compute: GGUF Q8_0 linearNoBias matches the dequantized weights at step, prompt and narrow widths" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const k = 1024;
+    // LightOnOCR-3 0.8B's recurrent projections: the 16-wide beta and
+    // decay rows, the 2,048-wide gate, and the 6,144-wide stacked input.
+    const widths = [_]usize{ 16, 2048, 6144 };
+    const names = [_][]const u8{ "narrow.weight", "gate.weight", "stacked.weight" };
+    var shapes: [widths.len][2]i64 = undefined;
+    var raws: [widths.len][]u8 = undefined;
+    var refs: [widths.len][]f32 = undefined;
+    var zeros: [widths.len][]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x10c7);
+    var store = testMetalWeightStoreInit(a);
+    defer store.lazy_weights.deinit(a);
+    var made: usize = 0;
+    defer for (0..made) |i| {
+        a.free(raws[i]);
+        a.free(refs[i]);
+        a.free(zeros[i]);
+    };
+    for (widths, names, 0..) |n, name, i| {
+        const bits = try a.alloc(u16, n * k);
+        defer a.free(bits);
+        testBf16Bits(&prng, bits, 0.2);
+        raws[i] = try testQ8Blocks(a, bits);
+        refs[i] = try a.alloc(f32, n * k);
+        zeros[i] = try a.alloc(f32, n * k);
+        made += 1;
+        @memset(zeros[i], 0);
+        for (0..n * k / 32) |b| {
+            const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, raws[i][b * 34 ..][0..2], .little)));
+            for (0..32) |j| refs[i][b * 32 + j] = scale * @as(f32, @floatFromInt(@as(i8, @bitCast(raws[i][b * 34 + 2 + j]))));
+        }
+        shapes[i] = .{ @intCast(n), k };
+        try addLegacyGlinerMpsTestWeight(&store, name, zeros[i], &shapes[i]);
+        store.lazy_weights.getPtr(name).?.quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = raws[i], .shape = &shapes[i], .raw_owned = false, .allocator = a };
+    }
+    initPrefetchQueue(&store, a);
+    defer deinitPrefetchQueue(&store);
+    defer deinitSharedNativeProvider(&store);
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    for ([_]usize{ 1, 3, 60, 257 }) |rows| {
+        const x = try a.alloc(f32, rows * k);
+        defer a.free(x);
+        for (x) |*v| v.* = (prng.random().float(f32) - 0.5) * 2;
+        const input = try cb.fromFloat32Shape(x, &.{ @intCast(rows), k });
+        defer cb.free(input);
+        for (widths, names, 0..) |n, name, i| {
+            const weight = try cb.getWeight(name);
+            defer cb.free(weight);
+            const out = try cb.linearNoBias(input, weight, rows, k, n);
+            defer cb.free(out);
+            const got = try cb.toFloat32(out, a);
+            defer a.free(got);
+            try std.testing.expectEqual(rows * n, got.len);
+            var err: f64 = 0;
+            var norm: f64 = 0;
+            for (0..rows) |r| for (0..n) |c| {
+                var want: f64 = 0;
+                for (0..k) |j| want += @as(f64, x[r * k + j]) * refs[i][c * k + j];
+                const d = @as(f64, got[r * n + c]) - want;
+                err += d * d;
+                norm += want * want;
+            };
+            const rel = @sqrt(err / norm);
+            if (rel > 2e-3) std.debug.print("Q8_0 linearNoBias rows={d} width={d} relative error {d:.6}\n", .{ rows, n, rel });
+            try std.testing.expect(rel <= 2e-3);
+        }
+    }
+}
+
 test "metal_compute: Q8_0 projections and Q8_0 routed experts give each row its one-row bits from 1 to 8 rows" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
