@@ -9390,10 +9390,10 @@ pub const DB = struct {
         // Most batches create no endpoint jobs. Avoid authority probes and
         // maintenance admission altogether on their completion path.
         if (!try self.core.store.hasGraphEndpointCleanup()) return false;
-        if (!try self.canRunLocalGraphEndpointCleanup()) return false;
+        if (!try self.canRunLocalMaintenance()) return false;
         var pages: usize = 0;
         while (pages < max_pages and try self.core.store.hasGraphEndpointCleanup()) {
-            if (!try self.canRunLocalGraphEndpointCleanup()) break;
+            if (!try self.canRunLocalMaintenance()) break;
             // The primary mutation is already durable. Cancellation can leave
             // queued maintenance for the resident owner, but must never interrupt
             // a page halfway through its atomic commit. Explicit drains use .none.
@@ -9498,13 +9498,13 @@ pub const DB = struct {
     /// Local maintenance follows the same captured write admission as user writes.
     /// A retained standby/fenced generation may open and replay exact commands,
     /// but cannot choose cleanup effects or mutate its local directory on its own.
-    fn graphEndpointCleanupWriteAuthority(self: *DB) !bool {
+    fn localMaintenanceWriteAuthority(self: *DB) !bool {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return false;
         return if (self.local_execution.replication_write_gate) |gate| gate.allowsBackgroundWrite() else true;
     }
 
-    fn canRunLocalGraphEndpointCleanup(self: *DB) !bool {
-        if (!try self.graphEndpointCleanupWriteAuthority()) return false;
+    fn canRunLocalMaintenance(self: *DB) !bool {
+        if (!try self.localMaintenanceWriteAuthority()) return false;
         return !try self.maintenanceRequiresOrderedApply();
     }
 
@@ -9669,7 +9669,7 @@ pub const DB = struct {
     fn startGraphEndpointCleanupWorker(self: *DB) void {
         if (comptime builtin.os.tag == .freestanding) return;
         if (!self.stable_address or !self.local_execution.optional_runtime_workers_enabled or self.open_mode != .writer) return;
-        if (!(self.canRunLocalGraphEndpointCleanup() catch false)) return;
+        if (!(self.canRunLocalMaintenance() catch false)) return;
         self.graph_cleanup_owner.start(self.graphCleanupPort());
     }
     fn graphCleanupPort(self: *DB) @import("graph_cleanup_owner.zig").Owner.Port {
@@ -9698,14 +9698,14 @@ pub const DB = struct {
     /// Every enqueue path is serviced independently of subsequent foreground
     /// writes. Each scheduler turn commits at most one bounded page.
     fn runStandaloneGraphEndpointCleanupStep(self: *DB) !bool {
-        if (!try self.canRunLocalGraphEndpointCleanup()) return false;
+        if (!try self.canRunLocalMaintenance()) return false;
         if (!try self.core.store.hasGraphEndpointCleanup()) {
             // A ready directory needs no work. Idle owners must not contend
             // with user mutations for the apply lock every scheduler turn.
             if (!try self.needsGraphDirectoryBackfill()) return false;
             try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
-            if (!try self.canRunLocalGraphEndpointCleanup()) return false;
+            if (!try self.canRunLocalMaintenance()) return false;
             if (self.core.index_manager.hasGraphIndexes() and !try self.core.store.graphIncomingDirectoryReady())
                 return !try self.core.store.backfillGraphIncomingDirectoryPage();
             return false;
@@ -9732,11 +9732,11 @@ pub const DB = struct {
     /// The leader selects exact identities before proposal. Followers apply
     /// these afterimages rather than consulting their local directory progress.
     pub fn prepareGraphEndpointCleanupBatch(self: *DB, alloc: Allocator) !?GraphEndpointCleanupBatch {
-        if (!try self.graphEndpointCleanupWriteAuthority()) return null;
+        if (!try self.localMaintenanceWriteAuthority()) return null;
         if (!try self.core.store.hasGraphEndpointCleanup() and !try self.needsGraphDirectoryBackfill()) return null;
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        if (!try self.graphEndpointCleanupWriteAuthority()) return null;
+        if (!try self.localMaintenanceWriteAuthority()) return null;
         if (!try self.core.store.hasGraphEndpointCleanup()) {
             // Build local directory coverage ahead of future endpoint deletes,
             // without proposing empty Raft maintenance entries.
@@ -29848,8 +29848,8 @@ pub const DB = struct {
             // Share the producer worker's flight guard without changing its
             // cadence/backoff. Read preflight only updates local readiness;
             // it neither overlaps nor postpones authoritative producer work.
-            if (!self.artifact_producer_scheduler.running.swap(true, .acq_rel)) {
-                defer self.artifact_producer_scheduler.running.store(false, .release);
+            if (self.artifact_producer_scheduler.flight.tryLock()) {
+                defer self.artifact_producer_scheduler.flight.unlock();
                 var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
                 defer scratch.deinit();
                 var plan = try self.core.index_manager.acquireWritePlanSnapshot();
@@ -48386,7 +48386,7 @@ pub const DB = struct {
                 // Clock correction is local maintenance, not a replicated
                 // command. Leave queued jobs untouched when writes are denied
                 // or source authority requires ordered application.
-                if (!try self.canRunLocalGraphEndpointCleanup()) continue;
+                if (!try self.canRunLocalMaintenance()) continue;
                 // Persist the correction once. Taking min(now + limit) only
                 // in memory on every poll would slide the deadline forever.
                 var owner = self.acquireReplicationMutationShared();
@@ -48787,7 +48787,7 @@ pub const DB = struct {
         // A wait observes accepted work even when this owner cannot choose
         // local effects. Leave denied/ordered work queued, as the replacement
         // scheduler does, rather than turning the observation into a write.
-        if (monotonicTimeNs() >= deadline or !try self.canRunLocalGraphEndpointCleanup()) return;
+        if (monotonicTimeNs() >= deadline or !try self.canRunLocalMaintenance()) return;
         try self.enforceReplicationWriteGate();
         if (self.enrichment_runtime) |runtime| {
             if (!self.local_execution.optional_runtime_workers_enabled and !runtime.isStarted() and producer_target > runtime.stats().applied_sequence) {
@@ -51150,11 +51150,10 @@ pub const DB = struct {
         drain_graph_replacements: bool = true,
         bounded_replay: bool = false,
         group_source_state: ?*GroupSourceMaintenanceState = null,
-        /// Run the foreground enrichment catch-up pass to full completion
-        /// instead of bounding it at the request-visibility default
-        /// (`sync_wait_timeout_ms`, 5 minutes). Only `runUntilIdle` sets
-        /// this; see `runEnrichmentUntilForDrainUnbounded`.
-        unbounded_enrichment_wait: bool = false,
+        /// Only a foreground runUntilIdle owns both the full enrichment
+        /// backlog (past the request-visibility timeout) and the local
+        /// producer coverage audit that can follow replay.
+        explicit_idle: bool = false,
         /// Opt-in stall guard, in nanoseconds; 0/null disables it. Only
         /// `runUntilIdle` sets this (from `run_until_idle_no_progress_timeout_ms`
         /// at open, see `OpenOptions`). Every pass through
@@ -51433,7 +51432,7 @@ pub const DB = struct {
     /// full enrichment backlog clears, however long that legitimately takes,
     /// not silently truncate at 5 minutes and surface a slow-but-progressing
     /// drain as a hard failure. Scoped to `runUntilIdle`'s own drain call
-    /// (via `ReplayDrainOptions.unbounded_enrichment_wait`) rather than
+    /// (via `ReplayDrainOptions.explicit_idle`) rather than
     /// `runEnrichmentUntilWithVisibilityDeadline` generally: other callers
     /// (plain `runEnrichmentUntil`, `runMaintenanceUntil`, request-visibility
     /// barriers) still rely on the passive bounded wait deferring to that
@@ -51450,11 +51449,11 @@ pub const DB = struct {
 
     fn runEnrichmentUntilForDrain(self: *DB, sequence: u64, options: ReplayDrainOptions) !void {
         while (true) {
-            if (options.unbounded_enrichment_wait) try options.cancellation.check();
+            if (options.explicit_idle) try options.cancellation.check();
             if (options.restore_cancel) |check| if (check.requested()) return error.Canceled;
             const outcome = if (!options.follow_new_targets)
                 self.runEnrichmentUntilWithVisibilityDeadline(sequence, options.cancellation, options.deadline_ns)
-            else if (options.unbounded_enrichment_wait)
+            else if (options.explicit_idle)
                 self.runEnrichmentUntilForDrainUnbounded(sequence, options.cancellation)
             else
                 self.runEnrichmentUntilWithCancellation(sequence, options.cancellation);
@@ -52330,12 +52329,16 @@ pub const DB = struct {
         return self.independentMaintenanceNowNs();
     }
 
-    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
-        const self: *DB = @ptrCast(@alignCast(ptr));
-        var budget = if (self.core.index_manager.resource_manager) |manager|
+    fn artifactProducerBudget(self: *DB) ?resource_manager_mod.BudgetedAllocator {
+        return if (self.core.index_manager.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.init(manager, .relational_preparation_working_set, self.alloc, 1)
         else
             null;
+    }
+
+    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
+        const self: *DB = @ptrCast(@alignCast(ptr));
+        var budget = self.artifactProducerBudget();
         defer if (budget) |*value| value.deinit();
         const scratch = if (budget) |*value| value.allocator() else self.alloc;
         return self.advanceArtifactProducerWorkPageWithAllocator(scratch, mode) catch |err| {
@@ -52574,21 +52577,25 @@ pub const DB = struct {
         return try @import("artifact_publication.zig").authority(&read) != null;
     }
 
+    /// The background producer and explicit drains share one audit per
+    /// catalog generation. The caller owns the producer flight. Replay must
+    /// have reached its cut before a missing receipt is evidence of debt.
+    fn auditLocalSourceCompletion(self: *DB, scratch: Allocator) !bool {
+        const generation = self.core.index_manager.writePlanGeneration();
+        if (self.enrichment_runtime) |runtime| {
+            const replay = runtime.stats();
+            if (replay.applied_sequence < replay.target_sequence) return false;
+        }
+        if (self.local_source_completion_audit_generation != generation) {
+            _ = try self.ensureGeneratedCoverageRecoveryIntents(scratch);
+            self.local_source_completion_audit_generation = generation;
+        }
+        return true;
+    }
+
     fn advanceArtifactProducerWorkPageWithAllocator(self: *DB, scratch: Allocator, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
         if (!try self.hasOrderedArtifactAuthority()) {
-            if (mode == .readiness) return false;
-            // A consumer admitted after its producer published needs the same
-            // bounded receipt recovery as startup. Wait for active replay;
-            // audit each catalog generation only after its producer is idle.
-            const generation = self.core.index_manager.writePlanGeneration();
-            if (self.enrichment_runtime) |runtime| {
-                const replay = runtime.stats();
-                if (replay.applied_sequence < replay.target_sequence) return false;
-            }
-            if (self.local_source_completion_audit_generation != generation) {
-                _ = try self.ensureGeneratedCoverageRecoveryIntents(scratch);
-                self.local_source_completion_audit_generation = generation;
-            }
+            if (mode == .full) _ = try self.auditLocalSourceCompletion(scratch);
             return false;
         }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
@@ -53227,6 +53234,61 @@ pub const DB = struct {
         return catch_up_policy.isRecoverableAdmissionError(err) or catch_up_policy.isTransientIoError(err);
     }
 
+    /// An explicit idle boundary must include the producer's post-replay
+    /// coverage audit. Otherwise a resident turn can close a serving gate
+    /// immediately after a successful drain. Never drive ordered producers,
+    /// borrowed background quanta or detached snapshots here.
+    fn drainLocalSourceRecoveryForIdle(self: *DB, options: ReplayDrainOptions) !void {
+        if (builtin.os.tag == .freestanding or !options.explicit_idle or self.open_mode != .writer or
+            self.async_context.replay_publication != null or !self.core.hasGeneratedEnrichmentTargets() or
+            !try self.canRunLocalMaintenance()) return;
+
+        {
+            const flight = &self.artifact_producer_scheduler.flight;
+            try lockAtomicWithCancellation(flight, options.cancellation);
+            defer flight.unlock();
+            if (try self.hasOrderedArtifactAuthority()) return;
+            var budget = self.artifactProducerBudget();
+            defer if (budget) |*value| value.deinit();
+            const scratch = if (budget) |*value| value.allocator() else self.alloc;
+            const caught_up = self.auditLocalSourceCompletion(scratch) catch |err| {
+                if (err == error.OutOfMemory) if (budget) |*value| if (value.denied()) return error.ResourceBudgetExceeded;
+                return err;
+            };
+            if (!caught_up) return;
+        }
+
+        // Release producer admission before any replay. Only the existing
+        // repair controller may retire an intent, after checking receipts,
+        // generation and checkpoint together. A deferred intent alone is
+        // not a reason to spin or to start a physical rebuild.
+        var stalled: usize = 0;
+        var cancellation: types.RepairCancellation = .{ .token = options.cancellation };
+        while (stalled < run_until_idle_max_replay_rounds) {
+            try ensureSnapshotActive(options.cancellation);
+            if (options.deadline_ns) |deadline| if (monotonicTimeNs() >= deadline) return error.RunUntilIdleDidNotConverge;
+            if (!try self.canRunLocalMaintenance()) return;
+            const result = try self.repairRecoverableStartupIndexFailures(self.alloc, 8, .{
+                .source_replay_only = true,
+                .admission_deadline_ns = options.deadline_ns,
+                .cancel_check = cancellation.check(),
+            });
+            try ensureSnapshotActive(options.cancellation);
+            if (result.checkpoint_advanced) {
+                try self.drainReplayStagesUntilStableWithOptions(options);
+                try self.flushAppliedSequencesForIdle();
+            }
+            if (result.remaining == 0 or result.wake != .immediate) return;
+            if (result.checkpoint_advanced or result.repaired != 0) {
+                stalled = 0;
+            } else if (result.busy != 0) {
+                stalled += 1;
+                sleepNs(@min(stalled, 8) * std.time.ns_per_ms);
+            } else return;
+        }
+        return error.RunUntilIdleDidNotConverge;
+    }
+
     fn runUntilIdleWithReplayDrainOptions(self: *DB, options: ReplayDrainOptions) !void {
         if (!self.stable_address) self.bindContextOwner();
         _ = try self.retryPortableRuntimeActivationIfNeeded();
@@ -53372,6 +53434,7 @@ pub const DB = struct {
         _ = try self.evaluateAlgebraicAdaptiveCandidates();
         while (try self.runAlgebraicAdaptiveWork() != 0) {}
         try self.flushAppliedSequencesForIdle();
+        try self.drainLocalSourceRecoveryForIdle(options);
         try self.drainScheduledTextMerges();
         try self.runArtifactRepairMetadataMaintenanceUntilIdle();
         if (options.drain_relational_indexes) {
@@ -53818,7 +53881,7 @@ pub const DB = struct {
         defer self.logRunUntilIdleSummary(started_ns, before);
         self.runUntilIdleWithReplayDrainOptions(.{
             .wait_for_enrichment_retries = true,
-            .unbounded_enrichment_wait = true,
+            .explicit_idle = true,
             .no_progress_timeout_ns = self.run_until_idle_no_progress_timeout_ns,
             .group_source_state = state,
             .cancellation = cancellation,
@@ -160224,6 +160287,66 @@ fn testMissingCounterDuringPublication(terminal: bool) !void {
     defer a.free(restored);
     try std.testing.expectEqual(@as(u64, if (terminal) 0 else 2), try internal_keys.decodeDerivedCoverageOutcomeCount(restored));
     try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+}
+
+test "producer readiness local receipt migration finishes graph admission before explicit idle returns" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("graph-source-drain");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "knowledge",
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation"},
+        \\ "artifact":{"name":"relations_v1","kind":"asset","source":{"type":"field","value":"extraction"},"content_type":"application/json"}}
+        ,
+    });
+    try db.batch(.{
+        .writes = &.{.{
+            .key = "note",
+            .value =
+            \\{"extraction":{"entities":[{"text":"Ledger","start":0,"end":6,"document_id":"target"}],
+            \\ "relations":[{"type":"uses","target":{"text":"Ledger","start":0,"end":6}}]}}
+            ,
+        }},
+        .sync_level = .write,
+    });
+    try db.runUntilIdle();
+
+    // Simulate an old source counter at a catalog handoff. The physical
+    // graph, aggregate outcome and replay positions are still current.
+    const manager = db.core.index_manager;
+    const generation = manager.coverageGenerationForIndex("knowledge").?;
+    const scope = blk: {
+        var plan = try manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        break :blk try @import("artifact_producer_readiness.zig").localScopeAlloc(a, "knowledge", "relations_v1", plan.plan());
+    };
+    defer a.free(scope);
+    const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, generation, "produced");
+    defer a.free(key);
+    try db.core.store.delete(key);
+    manager.invalidateWritePlanSnapshot();
+    try db.runUntilIdle();
+
+    // A background page after the explicit drain must not discover fresh
+    // work and close the graph gate. Require the original serving generation.
+    db.artifact_producer_scheduler.wake();
+    _ = try db.advanceArtifactProducerWorkPage();
+    try std.testing.expectEqual(@as(usize, 0), try db.ensureGeneratedCoverageRecoveryIntents(a));
+    try std.testing.expect(try db.indexRepairIdForIndex(a, "knowledge") == null);
+    try std.testing.expectEqual(generation, manager.coverageGenerationForIndex("knowledge").?);
+    const edges = try db.getEdges(a, "knowledge", "note", "uses", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("target", edges[0].target);
 }
 
 test "producer readiness local receipt migration serves the published text checkpoint across restart" {
