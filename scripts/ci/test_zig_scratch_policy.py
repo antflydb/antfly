@@ -6954,6 +6954,46 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         self.assertEqual(revoke.count("expectError(error.Forbidden,self.confirm())"), 2)
         self.assertIn("expectError(error.RetainedReadExpired,pending.validate(", revoke)
 
+    def test_interrupted_and_archived_generations_reach_the_owner_checks(self):
+        src = ROOT / "antfly/src"
+        owner = (src / "storage/kernel_owner_test.zig").read_text()
+        transfer = (src / "storage/quepaxa_enrollment_fixture.zig").read_text()
+        standby = (src / "api/standby_reader_test.zig").read_text()
+
+        # Both interruption points must reach the live borrow before the
+        # learner publishes the retry. The native test checks pin counts.
+        enrollment = function_flow(owner, "checkQuePaxaEnrollment")
+        self.assertIn(".observe=RetainedDonorReads.InterruptedRead.observe", enrollment)
+        self.assertLess(
+            enrollment.index("enrollment.installCheckpoint("),
+            enrollment.index("tryinterrupted.expectWithheld()"),
+        )
+        install = function_flow(transfer, "installCheckpoint")
+        for stage in ("short_read", "abandoned_prepare"):
+            self.assertLess(
+                install.index(f"tryprobe.observe(probe.context,.{stage})"),
+                install.index("trysnapshot.promote()"),
+            )
+
+        # The archive has to outlive local collection and be checked while
+        # the old key is still available, before reopening the new primary.
+        flow = function_flow(standby, "runMode")
+        steps = [
+            "copyNativeDirectoryWithIntegrityUsingIo(",
+            "trycollect(root,1)",
+            "tryrecoverRetained(",
+            'tryarchive.dir.deleteTree(io,"gen-a")',
+            'trytmp.dir.deleteFile(io,"a.json")',
+            "tryreopenPromotion(",
+        ]
+        positions = [flow.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        recovery = function_flow(standby, "recoverRetained")
+        self.assertIn("common_backup_files.verifyDirectoryKey", recovery)
+        self.assertIn("expectError(error.Unavailable,verify(", recovery)
+        self.assertIn("ha.Standby.open(", recovery)
+        self.assertIn("tryrecoverTable(", recovery)
+
     def test_statement_ladder_requires_unique_declared_zig_test_names(self):
         # A partial name can match a different test after a rename. Check
         # declarations before paying for the release build. The runner still
