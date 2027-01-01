@@ -22,6 +22,13 @@ const replicas = @import("storage/leann_replicated.zig");
 const WalProtection = @import("storage/lsm_backend/mod.zig").WalProtection;
 const directory_key = @import("common/directory_key.zig");
 
+// The standalone benchmark owns its WAL timing state. No native engine
+// archive supplies it in this process.
+comptime {
+    if (@import("storage_engine_options").shared_storage_core)
+        @import("storage/db/operation_trace.zig").provideState();
+}
+
 const Allocator = std.mem.Allocator;
 const Mode = enum { plain, encrypted };
 const Role = enum { local, replicated };
