@@ -24,6 +24,7 @@ const routes = @import("../../raft/transport/routes.zig");
 const backup_manifest = @import("backup_manifest.zig");
 const fencing = @import("../../replication/hot_standby/fencing.zig");
 const http_admin = @import("http_admin.zig");
+const http_replication_client = @import("http_replication_client.zig");
 const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_log = @import("replication_log.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
@@ -611,22 +612,7 @@ pub const Client = struct {
             }
         }
 
-        var attempt: usize = 0;
-        while (true) {
-            return self.executor.execute(self.alloc, req) catch |err| switch (err) {
-                error.HttpConnectionClosing,
-                error.ConnectionResetByPeer,
-                error.ConnectionRefused,
-                error.BrokenPipe,
-                error.EndOfStream,
-                => {
-                    if (attempt >= 1) return err;
-                    attempt += 1;
-                    continue;
-                },
-                else => return err,
-            };
-        }
+        return http_replication_client.executeWithReconnect(self.alloc, self.executor, req);
     }
 
     fn mapStatus(status: u16) !void {
@@ -1420,6 +1406,68 @@ fn writeTestFile(path: []const u8, bytes: []const u8) !void {
         .sub_path = path,
         .data = bytes,
     });
+}
+
+test "storage.hot_standby http client and replication reconnect only before mutation delivery" {
+    const Case = struct {
+        state: http_common.RequestDeliveryTracker.State,
+        failure: anyerror = error.ConnectionClosed,
+        expected: anyerror = error.ConnectionResetByPeer,
+        reads: usize = 2,
+        writes: usize = 1,
+    };
+    const Probe = struct {
+        case: Case,
+        calls: usize = 0,
+        method: http_common.Method = .GET,
+
+        fn execute(ptr: *anyopaque, _: Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqual(self.method, req.method);
+            if (req.method != .GET) {
+                const delivery = req.delivery_tracker orelse return error.MissingDeliveryTracker;
+                try std.testing.expectEqual(http_common.RequestDeliveryTracker.State.unknown, delivery.load());
+                switch (self.case.state) {
+                    .unknown => {},
+                    .not_sent => delivery.markNotSent(),
+                    .may_have_been_sent => delivery.markMayHaveBeenSent(),
+                }
+            }
+            return self.case.failure;
+        }
+    };
+
+    const uri = "http://primary.internal.test";
+    for ([_]Case{
+        .{ .state = .unknown },
+        .{ .state = .may_have_been_sent, .failure = error.BrokenPipe },
+        .{ .state = .not_sent, .writes = 2 },
+        .{ .state = .unknown, .failure = error.ConnectionRefused, .expected = error.ConnectionRefused, .writes = 2 },
+        .{ .state = .may_have_been_sent, .failure = error.ConnectionRefused, .expected = error.ConnectionRefused },
+        .{ .state = .not_sent, .failure = error.Canceled, .expected = error.Canceled, .reads = 1 },
+    }) |case| {
+        var probe: Probe = .{ .case = case };
+        const executor: http_common.RequestExecutor = .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } };
+        var admin = Client.init(std.testing.allocator, executor);
+        var replication = http_replication_client.Client.init(std.testing.allocator, executor);
+        try std.testing.expectError(case.expected, admin.checkHealth(uri));
+        try std.testing.expectEqual(case.reads, probe.calls);
+        probe.calls = 0;
+        try std.testing.expectError(case.expected, replication.identifySystem(uri));
+        try std.testing.expectEqual(case.reads, probe.calls);
+        probe.calls = 0;
+        probe.method = .POST;
+        try std.testing.expectError(case.expected, admin.executeCommand(uri, &.{"promote"}));
+        try std.testing.expectEqual(case.writes, probe.calls);
+        probe.calls = 0;
+        try std.testing.expectError(case.expected, replication.createReplicationSlot(uri, "standby-a", 0));
+        try std.testing.expectEqual(case.writes, probe.calls);
+        probe.calls = 0;
+        probe.method = .DELETE;
+        try std.testing.expectError(case.expected, admin.dropReplicationSlot(uri, "standby-a"));
+        try std.testing.expectEqual(case.writes, probe.calls);
+    }
 }
 
 test "storage.hot_standby http client accepts zero LSN promotion assessment" {

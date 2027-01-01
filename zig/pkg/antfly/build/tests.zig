@@ -1793,6 +1793,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const retained_http_filters = &.{
         "std http executor exports request Io",
         "std http executor prefers an idle pool member",
+        "std http executor retains socket write failures and uncertain delivery",
     };
     const retained_http_tests = b.addTest(.{
         .name = "retained-http-io-tests",

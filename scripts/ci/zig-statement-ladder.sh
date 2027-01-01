@@ -514,6 +514,7 @@ if [[ "$stage" == release ]]; then
         "httpx changefeed enrollment checks the original password admission against live authority"
         "history root control driver recovers physical metadata without duplicate submission"
         "std http executor prefers an idle pool member without reserving it or bypassing shutdown"
+        "std http executor retains socket write failures and uncertain delivery"
         "public execution routing budgets shrink before privacy binding retries"
         "statement visibility and delivery failures survive independently compiled callback domains"
         "statement owner inspection preserves the missing store root enrollment prerequisite"
