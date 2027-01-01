@@ -26338,3 +26338,120 @@ length. Decode and texts are the same.
 
 All planned. Decode remains 2 to 4% behind llama.cpp this session. Per-kernel
 attribution is left to the successor.
+
+## Gemma 4 on Metal: the prefill grid by shape, served memory at depth, the greedy head on E2B, 2027-01-01
+
+Branch `plan-2106-gemma-metal`. stinkbug (M4 Max, 36 GB), ReleaseFast
+`bench-server` (`run`, preloaded, prompt cache off), served against
+`llama-server` 1.2.0 (`-fa on -np 1`, `-c` sized to the prompt), the same chat
+messages, warm. First token is the median wall time of `max_tokens` 1
+requests. A decode token is (65-token request − first token) / 64. Peak is
+`footprint`'s `phys_footprint_peak` of the serving process (the bench server's
+worker, not its supervisor; `/usr/bin/time -l` reports the supervisor's 9 MB).
+Every row is the planned route.
+
+### The one-dimensional prefill attention grid, by shape
+
+d1b0fb5cc8 made every prefill attention launch take a one-dimensional grid.
+That gains where several KV heads' threadgroups would otherwise be in flight
+together over a long history, and loses elsewhere. The entry now maps either
+grid to the same tile and head (`group = tg.x + tg.y * tiles`), and the launch
+picks the grid by `prefill_attention.linearGridFrom`: one dimension with more
+than one KV head and from 8,192 keys, otherwise `(tiles, heads)`. Each
+threadgroup's arithmetic is unchanged, so outputs are the same bit for bit.
+
+Sweep, one binary with the threshold as a measurement-only override, first
+token in ms (8 requests per cell over two interleaved rounds):
+
+| model, prompt tokens | linear always (d1b0fb5cc8) | 2D always (before it) | rule |
+| --- | ---: | ---: | ---: |
+| E4B, 190 | 109.4 | 109.4 | 109.5 |
+| E4B, 3,473 | 1,607.6 | 1,607.3 | 1,607.5 |
+| E4B, 8,063 | 3,783.5 | 3,783.5 | 3,783.9 |
+| E4B, 16,116 | 7,896.8 | 7,911.4 | 7,897.0 |
+| E4B, 32,223 | 17,270 | 17,438 | 17,268 |
+| E2B, 16,116 | 2,444.3 | 2,432.2 | 2D (one KV head) |
+| E2B, 32,223 | 5,894.2 | 5,869.3 | 2D (one KV head) |
+
+E2B's global layers have one KV head, and there the linear grid lost 12 to
+25 ms, so the rule also needs more than one KV head (5522fd1cbc). The A4B
+short-prompt loss (0.7 to 5 ms up to 3,477 tokens, 2026-12-31) is below the
+key threshold, so those prompts take the 2D grid again. The A4B re-check is
+queued.
+
+### Served E2B and E4B against llama.cpp at depth
+
+Base binary b1 (plan-2106 with the grid rule before the KV-head condition).
+ms; decode in ms per token; peak MB. Ours is the same text in both rounds; the
+llama.cpp text was not compared, because llama-server returned empty `content`
+without `--reasoning-budget 0`.
+
+| model, prompt tokens | ours: first / decode / peak | llama.cpp: first / decode / peak |
+| --- | --- | --- |
+| E2B, 190 | 39.2–39.9 / 6.68–6.74 / 896 | 42.0 / 7.12 / 331 |
+| E2B, 3,473 | 460.0–460.3 / 7.24–7.27 / 1,097 | 500.8 / 7.29 / 400 |
+| E2B, 32,223 | 5,892 / 8.39–8.58 / 1,208–1,240 | 7,664 / 9.71 / 643 |
+| E2B, 130,891 | 53,814 / 12.66 / 1,520 (single request) | 76,788 / 31.06 / 1,415 |
+| E4B, 190 | 109.0 / 11.45–11.54 / 1,104 | 119.9 / 11.62 / 411 |
+| E4B, 3,473 | 1,607.6–1,617.2 / 11.86–12.04 / 1,446–1,518 | 1,695.9 / 11.98 / 555 |
+| E4B, 32,223 | 17,274–17,293 / 13.95 / 2,046 | 19,595 / 14.94 / 1,071 |
+| E4B, 130,891 | 116,870 / 20.20 / 2,887 (single request) | 140,106 / 22.98 / 2,764 |
+| E2B image (285 / 292 tokens) | 211.6 / 6.78 / 915–922 | 200.4 / 7.08 / 1,467 (with the projector) |
+| E4B image | 318.7–319.2 / 11.81–11.84 / 1,119–1,125 | 320.7 / 11.84 / 1,633 |
+
+First token and decode are ahead of llama.cpp on every text row, and E4B's
+image first token is level. E2B's image first token is 5.6% behind. Audio
+through the server is refused (400: the chat route takes only image parts);
+llama.cpp's 761-token audio prompt takes 231.8 ms (E2B) and 507.6 ms (E4B) to
+the first token. Ours is not measured served.
+
+### Memory: what is above llama.cpp
+
+- **At the context limit, one request:** E2B 1,520 MB against 1,415 (+7.4%),
+  E4B 2,887 against 2,764 (+4.5%). Inside the bar.
+- **Back-to-back requests at depth:** the depth run's E2B 130k row peaked at
+  2,252 MB and E4B's at 4,983. A 1-token request followed by a 65-token one
+  needs 16 more tokens of KV. The Metal KV growth allocates new full-history
+  planes (six of 128 MB on E2B) before it retires the old ones, which hold no
+  live tokens by then (buffer trace: owned live 874 → 1,653 MB at that step).
+  Not fixed yet: retire the dead planes before allocating, or bucket the
+  reservation.
+- **Short prompts:** 886 MB (E2B) and 1,091 (E4B) at 190 tokens, against 331
+  and 411.
+  - The greedy head's Q4_0 proxy is 202 and 330 MB of that.
+  - Without it, E2B takes 684 MB and its decode goes from 6.67 to 6.78 ms a
+    token (llama.cpp 7.12), with the same tokens, so E2B now scores its head
+    exhaustively (82934202e2).
+  - E4B's decode without it goes from 11.16 to 11.75 (llama.cpp 11.62), so E4B
+    keeps the proxy until a head path holds that speed without it.
+  - The rest, in a `footprint` of the E2B worker without the proxy: 300 MB of
+    owned graphics memory, of which the buffer trace (≥4 MB) accounts for
+    72 MB, so about 230 MB are small buffers; 224 MB `MALLOC_LARGE`; 51 MB
+    `MALLOC_SMALL`; 51 MB `VM_ALLOCATE`. Not yet attributed.
+
+### The planned-access fence, audited
+
+The concurrent planned encoder (resident routed experts, A4B) trusts each
+operation's declared accesses for its first dispatch. An audit of the A4B
+decode and prefill operations found no live race. Four gaps were latent, and
+three are closed (ece770bd35):
+- The mapped MoE declares its shared expert workspace slots (gate, up, route
+  output).
+- Route reduce declares its ids and scale, which a resource-barrier schedule
+  would otherwise leave unordered.
+- The indirect grouped projection dispatch is fenced like a direct one.
+
+The routed prefill's raw dispatches sit between full barriers, so they stay
+as they are.
+
+### Not done
+
+- A4B: the dead resident-decode kernels. Kernel choices gated on the
+  thread-local `antfly_metal_resident_decode_request` (paired hd256 local and
+  fixed hd512 split-32 decode attention, the fused heads-into-pages write,
+  resident norms, expert-run matmul) are never set on the served route. A
+  measurement of each, against the 1–3% decode gap, is queued. Each winner
+  gets keyed on its mechanism; the rest get deleted.
+- The A4B short-prompt re-check with the grid rule.
+- The KV growth transient, the E4B head without the proxy, and the
+  short-prompt host heap.
