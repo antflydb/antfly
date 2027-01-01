@@ -494,12 +494,13 @@ func (w *SyncWriter) Finish(ctx context.Context) (MergeResult, error) {
 	// A fresh absence proof avoids replaying an already committed cleanup when
 	// a prior run lost its acknowledgement. Retained snapshots let no-op syncs
 	// avoid a merge; live reads require primary-store reconciliation below.
-	clean, retained, err := w.rangeIsClean(ctx, ids)
+	clean, view, err := w.rangeIsClean(ctx, ids)
 	if err != nil {
 		return MergeResult{}, err
 	}
-	if clean && retained {
-		if err := w.verifyRetainedIDs(ctx, ids); err != nil {
+	if clean && view.Snapshot != "" {
+		// The absence proof and the existence checks must describe the same range.
+		if err := w.verifyRetainedIDs(ctx, ids, view); err != nil {
 			return MergeResult{}, err
 		}
 		w.finished = true
@@ -567,10 +568,13 @@ func (w *SyncWriter) merge(ctx context.Context, page ScopedMergePage, expectedTo
 
 // idReadPages is only for independent positive identity checks. A negative
 // cleanup predicate, a ranked page or a mutation cannot be partitioned this way.
-// Keep the learned ceiling and validate each response against its own page.
+// One pass owns its read source. Sorted first pages on older servers can
+// capture a durable table snapshot, even for a single ID. Reuse that view
+// across independent ID batches, never across writes or visibility polls.
 type idReadPages struct {
 	ids   []string
 	limit int
+	view  queryFreshness
 }
 
 func (p *idReadPages) next(ctx context.Context, query func(context.Context, string, []byte) ([]byte, error), table string, fields []string) ([]string, []syncHit, error) {
@@ -579,7 +583,11 @@ func (p *idReadPages) next(ctx context.Context, query func(context.Context, stri
 			return nil, nil, err
 		}
 		keys := p.ids[:min(p.limit, len(p.ids))]
-		body, err := json.Marshal(map[string]any{"query": documentIDsQuery(keys), "fields": fields, "limit": len(keys), "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
+		request := map[string]any{"query": documentIDsQuery(keys), "fields": fields, "limit": len(keys), "order_by": []any{map[string]any{"field": "_id", "desc": false}}}
+		if p.view.Snapshot != "" {
+			request["remote_snapshot"] = p.view.Snapshot
+		}
+		body, err := json.Marshal(request)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -598,9 +606,12 @@ func (p *idReadPages) next(ctx context.Context, query func(context.Context, stri
 			}
 			return nil, nil, err
 		}
-		hits, err := decodeSyncHits(raw)
+		hits, view, err := decodeSyncPage(raw)
 		if err != nil {
 			return nil, nil, err
+		}
+		if p.view.readable() && p.view != view {
+			return nil, nil, fmt.Errorf("source identity read changed views during verification")
 		}
 
 		allowed := make(map[string]struct{}, len(keys))
@@ -612,6 +623,7 @@ func (p *idReadPages) next(ctx context.Context, query func(context.Context, stri
 				return nil, nil, fmt.Errorf("unexpected canonical readiness identity outside requested page")
 			}
 		}
+		p.view = view
 		p.ids = p.ids[len(keys):]
 		return keys, hits, nil
 	}
@@ -669,8 +681,8 @@ func decodeSyncPage(raw []byte) ([]syncHit, queryFreshness, error) {
 
 // A no-op cleanup still needs the retained-ID existence guard ordinarily
 // supplied atomically by scoped merge. Recheck bounded batches before finishing.
-func (w *SyncWriter) verifyRetainedIDs(ctx context.Context, ids []string) error {
-	for page := (idReadPages{ids: ids, limit: 1000}); len(page.ids) > 0; {
+func (w *SyncWriter) verifyRetainedIDs(ctx context.Context, ids []string, view queryFreshness) error {
+	for page := (idReadPages{ids: ids, limit: 1000, view: view}); len(page.ids) > 0; {
 		keys, hits, err := page.next(ctx, w.client.Query, w.table, []string{"_id"})
 		if err != nil {
 			return fmt.Errorf("source retained ID verification: %w", err)
@@ -692,7 +704,7 @@ func (w *SyncWriter) verifyRetainedIDs(ctx context.Context, ids []string) error 
 	return nil
 }
 
-func (w *SyncWriter) rangeIsClean(ctx context.Context, ids []string) (clean, retained bool, err error) {
+func (w *SyncWriter) rangeIsClean(ctx context.Context, ids []string) (bool, queryFreshness, error) {
 	query := map[string]any{"match_all": map[string]any{}}
 	if len(ids) > 0 {
 		query = map[string]any{"bool": map[string]any{"must_not": []any{documentIDsQuery(ids)}}}
@@ -700,18 +712,18 @@ func (w *SyncWriter) rangeIsClean(ctx context.Context, ids []string) (clean, ret
 	body, _ := json.Marshal(map[string]any{"filter_prefix": RecordPrefix(w.sourceID), "query": query, "fields": []string{"_id"}, "limit": 1, "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
 	raw, err := w.client.Query(ctx, w.table, body)
 	if err != nil {
-		return false, false, fmt.Errorf("source cleanup range: %w", err)
+		return false, queryFreshness{}, fmt.Errorf("source cleanup range: %w", err)
 	}
 	hits, freshness, err := decodeSyncPage(raw)
 	if err != nil {
-		return false, false, err
+		return false, queryFreshness{}, err
 	}
 	for _, hit := range hits {
 		if !strings.HasPrefix(hit.ID, RecordPrefix(w.sourceID)) {
-			return false, false, fmt.Errorf("source range query returned foreign identity")
+			return false, queryFreshness{}, fmt.Errorf("source range query returned foreign identity")
 		}
 	}
-	return len(hits) == 0, freshness.Snapshot != "", nil
+	return len(hits) == 0, freshness, nil
 }
 func (w *SyncWriter) waitForCleanRange(ctx context.Context, ids []string) error {
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)

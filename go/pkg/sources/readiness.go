@@ -93,11 +93,14 @@ func waitForDocuments(ctx context.Context, query func(context.Context, string, [
 	}
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	page := idReadPages{limit: len(keys)}
+	limit := len(keys)
 	for {
+		// A stale response needs a new read. Only the learned batch size
+		// survives this poll, never its retained snapshot.
+		page := idReadPages{ids: keys, limit: limit}
 		seen := map[string]bool{}
 		returned := map[string]bool{}
-		for page.ids = keys; len(page.ids) > 0; {
+		for len(page.ids) > 0 {
 			_, hits, err := page.next(wait, query, table, fields)
 			if err != nil {
 				return err
@@ -120,6 +123,7 @@ func waitForDocuments(ctx context.Context, query func(context.Context, string, [
 		if len(seen) == len(expected) {
 			return nil
 		}
+		limit = page.limit
 		timer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-wait.Done():

@@ -56,10 +56,8 @@ func nativeSourceShards(requested int) int {
 	return requested
 }
 
-// Opt in with a dedicated loopback Antfly, never a shared or Cloud instance.
-// The destination, CLI, query snapshots and merges are real; only upstream S3
-// and acknowledgement loss are local fixtures. Run with -timeout 20m.
-func TestLocalAntflySourcePipeline(t *testing.T) {
+func localSourceEndpoint(t *testing.T) *url.URL {
+	t.Helper()
 	endpoint := os.Getenv("ANTFLY_SOURCES_E2E_URL")
 	if endpoint == "" {
 		t.Skip("set ANTFLY_SOURCES_E2E_URL to a dedicated local Antfly /db/v1")
@@ -69,6 +67,86 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	ip := net.ParseIP(target.Hostname())
 	require.True(t, target.Scheme == "http" && ip != nil && ip.IsLoopback(), "native E2E refuses non-loopback endpoints")
 	require.Equal(t, "/db/v1", strings.TrimRight(target.Path, "/"))
+	return target
+}
+
+// Exercise retained reads even when the server normally serves the first
+// sorted page live. Production callers never need to request retention.
+type retainedCheckpointTransport struct{}
+
+func (retainedCheckpointTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("Prefer", "retained-snapshot")
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// With lake_indexes.query_cursors.max_durable_native_cuts=1 on v0.3.10,
+// opening a sorted first page per ID batch rejects even singletons after
+// the first batch. A whole checkpoint must fit in one capture. On Lite
+// each page reads live without asking for a reusable snapshot.
+func TestLocalAntflyCheckpointRead(t *testing.T) {
+	endpoint := localSourceEndpoint(t)
+	client := &Publisher{Endpoint: endpoint.String(), Token: "local-e2e-token"}
+	table := fmt.Sprintf("checkpoint_%d", time.Now().UnixNano())
+	ctx := t.Context()
+	_, err := client.call(ctx, "POST", tablePath(table), map[string]any{"num_shards": 1})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := client.call(context.Background(), "DELETE", tablePath(table), nil)
+		require.NoError(t, err)
+	})
+
+	const count = 130
+	var items []Item
+	proofs := make(map[string]string, count)
+	rows := make(map[string]any, count)
+	for i := range count {
+		name := fmt.Sprintf("doc-%04d.txt", i)
+		item := Item{ID: fmt.Sprintf("s3://job/%s/docs/%s", testSourceID, name), Path: name, Filename: name, URL: "s3://docs/" + name, Revision: "1", SourceKind: ProviderS3}
+		items = append(items, item)
+		doc, err := Normalize(testSourceID, item, []byte("proof "+name), Permissions{Readers: []string{"user:owner"}}, time.Now())
+		require.NoError(t, err)
+		key, err := item.RecordKey(testSourceID, "")
+		require.NoError(t, err)
+		rows[key], err = SourceRow(key, testSourceID, "", doc)
+		require.NoError(t, err)
+		digest, err := projectionDigest(doc)
+		require.NoError(t, err)
+		proofs[key] = fmt.Sprintf("%x", digest)
+	}
+	require.NoError(t, client.Batch(ctx, table, rows, nil))
+	reader := *client
+	if !nativeSourceLite() {
+		reader.Client = &http.Client{Transport: retainedCheckpointTransport{}, Timeout: time.Minute}
+	}
+	reads := &proofReadClient{SyncClient: &reader}
+	writer, err := NewSyncWriterWithIdentity(reads, table, testSourceID, "", items, true)
+	require.NoError(t, err)
+	ok, err := writer.RestorePublicationProofs(ctx, proofs)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, writer.verified, count)
+	require.Len(t, reads.snapshots, 3)
+	require.True(t, reads.snapshots[0] == "", "the first page must open a fresh view")
+	if nativeSourceLite() {
+		require.True(t, reads.firstView.LiveRead)
+		require.True(t, reads.firstView.Snapshot == "")
+	} else {
+		require.False(t, reads.firstView.LiveRead)
+		require.True(t, reads.firstView.Snapshot != "", "expected a retained checkpoint view")
+	}
+	// Compare tokens without including the capability in a failure message.
+	for i, snapshot := range reads.snapshots[1:] {
+		require.True(t, snapshot == reads.firstView.Snapshot, "page %d did not use the initial read source", i+2)
+	}
+}
+
+// Opt in with a dedicated loopback Antfly, never a shared or Cloud instance.
+// The destination, CLI, query snapshots and merges are real; only upstream S3
+// and acknowledgement loss are local fixtures. Run with -timeout 20m.
+func TestLocalAntflySourcePipeline(t *testing.T) {
+	target := localSourceEndpoint(t)
+	var err error
 	count := 475
 	if value := os.Getenv("ANTFLY_SOURCES_E2E_RECORDS"); value != "" {
 		count, err = strconv.Atoi(value)
