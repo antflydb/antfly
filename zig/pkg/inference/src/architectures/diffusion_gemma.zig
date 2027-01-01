@@ -863,6 +863,45 @@ test "DiffusionGemma Metal source tower projects an image at each budget and cha
     }
 }
 
+test "DiffusionGemma CUDA tower keeps its weights resident and replays" {
+    try built_architectures.skipUnless(.diffusion_gemma);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    try checkOnDevice(projector, projectResidentTower);
+}
+
+/// The session's CUDA setting (`projector_residency`): after the first
+/// request the tower's weights are borrowed projector constants, so later
+/// requests upload nothing and give the first request's rows.
+fn projectResidentTower(cb: *const ops.ComputeBackend, projector: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const vision = @import("gemma4_projector.zig");
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    compute.gemma4.projector_residency = true;
+    defer compute.gemma4.projector_residency = false;
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+    defer store.close();
+    var first: ?[]f32 = null;
+    defer if (first) |rows| allocator.free(rows);
+    for (0..4) |pass| {
+        const misses = compute.embedding_gemma2.constant_misses;
+        try cb.synchronize();
+        const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+        var image = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{@embedFile("../models/testdata/lightonocr3/invoice.png")}, .torchvision_bicubic);
+        defer image.deinit();
+        try cb.synchronize();
+        const elapsed = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started;
+        std.debug.print("DiffusionGemma CUDA tower pass {d}: {d} ms, {d} constant misses\n", .{ pass, @divTrunc(elapsed, std.time.ns_per_ms), compute.embedding_gemma2.constant_misses - misses });
+        if (first) |rows| {
+            try std.testing.expectEqualSlices(f32, rows, image.embeddings);
+            try std.testing.expectEqual(misses, compute.embedding_gemma2.constant_misses);
+        } else first = try allocator.dupe(f32, image.embeddings);
+    }
+}
+
 test "DiffusionGemma finds each image span after its start marker" {
     try built_architectures.skipUnless(.diffusion_gemma);
     const v: VisionPrompt = .{ .start_id = 1, .soft_id = 2, .end_id = 3, .rows = .{ .rows_per_item = &.{ 2, 3 }, .width = 1, .source = .{ .host = &.{ 0, 0, 0, 0, 0 } } } };
