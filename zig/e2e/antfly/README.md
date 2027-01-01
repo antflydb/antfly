@@ -1018,9 +1018,14 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 
 Both the full run and the signed native primary run require
 `ANTFLY_PQ_OPENSSL` and the absolute path of its matching OpenSSL 3.5+
-libcrypto. The full run checks 91 server cases and one embedded archive
-restore. It covers issuer and verifier history, managed checkpoints,
-signed backups, peer and proxy connections, standby, S3 and lake storage.
+libcrypto. The combined run covers issuer and verifier history, managed
+checkpoints, signed backups, peer and proxy connections, standby, S3,
+GCS and lake storage. Both configurations include the CLI archive restore.
+
+| Configuration | Server cases | Embedded cases | Total |
+| --- | ---: | ---: | ---: |
+| CLI only | 92 | 1 | 93 |
+| CLI and SDK | 92 | 19 | 111 |
 
 To check just the six native primary cases, run the following from the
 repository root with the candidate and both OpenSSL paths set.
@@ -1040,7 +1045,7 @@ copies exercise reconciliation without contacting a cloud provider.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The full report lists 92 passed cases, UTC timestamps,
+exits successfully. The full report lists the passed cases, UTC timestamps,
 issuer and relay measurements and tool digests. Under `signed_recovery`, the
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
@@ -1057,9 +1062,8 @@ part of the second. Use the third to compare restore times across runs.
 The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
-native library to require seventeen more SDK cases and record its digest.
-Expect 109 passes with the native library. The eighteen embedded
-cases, including the CLI archive restore, exercise loopback KMS policies.
+native library to run the SDK cases and record its digest. The embedded
+cases exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send
 zero KMS requests to that endpoint.
@@ -1086,8 +1090,9 @@ zero KMS requests to that endpoint.
   finishes publication and verifies nested field grants after cold reopen.
   Two additional cases use pinned v0.3.12 document and relational exports
   and check the extra file key used to encrypt the private import.
-- Managed file tests interrupt rewrap before copying, after staging and
-  after publication, and exercise staged cancellation. A separate writer
+- Managed file tests interrupt rewrap before copying, after staging,
+  during verification of the staged file and after publication. They
+  also exercise staged cancellation. A separate writer
   checks the fence. After rotation the recovery identity can read the
   live table using only the successor file key. It must fail to verify
   or reclaim the retained predecessor without its original key. Its
