@@ -493,6 +493,33 @@ postdates these binaries. The additional tests at `26651a2b89` check
 how a provider disconnect is reported when a grant is withdrawn or
 the caller cancels during dispatch.
 
+### January 1 UTC package and recovery checks after #2346
+
+With CLI `016167cd0a44`, six locally built clients completed portable
+encrypted backup, signed restore admission and replay. The Go module,
+npm CommonJS and ESM builds, Python wheel, Rust crate and Zig CLI
+shared one cold-worker scenario (255.50 seconds excluding packaging,
+report `b2a555eb1374`). Separate Go tests passed 408 SDK and 54 OpenAPI
+cases with 13 opt-in skips (log `99ba71af3b7e`).
+
+The local ingress run used the same CLI. Two handshakes failed on
+the initial Go 1.27.4 run. With Go 1.27.5 and `GODEBUG=tlsauth=pq`
+on the probe process, all four tests passed in 78.10 seconds. Report
+`65b579c2e9de` includes the 15 two-hop relay scenarios. All 19 checkpoint
+verifier archive cases passed in 62.74 seconds (`a1349d7b8c59`).
+Both 65-range statement cases passed in 376.80 seconds (`c4c6be7ab729`).
+The cold unique-index setup now reads all three ranges before seeding.
+Its Raft and QuePaxa cases passed in 135.80 seconds (`4db49d635bd1`).
+The separate offline run at `7998c589af` passed 9,301 checks in
+794.12 seconds (log `5fce96ed341a`) before the migration report changed.
+
+These binaries predate the pinned standalone staging change. An interrupted
+document restore left a reserved name on the direct path. Fresh pinned
+server exports now stage privately under the job's original incarnation.
+A direct job that already recorded an ordinal completes its existing
+protocol. The migration test still requires cancellation before publication,
+a crash, a higher execution attempt on the same job and a cold reopen.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -517,7 +544,10 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-238 engine regressions. They include separate 4,096-range proof recovery
+252 engine regressions and ten packaged drills. Fourteen newly required
+proof checks cover the v0.3.12 verification boundary, key enrollment,
+snapshot and seed recovery, checkpoint approval and proof domains.
+The engine checks include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -611,7 +641,11 @@ and close before each retry. Once the first read succeeds, a new
 connection or transaction invalidates the test. A second query on the
 released connection must match the new rows. On standby, resume the exact
 page token across replay and rewrap, then require both sides to reject the
-old token after promotion.
+old token after promotion. Version 6 of the migration report requires
+another rejection after a cold restart. Each fresh page must resume
+through the expected rows. Persist the row digest and distinct cursor
+digests from replay, rewrap and both promoted-writer reads. A document
+index probe must return HTTP 200 with a complete page for the named index.
 
 The runner validates each migration separately and checks the selected
 set together. Each case must supply its own source and successor archive.
