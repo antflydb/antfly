@@ -644,6 +644,56 @@ independent account keys respectively. Each voter recovered the same
 account with the old primary key withheld. This checks those disks,
 without granting permission to retire a key across the fleet.
 
+### Writer recovery and stalled statement reads after #2352
+
+The [Go sources](../../go/pkg/sources) suite passed 1,432 tests including
+subtests and skipped 30 in 118.18 seconds (log `46bb55b30304`). The
+operation and plan schemas passed 19 checks (log `abc9103315b7`).
+
+CLI `016167cd0a44` passed all five managed grant cases in 302.04 seconds
+(report `773b150e2410`). The earlier 83-case replica run passed 73 and
+failed ten in 8,665.50 seconds (log `5f3508e8c57b`). That run started
+before the changes to frozen checkpoints, ordered statements, split
+deadlines and rotation. Focused reruns establish only the cases listed
+here. The full replica suite still needs one passing run.
+
+On the stripped Debug build at `7628c8972f`, all 131 build steps and
+12 standalone restore tests passed (log `ca1067c96452`). The bootstrap
+test now resumes the same pinned import when staging yields, before
+exposing the destination. Both rejection of independent imports after
+activation and cancellation of a held import remain mandatory.
+CLI `89e7e108f48d` and library `eb0d6c2d2e24` matched across the build
+host and local test host.
+
+| Workload on CLI `89e7e108f48d` | Result | Report SHA-256 prefix |
+| --- | --- | --- |
+| Hot standby document and relational migrations | Both passed in 205.74 s | `6b991032dc61` |
+| QuePaxa mixed-index volume loss and cold replacement | Passed in 386.62 s | `bcf1b9aa56b6` |
+| Raft and QuePaxa generated-index replacement, plus one- and two-shard Raft outage | All four passed in 206.96 s | `002bdc6843ba` |
+
+After replacing a voter, read the original data with quorum on both
+cold owners before the next write. The Raft fixture now uses distinct
+IDs and observes every row after an uncertain append. It may retry an
+explicit rejection before commit. The 58 offline checks for setup,
+readback, publication and shared deadlines passed (log `83d28ed19f7c`).
+
+The sparse QuePaxa case on this CLI still returned HTTP 504 during
+the ordered read after inserting generated rows, before merging ranges.
+The final admission attempt reported 48 fence misses, including 35
+unavailable prefixes. These counts cannot distinguish a busy replica
+from an unapplied prefix. Keep the original read floor and deadline
+when testing a fresh admission. The release runner now requires that
+regression. The 2,370 offline transport and release tests passed
+(log `0b1ee2c3ebfd`). The engine change needs a separate native run.
+
+The earlier controller run passed 3,123 tests (log `55150090cbce`).
+After adding publication checks to the stopped-voter plan and each
+resumed batch, 629 voter and recovery tests passed (log `47a4f857d2dc`).
+The controller reuses its pinned inventory. Only the native writer may
+finish a pending index publication. The relational fixture checks the
+crash image, reopens and drains that voter, then proves the surviving
+quorum can still read the rows before planning rewrap.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -668,8 +718,11 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-265 engine regressions and ten packaged drills. The ladder records
-the installed CLI's SHA-256 on the last line of the native log.
+266 engine regressions and ten packaged drills. The statement tests
+cover both a single transient miss and a stalled prefix that requires a
+new admission. A denial on that admission must release all earlier pins.
+The ladder records the installed CLI's SHA-256 on the last line of
+the native log.
 Both qualification and audit require this digest to match the CLI.
 It identifies the candidate used in the local run. It does not certify
 build provenance. The standalone bootstrap must import a pinned copy
