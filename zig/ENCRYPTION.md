@@ -1811,7 +1811,14 @@ pairs. Each restore used an independent destination key with scratch
 unavailable. The validation read every document, checked that the output
 required its destination key, and verified that the retained archive
 digest stayed the same. The timings cover the restore process. Other jobs
-were active on the host. [Paired restore benchmark](../scripts/bench/lite_backup_encryption.py)
+were active on the host.
+
+To repeat a [paired restore](../scripts/bench/lite_backup_encryption.py),
+pass the earlier CLI as `--restore-baseline` and the candidate as
+`--binary`. The runner checks both file digests before creating the
+fixture. It rejects identical executables even when the paths differ.
+For a single build, `--compare-file-encryption` varies the destination
+file protection and reads the same encrypted archive in both trials.
 
 | Documents | Archive bytes | Predecessor median | Stripped package median | Predecessor peak RSS | Stripped package peak RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -14943,17 +14950,27 @@ or supply evidence of an encrypted volume.
 #### Upgrade from released root identities
 
 Set `RELEASED_ANTFLY` to the extracted v0.3.12 executable and
-`RELEASED_SHA256` to its independently verified SHA-256. The runner requires distinct
-release and candidate bytes and checks file generations through completion.
-These checks require disposable encrypted volumes and loopback listeners.
+`RELEASED_SHA256` to its independently verified SHA-256. The runner
+checks that the writer and candidate differ and that neither file
+changes during a drill. Run from the repository root with loopback
+listeners available. The account and directory checks run without a
+disposable mount. The remaining checks here require encrypted volumes.
 
 ```sh
-for focus in released-standby-upgrade released-raft-verifiers released-restore-jobs; do
+for focus in released-auth-upgrade released-directory-upgrade \
+    released-standby-upgrade released-raft-verifiers released-restore-jobs \
+    released-indexed-upgrade released-raft-rolling released-encrypted-transfer; do
   PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
     --focus "$focus" --binary zig/zig-out/bin/antfly \
     --released "$RELEASED_ANTFLY" --released-sha256 "$RELEASED_SHA256" || exit 1
 done
 ```
+
+The first two checks cover the original account store and offline and
+server enrollment of account and workflow directories. The two standby
+cases retain their original replication mode. The five Raft groups
+cover 56 cases, including 32 rolling upgrades and 16 transfers.
+No group converts a cluster to another replication backend.
 
 The [restore job drill](e2e/antfly/test_backup_restore.py) interrupts a native
 or portable restore admitted by a released Raft cluster. Restart all catalog
@@ -21512,10 +21529,13 @@ The drill checks contiguous range boundaries, placement and group order.
 
 Two successive pods rewrap the root apply store and transaction session
 store once per data voter. Each shard adds a WAL, group apply store,
-table primary and change journal. The three-shard drill checks 42 data
-envelopes and six catalog envelopes. The replacement voter starts with
-the new keys. Volume recovery enumerates directory envelopes on disk
-and compares the complete set of paths and hashes with rotation receipts.
+table primary and change journal. With three shards the drill rewraps
+42 data envelopes and six catalog envelopes. Each of the six voters
+also has an independently keyed account store. The replacement pod
+starts with the new directory keys and the original account key.
+[Volume recovery](../scripts/recovery/kind.py) checks all 54 reopened
+envelopes. It compares the directory paths and hashes with the rotation
+receipts and each account envelope with that voter’s original digest.
 
 Public reads can route to a different replica. Before the first rotation,
 after each of the three data and three catalog rotations, and after cold
@@ -21535,21 +21555,32 @@ PVC annotation pins the digest of the record and ConfigMap UID. Before
 that pin exists, recovery requires the original inventory pod and
 matching receipts. Recreating the ConfigMap after pinning fails closed.
 
-[The local drill](../scripts/recovery/kind_rotation.py) terminates a
-separate worker after ConfigMap creation, PVC annotation, inventory pod
-deletion, interruption after the first rewrap and replacement pod creation.
-Each fresh worker receives the plan and reads recovery state from
-Kubernetes. The supervisor independently pins the first checkpoint,
+[The local drill](../scripts/recovery/kind_rotation.py) stops a separate
+worker at each of [six boundaries](../scripts/recovery/kind.py) per voter.
+
+1. Create the checkpoint ConfigMap.
+2. Pin the checkpoint on the PVC.
+3. Delete the inventory pod.
+4. Interrupt the rotation after the first rewrap.
+5. Delete the interrupted pod.
+6. Create the replacement pod.
+
+After the fifth stop the volume is partially rewrapped and both earlier
+pods are gone. The next worker recovers from the pinned inventory without
+either pod’s logs. Each worker receives the plan and reads recovery state
+from Kubernetes. The supervisor independently pins the first checkpoint,
 compares its binding after every worker exit, and checks the interrupted
 pod's manifest and predecessor receipts before recovery proceeds.
 The injected interruption pod exits with code 78 before the
 voter can start. Deletion uses a Kubernetes UID precondition. Workers
 check the PVC, Secrets, mounts, image and commands against the plan
-before accepting an existing pod. For every envelope, including the
-first, the final init container rewraps only if the predecessor still
-authenticates. Every store must reject the predecessor and authenticate
-with the successor. [Offline tests](../scripts/test_kind_recovery.py)
-also interrupt the CLI after each write and retry from stored envelopes.
+before accepting an existing pod. For each directory selected for
+rotation, including the first, the final init container rewraps only
+if the predecessor still authenticates. Every rotated store must reject
+the predecessor and authenticate with the successor. The account store
+must still authenticate with its original key.
+[Offline tests](../scripts/test_kind_recovery.py) also interrupt the CLI
+after each write and retry from stored envelopes.
 
 The `rotation_restarts` array binds each voter to its original PVC UID,
 checkpoint digest and three distinct pod UIDs. The verifier checks
