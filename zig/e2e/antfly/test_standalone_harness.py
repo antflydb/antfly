@@ -1877,6 +1877,79 @@ def test_root_enrollment_requires_a_retryable_outcome_marker(status, body):
     assert len(writes) == 1
 
 
+@pytest.mark.parametrize("phase", ["enroll", "enrollment-status"])
+@pytest.mark.parametrize("status", [202, 307, 308])
+def test_root_enrollment_requires_direct_completed_receipts(phase, status):
+    import store_root_fixture
+
+    identity = {"node_id": 4}
+    calls = []
+
+    def post(url, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        operation = url.rsplit("/", 1)[1]
+        calls.append(operation)
+        assert len(calls) <= 2
+        response = requests.Response()
+        response.status_code = status if operation == phase else 200
+        # Matching bytes alone must not make an interim or redirected
+        # response count as confirmation of the original enrollment.
+        response._content = b'{"node_id":4}'
+        return response
+
+    with pytest.raises(AssertionError):
+        store_root_fixture.enroll_store_root_once(
+            SimpleNamespace(post=post),
+            "http://metadata/db/v1",
+            {"identity": identity},
+            timeout_s=1,
+        )
+    assert calls == (["enroll"] if phase == "enroll" else ["enroll", phase])
+
+
+def test_root_enrollment_records_only_known_status_failures(monkeypatch):
+    import store_root_fixture
+
+    now = [0.0]
+    monkeypatch.setattr(
+        store_root_fixture,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+        ),
+    )
+    replies = [
+        b'{"code":"MetadataMutationOutcomeUnknown","message":"private"}',
+        b"NotLeader",
+        b"NotLeader",
+        b"private",
+    ]
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url.rsplit("/", 1)[1])
+        response = requests.Response()
+        response.status_code = 503
+        response.headers["X-Antfly-Raft-Mutation-Outcome"] = "private"
+        response._content = replies.pop(0)
+        if not replies:
+            now[0] += kwargs["timeout"]
+        return response
+
+    with pytest.raises(AssertionError) as exc:
+        store_root_fixture.enroll_store_root_once(
+            SimpleNamespace(post=post),
+            "http://metadata:1122/db/v1",
+            {"identity": {"node_id": 4}},
+            timeout_s=1,
+        )
+    assert calls == ["enroll"] + ["enrollment-status"] * 3
+    assert "enroll@1122=503/MetadataMutationOutcomeUnknown" in str(exc.value)
+    assert "status@1122=503/NotLeader (2 times" in str(exc.value)
+    assert "private" not in str(exc.value)
+
+
 def test_root_enrollment_reports_both_phases_without_disclosing_the_proof(monkeypatch):
     import store_root_fixture
 

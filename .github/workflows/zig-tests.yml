@@ -917,7 +917,7 @@ jobs:
           antfly-native-ranked-hydration-test opaque-read-session-abi-integration-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
-          antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
+          antfly-api-artifact-http-test antfly-resolver-adjudication-api-test query-contract-test
           antfly-storage-contract-bin leann-storage-bench -Dlocal-inference=false -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Verify CLI compilation and catalog checkpoint recovery
@@ -1065,9 +1065,19 @@ jobs:
             test_backup_restore.py::test_online_merge_setup_batches_preserve_complete_corpus
             test_backup_restore.py::test_native_archive_retries_only_rejected_preparation
             test_backup_restore.py::test_archive_diagnostics_only_read_the_current_attempt
+            test_backup_restore.py::test_quepaxa_enrollment_observes_other_gateways_without_resubmitting
+            test_standalone_harness.py::test_root_enrollment_observes_exact_identity_without_replaying
+            test_standalone_harness.py::test_root_enrollment_requires_a_retryable_outcome_marker
+            test_standalone_harness.py::test_root_enrollment_requires_direct_completed_receipts
+            test_standalone_harness.py::test_root_enrollment_records_only_known_status_failures
+            test_standalone_harness.py::test_root_enrollment_reports_both_phases_without_disclosing_the_proof
+            test_standalone_harness.py::test_root_enrollment_observation_follows_leader_without_replaying
+            test_standalone_harness.py::test_root_enrollment_discovery_consumes_the_shared_deadline
+            test_standalone_harness.py::test_root_enrollment_rejects_late_success
             test_backup_restore.py::test_setup_root_enrollment_requires_nonapplication_proof
             test_backup_restore.py::test_setup_root_enrollment_recovers_exact_identity
             test_sql_boot_enrollment.py::test_fk_publication_poll_respects_read_deadline
+            test_sql_boot_enrollment.py::test_fk_owner_poll_requires_exact_live_boot_within_deadline
             test_backup_restore.py::test_online_merge_setup_batches_stop_on_ambiguous_failure
             test_backup_restore.py::test_manual_split_lost_reply_observes_the_next_attempt_only
             test_backup_restore.py::test_handoff_marker_history_survives_replacement
@@ -1113,6 +1123,7 @@ jobs:
             test_context_sources_auth.py::test_projection_backfill_stops_at_first_denial_or_unrecognized_error
             test_context_sources_auth.py::test_projection_backfill_observes_only_current_authorized_publication
             test_context_sources_auth.py::test_summary_revocation_rejects_partial_delivery_and_unavailable_responses
+            test_context_sources_auth.py::test_query_denial_discards_success_and_retry_headers
             test_encrypted_statement_pages.py::test_statement_page_roster_uses_physical_order_and_all_voters
             test_encrypted_statement_pages.py::test_statement_page_tail_evidence
             # Managed SQL admission, recovery and checkpoint replacement
@@ -1132,6 +1143,8 @@ jobs:
             test_managed_enrollment.py::test_document_checkpoint_audits_stopped_voters_before_restart
             test_managed_enrollment.py::test_checkpoint_prefix_requires_all_voters_in_one_report
             test_managed_enrollment.py::test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart
+            test_managed_enrollment.py::test_checkpoint_document_recovery_shares_one_deadline_across_rows
+            test_managed_enrollment.py::test_checkpoint_transfer_reconciles_the_first_write_without_replay
             test_managed_enrollment.py::test_managed_pgwire_startup_retries_only_before_a_session_exists
             test_managed_enrollment.py::test_managed_pgwire_startup_propagates_unproven_refusals
             test_managed_enrollment.py::test_managed_pgwire_startup_does_not_extend_connection_budget

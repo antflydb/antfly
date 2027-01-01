@@ -34,7 +34,7 @@ from . import quepaxa_qualification
 from . import release_progress
 from .authority import PinnedInventory, open_pinned
 from .evidence import canonical_json_sha256, fresh_observation
-from .generations import current_generations
+from .generations import current_generations, recovery_generation
 from .zig_evidence import require_passes
 
 
@@ -323,7 +323,9 @@ def _enrollment(report, pins):
 def _verifier_archive(report, pins):
     cases = local.expected_cases(local.VERIFIER_ARCHIVE)
     require_matrix(report, f"local-loopback/{local.VERIFIER_FOCUS}", pins, cases)
-    drill_report.require_fields(report)
+    if report.get("released_proofs") != local.released_proof_receipt():
+        raise ValueError("invalid released proof fixture evidence")
+    drill_report.require_fields(report, "released_proofs")
 
 
 def _statement_pages(report, pins):
@@ -435,9 +437,8 @@ def _components(resolved_binary, component_log):
 def _drill_sources():
     """Inventory local Python entry points, fixtures and shared helpers.
 
-    Only checkpointed runs can span interpreter restarts. Include the
-    module names as well as the files so adding a fixture also starts
-    a new run. Ignore outputs, virtual environments and bytecode.
+    Include the module names as well as the files so adding a fixture
+    also starts a new run. Ignore outputs, virtual environments and bytecode.
     """
     modules = Path(__file__).resolve().parent
     roots = {
@@ -457,6 +458,8 @@ def _drill_sources():
                 and path.name in {"pyproject.toml", "uv.lock", "pytest.ini"}
             ):
                 sources[f"{area}/{path.name}"] = path
+    for name, path in local.released_proof_sources().items():
+        sources[f"proof/v{local.RELEASED_CLI_VERSION}/{name}"] = path
     return sources
 
 
@@ -464,22 +467,24 @@ def _input_generations(inputs, pins):
     return tuple((path, pins[name][0]) for name, path in inputs.items())
 
 
-def _check_inputs(generations):
+def _check_inputs(generations, sources=None):
+    if sources is not None and sources != _drill_sources():
+        raise ValueError("release drill sources changed during verification")
     if not current_generations(generations, check=operation_control.check):
         raise ValueError("release inputs changed during verification")
     operation_control.check()
 
 
-def _review(pins, started, collect, generations, *, boundary=None):
+def _review(pins, started, collect, generations, *, sources=None, boundary=None):
     cursor = started
     reports = {}
     passed = []
     for name, focus, verify in _DRILLS:
         # Preserve the caller's original deadline and cancellation. Check
         # the same file generations even when two builds have identical bytes.
-        _check_inputs(generations)
+        _check_inputs(generations, sources)
         report = collect(name, focus)
-        _check_inputs(generations)
+        _check_inputs(generations, sources)
         verify(report, pins)
         start = drill_report.run_time(report.get("started_at"))
         finish = drill_report.run_time(report.get("finished_at"))
@@ -505,11 +510,19 @@ def qualify(
     # the first disposable volume or publishing any progress.
     candidate = rolling.packaged_executable(binary)
     inputs, pins, engine = _components(candidate, component_log)
+    # Stop before starting clusters if the archived public proof files are
+    # missing or different. An offline audit uses the pinned receipt instead.
+    local.released_proof_inputs()
     generations = _input_generations(inputs, pins)
     if checkpoint_dir is None:
         if resume_sha256 is not None or max_age_seconds is not None:
             raise ValueError("missing release checkpoint directory")
-        return _qualify(inputs, pins, engine, generations)
+        # The ordinary CI run launches a fresh interpreter for each drill.
+        # Keep the same fixture generations throughout. Only cross-process
+        # resume also needs durable digests for this inventory.
+        sources = _drill_sources()
+        generations += tuple(recovery_generation(path) for path in sources.values())
+        return _qualify(inputs, pins, engine, generations, sources=sources)
     if type(max_age_seconds) is not int or max_age_seconds <= 0:
         raise ValueError("checkpointing requires a positive maximum age")
     names = tuple(name for name, _, _ in _DRILLS)
@@ -550,9 +563,7 @@ def qualify(
             previous = checkpoint["reports"]
 
         def current():
-            if sources != _drill_sources():
-                raise ValueError("release drill sources changed during verification")
-            _check_inputs(generations)
+            _check_inputs(generations, sources)
             if not fresh_observation(started, datetime.now(UTC), max_age_seconds):
                 raise ValueError("release checkpoint outside the accepted time window")
 
@@ -575,6 +586,7 @@ def qualify(
             pins,
             engine,
             generations,
+            sources=sources,
             started=started,
             previous=previous,
             boundary=boundary,
@@ -585,7 +597,15 @@ def qualify(
 
 
 def _qualify(
-    inputs, pins, engine, generations, *, started=None, previous=None, boundary=None
+    inputs,
+    pins,
+    engine,
+    generations,
+    *,
+    sources,
+    started=None,
+    previous=None,
+    boundary=None,
 ):
     def run(name, focus):
         # Always re-enter _review. Cached results get the same case, receipt,
@@ -598,14 +618,14 @@ def _qualify(
 
     started = started or datetime.now(UTC)
     passed, reports, finished = _review(
-        pins, started, run, generations, boundary=boundary
+        pins, started, run, generations, sources=sources, boundary=boundary
     )
     result = local.report_run(
         _SCOPE, inputs, pins, started, passed, {**engine, **reports}
     )
     if finished > drill_report.run_time(result["finished_at"]):
         raise ValueError("release drill finished outside qualification interval")
-    _check_inputs(generations)
+    _check_inputs(generations, sources)
     return result
 
 

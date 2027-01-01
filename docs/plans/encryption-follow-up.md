@@ -6,6 +6,125 @@ includes the QuePaxa recovery work from #2333. Checks were still pending
 at merge time. Keep results from older binaries separate from the merged
 tree's qualification.
 
+## Current review guide
+
+The [local release audit](../../zig/ENCRYPTION.md#recheck-an-existing-local-release-report)
+requires one CLI, its component log, the enrollment driver and all ten
+packaged drills. The checks below can diagnose a failure independently.
+Passing subsets on different binaries cannot qualify a release.
+
+| Review area | What to check |
+| --- | --- |
+| [Storage and proof paging](../../zig/ENCRYPTION.md#verify-statement-proof-paging) | Each backend keeps its own read frontier. A live 65-range request exercises a page boundary. The 4,096-range proof measurement uses metadata state machines. |
+| [Migration](../../zig/ENCRYPTION.md#verify-a-cold-migration) | Keep the original backend through restart. Use v0.3.12 for released-writer runs. Verify the old Lite executable and the selected export separately. |
+| [Replication](../../zig/ENCRYPTION.md#local-encrypted-replica-recovery) | Require original acknowledgements and fencing for standby. Distinguish a cold voter restart from a detached and remounted volume. |
+| [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
+| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Reconcile the four kind reports against one installed image. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
+
+The dated entries below record observations on specific builds. The
+[latest checks](#current-follow-up-checks) track the updated acceptance criteria.
+
+### Current follow-up checks
+
+The release verifier requires 300 named checks. Eight
+[checkpoint handoff checks](../../scripts/recovery/encryption_qualification.py)
+cover the distinction between a decoder and a durable marker, QuePaxa
+compaction, transfer keys, return receipts, payload completion, journal
+pinning and protected export. The release tests passed 408 cases in
+43.64 s (log `29745cded8d4`). The named results still require a matching
+component log from the candidate.
+
+Two further checks cover buffered delivery after a grant change and
+global distance bounds on worker requests. The retained embedding test
+keeps both a positive result and an empty distance band across a write
+and revocation. The CLI below predates those changes.
+
+| Build or input | Result | Evidence SHA-256 prefix |
+| --- | --- | --- |
+| CLI `83bf18629f8b`, library `36a9519d03b5` | 11 Lite cases covering recovery, wide keys, dependencies and retained generations in 18.84 s. | Log `9da772368ac1` |
+| Same CLI, Go probe `433b171f4a11` | All four local Go ingress cases and the cluster relay passed. | Reports `e03e1367e5f6` and `84171ea1142c` |
+| Same CLI, v0.3.12 writer `d9c0ce1e605d` | Both Lite upgrades passed in 7.28 s on encrypted APFS. The source export `8064f0368b13` and the updated file `b8d80a849ce8` survived two separate remounts. | Report `f08e936102bb` |
+| Additional offline coverage | 4,991 checks and 345 subtests in 109.86 s across recovery providers, retirement evidence, benchmarks, SDKs and local Kubernetes fixtures. | Log `3f8b82eba25b` |
+| Release and query guards | 403 verifier tests in 13.33 s and 379 offline CI cases in 26.59 s. The denial cases reject stale `Location` and `Retry-After` headers on 401 and 403 responses. | Logs `48490cad3ec4` and `30f34668288b` |
+| Architecture, lifecycle and recovery | All 9,542 cases passed in 842.99 s. This run used CLI `83bf18629f8b` and the earlier 292-check release inventory. | Log `04f6e4dfc3c4` |
+| SQL owners on CLI `83bf18629f8b` | All 33 passed together on encrypted APFS in 1,479.31 s. This includes 28 boot and foreign-key cases and five restore-successor cases. | Report `6c66c72cba10` |
+| Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
+
+The native run on CLI `83bf18629f8b` completed 1,705 build steps and
+43 retrieval steps (log `9b0e1d28a3ab`). The 150 component summaries
+recorded 9,863 passes, 13 skips and no failures or leaks. Components
+overlap. The log includes 293 of the 300 required names. Six storage
+handoff checks and the buffered delivery case need a fresh run on the
+updated sources. This log cannot qualify the newer build.
+
+The encrypted QuePaxa document transfer on that CLI timed out during
+decrypted verification after the public read pass. The six unanswered
+GETs establish neither a grant nor a denial. Each recovery pass now
+shares 120 seconds across all rows and reports the row position,
+process exits and error classes on failure. The first access decision
+is final. Successful decryption still requires the exact version and
+contents of each recovered row. The fixture never replays an uncertain
+write. The focused suite passed 44 cases (log `49b90a176248`). The
+offline CI list passed 405 cases in 18.45 s with network calls and
+child processes disabled (log `ea83424bec0f`). A live rerun is required.
+
+On CLI `712570ccae2d`, 32 of 33 SQL owner cases passed. The remaining
+case encountered local address exhaustion while reading boot status
+after a QuePaxa owner restart (log `f126aaf48ffa`). Positive readiness
+polls now bound each read by the remaining deadline. The check for a
+fenced owner requires a live response identifying the replacement in
+the recovering phase. A failed read cannot establish that fence.
+
+The three new QuePaxa cases ran on CLI `83bf18629f8b`. The full-text
+index and document row policy passed. Setup for the relational policy
+case could not confirm a store-root enrollment on any of six gateways
+within 30 seconds (log `28b4ca9388bc`). The original request was never
+resubmitted. A fresh cluster passed the relational case in 132.05 s
+(report `17748828394b`). This leaves the combined 86-case run open.
+
+The public enrollment fixture now rejects redirects and incomplete
+receipts. Its diagnostics group repeated statuses by route and known
+error name, keeping proof bytes, credentials and response bodies out of
+the log. All 403 offline CI cases passed in 22.39 s (log `849bb8bae082`),
+including lost replies, stale identities and status deadlines.
+
+### Fixture integrity and restore replay
+
+Both live release paths now stop when a helper appears, disappears,
+changes or is replaced with an identical file during a drill. The tests
+exercise all four changes with and without a progress journal. The
+focused release suite passed 548 tests. The local transport suite passed
+2,082 tests in 315.01 s (log `734cf0c60731`), including checks that
+imported helpers retain their assertions. These suites overlap.
+
+On encrypted APFS, Debug library `36a9519d03b5` passed four fresh export,
+restore and cold reopen checks with the updated replay checks. Each saved
+report also passed [independent review](../../zig/ENCRYPTION.md#check-saved-export-and-cold-restore-measurements).
+
+| Workload | Rows | Review SHA-256 prefix |
+| --- | ---: | --- |
+| Primary only, two tables | 96 | `b26d589ff1c9` |
+| Full text on the smallest two-table fixture | 2 | `3ee8ff4d61ef` |
+| Full-text search | 96 | `960a25ae2624` |
+| Text, dense, sparse and graph | 96 | `02ce9066660e` |
+
+A [directory check](../../zig/ENCRYPTION.md#mixed-directory-recovery)
+on the same library and CLI `83bf18629f8b` exercised the original and
+successor keys on 65 rows. Both returned all eight dense self hits and
+passed the text, sparse and bidirectional graph probes. Report
+`066925d89860` covers one trial. These small runs check correctness.
+The large restore and timing gates require stripped ReleaseFast builds.
+
+The [v0.3.12 proof checks](../../zig/ENCRYPTION.md#offline-enrollment-recovery)
+now pin eight public files in addition to the Python drivers. The four
+cases that consume those files passed on CLI `83bf18629f8b` in 2.36 s
+(report `ec9588864a02`, public fixture digest `750c742a1468`).
+These four cases are a subset of the 19-case archive drill. The local
+transport and release suites passed 2,499 tests in 236.64 s (log
+`2ab650400c9a`). Two focused checks also confirmed that missing vectors
+stop a live run before dispatch and that auditing a pinned report can
+proceed without access to the original vectors.
+
 ### Released inputs for #2341
 
 Use [v0.3.12](https://github.com/antflydb/antfly/releases/tag/v0.3.12) for
@@ -920,14 +1039,17 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-290 engine regressions and ten packaged drills. Five agent checks cover
-revocation, queue cancellation, prior submission, producer changes and
-research cancellation after a provider refusal. Nine checks added after
-#2340 cover HTTP vote repair, retained prefixes, queued writes, committed
-WAL replacements, coordinator retries and canceled catalog polling.
-Eight backup admission
-checks cover explicit metadata refusals, unresolved write outcomes,
-owner seals and exact recovery after a lost reply. The SQL checks
+300 engine regressions and ten packaged drills. The query builder must
+recheck the original grant before returning a buffered reply, including
+an overload response. Distance bounds must survive worker transport.
+Five other agent checks cover revocation, queue cancellation, prior
+submission, producer changes and research cancellation after a provider
+refusal. Nine checks added after #2340 cover HTTP vote repair, retained
+prefixes, queued writes, committed WAL replacements, coordinator retries
+and canceled catalog polling.
+Eight backup admission checks cover explicit metadata refusals,
+unresolved write outcomes, owner seals and exact recovery after a lost
+reply. The SQL checks
 include native read retirement under the original execution lease and
 the bounded connection edit after a disconnect. The statement tests
 cover both a single transient miss and a stalled prefix that requires a

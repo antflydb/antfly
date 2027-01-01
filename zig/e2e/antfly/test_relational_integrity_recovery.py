@@ -138,8 +138,8 @@ def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        backups._quepaxa_backend(
-            auth_enabled=True, data_voters=6, protect_quepaxa_replica=True
+        backups._protected_voter(
+            "quepaxa", auth_enabled=True, data_voters=6, owner_volume=True
         )
     ],
     indirect=True,
@@ -150,9 +150,10 @@ def test_encrypted_row_policy_streams_across_shard_rosters(
     three_by_three_backup_cluster,
     storage_mode,
 ):
-    _exercise_published_policy(
-        three_by_three_backup_cluster, spread=True, storage_mode=storage_mode
-    )
+    cluster = three_by_three_backup_cluster
+    assert cluster.backend == cluster.data_backend == "quepaxa"
+    assert len(cluster.data_node_ids) == 6
+    _exercise_published_policy(cluster, spread=True, storage_mode=storage_mode)
 
 
 def _constraints_enforced(cluster, session, table):

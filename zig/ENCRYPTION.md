@@ -119,8 +119,11 @@ the same CLI, component log and enrollment driver throughout the run.
 Keep the top-level Python modules in `scripts/recovery`, `zig/bench/consensus`
 and `zig/e2e/antfly` fixed, along with the non-test Python scripts in
 `scripts` and the E2E project configuration and lock file. The runner
-checks their names and file generations at each checkpoint and compares
-their digests on resume. A change requires a fresh checkpoint directory.
+checks names and file generations before and after each drill, including
+ordinary CI runs without checkpoints. Resume also checks the content
+digests. A change requires a fresh run. The runner clears
+`PYTHONOPTIMIZE` for local pytest processes so that imported volume
+and recovery helpers keep their assertions.
 The live runner checks before the first drill that the CLI resolves
 to an executable file named `antfly`. The enrollment driver uses this
 name to select subcommands. An offline audit only reads the archived
@@ -169,6 +172,9 @@ controller takeover, rolling QuePaxa enrollment, remote reads and
 standby promotion.
 
 The sixth drill runs all 19 [checkpoint verifier archive cases](e2e/antfly/test_checkpoint_verifier_archive.py).
+Live runs check the eight [v0.3.12 public proof files](#offline-enrollment-recovery)
+before dispatch and include them in the resume checks. The auditor
+requires the original release identifier and proof digest in the report.
 The seventh runs the [two paging cases](#verify-statement-proof-paging).
 The auditor checks both range rosters and rejects any store identity
 shared by the two clusters.
@@ -1193,7 +1199,7 @@ document after restarting all three data voters. A separate native test
 recovered an encrypted snapshot spool into a store with a different local
 wrapping key and rejected plaintext, damaged, truncated, and wrong-scope input.
 Encrypted Raft replica rotation also passed on the same CLI.
-[Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Native snapshot test](pkg/antfly/src/data/storage/raft_apply_store.zig)
+[Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Native snapshot test](pkg/antfly/src/data/storage/apply_store.zig)
 
 For a released plaintext deployment, follow the original backend's
 [Raft upgrade](#protecting-a-released-raft-table) or
@@ -2361,6 +2367,13 @@ python3 scripts/bench/verify_embedded_archive_restore.py \
   --max-verification-rss-bytes 1073741824 --max-cold-reopen-rss-bytes 1073741824
 ```
 
+The [live restore benchmark](../scripts/bench/embedded_archive_restore.py)
+checks both the restored reader and a separate cold reader when
+`--cold-reopen` is set. Each full-text, dense, sparse and graph index
+must reach its replay target with no pending catch-up or repair. An
+update to an existing document can leave the index count unchanged
+while its stored value is still stale.
+
 The [offline check](../scripts/bench/verify_embedded_archive_restore.py)
 matches the source archive, workload, library, restored rows and cold
 reader to the measurements. It recomputes throughput, peak growth and
@@ -3371,12 +3384,25 @@ enabled, five ten-second trials at each of two and four writers passed the
 read-only integrity check and recovered each worker's final write. These
 trials used the default full-text index. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
 
-The [CLI upgrade test](e2e/antfly/test_encrypted_volume_recovery.py)
-uses `ANTFLY_BIN` and the v0.3.12 CLI in `ANTFLY_PRE_ENCRYPTION_LITE_BIN`.
-Set `ANTFLY_PRE_ENCRYPTION_LITE_SHA256` to its independently verified
-executable digest. The earlier CLI must be able to
-write an ordinary database and refuse to read, modify or compact a
-protected file without changing its digest.
+Run the [v0.3.12 Lite handoff](e2e/antfly/test_encrypted_volume_recovery.py)
+with independently pinned release and candidate binaries. From the
+worktree root, set `RELEASED` to the v0.3.12 executable and
+`RELEASED_SHA256` to its verified digest.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.local_transport \
+  --focus released-lite-upgrade --binary zig/zig-out/bin/antfly \
+  --released "$RELEASED" --released-sha256 "$RELEASED_SHA256"
+```
+
+The first case remounts the export before import. An attempt with a
+different valid export must leave the target unchanged. The case then
+imports the selected generation, updates its index and checks it after
+a second remount. The report records a digest for each reopened file.
+The second case verifies that the old CLI can write a plaintext file
+and refuses to read, modify or compact the protected generation. It
+contributes no remounts. For the cutover procedure, see
+[migrating a released Lite root](#migrate-a-released-lite-root-from-a-portable-export).
 
 Four additional pairs on a macOS arm64 debug library used four
 writers with encryption and the default full-text index. Each ten-second
@@ -5613,7 +5639,7 @@ The metadata integration test replayed the pin through standby WAL,
 imported it from a standby seed, and rejected a Raft snapshot that omitted
 it. After physical-root replacement, the same store needed to enroll the
 new verifier before metadata offered it for restore signing.
-[Metadata recovery test](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+[Metadata recovery test](pkg/antfly/src/metadata/storage/apply_store.zig)
 
 Once all voters are enrolled, a cluster administrator can request
 activation for a managed data group. Use the target metadata incarnation,
@@ -11124,7 +11150,7 @@ changes can also force a fresh statement. Use the route's
 `administrative_grant_revision` for the administrative compare-and-swap
 when present. Earlier protocols use `publication.grant_revision` for
 both purposes. The effective revision is computed during routing and
-does not rewrite persisted tables. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+does not rewrite persisted tables. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. The relational point coordinator resolves a
@@ -14834,6 +14860,13 @@ require the same checks. Use the candidate CLI with the frozen public
 proofs and [released catalog fixtures](pkg/antfly/src/metadata/testdata/v0.3.12/README.md).
 This focus runs without a separate release executable.
 
+The runner fingerprints both JSON files, four committed batches and
+two snapshots before and after the tests. Replacing a file with identical
+bytes during the run invalidates the result. `released_proofs.version`
+identifies the writer. `released_proofs.sha256` is the SHA-256 of the
+canonical JSON map from each filename to its file digest. A selected
+case that uses only generated fixtures does not issue this receipt.
+
 | Fixture | Input | Cases |
 | --- | --- | ---: |
 | [Checkpoint archives, promotion and verifier rotation](e2e/antfly/test_checkpoint_verifier_archive.py) | Generated | 11 |
@@ -14966,7 +14999,7 @@ separately.
 
 #### Local encrypted replica recovery
 
-For the 82 encrypted replica cases and 32 secondary index cases, build a
+For the 86 encrypted replica cases and 32 secondary index cases, build a
 stripped Debug CLI without local inference. These tests use supplied vectors and
 HTTP fixtures for embeddings. Keep the default model runtime for tests
 that exercise local models. The two compacted QuePaxa cases check each
@@ -14987,6 +15020,12 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 Use `--list-cases` with either focus to inspect its current cases without
 starting voters. The runner fingerprints the binary and checks the volume
 evidence recorded by each case.
+
+The replica roster includes the QuePaxa full-text index change after
+portable restore. Two [row-policy cases](e2e/antfly/test_relational_integrity_recovery.py)
+use six QuePaxa data voters and check streamed reads of both document
+and relational data after a cold restart. All three use encrypted
+workspaces and retain the same replication backend throughout.
 
 Eight cases in `encrypted-replica-recovery` require a cold destination
 remount. Handoff and lost-volume recovery each cover document and relational
@@ -18457,7 +18496,7 @@ are present. Other plaintext groups on the same node stay independent.
 A logical snapshot install stages a fresh encrypted candidate. A group can continue
 serving after its keyring goes offline and needs the keyring on cold reopen.
 The basic managed apply regression passed on macOS and Linux ARM64, and all
-31 macOS apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
+31 macOS apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/apply_store.zig)
 
 A controlled replica reserves `snapshot-spool/group-<group>-<nonce>.sealed-partial`
 for unpublished encrypted snapshot output. On writable reopen it checks

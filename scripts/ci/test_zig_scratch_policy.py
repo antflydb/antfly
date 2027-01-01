@@ -8712,6 +8712,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "trygate.revalidate()", after[: after.index("rerankContentWithOptions(")]
         )
 
+    def test_buffered_query_routes_validate_original_admission_before_release(self):
+        handlers = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        for name in ("globalQuery", "queryTable", "queryBuilderAgent", "mcpRoute"):
+            with self.subTest(route=name):
+                route = function_flow(handlers, name)
+                capture = route.index("ManagedReadFence.agent(authenticated_identity)")
+                self.assertLess(route.index("self.authorizeRequest("), capture)
+                release = route.index("returnreleaseBufferedRead(ctx,admission,")
+                self.assertLess(capture, release)
+                if name == "queryBuilderAgent":
+                    body = route.index("tryctx.body()")
+                    dispatch = route.index(".executeQueryBuilderAgentWithContext(")
+                    self.assertLess(capture, body)
+                    self.assertIn(".checkAgent()catchreturn", route[body:dispatch])
+                    self.assertLess(dispatch, release)
+                    self.assertNotIn("ctx.setHeader(", route)
+                    self.assertNotIn("ctx.response.", route)
+        release = function_flow(handlers, "releaseBufferedRead")
+        revoke = release.index("live.checkAgent()catch")
+        adopt = release.index("respondOwnedContextualResponse(")
+        self.assertIn("resp.deinit(alloc)", release[revoke:adopt])
+        self.assertIn("jsonErrorResponse(ctx,403,", release[revoke:adopt])
+        self.assertIn("jsonErrorResponse(ctx,404,", release[revoke:adopt])
+        self.assertNotIn("ctx.setHeader(", release[:adopt])
+
     def test_generation_attempts_keep_the_original_admission(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()

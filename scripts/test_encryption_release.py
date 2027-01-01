@@ -32,6 +32,7 @@ from recovery import evidence, operation_control
 from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
+    _copy_proof_vectors,
     _drill_envelope,
     _engine_results,
     _release_drills,
@@ -263,6 +264,16 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         "httpx agent generation never offers replay after a previous model submission",
         "httpx agent generation requires readmission after a producer changes",
     )
+    delivery = (
+        "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant",
+        "api query contract global distance bounds survive worker transport",
+    )
+    for owner in ("antfly-api-artifact-http-test", "query-contract-test"):
+        assert owner in ladder
+        assert owner in workflow
+    for name in delivery:
+        assert name in migration.AUTHORIZATION_TESTS
+        assert f'"{name}"' in ladder
     providers = (
         "retrieval agent revocation while a sink blocks stops further events",
         "retrieval agent revocation stops remote query, tree and web tools before handoff",
@@ -285,7 +296,7 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         assert name in migration.AUTHORIZATION_TESTS
         assert name.startswith(prefixes), name
     assert set(generation) <= set(migration.AUTHORIZATION_TESTS)
-    for name in (close, admission, embedding, *providers, *generation):
+    for name in (close, admission, embedding, *providers, *generation, *delivery):
         incomplete = "".join(row for key, row in checks.items() if key != name)
         with pytest.raises(ValueError, match=name):
             gate.engine_checks(
@@ -690,6 +701,19 @@ def test_migration_matrix_refuses_replayed_archives(original, reused):
         migration.validate_migrations(subset, selection=subset)
     with pytest.raises(ValueError, match="incomplete encryption migration"):
         migration.validate_migrations(subset)
+
+
+def test_live_release_checks_public_proofs_before_any_dispatch(tmp_path, monkeypatch):
+    root = _copy_proof_vectors(tmp_path, monkeypatch)
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    (root / "fk-ack.batch").unlink()
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("started a drill before checking the historical receipts")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    with pytest.raises(ValueError, match="released proof"):
+        gate.qualify(binary, log)
 
 
 @pytest.mark.parametrize("problem", ["alias", "non-executable", "directory"])
@@ -1256,16 +1280,40 @@ def test_checkpoint_rejects_a_replaced_fixture_before_resuming(
     assert list(last.parent.iterdir()) == [last]
 
 
-@pytest.mark.parametrize("change", ["add", "remove", "rewrite"])
-def test_source_change_during_a_drill_preserves_the_last_verified_checkpoint(
-    tmp_path, monkeypatch, change
+def test_checkpoint_rejects_replaced_released_proof_before_resume(
+    tmp_path, monkeypatch
+):
+    root = _copy_proof_vectors(tmp_path, monkeypatch)
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    original = root / "fk-pending.snapshot"
+    scratch = root / "replacement"
+    scratch.write_bytes(original.read_bytes())
+    scratch.replace(original)
+
+    def no_dispatch(*args):
+        pytest.fail("resumed against a different released proof generation")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    with pytest.raises(ValueError, match="inconsistent release checkpoint inputs"):
+        gate.qualify(binary, log, **options)
+    assert list(last.parent.iterdir()) == [last]
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+@pytest.mark.parametrize("change", ["add", "remove", "rewrite", "replace"])
+def test_source_change_during_a_drill_stops_before_next_dispatch(
+    tmp_path, monkeypatch, change, checkpointed
 ):
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
     monkeypatch.setattr(gate.local, "E2E", fixtures)
     source = fixtures / "helper.py"
     source.write_bytes(b"fixture")
-    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    if checkpointed:
+        binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    else:
+        binary, log = _release_drills(tmp_path, monkeypatch)
+        options = {}
     (fixtures / "__pycache__").mkdir()
     (fixtures / "report.json").write_bytes(b"{}")
     run = gate.local.qualify_focused
@@ -1278,6 +1326,10 @@ def test_source_change_during_a_drill_preserves_the_last_verified_checkpoint(
             (fixtures / "conftest.py").write_bytes(b"new")
         elif change == "remove":
             source.unlink()
+        elif change == "replace":
+            replacement = fixtures / "replacement"
+            replacement.write_bytes(source.read_bytes())
+            replacement.replace(source)
         else:
             source.write_bytes(b"other fixture")
         return result
@@ -1285,9 +1337,10 @@ def test_source_change_during_a_drill_preserves_the_last_verified_checkpoint(
     monkeypatch.setattr(gate.local, "qualify_focused", observe)
     with pytest.raises((ValueError, FileNotFoundError), match="changed|helper.py"):
         gate.qualify(binary, log, **options)
-    assert called == [migration.TAKEOVER_FOCUS]
-    assert list(last.parent.iterdir()) == [last]
-    assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
+    assert called == [migration.TAKEOVER_FOCUS if checkpointed else migration.FOCUS]
+    if checkpointed:
+        assert list(last.parent.iterdir()) == [last]
+        assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
 
 
 @pytest.mark.parametrize("count", range(1, len(gate._DRILLS)))
@@ -1609,8 +1662,11 @@ def test_release_audit_rejects_unknown_evidence_in_every_drill(release, name):
         gate.audit(binary, log, path, digest, 3600)
 
 
-def test_audit_accepts_an_archived_non_executable_candidate(release):
+def test_audit_accepts_an_archived_non_executable_candidate(release, monkeypatch):
     binary, log, path, report = release
+    # The trusted report identifies the historical vectors. Its auditor
+    # only needs the archived inputs, even on a host without the fixtures.
+    monkeypatch.setattr(gate.local, "ROOT", path.parent / "no-worktree")
     archived = binary.rename(binary.with_name("archived"))
     archived.chmod(0o400)
     digest = _save_report(path, report)
@@ -1737,6 +1793,9 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("missing-catalog", "incomplete QuePaxa catalog snapshot rotation"),
         ("missing-archive", "inconsistent release inputs"),
         ("partial-archive", "mismatched package evidence"),
+        ("missing-proof-set", "released proof"),
+        ("other-proof-set", "released proof"),
+        ("other-writer", "released proof"),
         ("missing-page", "incomplete statement page evidence"),
         ("wrong-page-backend", "invalid statement page evidence"),
         ("wrong-page-group", "invalid statement page evidence"),
@@ -1793,6 +1852,12 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         del report["verifier_archive"]
     elif change == "partial-archive":
         report["verifier_archive"]["passed"].pop()
+    elif change == "missing-proof-set":
+        del report["verifier_archive"]["released_proofs"]
+    elif change == "other-proof-set":
+        report["verifier_archive"]["released_proofs"]["sha256"] = "3" * 64
+    elif change == "other-writer":
+        report["verifier_archive"]["released_proofs"]["version"] = "candidate"
     elif change in (
         "missing-page",
         "wrong-page-backend",

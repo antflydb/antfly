@@ -318,6 +318,9 @@ STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
 STANDBY_STATEMENT_CASE = "test_standby_promotion_preserves_statement_grants"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
+LITE_UPGRADE_FOCUS = "released-lite-upgrade"
+LITE_EXPORT_TEST = "test_released_lite_export_to_pinned_encrypted_file"
+LITE_EXPORT_CASE = f"test_encrypted_volume_recovery.py::{LITE_EXPORT_TEST}"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 ROLL_UPGRADE_FOCUS = "released-raft-rolling"
 RESTORE_UPGRADE_FOCUS = "released-restore-jobs"
@@ -327,6 +330,7 @@ INDEX_UPGRADE_FOCUS = "released-indexed-upgrade"
 TRANSFER_UPGRADE_FOCUS = "released-encrypted-transfer"
 RELEASE_VOLUME_FOCUSES = (
     STANDBY_UPGRADE_FOCUS,
+    LITE_UPGRADE_FOCUS,
     RAFT_UPGRADE_FOCUS,
     ROLL_UPGRADE_FOCUS,
     RESTORE_UPGRADE_FOCUS,
@@ -335,6 +339,11 @@ RELEASE_VOLUME_FOCUSES = (
 )
 RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
 RELEASED_CLI_VERSION = "0.3.12"
+# Canonical SHA-256 of the name-to-SHA-256 map. The architecture guard
+# independently pins each of the eight public receipt files.
+RELEASED_PROOFS_SHA256 = (
+    "750c742a14689f38b0c958cda44aa20a2a52e46ab06cc845edd9f2bea3f73764"
+)
 # The embedded upgrade consumes a frozen export, not a separate writer binary.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
 EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
@@ -763,6 +772,12 @@ TENANT_STORAGE_ROUTES = {
 FOCUSED = {
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
+    LITE_UPGRADE_FOCUS: {
+        "test_encrypted_volume_recovery": {
+            LITE_EXPORT_TEST: (None,),
+            "test_pre_encryption_lite_writer_preserves_protected_generation": (None,),
+        }
+    },
     EMBEDDED_UPGRADE_FOCUS: {
         "test_released_plaintext_upgrade": {
             "test_released_lite_physical_rotation": tuple(
@@ -1013,6 +1028,10 @@ FOCUSED = {
             ),
         },
         "test_relational_integrity_recovery": {
+            "test_encrypted_row_policy_streams_across_shard_rosters": (
+                "document-quepaxa",
+                "relational-quepaxa",
+            ),
             "test_encrypted_unique_index_reads_cold_owners_from_metadata": (
                 "raft",
                 "quepaxa",
@@ -1066,6 +1085,7 @@ FOCUSED = {
         },
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
+            "test_encrypted_quepaxa_restore_reopens_after_index_change": (None,),
             RESTORE_DRAIN: ("quepaxa",),
             **SESSION_CASES,
             "test_encrypted_raft_rolling_catalog_rotation": (None,),
@@ -1324,6 +1344,7 @@ RELEASE_TRANSFER_CASES = {
 }
 ARCHIVE_REMOUNT_CASES = (
     expected_cases(FOCUSED[NATIVE_FOCUS])
+    | {LITE_EXPORT_CASE}
     | RELEASE_TRANSFER_CASES.keys()
     | expected_cases(FOCUSED[INDEX_UPGRADE_FOCUS])
     | expected_cases({"test_backup_restore": REPLICA_ARCHIVE_TESTS})
@@ -2720,6 +2741,7 @@ CASE_EVIDENCE = {
     "replica_takeover": "controller takeover",
     "released_roll": "released roll",
     "released_transfer": "released transfer",
+    "released_lite_remounts": "released Lite remount",
     "relay_": "relay",
     "native_manifest_": "native manifest",
     "loopback_s3_": "loopback S3 TLS",
@@ -2966,6 +2988,17 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 )
         elif markers:
             raise ValueError(f"misplaced encrypted volume evidence: {name}")
+        if name == LITE_EXPORT_CASE:
+            field = "released_lite_remounts"
+            error = f"invalid released Lite remount evidence: {name}"
+            pins = release_observation(case, field, pending[field], error)
+            if (
+                pins.keys() != {"source_sha256", "destination_sha256"}
+                or not all(map(valid_nonempty_pin, pins.values()))
+                or pins["source_sha256"] == pins["destination_sha256"]
+            ):
+                raise ValueError(error)
+            timings[field] = pins
         if name in RELEASE_ROLL_CASES:
             timings.setdefault("released_rolls", {})[name] = released_roll(
                 case, name, pending["released_roll"]
@@ -3256,6 +3289,32 @@ def fingerprint(path):
     return pins[-1][1], digest_pinned(pins)
 
 
+def released_proof_sources():
+    """Public test vectors written by the released store-root signers."""
+    directory = (
+        ROOT / "zig/pkg/antfly/src/metadata/testdata" / f"v{RELEASED_CLI_VERSION}"
+    )
+    return {
+        path.name: path
+        for path in directory.iterdir()
+        if path.suffix in (".batch", ".snapshot", ".json")
+    }
+
+
+def released_proof_inputs():
+    pins = {name: fingerprint(path) for name, path in released_proof_sources().items()}
+    if (
+        canonical_json_sha256({name: digest for name, (_, digest) in pins.items()})
+        != RELEASED_PROOFS_SHA256
+    ):
+        raise ValueError("unexpected released proof fixture set")
+    return pins
+
+
+def released_proof_receipt():
+    return {"version": RELEASED_CLI_VERSION, "sha256": RELEASED_PROOFS_SHA256}
+
+
 def embedded_upgrade_inputs():
     """Identify the actual export, local Python binding and restore driver."""
     package = EMBEDDED.parent / "src/antfly_embedded"
@@ -3296,6 +3355,13 @@ def run_suite(directory, matrix, env, *, selection=None):
             if matrix == FOCUSED[focus]:
                 selectors = [*(f"{module}.py" for module in matrix), "-k", backend]
                 break
+    historical = any(
+        node.startswith(
+            ("test_released_root_proofs.py", "test_released_enrollment_archive.py")
+        )
+        for node in selectors
+    )
+    proof_inputs = released_proof_inputs() if historical else None
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"
         subprocess.run(
@@ -3321,12 +3387,17 @@ def run_suite(directory, matrix, env, *, selection=None):
             stdout=sys.stderr,
             check=True,
         )
-        return verify_results(
+        cases, timings = verify_results(
             report,
             matrix,
             require_volume=env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1",
             selection=selection,
         )
+    if proof_inputs is not None:
+        if released_proof_inputs() != proof_inputs:
+            raise ValueError("released proof fixtures changed during qualification")
+        timings["released_proofs"] = released_proof_receipt()
+    return cases, timings
 
 
 def local_environment(tools, required):
@@ -3348,6 +3419,9 @@ def local_environment(tools, required):
             )
         )
     }
+    # Pytest only rewrites assertions in some modules. Keep assertions in
+    # imported recovery and volume helpers active in every child interpreter.
+    env.pop("PYTHONOPTIMIZE", None)
     for name, setting in required:
         executable = shutil.which(os.environ.get(setting, name) if setting else name)
         if not executable:
@@ -3555,10 +3629,13 @@ def qualify_focused(
     builds = {name: fingerprint(path) for name, path in tools.items()}
     if focus in RELEASE_FOCUSES:
         check_released_writer(tools["released"], builds, released_sha256, env=env)
-        env.update(
-            ANTFLY_RELEASED_RAFT_BIN=str(tools["released"]),
-            ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
+        prefix = (
+            "ANTFLY_PRE_ENCRYPTION_LITE"
+            if focus == LITE_UPGRADE_FOCUS
+            else "ANTFLY_RELEASED_RAFT"
         )
+        env[f"{prefix}_BIN"] = str(tools["released"])
+        env[f"{prefix}_SHA256"] = released_sha256
     directory = E2E
     inputs = None
     if focus == EMBEDDED_UPGRADE_FOCUS:
@@ -3615,6 +3692,12 @@ def qualify_focused(
             DATA_ACCOUNT_FOCUS,
         ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
+        elif focus == LITE_UPGRADE_FOCUS and LITE_EXPORT_CASE in cases:
+            # Both cold reads belong to the handoff. The old-writer refusal
+            # case only uses a mounted workspace and cannot count as either.
+            report["volume_recovery"]["verified_remounts"] = len(
+                report["released_lite_remounts"]
+            )
         elif remounts := len(
             (ARCHIVE_REMOUNT_CASES | CHECKPOINT_REMOUNT_CASES).intersection(cases)
         ):

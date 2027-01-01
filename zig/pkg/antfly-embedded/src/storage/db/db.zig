@@ -215626,9 +215626,21 @@ test "storage.db snapshot admission pins named embedding values and rechecks the
         } else try t.expectEqual(0, page.result.hits.len);
     }
 
-    var retained = try Fixture.capture(&db, req);
+    // Keep both a hit and an empty distance band open across replacement.
+    // The empty result still depends on the source grant for this embedding.
+    var nearest = req;
+    nearest.distance_under = 0.5;
+    var retained = try Fixture.capture(&db, nearest);
     defer retained.deinit();
     try t.expect(try retained.visibilityWindow() != null);
+    var band = req;
+    band.dense_queries = &.{.{ .name = "nearest", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 2 } }};
+    band.limit = 2;
+    band.distance_under = 1;
+    band.distance_over = 0;
+    var no_match = try Fixture.capture(&db, band);
+    defer no_match.deinit();
+    try no_match.bindScope(.{});
     var excluded = req;
     excluded.authorization_filter_query_json =
         \\{"doc_id":["absent"]}
@@ -215662,11 +215674,18 @@ test "storage.db snapshot admission pins named embedding values and rechecks the
     try t.expectEqual(0, filtered.result.hits.len);
     try t.expectEqual(retained.reader.generation, result.result.identity_read_generation.?);
     try t.expectEqual(empty.reader.generation, filtered.result.identity_read_generation.?);
+    var outside = try no_match.searchShard(a, &.{});
+    defer outside.result.deinit();
+    try t.expectEqual(0, outside.result.hits.len);
+    try t.expectEqual(no_match.reader.generation, outside.result.identity_read_generation.?);
     try retained.validateDelivery(a);
     try empty.validateDelivery(a);
+    try no_match.validateDelivery(a);
     try TestAudiencePublication.record(&db, "vec", "t:2");
     try t.expectError(error.Forbidden, retained.validateDelivery(a));
     try t.expectError(error.Forbidden, empty.validateDelivery(a));
+    try t.expectError(error.Forbidden, no_match.validateDelivery(a));
+    try t.expectError(error.Forbidden, Fixture.capture(&db, band));
     try t.expectError(error.Forbidden, Fixture.capture(&db, req));
 }
 

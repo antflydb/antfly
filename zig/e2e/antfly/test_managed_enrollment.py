@@ -418,6 +418,30 @@ class _CheckpointDocumentReceipts:
         else:
             self._versions[key] = version
 
+    def check_cold_rows(
+        self, keys, read_document, tables, expected, *, decrypted=False
+    ):
+        # Check the whole recovered prefix and suffix within one catch-up
+        # window. A slow handoff can consume part of the window on any GET.
+        deadline = time.monotonic() + 120
+        params = {"decrypt": "true"} if decrypted else None
+        for position, key in enumerate(keys, 1):
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("checkpoint read deadline expired")
+                response = read_document(
+                    tables + f"/documents/{key}", params, timeout_s=remaining
+                )
+                self.check_cold_row(key, response, expected, decrypted=decrypted)
+                if time.monotonic() >= deadline:
+                    raise AssertionError("checkpoint read deadline expired")
+            except AssertionError as error:
+                error.add_note(
+                    f"checkpoint recovery row {position}/{len(keys)} decrypted={decrypted}"
+                )
+                raise
+
 
 def _checkpoint_metadata(cluster, deadline: float) -> dict | None:
     # Refresh the owner on each poll. Only the raw voter reports and catalog
@@ -640,6 +664,44 @@ def test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart():
         pending._content = json.dumps({"code": code, "retryable": retryable}).encode()
         with pytest.raises(AssertionError):
             receipts.observe("unexpected", pending)
+
+
+def test_checkpoint_document_recovery_shares_one_deadline_across_rows(monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    receipts = _CheckpointDocumentReceipts()
+    row = requests.Response()
+    row.status_code = 200
+    row._content = b'{"visits":3}'
+    row.headers["X-Antfly-Version"] = "4181"
+    read = Mock(return_value=row)
+    keys = ("prefix", "suffix")
+    expected = {"visits": 3}
+
+    # The first row took longer than the ordinary interactive GET budget.
+    clock.monotonic.side_effect = [100, 101, 156, 157, 159]
+    receipts.check_cold_rows(keys, read, "/t", expected)
+    assert [call.kwargs["timeout_s"] for call in read.call_args_list] == [119, 63]
+    assert [call.args for call in read.call_args_list] == [
+        ("/t/documents/prefix", None),
+        ("/t/documents/suffix", None),
+    ]
+
+    for times in ([100, 101, 219, 220], [100, 101, 220]):
+        read.reset_mock()
+        clock.monotonic.side_effect = times
+        with pytest.raises(AssertionError, match="deadline expired"):
+            receipts.check_cold_rows(keys, read, "/t", expected, decrypted=True)
+        read.assert_called_once_with(
+            "/t/documents/prefix", {"decrypt": "true"}, timeout_s=119
+        )
+
+    read.reset_mock()
+    row.status_code = 403
+    clock.monotonic.side_effect = [100, 101]
+    with pytest.raises(AssertionError, match="403"):
+        receipts.check_cold_rows(keys, read, "/t", expected, decrypted=True)
+    assert read.call_count == 1
 
 
 def test_checkpoint_transfer_reconciles_the_first_write_without_replay():
@@ -3550,15 +3612,30 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 reopened = read_document(document, timeout_s=45)
                 assert reopened.status_code == 200, self.debug_logs()
                 assert reopened.json() == public_row
-                for key in later_keys:
-                    result = read_document(tables + f"/documents/{key}")
-                    if checkpoint_compaction:
-                        receipts.check_cold_row(key, result, public_row)
-                    else:
+                if checkpoint_compaction:
+
+                    def check_recovered_rows(expected, *, decrypted=False):
+                        try:
+                            receipts.check_cold_rows(
+                                later_keys,
+                                read_document,
+                                tables,
+                                expected,
+                                decrypted=decrypted,
+                            )
+                        except AssertionError as error:
+                            error.add_note(
+                                _managed_checkpoint_diagnostics(self, offsets)
+                            )
+                            raise
+
+                    check_recovered_rows(public_row)
+                    self.require_reopened_checkpoint(group, compacted_voter, artifact)
+                else:
+                    for key in later_keys:
+                        result = read_document(tables + f"/documents/{key}")
                         assert result.status_code == 200, result.text
                         assert result.json() == public_row
-                if checkpoint_compaction:
-                    self.require_reopened_checkpoint(group, compacted_voter, artifact)
                 assert self.wait_for_checkpoint_policy(activation_request) == activated
                 assert (
                     reopened.headers["X-Antfly-Version"]
@@ -3619,13 +3696,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 assert filtered_lookup(nonmatching, decrypt=True).status_code == 404
                 check_derivative_denials()
                 if checkpoint_compaction:
-                    for key in later_keys:
-                        decrypted = read_document(
-                            tables + f"/documents/{key}", {"decrypt": "true"}
-                        )
-                        receipts.check_cold_row(
-                            key, decrypted, private_row, decrypted=True
-                        )
+                    check_recovered_rows(private_row, decrypted=True)
 
             if hasattr(self, "point_proxies"):
                 peers = [url.removesuffix("/db/v1") for url in user_endpoints]

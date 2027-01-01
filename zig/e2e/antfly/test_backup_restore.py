@@ -27944,13 +27944,16 @@ def test_released_plaintext_raft_indexed_recovery(
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-)
-def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypatch):
+@_REQUIRE_QUEPAXA
+def test_encrypted_quepaxa_restore_reopens_after_index_change(request, monkeypatch):
+    mounted = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
+    work = request.getfixturevalue(
+        "encrypted_owner_workspace" if mounted else "tmp_path"
+    )
+    if mounted:
+        assert work.is_mount()
     _same_backend_table_recovery(
-        tmp_path,
+        work,
         monkeypatch,
         "quepaxa",
         "encrypted-portable",
@@ -27959,6 +27962,10 @@ def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypa
         None,
         evolve_index=True,
     )
+    if mounted:
+        # The voters restart on the same mount. No destination detach occurs.
+        assert work.is_mount()
+        record_volume_evidence(request)
 
 
 def _assert_recovery_refuses_wrong_keys(cluster, *, protect_data):
@@ -28908,7 +28915,7 @@ def _same_backend_table_recovery(
                     protect_raft_wal=encrypted_raft_source,
                 )
                 sources.callback(source.stop)
-                assert source.root.stat().st_dev == work.stat().st_dev
+                _assert_workspace_paths(work, source.root)
                 _create_cluster_table_when_admitted(source, session, table, definition)
                 source_topology = wait_until(
                     lambda: source.fully_replicated_topology(
@@ -29215,6 +29222,10 @@ def _same_backend_table_recovery(
         try:
             assert target.backend == target.data_backend == backend
             assert target.root.stat().st_dev == work.stat().st_dev
+            if backend == "quepaxa" and work.is_mount():
+                _assert_archive_cluster_device(work, target)
+                if encrypted_export:
+                    _assert_archive_device(work, archive, recovery)
             if encrypted_export:
                 shutil.rmtree(backup_dir)
                 backup_dir.mkdir()

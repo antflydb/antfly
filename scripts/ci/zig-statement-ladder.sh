@@ -60,7 +60,7 @@ if [[ "$stage" == release ]]; then
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
-        runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
+        runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test query-contract-test
         common-http-retained-io-test antfly-api-execution-budget-test
         history-control-entry-test changefeed-http-test antfly-usermgr-test
         antfly-storage-owner-test antfly-storage-owner-source-test antfly-storage-hot-standby-test
@@ -296,6 +296,8 @@ if [[ "$stage" == release ]]; then
         "retrieval agent revocation stops remote query, tree and web tools before handoff"
         "retrieval agent revocation takes precedence over failed model and owner calls"
         "httpx agent generation queue releases revoked sources before dispatch"
+        "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant"
+        "api query contract global distance bounds survive worker transport"
         "httpx agent generation queue returns permits on timeout cancellation and shutdown"
         "httpx agent generation never offers replay after a previous model submission"
         "httpx agent generation requires readmission after a producer changes"
@@ -693,6 +695,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-storage-test "${flags[@]}" \
     -Dtest-filter="membership reducer" \
+    -Dtest-filter="data raft apply store accepts an unframed directory body" \
     -Dtest-filter="data raft apply store verifies transfer keys" \
     -Dtest-filter="data raft apply store managed snapshot seals spool" \
     -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
@@ -1192,9 +1195,14 @@ require_tests_passed "$reports/component.log" \
     "QuePaxa inherited statement replay requires the verified successor log and ends before mount" \
     "QuePaxa inherited statement replay binds a replaced voter ordinal to its certified installation" \
     "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" \
+    "QuePaxa mounted protected compaction preserves backend markers after live transfer admission" \
     "statement proof decoder cannot be inferred from an activated storage marker" \
     "docstore statement timeline native mount verifies the donor and moves sealed receipts across pages" \
     "storage.db snapshot admission rechecks scan authority at progress rows and completion" \
+    "data raft apply store verifies transfer keys against durable directory markers and exact handoff floors" \
+    "data raft apply store accepts an unframed directory body only at its verified native return floor" \
+    "data raft apply store verifies transfer keys against the returned checkpoint receipt set" \
+    "data raft apply store verifies transfer keys only after the complete scoped payload" \
     "data raft apply store verifies transfer keys and pins Raft and QuePaxa journals through publication" \
     "data raft apply store managed snapshot seals spool and logical export for an independent recipient" \
     "storage.db snapshot admission pins named embedding values and rechecks their source grants" \

@@ -2723,6 +2723,12 @@ def _record_revocation(request, step, *responses):
 def _assert_query_withheld(response, markers, statuses=(403,)):
     """Even a partial page, a profile or an empty SSE frame is a release."""
     assert response.status_code in statuses, response.status_code
+    if response.status_code in (401, 403):
+        # The denial replaces a buffered success or overload in its entirety.
+        # Never print the original headers, which may identify a private job.
+        assert not {"location", "retry-after"}.intersection(
+            name.lower() for name in response.headers
+        )
     content = response.text
     for marker in (
         '"responses"',
@@ -3191,6 +3197,19 @@ def _check_compacted_answer(
         assert event["summary_model"] == summary
         assert event["diagnostics"]["batches"] == 1
     return response
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("name", ["Location", "retry-AFTER"])
+def test_query_denial_discards_success_and_retry_headers(status, name):
+    response = requests.Response()
+    response.status_code = status
+    response._content = b'{"error":"forbidden"}'
+    response.headers["Content-Type"] = "application/json"
+    _assert_query_withheld(response, (), (status,))
+    response.headers[name] = "/jobs/private" if name == "Location" else "1"
+    with pytest.raises(AssertionError):
+        _assert_query_withheld(response, (), (status,))
 
 
 def test_summary_revocation_rejects_partial_delivery_and_unavailable_responses():

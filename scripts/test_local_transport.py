@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -924,6 +925,12 @@ def rotation_evidence(backend):
     ]
 
 
+LITE_REMOUNTS = {
+    "source_sha256": canonical_json_sha256("retained AFB"),
+    "destination_sha256": canonical_json_sha256("updated protected Lite"),
+}
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -1106,6 +1113,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name=marker,
                 value=local.volume_profile(),
+            )
+        if name == local.LITE_EXPORT_CASE:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="released_lite_remounts",
+                value=json.dumps(LITE_REMOUNTS),
             )
         if name in local.RELEASE_ROLL_CASES:
             ET.SubElement(
@@ -1619,16 +1633,28 @@ def test_owner_inventory_matches_pytest_collection():
     assert packaged == sorted(local.expected_cases(local.FOCUSED[local.OWNER_FOCUS]))
 
 
+QUEPAXA_COLD_OWNER_CASES = (
+    "test_backup_restore.py::test_encrypted_quepaxa_restore_reopens_after_index_change",
+    *(
+        "test_relational_integrity_recovery.py::"
+        f"test_encrypted_row_policy_streams_across_shard_rosters[{mode}-quepaxa]"
+        for mode in ("document", "relational")
+    ),
+)
+
+
 def test_replica_inventory_matches_pytest_collection():
     matrix = local.FOCUSED[local.REPLICA_FOCUS]
     selectors = [
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 83
+    assert len(cases) == 86
     assert cases == sorted(local.expected_cases(matrix))
+    assert set(QUEPAXA_COLD_OWNER_CASES) <= local.VOLUME_ONLY_CASES
     backup = "test_backup_restore.py::"
     assert {
+        *QUEPAXA_COLD_OWNER_CASES,
         backup + "test_raft_encrypted_directory_checkpoint_with_clear_wal",
         backup + "test_raft_encrypted_frozen_generation",
         backup + "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter",
@@ -1658,6 +1684,24 @@ def test_replica_inventory_matches_pytest_collection():
             f"test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart[{backend}]"
         ) in cases
     assert local.RESTORE_DRAIN_CASE in cases
+
+
+@pytest.mark.parametrize("name", QUEPAXA_COLD_OWNER_CASES)
+def test_quepaxa_cold_owners_require_a_mount_without_a_remount(tmp_path, name):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, [name], volume=True)
+    props, marker = volume_evidence(suite[0])
+    assert marker.get("name") == "encrypted_checkpoint_volume"
+    assert local.verify_results(path, matrix, selection=[name]) == ([name], {})
+    for substitute in (local.ARCHIVE_MARKER, None):
+        if substitute:
+            marker.set("name", substitute)
+        else:
+            props.remove(marker)
+        ET.ElementTree(suite).write(path)
+        with pytest.raises(ValueError, match="encrypted volume evidence"):
+            local.verify_results(path, matrix, selection=[name])
 
 
 @pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
@@ -2230,6 +2274,50 @@ def test_released_proof_inventory_matches_pytest_collection(module):
     assert cases == sorted(local.expected_cases(matrix))
 
 
+def _copy_proof_vectors(tmp_path, monkeypatch):
+    relative = Path("zig/pkg/antfly/src/metadata/testdata/v0.3.12")
+    target = tmp_path / relative
+    shutil.copytree(local.ROOT / relative, target)
+    monkeypatch.setattr(local, "ROOT", tmp_path)
+    return target
+
+
+@pytest.mark.parametrize(
+    "change", ["valid", "missing", "different", "extra", "replaced"]
+)
+def test_verifier_archive_requires_frozen_public_vectors(
+    tools, tmp_path, monkeypatch, change
+):
+    root = _copy_proof_vectors(tmp_path, monkeypatch)
+    batch = root / "child-enrollment.batch"
+    if change == "missing":
+        batch.unlink()
+    elif change == "different":
+        batch.write_bytes((root / "fk-enrollment.batch").read_bytes())
+    elif change == "extra":
+        (root / "other.snapshot").write_bytes(b"extra")
+
+    def run(command, **kwargs):
+        assert change in ("valid", "replaced")
+        if change == "replaced":
+            copy = root / "copy"
+            copy.write_bytes(batch.read_bytes())
+            copy.replace(batch)
+        path = next(s.split("=", 1)[1] for s in command if s.startswith("--junitxml="))
+        results(Path(path), local.expected_cases(local.VERIFIER_ARCHIVE))
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    if change != "valid":
+        with pytest.raises(ValueError, match="released proof"):
+            local.qualify_focused(tools[0], local.VERIFIER_FOCUS)
+        return
+    report = local.qualify_focused(tools[0], local.VERIFIER_FOCUS)
+    assert report["released_proofs"] == {
+        "version": "0.3.12",
+        "sha256": "750c742a14689f38b0c958cda44aa20a2a52e46ab06cc845edd9f2bea3f73764",
+    }
+
+
 def test_enrollment_runbook_matches_verifier_inputs():
     guide = (local.ROOT / "zig/ENCRYPTION.md").read_text()
     enrollment = guide.split("#### Offline enrollment recovery\n", 1)[1]
@@ -2351,6 +2439,18 @@ def test_released_restore_job_inventory_matches_pytest_collection():
     assert len(cases) == 2
     assert cases == sorted(
         local.expected_cases(local.FOCUSED[local.RESTORE_UPGRADE_FOCUS])
+    )
+
+
+def test_released_lite_inventory_matches_pytest_collection():
+    cases = collected_ids(
+        "test_encrypted_volume_recovery.py",
+        "-k",
+        "test_released_lite or test_pre_encryption_lite",
+    )
+    assert len(cases) == 2
+    assert cases == sorted(
+        local.expected_cases(local.FOCUSED[local.LITE_UPGRADE_FOCUS])
     )
 
 
@@ -2609,6 +2709,7 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         )
     elif focus == local.REPLICA_FOCUS:
         selection = sorted(local.MIXED_INDEX_CASES, reverse=True)[:2]
+        selection.extend(QUEPAXA_COLD_OWNER_CASES)
         selection.extend(local.MAINTENANCE_JOB_CASES)
         selection.extend(quepaxa_qualification.CASES)
         selection.extend(
@@ -2743,6 +2844,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
         "CLOUDSDK_AUTH_ACCESS_TOKEN",
         "ANTFLY_KMS_TEST_TLS_CERT",
         "PYTEST_ADDOPTS",
+        "PYTHONOPTIMIZE",
         "ANTFLY_TOKEN",
     }
     for key in ambient:
@@ -3303,7 +3405,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 29, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 83, {"antfly"}),
+        ("encrypted-replica-recovery", 86, {"antfly"}),
         (local.COMPACTED_CATALOG_FOCUS, 2, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
         ("encrypted-statement-pages", 2, {"antfly"}),
@@ -3360,6 +3462,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     monkeypatch.setenv("ANTFLY_PRE_FIELD_ROLES_BIN", "ambient")
     monkeypatch.setenv("AWS_PROFILE", "ambient")
     monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
+    monkeypatch.setenv("PYTHONOPTIMIZE", "2")
     monkeypatch.setenv("ANTFLY_MANAGED_RAFT_TEST_BIN", "ambient")
     monkeypatch.setenv("ANTFLY_MANAGED_WIDE_JOIN", "ambient")
     monkeypatch.setenv("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "ambient")
@@ -3390,6 +3493,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "ANTFLY_PRE_FIELD_ROLES_BIN",
             "AWS_PROFILE",
             "PYTEST_ADDOPTS",
+            "PYTHONOPTIMIZE",
             "ANTFLY_RELEASED_LAKE_BIN",
         }.intersection(env)
         assert env.get("ANTFLY_S3_TEST_TLS_PROXY") == (
@@ -5555,8 +5659,10 @@ def test_quepaxa_statement_grants_require_both_producers(tmp_path, change):
 @pytest.mark.parametrize("focus", local.RELEASE_FOCUSES)
 def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     binary, old, _, pin = tools
-    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
-    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
+    prefixes = ("ANTFLY_PRE_ENCRYPTION_LITE", "ANTFLY_RELEASED_RAFT")
+    for prefix in prefixes:
+        monkeypatch.setenv(f"{prefix}_BIN", "ambient")
+        monkeypatch.setenv(f"{prefix}_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_RELEASED_LAKE_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     monkeypatch.setenv("ANTFLY_E2E_QUEPAXA", "1")
@@ -5567,12 +5673,15 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert change in ("none", "replaced")
         assert "ANTFLY_RELEASED_LAKE_SHA256" not in env
         if command == [str(old), "--version"]:
-            assert "ANTFLY_RELEASED_RAFT_SHA256" not in env
+            assert not any(key.startswith(prefixes) for key in env)
             return invoke(command, env=env, **kwargs)
         assert cwd == local.E2E
         assert env["ANTFLY_BIN"] == str(binary)
-        assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
-        assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
+        writer = prefixes[0] if focus == local.LITE_UPGRADE_FOCUS else prefixes[1]
+        assert {key: env[key] for key in env if key.startswith(prefixes)} == {
+            f"{writer}_BIN": str(old),
+            f"{writer}_SHA256": pin,
+        }
         assert "ANTFLY_QUALIFY_MIXED_FORWARDING" not in env
         assert "ANTFLY_E2E_QUEPAXA" not in env
         volume = focus not in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS)
@@ -5621,6 +5730,11 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert report["volume_recovery"]["verified_cases"] == 16
         assert report["volume_recovery"]["verified_remounts"] == 16
         return
+    if focus == local.LITE_UPGRADE_FOCUS:
+        assert report["volume_recovery"]["verified_cases"] == 2
+        assert report["volume_recovery"]["verified_remounts"] == 2
+        assert report["released_lite_remounts"] == LITE_REMOUNTS
+        return
     assert (
         report["volume_recovery"]["verified_cases"]
         == {
@@ -5632,6 +5746,62 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     assert report["volume_recovery"].get("verified_remounts", 0) == (
         2 if focus in (local.STANDBY_UPGRADE_FOCUS, local.INDEX_UPGRADE_FOCUS) else 0
     )
+
+
+def test_released_lite_subset_only_counts_reopened_files(tools, monkeypatch):
+    binary, writer, _, pin = tools
+    focus = local.LITE_UPGRADE_FOCUS
+    invoke = local.subprocess.run
+
+    def run(command, **kwargs):
+        if command == [str(writer), "--version"]:
+            return invoke(command, **kwargs)
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        assert command[command.index(junit) + 1 :] == [name]
+        results(Path(junit.split("=", 1)[1]), [name], volume=True)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    for name in local.expected_cases(local.FOCUSED[focus]):
+        report = local.qualify_focused(
+            binary, focus, released=writer, released_sha256=pin, selection=[name]
+        )
+        assert report["passed"] == [name]
+        assert report["volume_recovery"]["verified_cases"] == 1
+        if name == local.LITE_EXPORT_CASE:
+            assert report["volume_recovery"]["verified_remounts"] == 2
+            assert report["released_lite_remounts"] == LITE_REMOUNTS
+        else:
+            assert "verified_remounts" not in report["volume_recovery"]
+            assert "released_lite_remounts" not in report
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "duplicate", "misplaced", "partial", "reused", "invalid"]
+)
+def test_released_lite_requires_both_cold_pins(tmp_path, fault):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.LITE_UPGRADE_FOCUS]
+    suite = results(path, sorted(local.expected_cases(matrix)), volume=True)
+    receipt = suite.find(".//property[@name='released_lite_remounts']")
+    props = suite.find(".//property[@name='released_lite_remounts']/..")
+    if fault == "missing":
+        props.remove(receipt)
+    elif fault == "duplicate":
+        props.append(receipt)
+    elif fault == "misplaced":
+        suite[0].find("properties").append(receipt)
+    else:
+        pins = dict(LITE_REMOUNTS)
+        if fault == "partial":
+            del pins["source_sha256"]
+        elif fault == "reused":
+            pins["destination_sha256"] = pins["source_sha256"]
+        else:
+            pins["destination_sha256"] = 1
+        receipt.set("value", json.dumps(pins))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="released Lite remount evidence"):
+        local.verify_results(path, matrix)
 
 
 def test_released_roll_reconciles_each_voter_and_route(tmp_path):
@@ -6182,7 +6352,9 @@ def test_recovery_qualification_keeps_the_original_consensus_backend():
             local.selected_cases(local.FOCUSED[focus], [stale])
 
 
-@pytest.mark.parametrize("focus", (local.INDEX_UPGRADE_FOCUS, local.REPLICA_FOCUS))
+@pytest.mark.parametrize(
+    "focus", (local.LITE_UPGRADE_FOCUS, local.INDEX_UPGRADE_FOCUS, local.REPLICA_FOCUS)
+)
 def test_selected_same_backend_restore_requires_destination_remount(tmp_path, focus):
     matrix = local.FOCUSED[focus]
     path = tmp_path / "results.xml"
@@ -7306,7 +7478,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 290
+    assert len(_engine_results()) == 300
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
@@ -7323,8 +7495,14 @@ def test_encryption_release_requires_replication_evidence_from_both_ladder_stage
     checks = _engine_results()
     summary = "Build Summary: 367/367 steps succeeded\n"
     # The scale counters alone cannot attest historical verification,
-    # enrolled voter approvals or resumed activation after a cold open.
-    proof_families = (
+    # voter approvals, resumed activation or the protocol and journal
+    # checks needed before a protected checkpoint can change owners.
+    required_families = (
+        "QuePaxa mounted protected compaction ",
+        "statement proof decoder cannot be inferred ",
+        "data raft apply store verifies transfer keys ",
+        "data raft apply store accepts an unframed directory body ",
+        "data raft apply store managed snapshot seals spool ",
         "detached proof families ",
         "initial FK retirement ACK signature verifies frozen ",
         "initial child physical attestation verifies frozen ",
@@ -7342,7 +7520,7 @@ def test_encryption_release_requires_replication_evidence_from_both_ladder_stage
             for name in shlex.split(stage)
             if "storage.hot_standby " in name
             or name.startswith("opaque protected ")
-            or name.startswith(proof_families)
+            or name.startswith(required_families)
             or (
                 name.startswith("retained read client search cohort ")
                 and "standby" in name
@@ -7844,6 +8022,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             sha256={"antfly": digest},
             **observations,
         )
+        if focus == local.VERIFIER_FOCUS:
+            package["released_proofs"] = local.released_proof_receipt()
         if fault == suite + "-binary":
             package["sha256"]["antfly"] = "d" * 64
         if fault == "selected-" + suite:
