@@ -7,7 +7,7 @@ on:
       step:
         type: choice
         default: memory-test
-        options: [products, compiled-pdf-native-test, compiled-template-pdf-test, opaque-pdf-session-test, opaque-pdf-consumer-compile, runtime-unit-enrichment_compute, memory-test, unit-storage-compile, public-api-parity-compile, local-query-contract-test, local-query-owner-test, opaque-query-consumer-compile, opaque-query-owner-test, aggregation-plan-test, query-paging-test, mutation-plan-test, antfly-storage-owner-test, antfly-storage-owner-source-test, capi-test, runtime-unit-local_query, runtime-unit-api_kernel, runtime-unit-storage-engine, runtime-unit-inference-core, remote-units, remote-units-staged, operation-cache, runtime-archives, antfly]
+        options: [products, compiled-pdf-native-test, compiled-template-pdf-test, opaque-pdf-session-test, opaque-pdf-consumer-compile, runtime-unit-enrichment_compute, memory-test, unit-storage-compile, public-api-parity-compile, local-query-contract-test, local-query-owner-test, opaque-query-consumer-compile, opaque-query-owner-test, aggregation-plan-test, query-paging-test, mutation-plan-test, antfly-storage-owner-test, antfly-storage-owner-source-test, capi-test, runtime-unit-local_query, runtime-unit-api_kernel, runtime-unit-storage-engine, runtime-unit-inference-core, remote-units, remote-units-staged, operation-cache, restore-costs, runtime-archives, antfly]
       optimize:
         type: choice
         default: debug
@@ -79,7 +79,7 @@ jobs:
         unit: ${{ fromJSON(inputs.step == 'remote-units' && inputs.optimize == 'fast' && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel"]' || '[""]') }}
     env:
       PROFILE_UNIT: ${{ matrix.unit }}
-    timeout-minutes: ${{ matrix.unit != '' && inputs.time_report && 240 || 120 }}
+    timeout-minutes: ${{ (inputs.step == 'restore-costs' || (matrix.unit != '' && inputs.time_report)) && 240 || 120 }}
     permissions:
       contents: read
       id-token: write
@@ -87,6 +87,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ inputs.step == 'restore-costs' && 2 || 1 }}
           submodules: true
       - uses: ./.github/actions/load-toolchain-policy
         id: toolchain
@@ -158,7 +159,7 @@ jobs:
             printf 'shared_image_operations=%s\nshared_lake_execution=%s\n' "$SHARED_IMAGE_OPERATIONS" "$SHARED_LAKE_EXECUTION"
             printf 'test_filter=%s\n' "$ANTFLY_PROFILE_TEST_FILTER"
             printf 'merge_recovery_case=%s\n' "$ANTFLY_PROFILE_MERGE_RECOVERY_CASE"
-            if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged || "$BUILD_STEP" = operation-cache ]]; then
+            if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged || "$BUILD_STEP" = operation-cache || "$BUILD_STEP" = restore-costs ]]; then
               printf 'local_inference=false\njobs=1\nunit=%s\n' "${PROFILE_UNIT:-all}"
             fi
             cat /proc/meminfo
@@ -177,8 +178,20 @@ jobs:
           fi
           python3 zig/tools/check_query_owner_cache.py --operations --linux-baseline \
             --report .benchmark-results/compile-costs/operation-cache.json
+      - name: Compare stripped restore units with the parent commit
+        if: ${{ inputs.step == 'restore-costs' }}
+        env:
+          BUILD_OPTIMIZE: ${{ inputs.optimize }}
+          SUPPORTED: ${{ inputs.target == 'x86_64-linux-gnu' && inputs.strip && inputs.optimize != 'safe' && !inputs.time_report && inputs.cli_optimize == 'inherit' && inputs.shared_pdf_templates && !inputs.shared_pdf_sessions && !inputs.shared_image_operations && !inputs.shared_lake_execution }}
+        run: |
+          if [ "$SUPPORTED" != true ]; then
+            echo "::error::restore-costs requires default stripped x86_64 Linux Debug or Fast settings"
+            exit 1
+          fi
+          python3 zig/tools/measure_restore_units.py --linux-baseline --optimize "$BUILD_OPTIMIZE" \
+            --report .benchmark-results/compile-costs/restore-costs.json
       - name: Measure selected build without changing concurrency
-        if: ${{ inputs.step != 'operation-cache' }}
+        if: ${{ inputs.step != 'operation-cache' && inputs.step != 'restore-costs' }}
         env:
           BUILD_STEP: ${{ inputs.step }}
           BUILD_OPTIMIZE: ${{ inputs.optimize }}

@@ -10,7 +10,7 @@ count as one caller.
 | Entry and operation | Decisions and durable state | Lifetime and failure handling |
 |---|---|---|
 | HTTP cluster backup in `antfly/src/api/http_server.zig`, `executePublicClusterBackup` | The API checks authority and cancellation, selects participants and records the immutable attempt marker before acquiring the mutation lease. The catalog and shard owners supply the consistency cut and snapshots. | The leadership term and writer lease fence publication. On a lost reply the marker lets durable maintenance reconcile the attempt. A request timeout cannot authorize deletion. |
-| HTTP table or cluster restore and resumed work in the same file | `api/restore_staging_driver.zig` builds the plan. The restore job store records the worker attempt and cursor. `metadata/restore_staging.zig` owns plan and job state. The API drives bounded slices against owner receipts. | Reject fenced workers, resume a verified prefix on yield and obey the phase restrictions on cancellation. Storage owns private generations. Catalog activation and publication need the deployment's authority, including after a lost reply. |
+| HTTP table or cluster restore and resumed work in the same file | `api/restore_staging_driver.zig` builds the plan. The restore job store records the worker attempt and cursor. `metadata/restore_staging.zig` owns plan and job state. The compiled coordinator drives bounded slices against owner receipts through the API adapter. | Reject fenced workers, resume a verified prefix on yield and obey the phase restrictions on cancellation. Storage owns private generations. Catalog activation and publication need the deployment's authority, including after a lost reply. |
 | Standalone using HTTP | The same staging worker can run a local reconciliation round. Local admission and direct storage replace remote routing where supported. | A local DB handle and lifecycle are still required. Distributed owner fanout is conditional. A local file rename cannot substitute for catalog publication. |
 | CLI restore from a file in `antfly/src/cmd/cli/backup.zig` | `prepareInputRestorePlanWithOptions` calls `standalone/restore_staging_bridge.zig`. Its compiled export dispatches to `antfly-embedded/src/storage/lite/restore_staging.zig`. The CLI submits the resulting location. | The staging handle owns temporary files and borrowed names until destruction. Validation, expansion limits and cancellation run before submission. Submission and later job recovery are separate. |
 | Lite CLI in `antfly-embedded/src/cmd/lite.zig` | The CLI keeps the selected file and keyring generation across page-size retries, populates an unpublished DB and verifies it before rename. | It removes temporary state on failure. Once renamed, failure to confirm directory durability is distinct from pre-publication failure. |
@@ -205,6 +205,54 @@ The edit rebuilt all three units before the change and only API afterward.
 The peak is the maximum reported by Darwin time for the serial command.
 The small cold and peak differences are single observations on a shared
 machine. No scheduler budget changes are based on them.
+
+## Staged restore coordinator
+
+`antfly-embedded/src/restore/coordinator.zig` owns one bounded slice of
+a durable staged restore. Standalone and distributed workers call the same
+compiled implementation for initial execution and resume. They pass the
+phase, revision and phase-specific cursor from the current job. A slice
+ends after 64 work steps or 250 ms. Individual owner calls still honor the
+request deadline. An unchanged catalog proposal parks the worker.
+
+The adapter in `antfly/src/api/http_server.zig` holds the parsed job, lease,
+allocator, checked request context, validation session and original errors
+for the synchronous call. It selects local or routed owners, including
+distributed import windows. Each receipt, checkpoint and catalog transition
+still goes through the existing authority. Only a verified prefix can
+advance the cursor. A new phase starts at owner zero. A lost publication
+reply stops the slice. The worker reloads authoritative state before retry,
+and a published decision survives cancellation. After target publication,
+parent acknowledgements precede durable resolution. The API encodes the
+response from the resulting plan.
+
+The private v1 interface has no stored pointers beyond the call, Zig
+error numbers or serialized request bodies. The owner is a separate
+compilation with only its contract and the Zig standard library. Run
+`restore-coordinator-test` for failure injection through the linked
+interface. The operation cache probe also mutates the private coordinator
+and requires all consumers and the embedded link to stay cached.
+Lite file publication has no staged metadata job, owner receipts or
+post-publication parent fence. Its rename and directory sync stay local.
+
+From `zig/`, compare the parent of the extraction with the candidate using
+`python3 tools/measure_restore_units.py --baseline f468048e69 --optimize debug --report .zig-cache/restore-debug.json`
+and repeat with `--optimize fast` and a different report path. The
+`restore-costs` workflow compares a commit with its first parent using the
+pinned x86_64 Linux compiler. It records individual archive and code sizes,
+wall and CPU time, process and build tree peaks, and compiler cache hits.
+
+| Darwin arm64, stripped Debug, one job | Wall seconds | Child CPU seconds | Process / tree peak GiB |
+|---|---:|---:|---:|
+| Initial, before | 124.0 | 131.9 | 10.14 / 10.22 |
+| Initial, after | 119.4 | 127.8 | 10.11 / 10.19 |
+| Private edit, before | 96.0 | 96.0 | 9.15 / 9.23 |
+| Private edit, after | 23.2 | 23.2 | 1.16 / 1.17 |
+
+The edit moved from the HTTP worker to the new owner. The latter compiled
+in 87 ms with the API cached. The command includes build graph setup. The
+new archive occupied 8,280 bytes and API shrank by 20,968 bytes. Cold runs
+are single observations on a shared machine.
 
 ## Measuring additional boundaries
 

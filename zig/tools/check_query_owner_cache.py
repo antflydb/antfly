@@ -57,6 +57,7 @@ OPERATION_UNITS = {
     "query": QUERY_UNITS["query"],
     "storage": QUERY_UNITS["storage"],
     "api": ("lib", "antfly-runtime-api_kernel"),
+    "restore": ("lib", "antfly-restore-coordinator"),
     "serverless": ("lib", "antfly-runtime-serverless"),
     "embedded": ("lib", "antfly-storage-engine"),
     "raft": ("test", "raft-library-tests"),
@@ -68,6 +69,10 @@ OPERATION_UNITS = {
 OPERATION_EDITS = {
     "http": ("pkg/antfly/src/api/http_server.zig", {"api"}),
     "raft": ("lib/raft/src/core/raft.zig", {"raft"}),
+    "restore_coordinator": (
+        "pkg/antfly-embedded/src/restore/coordinator.zig",
+        {"restore"},
+    ),
     "restore_plan": ("pkg/antfly/src/api/restore_staging_driver.zig", {"api"}),
     "staging": (
         "pkg/antfly-embedded/src/storage/lite/restore_staging.zig",
@@ -253,6 +258,12 @@ def main():
             row["compilers"] = actual
             row["expected"] = expected
             report_path.write_text(json.dumps(report, indent=2) + "\n")
+            if args.operations:
+                expected_link = "success" if "embedded" in rebuilt else "cached"
+                if row["embedded_link"] != expected_link:
+                    raise RuntimeError(
+                        f"{phase}: embedded link expected {expected_link}; see {log}"
+                    )
             if actual != expected:
                 raise RuntimeError(
                     f"{phase}: expected {expected}, observed {actual}; see {log}"

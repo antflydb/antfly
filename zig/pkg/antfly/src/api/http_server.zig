@@ -27334,7 +27334,6 @@ pub const ApiHttpServer = struct {
 
     fn driveRestoreSlice(self: *ApiHttpServer, restore: RestoreCancellation, staging_attempt: u64, job: *std.json.Parsed(@import("../metadata/restore_staging.zig").Job), is_rewrite: bool, is_population: bool, rewrite_diagnostic: *?restore_jobs.RewriteProgress, worker_state: *std.json.Parsed(restore_jobs.JobState)) anyerror![]u8 {
         const stages = @import("../metadata/restore_staging.zig");
-        const owners = @import("restore_owner.zig");
         if (is_rewrite) rewrite_diagnostic.* = worker_state.value.rewrite_progress;
         const failed = worker_state.value.staging_failure.len != 0;
         const transform_rewrite = job.value.plan.type_retirement != null or for (job.value.plan.targets) |target| {
@@ -27377,105 +27376,225 @@ pub const ApiHttpServer = struct {
                 return failure;
             };
         }
-        var phase = job.value.state;
-        var owner_cursor: usize = if (worker_state.value.staging_owner_phase == @backingInt(phase)) worker_state.value.staging_owner_cursor else 0;
-        const saved_owner_cursor = owner_cursor;
-        const saved_owner_phase = phase;
-        var validation_owners: RestoreValidationOwners = .{};
-        defer validation_owners.handoffs.deinit(self.alloc);
-        defer validation_owners.targets.deinit(self.alloc);
-        defer validation_owners.parents.deinit(self.alloc);
-        var validation_session: ?*@import("restore_catalog.zig").ValidationSession = null;
-        defer if (validation_session) |session| session.deinit();
-        var slices: usize = 0;
-        const work_slice_deadline = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
-        while (slices < 64) : (slices += 1) {
-            // Scheduling cursors are recoverable from durable owner receipts.
-            // Save a verified prefix at the slice boundary, rather than adding
-            // a metadata commit after every independent owner operation.
-            if (slices != 0 and platform_time.monotonicNs() >= work_slice_deadline) {
-                if (owner_cursor != saved_owner_cursor or phase != saved_owner_phase) {
-                    const checkpoint = (try self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)));
+
+        var adapter = RestoreAdapter{
+            .server = self,
+            .context = context,
+            .restore = restore,
+            .staging_attempt = staging_attempt,
+            .job = job,
+            .worker_state = worker_state,
+            .rewrite_diagnostic = rewrite_diagnostic,
+            .is_rewrite = is_rewrite,
+        };
+        defer adapter.deinit();
+        const phase = job.value.state;
+        const initial_owner = if (worker_state.value.staging_owner_phase == @backingInt(phase)) worker_state.value.staging_owner_cursor else 0;
+        const result = restore_runtime.run(&.{
+            .ptr = &adapter,
+            .now = RestoreAdapter.now,
+            .attempt = RestoreAdapter.attempt,
+            .execute = RestoreAdapter.execute,
+            .initial = .{ .phase = @fromBackingInt(@backingInt(phase)), .revision = job.value.revision, .owner = initial_owner },
+            .failed = failed,
+            .rewrite = is_rewrite,
+            .population = is_population,
+            .import_window = self.cfg.deployment_mode != .standalone and RestoreAdapter.canImportWindow(job.value.plan),
+        });
+        switch (result) {
+            .failed, .unknown => return adapter.failure orelse error.InvalidRestoreStaging,
+            .invalid => return error.InvalidRestoreStaging,
+            .fenced => return error.RestoreJobFenced,
+            .yield => return error.RestoreStagingYield,
+            .wait => return error.RestoreStagingWait,
+            .validation_pending => return error.RestoreValidationPending,
+            .generation_changed => return error.CatalogGenerationChanged,
+            .canceled => return error.Cancelled,
+            .rejected => return error.RestoreStagingFailed,
+            .published => {},
+        }
+        // Use the durable plan after both initial execution and
+        // resume. The request may name a public catalog alias.
+        const targets = job.value.plan.targets;
+        const skipped = job.value.plan.skipped_tables;
+        const statuses = (try self.alloc.alloc(backups_api.ClusterTableRestoreStatus, targets.len + skipped.len));
+        defer self.alloc.free(statuses);
+        for (targets, statuses[0..targets.len]) |target, *status| {
+            status.* = .{ .name = if (worker_state.value.source_kind == .query_population and target.catalog_binding != null) target.catalog_binding.?.name else target.table.name, .status = "committed", .@"error" = null };
+        }
+        for (skipped, statuses[targets.len..]) |name, *status| {
+            status.* = .{ .name = name, .status = "skipped", .@"error" = null };
+        }
+        return backups_api.encodeClusterRestoreResponse(self.alloc, statuses);
+    }
+
+    const restore_runtime = @import("antfly_restore");
+    const RestoreAdapter = struct {
+        const stages = @import("../metadata/restore_staging.zig");
+        const Reply = restore_runtime.Reply;
+        const Cursor = restore_runtime.Cursor;
+        comptime {
+            // Job records encode the phase ordinal. Check both directions.
+            for (std.meta.tags(stages.State)) |phase| {
+                if (@backingInt(phase) != @backingInt(@field(restore_runtime.Phase, @tagName(phase))))
+                    @compileError("restore cursor phase mismatch");
+            }
+            if (std.meta.tags(stages.State).len != std.meta.tags(restore_runtime.Phase).len)
+                @compileError("incomplete restore cursor mapping");
+        }
+        server: *ApiHttpServer,
+        context: api_operation.RequestContext,
+        restore: RestoreCancellation,
+        staging_attempt: u64,
+        job: *std.json.Parsed(stages.Job),
+        worker_state: *std.json.Parsed(restore_jobs.JobState),
+        rewrite_diagnostic: *?restore_jobs.RewriteProgress,
+        is_rewrite: bool,
+        validation_owners: RestoreValidationOwners = .{},
+        validation_session: ?*@import("restore_catalog.zig").ValidationSession = null,
+        failure: ?anyerror = null,
+
+        fn deinit(adapter: *@This()) void {
+            if (adapter.validation_session) |session| session.deinit();
+            adapter.validation_owners.parents.deinit(adapter.server.alloc);
+            adapter.validation_owners.targets.deinit(adapter.server.alloc);
+            adapter.validation_owners.handoffs.deinit(adapter.server.alloc);
+        }
+
+        fn now(_: *anyopaque) callconv(.c) u64 {
+            return platform_time.monotonicNs();
+        }
+
+        fn canImportWindow(plan: stages.Plan) bool {
+            if (plan.targets.len != 1) return false;
+            const target = plan.targets[0];
+            return target.ranges.len > 1 and target.source_artifacts.len == target.ranges.len and
+                !target.empty_generation and target.population == null and target.table.sql_persistence == null;
+        }
+
+        fn attempt(ptr: *anyopaque) callconv(.c) restore_runtime.Attempt {
+            const adapter: *@This() = @ptrCast(@alignCast(ptr));
+            const self = adapter.server;
+            const restore = adapter.restore;
+            adapter.context.ensureActive() catch |err| {
+                adapter.failure = err;
+                return .failed;
+            };
+            const state = self.restore_job_store.attemptState(self.alloc, restore.job_id, restore.attempt_id) catch |err| {
+                adapter.failure = err;
+                return .failed;
+            };
+            return switch (state) {
+                .active => .active,
+                .fenced => .fenced,
+                .cancelled => .cancelled,
+            };
+        }
+
+        fn execute(ptr: *anyopaque, action: restore_runtime.Action, cursor: *Cursor) callconv(.c) Reply {
+            const adapter: *@This() = @ptrCast(@alignCast(ptr));
+            const reply = adapter.apply(action, cursor) catch |err| {
+                adapter.failure = err;
+                return switch (err) {
+                    error.MetadataMutationOutcomeUnknown, error.RaftBatchWriteOutcomeUnknown => .unknown,
+                    else => .failed,
+                };
+            };
+            cursor.phase = @fromBackingInt(@backingInt(adapter.job.value.state));
+            cursor.revision = adapter.job.value.revision;
+            return reply;
+        }
+
+        fn apply(adapter: *@This(), action: restore_runtime.Action, cursor: *Cursor) !Reply {
+            const self = adapter.server;
+            const job = adapter.job;
+            const context = adapter.context;
+            const restore = adapter.restore;
+            switch (action) {
+                .checkpoint => {
+                    const checkpoint = try self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(cursor.phase), @intCast(cursor.owner));
                     self.alloc.free(checkpoint);
-                }
-                return error.RestoreStagingYield;
-            }
-            (try context.ensureActive());
-            const attempt_state = (try self.restore_job_store.attemptState(self.alloc, restore.job_id, restore.attempt_id));
-            if (attempt_state == .fenced) return error.RestoreJobFenced;
-            if ((attempt_state == .cancelled or failed) and job.value.state != .published and job.value.state != .activating and job.value.state != .canceling and job.value.state != .canceled) {
-                (try self.stagingCommand(job, .begin_cancel, null, context));
-            }
-            if (job.value.state != phase) {
-                phase = job.value.state;
-                owner_cursor = 0;
-            }
-            if (is_rewrite and (phase == .preparing_sources or phase == .importing)) {
-                const driver = @import("relational_rewrite_driver.zig");
-                const before = worker_state.value.rewrite_progress;
-                driver.step(self, job, &worker_state.value, context) catch |err| {
-                    if (restore_staging_diagnostic_gate.admit(platform_time.monotonicNs())) std.log.warn("restore rewrite retry staging={s} phase={s} owner={d} err={s}", .{ @tagName(phase), @tagName(worker_state.value.rewrite_progress.phase), worker_state.value.rewrite_progress.owner, @errorName(err) });
-                    return restoreRewriteStepError(err);
-                };
-                rewrite_diagnostic.* = worker_state.value.rewrite_progress;
-                // Bound CPU/IO work and yield on a pending full owner pass,
-                // not after every successful, durably checkpointed owner step.
-                if (driver.completedPendingPass(before, worker_state.value.rewrite_progress)) return error.RestoreStagingYield;
-                continue;
-            }
-            if (phase == .importing and self.cfg.deployment_mode != .standalone and
-                job.value.plan.targets.len == 1)
-            {
-                const target = job.value.plan.targets[0];
-                if (target.ranges.len > 1 and target.source_artifacts.len == target.ranges.len and
-                    !target.empty_generation and target.population == null and target.table.sql_persistence == null)
-                {
-                    self.importRestoreOwnerWindow(job, &owner_cursor, context) catch |err| {
-                        return err;
+                },
+                .begin_cancel => try self.stagingCommand(job, .begin_cancel, null, context),
+                .rewrite => {
+                    const phase = job.value.state;
+                    const worker_state = adapter.worker_state;
+                    const rewrite_diagnostic = adapter.rewrite_diagnostic;
+                    const driver = @import("relational_rewrite_driver.zig");
+                    const before = worker_state.value.rewrite_progress;
+                    driver.step(self, job, &worker_state.value, context) catch |err| {
+                        if (restore_staging_diagnostic_gate.admit(platform_time.monotonicNs())) std.log.warn("restore rewrite retry staging={s} phase={s} owner={d} err={s}", .{ @tagName(phase), @tagName(worker_state.value.rewrite_progress.phase), worker_state.value.rewrite_progress.owner, @errorName(err) });
+                        return restoreRewriteStepError(err);
                     };
-                    continue;
-                }
-            }
-            if (phase == .published) {
-                const published = self.publishRestoreOwnerWindow(job.value, owner_cursor, context) catch |err| {
-                    // A later failed receipt must not discard the completed
-                    // prefix of this slice. Replay only its unfinished window.
-                    if (owner_cursor != saved_owner_cursor or phase != saved_owner_phase) {
-                        const checkpoint = (try self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)));
-                        self.alloc.free(checkpoint);
+                    rewrite_diagnostic.* = worker_state.value.rewrite_progress;
+                    if (driver.completedPendingPass(before, worker_state.value.rewrite_progress)) return .pending_pass;
+                },
+                .import_window => try self.importRestoreOwnerWindow(job, &cursor.owner, context),
+                .publish_window => {
+                    const count = try self.publishRestoreOwnerWindow(job.value, cursor.owner, context) orelse return .unavailable;
+                    cursor.owner += count;
+                    return .advanced;
+                },
+                .owner => {
+                    if (adapter.is_rewrite and cursor.phase == .canceling and job.value.plan.preparing_sources) {
+                        var draft_count: usize = 0;
+                        for (job.value.plan.targets) |target| draft_count += target.ranges.len;
+                        cursor.owner = @max(cursor.owner, draft_count);
                     }
-                    return err;
-                };
-                if (published) |advanced| {
-                    owner_cursor += advanced;
-                    continue;
-                }
+                    return adapter.ownerStep(cursor.owner);
+                },
+                .advance_catalog => {
+                    const counts = job.value.plan.ownerCounts(.require_activation);
+                    const command = try counts.nextPublicationAction(job.value.state);
+                    try self.stagingCommand(job, command, null, context);
+                    if (command == .publish) return .published_request;
+                },
+                .finish_cancel => try self.stagingCommand(job, .finish_cancel, null, context),
+                .acknowledge_parents => {
+                    (try self.truncateTestBoundary(.before_parent_ack));
+                    // Target owners are published before parent admission
+                    // reopens. The metadata child generation is now
+                    // visible, so a direct read-index authority proof can
+                    // release each parent fence. A crash repeats only
+                    // idempotent owner ACKs before reporting completion.
+                    for (job.value.plan.external_fk_parents) |parent| for (parent.ranges) |range| {
+                        (try context.ensureActive());
+                        const fence = for (parent.fences) |candidate| {
+                            if (candidate.owner_group_id == range.group_id) break candidate;
+                        } else return error.RestoreSourceProofMissing;
+                        _ = (try self.executeRestoreParentActivation(self.alloc, parent.table.name, range.group_id, .{ .plan_id = job.value.plan.id, .fence = fence, .acknowledge = true, .native_owner = parent.table.sql_persistence }, context));
+                        (try self.truncateTestBoundary(.after_parent_ack));
+                    };
+                },
+                .resolve_published, .resolve_canceled => {
+                    const resolved = try self.restore_job_store.recordStagingResolution(self.alloc, restore.job_id, restore.attempt_id, adapter.staging_attempt, if (action == .resolve_published) .published else .canceled);
+                    self.alloc.free(resolved);
+                },
             }
-            if (is_rewrite and phase == .canceling and job.value.plan.preparing_sources) {
-                // A pre-pin draft has no target owner to contact. Cancellation
-                // still tombstones every planned source before dropping locks.
-                var new_count: usize = 0;
-                for (job.value.plan.targets) |target| new_count += target.ranges.len;
-                owner_cursor = @max(owner_cursor, new_count);
-            }
-            if (phase == .canceled) {
-                const resolved = (try self.restore_job_store.recordStagingResolution(self.alloc, restore.job_id, restore.attempt_id, staging_attempt, .canceled));
-                self.alloc.free(resolved);
-                return if (failed) error.RestoreStagingFailed else error.Cancelled;
-            }
+            return .ok;
+        }
+
+        fn ownerStep(adapter: *@This(), owner_cursor: usize) !Reply {
+            const owners = @import("restore_owner.zig");
+            const self = adapter.server;
+            const job = adapter.job;
+            const phase = job.value.state;
+            const context = adapter.context;
+            const restore = adapter.restore;
+            const validation_owners = &adapter.validation_owners;
             if (phase == .validating) {
                 const encoded_state = ((try self.restore_job_store.load(self.alloc, restore.job_id))) orelse return error.RestoreJobFenced;
                 defer self.alloc.free(encoded_state);
                 const parsed_state = (try record_json.parseFromSlice(restore_jobs.JobState, self.alloc, encoded_state, .{}));
                 defer parsed_state.deinit();
                 var cursor: @import("restore_catalog.zig").ValidationCursor = .{ .phase = @fromBackingInt(@intCast(parsed_state.value.staging_validation_phase)), .owner_index = parsed_state.value.staging_validation_owner };
-                if (validation_session == null) validation_session = (try (self.cfg.restore_validation orelse return error.RestoreValidationPending).prepare(self.alloc, job.value, context));
-                const complete = (try validation_session.?.step(self.alloc, &cursor, context));
+                if (adapter.validation_session == null) adapter.validation_session = (try (self.cfg.restore_validation orelse return error.RestoreValidationPending).prepare(self.alloc, job.value, context));
+                const complete = (try adapter.validation_session.?.step(self.alloc, &cursor, context));
                 if (@backingInt(cursor.phase) != parsed_state.value.staging_validation_phase or cursor.owner_index != parsed_state.value.staging_validation_owner) {
                     const checkpoint = (try self.restore_job_store.recordStagingValidation(self.alloc, restore.job_id, restore.attempt_id, @backingInt(cursor.phase), cursor.owner_index));
                     self.alloc.free(checkpoint);
                 }
-                if (!complete) continue;
+                if (!complete) return .ok;
                 validation_owners.refresh(self.alloc, job.value) catch |err| {
                     return err;
                 };
@@ -27500,8 +27619,7 @@ pub const ApiHttpServer = struct {
                 if (pending_handoff) |selected| {
                     if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, .validating, selected.range.group_id, context))) |receipt| {
                         self.alloc.free(receipt);
-                        owner_cursor += 1;
-                        continue;
+                        return .advanced;
                     }
                     (try requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return error.UnsupportedOperation, selected.table_name, selected.range.start_key, selected.fence.namespace, null, null, null, context, false));
                     var topology = RewriteTopologyWrites{
@@ -27522,8 +27640,7 @@ pub const ApiHttpServer = struct {
                         .plan_digest = job.value.plan_digest,
                         .completion_digest = proof,
                     }, context));
-                    owner_cursor += 1;
-                    continue;
+                    return .advanced;
                 }
                 // Recovered empty-generation plans must prove every untouched
                 // parent can issue receipts before irreversible cutover. One
@@ -27539,8 +27656,7 @@ pub const ApiHttpServer = struct {
                             .shard_id = metadata_table_manager.rangeDocIdentityShardId(parent.range),
                             .range_id = metadata_table_manager.rangeDocIdentityRangeId(parent.range),
                         }, null, null, null, context, false));
-                        owner_cursor += 1;
-                        continue;
+                        return .advanced;
                     }
                     if (parent_index != validation_owners.parents.items.len) return error.RestoreSourceProofMissing;
                 }
@@ -27559,8 +27675,7 @@ pub const ApiHttpServer = struct {
                     if (selected_parent) |selected| {
                         if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context))) |receipt| {
                             self.alloc.free(receipt);
-                            owner_cursor += 1;
-                            continue;
+                            return .advanced;
                         }
                         var topology = RewriteTopologyWrites{ .server = self, .scope = null, .replacement_fence = selected.fence, .generation = true, .context = context };
                         const writes = topology.source() catch |err| {
@@ -27589,8 +27704,7 @@ pub const ApiHttpServer = struct {
                             const activated = (try self.executeRestoreParentActivation(self.alloc, selected.parent.table.name, selected.range.group_id, .{ .plan_id = job.value.plan.id, .fence = selected.fence, .native_owner = selected.parent.table.sql_persistence }, context));
                             (try self.truncateTestBoundary(.parent_activated));
                             (try self.stagingCommand(job, .parent_activated, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = activated.receipt }, context));
-                            owner_cursor += 1;
-                            continue;
+                            return .advanced;
                         }
                         var digest: [32]u8 = undefined;
                         var hash = std.crypto.hash.Blake3.init(.{});
@@ -27614,8 +27728,7 @@ pub const ApiHttpServer = struct {
                         }
                         hash.final(&digest);
                         (try self.stagingCommand(job, if (phase == .cutover) .parent_fenced else .canceled, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = digest }, context));
-                        owner_cursor += 1;
-                        continue;
+                        return .advanced;
                     }
                     if (phase == .activating) {
                         var admission_index = range_index - validation_owners.parents.items.len;
@@ -27627,8 +27740,7 @@ pub const ApiHttpServer = struct {
                         if (handoff_owner) |selected| {
                             if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context))) |receipt| {
                                 self.alloc.free(receipt);
-                                owner_cursor += 1;
-                                continue;
+                                return .advanced;
                             }
                             const mapped = ((try stages.mappedEmptyGenerationHandoffForGroup(self.alloc, job.value.plan, job.value.plan_digest, selected.range.group_id))) orelse return error.RestoreSourceProofMissing;
                             const scope = (try stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, selected.target, selected.range));
@@ -27642,8 +27754,7 @@ pub const ApiHttpServer = struct {
                                 .plan_digest = job.value.plan_digest,
                                 .completion_digest = installed,
                             }, context));
-                            owner_cursor += 1;
-                            continue;
+                            return .advanced;
                         }
                         admission_index -= validation_owners.handoffs.items.len;
                         const loss_owner: ?struct { target: stages.Target, range: metadata_table_manager.RangeRecord } = loss_scan: for (job.value.plan.targets) |target| {
@@ -27656,8 +27767,7 @@ pub const ApiHttpServer = struct {
                         if (loss_owner) |selected| {
                             if (try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context)) |receipt| {
                                 self.alloc.free(receipt);
-                                owner_cursor += 1;
-                                continue;
+                                return .advanced;
                             }
                             var region = std.heap.ArenaAllocator.init(self.alloc);
                             defer region.deinit();
@@ -27676,8 +27786,7 @@ pub const ApiHttpServer = struct {
                             if (accepted.native_restore_mldsa87 == null) return error.RestoreSourceProofMissing;
                             try accepted.requireLogical(selected.range.group_id, job.value.plan_digest, (try stages.ownerScope(a, job.value.plan, job.value.plan_digest, selected.target, selected.range)).digest(), command, selected.target.table.sql_persistence orelse return error.InvalidSqlRelationPersistence, .{ .table_id = selected.target.table.table_id, .shard_id = metadata_table_manager.rangeDocIdentityShardId(selected.range), .range_id = metadata_table_manager.rangeDocIdentityRangeId(selected.range) });
                             try self.stagingCommand(job, .target_admissions_activated, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = try accepted.completionDigest(), .native_empty_acceptance = accepted }, context);
-                            owner_cursor += 1;
-                            continue;
+                            return .advanced;
                         }
                         const admission_owner: ?struct { target: stages.Target, range: metadata_table_manager.RangeRecord } = outer: for (job.value.plan.targets) |target| {
                             for (target.source_generation_admissions) |range_proof| {
@@ -27692,8 +27801,7 @@ pub const ApiHttpServer = struct {
                         if (admission_owner) |selected| {
                             if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context))) |receipt| {
                                 self.alloc.free(receipt);
-                                owner_cursor += 1;
-                                continue;
+                                return .advanced;
                             }
                             var mapped = ((try stages.mappedGenerationAdmissionsForGroupAlloc(self.alloc, job.value.plan, job.value.plan_digest, selected.range.group_id))) orelse return error.RestoreSourceProofMissing;
                             defer mapped.deinit(self.alloc);
@@ -27710,8 +27818,7 @@ pub const ApiHttpServer = struct {
                                 .plan_digest = job.value.plan_digest,
                                 .completion_digest = receipt,
                             }, context));
-                            owner_cursor += 1;
-                            continue;
+                            return .advanced;
                         }
                     }
                     var old_index = range_index - validation_owners.parents.items.len;
@@ -27736,8 +27843,7 @@ pub const ApiHttpServer = struct {
                     if (selected) |old| {
                         if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, old.range.group_id, context))) |receipt| {
                             self.alloc.free(receipt);
-                            owner_cursor += 1;
-                            continue;
+                            return .advanced;
                         }
                         var topology = RewriteTopologyWrites{
                             .server = self,
@@ -27790,81 +27896,20 @@ pub const ApiHttpServer = struct {
                                 break :digest result;
                             };
                         (try self.stagingCommand(job, if (phase == .cutover) .old_fenced else .canceled, .{ .group_id = old.range.group_id, .range_id = if (old.range.range_id == 0) old.range.group_id else old.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = digest }, context));
-                        owner_cursor += 1;
-                        continue;
+                        return .advanced;
                     }
                 }
-                switch (phase) {
-                    .preparing_sources => return error.RestoreValidationPending,
-                    .importing => return error.RestoreValidationPending,
-                    .validating, .cutover, .activating => {
-                        // Use the same final phase as metadata admission,
-                        // including the empty owner of a schema-only restore.
-                        const counts = job.value.plan.ownerCounts(.require_activation);
-                        const action = try counts.nextPublicationAction(phase);
-                        const revision = job.value.revision;
-                        self.stagingCommand(job, action, null, context) catch |err| {
-                            return err;
-                        };
-                        if (is_population and phase == .validating and action == .publish and job.value.state == .validating) {
-                            return error.CatalogGenerationChanged;
-                        }
-                        // An unchanged response has admitted no transition.
-                        // Return to the scheduler instead of reproposing the
-                        // same catalog command for the rest of the slice.
-                        if (job.value.state == phase and job.value.revision == revision) return error.RestoreStagingWait;
-                    },
-                    .canceling => {
-                        // Old-generation tombstones are required even when a
-                        // cutover begin reply was never observed.
-                        (try self.stagingCommand(job, .finish_cancel, null, context));
-                    },
-                    .published => {
-                        (try self.truncateTestBoundary(.before_parent_ack));
-                        // Target owners are published before parent admission
-                        // reopens. The metadata child generation is now
-                        // visible, so a direct read-index authority proof can
-                        // release each parent fence. A crash repeats only
-                        // idempotent owner ACKs before reporting completion.
-                        for (job.value.plan.external_fk_parents) |parent| for (parent.ranges) |range| {
-                            (try context.ensureActive());
-                            const fence = for (parent.fences) |candidate| {
-                                if (candidate.owner_group_id == range.group_id) break candidate;
-                            } else return error.RestoreSourceProofMissing;
-                            _ = (try self.executeRestoreParentActivation(self.alloc, parent.table.name, range.group_id, .{ .plan_id = job.value.plan.id, .fence = fence, .acknowledge = true, .native_owner = parent.table.sql_persistence }, context));
-                            (try self.truncateTestBoundary(.after_parent_ack));
-                        };
-                        const resolved = (try self.restore_job_store.recordStagingResolution(self.alloc, restore.job_id, restore.attempt_id, staging_attempt, .published));
-                        self.alloc.free(resolved);
-                        // Use the durable plan after both initial execution and
-                        // resume. The request may name a public catalog alias.
-                        const targets = job.value.plan.targets;
-                        const skipped = job.value.plan.skipped_tables;
-                        const statuses = (try self.alloc.alloc(backups_api.ClusterTableRestoreStatus, targets.len + skipped.len));
-                        defer self.alloc.free(statuses);
-                        for (targets, statuses[0..targets.len]) |target, *status| {
-                            status.* = .{ .name = if (worker_state.value.source_kind == .query_population and target.catalog_binding != null) target.catalog_binding.?.name else target.table.name, .status = "committed", .@"error" = null };
-                        }
-                        for (skipped, statuses[targets.len..]) |name, *status| {
-                            status.* = .{ .name = name, .status = "skipped", .@"error" = null };
-                        }
-                        return backups_api.encodeClusterRestoreResponse(self.alloc, statuses);
-                    },
-                    .canceled => unreachable,
-                }
-                continue;
+                return .drained;
             }
             const target = job.value.plan.targets[target_index];
             const range = target.ranges[range_index];
             if (phase == .cutover or phase == .activating) {
-                owner_cursor += 1;
-                continue;
+                return .advanced;
             }
             if (phase != .published) {
                 if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, range.group_id, context))) |receipt| {
                     self.alloc.free(receipt);
-                    owner_cursor += 1;
-                    continue;
+                    return .advanced;
                 }
             }
             const scope = (try stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, target, range));
@@ -27931,10 +27976,10 @@ pub const ApiHttpServer = struct {
                     return err;
                 };
             }
-            if (phase == .importing and result.phase == .importing) continue;
+            if (phase == .importing and result.phase == .importing) return .ok;
             // Index readiness is a bounded owner job, not a single-call
             // transition. Keep the imported generation hidden while it builds.
-            if (phase == .validating and result.phase == .imported) continue;
+            if (phase == .validating and result.phase == .imported) return .ok;
             const expected_phase: @import("antfly_local_sources").storage_db_restore_staging_contract.Phase = switch (phase) {
                 .importing => .imported,
                 .validating => .validated,
@@ -27951,14 +27996,9 @@ pub const ApiHttpServer = struct {
                     else => unreachable,
                 }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .restored_document_version = if (phase == .validating) result.restored_document_version else 0, .population = if (phase == .importing) result.population else null }, context));
             }
-            owner_cursor += 1;
+            return .advanced;
         }
-        if (owner_cursor != saved_owner_cursor or phase != saved_owner_phase) {
-            const checkpoint = (try self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)));
-            self.alloc.free(checkpoint);
-        }
-        return error.RestoreStagingYield;
-    }
+    };
 
     /// Advance one page per independent shard in this window. Each owner
     /// resumes from its own durable cursor. Only the contiguous prefix with

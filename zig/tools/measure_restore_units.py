@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compare stripped API and staged restore compiler work across an extraction."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from cache_overlay import compile_state, link_children, own
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parent / "scripts"))
+from zig_archive_sections import code_ranges
+
+API = "antfly-runtime-api_kernel"
+RESTORE = "antfly-restore-coordinator"
+HANDLER = "pkg/antfly/src/api/http_server.zig"
+COORDINATOR = "pkg/antfly-embedded/src/restore/coordinator.zig"
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def snapshot(root, ref):
+    for name in (
+        "LICENSES",
+        "THIRD_PARTY_NOTICES.md",
+        "scripts",
+        "specs",
+        "openapi.yaml",
+    ):
+        (root.parent / name).symlink_to(ROOT.parent / name)
+    link_children(ROOT, root)
+    # Freeze all Zig inputs. Restore the baseline from Git only in private
+    # copies. Refuse to mix versions of assets, submodules or generated data.
+    own(root, "build.zig")
+    for directory in ("build_support", "lib", "pkg"):
+        for source in (ROOT / directory).rglob("*.zig"):
+            own(root, source.relative_to(ROOT))
+    if ref:
+        changes = git("diff", "--relative", "--name-only", "-z", ref, "--", ".")
+        for name in changes.decode().split("\0"):
+            if not name or name.startswith("tools/"):
+                continue
+            path = root / name
+            if (
+                not name.endswith(".zig")
+                or path.resolve() != path
+                or not path.is_relative_to(root)
+            ):
+                raise ValueError(f"non-local or non-Zig input changed: {name}")
+            if git("ls-tree", ref, "--", name):
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(git("show", f"{ref}:zig/{name}"))
+            else:
+                path.unlink(missing_ok=True)
+
+
+def measure(root, args, label, report):
+    cache = root / ".zig-cache"
+    owner = (root / COORDINATOR).exists()
+    flags = [
+        "runtime-unit-api_kernel",
+        f"-Doptimize={args.optimize}",
+        "-Dstrip=true",
+        "-Dlocal-inference=false",
+        "-Dmetal=false",
+        "-Dcuda=false",
+        "-Dsystem-blas=false",
+        "-j1",
+        "--summary",
+        "all",
+    ]
+    if args.linux_baseline:
+        flags.extend(
+            [
+                "-Dtarget=x86_64-linux-gnu",
+                "-Dcpu=baseline",
+                "-Dshared-pdf-templates=true",
+                "-Dshared-pdf-sessions=false",
+                "-Dshared-image-operations=false",
+                "-Dshared-lake-execution=false",
+            ]
+        )
+    env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(cache))
+    # Check the expensive baseline edit once in Debug. ReleaseFast still
+    # verifies isolation on the candidate and measures each cold unit.
+    for phase in ["cold"] + (["edit"] if owner or args.optimize == "debug" else []):
+        if phase == "edit":
+            with (root / (COORDINATOR if owner else HANDLER)).open("a") as f:
+                f.write("\n// Isolated change in the restore worker.\n")
+        name = f"{label}-{args.optimize}-{phase}"
+        memory = args.report.with_name(name + ".memory.json")
+        log = args.report.with_name(name + ".log")
+        print(name, flush=True)
+        with log.open("w") as output:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "tools/run_bounded_zig_build.py",
+                    "--report",
+                    str(memory),
+                    "--",
+                    "build",
+                    *flags,
+                ],
+                check=False,
+                env=env,
+                cwd=root,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+        if result.returncode:
+            raise RuntimeError(f"{name} failed, see {log}")
+        stats = json.loads(memory.read_text())[0]
+        row = {
+            key: stats[key]
+            for key in (
+                "wall_seconds",
+                "cpu_seconds",
+                "cpu_accounting_complete",
+                "peak_build_tree_rss_bytes",
+                "peak_process_rss_bytes",
+            )
+        }
+        row.update(flags=flags, units={})
+        for unit in [API] + ([RESTORE] if owner else []):
+            state = compile_state(log.read_text(), "lib", unit)
+            expected = (
+                "cached" if owner and phase == "edit" and unit == API else "success"
+            )
+            if state != expected:
+                raise RuntimeError(f"{name}: {unit} expected {expected}, got {state}")
+            archive = max(
+                cache.glob(f"o/*/lib{unit}.a"), key=lambda p: p.stat().st_mtime_ns
+            )
+            row["units"][unit] = {
+                "compiler": state,
+                "archive_bytes": archive.stat().st_size,
+                "code_bytes": sum(size for _, size, _ in code_ranges(archive)),
+            }
+        report[name] = row
+        print(json.dumps(row), flush=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", default="HEAD^")
+    parser.add_argument("--linux-baseline", action="store_true")
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--optimize", choices=("debug", "fast"), required=True)
+    args = parser.parse_args()
+    args.report = args.report.resolve()
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    cache = (ROOT / ".zig-cache").resolve()
+    cache.mkdir(exist_ok=True)
+    ref = (
+        git("rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}")
+        .decode()
+        .strip()
+    )
+    report = {"baseline": ref, "head": git("rev-parse", "HEAD").decode().strip()}
+    for label, source in [("before", ref), ("after", None)]:
+        with tempfile.TemporaryDirectory(
+            dir=cache, prefix="restore-costs-"
+        ) as directory:
+            root = Path(directory) / "zig"
+            snapshot(root, source)
+            measure(root, args, label, report)
+
+
+if __name__ == "__main__":
+    main()

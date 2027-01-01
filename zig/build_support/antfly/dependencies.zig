@@ -853,6 +853,35 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    const restore_contract = b.addModule("antfly_restore", .{
+        .root_source_file = b.path("pkg/antfly-embedded/src/restore/contract.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const restore_owner = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/restore/coordinator.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+    });
+    const coordinator = b.addLibrary(.{
+        .name = "antfly-restore-coordinator",
+        .linkage = .static,
+        .root_module = restore_owner,
+        .use_llvm = @import("../embedded/shared_library.zig").llvmBackend(target.result),
+        .max_rss = 256 * 1024 * 1024,
+    });
+    restore_contract.linkLibrary(coordinator);
+    b.step("runtime-unit-restore", "Compile the staged restore coordinator").dependOn(&coordinator.step);
+    const coordinator_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/restore/coordinator_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "antfly_restore", .module = restore_contract }},
+    }) });
+    b.step("restore-coordinator-test", "Check staged restore transitions without protocol or storage imports").dependOn(&b.addRunArtifact(coordinator_tests).step);
     const runtime_tables = b.addModule("antfly_runtime_tables", .{
         .root_source_file = b.path("lib/runtime_tables.zig"),
         .target = target,

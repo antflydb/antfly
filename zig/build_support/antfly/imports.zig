@@ -252,6 +252,7 @@ pub const AntflyRootImports = struct {
         self.configureBase(mod, link_libc);
         mod.addImport("antfly_inference_host", self.inference_host);
         mod.addImport("antfly_inference_engine", self.inference_engine);
+        mod.addImport("antfly_restore", mod.owner.modules.get("antfly_restore").?);
         self.configureServerContracts(mod);
         mod.addImport("antfly_build_capabilities", self.build_capabilities);
         inline for (import_table) |entry| mod.addImport(entry.name, @field(self, entry.field));
@@ -458,6 +459,7 @@ pub const AntflyRootImports = struct {
 
     pub fn configureApi(self: @This(), mod: *std.Build.Module, link_libc: bool) void {
         self.configureDatabase(mod, link_libc);
+        mod.addImport("antfly_restore", mod.owner.modules.get("antfly_restore").?);
         self.configureServerContracts(mod);
         inline for (api_imports) |field| self.addImport(mod, field);
         inline for (object_runtime_imports) |field| self.addImport(mod, field);
