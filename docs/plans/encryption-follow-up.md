@@ -65,6 +65,41 @@ All 3,078 release, transport, architecture and inventory checks then
 passed in 450.69 s (log `b1e4e922f09d`). These checks exercise the verifier
 and fixture contracts. They cannot certify the new native test results.
 
+### Recovery evidence and build boundaries on #2363
+
+A release run and its independent audit can both take
+`--fixtures-sha256`. Pin the digest from the reviewed source checkout.
+The runner checks the sources before dispatch. Offline audits check the
+digest inside the pinned report.
+The mounted-workspace check also rejects a byte-identical replacement
+of the declared root. The PostgreSQL reference server puts its data and
+logs on the encrypted test volume. Only the short socket directory and its
+lock use the system temporary directory.
+
+The voter grant drill uses two authenticated users per table for
+both storage models. It checks direct and routed reads around replacement and rejoin
+on each voting backend. The managed SQL workload checks a prepared
+`INTERSECT` across two tables before and after a grant change. The standby
+case keeps the original encrypted generation through promotion and then
+checks recovery with only the replacement key after archive reclamation.
+
+The following counts describe tests of the harness and its policy checks.
+Each live scenario still needs its own receipt.
+
+| Check | Passed | Log SHA-256 prefix |
+| --- | ---: | --- |
+| Fixture identity and evidence replay | 429 | `e1886589da3c` |
+| Managed SQL and voter grant fixtures | 213 | `b2a201695ea2` |
+| PostgreSQL reference harness | 130 | `f96b3d4d2f0c` |
+| Storage and proof policy | 168 | `96cc3d2fece2` |
+| Import and archive ownership guards | 41 | `57d5e95dfb53` |
+
+The production import check follows the membership request through the
+checkpoint successor. Test-only imports stay visible in the lexical graph.
+The archive check looks for private code in executable ELF sections when
+stripping removes local symbols. It still requires defined ABI endpoints.
+The two standby seed refusals have distinct native error identities.
+
 ### Direct visibility and retained postings after #2356
 
 The first focused build after the merges aborted in the visibility test
