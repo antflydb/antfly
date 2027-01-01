@@ -68,7 +68,9 @@ can use the other preparation slot while the owner finishes its current
 page. A detector can run on CPU during another document's GPU call. Recovery
 uses the validated regions and crop plan. Publication remains ordered.
 Comparison and preservation depend on owner state and stay on the owner.
-A terminal truncated or unresolved result goes directly to recovery.
+A terminal truncated or unresolved result skips a duplicate primary read.
+Recovery still requires eligible evidence. A raster-only page without a
+suitable reference can stay unresolved after the primary hits its limit.
 Use plain model names to follow the provider or pins for exact replay.
 Check the actual model metadata and rejection counts. A one-request server
 may refuse a simultaneous call even when both client slots are ready.
@@ -187,6 +189,52 @@ the corresponding JSON references. Compare the 125 table cells in order,
 including the header and seven consecutive identical rows. Compare the
 30 prose lines separately. Each page also has a unique search probe above
 the body. Check the returned citation even when the probe is found.
+
+#### Dense follow-up on Glowworm
+
+We repeated the plain-name test with lookahead enabled on the same
+`92ba6aab49` binary, before the grid comparison and tiny-image stop
+condition. We used two original PDFs, two rasterized pages with their
+original PDF layers held out as references, and the two controls above.
+Each row covers one six-page batch. Citations use probes derived from
+the published text and measure retrievability, independently of accuracy.
+
+| Recipe | Wall time | Accepted | Review | Failed | Verified citations | Extra calls beyond six primaries |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 0.8B with 4B recovery | 140.53 s | 3 | 2 | 1 | 5 | None |
+| 4B alone | 231.13 s | 4 | 2 | 0 | 6 | None |
+| v6 tiny then 0.8B with 4B recovery | 147.42 s | 1 | 4 | 1 | 5 | 6 detections, 4 recoveries |
+
+All three preserved 125/125 cells in order, all seven identical rows
+and all 30 synthetic sentences. The detector flagged the synthetic table
+for uncovered regions even though the cells matched. It found all 125
+cell boxes plus the search probe. The old parser rejected the five
+populated header cells. The new parser counts them as a separate row
+and requires alignment, including one detection per header cell. Replaying
+the synthetic page removed all 125 ambiguous cells with identical text
+and detection counts. Replaying 17 previously captured grids left their
+missing regions, ambiguous cell counts and planned crop counts unchanged.
+
+Both smaller-reader runs exhausted 8,192 tokens on the same rasterized page. Without reference
+text, the database withheld recovery. A separate 4B primary run matched
+461 of 471 reference tokens and 14 of 14 numbers on that page. On the
+other rasterized page all recipes matched 383 of 399 tokens and 37 of 38
+numbers. These multiset counts do not establish order or perfect recall.
+Evaluate a separate 4B primary for dense unresolved pages before changing
+the default or weakening the evidence requirements.
+
+#### Tracing the two slow crops
+
+We replayed both sparse-sample inputs against 4B on the same host.
+The 1,298 × 1,033 crop took 42.59 s to hit the 1,024-token limit.
+Its 35 complete text boxes had distinct coordinates, including 16
+identical numeric rows at successive positions. A shorter cap also
+truncated the response. The 88 × 149 crop took 40.37 s and emitted
+999 consecutive zeros in one grounded text block. An ungrounded read
+finished in 4.02 s but its accuracy remains unverified. The bounded
+zero-run check stopped a replay of that token sequence at token 288.
+Measure latency again with the new decoder before attributing any
+speedup to it.
 
 ## Footer recovery
 

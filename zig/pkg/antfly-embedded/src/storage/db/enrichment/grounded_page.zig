@@ -311,24 +311,34 @@ const TableGrid = struct {
         const header = take(&rest, "<thead>");
         var in_header = header;
         var body = !header and take(&rest, "<tbody>");
+        var filled_header = false;
         while (take(&rest, "<tr>") or take(&rest, "<tr style=\"text-align: right;\">")) {
             if (!in_header and grid.columns != 0 and grid.rows >= 1024 / grid.columns) return null;
-            const compare = reference != null and !in_header;
-            const row = if (compare) lines.next() orelse return null else "";
-            var words = std.mem.tokenizeAny(u8, row, &std.ascii.whitespace);
+            var words = std.mem.tokenizeAny(u8, "", &std.ascii.whitespace);
             var cols: usize = 0;
             while (take(&rest, if (in_header) "<th>" else "<td>")) {
                 if (cols == 64) return null;
                 const end = std.mem.indexOfScalar(u8, rest, '<') orelse return null;
                 const cell = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
-                // Empty generated headers contain no literal evidence.
-                if (if (in_header) cell.len != 0 else std.mem.indexOfAny(u8, cell, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == null) return null;
-                if (compare and !std.mem.eql(u8, cell, words.next() orelse return null)) return null;
+                // A fully populated header needs its own row of detections
+                // and its own exact native line when comparing transcripts.
+                // Skip only a completely blank generated header. A mixed
+                // row cannot establish cell-to-box correspondence.
+                if (in_header and cols == 0) filled_header = cell.len != 0;
+                if (in_header and !filled_header) {
+                    if (cell.len != 0) return null;
+                } else {
+                    if (std.mem.indexOfAny(u8, cell, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == null) return null;
+                    if (reference != null) {
+                        if (cols == 0) words = std.mem.tokenizeAny(u8, lines.next() orelse return null, &std.ascii.whitespace);
+                        if (!std.mem.eql(u8, cell, words.next() orelse return null)) return null;
+                    }
+                }
                 rest = rest[end..];
                 if (!take(&rest, if (in_header) "</th>" else "</td>")) return null;
                 cols += 1;
             }
-            if (compare and words.next() != null) return null;
+            if (words.next() != null) return null;
             if (!take(&rest, "</tr>") or cols < 2 or (grid.columns != 0 and grid.columns != cols)) return null;
             grid.columns = cols;
             if (in_header) {
@@ -338,6 +348,10 @@ const TableGrid = struct {
             } else grid.rows += 1;
         }
         if (in_header or grid.rows < 2 or (body and !take(&rest, "</tbody>")) or !take(&rest, "</table>")) return null;
+        if (filled_header) {
+            if (grid.rows >= 1024 / grid.columns) return null;
+            grid.rows += 1;
+        }
         const suffix = std.mem.trim(u8, rest, &std.ascii.whitespace);
         if (reference != null) {
             if (lines.next()) |last| {
@@ -914,6 +928,29 @@ test "content aware OCR requires retained cells and aligned rows before clearing
     try reconcile(a, &unit);
     try std.testing.expect(document.hasUncoveredDetection(unit));
     try std.testing.expect((try plan(a, unit, 100, 100, 4)) == null);
+}
+
+test "content aware OCR requires every populated header cell and aligned detector row" {
+    const body = "<tbody><tr><td>124</td><td>3</td></tr><tr><td>124</td><td>3</td></tr></tbody></table>";
+    const html = "<table><thead><tr><th>Item</th><th>Cost</th></tr></thead>" ++ body;
+    const native = "Item Cost\n124 3\n124 3";
+    try std.testing.expect(matchesEmbeddedGrid(native, html));
+    try std.testing.expect(!matchesEmbeddedGrid("124 3\n124 3", html));
+    try std.testing.expect(!matchesEmbeddedGrid("Cost Item\n124 3\n124 3", html));
+    try std.testing.expect(TableGrid.parse("<table><thead><tr><th></th><th>Cost</th></tr></thead>" ++ body) == null);
+    try std.testing.expect(TableGrid.parse("<table><thead><tr><th>Item</th><th></th></tr></thead>" ++ body) == null);
+    const grid = TableGrid.parse(html).?;
+    try std.testing.expectEqual(@as(usize, 3), grid.rows);
+    var boxes = [_]PixelBox{
+        .{ 3, 4, 21, 10 },  .{ 54, 4, 77, 10 },
+        .{ 4, 21, 22, 28 }, .{ 55, 20, 73, 28 },
+        .{ 5, 33, 24, 39 }, .{ 56, 33, 74, 39 },
+    };
+    try std.testing.expect(grid.matches(&boxes));
+    try std.testing.expect(!grid.matches(boxes[1..]));
+    try std.testing.expect(!grid.matches(boxes[2..]));
+    boxes[1] = .{ 80, 4, 95, 10 };
+    try std.testing.expect(!grid.matches(&boxes));
 }
 
 test "content aware OCR truncated sheet suggests unrepresented labels without replacing native text" {
