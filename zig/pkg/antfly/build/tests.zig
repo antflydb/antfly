@@ -8579,6 +8579,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // object. Compile this narrow integration slice independently so adding
     // restore coverage does not inflate every standalone runtime test build.
     const standalone_restore_tests = b.addTest(.{
+        // Keep this high-memory owner independently addressable by
+        // -Dmemory-overrides on single-job qualification hosts.
+        .name = "standalone-staged-restore-tests",
         .root_module = standalone_runtime_test_mod,
         .filters = &.{"standalone shared"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
