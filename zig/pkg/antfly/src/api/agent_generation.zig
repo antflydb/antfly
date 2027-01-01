@@ -97,8 +97,11 @@ pub const Pool = struct {
     const Wait = struct {
         pool: *Pool,
         context: RequestContext,
+        authorization: generating.ChainControl,
+        failure: *?anyerror,
 
         fn check(self: *const Wait) !void {
+            try self.authorization.check();
             if (self.pool.closing.load(.acquire)) return error.Cancelled;
             try self.context.io.checkCancel();
             try self.context.check();
@@ -106,7 +109,12 @@ pub const Pool = struct {
 
         fn cancelled(raw: *const anyopaque) bool {
             const self: *const Wait = @ptrCast(@alignCast(raw));
-            self.check() catch return true;
+            // The caller polls outside the queue lock. Remember the exact
+            // failure across the queue's boolean cancellation interface.
+            self.check() catch |err| {
+                self.failure.* = err;
+                return true;
+            };
             return false;
         }
 
@@ -130,18 +138,22 @@ pub const Pool = struct {
         }
     };
 
-    pub fn acquire(self: *Pool, context: RequestContext) !Lease {
-        const wait = Wait{ .pool = self, .context = context };
+    pub fn acquire(self: *Pool, context: RequestContext, authorization: generating.ChainControl) !Lease {
+        var failure: ?anyerror = null;
+        const wait = Wait{ .pool = self, .context = context, .authorization = authorization, .failure = &failure };
         try wait.check();
-        var ticket = self.outstanding.tryAcquireLease() orelse return error.ConcurrencyUnavailable;
+        var ticket = self.outstanding.tryAcquireLease() orelse {
+            try wait.check();
+            return error.ConcurrencyUnavailable;
+        };
         errdefer ticket.release();
         var slot = self.active.acquire(context.io, .{
             .ptr = &wait,
             .is_cancelled = Wait.cancelled,
             .poll_delay = Wait.pollDelay,
         }) catch |err| {
-            // The queue has a boolean cancellation hook. Preserve a deadline
-            // expiry as a timeout so the handler can distinguish it from overload.
+            if (failure) |cause| return cause;
+            // Native cancellation may have raced a change of authority.
             try wait.check();
             return err;
         };
@@ -172,7 +184,7 @@ pub fn executeChain(
 ) !generating.GenerateResult {
     var effective = options;
     var context = options.request_context orelse options.execution.requestContext(io);
-    var lease = self.pool.acquire(context) catch |err| return self.admissionError(err);
+    var lease = self.pool.acquire(context, options.authorization) catch |err| return self.admissionError(err);
     defer lease.release();
     var client = httpx.Client.initWithConfig(alloc, self.pool.networkIo(), .{ .keep_alive = false });
     defer client.deinit();
@@ -203,9 +215,62 @@ test "httpx agent generation sizes active and queued work independently" {
     var immediate = Pool.init(a, .{ .max_concurrent_generations = 1, .max_queued_generations = 0 });
     defer immediate.deinit();
     const context: RequestContext = .{ .io = std.testing.io, .deadline_ns = null };
-    var only = try immediate.acquire(context);
+    var only = try immediate.acquire(context, .{});
     defer only.release();
-    try std.testing.expectError(error.ConcurrencyUnavailable, immediate.acquire(context));
+    try std.testing.expectError(error.ConcurrencyUnavailable, immediate.acquire(context, .{}));
+}
+
+test "httpx agent generation queue releases revoked sources before dispatch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Phase = enum { full, waiting, handoff };
+    const Probe = struct {
+        phase: Phase,
+        pool: *Pool,
+        blocker: *Pool.Lease,
+        checked: bool = false,
+        revoked: bool = false,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            // The live credential check can block. It must never run under
+            // the admission lock, including when cancellation races a grant.
+            const queue = &self.pool.active;
+            if (!queue.mutex.tryLock()) return error.QueueLockHeld;
+            const waiting = queue.waits != 0;
+            queue.mutex.unlock();
+            if (self.revoked) return error.RecheckedAfterDenial;
+            if (self.phase == .full) {
+                if (!self.checked) {
+                    self.checked = true;
+                    return;
+                }
+            } else if (!waiting) return;
+            if (self.phase == .handoff) self.blocker.release();
+            self.revoked = true;
+            return error.Forbidden;
+        }
+    };
+    for ([_]Phase{ .full, .waiting, .handoff }) |phase| {
+        var pool = Pool.init(a, .{ .max_concurrent_generations = 1, .max_queued_generations = if (phase == .full) 0 else 1 });
+        defer pool.deinit();
+        const context: RequestContext = .{ .io = io, .deadline_ns = platform.time.monotonicNs() + std.time.ns_per_s };
+        var blocker = try pool.acquire(context, .{});
+        defer blocker.release();
+        var probe = Probe{ .phase = phase, .pool = &pool, .blocker = &blocker };
+        var delivery: @This() = .{ .pool = &pool };
+        try std.testing.expectError(error.Forbidden, delivery.executeChain(a, io, &.{}, .{
+            .request_context = context,
+            .authorization = .{ .context = &probe, .check_fn = Probe.check },
+        }, &.{}));
+        try std.testing.expect(probe.revoked);
+        try std.testing.expect(!delivery.submitted.load(.acquire));
+        try std.testing.expect(pool.network == null);
+        if (phase != .handoff) try std.testing.expectEqual(1, pool.outstanding.stats().in_flight);
+        blocker.release();
+        try std.testing.expectEqual(0, pool.outstanding.stats().in_flight);
+        pool.active.assertIdle();
+    }
 }
 
 test "httpx agent generation queue returns permits on timeout cancellation and shutdown" {
@@ -214,16 +279,16 @@ test "httpx agent generation queue returns permits on timeout cancellation and s
     var pool = Pool.init(std.testing.allocator, .{ .max_concurrent_generations = 1, .max_queued_generations = 1 });
     defer pool.deinit();
     const context: RequestContext = .{ .io = io, .deadline_ns = null };
-    var blocker = try pool.acquire(context);
+    var blocker = try pool.acquire(context, .{});
     defer blocker.release();
     try std.testing.expectError(error.Timeout, pool.acquire(.{
         .io = io,
         .deadline_ns = time.monotonicNs() + 20 * std.time.ns_per_ms,
-    }));
+    }, .{}));
     try std.testing.expectEqual(1, pool.outstanding.stats().in_flight);
     const Task = struct {
         fn run(gate: *Pool, ctx: RequestContext) anyerror!void {
-            var lease = try gate.acquire(ctx);
+            var lease = try gate.acquire(ctx, .{});
             defer lease.release();
             return error.UnexpectedAdmission;
         }
@@ -240,11 +305,11 @@ test "httpx agent generation queue returns permits on timeout cancellation and s
             if (time.monotonicNs() >= deadline) return error.WaiterDidNotStart;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
-        try std.testing.expectError(error.ConcurrencyUnavailable, pool.acquire(context));
+        try std.testing.expectError(error.ConcurrencyUnavailable, pool.acquire(context, .{}));
         if (closing) pool.closing.store(true, .release) else cancelled.store(true, .release);
         try std.testing.expectError(error.Cancelled, waiter.await(io));
         try std.testing.expectEqual(1, pool.outstanding.stats().in_flight);
     }
-    try std.testing.expectError(error.Cancelled, pool.acquire(context));
+    try std.testing.expectError(error.Cancelled, pool.acquire(context, .{}));
     try std.testing.expect(pool.network == null);
 }
