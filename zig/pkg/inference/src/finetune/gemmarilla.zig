@@ -183,15 +183,39 @@ pub const tensor_count = 49;
 
 pub fn updateParams(cb: *const CB, params: []const Param, gradients: []const CT, step: *u32, scale: f32, lr: f32) !f32 {
     if (params.len != gradients.len or params.len > tensor_count) return error.InvalidGradientCount;
-    var squares: [tensor_count]ops.TrainingSumSquaresInput = undefined;
-    var updates: [tensor_count]ops.TrainingAdamWBatchInput = undefined;
-    for (params, gradients, 0..) |param, grad, i| squares[i] = .{ .tensor = grad, .elem_count = param.count };
-    const norm = scale * @sqrt(try cb.trainingSumSquaresManyF32(squares[0..params.len]));
+    var counts: [tensor_count]usize = undefined;
+    var weights: [tensor_count]CT = undefined;
+    var m: [tensor_count]CT = undefined;
+    var v: [tensor_count]CT = undefined;
+    var corrections1: [tensor_count]f32 = undefined;
+    var corrections2: [tensor_count]f32 = undefined;
+    var steps: [tensor_count]u32 = undefined;
+    const n = params.len;
+    for (params, 0..) |param, i| counts[i] = param.count;
+    const norm = scale * @sqrt(try cb.trainingSumSquaresManyF32(&.{ .tensors = gradients, .elem_counts = counts[0..n] }));
     if (!std.math.isFinite(norm)) return error.NonfiniteGradient;
     const opts = ops.TrainingAdamWBatchOptions{ .lr = lr, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .weight_decay = 0, .grad_scale = scale / @max(1, norm) };
     const next = try std.math.add(u32, step.*, 1);
-    for (params, gradients, 0..) |param, grad, i| updates[i] = param.adam(grad, next, opts);
-    try cb.trainingAdamWManyF32(updates[0..params.len], opts);
+    for (params, gradients, 0..) |param, grad, i| {
+        const update = param.adam(grad, next, opts);
+        weights[i] = update.weight;
+        m[i] = update.m;
+        v[i] = update.v;
+        corrections1[i] = update.bias_correction1;
+        corrections2[i] = update.bias_correction2;
+        steps[i] = update.adam_step;
+    }
+    try cb.trainingAdamWManyF32(&.{
+        .weights = weights[0..n],
+        .grads = gradients,
+        .m = m[0..n],
+        .v = v[0..n],
+        .elem_counts = counts[0..n],
+        .bias_correction1 = corrections1[0..n],
+        .bias_correction2 = corrections2[0..n],
+        .adam_steps = steps[0..n],
+        .options = opts,
+    });
     step.* = next;
     return norm;
 }
@@ -221,7 +245,7 @@ pub fn distill(a: A, cache: *@import("../plan/root.zig").Cache, cb: *const CB, v
     const dy = try cb.primSubtract(prediction, tensor);
     errdefer cb.free(dy);
     const n = p.slots * p.output;
-    const sum = try cb.trainingSumSquaresManyF32(&.{.{ .tensor = dy, .elem_count = n }});
+    const sum = try cb.trainingSumSquaresManyF32(&.{ .tensors = &.{dy}, .elem_counts = &.{n} });
     return .{ .loss = sum / n, .dy = dy, .scale = @as(f32, 2) / n };
 }
 

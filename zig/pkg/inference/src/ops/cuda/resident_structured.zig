@@ -150,10 +150,12 @@ fn checkWritable(self: *Compute, ct: CT, dtype: ?@import("../../backends/tensor.
     return t;
 }
 
-fn validateAdamWDestinations(inputs: []const ops.TrainingAdamWBatchInput, clear_grad: bool) !void {
+fn validateAdamWDestinations(request: *const ops.TrainingAdamWManyRequest, clear_grad: bool) !void {
     // Validate the entire batch before the first update. The legacy and fused
     // kernels read gradients; only the strict resident adapter clears them.
-    for (inputs) |input| {
+    try request.validate();
+    for (0..request.len()) |i| {
+        const input = request.item(i);
         for ([_]CT{ input.weight, input.m, input.v }) |destination| {
             if (api.tensorReadOnly(tensor(destination))) return error.ReadOnlyPhysicalStorage;
         }
@@ -941,12 +943,14 @@ pub fn residentTrainingNorm(ctx: *anyopaque, inputs: []const resident.NormInput,
 
 /// The seeded resident optimizer publishes a cleared accumulation buffer with
 /// its new epoch. Legacy CUDA callers retain their existing gradient contract.
-pub fn trainingAdamWManyF32(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBatchInput, options: ops.TrainingAdamWBatchOptions) anyerror!void {
+pub fn trainingAdamWManyF32(ctx: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
     const self = backend(ctx);
+    const options = request.options;
     var strict = false;
-    for (inputs) |input| strict = strict or tensor(input.grad).strict_resident_training;
-    try validateAdamWDestinations(inputs, strict);
-    if (strict) for (inputs) |input| {
+    for (request.grads) |grad| strict = strict or tensor(grad).strict_resident_training;
+    try validateAdamWDestinations(request, strict);
+    if (strict) for (0..request.len()) |i| {
+        const input = request.item(i);
         for ([_]CT{ input.weight, input.grad, input.m, input.v }) |value| {
             const t = try check(self, value, .f32, .{});
             if (t.elem_count != input.elem_count) return error.InvalidResidentTrainingShape;
@@ -956,7 +960,8 @@ pub fn trainingAdamWManyF32(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBa
         const math = if (self.training_math) |*value| value else return error.CudaKernelUnavailable;
         if (options.grad_scale != 1 or @as(f32, @floatCast(profile.lr)) != options.lr or
             !std.meta.eql(profile.optimizer.cast(f32), @import("ml").graph.optimizers.AdamWConfig{ .beta1 = options.beta1, .beta2 = options.beta2, .eps = options.eps, .weight_decay = options.weight_decay })) return error.InvalidOptimizerState;
-        for (inputs) |input| {
+        for (0..request.len()) |i| {
+            const input = request.item(i);
             var buffers: [4]@import("buffer.zig").DeviceBuffer = undefined;
             for ([_]CT{ input.weight, input.grad, input.m, input.v }, &buffers) |value, *device_buffer| {
                 const t = try check(self, value, .f32, .{});
@@ -965,11 +970,11 @@ pub fn trainingAdamWManyF32(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBa
             }
             try math.launchAdamW(&self.ctx, buffers, input.elem_count, input.adam_step, profile.lr, profile.optimizer);
         }
-    } else try api.trainingAdamWManyF32(ctx, inputs, options);
-    if (strict) for (inputs) |input| {
+    } else try api.trainingAdamWManyF32(ctx, request);
+    if (strict) for (request.grads, request.elem_counts) |grad, elem_count| {
         var zero = boundary.Kernel{ .kind = .fill_zero };
-        zero.dims[0] = @intCast(input.elem_count);
-        try kernelInto(self, zero, input.grad);
+        zero.dims[0] = @intCast(elem_count);
+        try kernelInto(self, zero, grad);
     };
 }
 
@@ -2471,7 +2476,7 @@ test "CUDA boundary fused AdamW matches pinned repeated updates and clears gradi
                 const g = try upload(device.backend, f32, gradient, &shape, .{});
                 defer cb.free(g);
                 const input = ops.TrainingAdamWBatchInput{ .weight = w, .grad = g, .m = m, .v = v, .elem_count = count, .bias_correction1 = 1, .bias_correction2 = 1, .adam_step = @intCast(step) };
-                try cb.trainingAdamWManyF32(&.{input}, options);
+                try cb.trainingAdamWManyInputsF32(std.testing.allocator, &.{input}, options);
                 for ([_]CT{ w, m, v }) |tensor_value| {
                     try cb.boundaryDownload(tensor_value, output);
                     hash.update(std.mem.sliceAsBytes(output));
@@ -3118,18 +3123,23 @@ test "CUDA AdamW preflights all mutable targets and preserves read only gradient
     var readonly = writable;
     readonly.immutable_cache_backing = true;
     const clean = ops.TrainingAdamWBatchInput{ .weight = &writable, .grad = &readonly, .m = &writable, .v = &writable, .elem_count = 1, .bias_correction1 = 1, .bias_correction2 = 1 };
-    try validateAdamWDestinations(&.{clean}, false);
-    try std.testing.expectError(error.ReadOnlyPhysicalStorage, validateAdamWDestinations(&.{clean}, true));
+    const options = ops.TrainingAdamWBatchOptions{ .lr = 0.001, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .weight_decay = 0 };
+    var one = try ops.TrainingAdamWColumns.init(std.testing.allocator, &.{clean});
+    defer one.deinit();
+    try validateAdamWDestinations(&one.request(options), false);
+    try std.testing.expectError(error.ReadOnlyPhysicalStorage, validateAdamWDestinations(&one.request(options), true));
     readonly.strict_resident_training = true;
     var strict_self: Compute = undefined;
-    try std.testing.expectError(error.ReadOnlyPhysicalStorage, trainingAdamWManyF32(&strict_self, &.{clean}, .{ .lr = 0.001, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .weight_decay = 0 }));
+    try std.testing.expectError(error.ReadOnlyPhysicalStorage, trainingAdamWManyF32(&strict_self, &one.request(options)));
     readonly.strict_resident_training = false;
     inline for (.{ "weight", "m", "v" }) |field| {
         var dirty = clean;
         @field(dirty, field) = &readonly;
-        try std.testing.expectError(error.ReadOnlyPhysicalStorage, validateAdamWDestinations(&.{ clean, dirty }, false));
+        var two = try ops.TrainingAdamWColumns.init(std.testing.allocator, &.{ clean, dirty });
+        defer two.deinit();
+        try std.testing.expectError(error.ReadOnlyPhysicalStorage, validateAdamWDestinations(&two.request(options), false));
         // Exercise public entry preflight without an initialized CUDA context.
         var self: Compute = undefined;
-        try std.testing.expectError(error.ReadOnlyPhysicalStorage, trainingAdamWManyF32(&self, &.{ clean, dirty }, .{ .lr = 0.001, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .weight_decay = 0 }));
+        try std.testing.expectError(error.ReadOnlyPhysicalStorage, trainingAdamWManyF32(&self, &two.request(options)));
     }
 }

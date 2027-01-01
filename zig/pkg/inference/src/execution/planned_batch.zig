@@ -121,7 +121,10 @@ pub const PlannedBatch = struct {
         if (items.len == 0 or items.len > max_rows or !(gpt_arch.plainKvServes(config) or recurrent)) return false;
         for (items) |item| {
             const state = item.state;
-            if (item.query_sequence_len != 1 or item.kv_position_offset != 0 or item.total_sequence_len == 0 or item.kv_sequence_len != item.total_sequence_len) return false;
+            // A trimmed or compacted view's rows trail the sequence's
+            // positions by the rows it dropped (`kv_position_offset`).
+            if (item.query_sequence_len != 1 or item.kv_sequence_len == 0 or item.kv_sequence_len + item.kv_position_offset != item.total_sequence_len) return false;
+            if (recurrent and item.kv_position_offset != 0) return false;
             if (state.kv_manager == null or state.sequence_id == null or state.pool_id == null or state.selection_capture_enabled) return false;
             if (recurrent and state.recurrent_state_cache == null) return false;
             if (!recurrent and (state.qwen3vl_mrope_position_delta orelse 0) != 0) return false;
@@ -250,11 +253,14 @@ pub const PlannedBatch = struct {
         var caches: [max_rows]*gpt_arch.PlainKvCache = undefined;
         var positions: [max_rows]usize = undefined;
         var sorted_ids: [max_rows]i64 = undefined;
+        var shifted = false;
         for (perm[0..items.len], 0..) |orig, row| {
             const item = items[orig];
             caches[row] = try self.cacheFor(config, item.state);
-            positions[row] = item.total_sequence_len - 1;
+            positions[row] = item.kv_sequence_len - 1;
             caches[row].positions = positions[row];
+            caches[row].rope_shift = item.kv_position_offset;
+            shifted = shifted or item.kv_position_offset != 0;
             sorted_ids[row] = ids[orig];
         }
         self.prune(caches[0..items.len]);
@@ -275,7 +281,7 @@ pub const PlannedBatch = struct {
             };
         }
         const out = switch (self.rows) {
-            .wide => try self.forwardRows(allocator, config, caches[0..items.len], positions[0..items.len], sorted_ids[0..items.len]),
+            .wide => try self.forwardRows(allocator, config, caches[0..items.len], positions[0..items.len], sorted_ids[0..items.len], shifted),
             .each => try self.forwardEach(allocator, config, caches[0..items.len], positions[0..items.len], sorted_ids[0..items.len]),
         };
         self.steps += 1;
@@ -327,11 +333,14 @@ pub const PlannedBatch = struct {
 
     /// `forwardRows` over one row at a time, joined in row order.
     fn forwardEach(self: *PlannedBatch, allocator: std.mem.Allocator, config: *const gpt_mod.Config, caches: []const *gpt_arch.PlainKvCache, positions: []const usize, ids: []const i64) ![]f32 {
-        if (caches.len == 1) return self.forwardRows(allocator, config, caches, positions, ids);
+        const shifted = for (caches) |cache| {
+            if (cache.rope_shift != 0) break true;
+        } else false;
+        if (caches.len == 1) return self.forwardRows(allocator, config, caches, positions, ids, shifted);
         var joined: ?[]f32 = null;
         errdefer if (joined) |rows| allocator.free(rows);
         for (0..caches.len) |row| {
-            const one = try self.forwardRows(allocator, config, caches[row..][0..1], positions[row..][0..1], ids[row..][0..1]);
+            const one = try self.forwardRows(allocator, config, caches[row..][0..1], positions[row..][0..1], ids[row..][0..1], caches[row].rope_shift != 0);
             defer allocator.free(one);
             if (joined == null) joined = try allocator.alloc(f32, one.len * caches.len);
             if (joined.?.len != one.len * caches.len) return error.InvalidBatchDecodeState;
@@ -341,7 +350,15 @@ pub const PlannedBatch = struct {
     }
 
     /// One planned forward over `caches`, each written at its position.
-    fn forwardRows(self: *PlannedBatch, allocator: std.mem.Allocator, config: *const gpt_mod.Config, caches: []const *gpt_arch.PlainKvCache, positions: []const usize, ids: []const i64) ![]f32 {
+    /// `shifted`: some row rotates ahead of its cache row (`rope_shift`),
+    /// whose rotary positions are further step dynamics.
+    fn forwardRows(self: *PlannedBatch, allocator: std.mem.Allocator, config: *const gpt_mod.Config, caches: []const *gpt_arch.PlainKvCache, positions: []const usize, ids: []const i64, shifted: bool) ![]f32 {
+        var dynamic: [2 * max_rows]u64 = undefined;
+        for (positions, caches, 0..) |position, cache, row| {
+            dynamic[row] = position;
+            dynamic[positions.len + row] = position + cache.rope_shift;
+        }
+        const dynamic_len = if (shifted) 2 * positions.len else positions.len;
         const views: []const *const gpt_arch.PlainKvCache = @ptrCast(caches);
         const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views };
         var backend = self.plan.backend();
@@ -354,7 +371,7 @@ pub const PlannedBatch = struct {
         // `decoder_step_executor.zig`'s call site already reports.
         const traced = platform.env.getenvBool("ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY");
         while (true) : (attempt += 1) {
-            self.plan.beginDynamic(plan_mod.key("gpt-plain-batch", &.{caches.len}), positions);
+            self.plan.beginDynamic(plan_mod.key("gpt-plain-batch", &.{ caches.len, @intFromBool(shifted) }), dynamic[0..dynamic_len]);
             const failure: anyerror = blk: {
                 const forward_started_ns = if (traced) platform.time.monotonicNs() else 0;
                 const out = gpt_arch.forward(&backend, allocator, config.*, ids, caches.len, 1, &ctx) catch |err| break :blk err;

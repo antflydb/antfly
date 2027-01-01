@@ -7408,7 +7408,7 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedLayer0Device(
     );
 }
 
-pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize, streamed_request: bool) c_int;
+pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize) c_int;
 pub extern fn antfly_metal_supports_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime) c_int;
 
 extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, rows: usize, slots: *const [3]usize, dims: *const [3]usize, offsets: *const [3]usize, activation: u32, input: ?*anyopaque, input_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
@@ -14459,7 +14459,7 @@ test "A4B stage detail isolates one real routed layer and folds into FFN" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return ANTFLY_METAL_STAGE_FFN"));
 }
 
-test "A4B exact-shape expert kernels have an umbrella gate and rollback" {
+test "A4B exact-shape expert kernels have an exact geometry gate" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
@@ -14467,7 +14467,6 @@ test "A4B exact-shape expert kernels have an umbrella gate and rollback" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_linear_id_a4b_down"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "hidden_size == 2816u && inter_size == 704u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_experts == 128u && top_k == 8u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"specialized_id\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_a4b_q4_0_id_replay"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint32_t route_values[8] = { 0u, 17u, 33u, 49u, 65u, 81u, 97u, 127u }"));
 }
@@ -14853,14 +14852,13 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     ));
 }
 
-test "A4B local HD256 flash prefill has exact geometry admission and a rollback switch" {
+test "A4B local HD256 flash prefill has exact geometry admission" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 16u && num_kv_heads == 8u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 1024u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"flash_prefill_hd256\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_a4b_flash_prefill_hd256: enabled=1 heads=16 kv_heads=8 window=1024"));
 }
 
@@ -15482,6 +15480,7 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
 pub extern fn antfly_metal_decode_runtime_set_resident_experts(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
+pub extern fn antfly_metal_decode_runtime_set_routed_experts_shared_ffn(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
 /// Apple MPS picks its internal contraction per GPU. Callers that reproduce
 /// MPS arithmetic exactly use this; schedule selection must not.
 pub fn isM4Max() bool {
@@ -26412,7 +26411,7 @@ fn runtimeZeroBiasElisionEnabled() bool {
     // Skipping an all-zero bias add is numerically an identity, and models
     // without native biases (e.g. qwen3 GGUF) get zero-filled bias buffers
     // synthesized at slot prepare, so default the elision on.
-    return !@import("../util/resident_experts.zig").scheduleOff("zero_bias_elision");
+    return true;
 }
 
 fn applyRuntimeLinearBiasHost(self: anytype, slot: usize, output: []f32, rows: usize, out_dim: usize) bool {
@@ -27330,13 +27329,11 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     if (reuse_published_mapping and prepared and self.raw_linear_slot_model_buffer_bound[slot])
         return descriptor;
 
-    // The resident A4B qualification lane can publish the complete GGUF mmap
+    // A model with every expert resident publishes the complete GGUF mmap
     // as one Metal allocation. Every packed expert slot then binds an offset
     // into that allocation, preserving the mmap as the only source of truth.
-    const model_buffer_requested = resident_experts.featureFor(
-        experts_resident,
-        "model_buffer",
-    );
+    // Only residency follows from it: the kernels are the same either way.
+    const model_buffer_requested = experts_resident or resident_experts.resident_decode_request;
     if (model_buffer_requested and !self.raw_model_mapped_buffer_prepared) {
         const source = storage.raw_mmap_source_bytes orelse return null;
         if (source.len == 0 or antfly_metal_decode_runtime_prepare_model_mapped_buffer(
@@ -52904,6 +52901,7 @@ test "metal resident experts take the concurrent planned encoder and no undeclar
     try cancelFrame(runtime);
 
     antfly_metal_decode_runtime_set_resident_experts(runtime, true);
+    antfly_metal_decode_runtime_set_routed_experts_shared_ffn(runtime, true);
     try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_concurrent_planned_dispatch_active(runtime));
     try beginFrame(runtime);
     try beginPlannedComputeScope(runtime, 4, .ffn);

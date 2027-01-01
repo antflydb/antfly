@@ -716,6 +716,139 @@ pub const TracingCompute = struct {
         return try tc.makeHandleExact(try builder.convertDtype(nodeIdFromCT(value), target));
     }
 
+    // ── Training state updates ────────────────────────────────────────
+    //
+    // The graph has no mutation: an in-place training entry rebinds each
+    // written handle to the node that computes its new value, so later reads
+    // of the same tensor see the update in program order.
+
+    fn rebind(value: CT, node: NodeId) void {
+        const h: *TracingHandle = @ptrCast(@alignCast(value));
+        h.node_id = node;
+    }
+
+    fn trainingFreshF32Op(ctx: *anyopaque, shape: []const i32) anyerror!CT {
+        const tc = fromCtx(ctx);
+        if (shape.len > ml.graph.shape.max_rank) return error.InvalidInputShape;
+        var dims: [ml.graph.shape.max_rank]i64 = undefined;
+        for (shape, dims[0..shape.len]) |dim, *out| {
+            if (dim < 0) return error.InvalidInputShape;
+            out.* = dim;
+        }
+        var builder = Builder.init(&tc.graph);
+        return tc.makeHandleExact(try tc.broadcastNode(try builder.scalarConst(.f32, 0), &.{}, Shape.init(.f32, dims[0..shape.len])));
+    }
+
+    fn checkedElements(tc: *TracingCompute, value: CT, elem_count: usize) !NodeId {
+        const node = nodeIdFromCT(value);
+        const shape = tc.graph.node(node).output_shape;
+        if (shape.dtype != .f32 or (shape.numElements() orelse return error.InvalidInputShape) != elem_count) return error.InvalidInputShape;
+        return node;
+    }
+
+    fn trainingAccumulateF32Op(ctx: *anyopaque, accum: CT, grad: CT, elem_count: usize, scale: f32, first: bool) anyerror!void {
+        const tc = fromCtx(ctx);
+        const previous = try tc.checkedElements(accum, elem_count);
+        const gradient = try tc.checkedElements(grad, elem_count);
+        var builder = Builder.init(&tc.graph);
+        const scaled = try builder.mul(gradient, try builder.scalarConst(.f32, scale));
+        rebind(accum, if (first) scaled else try builder.add(previous, scaled));
+    }
+
+    /// The AdamW recipe shared with the device kernels
+    /// (`antfly_tile.native_math.AdamW`), as graph nodes.
+    const AdamWNodes = struct { weight: NodeId, m: NodeId, v: NodeId };
+
+    fn adamWNodes(tc: *TracingCompute, weight: NodeId, grad: NodeId, m: NodeId, v: NodeId, options: ops.TrainingAdamWBatchOptions, bias_correction1: f32, bias_correction2: f32) !AdamWNodes {
+        if (options.pytorch_fused != null) return error.UnsupportedOperation;
+        var builder = Builder.init(&tc.graph);
+        const g = try builder.mul(grad, try builder.scalarConst(.f32, options.grad_scale));
+        const next_m = try builder.add(try builder.mul(try builder.scalarConst(.f32, options.beta1), m), try builder.mul(try builder.scalarConst(.f32, 1 - options.beta1), g));
+        const next_v = try builder.add(try builder.mul(try builder.scalarConst(.f32, options.beta2), v), try builder.mul(try builder.mul(try builder.scalarConst(.f32, 1 - options.beta2), g), g));
+        const m_hat = try builder.div(next_m, try builder.scalarConst(.f32, bias_correction1));
+        const root_v = try builder.sqrt(try builder.div(next_v, try builder.scalarConst(.f32, bias_correction2)));
+        const step = try builder.add(try builder.div(m_hat, try builder.add(root_v, try builder.scalarConst(.f32, options.eps))), try builder.mul(try builder.scalarConst(.f32, options.weight_decay), weight));
+        const next_weight = try builder.sub(weight, try builder.mul(try builder.scalarConst(.f32, options.lr), step));
+        return .{ .weight = next_weight, .m = next_m, .v = next_v };
+    }
+
+    fn trainingAdamWManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
+        const tc = fromCtx(ctx);
+        try request.validate();
+        for (0..request.len()) |i| {
+            const input = request.item(i);
+            if (input.bias_correction1 <= 0 or input.bias_correction2 <= 0) return error.InvalidOptimizerState;
+            const next = try tc.adamWNodes(
+                try tc.checkedElements(input.weight, input.elem_count),
+                try tc.checkedElements(input.grad, input.elem_count),
+                try tc.checkedElements(input.m, input.elem_count),
+                try tc.checkedElements(input.v, input.elem_count),
+                request.options,
+                input.bias_correction1,
+                input.bias_correction2,
+            );
+            rebind(input.weight, next.weight);
+            rebind(input.m, next.m);
+            rebind(input.v, next.v);
+        }
+    }
+
+    fn trainingAccumulateIntoManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAccumulateIntoManyRequest) anyerror!void {
+        const tc = fromCtx(ctx);
+        try request.validate();
+        var builder = Builder.init(&tc.graph);
+        for (request.previous, request.grads, request.outputs, request.elem_counts) |previous, grad, output, count| {
+            var value = try tc.checkedElements(output, count);
+            value = try builder.mul(value, try builder.scalarConst(.f32, 0));
+            if (previous) |tensor| value = try tc.checkedElements(tensor, count);
+            if (grad) |tensor| {
+                const scaled = try builder.div(try tc.checkedElements(tensor, count), try builder.scalarConst(.f32, request.divisor));
+                value = if (previous != null) try builder.add(value, scaled) else scaled;
+            }
+            if (request.renormalize != 1) value = try builder.mul(value, try builder.scalarConst(.f32, request.renormalize));
+            rebind(output, value);
+        }
+    }
+
+    fn trainingAdamWIntoManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWIntoManyRequest) anyerror!void {
+        const tc = fromCtx(ctx);
+        try request.validate();
+        var builder = Builder.init(&tc.graph);
+        const flag_node = try tc.checkedElements(request.flag, 1);
+        const flag_shape = tc.graph.node(flag_node).output_shape;
+        const flag = try builder.reshape(flag_node, Shape.init(.f32, &.{1}));
+        var nonfinite = flag;
+        for (0..request.weights.len) |i| {
+            const count = request.elem_counts[i];
+            const grad = try tc.checkedElements(request.grads[i], count);
+            const next = try tc.adamWNodes(
+                try tc.checkedElements(request.weights[i], count),
+                grad,
+                try tc.checkedElements(request.m[i], count),
+                try tc.checkedElements(request.v[i], count),
+                request.options,
+                request.bias_correction1[i],
+                request.bias_correction2[i],
+            );
+            for ([_]CT{ request.weight_out[i], request.m_out[i], request.v_out[i] }, [_]NodeId{ next.weight, next.m, next.v }) |output, value| {
+                _ = try tc.checkedElements(output, count);
+                rebind(output, value);
+                // x - x is zero exactly when x is finite: its sum stays zero
+                // unless some element is infinite or NaN.
+                const flat = try builder.reshape(try builder.sub(value, value), Shape.init(.f32, &.{@intCast(count)}));
+                nonfinite = try builder.add(nonfinite, try builder.reduceSum(flat, &.{0}));
+            }
+            rebind(request.grads[i], try builder.mul(grad, try builder.scalarConst(.f32, 0)));
+        }
+        // flag = 1 unless |flag + residues| < 0.5, which NaN fails.
+        const scalar = Shape.init(.f32, &.{1});
+        const half = try tc.broadcastNode(try builder.scalarConst(.f32, 0.5), &.{}, scalar);
+        const one = try tc.broadcastNode(try builder.scalarConst(.f32, 1), &.{}, scalar);
+        const finite = try tc.graph.addNode(.{ .op = .{ .less_than = {} }, .output_shape = Shape.init(.bool_, &.{1}), .inputs = .{ try builder.absOp(nonfinite), half, null_node, null_node }, .num_inputs = 2 });
+        const next_flag = try tc.graph.addNode(.{ .op = .{ .where_select = {} }, .output_shape = scalar, .inputs = .{ finite, flag, one, null_node }, .num_inputs = 3 });
+        rebind(request.flag, try builder.reshape(next_flag, flag_shape));
+    }
+
     fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
         const tc = fromCtx(ctx);
         var builder = Builder.init(&tc.graph);
@@ -2294,6 +2427,65 @@ test "model program F32 residual preserves small BF16 branch updates" {
         const values = try backend.toFloat32(output, a);
         defer a.free(values);
         try std.testing.expectEqual(value, values[0]);
+    }
+}
+
+test "TracingCompute lowers optimizer state writes to the backend's arithmetic" {
+    // The traced step, interpreted on native, matches the native optimizer
+    // entries run directly: each write rebinds its tensor to the new value.
+    const a = std.testing.allocator;
+    const native = @import("../ops/native_compute.zig");
+    var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = native.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const backend = compute.computeBackend();
+    const count = 11;
+    var start: [6][count]f32 = undefined;
+    for (&start, 0..) |*row, k| for (row, 0..) |*x, i| {
+        x.* = (@as(f32, @floatFromInt((i * (2 * k + 5) + k) % 13)) - 6) / 7;
+    };
+    for (&start[3]) |*x| x.* = @abs(x.*) / 10; // v
+    const options = ops.TrainingAdamWBatchOptions{ .lr = 0.02, .beta1 = 0.9, .beta2 = 0.99, .eps = 1e-6, .weight_decay = 0.05, .grad_scale = 0.5 };
+    const Step = struct {
+        // w, g, m, v, acc, fresh outputs (weight, m, v), flag
+        fn run(cb: *const ops.ComputeBackend, t: []const CT, opts: ops.TrainingAdamWBatchOptions) !void {
+            try cb.trainingAccumulateF32(t[4], t[1], count, 2, true);
+            try cb.trainingAccumulateF32(t[4], t[1], count, -0.5, false);
+            try cb.trainingAdamWManyF32(&.{ .weights = &.{t[0]}, .grads = &.{t[4]}, .m = &.{t[2]}, .v = &.{t[3]}, .elem_counts = &.{count}, .bias_correction1 = &.{0.1}, .bias_correction2 = &.{0.01}, .options = opts });
+            try cb.trainingAccumulateIntoManyF32(&.{ .previous = &.{t[1]}, .grads = &.{t[4]}, .outputs = &.{t[5]}, .elem_counts = &.{count}, .divisor = 2, .renormalize = 3 });
+            try cb.trainingAdamWIntoManyF32(&.{ .weights = &.{t[0]}, .grads = &.{t[5]}, .m = &.{t[2]}, .v = &.{t[3]}, .elem_counts = &.{count}, .bias_correction1 = &.{0.19}, .bias_correction2 = &.{0.02}, .options = opts, .weight_out = &.{t[6]}, .m_out = &.{t[7]}, .v_out = &.{t[8]}, .flag = t[9] });
+        }
+    };
+    var direct: [10]CT = undefined;
+    for (start, 0..) |row, i| direct[i] = try backend.fromFloat32Shape(&row, &.{count});
+    for (6..9) |i| direct[i] = try backend.trainingFreshF32(&.{count});
+    direct[9] = try backend.fromFloat32Shape(&.{0}, &.{1});
+    defer for (direct) |tensor| backend.free(tensor);
+    try Step.run(&backend, &direct, options);
+
+    var tracer = TracingCompute.init(a);
+    defer tracer.deinit();
+    const tracing = tracer.backend();
+    var traced: [10]CT = undefined;
+    for (start, 0..) |row, i| traced[i] = try tracing.fromFloat32Shape(&row, &.{count});
+    for (6..9) |i| traced[i] = try tracing.trainingFreshF32(&.{count});
+    traced[9] = try tracing.fromFloat32Shape(&.{0}, &.{1});
+    try Step.run(&tracing, &traced, options);
+    for (traced) |tensor| _ = try tracer.markOutput(tensor);
+    var result = try @import("interpreter.zig").execute(a, tracer.getGraph(), &backend, .{});
+    defer result.deinit(&backend);
+    for (direct, result.outputs, 0..) |want_ct, got_ct, i| {
+        const want = try backend.toFloat32(want_ct, a);
+        defer a.free(want);
+        const got = try backend.toFloat32(got_ct, a);
+        defer a.free(got);
+        try std.testing.expectEqual(want.len, got.len);
+        for (want, got) |w, g| {
+            if (!std.math.approxEqRel(f32, w, g, 1e-6) and !std.math.approxEqAbs(f32, w, g, 1e-7)) {
+                std.debug.print("tensor {d}: traced {d} direct {d}\n", .{ i, g, w });
+                return error.TestExpectedEqual;
+            }
+        }
     }
 }
 

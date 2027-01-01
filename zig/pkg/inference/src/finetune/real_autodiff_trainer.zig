@@ -2648,7 +2648,7 @@ pub const RealAutodiffTrainer = struct {
             const device = slot.device orelse continue;
             try inputs.append(self.allocator, .{ .tensor = device.grad_accum, .elem_count = slot.weights.len });
         }
-        return @sqrt(try self.compute_backend.trainingSumSquaresManyF32(inputs.items));
+        return @sqrt(try self.compute_backend.trainingSumSquaresInputsF32(self.allocator, inputs.items));
     }
 
     fn deviceGlobalGradNormFromResult(self: *RealAutodiffTrainer, result: *const training.TrainStepResult) !f32 {
@@ -2662,7 +2662,7 @@ pub const RealAutodiffTrainer = struct {
             const grad = result.device_gradients.get(slot.name) orelse return error.MissingTrainableGradient;
             try inputs.append(self.allocator, .{ .tensor = grad, .elem_count = slot.weights.len });
         }
-        const sumsq = try self.compute_backend.trainingSumSquaresManyF32(inputs.items);
+        const sumsq = try self.compute_backend.trainingSumSquaresInputsF32(self.allocator, inputs.items);
         const kernel_norm: f32 = @sqrt(sumsq);
         self.debugCompareDeviceGradNorm(result, kernel_norm);
         return kernel_norm;
@@ -2798,7 +2798,7 @@ pub const RealAutodiffTrainer = struct {
         const opt = self.config.optimizer;
         var frame_active = try self.compute_backend.decoderRuntimeBeginFrame();
         errdefer if (frame_active) self.compute_backend.decoderRuntimeCancelFrame() catch {};
-        try self.compute_backend.trainingAdamWManyF32(batch, .{
+        try self.compute_backend.trainingAdamWManyInputsF32(self.allocator, batch, .{
             .lr = lr,
             .beta1 = opt.beta1,
             .beta2 = opt.beta2,
@@ -2896,7 +2896,7 @@ pub const RealAutodiffTrainer = struct {
             .bias_correction1 = bias_correction1,
             .bias_correction2 = bias_correction2,
         }};
-        try self.compute_backend.trainingAdamWManyF32(&batch, .{
+        try self.compute_backend.trainingAdamWManyInputsF32(self.allocator, &batch, .{
             .lr = lr,
             .beta1 = opt.beta1,
             .beta2 = opt.beta2,

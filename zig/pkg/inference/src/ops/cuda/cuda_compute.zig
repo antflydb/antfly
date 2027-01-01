@@ -3504,8 +3504,8 @@ pub const CudaCompute = struct {
     /// Gemma 4 runs its multi-row Q4_0 projections on int8 activation tiles
     /// over the weights' GGUF blocks (`q4_0I8TilesEligible`), so a dense
     /// weight has one copy on the device: no BF16 mirror and no tensor-core
-    /// pack. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies
-    /// and the vendor GEMM.
+    /// pack. There is no runtime switch; weights outside the tiles'
+    /// contract keep the vendor GEMM.
     q4_0_i8_tiles: bool = true,
     /// Short Q4_0 tensor-core packets decode the GGUF blocks in registers
     /// (`tryQ4_0K16Tiles`) instead of staging them a tile at a time.
@@ -7819,10 +7819,8 @@ pub const CudaCompute = struct {
         defer if (!published) self.allocator.destroy(storage);
         storage.* = (try readonly_bank.Bank.open(fd, offset, bytes.len, funding, &self.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations)) orelse return null;
         // Fault the admitted read-only VMA on the CPU before a GPU load can
-        // observe it. The switch retains the untreated diagnostic control.
-        if (platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_TOUCH_MAPPED_EXPERT_PAGES", true)) {
-            touchBytesForPageCache(storage.mapping);
-        }
+        // observe it.
+        touchBytesForPageCache(storage.mapping);
         root.* = .{
             .buffer = .{ .ptr = @intFromPtr(storage.data.ptr), .len = bytes.len, .borrowed = true },
             .mapped_readonly_bank = storage,
@@ -7835,33 +7833,11 @@ pub const CudaCompute = struct {
         return root;
     }
 
-    /// Read directly into the final coherent allocation while the checkpoint is open.
-    pub fn tryReadManagedBf16Weight(self: *CudaCompute, fd: std.posix.fd_t, offset: u64, dimensions: []const i64) !?CT {
-        if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            !platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MANAGED_EXPERT_READ") or
-            !self.supportsMappedBf16Banks() or self.ctx.driver.fns.cuMemAllocManaged == null) return null;
-        const count = try elementCountFromShape(dimensions);
-        const length = try checkedMul(count, @sizeOf(u16));
-        var managed = buffer_mod.DeviceBuffer.allocManagedWeight(&self.ctx, length) catch |err| switch (err) {
-            error.CudaMemoryLimitExceeded => return null,
-            else => return err,
-        };
-        errdefer managed.free(&self.ctx);
-        const destination: [*]u8 = @ptrFromInt(managed.ptr);
-        try c_file.readRegionParallelFromFd(fd, destination[0..length], offset);
-        const shape = try dupeShape(self.allocator, dimensions);
-        errdefer self.allocator.free(shape);
-        const tensor = try createTensorWithDType(self, managed, shape, count, .bf16);
-        self.noteDeviceBytes(length);
-        self.stats.device_alloc_calls += 1;
-        return tensor;
-    }
-
     /// Fill bounded page-locked slots from the checkpoint while earlier slots
     /// transfer to final device storage. An event protects each slot on reuse.
     fn tryUploadFileThroughPinnedSlots(self: *CudaCompute, fd: std.posix.fd_t, file_offset: u64, destination: buffer_mod.DeviceBuffer) !bool {
         if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            !platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PINNED_FILE_UPLOAD", self.pinned_bf16_file_upload)) return false;
+            !self.pinned_bf16_file_upload) return false;
         const default_slot_bytes = 1024 * 1024;
         const slot_count = 4;
         if (destination.len < default_slot_bytes or self.ctx.driver.fns.cuMemFreeHost == null) return false;
@@ -7915,10 +7891,6 @@ pub const CudaCompute = struct {
             else => {},
         };
         const count = bytes.len / @sizeOf(u16);
-        if (fd) |file| if (mapping) |full| {
-            const offset = c_file.mappedSliceOffset(full, bytes) orelse return error.InvalidShape;
-            if (try self.tryReadManagedBf16Weight(file, offset, &.{@intCast(count)})) |tensor| return tensor;
-        };
         const shape = try dupeShape(self.allocator, &.{@intCast(count)});
         errdefer self.allocator.free(shape);
         var compact = try allocRetainedDeviceBuffer(self, bytes.len);
@@ -7930,8 +7902,7 @@ pub const CudaCompute = struct {
                     return createTensorWithDType(self, compact, shape, count, .bf16);
             }
             c_file.MmapRegion.adviseBytesSequential(bytes);
-            const populate = platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD");
-            try copyMappedWeightChunks(self, compact, bytes, populate);
+            try copyMappedWeightChunks(self, compact, bytes, false);
         } else {
             try copyFromHostTracked(self, compact, bytes);
             try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -21099,9 +21070,28 @@ fn trainingAccumulateF32Op(ctx: *anyopaque, accum_ct: CT, grad_ct: CT, elem_coun
     try self.kernels.launchTrainingAccumulateF32(&self.ctx, accum.buffer, grad.buffer, elem_count, scale, first);
 }
 
-fn trainingAdamWManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBatchInput, opts: ops.TrainingAdamWBatchOptions) anyerror!void {
+/// A fresh mutable f32 buffer; its contents are whatever the allocator
+/// left there.
+fn trainingFreshF32Op(ctx: *anyopaque, shape_i32: []const i32) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    for (inputs) |input| {
+    var elem_count: usize = 1;
+    const shape = try self.allocator.alloc(i64, shape_i32.len);
+    errdefer self.allocator.free(shape);
+    for (shape_i32, 0..) |dim, idx| {
+        if (dim < 0) return error.InvalidShape;
+        shape[idx] = dim;
+        elem_count = try checkedMul(elem_count, @intCast(dim));
+    }
+    var device = try allocDeviceBuffer(self, elem_count * @sizeOf(f32));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    return createTensor(self, device, shape, elem_count);
+}
+
+fn trainingAdamWManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const opts = request.options;
+    for (0..request.len()) |index| {
+        const input = request.item(index);
         const weight = tensorFromCt(input.weight);
         const grad = tensorFromCt(input.grad);
         const m = tensorFromCt(input.m);
@@ -21137,18 +21127,18 @@ fn trainingAdamWManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBatc
     }
 }
 
-fn trainingSumSquaresManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingSumSquaresInput) anyerror!f32 {
-    if (inputs.len == 0) return 0.0;
+fn trainingSumSquaresManyF32Op(ctx: *anyopaque, request: *const ops.TrainingSumSquaresManyRequest) anyerror!f32 {
+    if (request.tensors.len == 0) return 0.0;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const scalar_shape = [_]i32{1};
     const output = try trainingZeroF32Op(ctx, 1, &scalar_shape);
     defer freeTensor(ctx, output);
     const output_tensor = tensorFromCt(output);
-    for (inputs) |input| {
-        const tensor = tensorFromCt(input.tensor);
+    for (request.tensors, request.elem_counts) |input_tensor, elem_count| {
+        const tensor = tensorFromCt(input_tensor);
         try ensureF32(tensor);
-        if (input.elem_count != tensor.elem_count) return error.InvalidShape;
-        try self.kernels.launchTrainingSumSquaresF32(&self.ctx, output_tensor.buffer, tensor.buffer, input.elem_count);
+        if (elem_count != tensor.elem_count) return error.InvalidShape;
+        try self.kernels.launchTrainingSumSquaresF32(&self.ctx, output_tensor.buffer, tensor.buffer, elem_count);
     }
     const host = try toFloat32Op(ctx, output, self.allocator);
     defer self.allocator.free(host);
@@ -28048,8 +28038,6 @@ fn parallelFfnPostResidualOp(
     request: *const ops.ParallelFfnPostResidualRequest,
 ) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (@import("../../util/resident_experts.zig").scheduleOff("parallel_ffn_post_residual"))
-        return null;
     const runtime = if (self.gemma4.a4b_runtime) |*value| value else return null;
     if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or
         request.dim != runtime.config.geometry.hidden_size) return null;
@@ -36425,6 +36413,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .listwiseLossGradient = &resident_structured.listwiseLossGradient,
     .trainingOverwriteF32 = &trainingOverwriteF32Op,
     .trainingZeroF32 = &trainingZeroF32Op,
+    .trainingFreshF32 = &trainingFreshF32Op,
     .trainingAccumulateF32 = &trainingAccumulateF32Op,
     .trainingAdamWManyF32 = &resident_structured.trainingAdamWManyF32,
     .trainingSumSquaresManyF32 = &trainingSumSquaresManyF32Op,

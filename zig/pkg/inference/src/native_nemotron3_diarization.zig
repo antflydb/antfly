@@ -114,6 +114,10 @@ pub const Model = struct {
     /// The log-mel front end as backend operators, when forwards start
     /// from PCM on the device (`deviceFrontend`).
     frontend: ?log_mel_graph.Frontend = null,
+    /// The encoder's checkpoint-only state for steps on `compute`, and for
+    /// steps through the plan (`session.forward`).
+    caches: arch.EncoderCaches,
+    planned_caches: arch.EncoderCaches,
 
     /// Load `model.safetensors`, or else the directory's GGUF export.
     pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, backend: Backend) !Model {
@@ -204,6 +208,8 @@ pub const Model = struct {
             .silence = silence,
             .weight_bytes = opened.weight_bytes,
             .session = plan_mod.Session.init(allocator, opened.compute, planEnabled(), arena),
+            .caches = arch.EncoderCaches.init(allocator),
+            .planned_caches = arch.EncoderCaches.init(allocator),
             .backend_allocator = backend_allocator,
             .arena = arena,
         };
@@ -295,6 +301,8 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        if (self.session.active() != null) self.planned_caches.deinit(&self.session.forward, self.allocator);
+        self.caches.deinit(&self.compute, self.allocator);
         self.session.deinit();
         if (self.frontend) |*frontend| frontend.deinit(&self.compute);
         self.allocator.free(self.silence);
@@ -395,14 +403,32 @@ pub const Model = struct {
         }
     };
 
+    /// Fill the planned step's encoder caches for up to `rows` frames before its
+    /// forward is recorded, so the recording and its replays make the same
+    /// backend calls.
+    fn warmStep(self: *Model, allocator: std.mem.Allocator, rows: usize) !void {
+        if (self.session.active() == null) return;
+        // The caches belong to the plan: a forward running through it
+        // leaves warming to the next caller.
+        if (!self.session.lock.tryLock()) return;
+        defer self.session.lock.unlock();
+        // Warm for the longest step at once: steps grow as the speaker cache
+        // fills, and a cache that grew would change the calls of plans
+        // already recorded for shorter steps.
+        try arch.warmEncoderCaches(&self.session.forward, allocator, self.config, @max(rows, self.config.maxStepRows()), &self.planned_caches);
+    }
+
     /// Speaker logits for one step of `rows` embedded frames.
     pub fn stepLogits(self: *Model, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) ![]f32 {
         const Step = struct {
             pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
-                return arch.stepLogits(cb, f.allocator, f.model.config, f.input, f.rows);
+                const model = f.model;
+                const caches = if (model.session.planned(cb)) &model.planned_caches else &model.caches;
+                return arch.stepLogits(cb, f.allocator, model.config, f.input, f.rows, caches);
             }
             pub const discard = Forward.discard;
         };
+        try self.warmStep(allocator, rows);
         const start = stageTraceStart();
         defer stageTraceEnd("step", rows, start);
         return self.session.run(plan_mod.key("diarization-step", &.{rows}), Step, Forward{ .model = self, .allocator = allocator, .input = embeds, .rows = rows });
@@ -825,7 +851,7 @@ test "nemotron3 diarization matches the transformers reference" {
     const step_embeds = try readF32File(a, env.reference_dir, "step_embeds.f32");
     defer a.free(step_embeds);
     const rows = step_embeds.len / model.config.hidden_size;
-    const logits = try arch.stepLogits(&model.compute, a, model.config, step_embeds, rows);
+    const logits = try arch.stepLogits(&model.compute, a, model.config, step_embeds, rows, &model.caches);
     defer a.free(logits);
     const ref_logits = try readF32File(a, env.reference_dir, "step_logits.f32");
     defer a.free(ref_logits);
@@ -875,7 +901,7 @@ test "diarization plan execution matches eager calls" {
     const eager_embeds = try arch.embed(&model.compute, a, model.config, features, frames);
     defer a.free(eager_embeds);
     const rows = arch.embedFrames(model.config, frames);
-    const eager_logits = try arch.stepLogits(&model.compute, a, model.config, eager_embeds, rows);
+    const eager_logits = try arch.stepLogits(&model.compute, a, model.config, eager_embeds, rows, &model.caches);
     defer a.free(eager_logits);
 
     for (0..3) |_| {
@@ -904,6 +930,37 @@ test "diarization plan execution matches eager calls" {
     // Sortformer's convolution stem keeps larger tensors live (~5.7x).
     try std.testing.expect(arena.buffer_bytes * 2 < arena.hit_bytes);
     std.debug.print("diarization plan: {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees, live peak {d} B, arena {d} B, total {d} B\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.fused_nodes, plan.stats.early_frees, plan.stats.peak_live_bytes, plan.stats.arena_bytes, plan.stats.total_bytes });
+}
+
+test "diarization plan steps over a cached FastConformer match uncached eager steps" {
+    const model_dir = platform.env.getenv("ANTFLY_SORTFORMER_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    try std.testing.expectEqual(model_config.Encoder.sortformer, model.config.encoder);
+    const plan = model.session.plan orelse return error.TestUnexpectedResult;
+    const d: usize = model.config.hidden_size;
+    // Steps of two lengths: the longer one grows the cached positions, the
+    // shorter one reads the center of them.
+    for ([_]usize{ 48, 96, 48 }) |rows| {
+        const embeds = try a.alloc(f32, rows * d);
+        defer a.free(embeds);
+        for (embeds, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 1013)) * 0.29);
+        const uncached = try arch.stepLogits(&model.compute, a, model.config, embeds, rows, null);
+        defer a.free(uncached);
+        const cached = try arch.stepLogits(&model.compute, a, model.config, embeds, rows, &model.caches);
+        defer a.free(cached);
+        try std.testing.expectEqualSlices(f32, uncached, cached);
+        for (0..2) |_| {
+            const planned = try model.stepLogits(a, embeds, rows);
+            defer a.free(planned);
+            try std.testing.expectEqualSlices(f32, uncached, planned);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    try std.testing.expect(model.planned_caches.convolutions.ready(model.config.num_hidden_layers));
 }
 
 test "diarization plan from raw audio matches the host front end" {
@@ -1224,7 +1281,7 @@ test "sortformer matches the NeMo reference" {
 
     // One step over every embedding, no cache.
     const rows = ref_embeds.len / model.config.hidden_size;
-    const logits = try arch.stepLogits(&model.compute, a, model.config, ref_embeds, rows);
+    const logits = try arch.stepLogits(&model.compute, a, model.config, ref_embeds, rows, &model.caches);
     defer a.free(logits);
     const ref_step = try readF32File(a, reference_dir, "short_step_probs.f32");
     defer a.free(ref_step);

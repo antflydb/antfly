@@ -208,6 +208,15 @@ pub fn entry(comptime op: Op) Entry {
         .addLayerNorm => .{ .behavior = .pure },
         .bf16SourceLinear => .{ .behavior = .pure },
         .wideRowSoftmax => .{ .behavior = .pure },
+        // Optimizer state updates write their tensor operands in place (or
+        // the caller's fresh outputs) and return nothing: ordered writes a
+        // plan defers. The tracer rebinds each written tensor to its new
+        // value. The sum of squares reads back to the host and runs eagerly.
+        .trainingFreshF32 => .{ .trace = "trainingFreshF32Op" },
+        .trainingAccumulateF32 => .{ .behavior = .write, .trace = "trainingAccumulateF32Op" },
+        .trainingAdamWManyF32 => .{ .behavior = .write, .trace = "trainingAdamWManyF32Op" },
+        .trainingAccumulateIntoManyF32 => .{ .behavior = .write, .trace = "trainingAccumulateIntoManyF32Op" },
+        .trainingAdamWIntoManyF32 => .{ .behavior = .write, .trace = "trainingAdamWIntoManyF32Op" },
         else => .{},
     };
 }

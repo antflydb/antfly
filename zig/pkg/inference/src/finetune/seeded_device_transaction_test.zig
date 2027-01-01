@@ -172,12 +172,14 @@ const Fake = struct {
         self.downloads += inputs.len * 12;
         return .{ .sum_squares = squared, .norm = @sqrt(squared), .finite = finite, .tensor_count = inputs.len, .partial_bytes = partials, .download_bytes = inputs.len * 12 };
     }
-    fn adam(raw: *anyopaque, inputs: []const ops.TrainingAdamWBatchInput, options: ops.TrainingAdamWBatchOptions) anyerror!void {
+    fn adam(raw: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
         const self = from(raw);
+        const options = request.options;
         try self.tick();
         self.adam_calls += 1;
-        self.largest_batch = @max(self.largest_batch, inputs.len);
-        for (inputs) |value| {
+        self.largest_batch = @max(self.largest_batch, request.len());
+        for (0..request.len()) |index| {
+            const value = request.item(index);
             const weight = try self.get(value.weight);
             const gradient = try self.get(value.grad);
             const m = try self.get(value.m);

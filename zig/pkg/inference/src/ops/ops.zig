@@ -762,7 +762,8 @@ pub const SpatialPoolParams = struct {
 
 /// Backend-neutral inputs for a device-resident AdamW update.  Bias
 /// correction belongs to each parameter because conditional optimizer
-/// families can advance at different rates.
+/// families can advance at different rates. Callers describe one parameter
+/// with this and pass the batch as a `TrainingAdamWManyRequest`.
 pub const TrainingAdamWBatchInput = struct {
     weight: CT,
     grad: CT,
@@ -774,17 +775,159 @@ pub const TrainingAdamWBatchInput = struct {
     adam_step: u32 = 0,
 };
 
-/// Out-of-place accumulation: output = (previous + grad / divisor) *
-/// renormalize. A null previous or grad omits that term.
-pub const TrainingAccumulateIntoInput = struct {
-    previous: ?CT,
-    grad: ?CT,
-    shape: []const i32,
-    elem_count: usize,
+/// One in-place AdamW batch: parameter i is `weights[i]`, `grads[i]`,
+/// `m[i]`, `v[i]` with `elem_counts[i]` elements. Every slice has the same
+/// length; an empty `adam_steps` means step 0 for all (only the PyTorch
+/// profile reads it). Weight and moments are updated in place, so the entry
+/// is an ordered write and a plan can defer it.
+pub const TrainingAdamWManyRequest = struct {
+    weights: []const CT,
+    grads: []const CT,
+    m: []const CT,
+    v: []const CT,
+    elem_counts: []const usize,
+    bias_correction1: []const f32,
+    bias_correction2: []const f32,
+    adam_steps: []const u32 = &.{},
+    options: TrainingAdamWBatchOptions,
+
+    pub fn len(self: *const TrainingAdamWManyRequest) usize {
+        return self.weights.len;
+    }
+
+    pub fn validate(self: *const TrainingAdamWManyRequest) !void {
+        const n = self.weights.len;
+        if (self.grads.len != n or self.m.len != n or self.v.len != n or self.elem_counts.len != n or
+            self.bias_correction1.len != n or self.bias_correction2.len != n or
+            (self.adam_steps.len != 0 and self.adam_steps.len != n)) return error.InvalidTrainingGradient;
+    }
+
+    pub fn item(self: *const TrainingAdamWManyRequest, i: usize) TrainingAdamWBatchInput {
+        return .{
+            .weight = self.weights[i],
+            .grad = self.grads[i],
+            .m = self.m[i],
+            .v = self.v[i],
+            .elem_count = self.elem_counts[i],
+            .bias_correction1 = self.bias_correction1[i],
+            .bias_correction2 = self.bias_correction2[i],
+            .adam_step = if (self.adam_steps.len == 0) 0 else self.adam_steps[i],
+        };
+    }
 };
 
-/// New weight and moment buffers produced by an out-of-place AdamW update.
-pub const TrainingAdamWOutputs = struct { weight: CT, m: CT, v: CT };
+/// Column storage for building a `TrainingAdamWManyRequest` from
+/// `TrainingAdamWBatchInput` rows. `request` borrows these columns.
+pub const TrainingAdamWColumns = struct {
+    allocator: std.mem.Allocator,
+    tensors: []CT,
+    elem_counts: []usize,
+    corrections: []f32,
+    adam_steps: []u32,
+
+    pub fn init(allocator: std.mem.Allocator, inputs: []const TrainingAdamWBatchInput) !TrainingAdamWColumns {
+        const n = inputs.len;
+        const tensors = try allocator.alloc(CT, 4 * n);
+        errdefer allocator.free(tensors);
+        const elem_counts = try allocator.alloc(usize, n);
+        errdefer allocator.free(elem_counts);
+        const corrections = try allocator.alloc(f32, 2 * n);
+        errdefer allocator.free(corrections);
+        const adam_steps = try allocator.alloc(u32, n);
+        for (inputs, 0..) |input, i| {
+            tensors[i] = input.weight;
+            tensors[n + i] = input.grad;
+            tensors[2 * n + i] = input.m;
+            tensors[3 * n + i] = input.v;
+            elem_counts[i] = input.elem_count;
+            corrections[i] = input.bias_correction1;
+            corrections[n + i] = input.bias_correction2;
+            adam_steps[i] = input.adam_step;
+        }
+        return .{ .allocator = allocator, .tensors = tensors, .elem_counts = elem_counts, .corrections = corrections, .adam_steps = adam_steps };
+    }
+
+    pub fn deinit(self: *TrainingAdamWColumns) void {
+        self.allocator.free(self.tensors);
+        self.allocator.free(self.elem_counts);
+        self.allocator.free(self.corrections);
+        self.allocator.free(self.adam_steps);
+        self.* = undefined;
+    }
+
+    pub fn request(self: *const TrainingAdamWColumns, options: TrainingAdamWBatchOptions) TrainingAdamWManyRequest {
+        const n = self.elem_counts.len;
+        return .{
+            .weights = self.tensors[0..n],
+            .grads = self.tensors[n .. 2 * n],
+            .m = self.tensors[2 * n .. 3 * n],
+            .v = self.tensors[3 * n .. 4 * n],
+            .elem_counts = self.elem_counts,
+            .bias_correction1 = self.corrections[0..n],
+            .bias_correction2 = self.corrections[n .. 2 * n],
+            .adam_steps = self.adam_steps,
+            .options = options,
+        };
+    }
+};
+
+/// Out-of-place accumulation into caller-allocated outputs:
+/// `outputs[i] = (previous[i] + grads[i] / divisor) * renormalize`, a null
+/// previous or grad omitting that term. The outputs are fresh, mutable f32
+/// tensors of `elem_counts[i]` elements (`trainingFreshF32`), written in
+/// order, so the entry is a write a plan can defer.
+pub const TrainingAccumulateIntoManyRequest = struct {
+    previous: []const ?CT,
+    grads: []const ?CT,
+    outputs: []const CT,
+    elem_counts: []const usize,
+    divisor: f32,
+    renormalize: f32,
+
+    pub fn validate(self: *const TrainingAccumulateIntoManyRequest) !void {
+        const n = self.outputs.len;
+        if (self.previous.len != n or self.grads.len != n or self.elem_counts.len != n) return error.InvalidTrainingGradient;
+    }
+};
+
+/// AdamW that reads `weights`/`m`/`v` and writes caller-allocated
+/// `weight_out`/`m_out`/`v_out` (fresh, mutable, `trainingFreshF32`). Each
+/// gradient is cleared, and `flag` (an f32 scalar the caller zeroed) is set
+/// to 1 if any output is not finite. `options.pytorch_fused` must be null.
+/// The fields mirror `TrainingAdamWManyRequest` (a request's fields must be
+/// tensors, plain values or plain slices for a plan to copy it).
+pub const TrainingAdamWIntoManyRequest = struct {
+    weights: []const CT,
+    grads: []const CT,
+    m: []const CT,
+    v: []const CT,
+    elem_counts: []const usize,
+    bias_correction1: []const f32,
+    bias_correction2: []const f32,
+    options: TrainingAdamWBatchOptions,
+    weight_out: []const CT,
+    m_out: []const CT,
+    v_out: []const CT,
+    flag: CT,
+
+    pub fn validate(self: *const TrainingAdamWIntoManyRequest) !void {
+        const n = self.weights.len;
+        if (self.grads.len != n or self.m.len != n or self.v.len != n or self.elem_counts.len != n or
+            self.bias_correction1.len != n or self.bias_correction2.len != n or
+            self.weight_out.len != n or self.m_out.len != n or self.v_out.len != n) return error.InvalidTrainingGradient;
+    }
+};
+
+/// Sum of squares over `tensors[i]`'s first `elem_counts[i]` elements,
+/// read back to the host.
+pub const TrainingSumSquaresManyRequest = struct {
+    tensors: []const CT,
+    elem_counts: []const usize,
+
+    pub fn validate(self: *const TrainingSumSquaresManyRequest) !void {
+        if (self.elem_counts.len != self.tensors.len) return error.InvalidTrainingGradient;
+    }
+};
 
 pub const TrainingAdamWBatchOptions = struct {
     lr: f32,
@@ -5357,15 +5500,19 @@ pub const ComputeBackend = struct {
         // state without knowing which accelerator owns them.
         trainingOverwriteF32: ?*const fn (ctx: *anyopaque, tensor: CT, data: []const f32, shape: []const i32) anyerror!void = null,
         trainingZeroF32: ?*const fn (ctx: *anyopaque, elem_count: usize, shape: []const i32) anyerror!CT = null,
+        /// A fresh, mutable f32 tensor with unspecified contents, the
+        /// destination of the out-of-place training entries below.
+        trainingFreshF32: ?*const fn (ctx: *anyopaque, shape: []const i32) anyerror!CT = null,
+        /// `accum = first ? grad * scale : accum + grad * scale`, in place.
         trainingAccumulateF32: ?*const fn (ctx: *anyopaque, accum: CT, grad: CT, elem_count: usize, scale: f32, first: bool) anyerror!void = null,
-        trainingAdamWManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAdamWBatchInput, opts: TrainingAdamWBatchOptions) anyerror!void = null,
-        /// Allocates one fresh output per input. On error no output is returned.
-        trainingAccumulateIntoManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAccumulateIntoInput, divisor: f32, renormalize: f32, outputs: []CT) anyerror!void = null,
-        /// AdamW that only reads weight/m/v, writing fresh outputs (grad is
-        /// still cleared) and setting `flag` (an f32 scalar the caller zeroed)
-        /// to 1 if any output is not finite. On error no output is returned.
-        trainingAdamWIntoManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAdamWBatchInput, shapes: []const []const i32, opts: TrainingAdamWBatchOptions, outputs: []TrainingAdamWOutputs, flag: CT) anyerror!void = null,
-        trainingSumSquaresManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingSumSquaresInput) anyerror!f32 = null,
+        /// In-place AdamW over a batch of parameters.
+        trainingAdamWManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWManyRequest) anyerror!void = null,
+        /// Writes the caller's fresh outputs; see the request.
+        trainingAccumulateIntoManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAccumulateIntoManyRequest) anyerror!void = null,
+        /// AdamW that only reads weight/m/v, writing the caller's fresh
+        /// outputs; see the request.
+        trainingAdamWIntoManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWIntoManyRequest) anyerror!void = null,
+        trainingSumSquaresManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingSumSquaresManyRequest) anyerror!f32 = null,
         synchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
         /// Return the argmax token id from the last row of a [rows, dim] tensor.
@@ -8326,29 +8473,58 @@ pub const ComputeBackend = struct {
         return op(self.ptr, accum, grad, elem_count, scale, first);
     }
 
-    pub fn trainingAccumulateIntoManyF32(self: *const ComputeBackend, inputs: []const TrainingAccumulateIntoInput, divisor: f32, renormalize: f32, outputs: []CT) !void {
+    pub fn trainingFreshF32(self: *const ComputeBackend, shape: []const i32) !CT {
+        const op = self.vtable.trainingFreshF32 orelse return error.DeviceTrainingUnavailable;
+        return op(self.ptr, shape);
+    }
+
+    pub fn trainingAccumulateIntoManyF32(self: *const ComputeBackend, request: *const TrainingAccumulateIntoManyRequest) !void {
         const op = self.vtable.trainingAccumulateIntoManyF32 orelse return error.DeviceTrainingUnavailable;
-        if (outputs.len != inputs.len) return error.InvalidTrainingGradient;
+        try request.validate();
         try self.checkExecutionControl();
-        return op(self.ptr, inputs, divisor, renormalize, outputs);
+        return op(self.ptr, request);
     }
 
-    pub fn trainingAdamWIntoManyF32(self: *const ComputeBackend, inputs: []const TrainingAdamWBatchInput, shapes: []const []const i32, opts: TrainingAdamWBatchOptions, outputs: []TrainingAdamWOutputs, flag: CT) !void {
+    pub fn trainingAdamWIntoManyF32(self: *const ComputeBackend, request: *const TrainingAdamWIntoManyRequest) !void {
         const op = self.vtable.trainingAdamWIntoManyF32 orelse return error.DeviceTrainingUnavailable;
-        if (outputs.len != inputs.len or shapes.len != inputs.len) return error.InvalidTrainingGradient;
+        try request.validate();
+        if (request.options.pytorch_fused != null) return error.DeviceTrainingUnavailable;
         try self.checkExecutionControl();
-        return op(self.ptr, inputs, shapes, opts, outputs, flag);
+        return op(self.ptr, request);
     }
 
-    pub fn trainingAdamWManyF32(self: *const ComputeBackend, inputs: []const TrainingAdamWBatchInput, opts: TrainingAdamWBatchOptions) !void {
-        if (opts.pytorch_fused != null and self.kind() != .cuda) return error.DeviceTrainingUnavailable;
+    pub fn trainingAdamWManyF32(self: *const ComputeBackend, request: *const TrainingAdamWManyRequest) !void {
+        if (request.options.pytorch_fused != null and self.kind() != .cuda) return error.DeviceTrainingUnavailable;
         const op = self.vtable.trainingAdamWManyF32 orelse return error.DeviceTrainingUnavailable;
-        return op(self.ptr, inputs, opts);
+        try request.validate();
+        return op(self.ptr, request);
     }
 
-    pub fn trainingSumSquaresManyF32(self: *const ComputeBackend, inputs: []const TrainingSumSquaresInput) !f32 {
+    /// `trainingAdamWManyF32` over parameter rows.
+    pub fn trainingAdamWManyInputsF32(self: *const ComputeBackend, allocator: std.mem.Allocator, inputs: []const TrainingAdamWBatchInput, options: TrainingAdamWBatchOptions) !void {
+        var columns = try TrainingAdamWColumns.init(allocator, inputs);
+        defer columns.deinit();
+        const request = columns.request(options);
+        return self.trainingAdamWManyF32(&request);
+    }
+
+    pub fn trainingSumSquaresManyF32(self: *const ComputeBackend, request: *const TrainingSumSquaresManyRequest) !f32 {
         const op = self.vtable.trainingSumSquaresManyF32 orelse return error.DeviceTrainingUnavailable;
-        return op(self.ptr, inputs);
+        try request.validate();
+        return op(self.ptr, request);
+    }
+
+    /// `trainingSumSquaresManyF32` over `NormInput` rows.
+    pub fn trainingSumSquaresInputsF32(self: *const ComputeBackend, allocator: std.mem.Allocator, inputs: []const TrainingSumSquaresInput) !f32 {
+        const tensors = try allocator.alloc(CT, inputs.len);
+        defer allocator.free(tensors);
+        const counts = try allocator.alloc(usize, inputs.len);
+        defer allocator.free(counts);
+        for (inputs, tensors, counts) |input, *tensor, *count| {
+            tensor.* = input.tensor;
+            count.* = input.elem_count;
+        }
+        return self.trainingSumSquaresManyF32(&.{ .tensors = tensors, .elem_counts = counts });
     }
 
     pub fn synchronize(self: *const ComputeBackend) !void {

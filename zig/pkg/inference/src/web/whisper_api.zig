@@ -159,20 +159,15 @@ pub fn decode(
     if (out.len < count) return error.OutputBufferTooSmall;
 
     var cb = model.compute.computeBackend();
-    const enc_ct = try cb.fromFloat32(enc_hidden);
+    const shape = [3]i32{
+        std.math.cast(i32, batch) orelse return error.InvalidInputShape,
+        std.math.cast(i32, enc_seq) orelse return error.InvalidInputShape,
+        std.math.cast(i32, config.d_model) orelse return error.InvalidInputShape,
+    };
+    const enc_ct = try cb.fromFloat32Shape(enc_hidden, &shape);
     defer cb.free(enc_ct);
 
-    const result = try whisper_arch.decoderForward(
-        &cb,
-        allocator,
-        config,
-        decoder_ids,
-        enc_ct,
-        enc_mask,
-        batch,
-        dec_seq,
-        enc_seq,
-    );
+    const result = (try whisper_arch.plannedDecoderLogits(&cb, try model.whisperPlans(), allocator, config, decoder_ids, enc_ct, enc_mask, batch, dec_seq, enc_seq)) orelse return error.PlanUnsupportedOp;
     defer allocator.free(result);
 
     if (result.len != count) return error.InvalidOutputShape;
@@ -182,7 +177,9 @@ pub fn decode(
 
 // The raw encode/decode ABI above remains available to tensor consumers.
 // Transcription owns one cache per request instead of round-tripping encoder
-// state and recomputing the full decoder prefix on every generated token.
+// state and recomputing the full decoder prefix on every generated token; its
+// steps run through a decoder plan checked out of the model's plan cache for
+// the request, as the server's transcription decoders do.
 pub fn createRequest(
     allocator: std.mem.Allocator,
     runtime: *web_runtime.Runtime,
@@ -204,10 +201,15 @@ pub fn createRequest(
     var cb = model.compute.computeBackend();
     const encoded = try encodeTensor(&cb, allocator, model, config, mel_features, 1, time_steps);
     defer cb.free(encoded);
-    const cache = try whisper_arch.DecodeCache.init(&cb, allocator, config, encoded, enc_seq);
+    var cache = try whisper_arch.DecodeCache.init(&cb, allocator, config, encoded, enc_seq);
+    errdefer cache.deinit(&cb);
+    // Steps run only through the plan, which needs preallocated cache rows.
+    if (!cache.preallocated()) return error.PlanUnsupportedOp;
+    const plans = try model.whisperPlans();
+    const plan = try plans.checkout(whisper_arch.decoderPlanKey(), cb, whisper_arch.decoderPlanOptions(&cb));
     const id = runtime.next_whisper_request;
     runtime.next_whisper_request +%= 1;
-    model.whisper_request = .{ .id = id, .cache = cache };
+    model.whisper_request = .{ .id = id, .cache = cache, .plan = plan };
     return id;
 }
 
@@ -231,11 +233,18 @@ pub fn stepRequest(
     }
 
     const cb = model.compute.computeBackend();
-    const result = whisper_arch.decoderStepCachedLogits(&cb, allocator, config, decoder_ids, &request.cache) catch |err| {
+    const step = whisper_arch.plannedStepCached(request.plan, &cb, allocator, config, decoder_ids, &request.cache, .logits, null) catch |err| {
         // A failed numerical step may have written some layers. It cannot
         // safely resume, even when the committed position has not advanced.
         freeRequest(model, request_id);
         return err;
+    };
+    const result = switch (step) {
+        .logits => |row| row,
+        else => {
+            freeRequest(model, request_id);
+            return error.InvalidOutputShape;
+        },
     };
     defer allocator.free(result);
     if (result.len != config.vocab_size) {
@@ -247,12 +256,8 @@ pub fn stepRequest(
 }
 
 pub fn freeRequest(model: *web_runtime.Model, request_id: u32) void {
-    if (model.whisper_request) |*request| {
-        if (request.id != request_id) return;
-        const cb = model.compute.computeBackend();
-        request.cache.deinit(&cb);
-        model.whisper_request = null;
-    }
+    const request = model.whisper_request orelse return;
+    if (request.id == request_id) model.freeWhisperRequest();
 }
 
 /// The encoder through the model's plans (`whisper_arch.plannedEncoder`),

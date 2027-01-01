@@ -30,7 +30,7 @@ const MetalCompute = metal_compute_mod.MetalCompute;
 const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
 const ParameterIdentity = metal_compute_mod.ParameterIdentity;
-const a4bConfigAllowsPreparedResidentMoe = metal_compute_mod.a4bConfigAllowsPreparedResidentMoe;
+const a4bConfigAllowsPreparedMoe = metal_compute_mod.a4bConfigAllowsPreparedMoe;
 const getenvBool = metal_compute_mod.getenvBool;
 const sameMetalRuntime = metal_compute_mod.sameMetalRuntime;
 const ActiveLayerDeviceResult = MetalCompute.ActiveLayerDeviceResult;
@@ -321,12 +321,9 @@ pub fn prepareA4bMoeLayer(
 ) !bool {
     if (cb.kind() != .metal) return false;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!metal_compute_mod.residentExpertsFeatureEnabled(
-        self,
-        "prepared_decode",
-    )) return false;
+    if (!self.routedExpertsSharedFfn()) return false;
     const config = self.data.a4b_inference orelse return false;
-    if (!a4bConfigAllowsPreparedResidentMoe(config)) return false;
+    if (!a4bConfigAllowsPreparedMoe(config)) return false;
     if (request.layer_index >= self.a4b_prepared_moe_layers.len or
         request.layer_index >= config.geometry.moe_layer_count or
         request.hidden_size != config.geometry.hidden_size or
@@ -982,7 +979,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         a4b_ffn_scope_active = true;
         if (!self.a4b_ffn_interleave_reported) {
             std.debug.print(
-                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A off=ANTFLY_A4B_SCHEDULE_OFF:ffn_interleave\n",
+                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A\n",
                 .{},
             );
             self.a4b_ffn_interleave_reported = true;

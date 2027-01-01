@@ -20,15 +20,24 @@ const mps = @import("diffusion_gemma_mps_reference.zig");
 
 /// Scoped by its callers around planning, admission, model load and each
 /// request: the CLI for one generation, the serving session for its load and
-/// every request it runs. Explicit `ANTFLY_DIFFUSIONGEMMA_CUDA_*` switches
-/// override it.
+/// every request it runs.
 threadlocal var resident_text: bool = false;
 
 /// The resident BF16 text path (device expert banks, compact projections,
-/// device sampling and the grouped expert kernels) was qualified on SM 12.1
-/// for the 30-layer, top-8 checkpoint with canonical BF16 weights.
-pub fn residentTextQualified(store: @import("../models/tensor_store.zig").TensorStore, layers: usize, experts_per_token: usize, compute_major: i32, compute_minor: i32) bool {
-    return compute_major == 12 and compute_minor == 1 and layers == 30 and experts_per_token == 8 and canSelectResidentText(store);
+/// device sampling and the grouped expert kernels) serves a checkpoint with
+/// canonical BF16 weights on a device whose BF16 kernels load: the grouped
+/// expert and BF16 tile images (BF16 WMMA) accept its compute capability.
+/// Callers that hold a context also require the BF16 source arithmetic
+/// (`prepareBf16SourceOperations`) before they select it.
+pub fn residentTextQualified(store: @import("../models/tensor_store.zig").TensorStore, compute_major: i32, compute_minor: i32) bool {
+    return bf16KernelsSupported(compute_major, compute_minor) and canSelectResidentText(store);
+}
+
+fn bf16KernelsSupported(compute_major: i32, compute_minor: i32) bool {
+    if (comptime !@import("build_options").enable_cuda) return false;
+    const info: @import("../ops/cuda/context.zig").DeviceInfo = .{ .compute_major = compute_major, .compute_minor = compute_minor };
+    return @import("../ops/cuda/grouped_bf16_matmul.zig").supportsDevice(&info) and
+        @import("../ops/cuda/dense_bf16_tiles.zig").supportsDevice(&info);
 }
 
 pub fn setResidentText(enabled: bool) bool {
@@ -37,15 +46,12 @@ pub fn setResidentText(enabled: bool) bool {
     return previous;
 }
 
-pub fn residentOption(comptime name: [:0]const u8) bool {
-    return @import("antfly_platform").env.getenvBoolDefault(name, resident_text);
+/// Whether the scope runs the resident BF16 text path.
+pub fn residentText() bool {
+    return resident_text;
 }
 
 pub fn canSelectResidentText(store: @import("../models/tensor_store.zig").TensorStore) bool {
-    const env = @import("antfly_platform").env;
-    inline for (.{ "REFERENCE", "CACHE_LINEAR_WORKSPACE", "FULL_CONDITIONING", "COMPACT_PROJECTIONS" }) |setting| {
-        if (env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_" ++ setting) != null) return false;
-    }
     return hasCanonicalBf16Weights(store);
 }
 
@@ -55,28 +61,21 @@ pub fn hasCanonicalBf16Weights(store: @import("../models/tensor_store.zig").Tens
     var embedding = false;
     for (file.tensors) |tensor| {
         if (@import("std").mem.endsWith(u8, tensor.name, "_exps.weight")) {
-            if (tensor.tensor_type != .known or tensor.tensor_type.known != .BF16 or tensor.dimensions.len != 3 or tensor.dimensions[2] != 128) return false;
+            if (tensor.tensor_type != .known or tensor.tensor_type.known != .BF16 or tensor.dimensions.len != 3) return false;
             banks += 1;
         } else if (@import("std").mem.eql(u8, tensor.name, "token_embd.weight")) {
-            embedding = tensor.tensor_type == .known and tensor.tensor_type.known == .BF16 and @import("std").mem.eql(u64, tensor.dimensions, &.{ 2816, 262144 });
+            embedding = tensor.tensor_type == .known and tensor.tensor_type.known == .BF16 and tensor.dimensions.len == 2;
         }
     }
-    return banks == 60 and embedding;
+    return banks != 0 and embedding;
 }
 
 pub fn cudaEnabled() bool {
-    return @import("build_options").enable_cuda and residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE");
+    return @import("build_options").enable_cuda and resident_text;
 }
 
 pub fn cacheCudaLinearWorkspace() bool {
-    return residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE");
-}
-
-/// The vision tower's source linears take their packed operands and vendor
-/// workspace from the temporary cache, as the shared-input projections
-/// already did. Same arithmetic; `=0` allocates them per call again.
-pub fn cacheCudaVisionLinearWorkspace() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", true);
+    return resident_text;
 }
 
 pub fn cudaActive(cb: *const ops.ComputeBackend) bool {
