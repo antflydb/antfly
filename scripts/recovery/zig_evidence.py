@@ -24,7 +24,13 @@ import sys
 from pathlib import Path
 
 _HEADER = re.compile(r"^(?P<index>[1-9][0-9]*)/(?P<total>[1-9][0-9]*) ")
-_SUMMARY = re.compile(r"Build Summary: ([1-9][0-9]*)/([1-9][0-9]*) steps succeeded")
+# Zig also reports the aggregate for tests counted by Maker. Custom runners
+# emit their own records, so this total need not include every named test.
+_SUMMARY = re.compile(
+    r"Build Summary: (?P<ok>[1-9][0-9]*)/(?P<steps>[1-9][0-9]*) steps succeeded"
+    r"(?:; (?P<passed>0|[1-9][0-9]{0,19})/(?P<tests>[1-9][0-9]{0,19}) tests passed"
+    r"(?: \((?P<skipped>[1-9][0-9]{0,19}) skipped\))?)?"
+)
 _COUNTS = re.compile(
     r"(?P<passed>[0-9]+) passed; (?P<skipped>[0-9]+) skipped; "
     r"(?P<failed>[0-9]+) failed; (?P<leaked>[0-9]+) leaked\."
@@ -59,7 +65,16 @@ def require_passes(lines, names, *, observe=None, exact_suite=()):
         # with stderr. Use the actual outcomes and the enclosing build.
         if line.startswith("Build Summary:"):
             summary = _SUMMARY.fullmatch(line)
-            if not summary or summary[1] != summary[2] or current is not None:
+            if (
+                not summary
+                or summary["ok"] != summary["steps"]
+                or current is not None
+                or (
+                    summary["tests"] is not None
+                    and int(summary["passed"]) + int(summary["skipped"] or 0)
+                    != int(summary["tests"])
+                )
+            ):
                 raise ValueError("unsuccessful encryption component build")
             if started:
                 raise ValueError("missing engine evidence for complete Zig suite")
@@ -91,6 +106,16 @@ def require_passes(lines, names, *, observe=None, exact_suite=()):
             module, test, name = ("." + prefix).partition(".test.")
             if not marker or not test or " " in module:
                 name = None
+            elif name.startswith("test."):
+                # A module named test.zig ends in .test.test.<declaration>.
+                # Resolve only this adjacent marker. A later ".test." inside
+                # a real declaration cannot turn a suffix into another result.
+                nested = name.removeprefix("test.")
+                if nested in expected:
+                    if name in expected:
+                        raise ValueError(f"ambiguous Zig test name {name}")
+                    module += ".test"
+                    name = nested
             if started or name in suite:
                 if completed or name in started:
                     raise ValueError("duplicate engine evidence for Zig suite")

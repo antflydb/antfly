@@ -242,7 +242,18 @@ test "SQL relation lifetime initial child requires exact hidden reservation thro
         .binding = image,
         .creation_scope = scope,
     }, root);
+    const enrollment = @import("../../store_root_enrollment.zig");
+    const fixture = @import("../../consensus_proof_fixture.zig");
+    var pq = try fixture.signer(root);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const public = try pq.verifier();
+    const signature = try job.native_initialized.?.signHybrid(root, &pq);
     try reserved.requireBinding(1, job.native_initialized.?);
+    var enrolled = job.native_initialized.?.identity;
+    enrolled.pq_key_id = pq.key_id;
+    try reader.put(try enrollment.key(&key, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(a, enrolled, .{}));
+    try reader.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+    try reader.put(try attestation.floorKey(&key, 1, enrolled.store_id), &.{2});
     {
         const cold: records.RelationPersistence.UnpublishedImageInspection = .{
             .root_present = true,
@@ -289,6 +300,9 @@ test "SQL relation lifetime initial child requires exact hidden reservation thro
     try reader.put(try fk.initialKey(&key, 1, table), try std.json.Stringify.valueAlloc(a, job, .{}));
     try std.testing.expectError(error.InvalidSqlRelationPersistence, directory.initialIndexRecords(a, &reader, 1, table));
     try directory.stageInitial(&reader, 1, job);
+    // Directory addresses alone cannot establish who initialized the image.
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, directory.initialIndexRecords(a, &reader, 1, table));
+    try reader.put(try job.native_initialized.?.proofKey(&key), &signature);
     try std.testing.expectEqual(@as(usize, 2), try directory.initialIndexRecords(a, &reader, 1, table));
     var installed = image;
     installed.schema_version = 1;

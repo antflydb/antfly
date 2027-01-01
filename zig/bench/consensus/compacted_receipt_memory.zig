@@ -13,8 +13,9 @@ fn fingerprint(bytes: []const u8) !?Log.RequestFingerprint {
 }
 
 pub fn main(init: std.process.Init) !void {
-    try measure(init.gpa, true);
-    try measure(init.gpa, false);
+    try measure(init.gpa, .fingerprinted);
+    try measure(init.gpa, .exact_only);
+    try measure(init.gpa, .slot_bound);
     try measureWindowed(init.gpa);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and std.mem.eql(u8, args[1], "--churn")) return measureExpiry(init.gpa);
@@ -58,7 +59,9 @@ fn measureWindowed(a: std.mem.Allocator) !void {
     std.debug.print("mode=live_windowed receipts={d} retained_voter_bytes={d} retry_wal_reads={d}\n", .{ count, retained_bytes, reads });
 }
 
-fn measure(a: std.mem.Allocator, record_fingerprints: bool) !void {
+const Mode = enum { fingerprinted, exact_only, slot_bound };
+
+fn measure(a: std.mem.Allocator, comptime mode: Mode) !void {
     const count = 65_536;
     const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
     const identities = try a.alloc(struct { value: u256, fingerprint: Log.RequestFingerprint }, count);
@@ -73,13 +76,15 @@ fn measure(a: std.mem.Allocator, record_fingerprints: bool) !void {
         for (identities, 1..) |*identity, index| {
             var command: [8]u8 = undefined;
             std.mem.writeInt(u64, &command, index, .little);
-            identity.* = .{ .value = Log.digest(index, &command), .fingerprint = (try fingerprint(&command)).? };
-            try source.catchUp(2, try source.slot(index), identity.value, index, &command);
+            const request = if (mode == .slot_bound) Log.slotBoundRequest(index, index) else index;
+            const value = if (mode == .slot_bound) Log.slotBoundDigest(request, &command) else Log.digest(request, &command);
+            identity.* = .{ .value = value, .fingerprint = (try fingerprint(&command)).? };
+            try source.catchUp(2, try source.slot(index), value, request, &command);
         }
         const checkpoint: Log.Compaction = .{
             .snapshot = .{ .index = count, .hash = try source.prefixHash(count) },
             .key = @splat(18),
-            .fingerprint = if (record_fingerprints) fingerprint else null,
+            .fingerprint = if (mode == .fingerprinted) fingerprint else null,
         };
         break :blk .{ checkpoint, try source.writeCompactedVoter(a, &compacted, checkpoint) };
     };
@@ -90,9 +95,27 @@ fn measure(a: std.mem.Allocator, record_fingerprints: bool) !void {
     defer voter.deinit();
     try voter.confirmCompactedApplication(checkpoint.snapshot);
     const retained_bytes = meter.allocated_bytes - meter.freed_bytes;
+    const indexed = voter.indexedRequestCount();
+    if (indexed != @as(usize, if (mode == .slot_bound) 0 else count)) return error.RequestIndexMismatch;
+    var frame_bytes: usize = 0;
+    for (compacted.rows.items) |frame| frame_bytes += frame.len;
     const before = compacted.reads;
     // The voter keeps the boundary payload. Measure the archived prefix.
     for (identities[0 .. count - 1], 1..) |identity, index| {
+        if (mode == .slot_bound) {
+            const request = Log.slotBoundRequest(index, index);
+            if (try voter.committedRequest(request) != null) return error.UnexpectedRequestReceipt;
+            if (!try voter.matchesCommittedSlotBound(index, identity.value)) return error.ReceiptMismatch;
+            var command: [8]u8 = undefined;
+            std.mem.writeInt(u64, &command, index, .little);
+            const position = (try voter.executedCommand(index, &command)) orelse return error.MissingDecision;
+            if (position.value != identity.value) return error.ReceiptMismatch;
+            if (try voter.matchesCommittedSlotBound(index, Log.slotBoundDigest(Log.slotBoundRequest(index, index + 1), &command)))
+                return error.WrongNonceAccepted;
+            command[0] ^= 1;
+            if (try voter.executedCommand(index, &command) != null) return error.WrongCommandAccepted;
+            continue;
+        }
         if ((try voter.receipt(index, identity.value)) != index) return error.ReceiptMismatch;
         if (try voter.committedRequest(@as(u128, 1) << 64 | index) != null) return error.UnexpectedRequestReceipt;
         if (voter.receipt(index, identity.value ^ 1)) |_| {
@@ -100,15 +123,16 @@ fn measure(a: std.mem.Allocator, record_fingerprints: bool) !void {
         } else |err| {
             if (err != error.RequestConflict) return err;
         }
-        if (record_fingerprints) {
+        if (mode == .fingerprinted) {
             const recovered = (try voter.requestFingerprint(measured, identity.value, fingerprint)) orelse return error.MissingFingerprint;
             if (!std.mem.eql(u8, &recovered, &identity.fingerprint)) return error.FingerprintMismatch;
         }
     }
     const reads = compacted.reads - before;
     if (reads != 0) return error.ArchivedRetryReadWal;
-    const mode = if (record_fingerprints) "fingerprinted" else "exact_only";
-    std.debug.print("mode={s} compacted_receipts={d} retained_voter_bytes={d} retry_wal_reads={d}\n", .{ mode, count - 1, retained_bytes, reads });
+    std.debug.print("mode={s} compacted_receipts={d} retained_voter_bytes={d} retry_wal_reads={d} indexed_requests={d} wal_frame_bytes={d}\n", .{
+        @tagName(mode), count - 1, retained_bytes, reads, indexed, frame_bytes,
+    });
 }
 
 // Exercise real eviction rather than advancing the snapshot index in a

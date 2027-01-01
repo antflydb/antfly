@@ -138,8 +138,8 @@ def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        backups._quepaxa_backend(
-            auth_enabled=True, data_voters=6, protect_quepaxa_replica=True
+        backups._protected_voter(
+            "quepaxa", auth_enabled=True, data_voters=6, owner_volume=True
         )
     ],
     indirect=True,
@@ -150,9 +150,10 @@ def test_encrypted_row_policy_streams_across_shard_rosters(
     three_by_three_backup_cluster,
     storage_mode,
 ):
-    _exercise_published_policy(
-        three_by_three_backup_cluster, spread=True, storage_mode=storage_mode
-    )
+    cluster = three_by_three_backup_cluster
+    assert cluster.backend == cluster.data_backend == "quepaxa"
+    assert len(cluster.data_node_ids) == 6
+    _exercise_published_policy(cluster, spread=True, storage_mode=storage_mode)
 
 
 def _constraints_enforced(cluster, session, table):
@@ -1610,28 +1611,32 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         )
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [
-        pytest.param(
-            {
-                "backend": "raft",
-                "auth_enabled": True,
-                "protect_primary": True,
-                "protect_raft_transfer": True,
-                "protect_raft_wal": True,
-                "owner_volume": True,
-            },
-            id="raft",
-        ),
-        backups._quepaxa_backend(
-            auth_enabled=True,
-            protect_quepaxa_replica=True,
-            owner_volume=True,
-        ),
-    ],
-    indirect=True,
-)
+def _seed_cold_unique_owners(cluster, session, table):
+    def scan():
+        return execute_distributed_sql(
+            cluster,
+            session,
+            cluster.data_api_urls[0],
+            f"SELECT id, serial_number FROM {table} ORDER BY id",
+            restart_read_snapshot=True,
+            timeout_s=60,
+        )["rows"]
+
+    # Constraint publication and a full roster can precede the first
+    # quorum read on a newly mounted range. Scan all three before BEGIN.
+    # Keep the mutation outside the read retry loop even if BEGIN times out.
+    assert scan() == []
+    rows = {
+        prefix: {"id": n, "serial_number": n + 100}
+        for n, prefix in enumerate(("0:row", "8:row", "z:row"), 1)
+    }
+    backups._seed_cluster_docs_when_writable(cluster, session, table, rows)
+    assert scan() == [
+        [str(row["id"]), str(row["serial_number"])] for row in rows.values()
+    ]
+
+
+@backups._protected_replication_backends(auth_enabled=True, owner_volume=True)
 def test_encrypted_unique_index_reads_cold_owners_from_metadata(
     three_by_three_backup_cluster,
 ):
@@ -1652,15 +1657,7 @@ def test_encrypted_unique_index_reads_cold_owners_from_metadata(
         )
         assert topology, cluster.debug_logs()
         assert backups._wait_for_constraints_enforced(session, base, table)
-        backups._seed_cluster_docs_when_writable(
-            cluster,
-            session,
-            table,
-            {
-                prefix: {"id": n, "serial_number": n + 100}
-                for n, prefix in enumerate(("0:row", "8:row", "z:row"), 1)
-            },
-        )
+        _seed_cold_unique_owners(cluster, session, table)
 
         def verify_owners():
             ring = cluster.process_env[
@@ -1723,6 +1720,68 @@ def test_encrypted_unique_index_reads_cold_owners_from_metadata(
         for node in range(1, 4):
             root = cluster.root / f"metadata-{node}-replicas"
             assert root.is_dir() and not list(root.glob("group-*/table-db"))
+
+
+@pytest.mark.parametrize("fault", [None, "existing", "unknown", "partial"])
+def test_cold_unique_owner_seed_requires_both_scans(monkeypatch, fault):
+    from unittest.mock import Mock
+
+    import helpers
+
+    def reply(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps(body).encode()
+        return response
+
+    base = "http://fixture.invalid"
+    cluster = Mock(
+        data_api_urls=[base],
+        debug_logs=Mock(return_value=""),
+        assert_processes_alive=Mock(),
+    )
+    session = Mock()
+    rows = [["1", "101"], ["2", "102"], ["3", "103"]]
+    session.post.side_effect = [
+        reply(
+            503,
+            {
+                "code": "53300",
+                "message": "A consistent SQL statement read is temporarily unavailable.",
+                "retryable": True,
+            },
+        ),
+        reply(200, {"rows": rows if fault == "existing" else []}),
+        reply(409, {"code": "transaction_outcome_unknown", "retryable": False})
+        if fault == "unknown"
+        else reply(201, {"inserted": 3}),
+        reply(200, {"rows": rows[:2] if fault == "partial" else rows}),
+    ]
+    session.get.return_value = reply(404, {})
+    monkeypatch.setattr(helpers, "wait_until", lambda fn, **kwargs: fn() or fn())
+    monkeypatch.setattr(backups, "wait_until", lambda fn, **kwargs: fn())
+    if fault:
+        with pytest.raises(AssertionError):
+            _seed_cold_unique_owners(cluster, session, "owners")
+    else:
+        _seed_cold_unique_owners(cluster, session, "owners")
+
+    expected = [base + "/sql"] * 2
+    if fault != "existing":
+        expected.append(base + "/tables/owners/batch")
+    if fault == "unknown":
+        session.get.assert_called_once()
+        assert session.get.call_args.kwargs["params"] == {"consistency": "read_index"}
+    elif fault != "existing":
+        expected.append(base + "/sql")
+    assert [call.args[0] for call in session.post.call_args_list] == expected
+    for call in session.post.call_args_list:
+        if call.args[0] == base + "/sql":
+            assert call.kwargs["json"] == {
+                "statement": "SELECT id, serial_number FROM owners ORDER BY id"
+            }
+        else:
+            assert set(call.kwargs["json"]["inserts"]) == {"0:row", "8:row", "z:row"}
 
 
 @backups._replication_backends(auth_enabled=True)

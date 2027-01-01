@@ -106,6 +106,7 @@ test "request port preserves owner admission and mutation outcomes across compil
         error.InvalidNativePrimaryReadiness,
         error.RaftBatchWriteOutcomeUnknown,
         error.ManagedWriteOutcomeUnknown,
+        error.ManagedWriteSuperseded,
         error.ManagedPrivateValueTooLarge,
     }) |err| {
         owner.failure = err;

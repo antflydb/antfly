@@ -619,6 +619,57 @@ def test_local_writer_intent_is_private_and_bound_to_the_cut(case):
     assert ops._DISPATCH not in json.loads(pin.read_bytes())["state"]["data"]
 
 
+@pytest.mark.parametrize(
+    "operation", ["migrate", "rotate", "rewrap", "restore", "retire"]
+)
+def test_local_writer_rechecks_controls_after_report_assembly(
+    case, operation, monkeypatch
+):
+    owner, plan, pin, turn = case
+    # Managed local files use the controller without a replica admission hook.
+    monkeypatch.delattr(Owner, "admit")
+    plan["operation"] = operation
+    writer = "retire" if operation == "retire" else "publish"
+    for _ in range(7):
+        if (before := turn())["phase"] == writer:
+            break
+    else:
+        pytest.fail("did not reach the verified writer")
+
+    def write(ctx, data):
+        assert ctx.evidence["verify"] == {"verified": True}
+        ctx.before_dispatch()
+        return owner._step(ctx, data)
+
+    setattr(owner, writer, write)
+    issued = []
+    report = ops.Cursor.report
+
+    def assemble(cursor):
+        issued.append(report(cursor))
+        return issued[-1]
+
+    def current():
+        if issued:
+            raise ValueError("control input changed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ops.Cursor, "report", assemble)
+        with pytest.raises(ValueError, match="control input changed"):
+            turn(approval=before.get("required_approval"), check_current=current)
+
+    # The receipt was committed before the response was lost. A new worker
+    # can observe the verified cut without submitting the writer again.
+    saved = pin.read_bytes()
+    assert issued == [turn(action="status")]
+    assert not issued[0]["claimed"] and issued[0]["error"] is None
+    assert pin.read_bytes() == saved
+    assert turn()["finished"]
+    assert [(phase, retry) for phase, retry in owner.started if phase == writer] == [
+        (writer, False)
+    ]
+
+
 def test_dry_run_rejects_an_unrecordable_plan(case):
     owner, _, pin, turn = case
     description = owner.describe()
@@ -840,7 +891,7 @@ def test_controller_validates_slot_identity_before_open(case, monkeypatch, bad_i
     def unexpected_open(*args):
         pytest.fail("opened an invalid operation slot")
 
-    monkeypatch.setattr(ops, "_locked", unexpected_open)
+    monkeypatch.setattr(ops, "locked_checkpoint_directory", unexpected_open)
     with pytest.raises(ValueError, match="operation ID"):
         ops.run(
             dict(plan, operation_id=bad_id),
@@ -929,6 +980,27 @@ def test_receipt_rechecks_invocation_across_both_syncs(case, monkeypatch, fault)
         assert observed["phase"] == "validate" and observed["claimed"]
         assert turn()["phase"] == "prepare"
         assert owner.started[-1] == ("validate", True)
+
+
+def test_receipt_inventory_cannot_outlive_its_admission(case):
+    owner, _, _, turn = case
+
+    def check_inventory():
+        # Inventory completed, but a new term started during the scan.
+        owner.term += 1
+
+    def validate(ctx, data):
+        return replace(owner._step(ctx, data), check_receipt=check_inventory)
+
+    owner.validate = validate
+    with pytest.raises(ops.OperationFailed) as rejected:
+        turn()
+    report = rejected.value.report
+    assert report["error"] == "busy" and report["claimed"]
+    assert report["phase"] == "validate" and not report["evidence"]
+    owner.validate = owner._step
+    assert turn()["phase"] == "prepare"
+    assert owner.started == [("validate", False), ("validate", True)]
 
 
 def test_lost_authority_during_receipt_sync_preserves_writer_intent(case, monkeypatch):
@@ -1163,7 +1235,8 @@ def test_scope_is_unambiguous_before_opening_any_store(backend, operation, scope
 
 
 @pytest.mark.parametrize("action", ("status", "plan", "advance"))
-def test_expired_completed_evidence_is_never_reissued(case, action):
+@pytest.mark.parametrize("at_output", (False, True))
+def test_expired_completed_evidence_is_never_reissued(case, action, at_output):
     owner, _, path, turn = case
     for _ in range(8):
         result = turn()
@@ -1173,12 +1246,17 @@ def test_expired_completed_evidence_is_never_reissued(case, action):
     receipt = path.read_bytes()
     verified = []
 
+    def check():
+        if len(verified) > 1:
+            raise ValueError("external evidence expired")
+
     def validate(report, deadline, current):
         current()
         assert report == result
         verified.append(deadline)
-        if len(verified) > 1:
-            raise ValueError("external evidence expired")
+        if at_output:
+            return check
+        check()
 
     owner.check_completed = validate
     assert turn(action=action) == result

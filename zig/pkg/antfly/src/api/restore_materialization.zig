@@ -226,6 +226,63 @@ test "restore materialization plans bounded ranges across files" {
     }
 }
 
+test "restore materialization streams a pinned manifest and preserves the last verified copy on interruption" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const decoder = try std.fs.path.join(a, &.{ root, "files" });
+    defer a.free(decoder);
+    const input = try std.fs.path.join(a, &.{ root, native.manifest_file_name });
+    defer a.free(input);
+    const retained = try std.fs.path.join(a, &.{ decoder, retained_native_manifest });
+    defer a.free(retained);
+    const temp = try std.fmt.allocPrint(a, "{s}.next", .{retained});
+    defer a.free(temp);
+    // More than two copy chunks, with no room for a full encoded buffer
+    // in the allocator supplied to the retain operation.
+    const body = try a.alloc(u8, 600 * 1024 + 7);
+    defer a.free(body);
+    for (body, 0..) |*byte, index| byte.* = @truncate(index / 251);
+    var digest: [32]u8 = undefined;
+    Sha.hash(body, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const source: SourceArtifact = .{
+        .target_group_id = 1,
+        .source_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .format = .native,
+        .snapshot_path = "snapshot",
+        .artifact_size_bytes = body.len,
+        .artifact_sha256 = digest,
+        .native_manifest_size_bytes = body.len,
+        .native_manifest_sha256 = &hex,
+    };
+    _ = try native.writeFileDurable(io, input, body);
+    var buffer: [4096]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&buffer);
+    try retainPinnedNativeManifest(scratch.allocator(), io, root, decoder, source, .none);
+    const Deadline = struct {
+        remaining: usize = 2,
+        fn check(ptr: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            if (self.remaining == 0) return error.DeadlineExceeded;
+            self.remaining -= 1;
+        }
+    };
+    var deadline: Deadline = .{};
+    try std.testing.expectError(error.DeadlineExceeded, retainPinnedNativeManifest(scratch.allocator(), io, root, decoder, source, .{ .ptr = &deadline, .check_fn = Deadline.check }));
+    try std.testing.expectError(error.FileNotFound, native.statRegularFile(io, temp));
+    body[body.len - 1] ^= 1;
+    _ = try native.writeFileDurable(io, input, body);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, retainPinnedNativeManifest(scratch.allocator(), io, root, decoder, source, .none));
+    try std.testing.expectError(error.FileNotFound, native.statRegularFile(io, temp));
+    const published = try native.readFileAlloc(a, io, retained, body.len);
+    defer a.free(published);
+    try requireNativeManifestDigest(source, published);
+}
+
 test "restore materialization resumes a remote archive and rejects changed bytes" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -516,9 +573,7 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         },
         else => return err,
     };
-    defer alloc.free(raw);
-    try requireNativeManifestDigest(source, raw);
-    var loaded = try native.parseManifestBytes(alloc, raw);
+    var loaded = try parsePinnedNativeManifest(alloc, source, raw);
     if (source.repository_schema_digest != null) {
         const origin = loaded.value().primary.origin orelse {
             loaded.deinit();
@@ -692,14 +747,48 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         try save(alloc, io, checkpoint_path, checkpoint, cipher);
         return null;
     }
-    const retained = try std.fs.path.join(alloc, &.{ root, "files", retained_native_manifest });
-    defer alloc.free(retained);
-    try writeAtomic(alloc, io, retained, raw);
+    // Only a physical decoder promotes files/ itself. A logical decoder
+    // keeps its vectors here across store and journal turns and retains
+    // the pinned manifest directly in the final publication candidate.
+    if (logical) {
+        try cancellation.check();
+    } else {
+        const files = try std.fs.path.join(alloc, &.{ root, "files" });
+        defer alloc.free(files);
+        try retainPinnedNativeManifest(alloc, io, root, files, source, cancellation);
+    }
     keep = true;
     return loaded;
 }
 
 pub const retained_native_manifest = "restore-source.native-manifest";
+
+/// The decoded manifest owns its strings. The source descriptor pins the
+/// exact encoded bytes, which may be needed again after a long restore.
+pub fn retainPinnedNativeManifest(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    decoder: []const u8,
+    source: SourceArtifact,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+) !void {
+    try cancellation.check();
+    const original = try std.fs.path.join(alloc, &.{ root, native.manifest_file_name });
+    defer alloc.free(original);
+    const retained = try std.fs.path.join(alloc, &.{ decoder, retained_native_manifest });
+    defer alloc.free(retained);
+    const temp = try std.fmt.allocPrint(alloc, "{s}.next", .{retained});
+    defer alloc.free(temp);
+    native.copyVerifiedManifest(io, original, temp, source.native_manifest_size_bytes, source.native_manifest_sha256, cancellation) catch |err| switch (err) {
+        error.NativeBackupArtifactIntegrityMismatch, error.SourceFileChanged => return error.BackupArtifactIntegrityMismatch,
+        else => return err,
+    };
+    errdefer std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+    try cancellation.check();
+    try std.Io.Dir.rename(.cwd(), temp, .cwd(), retained, io);
+    try fs.syncDirPortable(io, decoder);
+}
 
 pub fn readPinnedNativeManifest(alloc: std.mem.Allocator, io: std.Io, root: []const u8, source: @import("../metadata/restore_staging.zig").SourceArtifact) ![]u8 {
     const path = try std.fs.path.join(alloc, &.{ root, native.manifest_file_name });
@@ -708,6 +797,14 @@ pub fn readPinnedNativeManifest(alloc: std.mem.Allocator, io: std.Io, root: []co
     errdefer alloc.free(bytes);
     try requireNativeManifestDigest(source, bytes);
     return bytes;
+}
+
+fn parsePinnedNativeManifest(alloc: std.mem.Allocator, source: SourceArtifact, raw: []u8) !native.LoadedManifest {
+    requireNativeManifestDigest(source, raw) catch |err| {
+        alloc.free(raw);
+        return err;
+    };
+    return native.parseOwnedManifestBytes(alloc, raw);
 }
 
 fn requireNativeManifestDigest(source: @import("../metadata/restore_staging.zig").SourceArtifact, bytes: []const u8) !void {
@@ -734,9 +831,7 @@ pub fn loadRetainedNativeManifest(alloc: std.mem.Allocator, io: std.Io, decoder:
         },
         else => return err,
     };
-    defer alloc.free(raw);
-    try requireNativeManifestDigest(source, raw);
-    return try native.parseManifestBytes(alloc, raw);
+    return try parsePinnedNativeManifest(alloc, source, raw);
 }
 
 pub fn nativeDirectoryOwner(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, manifest: *const native.Manifest) !?[]u8 {

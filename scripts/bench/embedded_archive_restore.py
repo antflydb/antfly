@@ -77,6 +77,7 @@ from lite_backup_encryption import (
     index_probes,
     measure_index_reads,
     verified_search_metrics,
+    verified_segments,
 )
 
 
@@ -320,6 +321,7 @@ def prepare(
                         primary_dense=primary_dense,
                         primary_sparse=primary_sparse,
                     )
+                    verify_replay(db, rows, ("profiles", "terms"))
                     if primary_dense or primary_sparse:
                         # Indexed vector fields move to artifacts. Check the
                         # same visible document before backup and after restore.
@@ -389,22 +391,14 @@ def prepare(
 
 
 def verify_index(table, expected):
-    text = [
-        index
+    if expected is not None:
+        return verified_segments(table, expected)
+    if any(
+        index["name"] == DEFAULT_TEXT_INDEX or index["kind"] == "full_text"
         for index in table.status()["stats"]["indexes"]
-        if index["name"] == DEFAULT_TEXT_INDEX
-    ]
-    if expected is None and not text:
-        return 0
-    if (
-        len(text) != 1
-        or text[0]["doc_count"] != expected
-        or text[0]["repair_degraded"]
-        or text[0].get("load_error")
-        or text[0].get("index_repair_id")
     ):
-        raise ValueError(f"unexpected restored text index: {text}")
-    return text[0]["text_active_segments"]
+        raise ValueError("unexpected restored text index")
+    return 0
 
 
 def verify_graph(table, rows):
@@ -534,6 +528,7 @@ def verify_restored(path, recovery, info):
                     primary_dense=info.get("primary_dense", False),
                     primary_sparse=info.get("primary_sparse", False),
                 )
+                verify_replay(db, info["rows"], ("profiles", "terms"))
             if info.get("graph"):
                 if dimensions:
                     verification["dense_search_effort"] = 1.0

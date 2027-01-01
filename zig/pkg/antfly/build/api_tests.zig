@@ -619,7 +619,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     // The real MCP transport/database security regression does not need the
     // monolithic library discovery root or its full-suite memory reservation.
-    const mcp_auth_filters = &.{ "api http server serves document lookup through mcp tool", "trusted principal table operations", "api http server serves stateless mcp discovery skills tasks and confirmations", "api agent task ids carry kind and job id", "api agent jobs delegate only rebuildable credentials", "api agent job driver runs only where it owns" };
+    const mcp_auth_filters = &.{ "MCP restore forwards destination policy", "api http server serves document lookup through mcp tool", "trusted principal table operations", "api http server serves stateless mcp discovery skills tasks and confirmations", "api agent task ids carry kind and job id", "api agent jobs delegate only rebuildable credentials", "api agent job driver runs only where it owns" };
     const mcp_auth_tests = b.addTest(.{
         .name = "api-mcp-auth-tests",
         .root_module = options.api_http_runtime_test_mod,
@@ -1307,10 +1307,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         write_implementation_module,
         api_transactions_docid_test_mod,
     }, .{
-        &[_][]const u8{ "authoritative write routing pins keys and identity", "decision dispatch uses an epoch-bound candidate" },
+        &[_][]const u8{
+            "authoritative write routing pins keys and identity",
+            "decision dispatch uses an epoch-bound candidate",
+            "retained read client search cohort requires a bound ordered statement envelope",
+        },
         &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "statement proposal admission distinguishes retained delivery", "retained read client search cohort ordinary status keeps one deadline" },
         &[_][]const u8{
             "participant resolution separates admission from ambiguous delivery",
+            "internal transaction operations preserve pre-decision leader unavailability",
+            "hosted participant rediscovery retries only pre-decision leader unavailability",
+            "hosted participant confirms only the same pending ordinary coordinator BEGIN",
             "hosted participant bulk acknowledgements preserve delivery errors without renegotiation",
             "api http client transports txn resolve cancellation and visibility reason",
             "distributed txn metadata recovery uses the same decision and deadline on surviving voters",
@@ -1335,6 +1342,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "internal transaction HTTP responses prove not-proposed only before decision",
             "source owner visibility wait bounds descriptor acquisition",
             "owner descriptor admission verifies installed timelines",
+            "owner descriptor admission reads journal proof only for a projection barrier",
             "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
             "retained read client search cohort bounds completed prefix refresh to one Raft mount",
             "retained read client search cohort keeps one pin when its completed prefix advances",
@@ -1349,6 +1357,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "transaction read snapshot map keys preserve embedded delimiters",
             "transaction session commit response includes retry hints for doc identity availability conflicts",
             "hosted participant attempt deadline preserves the server outcome window",
+            "hosted participant confirms only the same pending ordinary coordinator BEGIN within its original budget",
             "hosted participant rediscovery retries only pre-decision leader unavailability",
             "distributed txn coordinator aborts only participants that may have begun",
             "distributed txn coordinator groups by range and commits all participants",
@@ -1624,6 +1633,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "table read distributed sorted merge uses catalog runtime schema and rejects incomplete shard windows",
             "provisioned standby read gate permits stale reads and routes non-stale reads to primary",
             "graph projection routes",
+            "graph retrievers use the coordinator",
+            "artifact graph expansion preserves a fusion denial",
             "provisioned routed searches",
             "provisioned searches and scans never weaken failed read index to stale",
             "provisioned local query reuses resident generation without readonly open",

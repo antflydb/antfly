@@ -131,28 +131,8 @@ def _check_protected_primaries(cluster, groups):
     os.getenv("ANTFLY_QUALIFY_STATEMENT_PAGES") != "1",
     reason="set ANTFLY_QUALIFY_STATEMENT_PAGES=1 for disposable 65-range clusters",
 )
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [
-        pytest.param(
-            dict(
-                backend="raft",
-                protect_primary=True,
-                protect_raft_transfer=True,
-                protect_raft_wal=True,
-                online_merge_enabled=False,
-                transfer_key_id="transfer",
-            ),
-            id="raft",
-        ),
-        backups._quepaxa_backend(
-            protect_primary=True,
-            protect_quepaxa_replica=True,
-            online_merge_enabled=False,
-            transfer_key_id="transfer",
-        ),
-    ],
-    indirect=True,
+@backups._protected_replication_backends(
+    online_merge_enabled=False, transfer_key_id="transfer"
 )
 def test_encrypted_statement_pages(
     request, _page_workspace, three_by_three_backup_cluster

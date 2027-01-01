@@ -4505,6 +4505,12 @@ const RetainedDonorReads = struct {
     const protection = @import("replica_protection.zig");
     const envelope = local.common_directory_key;
     const StoreIds = struct { primary: [16]u8, journal: [16]u8 };
+    const DonorCut = struct {
+        root: []const u8,
+        path: []const u8,
+        keyring: []const u8,
+        ids: StoreIds,
+    };
     const Recipient = struct {
         backend: protection.Backend,
         root: []const u8,
@@ -4607,7 +4613,7 @@ const RetainedDonorReads = struct {
         try t.expectError(error.GenerationTransitionActive, lifecycle.beginProcessExclusiveWithIo(path, t.io));
     }
 
-    fn readStoreId(path: []const u8, name: []const u8, managed: envelope.Managed, key_id: []const u8) ![16]u8 {
+    fn readStoreId(path: []const u8, name: []const u8, managed: envelope.Managed, key_id: []const u8, other_keyring: ?[]const u8) ![16]u8 {
         const file = try std.fs.path.join(t.allocator, &.{ path, name });
         defer t.allocator.free(file);
         const encoded = try std.Io.Dir.cwd().readFileAlloc(t.io, file, t.allocator, .limited(envelope.max_envelope_bytes));
@@ -4616,10 +4622,17 @@ const RetainedDonorReads = struct {
         var material = try envelope.unlock(managed, encoded, &dependency);
         defer material.deinit();
         try t.expectEqualStrings(key_id, dependency.key_id);
+        if (other_keyring) |other| {
+            // Keep the exact owner and ciphertext, changing only the provider.
+            var ring = local.common_secret_keyring.Keyring{ .alloc = t.allocator, .io = t.io, .path = other };
+            var denied = managed;
+            denied.provider = ring.provider();
+            try t.expectError(error.Unavailable, envelope.open(t.allocator, denied, encoded));
+        }
         return material.store_id;
     }
 
-    fn inspect(backend: protection.Backend, root: []const u8, path: []const u8, keyring: []const u8, key_id: []const u8) !StoreIds {
+    fn inspect(backend: protection.Backend, root: []const u8, path: []const u8, keyring: []const u8, key_id: []const u8, other_keyring: ?[]const u8) !StoreIds {
         const identity = try local.storage_db_root_identity.load(t.allocator, t.io, root);
         var owner: [80]u8 = undefined;
         const mount = try local.common_directory_key_mount.Mount.init(t.allocator, .{
@@ -4635,16 +4648,16 @@ const RetainedDonorReads = struct {
         } = .{};
         var scope: protection.TableScope = undefined;
         try scope.bind(backend, mount, 8181, false, &options);
-        const primary = try readStoreId(path, "directory.key", options.primary_backend.lsm.directory_key.?, key_id);
-        const journal = try readStoreId(path, "change_journal/directory.key", options.change_journal_directory_key.?, key_id);
+        const primary = try readStoreId(path, "directory.key", options.primary_backend.lsm.directory_key.?, key_id, other_keyring);
+        const journal = try readStoreId(path, "change_journal/directory.key", options.change_journal_directory_key.?, key_id, other_keyring);
         try t.expect(!std.mem.eql(u8, &primary, &journal));
         return .{ .primary = primary, .journal = journal };
     }
 
-    fn drain(self: *RetainedDonorReads, backend: protection.Backend, root: []const u8, path: []const u8, retained_key: []const u8, replacement: StoreIds) !void {
+    fn drain(self: *RetainedDonorReads, backend: protection.Backend, root: []const u8, path: []const u8, retained_key: []const u8, replacement: StoreIds) !DonorCut {
         // A rewrap preserves the underlying generation. This enrollment must
         // instead publish independent primary and journal stores.
-        const original = try inspect(backend, root, path, retained_key, "donor");
+        const original = try inspect(backend, root, path, retained_key, "donor", null);
         try t.expectEqual(self.store_id, original.primary);
         for ([_][16]u8{ original.primary, original.journal }) |id| {
             try t.expect(!std.mem.eql(u8, &id, &replacement.primary));
@@ -4684,13 +4697,20 @@ const RetainedDonorReads = struct {
         expired.deinit();
         try t.expectError(error.RetainedReadNotFound, self.registry.borrow(self.expiring.token, scope, .cursor, retained_fixture.expires_ns));
         try self.expectSnapshots(0);
+        return .{ .root = root, .path = path, .keyring = retained_key, .ids = original };
     }
 
-    fn reclaim(root: []const u8, path: []const u8) !void {
+    fn reclaim(donor: DonorCut, recipient: Recipient, published: StoreIds) !void {
+        const root = donor.root;
+        const path = donor.path;
         {
             var exclusive = try lifecycle.beginProcessExclusiveWithIo(path, t.io);
             defer exclusive.deinit();
             try exclusive.validate(path);
+            // Even with zero readers and both owners stopped, the old
+            // primary and journal still require their original wrapping key.
+            try t.expectEqualDeep(donor.ids, try inspect(recipient.backend, root, path, donor.keyring, "donor", recipient.keyring));
+            try t.expectEqualDeep(published, try inspect(recipient.backend, recipient.root, recipient.path, recipient.keyring, recipient.key_id, donor.keyring));
             try std.Io.Dir.cwd().deleteTree(t.io, path);
         }
         // The disposable donor also owns the projection and retained
@@ -4709,7 +4729,7 @@ const RetainedDonorReads = struct {
     fn verifyReplacement(recipient: Recipient, old: ?authority.Token, mode: ReaderMode) !StoreIds {
         // Inspect before open: a missing journal must not be recreated by
         // the fresh owner and then counted as a successful installation.
-        const ids = try inspect(recipient.backend, recipient.root, recipient.path, recipient.keyring, recipient.key_id);
+        const ids = try inspect(recipient.backend, recipient.root, recipient.path, recipient.keyring, recipient.key_id, null);
         var context: client.Context = .{};
         try context.ensure();
         defer context.deinit();
@@ -4937,10 +4957,10 @@ fn checkRaftEnrollment(mode: ReaderMode) !void {
         .body = marker,
     };
     const published = try reads.observePublished(source_path, recipient, mode);
-    try reads.drain(.raft, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch), published);
+    const retained = try reads.drain(.raft, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch), published);
     donor.deinit();
     donor_open = false;
-    try RetainedDonorReads.reclaim(source_root, source_path);
+    try RetainedDonorReads.reclaim(retained, recipient, published);
     try tmp.dir.deleteFile(io, "retained-donor.json");
 
     const cold = try RetainedDonorReads.verifyReplacement(recipient, reads.active.token, mode);
@@ -5032,10 +5052,10 @@ fn checkQuePaxaEnrollment(encrypted: bool, mode: ReaderMode) !void {
     var published: ?RetainedDonorReads.StoreIds = null;
     if (encrypted) {
         published = try reads.observePublished(source_path, recipient, mode);
-        try reads.drain(.quepaxa, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch), published.?);
+        const retained = try reads.drain(.quepaxa, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch), published.?);
         donor.deinit();
         donor_open = false;
-        try RetainedDonorReads.reclaim(source_root, source_path);
+        try RetainedDonorReads.reclaim(retained, recipient, published.?);
         try tmp.dir.deleteFile(io, "retained-donor.json");
     }
     const cold = try RetainedDonorReads.verifyReplacement(recipient, if (encrypted) reads.active.token else null, mode);

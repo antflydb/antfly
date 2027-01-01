@@ -391,14 +391,21 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
 _PEER_RESPONSE_FIELDS = (
     "Content-Type",
     "Content-Encoding",
+    "ETag",
     "Retry-After",
     "X-Antfly-Backup-Cohort-Fence",
     "X-Antfly-Backup-Outcome",
+    "X-Antfly-Catalog-Metadata-Group",
+    "X-Antfly-Catalog-Metadata-Incarnation",
+    "X-Antfly-Catalog-Mutation-Stamp",
     "X-Antfly-Catalog-Route-Fence-Ack",
+    "X-Antfly-Catalog-SQL-Snapshots",
     "X-Antfly-Context-Audience",
     "X-Antfly-Credential-Filter-Applied",
     "X-Antfly-Document-Policy-Applied",
+    "X-Antfly-Extension-Lifecycle-Error",
     "X-Antfly-Identity-Read-Generation",
+    "X-Antfly-Metadata-Mutation-Not-Admitted",
     "X-Antfly-Metadata-Not-Leader",
     "X-Antfly-Mutation-Claim",
     "X-Antfly-Native-Backup-Receipt",
@@ -407,8 +414,19 @@ _PEER_RESPONSE_FIELDS = (
     "X-Antfly-Raft-Batch-Outcome",
     "X-Antfly-Raft-Mutation-Outcome",
     "X-Antfly-Read-Index-Absence",
+    # Catalog startup reads a retained snapshot page by page, even when
+    # this recorder only observes SQL restore callbacks on other routes.
+    "X-Antfly-Snapshot-Bytes",
+    "X-Antfly-Snapshot-Token",
+    "X-Antfly-Source-Scope-Capture",
     "X-Antfly-SQL-Completion",
+    "X-Antfly-SQL-Scope-Supersession",
+    "X-Antfly-SQL-Sequence-Decoder",
+    "X-Antfly-Statement-Decoder",
     "X-Antfly-Statement-Participant",
+    "X-Antfly-Store-Runtime-Reference",
+    "X-Antfly-Table-Creation-Receipt",
+    "X-Antfly-Table-Mutation-Error",
     "X-Antfly-Txn-Pre-Decision-Outcome",
     "X-Antfly-Typed-Nulls",
     "X-Antfly-Version",
@@ -432,10 +450,23 @@ def test_recorder_preserves_peer_receipts_and_owns_framing():
     fields["x-antfly-catalog-route-fence-ack"] = "2"
     fields["Connection"] = "close"
     fields["Set-Cookie"] = "unused"
+    fields["x-antfly-snapshot-token"] = "1001"
+    fields["X-Antfly-Snapshot-Token"] = "1002"
+    fields["X-Antfly-Snapshot-Bytes"] = "8192"
+    fields["X-Antfly-Catalog-Metadata-Group"] = "1"
+    fields["X-Antfly-Catalog-Metadata-Incarnation"] = "13" * 32
+    fields["X-Antfly-Statement-Decoder"] = "137"
+    fields["X-Antfly-Unreviewed"] = "unused"
     assert list(_peer_response_fields(fields)) == [
         ("Content-Type", "application/json"),
+        ("X-Antfly-Catalog-Metadata-Group", "1"),
+        ("X-Antfly-Catalog-Metadata-Incarnation", "13" * 32),
         ("X-Antfly-Catalog-Route-Fence-Ack", "1"),
         ("X-Antfly-Catalog-Route-Fence-Ack", "2"),
+        ("X-Antfly-Snapshot-Bytes", "8192"),
+        ("X-Antfly-Snapshot-Token", "1001"),
+        ("X-Antfly-Snapshot-Token", "1002"),
+        ("X-Antfly-Statement-Decoder", "137"),
     ]
     fields["X-Antfly-Version"] = "incomplete\n field"
     with pytest.raises(ValueError, match="invalid peer response metadata"):

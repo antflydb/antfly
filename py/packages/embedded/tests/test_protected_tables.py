@@ -668,10 +668,10 @@ def _cancel_interrupted_copy(db, path, job, secret, options, schema, request: _M
 
 
 def released_field_export():
-    # Unmodified v0.3.10 arm64 CLI (158465942293) wrote a v7 Lite file
+    # Unmodified v0.3.12 arm64 CLI (d9c0ce1e605d) wrote a v7 Lite file
     # using lite init and lite batch, then ran lite export on the closed file.
-    source = Path(__file__).with_name("data") / "field-v0.3.10.afb"
-    digest = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954"
+    source = Path(__file__).with_name("data") / "field-v0.3.12.afb"
+    digest = "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
     return source, digest
 
@@ -801,11 +801,11 @@ def _column_schemas():
 
 
 def released_column_export(tmp_path):
-    # v0.3.10 Darwin arm64 CLI 158465942293. Reproduce with lite init,
+    # v0.3.12 Darwin arm64 CLI d9c0ce1e605d. Reproduce with lite init,
     # lite schema set (_column_schemas()[0]), one lite batch containing
     # the rows below (notes as Base64), then lite check and lite export.
-    archive = Path(__file__).with_name("data") / "columns-v0.3.10.afb.gz"
-    digest = "497c37941b18e543a2910f643e74f020c6c7fa69988d57dd3f8961b7cdd12105"
+    archive = Path(__file__).with_name("data") / "columns-v0.3.12.afb.gz"
+    digest = "48cf0070ae3b9ba8ec11b45ceaf84f8acfc3cbe8ee23282f872ea66530cc7138"
     source = tmp_path / "released.afb"
     source.write_bytes(gzip.decompress(archive.read_bytes()))
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
@@ -2609,8 +2609,33 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
                 )
             options[scope + "_keyring"] = str(provider)
 
+    # Keep the probe bounded even on the large migration fixture. Both
+    # visits values exist, but only one belongs to the requested key.
+    sql = "SELECT r._id, r.notes, octet_length(r.notes) FROM reports r WHERE r._id='1' AND r.visits=$1"
+    explain = "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + sql
+    hit = [["1", r"\x" + b"private\x00\x01".hex(), "9"]]
+    revision = options["auth_revision"]
+
     def token(access, grants):
-        return _proof(secret, policy, grants, access, relational=relational)
+        return _proof(secret, policy, grants, access, relational=relational, auth_revision=revision)
+
+    def check_generation(owner, expected):
+        assert owner.key_dependencies(operator_secret=secret) == expected
+        if not relational:
+            return
+        for visits, rows in ((1, hit), (0, [])):
+            proof = token("read", [roles[0], roles[2]])
+            assert owner.select(proof, sql, [visits], decrypt=True)["rows"] == rows
+            (raw,) = owner.select(proof, explain, [visits], decrypt=True)["rows"][0]
+            runtime = json.loads(raw)["runtime"]
+            assert runtime["result_rows"] == len(rows)
+            (scan,) = [node for node in runtime["nodes"] if node.get("managed_access")]
+            assert scan["managed_access"]["public_conditions"] == 1
+            assert scan["managed_work"]["decrypted_cells"] == len(rows)
+            # A public miss cannot bypass the projection's decrypt grant.
+            for statement in (sql, explain):
+                with pytest.raises(af.errors.InvalidArgumentError, match="Forbidden"):
+                    owner.select(token("read", roles[:1]), statement, [visits], decrypt=True)
 
     def check_projection(owner):
         grants = [roles[0], roles[2]]
@@ -2744,7 +2769,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
-        assert table.key_dependencies(operator_secret=secret) == original
+        check_generation(table, original)
         assert table.get(token("read", roles[:1]), "1")[1] is None
         wrong_operation: _RekeyRequest = {**request, "operation_id": secrets.token_hex(16)}
         wrong_file: _RekeyRequest = {**request, "expected_file_id": secrets.token_hex(16)}
@@ -2791,7 +2816,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             "file_wrapping_key_id": "new",
             "field_wrapping_key_id": "new",
         }
-        assert table.key_dependencies(operator_secret=secret) == successor
+        check_generation(table, successor)
         abandoned, predecessor = table.policy()["retired_generations"]["files"]
         assert _policy_hex(abandoned["version"]) == abandoned_version
         assert predecessor["version"] is None
@@ -2817,7 +2842,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
     with af.open(prior, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
-        assert table.key_dependencies(operator_secret=secret) == original
+        check_generation(table, original)
         check_projection(table)
     deploy("new", ["new"])
     restored = tmp_path / "restored"
@@ -2833,7 +2858,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert table.policy()["policy"] == policy
         assert "retired_generations" not in table.policy()
         assert table.policy().get("file_cipher") == ("aes256_gcm" if file_cipher else None)
-        assert table.key_dependencies(operator_secret=secret) == successor
+        check_generation(table, successor)
         check_projection(table)
         if multiple_columns:
             assert table.get_columns(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
@@ -2863,6 +2888,19 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
                 assert table.get(proof, str(i), decrypt=True) == ({"visits": i}, b"private\x00" + suffix(i))
             else:
                 assert table.get(proof, str(i), decrypt=True) == ({"patient": {"visits": i, "notes": str(i)}}, None)
+        if relational:
+            # Keep the restored owner open across revocation. An authorized
+            # execution cannot grant the same SQL access at the next revision.
+            read_roles = [roles[0], roles[2]]
+            before = token("read", read_roles)
+            assert table.select(before, sql, [1], decrypt=True)["rows"] == hit
+            revision += 1
+            db.set_protected_table_revisions(revision, options["catalog_epoch"])
+            for statement in (sql, explain):
+                for visits in (1, 0):
+                    with pytest.raises(af.errors.InvalidArgumentError, match="Forbidden"):
+                        table.select(before, statement, [visits], decrypt=True)
+            check_generation(table, successor)
         table.delete(token("write", roles[1:2]), "1")
 
 

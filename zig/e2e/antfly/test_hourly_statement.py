@@ -1006,6 +1006,88 @@ def print_admission_failure(logs):
         print(admission[-1], flush=True)
 
 
+@contextmanager
+def query_failure_diagnostics(path, table):
+    """Report only complete, new diagnostics from the listener that handled a read."""
+    try:
+        start = path.stat() if path is not None else None
+    except OSError:
+        start = None
+    try:
+        yield
+    except Exception:
+        if start is not None:
+            try:
+                _report_query_failure(path, start, table)
+            except OSError:
+                # Missing or rotated logs must never replace the query failure.
+                pass
+        raise
+
+
+def _report_query_failure(path, start, table):
+    with path.open("rb") as stream:
+        end = os.fstat(stream.fileno())
+        if not os.path.samestat(start, end) or end.st_size <= start.st_size:
+            return
+        offset = max(start.st_size, end.st_size - 65536)
+        stream.seek(max(0, offset - 1))
+        tail = stream.read(end.st_size - stream.tell())
+    if offset:
+        # Include the byte before the window so a setup or truncated line
+        # cannot be attributed to this call.
+        tail = tail.partition(b"\n")[2]
+    logs = tail.rpartition(b"\n")[0].decode(errors="replace")
+    print_admission_failure(logs)
+    # Other requests can overlap this read. Keep only the Zig error name
+    # for the same table, never a table name, request body or response.
+    matches = re.findall(
+        r"public table query (read|execution) failed table="
+        + re.escape(table)
+        + r" err=(?:error\.)?([A-Z][A-Za-z0-9_]{0,79})(?: attempt=\d+)?\r?$",
+        logs,
+        re.MULTILINE,
+    )
+    if matches:
+        phase, cause = matches[-1]
+        print(f"listener query {phase} err={cause}", flush=True)
+
+
+@pytest.mark.parametrize(
+    "case", ["failed", "rotated", "truncated", "partial", "success"]
+)
+def test_query_diagnostics_require_new_complete_lines(tmp_path, capsys, case):
+    path = tmp_path / "listener.log"
+    prefix = b"error: public table query execution failed table=private.name err=error."
+    event = prefix + b"IndexRebuilding\n"
+    path.write_bytes(prefix + b"Stale\n" + prefix)
+
+    def check():
+        with query_failure_diagnostics(path, "private.name"):
+            if case == "rotated":
+                path.rename(tmp_path / "old")
+            with path.open("ab") as stream:
+                stream.write(b"Partial\n")
+                if case != "partial":
+                    stream.write(event)
+                if case == "truncated":
+                    stream.write(b"x" * 65536 + b"\n")
+                stream.write(event.replace(b"private.name", b"private-name"))
+                stream.write(prefix + b"Unexpected payload=excluded\n")
+                stream.write(prefix + b"Unterminated")
+            if case != "success":
+                raise requests.Timeout
+
+    if case == "success":
+        check()
+    else:
+        with pytest.raises(requests.Timeout):
+            check()
+    assert capsys.readouterr().out == (
+        "listener query execution err=IndexRebuilding\n" if case == "failed" else ""
+    )
+
+
 def test_admission_diagnostic_preserves_only_known_fields(capsys):
     for extra in (
         "",

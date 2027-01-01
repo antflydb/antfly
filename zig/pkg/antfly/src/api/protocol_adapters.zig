@@ -633,6 +633,7 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
                 if (jsonStringArg(args, "format")) |format| try body.put(alloc, "format", .{ .string = format });
             } else {
                 appendRestoreOptions(alloc, args, &body) catch |err| switch (err) {
+                    error.InvalidManifestPin => return mcpError(alloc, "tableManifestSha256 requires a lowercase SHA-256 digest and cannot be combined with destinationPrimaryKeyPolicyId"),
                     error.InvalidDestinationPolicy => return mcpError(alloc, "invalid destinationPrimaryKeyPolicyId"),
                     error.InvalidRoutineMappings => return mcpError(alloc, "invalid routineMappings"),
                     else => return err,
@@ -2329,6 +2330,14 @@ fn appendSseJsonEvent(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)
 }
 
 fn appendRestoreOptions(alloc: std.mem.Allocator, args: std.json.Value, body: *std.json.ObjectMap) !void {
+    // Preserve the operator's selected portable manifest through the MCP
+    // adapter. An invalid pin must never turn into an unpinned restore.
+    if (args.object.get("tableManifestSha256")) |pin| {
+        if (args.object.contains("destinationPrimaryKeyPolicyId") or pin != .string or
+            pin.string.len != 64 or std.mem.indexOfNone(u8, pin.string, "0123456789abcdef") != null)
+            return error.InvalidManifestPin;
+        try body.put(alloc, "table_manifest_sha256", pin);
+    }
     if (args.object.get("destinationPrimaryKeyPolicyId")) |policy| {
         if (policy != .string or policy.string.len != 32 or
             std.mem.indexOfNone(u8, policy.string, "0123456789abcdef") != null)
@@ -2339,6 +2348,34 @@ fn appendRestoreOptions(alloc: std.mem.Allocator, args: std.json.Value, body: *s
     if (args.object.get("routineMappings")) |mappings| {
         if (mappings != .array) return error.InvalidRoutineMappings;
         try body.put(alloc, "routine_mappings", mappings);
+    }
+}
+
+test "MCP restore forwards destination policy alternatives and rejects unbound manifest pins" {
+    const t = std.testing;
+    const pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const valid = "{\"tableManifestSha256\":\"" ++ pin ++ "\"}";
+    const args = try std.json.parseFromSlice(std.json.Value, t.allocator, valid, .{});
+    defer args.deinit();
+    var body = std.json.ObjectMap.empty;
+    defer body.deinit(t.allocator);
+    try appendRestoreOptions(t.allocator, args.value, &body);
+    try t.expectEqualStrings(pin, body.get("table_manifest_sha256").?.string);
+    try t.expectEqual(1, body.count());
+    for ([_][]const u8{
+        "{\"tableManifestSha256\":null}",
+        "{\"tableManifestSha256\":1}",
+        "{\"tableManifestSha256\":\"\"}",
+        "{\"tableManifestSha256\":\"" ++ pin[1..] ++ "\"}",
+        "{\"tableManifestSha256\":\"A" ++ pin[1..] ++ "\"}",
+        "{\"tableManifestSha256\":\"" ++ pin ++ "0\"}",
+        "{\"tableManifestSha256\":\"" ++ pin ++ "\",\"destinationPrimaryKeyPolicyId\":\"" ++ pin[0..32] ++ "\"}",
+    }) |raw| {
+        const invalid = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
+        defer invalid.deinit();
+        body.clearRetainingCapacity();
+        try t.expectError(error.InvalidManifestPin, appendRestoreOptions(t.allocator, invalid.value, &body));
+        try t.expectEqual(0, body.count());
     }
 }
 

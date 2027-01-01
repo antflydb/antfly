@@ -1082,8 +1082,23 @@ pub const WalReplicaState = struct {
     /// A commit-only Ready can advance the store's commit cursor without
     /// another fsync when all entries through that cursor are already durable.
     pub fn confirmsCommit(self: *WalReplicaState, index: u64, term: u64) !bool {
-        if (index == 0 or index > self.durable_last_index or index > self.store.hard_state.commit_index) return false;
-        return try self.storage().term(index) == term;
+        const committed = try self.committedTerm(index) orelse return false;
+        return committed == term;
+    }
+
+    /// The caller holds the same mounted owner's lock that assigned the
+    /// proposal. A later election alone cannot rule out its commitment.
+    /// Only an applied, durable entry from a higher term at this exact
+    /// position excludes the proposal from the committed history.
+    pub fn confirmsProposalSuperseded(self: *WalReplicaState, index: u64, term: u64) bool {
+        if (term == 0 or self.append_in_progress or index > self.completed_applied_index) return false;
+        const replacement = (self.committedTerm(index) catch return false) orelse return false;
+        return replacement > term and replacement <= self.store.hard_state.current_term;
+    }
+
+    fn committedTerm(self: *WalReplicaState, index: u64) !?u64 {
+        if (index == 0 or index > self.durable_last_index or index > self.store.hard_state.commit_index) return null;
+        return try self.storage().term(index);
     }
 
     pub fn storage(self: *WalReplicaState) raft_engine.core.Storage {
@@ -4243,6 +4258,54 @@ test "wal replica state async append publishes on completion and retirement pres
         try operation.complete();
         try std.testing.expectEqual(@as(u64, 2), try state.storage().lastIndex());
     }
+}
+
+test "wal replica state proves supersession only for a committed replacement at the exact index" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/wal-replacement", .{tmp.sub_path});
+    defer a.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, root, 193, 1);
+    defer layout.deinit(a);
+    const cfg = WalReplicaStateConfig{
+        .checkpoint_replay_records_threshold = 0,
+        .checkpoint_replay_bytes_threshold = 0,
+        .applied_watermark_persist_interval = 1,
+    };
+    {
+        var state = try WalReplicaState.init(a, layout, cfg);
+        defer state.deinit();
+        try state.groupStorage().persistReady(193, .{
+            .hard_state = .{ .current_term = 4, .voted_for = 1, .commit_index = 1 },
+            .entries = &.{ .{ .term = 4, .index = 1 }, .{ .term = 4, .index = 2, .data = @constCast("first") } },
+        });
+        try state.setAppliedIndex(1);
+        try state.groupStorage().persistReady(193, .{
+            .hard_state = .{ .current_term = 6, .voted_for = 2, .commit_index = 1 },
+            .entries = &.{.{ .term = 6, .index = 2, .data = @constCast("replacement") }},
+        });
+        // A new term alone proves nothing about slot one. Even a durable
+        // replacement at slot two could itself be overwritten before commit.
+        try std.testing.expect(!state.confirmsProposalSuperseded(1, 4));
+        try std.testing.expect(!state.confirmsProposalSuperseded(2, 4));
+        try state.groupStorage().persistReady(193, .{
+            .hard_state = .{ .current_term = 6, .voted_for = 2, .commit_index = 2 },
+        });
+        try std.testing.expect(!state.confirmsProposalSuperseded(2, 4));
+        try state.setAppliedIndex(2);
+        try std.testing.expect(state.confirmsProposalSuperseded(2, 4));
+        try std.testing.expect(!state.confirmsProposalSuperseded(2, 6));
+        try std.testing.expect(!state.confirmsProposalSuperseded(2, 7));
+        try std.testing.expect(!state.confirmsProposalSuperseded(2, 0));
+        try std.testing.expect(!state.confirmsProposalSuperseded(0, 4));
+        try std.testing.expect(!state.confirmsProposalSuperseded(3, 4));
+    }
+    var recovered = try WalReplicaState.init(a, layout, cfg);
+    defer recovered.deinit();
+    try std.testing.expect(recovered.confirmsProposalSuperseded(2, 4));
+    try std.testing.expect(!recovered.confirmsProposalSuperseded(1, 4));
+    try std.testing.expect(try recovered.confirmsCommit(2, 6));
 }
 
 test "wal replica state commit-only Ready avoids sync and recovers only proven commit" {

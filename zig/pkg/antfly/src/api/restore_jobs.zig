@@ -218,6 +218,13 @@ pub const JobState = struct {
     updated_at_ms: u64,
     expires_at_ms: u64,
 
+    /// A direct restore with durable ordinal progress must finish that
+    /// protocol. A staging attempt, in contrast, keeps its own identity
+    /// across dispatch retries and may resume before its plan is published.
+    pub fn canStagePinnedTable(self: JobState) bool {
+        return self.table_manifest_sha256 != null and !tableAttempted(self, 0);
+    }
+
     pub fn expectedTableManifest(self: JobState) !?[32]u8 {
         const pin = self.table_manifest_sha256 orelse {
             if (self.format_version == immutable_inputs.table_manifest_job_version) return error.CorruptRestoreJobStore;
@@ -6391,6 +6398,16 @@ test "pinned table restore jobs retain exact input across retries" {
     try immutable_inputs.validateReference(a, running, accepted);
     var started = try std.json.parseFromSlice(JobState, a, running, .{});
     defer started.deinit();
+    try std.testing.expect(started.value.canStagePinnedTable());
+    var prior = started.value;
+    prior.staging_attempt_id = started.value.attempt_id;
+    try std.testing.expect(prior.canStagePinnedTable());
+    prior = started.value;
+    prior.active_table_index = 0;
+    try std.testing.expect(!prior.canStagePinnedTable());
+    prior = started.value;
+    prior.table_manifest_sha256 = null;
+    try std.testing.expect(!prior.canStagePinnedTable());
     const retry = try store.retryRunning(a, started.value, "NotLeader", 0);
     defer a.free(retry);
     try immutable_inputs.validateReference(a, retry, running);

@@ -54,11 +54,36 @@ def _interrupt_journal_publication(primary):
     # The read-only collector must reject this cut and leave cleanup to
     # the writer reopening the independently protected journal.
     generations = backups.directory_envelope_members(primary)[2]
-    with pytest.raises(ValueError, match="unexpected change journal member") as error:
+    assert staged.keys() <= generations.keys()
+    with pytest.raises(ValueError) as error:
         list(secondary_members(generations, {primary: {}}, {journal}))
-    assert any(str(error.value).endswith(str(path)) for path in staged)
+    assert str(error.value) in {
+        f"unfinished secondary index publication: {path}" for path in staged
+    }
+    assert current.read_bytes() == data
     assert all(path.read_bytes() == payload for path, payload in staged.items())
     return staged
+
+
+def test_interrupted_journal_publication_preserves_both_writes(tmp_path):
+    primary = tmp_path.resolve() / "table-db"
+    journal = primary / "change_journal"
+    wal = journal / "wal"
+    wal.mkdir(parents=True)
+    for path in (
+        primary / "directory.key",
+        journal / "directory.key",
+        journal / "manifest.bin",
+    ):
+        path.write_bytes(b"enrolled")
+    (journal / "wal.protection").write_bytes(bytes(64))
+    data = bytes(16) + struct.pack("<Q", 1) + bytes(44)
+    (wal / "index").write_bytes(data)
+    staged = _interrupt_journal_publication(primary)
+    assert staged == {
+        wal / "index.tmp-87123": data[: len(data) // 2],
+        wal / "index.tmp-87124": data,
+    }
 
 
 @e2e_resource("antfly_process")
@@ -576,19 +601,28 @@ def _check_local_postings(
     def settled():
         for label, (url, name, expected, group, node) in list(pending.items()):
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            # Give each pending voter a share of this round. The replica
+            # needs the same bound as the HTTP client so an abandoned
+            # probe cannot keep waiting for a storage owner on the peer.
+            timeout = min(5, remaining / len(pending))
+            timeout_ms = int(timeout * 1000)
+            if timeout_ms <= 0:
                 return False
             vector, sources = indexes[name]
             try:
                 response = session.post(
                     url,
-                    headers={"Authorization": None, **internal_service_headers()},
+                    headers={
+                        "Authorization": None,
+                        **internal_service_headers(),
+                        "X-Antfly-Timeout-Ms": str(timeout_ms),
+                    },
                     json={
                         "embeddings": {name: vector},
                         "indexes": [name],
                         "limit": max(4, len(sources) + len(retired) + 1),
                     },
-                    timeout=min(5, remaining / len(pending)),
+                    timeout=timeout,
                     allow_redirects=False,
                 )
             except (requests.Timeout, requests.ConnectionError) as exc:
@@ -643,6 +677,8 @@ def _recover_placement_indexes(
     raft_key_ids=None,
 ):
     """Audit every active group on every disk, including unchanged ranges."""
+    from recovery.encrypted_indexes import scan_interrupted_dense_postings
+
     assert groups and cluster.data_node_ids
     default_ring = Path(
         cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
@@ -675,7 +711,7 @@ def _recover_placement_indexes(
                     cluster.cli_binary, primary, owner, ring, "terms", "sparse"
                 )
             pending.update(
-                backups.verify_dense_postings(
+                scan_interrupted_dense_postings(
                     cluster.cli_binary,
                     primary,
                     owner,
@@ -821,12 +857,14 @@ def test_mixed_rejoin_writer_recovery_gate(case):
     cluster.restart_cold_majority.side_effect = (
         lambda *, metadata, voters, inspect_stopped: inspect_stopped()
     )
-    pending = {Path("wal-1.afps")}
+    postings = Path("indexes/generated/posting-segments")
+    pending = {postings / "wal-1.afpw"}
     scan = Mock(return_value=set())
     audit = Mock()
     check = Mock()
     if case == "replay":
-        scan.side_effect = [pending, pending, set()]
+        # Reclaiming a staging file can precede publication of the WAL tip.
+        scan.side_effect = [pending | {postings / "CURRENT.tmp-905"}, pending, set()]
     elif case == "persistent":
         scan.return_value = pending
     elif case == "scan":
@@ -897,7 +935,10 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
         _data_volume=volumes.__getitem__,
         restart_cold_majority=lambda *, inspect_stopped, **kw: inspect_stopped(),
     )
-    monkeypatch.setattr(backups, "verify_dense_postings", Mock(return_value=set()))
+    scan = Mock(return_value=set())
+    monkeypatch.setattr(
+        "recovery.encrypted_indexes.scan_interrupted_dense_postings", scan
+    )
     monkeypatch.setattr(backups, "_assert_table_protection", Mock())
     monkeypatch.setattr(backups, "verify_leann_files", Mock())
     filename = "leann.replica" if backend == "quepaxa" else "leann.store"
@@ -939,7 +980,7 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
         cluster, groups, markers, raft_key_ids=raft_ids
     )
     for probe in (
-        backups.verify_dense_postings,
+        scan,
         backups.verify_leann_files,
         collect_vector_inventory.collect,
     ):
@@ -1005,6 +1046,7 @@ def test_mixed_rejoin_mounts_verified_consensus_keys(
         cli_binary=tmp_path / "antfly",
         data_volumes=[tmp_path] * 3,
         data_node_ids=(4, 5, 6),
+        additional_data_ports={},
         data_procs=[Mock(), Mock(), Mock(poll=Mock(return_value=-9))],
         _data_volume=lambda node: tmp_path,
         voter_primary_keyrings={},
@@ -1041,8 +1083,15 @@ def test_mixed_rejoin_mounts_verified_consensus_keys(
                 name if rotated else "test",
             )
         (wal / "wal.protection").touch()
+        if backend == "quepaxa":
+            from blake3 import blake3
+
+            # Exercise the membership-selected cursor and generation recheck.
+            payload = b"QPC6" + struct.pack("<QQQ", 42, 1, 11) + bytes([11]) * 32
+            (wal.parent / "quepaxa-applied.v1").write_bytes(
+                payload + blake3(payload).digest()
+            )
     monkeypatch.setattr(backups, "_assert_table_workspace", Mock())
-    monkeypatch.setattr(backups, "_quepaxa_application", Mock(return_value=1))
     monkeypatch.setattr(
         backups,
         "_verify_directory_key",

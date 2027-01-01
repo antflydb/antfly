@@ -2818,6 +2818,7 @@ pub const MultiRaft = struct {
                         };
                         if (operation) |pending| {
                             self.consumeRecoveryPermit(completed.group_id, .persistence_ready_too_large);
+                            grp.pending_compact_index = completed.compact_index;
                             self.retainMaintenance(completed.group_id, pending, .snapshot);
                             return;
                         }
@@ -2852,6 +2853,7 @@ pub const MultiRaft = struct {
 
     fn finishSnapshotCompaction(self: *MultiRaft, grp: *group_mod.Group, completed: *const @FieldType(SnapshotBuildResult, "success")) !void {
         try grp.compactAppliedLogTo(completed.compact_index);
+        grp.pending_compact_index = 0;
         self.metrics.snapshot_compaction_completions += 1;
         self.metrics.snapshot_compaction_bytes += @intCast(completed.payload.len());
         self.metrics.snapshot_compaction_build_ns += completed.build_ns;

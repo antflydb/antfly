@@ -496,14 +496,14 @@ describeWithLibrary("protected tables", () => {
     for (const key of keys) expect((await table.get(read, key, true)).value.notes).toBe(key);
   });
 
-  it("recovers a staged v0.3.10 plaintext migration and restores a pinned hosted backup", async () => {
+  it("recovers a staged v0.3.12 plaintext migration and restores a pinned hosted backup", async () => {
     const { dir, open, secret, ring } = fixture();
     const source = join(dir, "source.afb");
     copyFileSync(
-      new URL("../../../../go/pkg/embedded/testdata/field-v0.3.10.afb", import.meta.url),
+      new URL("../../../../go/pkg/embedded/testdata/field-v0.3.12.afb", import.meta.url),
       source
     );
-    const pin = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954";
+    const pin = "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718";
     const wrong = "0".repeat(64);
     const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
     expect(digest(source)).toBe(pin);

@@ -376,6 +376,9 @@ pub const Installation = struct {
     predecessor: u64,
     authorization: [32]u8,
     replacement: ?Replacement = null,
+    // Set only for a replaying successor whose slot changed owners.
+    // Never populated by decoding the wire installation.
+    inherited_slot: ?Activation.InheritedSlot = null,
     record: Record,
 
     /// The member comes from the local applied replica descriptor. Do
@@ -406,21 +409,21 @@ pub const Installation = struct {
             member.node == 0 or member.store == 0 or member.replica == 0 or member.version == 0 or member.root == 0)
             return error.InvalidTimelineOwner;
         var historical = member;
-        if (selected.bindsPlacement(member)) {
+        if (self.inherited_slot == null and selected.bindsPlacement(member)) {
             if (member.version < selected.placement.version) return error.InvalidTimelineOwner;
             historical.version = selected.placement.version;
         }
         var mounted = selected;
         mounted.placement = historical;
         mounted.primary_root = lease.binding.root;
-        _ = try intent.validateMountedRange(mounted);
+        _ = try intent.validateOrderedMount(mounted, self.record.installed, self.inherited_slot);
         const lineage = (try intent.timeline()).lineage;
         const observed = lease.replayHead(lineage, self.record.bounds) catch |err| blk: {
             // Before first apply the source still owns the entire parent.
             // Only the exact frozen head may enter the rebase path.
             const cut = self.replacement orelse return err;
             if (err != error.InvalidTimelineOwner or lease.group != (if (cut.plan.kind == .merge) cut.plan.destination else cut.plan.source)) return err;
-            const change = try cut.parents.derive(&cut.plan, mounted, self.record.copy_predecessor, self.record.installed);
+            const change = try cut.parents.deriveOrdered(&cut.plan, mounted, self.record.copy_predecessor, self.record.installed, self.inherited_slot);
             const old = try lease.replayHead(lineage, change.parent.seal.?.bounds) orelse return err;
             if (!std.meta.eql(old, change.parent)) return error.InvalidTimelineBaseline;
             break :blk null;
@@ -467,10 +470,10 @@ pub const Installation = struct {
             .quepaxa = config,
         };
         if (self.replacement) |cut| {
-            const change = try cut.parents.derive(&cut.plan, mounted, self.record.copy_predecessor, self.record.installed);
+            const change = try cut.parents.deriveOrdered(&cut.plan, mounted, self.record.copy_predecessor, self.record.installed, self.inherited_slot);
             return change.apply(lease);
         }
-        return self.intent.installReplica(a, mounted, lease, self.record.installed, self.predecessor);
+        return self.intent.installOrderedReplica(a, mounted, lease, self.record.installed, self.predecessor, self.inherited_slot);
     }
 
     pub fn deinit(self: *const Installation) void {

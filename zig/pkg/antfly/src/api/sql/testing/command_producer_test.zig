@@ -2031,6 +2031,8 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
         lose_probe: bool = false,
         lose_cleanup_authority: bool = false,
         cleanup_deadline: ?u64 = null,
+        lost_attempt_deadline: ?u64 = null,
+        observed_deadline: ?u64 = null,
         trace: ?*Trace = null,
         monitor: ?*transactions.DurableSessionStore = null,
         drop_controls: []const producer.Phase = &.{},
@@ -2041,6 +2043,7 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
             if (self.lose_probe) {
                 self.lose_probe = false;
                 if (self.lose_cleanup_authority) self.cleanup_deadline = context.deadline_ns;
+                if (self.lost_attempt_deadline != null) self.observed_deadline = context.deadline_ns;
                 return error.ReadUnavailable;
             }
             if (self.reads_blocked) return error.ReadUnavailable;
@@ -2048,7 +2051,11 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
         }
         fn term(ptr: *anyopaque, context: local.api_operation.RequestContext) !?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.cleanup_deadline) |expected| try std.testing.expectEqual(@as(?u64, expected), context.deadline_ns);
+            if (self.cleanup_deadline) |expected| {
+                // A compare may reserve time for its receipt, never renew the cap.
+                const deadline = context.deadline_ns orelse return error.MissingCleanupDeadline;
+                try std.testing.expect(deadline <= expected and expected - deadline <= 2 * std.time.ns_per_s);
+            }
             if (self.lose_cleanup_authority) {
                 self.lose_cleanup_authority = false;
                 return error.MetadataSnapshotUnavailable;
@@ -2071,6 +2078,7 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
             };
             self.reads_blocked = fault == .read_unavailable;
             self.lose_probe = fault == .lost_probe;
+            if (self.lose_probe) self.lost_attempt_deadline = context.deadline_ns;
             if (applied) if (self.trace) |trace| {
                 if (context.sql_completion_submission) |witness| witness.* = true;
                 switch (try phase(self.monitor.?)) {
@@ -2260,10 +2268,17 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     // A committed FINISH can lose both the reply and the first read of
     // its receipt. Recover only by observing the exact indexed record.
     const before_receipt = host.proposals;
+    host.lost_attempt_deadline = null;
+    host.observed_deadline = null;
     host.fault = .lost_probe;
     try admitted.finish(a);
     try std.testing.expect(!host.lose_probe);
     try std.testing.expectEqual(before_receipt + 1, host.proposals);
+    // Even if the submitted FINISH uses all of its RPC budget, its
+    // receipt must still be observable under the original cleanup cap.
+    try std.testing.expect(host.lost_attempt_deadline != null);
+    try std.testing.expect(host.observed_deadline != null);
+    try std.testing.expect(host.lost_attempt_deadline.? < host.observed_deadline.?);
     try std.testing.expectEqual(.finishing, try phase(&source));
     try native.until(&source, .idle, 2);
     native.rejected_controls = 2;
@@ -4377,17 +4392,30 @@ test "SQL command producer native population read cancellation retains the paren
             }
             const guard = try Adapter.admissionFor(adapter.owner(), transaction_id);
             if (mode == 0) {
+                canceled.store(true, .release);
+                try std.testing.expectError(error.Canceled, coordinator.acquireRollbackExecution(transaction_id));
+                canceled.store(false, .release);
+            }
+            const lease = try coordinator.acquireRollbackExecution(transaction_id);
+            defer lease.release();
+            coordinator.borrowed_execution = &lease;
+            defer coordinator.borrowed_execution = null;
+            if (mode == 0) {
+                var other = guard;
+                other.id[0] ^= 1;
+                try std.testing.expectError(error.InvalidSqlBackendResponse, prepared.retireReadLocks(&server, user, &lease, coordinator.context, other));
+                try std.testing.expectError(error.InvalidSqlBackendResponse, coordinator.acquireRollbackExecution(transaction_id));
                 // An earlier lease on the same node cannot seal a read release
                 // or detach the live command, even for an empty data cohort.
                 var stale = guard;
                 stale.tenure = (guard.tenure orelse 0) +% 1;
-                try std.testing.expectError(error.SessionLeaseLost, prepared.retireReadLocks(&server, user, coordinator.context, stale));
+                try std.testing.expectError(error.SessionLeaseLost, prepared.retireReadLocks(&server, user, &lease, coordinator.context, stale));
                 var unchanged = (try durable.load(transaction_id)).?;
                 defer unchanged.deinit(a);
                 try std.testing.expect(unchanged.external_preparation == null and !unchanged.commit_execution_started and !unchanged.terminal_abort);
                 try std.testing.expectEqual(@as(usize, 0), native.original_admissions);
             }
-            const result = try prepared.retireReadLocks(&server, user, coordinator.context, guard);
+            const result = try prepared.retireReadLocks(&server, user, &lease, coordinator.context, guard);
             try std.testing.expectEqual(@as(usize, 0), native.original_admissions);
             if (mode == 2) {
                 try std.testing.expectEqual(local.sql_session.CommitOutcome.unknown, result.outcome);
@@ -4429,7 +4457,18 @@ test "SQL command producer native population read cancellation retains the paren
             var pending_release = terminal;
             pending_release.external_receipt_acknowledged = false;
             try std.testing.expectEqualDeep(Observation{ .outcome = .aborted }, Observation.fromSession(pending_release, seal));
+            if (mode == 0) {
+                const held = durable.mutationMutex();
+                try std.testing.expect(held.tryLock());
+                defer held.unlock();
+                const edit: connections.Action = .{ .terminal = .{ .id = connection, .txn_id = transaction_id } };
+                try std.testing.expectError(error.DeadlineExceeded, connections.mutateCommandControlled(&durable, edit, scope.principal, 0, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, &fence, .{ .deadline_ns = 0 }));
+            }
+            // The sealed abort is already visible. Upkeep cannot take the
+            // stripe, and detach must use the loan instead of reacquiring.
+            try std.testing.expect(server.txn_sessions.tryAcquireCommitExecution(transaction_id) == null);
             try adapter.owner().vtable.rollback(&adapter, scope, transaction_id);
+            try std.testing.expect(server.txn_sessions.tryAcquireCommitExecution(transaction_id) == null);
             var attached = try connections.load(&durable, a, connection, "alice", 0, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
             defer attached.deinit();
             try std.testing.expectEqual(.idle, attached.value.state);

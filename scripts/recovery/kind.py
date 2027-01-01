@@ -25,6 +25,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
@@ -477,7 +478,7 @@ _DRILL_FIELDS = {
         "post_restore_placement",
     },
 }
-_RUN_FIELDS = {"environment", "cluster", "started_at", "completed_at"}
+_RUN_FIELDS = {"environment", "cluster", "cluster_uid", "started_at", "completed_at"}
 _REPORT_FIELDS = {"audit", "status", "binary_sha256"} | _RUN_FIELDS
 
 
@@ -744,23 +745,68 @@ def _verify_fleet(report, audit):
         _verify_volumes(report, claims, auth, incarnation)
 
 
+def _cluster_uid(value):
+    """The local kind API server allocates canonical UUIDs to namespaces."""
+    if isinstance(value, str):
+        try:
+            uid = UUID(value)
+        except ValueError:
+            pass
+        else:
+            if uid.int and str(uid) == value:
+                return value
+    raise ValueError("invalid kind cluster UID")
+
+
+def _observe_cluster(config, cluster):
+    # A kind name survives cluster recreation. Pin the system namespace
+    # created at bootstrap using the same isolated context as the drill.
+    result = subprocess.run(
+        [
+            "kubectl",
+            "--kubeconfig",
+            str(config),
+            "--context",
+            "kind-" + cluster,
+            "get",
+            "namespace",
+            "kube-system",
+            "-o",
+            "json",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        check=True,
+        timeout=30,
+    )
+    namespace = json.loads(result.stdout, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(namespace, dict)
+        or namespace.get("apiVersion") != "v1"
+        or namespace.get("kind") != "Namespace"
+        or not isinstance(meta := namespace.get("metadata"), dict)
+        or meta.get("name") != "kube-system"
+        or meta.get("deletionTimestamp") is not None
+        or not isinstance(status := namespace.get("status"), dict)
+        or status.get("phase") != "Active"
+    ):
+        raise ValueError("expected an active kind kube-system namespace")
+    return _cluster_uid(meta.get("uid"))
+
+
 def _check_run(report, *, cluster=None, max_age=None):
     """A saved local receipt never qualifies a hosted environment."""
     name = report.get("cluster")
     if (
         report.get("environment") != "kind"
         or (cluster is not None and name != cluster)
-        or (
-            "cluster" in report
-            and (
-                not isinstance(name, str)
-                or not name
-                or not name.isprintable()
-                or name.strip() != name
-            )
-        )
+        or not isinstance(name, str)
+        or not name
+        or not name.isprintable()
+        or name.strip() != name
     ):
         raise ValueError("unexpected kind cluster or environment")
+    _cluster_uid(report.get("cluster_uid"))
     now = datetime.now(UTC)
     error = "unexpected kind drill time interval"
     start, end = audit_interval(report, not_after=now, error=error)
@@ -822,6 +868,7 @@ def main(drill, *, data=False):
                 timeout=30,
             )
         started = audit_timestamp()
+        cluster_uid = _observe_cluster(config, args.cluster)
         options = {"shards": args.shards} if data else {}
         report = drill(
             config,
@@ -833,11 +880,14 @@ def main(drill, *, data=False):
         qualify_report(report, args.binary_sha256, **options)
         if report.keys() & _RUN_FIELDS:
             raise ValueError("cannot relabel a previous kind drill")
+        if _observe_cluster(config, args.cluster) != cluster_uid:
+            raise ValueError("kind cluster UID changed during drill")
         report.update(
             started_at=started,
             completed_at=audit_timestamp(),
             environment="kind",
             cluster=args.cluster,
+            cluster_uid=cluster_uid,
         )
         _check_run(report, cluster=args.cluster)
         print(json.dumps(report, sort_keys=True))
@@ -868,7 +918,8 @@ def _reconcile(source, expected, *, cluster, shards):
         "started_at": report["started_at"],
         "completed_at": report["completed_at"],
         **{key: report[key] for key in _LITE_TIMINGS if key in report},
-        **({"cluster": report["cluster"]} if "cluster" in report else {}),
+        "cluster": report["cluster"],
+        "cluster_uid": report["cluster_uid"],
         "binary_sha256": expected,
         "report_sha256": source.sha256,
         "status": "consistent",
@@ -916,10 +967,14 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
 
     # The four files are independent inputs. Recheck the earliest observation
     # and every input generation together after the last report has passed.
+    cluster_uids = {item["cluster_uid"] for item in results.values()}
+    if len(cluster_uids) != 1:
+        raise ValueError("different kind cluster UIDs across drills")
     summary = {
         "audit": "kind-recovery-suite",
         "environment": "kind",
         "cluster": cluster,
+        "cluster_uid": cluster_uids.pop(),
         "shards": shards,
         "binary_sha256": expected,
         "started_at": min(item["started_at"] for item in results.values()),

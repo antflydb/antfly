@@ -27,6 +27,10 @@ from recovery.key_dependency import EnvelopeDependency
 from recovery.kind import replay, qualify_report, rotation_evidence, rotation_scripts
 
 
+CLUSTER_UID = "dc89459c-6b76-471b-942c-770d5c372191"
+RECREATED_UID = "87d322a0-27d6-4644-be41-9693ed88908c"
+
+
 def lite_report():
     def protection(role, key, member, scope, recovery):
         return dict(
@@ -227,6 +231,8 @@ def test_kind_lite_rekey_requires_ordered_intervals_within_drill(elapsed):
     row = dict(
         lite_report(),
         environment="kind",
+        cluster="restore-fixture",
+        cluster_uid=CLUSTER_UID,
         started_at="2026-12-18T10:20:00Z",
         completed_at="2026-12-18T10:20:00Z",
     )
@@ -2547,6 +2553,7 @@ def kind_suite(tmp_path, monkeypatch, request):
         report.update(
             environment="kind",
             cluster="restore-fixture",
+            cluster_uid=CLUSTER_UID,
             started_at=f"2026-12-18T10:2{i}:00Z",
             completed_at=f"2026-12-18T10:2{i + 1}:00Z",
         )
@@ -2586,6 +2593,8 @@ def test_kind_suite_requires_complete_pinned_local_evidence(kind_suite, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "consistent"
     assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    assert result["cluster_uid"] == CLUSTER_UID
+    assert {row["cluster_uid"] for row in result["drills"].values()} == {CLUSTER_UID}
     assert result["started_at"] == "2026-12-18T10:20:00Z"
     assert result["completed_at"] == "2026-12-18T10:24:00Z"
     assert result["shards"] == 1 and result["binary_sha256"] == "ab" * 32
@@ -2608,6 +2617,22 @@ def test_kind_suite_requires_complete_pinned_local_evidence(kind_suite, capsys):
         with pytest.raises(SystemExit, match="2"):
             replay(changed)
         assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_kind_suite_rejects_recreated_cluster_with_same_name(kind_suite, index):
+    from recovery import kind
+
+    path, _ = kind_suite[index]
+    report = json.loads(path.read_bytes())
+    report["cluster_uid"] = RECREATED_UID
+    qualify_report(report, "ab" * 32)
+    path.write_text(json.dumps(report))
+    kind_suite[index] = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="cluster UID"):
+        kind.qualify_suite(
+            kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
+        )
 
 
 @pytest.mark.parametrize(
@@ -2751,6 +2776,8 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     report = dict(
         fleet_report(),
         environment="kind",
+        cluster="restore-fixture",
+        cluster_uid=CLUSTER_UID,
         started_at="2026-12-18T10:20:00Z",
         completed_at="2026-12-18T10:25:00Z",
     )
@@ -2767,7 +2794,8 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "consistent" and result["report_sha256"] == digest
-    assert result["environment"] == "kind" and "cluster" not in result
+    assert result["environment"] == "kind" and result["cluster"] == "restore-fixture"
+    assert result["cluster_uid"] == CLUSTER_UID
     with pytest.raises(SystemExit, match="2"):
         replay([*args, "--cluster", "test"])
     replay([*args, "--report-sha256", digest])
@@ -2777,12 +2805,19 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
         replay([*args, "--report-sha256", digest])
     for changes in [
         dict(environment="hosted"),
+        dict(cluster_uid="not-a-uid"),
+        dict(cluster_uid=True),
+        dict(cluster_uid="00000000-0000-0000-0000-000000000000"),
         dict(completed_at="9999-12-18T10:25:00Z"),
         dict(started_at="2026-12-18T10:26:00Z"),
         dict(completed_at=None),
         dict(binary_sha256="1" * 64),
     ]:
         path.write_text(json.dumps(dict(report, **changes)))
+        with pytest.raises(SystemExit, match="2"):
+            replay(args)
+    for field in ("cluster", "cluster_uid"):
+        path.write_text(json.dumps({k: v for k, v in report.items() if k != field}))
         with pytest.raises(SystemExit, match="2"):
             replay(args)
     path.write_text(json.dumps(report))
@@ -2793,10 +2828,48 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
         replay(args)
 
 
-def test_kind_drill_cannot_relabel_a_previous_run(monkeypatch, capsys):
+@pytest.fixture
+def kind_observations(monkeypatch):
     from recovery import kind
 
-    monkeypatch.setattr(kind.subprocess, "run", lambda *args, **kwargs: None)
+    observations = []
+    config = None
+
+    def run(command, **kwargs):
+        nonlocal config
+        assert kwargs["check"] and kwargs["timeout"] == 30
+        if command[0] == "kind":
+            assert command == ["kind", "get", "kubeconfig", "--name", "restore-fixture"]
+            config = kwargs["stdout"].name
+            return
+        assert command == [
+            "kubectl",
+            "--kubeconfig",
+            config,
+            "--context",
+            "kind-restore-fixture",
+            "get",
+            "namespace",
+            "kube-system",
+            "-o",
+            "json",
+        ]
+        observed = observations.pop(0)
+        if observed == "inaccessible":
+            raise subprocess.CalledProcessError(1, command)
+        namespace = dict(
+            apiVersion="v1",
+            kind="Namespace",
+            metadata=dict(name="kube-system", uid=CLUSTER_UID),
+            status=dict(phase="Active"),
+        )
+        if isinstance(observed, dict):
+            namespace.update(observed)
+        else:
+            namespace["metadata"]["uid"] = observed
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(namespace))
+
+    monkeypatch.setattr(kind.subprocess, "run", run)
     binary = lite_report()["binary_sha256"]
     monkeypatch.setattr(
         "sys.argv",
@@ -2811,16 +2884,72 @@ def test_kind_drill_cannot_relabel_a_previous_run(monkeypatch, capsys):
         ],
     )
 
+    return observations
+
+
+def test_kind_drill_cannot_relabel_a_previous_run(kind_observations, capsys):
+    from recovery import kind
+
+    kind_observations.extend([CLUSTER_UID, CLUSTER_UID])
+
     def drill(*args, expected_binary):
-        assert expected_binary == binary
+        assert kind_observations == [CLUSTER_UID]
+        assert expected_binary == lite_report()["binary_sha256"]
         return lite_report()
 
     kind.main(drill)
     result = json.loads(capsys.readouterr().out)
     assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    assert result["cluster_uid"] == CLUSTER_UID and not kind_observations
+    kind_observations.append(CLUSTER_UID)
     with pytest.raises(ValueError, match="relabel"):
         kind.main(lambda *args, **kwargs: dict(result, cluster="old"))
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "final",
+    [
+        RECREATED_UID,
+        None,
+        "inaccessible",
+        dict(metadata=dict(name="default", uid=CLUSTER_UID)),
+        dict(
+            metadata=dict(
+                name="kube-system",
+                uid=CLUSTER_UID,
+                deletionTimestamp="2026-12-18T10:25:00Z",
+            )
+        ),
+        dict(status=dict(phase="Terminating")),
+    ],
+)
+def test_kind_drill_requires_final_cluster_observation(
+    kind_observations, capsys, final
+):
+    from recovery import kind
+
+    kind_observations.extend([CLUSTER_UID, final])
+
+    def drill(*args, **kwargs):
+        assert kind_observations == [final]
+        return lite_report()
+
+    error = subprocess.CalledProcessError if final == "inaccessible" else ValueError
+    with pytest.raises(error):
+        kind.main(drill)
+    assert not kind_observations and not capsys.readouterr().out
+
+
+def test_kind_drill_requires_cluster_identity_before_dispatch(
+    kind_observations, capsys
+):
+    from recovery import kind
+
+    kind_observations.append(None)
+    with pytest.raises(ValueError, match="cluster UID"):
+        kind.main(lambda *a, **kw: pytest.fail("started an unbound drill"))
+    assert not kind_observations and not capsys.readouterr().out
 
 
 def test_kind_replay_checks_cluster_and_oldest_observation(
@@ -2842,6 +2971,7 @@ def test_kind_replay_checks_cluster_and_oldest_observation(
         lite_report(),
         environment="kind",
         cluster="restore-fixture",
+        cluster_uid=CLUSTER_UID,
         started_at="2026-12-18T10:20:00Z",
         completed_at="2026-12-18T10:25:00Z",
     )
@@ -2893,6 +3023,8 @@ def test_replay_rechecks_mounted_report_after_qualification(tmp_path, monkeypatc
     report = dict(
         fleet_report(),
         environment="kind",
+        cluster="restore-fixture",
+        cluster_uid=CLUSTER_UID,
         started_at="2026-12-18T10:20:00Z",
         completed_at="2026-12-18T10:25:00Z",
     )

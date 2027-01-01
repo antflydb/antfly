@@ -82,7 +82,7 @@ pub fn submit(
             err == error.MetadataProposalApplyTimeout or
             (authority.isRetryableError(err) and !authority.isMutationNotAdmittedError(err)))
         {
-            if (observeCreatedBinding(server.source, alloc, context, scope, physical_name, null)) return;
+            if (observeCreatedBinding(server.source, alloc, server.hotStandbyMutationPolicy(), context, scope, physical_name, null)) return;
             return error.MetadataMutationOutcomeUnknown;
         }
         return err;
@@ -228,7 +228,11 @@ pub fn matchesInitialAdmission(a: std.mem.Allocator, bytes: []const u8, expected
 }
 
 /// Reconciliation is read-only and shares the original request's budget.
-fn observationContext(request: Context) ?Context {
+fn observationContext(policy: http.HotStandbyMutationPolicySnapshot, request: Context) ?Context {
+    // In whole-instance HA the local binding and durable replication outbox
+    // commit together, before the required standby acknowledges the record.
+    // Even an exact physical name or FK reservation cannot prove that ack.
+    if (policy.catalog_create_enabled) return null;
     var read = request.platformDeadline() catch return null;
     read.deadline_ns = @min(read.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
     read.deadline_io = null;
@@ -239,8 +243,8 @@ fn observationContext(request: Context) ?Context {
 
 /// For server-generated per-attempt physical names only. This proves the
 /// create was published, never the receipt needed to roll back a restore.
-pub fn observeCreatedBinding(source: anytype, a: std.mem.Allocator, request: Context, target: catalog.Target, physical_name: []const u8, service: ?catalog.ServiceOwner) bool {
-    const read = observationContext(request) orelse return false;
+pub fn observeCreatedBinding(source: anytype, a: std.mem.Allocator, policy: http.HotStandbyMutationPolicySnapshot, request: Context, target: catalog.Target, physical_name: []const u8, service: ?catalog.ServiceOwner) bool {
+    const read = observationContext(policy, request) orelse return false;
     const bytes = source.systemCatalog(a, read, .{ .resolve = target }) catch return false;
     defer a.free(bytes);
     const parsed = record_reader.parseFromSlice(?catalog.ResolvedTable, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
@@ -252,10 +256,10 @@ pub fn observeCreatedBinding(source: anytype, a: std.mem.Allocator, request: Con
 
 /// A lost BEGIN response permits one consistent observation, never a new
 /// reservation. The caller already owns both public response buffers.
-pub fn observeInitialAdmission(source: anytype, a: std.mem.Allocator, request: Context, expected: Server.FkInitialCreateBegin, digest: publication.Digest) Server.FkInitialCreateBegin {
+pub fn observeInitialAdmission(source: anytype, a: std.mem.Allocator, policy: http.HotStandbyMutationPolicySnapshot, request: Context, expected: Server.FkInitialCreateBegin, digest: publication.Digest) Server.FkInitialCreateBegin {
     var unknown = expected;
     unknown.state = .admission_unknown;
-    const read = observationContext(request) orelse return unknown;
+    const read = observationContext(policy, request) orelse return unknown;
     const bytes = source.systemCatalog(a, read, .{ .fk_initial_create_status = expected.child_table_id }) catch return unknown;
     defer a.free(bytes);
     read.ensureActive() catch return unknown;
@@ -283,16 +287,23 @@ test "catalog creation observes only the exact scoped physical binding after a l
     var submitted = true;
     const context: Context = .{ .sql_completion_submission = &submitted };
     var source: Source = .{};
-    try std.testing.expect(observeCreatedBinding(&source, a, context, scoped, physical, null));
-    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, "table:replacement", null));
-    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, .memory));
+    const synchronous: http.HotStandbyMutationPolicySnapshot = .{
+        .failover_safe_mutations_only = true,
+        .catalog_create_enabled = true,
+        .remote_apply_mutations_enabled = true,
+    };
+    try std.testing.expect(!observeCreatedBinding(&source, a, synchronous, context, scoped, physical, null));
+    try std.testing.expectEqual(@as(usize, 0), source.reads);
+    try std.testing.expect(observeCreatedBinding(&source, a, .{}, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{}, context, scoped, "table:replacement", null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{}, context, scoped, physical, .memory));
     source.answer.?.table_id = 0;
-    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{}, context, scoped, physical, null));
     source.answer = null;
-    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{}, context, scoped, physical, null));
     source.failure = error.MetadataLinearizableReadTimeout;
-    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
-    try std.testing.expect(!observeCreatedBinding(&source, a, .{ .deadline_ns = 1 }, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{}, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{}, .{ .deadline_ns = 1 }, scoped, physical, null));
     try std.testing.expectEqual(@as(usize, 6), source.reads);
 }
 
@@ -323,9 +334,11 @@ test "catalog creation observes only the exact initial FK reservation after a lo
     var submitted = true;
     const context: Context = .{ .fk_generation_publication_authority = true, .sql_completion_submission = &submitted };
     var source: Source = .{ .proof = proof };
-    try std.testing.expectEqualDeep(expected, observeInitialAdmission(&source, a, context, expected, digest));
+    try std.testing.expectEqualDeep(expected, observeInitialAdmission(&source, a, .{}, context, expected, digest));
     var unknown = expected;
     unknown.state = .admission_unknown;
+    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, .{ .catalog_create_enabled = true }, context, expected, digest));
+    try std.testing.expectEqual(@as(usize, 1), source.reads);
     for (0..6) |index| {
         source.proof = proof;
         switch (index) {
@@ -337,12 +350,12 @@ test "catalog creation observes only the exact initial FK reservation after a lo
             5 => source.proof.revision = 0,
             else => unreachable,
         }
-        try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, context, expected, digest));
+        try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, .{}, context, expected, digest));
     }
     source.proof = proof;
     source.failure = error.GenerationPublicationNotFound;
-    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, context, expected, digest));
-    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, .{ .deadline_ns = 0 }, expected, digest));
+    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, .{}, context, expected, digest));
+    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, .{}, .{ .deadline_ns = 0 }, expected, digest));
     try std.testing.expectEqual(@as(usize, 8), source.reads);
     try std.testing.expect(submitted);
 }

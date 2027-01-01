@@ -6936,12 +6936,12 @@ pub const ApiHttpServer = struct {
         const response = self.source.systemCatalog(alloc, trusted, .{ .fk_initial_create_begin = plan }) catch |err| switch (err) {
             error.MetadataAdmissionMemoryUnavailable => return error.OutOfMemory,
             error.GenerationPublicationChanged => return error.CatalogGenerationChanged,
-            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest),
+            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, self.hotStandbyMutationPolicy(), trusted, result, expected_digest),
             else => return err,
         };
         defer alloc.free(response);
         if (!catalog_create.matchesInitialAdmission(alloc, response, result, expected_digest))
-            return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest);
+            return catalog_create.observeInitialAdmission(self.source, alloc, self.hotStandbyMutationPolicy(), trusted, result, expected_digest);
         return result;
     }
 
@@ -15413,6 +15413,13 @@ pub const ApiHttpServer = struct {
                 error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
                 error.ApplicationDecoderUnavailable => error.BackupDecoderUnavailable,
                 error.BackupSealWalBudgetExceeded => error.BackupSealWalBudgetExceeded,
+                // A lost cohort reply may leave an admitted job. Keep the
+                // non-retryable public outcome and the internal phase for
+                // recovery instead of inviting another backup request.
+                error.MetadataMutationOutcomeUnknown => blk: {
+                    self.cause = cause;
+                    break :blk error.BackupOutcomeAmbiguous;
+                },
                 else => self.internal(cause),
             };
         }
@@ -18418,6 +18425,7 @@ pub const ApiHttpServer = struct {
             error.Corrupted => return error.Corrupted,
             error.IncompletePublishedSnapshot => return error.IncompletePublishedSnapshot,
             else => {
+                if (queryCatalogReadError(err)) |catalog| return catalog;
                 std.log.err("public table query execution failed table={s} err={}", .{ table_name, err });
                 return error.InternalFailure;
             },
@@ -18594,6 +18602,34 @@ pub const ApiHttpServer = struct {
         return result;
     }
 
+    // Borrow both controls through synchronous owner reads and any derived
+    // projection. Translate deadlines for dispatch, but check the original
+    // clocks and fallible checkpoints again when the owner replies.
+    const LookupControl = struct {
+        request: table_catalog.RoutingBudget,
+        options: table_catalog.RoutingBudget,
+        cancellation: table_catalog.AdmissionCancellation,
+
+        fn init(request: *const api_operation.RequestContext, opts: *const db_mod.types.LookupOptions) LookupControl {
+            return .{
+                .request = .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io },
+                .options = .{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io },
+                .cancellation = .{ .request = request.cancellation, .admission = opts.cancellation orelse .none },
+            };
+        }
+
+        fn deadline(self: *const LookupControl, clock: table_catalog.RoutingBudget) ?u64 {
+            const caller = clock.deadlineFrom(self.request);
+            const local = clock.deadlineFrom(self.options) orelse return caller;
+            return @min(caller orelse std.math.maxInt(u64), local);
+        }
+
+        fn checkDeadlines(self: *const LookupControl) !void {
+            if (self.request.deadline_ns) |cutoff| if (self.request.nowNs() >= cutoff) return error.DeadlineExceeded;
+            if (self.options.deadline_ns) |cutoff| if (self.options.nowNs() >= cutoff) return error.DeadlineExceeded;
+        }
+    };
+
     /// Point reads use the same bounded cold-runtime readiness policy as
     /// public queries. A successful table creation or write should not expose
     /// an internal read-cache installation race to the next lookup, while
@@ -18613,40 +18649,27 @@ pub const ApiHttpServer = struct {
         const retry_io = self.sharedApiIo();
         const clock = table_catalog.RoutingBudget.initIo(null, retry_io);
         const start_ns = clock.nowNs();
-        var retry_deadline_ns = clock.deadlineFrom(.{
-            .deadline_ns = request.deadline_ns,
-            .io = request.deadline_io,
-        });
-        if (clock.deadlineFrom(.{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io })) |deadline|
-            retry_deadline_ns = if (retry_deadline_ns) |current| @min(current, deadline) else deadline;
+        const control = LookupControl.init(&request, &opts);
+        const retry_deadline_ns = control.deadline(clock);
         const attempt_deadline_ns: ?u64 = if (retry_timeout_ns != 0)
             @min(retry_deadline_ns orelse std.math.maxInt(u64), start_ns +| retry_timeout_ns)
         else
             retry_deadline_ns;
-        const Cancellation = struct {
-            request: CancellationToken,
-            options: ?CancellationToken,
-            fn check(ptr: *const anyopaque) bool {
-                const self_: *const @This() = @ptrCast(@alignCast(ptr));
-                return self_.request.isCancelled() or if (self_.options) |token| token.isCancelled() else false;
-            }
-        };
-        var cancellation = Cancellation{ .request = request.cancellation, .options = opts.cancellation };
         var scoped = opts;
         // The first ordinary read keeps its caller budget. The readiness
         // ceiling applies only after a transient readiness failure, never to
         // a successful long-running read admitted with a larger deadline.
         scoped.execution_deadline_ns = retry_deadline_ns;
         scoped.execution_io = clock.io;
-        scoped.cancellation = .{ .ptr = &cancellation, .is_cancelled_fn = Cancellation.check };
+        scoped.cancellation = control.cancellation.token();
         var retrying = false;
         var last_readiness_error: anyerror = error.StorageReadTemporarilyUnavailable;
         while (true) {
             try ensureTableOperationActive(request);
-            try ensureRequestActive(scoped.cancellation);
+            try ensureRequestActive(opts.cancellation);
             if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
             if (retrying and retryDeadlineExpired(attempt_deadline_ns, clock.nowNs())) return last_readiness_error;
-            return source.lookup(alloc, table_name, key, scoped, consistency) catch |err| switch (err) {
+            var reply = source.lookup(alloc, table_name, key, scoped, consistency) catch |err| switch (err) {
                 error.Timeout,
                 error.DeadlineExceeded,
                 // A mounted replica can fail its quorum barrier while
@@ -18681,7 +18704,7 @@ pub const ApiHttpServer = struct {
                     if (timed_out) {
                         // Match cancellation at the normal retry sleep boundary.
                         try ensureRequestActive(scoped.cancellation);
-                        try ensureTableOperationActive(request);
+                        try control.checkDeadlines();
                         if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
                         if (consistency != .read_index or retry_timeout_ns == 0) return err;
                     }
@@ -18710,6 +18733,15 @@ pub const ApiHttpServer = struct {
                 },
                 else => return err,
             };
+            errdefer if (reply) |*owned| owned.deinit(alloc);
+            // Absence is also a successful read. Never release either result
+            // after cancellation or the expiry of a retried readiness gate.
+            try ensureRequestActive(scoped.cancellation);
+            try control.checkDeadlines();
+            const now_ns = clock.nowNs();
+            if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.DeadlineExceeded;
+            if (retrying and retryDeadlineExpired(attempt_deadline_ns, now_ns)) return last_readiness_error;
+            return reply;
         }
     }
 
@@ -19931,7 +19963,7 @@ pub const ApiHttpServer = struct {
             .cancellation = query.cancellation orelse .none,
         };
         const table = (try self.queryTableDefinition(a, resolver, table_name, request)) orelse return null;
-        const selected = try scope.selectAlloc(a, table.indexes_json, query.*);
+        const selected = try scope.selectForStatementAlloc(a, table.indexes_json, query.*, tables_api.hasDocumentStatementOwner(&table));
         if (selected.roots.len == 0 and !selected.all_artifacts) return null;
         try distributed_graph.requireArtifactGraphFilters(a, query.*);
         if (selected.index_fences.len != 0) {
@@ -23995,7 +24027,7 @@ pub const ApiHttpServer = struct {
                 defer arena.deinit();
                 const tmp = arena.allocator();
                 const bounded = try artifactReadBudget(context);
-                const route = try table_catalog.routedGroupSnapshotUntil(tmp, server.catalogSource(), self.table, member.key, bounded.deadline_ns);
+                const route = try table_catalog.routedGroupSnapshotForRead(tmp, server.catalogSource(), self.table, member.key, bounded);
                 const fence = route.fence() orelse return error.TopologyChanged;
                 if (fence.table_id != self.table_id) return error.CatalogGenerationChanged;
                 var raw = (try server.contextGroupRead(tmp, bounded, fence, self.table, .{
@@ -24308,7 +24340,7 @@ pub const ApiHttpServer = struct {
 
     fn readArtifactDependencies(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, expected_id: ?u64, key: []const u8, artifact: []const u8, enforce_sources: bool) !ArtifactDependencyRead {
         const bounded = try artifactReadBudget(request);
-        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, bounded.deadline_ns);
+        const route = try table_catalog.routedGroupSnapshotForRead(a, self.catalogSource(), table, key, bounded);
         const fence = route.fence() orelse return error.TopologyChanged;
         if (expected_id) |id| if (id != fence.table_id) return error.CatalogGenerationChanged;
         const names = &[_][]const u8{artifact};
@@ -24809,8 +24841,12 @@ pub const ApiHttpServer = struct {
         }
         if (names.len == 0 and derived.count() == 0) return null;
         const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-        const bounded = try artifactReadBudget(request);
-        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, bounded.deadline_ns);
+        const control = LookupControl.init(&request, &opts);
+        var projection = request;
+        projection.cancellation = control.cancellation.token();
+        projection.deadline_ns = control.deadline(.{ .io = request.deadline_io });
+        const bounded = try artifactReadBudget(projection);
+        const route = try table_catalog.routedGroupSnapshotForRead(a, self.catalogSource(), table, key, bounded);
         const fence = route.fence() orelse return error.TopologyChanged;
         const wire = local.storage_db_context_host_wire;
         var catalog: ?ProjectionCatalog = null;
@@ -24880,12 +24916,17 @@ pub const ApiHttpServer = struct {
             removed = try self.filterPointStatements(a, bounded, statements.items, &artifacts.object) or removed;
         }
         try bounded.ensureActive();
+        try control.checkDeadlines();
         if (!removed) return null;
         for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field| {
             const values = doc.object.get(field) orelse continue;
             if (values == .object and values.object.count() == 0) _ = doc.object.orderedRemove(field);
         }
-        return try record_json.valueAlloc(alloc, doc, .{});
+        const visible = try record_json.valueAlloc(alloc, doc, .{});
+        errdefer alloc.free(visible);
+        try bounded.ensureActive();
+        try control.checkDeadlines();
+        return visible;
     }
 
     fn filterDerivedProjections(
@@ -25114,7 +25155,7 @@ pub const ApiHttpServer = struct {
         for (sources) |source| {
             const producer = @import("context_host.zig").findByName(catalog.tables, source) orelse return error.CatalogGenerationChanged;
             const bounded = try artifactReadBudget(request);
-            var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), source, "", "", bounded.deadline_ns);
+            var span = try table_catalog.routedSpanSnapshotForRead(a, self.catalogSource(), source, "", "", bounded);
             defer span.deinit(a);
             if (span.table_id != producer.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
             for (0..span.group_ids.len) |index| {
@@ -25337,7 +25378,7 @@ pub const ApiHttpServer = struct {
                 defer if (filter) |*f| f.deinit();
                 const own_identity = identities[reader.table];
                 const bounded = try artifactReadBudget(request);
-                var span = try table_catalog.routedSpanSnapshotUntil(alloc, self.catalogSource(), dependent.name, "", "", bounded.deadline_ns);
+                var span = try table_catalog.routedSpanSnapshotForRead(alloc, self.catalogSource(), dependent.name, "", "", bounded);
                 defer span.deinit(alloc);
                 if (span.table_id != dependent.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
                 for (0..span.group_ids.len) |shard_index| {
@@ -25708,7 +25749,7 @@ pub const ApiHttpServer = struct {
             };
             if (server.cfg.auth_enabled or request.principal != null) {
                 admission.request = try artifactReadBudget(request);
-                const route = try table_catalog.routedGroupSnapshotUntil(arena, server.catalogSource(), table, key, admission.request.deadline_ns);
+                const route = try table_catalog.routedGroupSnapshotForRead(arena, server.catalogSource(), table, key, admission.request);
                 const fence = route.fence() orelse return error.TopologyChanged;
                 admission.owner_id = fence.table_id;
             }
@@ -26441,7 +26482,11 @@ pub const ApiHttpServer = struct {
         var cluster_cleanup_safe = true;
         var table_outcome_ambiguous = false;
         errdefer if (zig017_return_error) |err| if (!cluster_committed) {
+            // A lost cohort reply already spent its observation budget.
+            // Let the exact-attempt worker reconcile it instead of making
+            // another full catalog read before returning the ambiguity.
             if (cluster_cleanup_safe and
+                err != error.BackupOutcomeAmbiguous and
                 err != error.Canceled and
                 err != error.Cancelled and
                 err != error.DeadlineExceeded and
@@ -26583,7 +26628,7 @@ pub const ApiHttpServer = struct {
                     zig017_return_error = error.MetadataCapabilityUnavailable;
                     break :zig017_failure error.MetadataCapabilityUnavailable;
                 },
-                else => return trace.internal(err) catch |zig017_err| {
+                else => return trace.preparationError(err) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 },
@@ -31204,7 +31249,7 @@ pub const ApiHttpServer = struct {
             error.MetadataMutationOutcomeUnknown => {
                 // Provision the control row only after a fresh catalog read
                 // identifies the service-owned binding for this attempt.
-                if (!catalog_create.observeCreatedBinding(self.source, alloc, context, target, physical, .memory)) return err;
+                if (!catalog_create.observeCreatedBinding(self.source, alloc, self.hotStandbyMutationPolicy(), context, target, physical, .memory)) return err;
                 return;
             },
             else => return err,
@@ -32179,8 +32224,9 @@ pub const ApiHttpServer = struct {
         self: *ApiHttpServer,
         table_name: []const u8,
         body: []const u8,
-        err: anyerror,
+        failure: anyerror,
     ) !contextual_operations.OwnedResponse {
+        const err = queryCatalogReadError(failure) orelse failure;
         return switch (err) {
             error.ForeignConnectionFailed => try contextualForeignSourceFailureResponse(self.alloc, table_name, .connection),
             error.ForeignQueryFailed => try contextualForeignSourceFailureResponse(self.alloc, table_name, .execution),
@@ -34681,7 +34727,14 @@ pub const ApiHttpServer = struct {
                         return;
                     };
                     defer independent.deinit(self.alloc);
-                    if (self.cfg.stage_independent_table_restores or independent.content_policy == .schema_only or
+                    // A direct create can leave a reserved name with no owner
+                    // after a crash. Stage pinned server exports under the job's
+                    // durable incarnation before exposing their destination.
+                    // Raw Lite imports have no source table identity to stage.
+                    const stage_pinned = self.cfg.deployment_mode.isStandalone() and state.canStagePinnedTable() and
+                        independent.format == .portable and independent.table_id != 0 and
+                        self.source.vtable.get_restore_staging != null and self.source.vtable.apply_restore_staging != null;
+                    if (self.cfg.stage_independent_table_restores or stage_pinned or independent.content_policy == .schema_only or
                         try @import("../metadata/restore_staging.zig").needsTriggerHandoff(self.alloc, independent.schema_json))
                     {
                         const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, restore, state.destination_authorization_principal) catch |failure| {
@@ -40472,10 +40525,28 @@ fn applyAuthenticatedIdentityToJoinRequest(
     }
 }
 
+/// A catalog miss while acquiring or revalidating a read is an operational
+/// failure. Only translate errors that identify the catalog dependency.
+/// A retained read or an authorization check may have already run, so
+/// the caller gets the failure without executing the statement again.
+fn queryCatalogReadError(err: anyerror) ?error{ Timeout, DistributedQueryUnavailable } {
+    return switch (err) {
+        error.CatalogRoutingSnapshotTimeout => error.Timeout,
+        error.MetadataSnapshotHeadMismatch,
+        error.MetadataSnapshotUnavailable,
+        error.MetadataLinearizableReadTimeout,
+        error.CatalogRoutingUnavailable,
+        error.CatalogProjectionRefreshRequired,
+        => error.DistributedQueryUnavailable,
+        else => null,
+    };
+}
+
 /// Multiple dependencies and the client connection share transport errors.
 /// Only accept dependency errors classified by the operation that failed.
 pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
+    if (queryCatalogReadError(err)) |catalog| return catalog;
     return switch (err) {
         error.Forbidden,
         error.RowPolicyCatalogChanged,
@@ -40510,6 +40581,7 @@ fn normalizePublicQueryParseError(err: anyerror) anyerror {
         return err;
     }
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
+    if (queryCatalogReadError(err)) |catalog| return catalog;
     return internal_query_operations.queryEmbeddingOperationalError(err) orelse error.InvalidQueryRequest;
 }
 
@@ -42671,17 +42743,9 @@ pub fn injectRowFilterIntoSearchRequest(
         alloc.free(req.authorization_filter_query_json);
         req.authorization_filter_query_json = "";
     }
-    if (req.filter_query_json.len == 0) {
-        req.filter_query_json = try alloc.dupe(u8, row_filter_json);
-        return;
-    }
-    const conjunction = try std.fmt.allocPrint(
-        alloc,
-        "{{\"conjuncts\":[{s},{s}]}}",
-        .{ req.filter_query_json, row_filter_json },
-    );
-    alloc.free(req.filter_query_json);
-    req.filter_query_json = conjunction;
+    const effective = try @import("query_authorization.zig").filterWithRowGrantAlloc(alloc, req.filter_query_json, row_filter_json);
+    if (req.filter_query_json.len > 0) alloc.free(req.filter_query_json);
+    req.filter_query_json = effective;
 }
 
 test "retrieval agent authenticated row filter conjoins generated filter" {
@@ -42847,14 +42911,7 @@ pub fn injectRowFilterIntoScanRequest(
     req: *http_route_helpers.OwnedScanKeysRequest,
     row_filter_json: []const u8,
 ) !void {
-    const effective = if (req.filter_query_json.len == 0)
-        try alloc.dupe(u8, row_filter_json)
-    else
-        try std.fmt.allocPrint(
-            alloc,
-            "{{\"conjuncts\":[{s},{s}]}}",
-            .{ req.filter_query_json, row_filter_json },
-        );
+    const effective = try @import("query_authorization.zig").filterWithRowGrantAlloc(alloc, req.filter_query_json, row_filter_json);
     if (req.filter_query_json.len > 0) alloc.free(@constCast(req.filter_query_json));
     req.filter_query_json = effective;
     req.opts.filter_query_json = effective;
@@ -43598,6 +43655,9 @@ test "api http point lookup retries bounded local readiness races" {
         observed_deadline: ?u64 = null,
         fail_first: bool = true,
         cancel_on_first: ?*std.atomic.Value(bool) = null,
+        cancel_on_reply: ?*std.atomic.Value(bool) = null,
+        advance_on_reply: ?*@import("vopr").vopr_io.VoprIo = null,
+        missing: bool = false,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{ .ptr = self, .vtable = &.{
@@ -43626,6 +43686,9 @@ test "api http point lookup retries bounded local readiness races" {
                 if (self.cancel_on_first) |token| token.store(true, .release);
                 return self.first_error;
             }
+            if (self.cancel_on_reply) |token| token.store(true, .release);
+            if (self.advance_on_reply) |clock| try clock.advance(2 * std.time.ns_per_s);
+            if (self.missing) return null;
             return .{
                 .json = try alloc.dupe(u8, "{\"title\":\"alpha\"}"),
                 .version = 7,
@@ -43722,6 +43785,67 @@ test "api http point lookup retries bounded local readiness races" {
         try std.testing.expectError(error.Cancelled, server.lookupWithReadinessRetry(std.testing.allocator, midflight.source(), "docs", "doc:1", .{}, .read_index, .{ .cancellation = CancellationToken.fromAtomic(&canceled) }));
         try std.testing.expectEqual(@as(u32, 1), midflight.attempts);
     }
+    // A stale or custom owner can finish with an owned row or a certified
+    // absence after cancellation, including on a successful second attempt.
+    for ([_]bool{ false, true }) |missing| {
+        for ([_]bool{ false, true }) |retry| {
+            canceled.store(false, .release);
+            var late = FakeReads{ .fail_first = retry, .missing = missing, .cancel_on_reply = &canceled };
+            const token = CancellationToken.fromAtomic(&canceled);
+            try std.testing.expectError(error.Cancelled, server.lookupWithReadinessRetry(
+                std.testing.allocator,
+                late.source(),
+                "docs",
+                "doc:1",
+                .{ .cancellation = if (retry) token else null },
+                .read_index,
+                .{ .cancellation = if (retry) .none else token },
+            ));
+            try std.testing.expectEqual(@as(u32, if (retry) 2 else 1), late.attempts);
+        }
+        var simulated = try @import("vopr").vopr_io.VoprIo.init(.{});
+        defer simulated.deinit();
+        const io = simulated.io();
+        const borrow = @import("antfly_runtime_abi").io_abi.Borrow.init(&io);
+        var overrun = FakeReads{ .fail_first = false, .missing = missing, .advance_on_reply = &simulated };
+        try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(
+            std.testing.allocator,
+            overrun.source(),
+            "docs",
+            "doc:1",
+            .{ .execution_deadline_ns = std.time.ns_per_s, .execution_io = borrow },
+            .read_index,
+            .{},
+        ));
+        try std.testing.expectEqual(1, overrun.attempts);
+    }
+    // A renewable checkpoint can expire while its nonblocking cancellation
+    // probe remains clear. Preserve its deadline failure at delivery.
+    const Lease = struct {
+        fn stopped(_: *const anyopaque) bool {
+            return false;
+        }
+        fn check(ptr: *const anyopaque) !void {
+            const flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            if (flag.load(.acquire)) return error.DeadlineExceeded;
+        }
+    };
+    canceled.store(false, .release);
+    var fenced = FakeReads{ .fail_first = false, .cancel_on_reply = &canceled };
+    try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(
+        std.testing.allocator,
+        fenced.source(),
+        "docs",
+        "doc:1",
+        .{ .cancellation = .{ .ptr = &canceled, .is_cancelled_fn = Lease.stopped, .check_fn = Lease.check } },
+        .read_index,
+        .{},
+    ));
+    try std.testing.expectEqual(1, fenced.attempts);
+    canceled.store(false, .release);
+    var denied = FakeReads{ .first_error = error.RowPolicyDenied, .cancel_on_first = &canceled };
+    try std.testing.expectError(error.RowPolicyDenied, server.lookupWithReadinessRetry(std.testing.allocator, denied.source(), "docs", "doc:1", .{ .cancellation = .fromAtomic(&canceled) }, .read_index, .{}));
+    try std.testing.expectEqual(1, denied.attempts);
     var bounded = FakeReads{ .first_error = error.UnknownGroup };
     const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_ms;
     try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(std.testing.allocator, bounded.source(), "docs", "doc:1", .{}, .read_index, .{ .deadline_ns = deadline }));
@@ -58366,6 +58490,7 @@ test "api http server preserves public query availability errors" {
 
     const FakeReads = struct {
         query_error: anyerror,
+        query_count: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
@@ -58412,6 +58537,7 @@ test "api http server preserves public query availability errors" {
         ) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
+            self.query_count += 1;
             return self.query_error;
         }
 
@@ -58432,6 +58558,7 @@ test "api http server preserves public query availability errors" {
         body: []const u8,
         json: bool = false,
         retry_after: bool = false,
+        single_attempt: bool = false,
         unavailable_code: ?[]const u8 = null,
         unavailable_message: []const u8 = "",
     }{
@@ -58446,6 +58573,12 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.NotLeader, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.UnknownGroup, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.ReadIndexTimeout, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.MetadataSnapshotHeadMismatch, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.MetadataSnapshotUnavailable, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.MetadataLinearizableReadTimeout, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.CatalogRoutingUnavailable, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.CatalogProjectionRefreshRequired, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.CatalogRoutingSnapshotTimeout, .single_attempt = true, .status = 504, .body = "", .json = true, .unavailable_code = "query_timeout", .unavailable_message = "query timed out" },
         .{ .query_error = error.ReadRequiresPrimary, .status = 503, .body = "", .json = true, .unavailable_code = "read_requires_primary", .unavailable_message = "read requires primary" },
         .{ .query_error = error.Forbidden, .status = 403, .body = "{\"error\":\"forbidden\"}", .json = true },
         .{ .query_error = error.RowPolicyCatalogChanged, .status = 409, .body = "{\"error\":\"row policy publication changed\"}", .json = true },
@@ -58499,6 +58632,7 @@ test "api http server preserves public query availability errors" {
         defer resp.deinit(alloc);
 
         try std.testing.expectEqual(case.status, resp.status);
+        if (case.single_attempt) try std.testing.expectEqual(1, reads.query_count);
         if (case.unavailable_code) |code| {
             const expected = try std.json.Stringify.valueAlloc(alloc, .{
                 .code = code,
@@ -58521,6 +58655,7 @@ test "api http server preserves public query availability errors" {
         , null);
         defer multi_resp.deinit(alloc);
         try std.testing.expectEqual(case.status, multi_resp.status);
+        if (case.single_attempt) try std.testing.expectEqual(2, reads.query_count);
         if (case.unavailable_code) |code| {
             const expected = try std.json.Stringify.valueAlloc(alloc, .{
                 .code = code,
@@ -63424,6 +63559,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         replace_after_evidence: bool = false,
         report_deadline: ?u64 = null,
         stop_during_evidence: bool = false,
+        evidence_fault: enum { none, transient, persistent, cancel, denied, stale, absent } = .none,
         poll: ?struct {
             pending: bool,
             outcome: enum { visible, moved, canceled } = .visible,
@@ -63536,11 +63672,27 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             if (std.mem.indexOf(u8, opts.relational_topology_json, "artifact_dependency_evidence") != null) {
                 try std.testing.expectEqual(self.report_deadline, opts.execution_deadline_ns);
                 if (self.stop_during_evidence) self.stopped = true;
+                switch (self.evidence_fault) {
+                    .none => {},
+                    .transient => {
+                        self.evidence_fault = .none;
+                        return error.StorageReadTemporarilyUnavailable;
+                    },
+                    .persistent => return error.StorageReadTemporarilyUnavailable,
+                    .cancel => {
+                        self.stopped = true;
+                        return error.StorageReadTemporarilyUnavailable;
+                    },
+                    .denied => return error.Forbidden,
+                    .stale => return error.TopologyChanged,
+                    .absent => return null,
+                }
                 return .{ .version = 1, .json = try a.dupe(u8,
                     \\{"inbox_pending":false,"report":{"detail":true}}
                 ) };
             }
             try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "artifact_projection_evidence") != null);
+            if (self.stop_during_evidence) self.stopped = true;
             const wire = @import("antfly_local_sources").storage_db_context_host_wire;
             const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
             const manifest = try store.encodeManifestAlloc(a, .{
@@ -63753,6 +63905,37 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         fixture.stop_during_evidence = true;
         try std.testing.expectError(error.Canceled, server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true));
         try std.testing.expectEqual(7, fixture.evidence_reads);
+
+        // The lookup options can be more restrictive than the HTTP request.
+        // Stop a projected value during the synchronous evidence handoff.
+        fixture.stopped = false;
+        var limited = named;
+        limited.execution_deadline_ns = 0;
+        try std.testing.expectError(error.DeadlineExceeded, server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", limited, document));
+        try std.testing.expectEqual(7, fixture.evidence_reads);
+        limited.execution_deadline_ns = null;
+        limited.cancellation = point.cancellation;
+        try std.testing.expectError(error.Canceled, server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", limited, document));
+        try std.testing.expectEqual(8, fixture.evidence_reads);
+
+        // Only the failed private read may be repeated. Never replay the
+        // public report or replace the captured route or its deadline.
+        fixture.stopped = false;
+        fixture.stop_during_evidence = false;
+        fixture.evidence_fault = .transient;
+        const recovered = try server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true);
+        try std.testing.expect(recovered.report.object.get("detail").?.bool);
+        try std.testing.expectEqual(11, fixture.evidence_reads);
+        for ([_]@TypeOf(fixture.evidence_fault){ .persistent, .denied, .stale, .absent, .cancel }, [_]anyerror{
+            error.StorageReadTemporarilyUnavailable, error.Forbidden, error.TopologyChanged,
+            error.StorageReadTemporarilyUnavailable, error.Canceled,
+        }) |fault, expected| {
+            const before = fixture.evidence_reads;
+            fixture.evidence_fault = fault;
+            try std.testing.expectError(expected, server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true));
+            try std.testing.expectEqual(before + @as(usize, if (fault == .persistent) 3 else 2), fixture.evidence_reads);
+        }
+        fixture.evidence_fault = .none;
 
         // A freshness read authorizes its initial report and then polls.
         // Keep grants fixed and move the row out of scope during the poll.
@@ -64023,6 +64206,10 @@ test "API catalog adapter preserves compact routing for artifact reads" {
     const Fixture = struct {
         generation: *table_catalog.RoutingGeneration,
         acquisitions: usize = 0,
+        stalls: usize = 0,
+        failure: ?anyerror = null,
+        deadline: ?u64 = null,
+        cancel_during_probe: ?*std.atomic.Value(bool) = null,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -64041,6 +64228,17 @@ test "API catalog adapter preserves compact routing for artifact reads" {
             try budget.checkpoint();
             try std.testing.expect(!authoritative);
             self.acquisitions += 1;
+            try std.testing.expectEqual(self.deadline, budget.deadline_ns);
+            if (self.cancel_during_probe) |signal| {
+                signal.store(true, .release);
+                try budget.cancellation.check();
+                return error.MissingCatalogCancellation;
+            }
+            if (self.failure) |err| return err;
+            if (self.stalls != 0) {
+                self.stalls -= 1;
+                return error.CatalogRoutingSnapshotTimeout;
+            }
             self.generation.retain();
             return self.generation;
         }
@@ -64073,6 +64271,43 @@ test "API catalog adapter preserves compact routing for artifact reads" {
     defer span.deinit(a);
     try std.testing.expectEqualSlices(u64, &.{32}, span.group_ids);
     try std.testing.expectEqual(@as(usize, 2), fixture.acquisitions);
+
+    // An early timeout can be retried before the first route is bound.
+    // The second cut cannot validate a replacement table under the old ID.
+    var signal = std.atomic.Value(bool).init(false);
+    const request: api_operation.RequestContext = .{
+        .deadline_ns = platform_time.monotonicNs() +| 3 * std.time.ns_per_s,
+        .cancellation = .fromAtomic(&signal),
+    };
+    fixture.deadline = request.deadline_ns;
+    fixture.stalls = 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, server.readArtifactDependencies(a, request, "docs", 8, "out:1", "brief", true));
+    try std.testing.expectEqual(4, fixture.acquisitions);
+    fixture.stalls = 3;
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, server.readArtifactDependencies(a, request, "docs", 7, "out:1", "brief", true));
+    try std.testing.expectEqual(6, fixture.acquisitions);
+    fixture.cancel_during_probe = &signal;
+    try std.testing.expectError(error.Canceled, server.readArtifactDependencies(a, request, "docs", 7, "out:1", "brief", true));
+    try std.testing.expectEqual(7, fixture.acquisitions);
+
+    fixture.cancel_during_probe = null;
+    signal.store(false, .release);
+    var recovered = try table_catalog.routedSpanSnapshotForRead(a, catalog, "docs", "", "", request);
+    defer recovered.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{32}, recovered.group_ids);
+    try std.testing.expectEqual(9, fixture.acquisitions);
+    fixture.deadline = null;
+    fixture.stalls = 1;
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, table_catalog.routedSpanSnapshotForRead(a, catalog, "docs", "", "", .{}));
+    try std.testing.expectEqual(10, fixture.acquisitions);
+
+    fixture.deadline = request.deadline_ns;
+    for ([_]anyerror{ error.Forbidden, error.CatalogGenerationChanged, error.StorageReadTemporarilyUnavailable }) |denied| {
+        fixture.failure = denied;
+        const before = fixture.acquisitions;
+        try std.testing.expectError(denied, server.readArtifactDependencies(a, request, "docs", 7, "out:1", "brief", true));
+        try std.testing.expectEqual(before + 1, fixture.acquisitions);
+    }
 }
 
 test "status source prefers authoritative schema generation result" {
@@ -76379,6 +76614,11 @@ test "backup preparation preserves interruption errors" {
     try std.testing.expect(trace.cause == null);
     try std.testing.expectError(error.InternalFailure, trace.preparationError(error.CommitDecisionUnknown));
     try std.testing.expectEqual(error.CommitDecisionUnknown, trace.cause.?);
+    for ([_]ApiHttpServer.ClusterBackupExecutionTrace.Phase{ .cohort_admission, .cohort_preparation }) |phase| {
+        trace.enter(phase);
+        try std.testing.expectError(error.BackupOutcomeAmbiguous, trace.preparationError(error.MetadataMutationOutcomeUnknown));
+        try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, trace.cause.?);
+    }
 }
 
 test "external lake read refresh hints coalesce without superseding active publication work" {
