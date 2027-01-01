@@ -672,8 +672,71 @@ def test_quepaxa_remote_occ_retries_unavailable_owner_probe(
 def test_replicated_stale_occ_aborts_after_cold_recovery(
     three_by_three_backup_cluster, replicated_api
 ):
+    _assert_stale_occ_abort(three_by_three_backup_cluster, replicated_api)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["lost-abort-status"], indirect=True)
+def test_replicated_stale_occ_recovers_lost_abort_and_status(
+    owner_link_fault, three_by_three_backup_cluster, replicated_api, monkeypatch
+):
+    """Lose the coordinator's applied abort and the first proof of that abort."""
     cluster = three_by_three_backup_cluster
-    api = replicated_api
+    fault = owner_link_fault
+    fault.heal()
+    participants = set()
+    aborts = []
+    proofs = []
+    observe = fault.observe_response
+
+    def lose_replies(index, body, response):
+        observe(index, body, response)
+        identity = fault.transaction_identity(body)
+        if not identity or not 200 <= response.status_code < 300:
+            return
+        path = body["_fault_path"]
+        with fault.lock:
+            if path.endswith("/txn-begin"):
+                participants.add(identity)
+            elif path.endswith("/txn-resolve") and body.get("status") == "aborted":
+                # The coordinator must confirm its decision before releasing
+                # any follower. Only drop the first decision, after apply.
+                aborts.append(identity)
+                if len(aborts) == 1:
+                    raise requests.ConnectionError("lost coordinator abort reply")
+            elif path.endswith("/txn-status") and aborts and identity == aborts[0]:
+                proofs.append(response.json().get("status"))
+                if len(proofs) == 1:
+                    raise requests.ConnectionError("lost authoritative status reply")
+
+    def reject(read_set, tables):
+        # A frontend without voters must go through the owner link for both
+        # proofs. Send the conflicting public request exactly once.
+        with cluster.additional_data_frontend() as (url, _, gateway):
+            with monkeypatch.context() as patch:
+                patch.setattr(fault, "observe_response", lose_replies)
+                reply = replicated_api.s.post(
+                    f"{url}/transactions/commit",
+                    json={
+                        "read_set": read_set,
+                        "tables": tables,
+                        "sync_level": "write",
+                    },
+                    timeout=40,
+                    allow_redirects=False,
+                )
+            assert gateway.poll() is None
+        with fault.lock:
+            assert len(participants) == 2
+            assert len({txn for txn, _ in participants}) == 1
+            assert aborts and aborts[0] in participants and aborts.count(aborts[0]) == 1
+            assert proofs[:2] == ["aborted", "aborted"], proofs
+        return reply.status_code, reply.json()
+
+    _assert_stale_occ_abort(cluster, replicated_api, reject)
+
+
+def _assert_stale_occ_abort(cluster, api, reject_before_restart=None):
     users, orders = _create_replicated_occ_tables(cluster, api.s)
     assert (
         api.batch_write(users, inserts={"account": {"balance": 0}}, sync_level="write")[
@@ -689,18 +752,11 @@ def test_replicated_stale_occ_aborts_after_cold_recovery(
     )
     assert winner.read_set == stale.read_set
 
-    def transfer(tx, order, balance):
-        return tx.commit(
-            {
-                users: {"inserts": {"account": {"balance": balance}}},
-                orders: {"inserts": {order: {"balance": balance}}},
-            },
-            sync_level="write",
-        )
-
-    assert_committed_response(*transfer(winner, "accepted", 1))
-    cluster.restart_cold_majority(metadata=True)
-    cluster.restart_cold_majority(metadata=False)
+    def transfer(order, balance):
+        return {
+            users: {"inserts": {"account": {"balance": balance}}},
+            orders: {"inserts": {order: {"balance": balance}}},
+        }
 
     def lookup(base, table, key):
         response = api.s.get(
@@ -725,13 +781,28 @@ def test_replicated_stale_occ_aborts_after_cold_recovery(
                 return False
             raise
 
+    assert_committed_response(
+        *winner.commit(transfer("accepted", 1), sync_level="write")
+    )
+    rejected = transfer("rejected", 2)
+    if reject_before_restart is not None:
+        # Wait out asynchronous propagation before arming the reply loss.
+        # Both groups must already show the winner's changes.
+        assert wait_until(
+            lambda: transfer_visible(other.url, "accepted", 1), timeout_s=30
+        ), cluster.debug_logs()
+        status, result = reject_before_restart(stale.read_set, rejected)
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+
     for base in cluster.data_api_urls[1:]:
         assert wait_until(
             lambda base=base: transfer_visible(base, "accepted", 1), timeout_s=30
         ), cluster.debug_logs()
 
-    status, result = transfer(stale, "rejected", 2)
-    assert (status, result["status"]) == (409, "aborted"), result
+    if reject_before_restart is None:
+        status, result = stale.commit(rejected, sync_level="write")
+    assert (status, result.get("status")) == (409, "aborted"), result
     assert (result["conflict"]["table"], result["conflict"]["key"]) == (
         users,
         "account",
@@ -743,7 +814,9 @@ def test_replicated_stale_occ_aborts_after_cold_recovery(
 
     fresh = StatelessTransaction(other)
     assert fresh.read(users, "account") == {"balance": 1}
-    assert_committed_response(*transfer(fresh, "rejected", 3))
+    assert_committed_response(
+        *fresh.commit(transfer("rejected", 3), sync_level="write")
+    )
     assert wait_until(
         lambda: transfer_visible(cluster.data_api_urls[1], "rejected", 3),
         timeout_s=15,
