@@ -795,6 +795,7 @@ pub const segmentAttentionDropoutKeep = attention.segmentAttentionDropoutKeep;
 pub const crossAttentionHost = attention.crossAttentionHost;
 pub const crossAttentionHostInto = attention.crossAttentionHostInto;
 pub const debertaDisentangledAttentionHost = attention.debertaDisentangledAttentionHost;
+pub const debertaDisentangledAttentionHostMapped = attention.debertaDisentangledAttentionHostMapped;
 pub const relativeShiftAttentionHost = attention.relativeShiftAttentionHost;
 pub const relativeShiftAttentionScratchBytes = attention.relativeShiftAttentionScratchBytes;
 pub const WindowPack = layout.WindowPack;
