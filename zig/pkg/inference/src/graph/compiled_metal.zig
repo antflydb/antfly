@@ -20,9 +20,7 @@ const ml = @import("ml");
 const cache_mod = @import("cache.zig");
 const compiled_backend = @import("compiled_backend.zig");
 const metal_capabilities = @import("metal_capabilities.zig");
-const metal_executor = if (build_options.enable_metal) @import("metal_executor.zig") else struct {};
 const metal_partition_executor = @import("metal_partition_executor.zig");
-const model_runtime = @import("../execution/model_runtime.zig");
 const multi_executor = @import("multi_executor.zig");
 const partition_mod = @import("partition.zig");
 
@@ -139,143 +137,15 @@ fn attachExecutors(
     }
 }
 
-const CachedModelExecutor = struct {
-    allocator: std.mem.Allocator,
-    executor: model_runtime.ModelExecutor,
-};
-
-fn deinitModelExecutorPtr(ctx: *anyopaque) void {
-    const cached: *CachedModelExecutor = @ptrCast(@alignCast(ctx));
-    cached.executor.deinit();
-    cached.allocator.destroy(cached);
-}
-
-fn ensureModelExecutor(
-    allocator: std.mem.Allocator,
-    entry: *cache_mod.CacheEntry,
-    context: compiled_backend.AttachContext,
-) !?*model_runtime.ModelExecutor {
-    if (comptime !build_options.enable_metal) return null;
-    if (context.attachment_target != .whole_model) return null;
-
-    entry.selectCompiledModelExecutorBackend(.metal, context.attachment_target);
-    if (entry.compiled_model_status == .ready) {
-        const cached = entry.compiled_model_executor orelse return null;
-        const executor: *CachedModelExecutor = @ptrCast(@alignCast(cached.ptr));
-        return &executor.executor;
-    }
-    if (entry.compiled_model_status == .unavailable) return null;
-
-    const session = context.session orelse {
-        entry.compiled_model_status = .unavailable;
-        return null;
-    };
-    const gpt_config = context.gpt_config orelse {
-        entry.compiled_model_status = .unavailable;
-        return null;
-    };
-    if (!metal_executor.supportsSession(session)) {
-        entry.compiled_model_status = .unavailable;
-        return null;
-    }
-
-    const cached = try allocator.create(CachedModelExecutor);
-    errdefer allocator.destroy(cached);
-    cached.* = .{
-        .allocator = allocator,
-        .executor = try metal_executor.createModelExecutor(
-            allocator,
-            session,
-            gpt_config,
-            context.kv_dtype,
-            context.shared_moe_cache,
-        ),
-    };
-    entry.compiled_model_executor = .{
-        .ptr = cached,
-        .deinit = &deinitModelExecutorPtr,
-    };
-    entry.compiled_model_status = .ready;
-    return &cached.executor;
-}
-
-fn executeModelForward(
-    allocator: std.mem.Allocator,
-    cache: *cache_mod.GraphCache,
-    entry: *cache_mod.CacheEntry,
-    graph: *const Graph,
-    dpp: *multi_executor.DevicePartitionPlan,
-    context: compiled_backend.AttachContext,
-    _: compiled_backend.CompileMode,
-    request: model_runtime.ForwardRequest,
-) !?[]f32 {
-    if (comptime !build_options.enable_metal) return null;
-    if (context.attachment_target != .whole_model) return null;
-    if (!compiled_backend.attachmentTargetAllowsPlan(graph, dpp, .metal, .whole_model)) return null;
-
-    const executor = try ensureModelExecutor(allocator, entry, context) orelse return null;
-    const runtime = try compiled_backend.modelRuntimeForExecutor(
-        allocator,
-        cache,
-        entry,
-        .metal,
-        context.attachment_target,
-        executor,
-    );
-
-    return (@import("../execution/model_candidate.zig").Candidate{ .runtime = runtime }).forward(allocator, request);
-}
-
-fn directSessionRuntime(
-    allocator: std.mem.Allocator,
-    cache: *cache_mod.GraphCache,
-    context: compiled_backend.AttachContext,
-    _: compiled_backend.CompileMode,
-) !?*model_runtime.ModelRuntime {
-    if (comptime !build_options.enable_metal) return null;
-    if (context.attachment_target != .whole_model) return null;
-    if (!shouldAttach(context, .single_device)) return null;
-
-    const session = context.session orelse return null;
-    const gpt_config = context.gpt_config orelse return null;
-    if (!metal_executor.supportsSession(session)) return null;
-    const owner = cache_mod.SessionRuntimeOwner{
-        .session_ptr = session.ptr,
-        .session_vtable = session.vtable,
-        .config_hash = gpt_config.fingerprint(),
-        .kv_dtype = context.kv_dtype,
-        .shared_moe_cache = context.shared_moe_cache,
-    };
-    if (cache.getOwnedSessionCompiledModelRuntime(.metal, context.attachment_target, owner)) |value| return value;
-
-    var executor = try metal_executor.createModelExecutor(
-        allocator,
-        session,
-        gpt_config,
-        context.kv_dtype,
-        context.shared_moe_cache,
-    );
-    defer executor.deinit();
-
-    return try compiled_backend.modelRuntimeForOwnedSessionExecutor(
-        allocator,
-        cache,
-        .metal,
-        context.attachment_target,
-        &executor,
-        owner,
-    );
-}
-
 pub const backend = compiled_backend.Definition{
     .kind = .metal,
     .priority = 10,
-    .model_runtime_strategy = .direct_session,
+    // Metal has no whole-model runtime: that target runs the planned route
+    // (`native_generate.GenerationRoute.select`, `parseGenerateBackendSelection`).
+    .model_runtime_strategy = .none,
     .supports_for_mode = &supportsForMode,
     .decide_for_mode = &decideForMode,
     .should_attach = &shouldAttach,
     .has_compilable_partition = &hasCompilablePartition,
     .attach_executors = &attachExecutors,
-    .execute_model_forward = &executeModelForward,
-    .resolve_model_runtime = &directSessionRuntime,
 };

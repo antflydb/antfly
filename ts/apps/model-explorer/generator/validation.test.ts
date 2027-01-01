@@ -128,27 +128,28 @@ test("extracted op kinds link to the enum declaration file", () => {
   }
 });
 
-function table(row: string) {
-  return `pub const metal_production_schedules = [_]MetalRouteSchedule{\n${row}\n};`;
-}
-const row =
-  ".{ .format = .q4_0, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .skip_rescale = false, .new_field = 7 } }";
-test("schedule extraction tolerates whitespace and preserves additional fields and false", () => {
-  const routes = parseSchedules(table(row.replaceAll(", ", ",\n  ")));
+const route = {
+  format: "q4_0",
+  row_bucket: "rows_2_8",
+  epilogue: "none",
+  threads_per_threadgroup: 32,
+  cols_per_threadgroup: 2,
+  rows_per_threadgroup: 1,
+  reduction: "simd_sum",
+};
+test("schedule extraction maps inventory metal routes", () => {
+  const routes = parseSchedules({ metal_routes: [route] });
   assert.equal(routes.length, 1);
-  assert.equal(routes[0].schedule.skipRescale, false);
-  assert.deepEqual(routes[0].schedule.extra, { new_field: 7 });
+  assert.equal(routes[0].id, "q4_0/rows_2_8/none");
+  assert.equal(routes[0].schedule.colsPerThreadgroup, 2);
 });
 test("schedule extraction fails instead of silently dropping unsupported rows", () => {
+  assert.throws(() => parseSchedules({ metal_routes: [] }), /no metal_routes/);
   assert.throws(
-    () => parseSchedules(table(`${row},\n.{ .format = .q6_k, .unexpected = true }`)),
-    /incomplete/
+    () => parseSchedules({ metal_routes: [{ ...route, threads_per_threadgroup: "32" as never }] }),
+    /not an integer/
   );
-  assert.throws(
-    () => parseSchedules(table(row.replace("32", "config.threads"))),
-    /unsupported schedule/
-  );
-  assert.throws(() => parseSchedules(table(`${row},\n${row}`)), /duplicate ID/);
+  assert.throws(() => parseSchedules({ metal_routes: [route, route] }), /duplicate ID/);
 });
 
 test("kernel inventory includes native ABI declarations and Tile-owned regions", () => {

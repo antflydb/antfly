@@ -191,6 +191,16 @@ fn populateLayoutLMv3Weights(allocator: std.mem.Allocator, store: *WeightStore, 
 // ── The test ──────────────────────────────────────────────────────────
 
 test "LayoutLMv3 integration: loss decreases over training steps" {
+    try built_architectures.skipUnless(.layoutlmv3);
+    try trainFixture(false);
+}
+
+test "QAT LayoutLMv3 native graph LoRA updates" {
+    try built_architectures.skipUnless(.layoutlmv3);
+    try trainFixture(true);
+}
+
+fn trainFixture(simulate: bool) !void {
     const allocator = std.testing.allocator;
 
     // 1. Populate weight store with random LayoutLMv3 + classifier parameters.
@@ -227,6 +237,7 @@ test "LayoutLMv3 integration: loss decreases over training steps" {
         allocator,
         &cb,
         .{
+            .qat = if (simulate) .{ .schedule = .{ .format = .q8_0, .start_step = 1 } } else null,
             .lora = .{
                 .rank = 4,
                 .alpha = 1.0,
@@ -297,8 +308,11 @@ test "LayoutLMv3 integration: loss decreases over training steps" {
             &bbox_data,
         );
         const result = try trainer.step(trainer_input);
+        try std.testing.expect(std.math.isFinite(result.loss));
+        try std.testing.expectEqual(if (simulate) step_i * (trainer.lora_params.items.len / 2) else 0, trainer.qat_bindings);
         losses[step_i] = result.loss;
     }
+    if (simulate) try real_autodiff.checkQatExport(&trainer);
 
     // 6. Assert loss decreased: final < initial.
     const initial_loss = losses[0];
@@ -334,3 +348,5 @@ test "LayoutLMv3 integration: loss decreases over training steps" {
         return error.LoraWeightsNotUpdated;
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

@@ -430,6 +430,7 @@ pub fn maskedMeanL2(
 }
 
 test "local attention radius is inclusive and symmetric" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expect(attentionVisible(.sliding_attention, 512, 7, 519));
     try std.testing.expect(attentionVisible(.sliding_attention, 512, 519, 7));
     try std.testing.expect(!attentionVisible(.sliding_attention, 512, 7, 520));
@@ -437,6 +438,7 @@ test "local attention radius is inclusive and symmetric" {
 }
 
 test "FP32 GQA reference is bidirectional and honors padding" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const q = [_]f32{ 1, 1 };
     const k = [_]f32{ 0, 2 };
     const v = [_]f32{ 3, 9 };
@@ -450,6 +452,7 @@ test "FP32 GQA reference is bidirectional and honors padding" {
 }
 
 test "mean pooling truncates before normalization" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     // Mean is [2, 2, 100], requested dimension two => normalized [sqrt(.5), sqrt(.5)].
     var output: [2]f32 = undefined;
     try maskedMeanL2(&output, &.{ 1, 1, 100, 3, 3, 100 }, &.{ 1, 1 }, 1, 2, 3);
@@ -458,6 +461,7 @@ test "mean pooling truncates before normalization" {
 }
 
 test "request accepts soft tokens and rejects holes in padding" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var config: Config = undefined;
     config.vocab_size = 8;
     config.hidden_size = 2;
@@ -468,3 +472,5 @@ test "request accepts soft tokens and rejects holes in padding" {
     embeddings[3] = std.math.nan(f32);
     try std.testing.expectError(error.InvalidInputEmbedding, (Request{ .input = .{ .input_embeddings = &embeddings }, .attention_mask = &.{ 1, 1, 0 }, .batch = 1, .sequence = 3 }).validate(config));
 }
+
+const built_architectures = @import("built.zig");

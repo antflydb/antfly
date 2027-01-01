@@ -709,6 +709,7 @@ const TestTokenizer = struct {
 };
 
 test "boundary processor repacks retained ragged samples without changing routes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var simple = try ir.compile(a, simple_test_schema, .{});
     defer simple.deinit();
@@ -729,6 +730,7 @@ test "boundary processor repacks retained ragged samples without changing routes
 }
 
 test "boundary processor limits are atomic and empty subwords never shift offsets" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var schema = try ir.compile(allocator, simple_test_schema, .{});
     defer schema.deinit();
@@ -753,6 +755,7 @@ test "boundary processor limits are atomic and empty subwords never shift offset
 }
 
 test "boundary processor retains original URL offsets and synthetic suffix identity" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var schema = try ir.compile(allocator, simple_test_schema, .{});
     defer schema.deinit();
@@ -768,6 +771,7 @@ test "boundary processor retains original URL offsets and synthetic suffix ident
 }
 
 test "boundary processor allocation failures release the complete batch" {
+    try built_architectures.skipUnless(.gliner);
     var schema = try ir.compile(std.testing.allocator, rich_test_schema, .{});
     defer schema.deinit();
     const Check = struct {
@@ -782,6 +786,7 @@ test "boundary processor allocation failures release the complete batch" {
 }
 
 test "gliner boundary original word ranges and synthetic terminal capacity share the processor grammar" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const text = " İ 😀 中 https://x.test";
     const ranges = try sourceWordRanges(a, text, .{});
@@ -811,3 +816,5 @@ test "gliner boundary original word ranges and synthetic terminal capacity share
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{});
     try std.testing.expectError(error.Cancelled, sourceWordRanges(a, text, .{ .control = .{ .check_fn = Check.cancel } }));
 }
+
+const built_architectures = @import("../architectures/built.zig");

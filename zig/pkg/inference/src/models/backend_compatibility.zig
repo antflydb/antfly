@@ -116,7 +116,6 @@ pub const NativeCompanion = struct {
 
 pub const ProjectorDecoderFamily = enum {
     diffusion_gemma,
-    gemma3,
     gemma4,
     qwen3vl,
     qwen35,
@@ -136,7 +135,6 @@ pub fn projectorDecoderFamilyForArchitecture(architecture: []const u8) Projector
     if (std.mem.eql(u8, architecture, "diffusion-gemma") or std.mem.eql(u8, architecture, "diffusion_gemma")) return .diffusion_gemma;
     if (std.mem.eql(u8, architecture, "inkling2_loop")) return .inkling2;
     if (std.mem.eql(u8, architecture, "qwen35")) return .qwen35;
-    if (std.mem.eql(u8, architecture, "gemma3")) return .gemma3;
     if (std.mem.eql(u8, architecture, "qwen3_vl") or
         std.mem.eql(u8, architecture, "qwen3vl")) return .qwen3vl;
     if (std.mem.eql(u8, architecture, "gemma4") or
@@ -152,7 +150,6 @@ pub fn projectorMatchesDecoder(
     decoder: ProjectorDecoderContract,
 ) bool {
     return switch (projector) {
-        .antfly_gemma3 => decoder.family == .gemma3,
         .clip_qwen3vl_image => decoder.family == .qwen3vl or decoder.family == .qwen35,
         .clip_inkling2v_image => decoder.family == .inkling2,
         .clip_gemma4_image => decoder.family == .gemma4 or decoder.family == .diffusion_gemma,
@@ -537,8 +534,10 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
     defer inspection.deinit(allocator);
     const assessment = model_compatibility.assessInspection(&candidate_manifest, inspection);
     if (assessment.level == .incompatible) return summaryFromAssessment(assessment);
-    if (candidate == .gguf and man.isLightOnOcr3() and backend != .native)
-        return .{ .level = .incompatible, .code = .unsupported_backend, .message = "LightOnOCR-3 GGUF requires the native CPU backend" };
+    // The GGUF decoder (Q8_0 or Q4_K_M) with its F16 projector runs the same
+    // planned ops forward on Metal as on the CPU.
+    if (candidate == .gguf and man.isLightOnOcr3() and backend != .native and backend != .metal)
+        return .{ .level = .incompatible, .code = .unsupported_backend, .message = "LightOnOCR-3 GGUF requires Metal or the native CPU backend" };
     if (man.isQwen4()) {
         const qwen = @import("../architectures/qwen4_graph.zig");
         if (backend != .cuda or manifestRequiresInput(man, "image") or manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video"))
@@ -547,7 +546,11 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
             var mapped = try c_file.MmapRegion.init(allocator, man.gguf_path.?);
             mapped.preserveFileCacheOnDeinit();
             defer mapped.deinit();
-            if (!qwen.matchesRelease(mapped.data.len, mapped.data[0..@min(qwen.header_bytes, mapped.data.len)]))
+            const header = mapped.data[0..@min(qwen.header_bytes, mapped.data.len)];
+            var parsed = gguf_format.parseStructure(allocator, header) catch
+                return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
+            defer parsed.deinit(allocator);
+            if (!qwen.qualifiesRelease(&parsed))
                 return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
             return summaryFromAssessment(assessment);
         }
@@ -620,12 +623,6 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
             } else if (report.gpt_config) |config| {
                 projector_decoder.hidden_size = config.hidden_size;
                 projector_decoder.tokens_per_image = config.mm_tokens_per_image;
-                // Gemma 3 needs decoder-side image-token geometry at runtime.
-                // Gemma 4 external projectors carry their own media geometry
-                // and can validly accompany a decoder GGUF that predates the
-                // Antfly multimodal metadata namespace.
-                if (!config.isMultimodal() and projector_decoder.family == .gemma3)
-                    projector_decoder.family = .unsupported;
             }
             if (report.missing_required_tensors.len > 0) {
                 return .{

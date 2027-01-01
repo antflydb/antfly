@@ -38,8 +38,7 @@ const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 
 fn metalEncoderFrameEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_MODERNBERT_ENCODER_FRAME");
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 const MetalTrace = struct {
@@ -214,11 +213,9 @@ fn preplanMetalModernBertEncoder(
     // The measured 1B encoder path keeps packed checkpoint weights,
     // but prepare reusable F16 MPS matrices for encoder-shaped GEMMs. Bound
     // the shape and per-matrix staging (largest matrix is 52.5 MiB in F32;
-    // all 112 resident F16 matrices total 1,875,378,176 bytes). The override
-    // retains the direct-quant path for controlled comparisons.
+    // all 112 resident F16 matrices total 1,875,378,176 bytes).
     const prefer_f16_mps = config.metal_f16_weight_mirrors and hidden == 1792 and intermediate == 3840 and
-        layer_count == 28 and heads == 28 and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_MODERNBERT_1B_F16_MIRRORS", true);
+        layer_count == 28 and heads == 28;
 
     const qkv_zero_bias = try makeZeroBias(cb, allocator, hidden * 3);
     defer cb.free(qkv_zero_bias);
@@ -255,8 +252,7 @@ fn preplanMetalModernBertEncoder(
                 // MPS GEMM outruns the hand-written dense kernels here
                 // (Laya-large 3.1x, OpenDecider-nano 1.4x on M4 Max); BF16
                 // weights are expanded to F32 for it.
-                .prefer_f32_mps_fallback = !prefer_f16_mps and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_MODERNBERT_F32_MPS"),
-                .glide_f16_tensor_ops = config.glide.f16_linears,
+                .prefer_f32_mps_fallback = !prefer_f16_mps,
             }))) return false;
         }
     }
@@ -329,31 +325,7 @@ pub fn forwardCT(
     try validateConfig(config);
     const total = std.math.mul(usize, batch, seq_len) catch return error.InvalidInputShape;
     if (batch == 0 or seq_len == 0 or seq_len > config.max_position_embeddings or input_ids.len != total or attention_mask.len != total) return error.InvalidInputShape;
-    return forwardImpl(cb, allocator, config, input_ids, attention_mask, batch, seq_len, null, null, null, null);
-}
-
-/// The final-norm hidden state of one token per row: `readout_index[b]` is
-/// the row-local index (a real token) of row `b`. Returns `[batch, hidden]`.
-/// On the row-segment path the last layer runs its queries, output
-/// projection and MLP for those rows only; keys and values still span every
-/// token, so the rows equal the matching rows of `forwardCT`.
-pub fn forwardReadoutCT(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    input_ids: []const i64,
-    attention_mask: []const i64,
-    batch: usize,
-    seq_len: usize,
-    readout_index: []const i64,
-) !CT {
-    try validateConfig(config);
-    const total = std.math.mul(usize, batch, seq_len) catch return error.InvalidInputShape;
-    if (batch == 0 or seq_len == 0 or seq_len > config.max_position_embeddings or input_ids.len != total or attention_mask.len != total or readout_index.len != batch) return error.InvalidInputShape;
-    for (readout_index, 0..) |index, row| {
-        if (index < 0 or index >= @as(i64, @intCast(seq_len)) or attention_mask[row * seq_len + @as(usize, @intCast(index))] == 0) return error.InvalidInputShape;
-    }
-    return forwardImpl(cb, allocator, config, input_ids, attention_mask, batch, seq_len, null, null, null, readout_index);
+    return forwardImpl(cb, allocator, config, input_ids, attention_mask, batch, seq_len, null, null, null);
 }
 
 /// One tree-packed row (see pipelines/laya_tree.zig), attended through
@@ -406,7 +378,7 @@ pub fn forwardPackedCT(
     const mask = try allocator.alloc(i64, seq_len);
     defer allocator.free(mask);
     @memset(mask, 1);
-    return forwardImpl(cb, allocator, config, input_ids, mask, 1, seq_len, packed_row, null, null, null);
+    return forwardImpl(cb, allocator, config, input_ids, mask, 1, seq_len, packed_row, null, null);
 }
 
 /// Cached trunk rows for a branch-only packed forward: per encoder layer,
@@ -453,7 +425,7 @@ pub fn forwardBranchesCT(
     const mask = try allocator.alloc(i64, seq_len);
     defer allocator.free(mask);
     @memset(mask, 1);
-    return forwardImpl(cb, allocator, config, branch_ids, mask, 1, seq_len, packed_row, branches, null, null);
+    return forwardImpl(cb, allocator, config, branch_ids, mask, 1, seq_len, packed_row, branches, null);
 }
 
 /// The unpacked encoder forward at logical positions `first_position..`,
@@ -488,7 +460,7 @@ pub fn forwardCapturingCT(
         k.* = @intCast(first_position + i);
         ranges[6 * i ..][0..6].* = .{ 0, @intCast(n), 0, 0, 0, 0 };
     }
-    return forwardImpl(cb, allocator, config, input_ids, mask, 1, n, .{ .positions = positions, .ranges = ranges, .key_positions = key_positions }, null, capture, null);
+    return forwardImpl(cb, allocator, config, input_ids, mask, 1, n, .{ .positions = positions, .ranges = ranges, .key_positions = key_positions }, null, capture);
 }
 
 fn forwardImpl(
@@ -502,9 +474,6 @@ fn forwardImpl(
     packed_row: ?Packed,
     branches: ?Branches,
     capture: ?Capture,
-    /// Row-local readout token per row (`forwardReadoutCT`); the result is
-    /// then `[batch, hidden]`.
-    readout: ?[]const i64,
 ) !CT {
     const trace = MetalTrace.init(cb);
     const zero_bias: ?CT = if (config.checkpoint_layout == .huggingface_fused_qkv_no_bias)
@@ -540,26 +509,16 @@ fn forwardImpl(
     // `[heads, seq, seq]` bias per layer, and every linear would multiply the
     // padding rows too.
     const row_segments = if (packed_row == null and branches == null and capture == null and
-        ((cb.kind() == .metal and metalRowSegmentsEnabled()) or cb.kind() == .native or
-            (cb.kind() == .cuda and readout != null and !platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_ENCODER_PACKING"))))
+        ((cb.kind() == .metal and metalRowSegmentsEnabled()) or cb.kind() == .native))
         try rowSegments(allocator, input_ids, attention_mask, batch, seq_len)
     else
         null;
     defer if (row_segments) |rows| rows.deinit(allocator);
 
-    // Compact rows of the readout tokens; the last layer then runs for them only.
-    const readout_rows: ?[]u32 = if (readout) |indices| if (row_segments) |rows| blk: {
-        const ids = try allocator.alloc(u32, indices.len);
-        for (ids, indices, 0..) |*id, index, row| id.* = @intCast(rows.restore[row * seq_len + @as(usize, @intCast(index))]);
-        break :blk ids;
-    } else null else null;
-    defer if (readout_rows) |ids| allocator.free(ids);
-
     // One request-owned position upload, retained across all encoder layers.
     // No cross-request cache or new synchronization boundary is introduced.
     const fusion_positions: ?CT = if (cb.kind() == .metal and !config.rope_interleaved and
-        config.checkpoint_layout == .huggingface_fused_qkv_no_bias and
-        !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_QKV_ROPE"))
+        config.checkpoint_layout == .huggingface_fused_qkv_no_bias)
     blk: {
         const rows = row_segments orelse break :blk null;
         break :blk try cb.fromInt32Shape(rows.positions, &.{@intCast(rows.tokens)});
@@ -577,26 +536,23 @@ fn forwardImpl(
         const layer_started_ns = trace.now();
         const layer_started = trace.snapshot(cb);
         try cb.checkExecutionControl();
-        const new_hidden = if (readout_rows != null and layer_idx + 1 == config.num_hidden_layers)
-            try encoderLayerReadout(cb, allocator, config, hidden, layer_idx, zero_bias, resident_slots, row_segments.?, fusion_positions, readout_rows.?)
-        else
-            try encoderLayer(
-                cb,
-                allocator,
-                config,
-                hidden,
-                attention_mask,
-                batch,
-                seq_len,
-                layer_idx,
-                zero_bias,
-                resident_slots,
-                if (packed_row) |row| row.at(layer_idx) else null,
-                branches,
-                capture,
-                row_segments,
-                fusion_positions,
-            );
+        const new_hidden = try encoderLayer(
+            cb,
+            allocator,
+            config,
+            hidden,
+            attention_mask,
+            batch,
+            seq_len,
+            layer_idx,
+            zero_bias,
+            resident_slots,
+            if (packed_row) |row| row.at(layer_idx) else null,
+            branches,
+            capture,
+            row_segments,
+            fusion_positions,
+        );
         cb.free(hidden);
         hidden = new_hidden;
         if (trace.per_layer and frame.owns) {
@@ -609,8 +565,7 @@ fn forwardImpl(
             if (layer_idx + 1 < config.num_hidden_layers)
                 frame = try Submission.begin(cb);
         } else if (cb.execution_control != null and frame.owns and
-            (layer_idx + 1) % 2 == 0 and layer_idx + 1 < config.num_hidden_layers and
-            batch * seq_len >= config.glide.single_frame_below_tokens)
+            (layer_idx + 1) % 2 == 0 and layer_idx + 1 < config.num_hidden_layers)
         {
             try frame.finish();
             try cb.checkExecutionControl();
@@ -619,7 +574,7 @@ fn forwardImpl(
     }
 
     // 3. Final layer norm
-    if (!config.glide.last_ffn_input) {
+    {
         var name_buf: [128]u8 = undefined;
         const fn_w = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.weight", .{}) catch return error.NameTooLong);
         defer cb.free(fn_w);
@@ -635,41 +590,15 @@ fn forwardImpl(
         cb.free(hidden);
         hidden = normed_final;
     }
-    if (readout_rows == null) if (row_segments) |rows| {
+    if (row_segments) |rows| {
         const padded = try cb.embeddingLookup(hidden, rows.restore, rows.restore.len, @intCast(config.hidden_size));
         cb.free(hidden);
         hidden = padded;
-    };
+    }
     try frame.finish();
     try cb.checkExecutionControl();
     trace.emitAggregate(cb, if (row_segments) |rows| rows.tokens else batch * seq_len, @intCast(config.num_hidden_layers));
-    if (readout != null and readout_rows == null) {
-        // Padded `[batch * seq_len, hidden]` result: gather the readout rows.
-        const gathered = try gatherPaddedReadoutRows(cb, allocator, hidden, seq_len, @intCast(config.hidden_size), readout.?);
-        cb.free(hidden);
-        return gathered;
-    }
     return hidden;
-}
-
-/// Gather each row's readout position from a padded `[batch * seq_len,
-/// hidden]` tensor (`readout_index[row]` is row-local): `takeRows` where the
-/// backend has it, else an embedding lookup over the flattened rows.
-pub fn gatherPaddedReadoutRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, hidden: CT, seq_len: usize, hidden_size: usize, readout_index: []const i64) !CT {
-    const batch = readout_index.len;
-    const row_ids = try allocator.alloc(u32, batch);
-    defer allocator.free(row_ids);
-    const fallback_ids = try allocator.alloc(i64, batch);
-    defer allocator.free(fallback_ids);
-    for (readout_index, row_ids, fallback_ids, 0..) |index, *row_id, *fallback, row| {
-        const global = row * seq_len + @as(usize, @intCast(index));
-        row_id.* = std.math.cast(u32, global) orelse return error.InvalidInputShape;
-        fallback.* = @intCast(global);
-    }
-    return if (try cb.takeRows(hidden, row_ids, batch, hidden_size)) |rows|
-        rows
-    else
-        try cb.embeddingLookup(hidden, fallback_ids, batch, hidden_size);
 }
 
 // ---------------------------------------------------------------------------
@@ -810,8 +739,6 @@ fn encoderLayer(
             .keys = total,
             .num_heads = num_heads,
             .head_dim = head_dim,
-            .row_spans = if (config.glide.f16_row_attention) rows.spans else null,
-            .f16_row_flash = config.glide.f16_row_attention,
         })
     else fallback: {
         // For local layers build a sliding-window additive attention bias.
@@ -847,94 +774,6 @@ fn encoderLayer(
     return finishLayer(cb, config, hidden, attn_out, layer_idx, total, zero_bias, resident_slots);
 }
 
-/// The last encoder layer for `readout_rows` only (compact row ids): every
-/// token still contributes keys and values, but the queries, the output
-/// projection, both residuals and the MLP run for the readout rows. Returns
-/// `[readout_rows.len, hidden]`, equal to those rows of `encoderLayer`.
-fn encoderLayerReadout(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    hidden: CT,
-    layer_idx: usize,
-    zero_bias: ?CT,
-    resident_slots: bool,
-    rows: RowSegments,
-    fusion_positions: ?CT,
-    readout_rows: []const u32,
-) !CT {
-    const H: usize = @intCast(config.hidden_size);
-    const num_heads: usize = @intCast(config.num_attention_heads);
-    const head_dim = H / num_heads;
-    const total = rows.tokens;
-    const count = readout_rows.len;
-    const is_global = (layer_idx % @as(usize, @intCast(config.global_attn_every_n_layers))) == 0;
-    const rope_theta = if (is_global) config.global_rope_theta else config.local_rope_theta;
-    var name_buf: [256]u8 = undefined;
-
-    const identity_attn_norm = config.checkpoint_layout == .huggingface_fused_qkv_no_bias and layer_idx == 0;
-    const normed_attn = if (identity_attn_norm) hidden else blk: {
-        if (try slottedLayerNorm(cb, hidden, if (resident_slots) modernBertNormSlot(layer_idx, .attention) else null, config)) |normed| break :blk normed;
-        const attn_ln_w = try getLayerWeight(cb, layer_idx, "attn_norm.weight", &name_buf);
-        defer cb.free(attn_ln_w);
-        if (zero_bias) |bias| break :blk try cb.layerNorm(hidden, attn_ln_w, bias, H, config.layer_norm_eps);
-        const attn_ln_b = try getLayerWeight(cb, layer_idx, "attn_norm.bias", &name_buf);
-        defer cb.free(attn_ln_b);
-        break :blk try cb.layerNorm(hidden, attn_ln_w, attn_ln_b, H, config.layer_norm_eps);
-    };
-    defer if (!identity_attn_norm) cb.free(normed_attn);
-
-    const qkv = try projectQkv(
-        cb,
-        config,
-        normed_attn,
-        layer_idx,
-        total,
-        H,
-        if (resident_slots) modernBertLinearSlot(layer_idx, .qkv) else null,
-        null,
-        fusion_positions,
-        rope_theta,
-        &name_buf,
-    );
-    defer cb.free(qkv.q);
-    defer cb.free(qkv.k);
-    defer cb.free(qkv.v);
-    const Q = if (qkv.rotated) qkv.q else try ropeAtPositions(cb, allocator, qkv.q, rows.rope_positions, num_heads, head_dim, rope_theta, config.rope_interleaved);
-    defer if (!qkv.rotated) cb.free(Q);
-    const K = if (qkv.rotated) qkv.k else try ropeAtPositions(cb, allocator, qkv.k, rows.rope_positions, num_heads, head_dim, rope_theta, config.rope_interleaved);
-    defer if (!qkv.rotated) cb.free(K);
-
-    const ranges = try allocator.alloc(u32, count * 6);
-    defer allocator.free(ranges);
-    const query_positions = try allocator.alloc(i32, count);
-    defer allocator.free(query_positions);
-    const row_ids = try allocator.alloc(i64, count);
-    defer allocator.free(row_ids);
-    for (readout_rows, 0..) |row, i| {
-        if (row >= total) return error.InvalidInputShape;
-        ranges[i * 6 ..][0..6].* = rows.ranges[row * 6 ..][0..6].*;
-        query_positions[i] = rows.positions[row];
-        row_ids[i] = row;
-    }
-    const q_rows = if (try cb.takeRows(Q, readout_rows, count, H)) |taken| taken else try cb.embeddingLookup(Q, row_ids, count, H);
-    defer cb.free(q_rows);
-    const attn_out = try cb.segmentAttention(allocator, q_rows, K, qkv.v, &.{
-        .ranges = ranges,
-        .query_positions = query_positions,
-        .key_positions = rows.positions,
-        .window = if (is_global) std.math.maxInt(u32) else config.local_attention_window / 2,
-        .queries = count,
-        .keys = total,
-        .num_heads = num_heads,
-        .head_dim = head_dim,
-    });
-    defer cb.free(attn_out);
-    const hidden_rows = if (try cb.takeRows(hidden, readout_rows, count, H)) |taken| taken else try cb.embeddingLookup(hidden, row_ids, count, H);
-    defer cb.free(hidden_rows);
-    return finishLayer(cb, config, hidden_rows, attn_out, layer_idx, count, zero_bias, resident_slots);
-}
-
 /// The output projection, both residuals and the GeGLU MLP of one layer over
 /// `total` rows of `hidden` and its attention output `attn_out`.
 fn finishLayer(
@@ -963,7 +802,6 @@ fn finishLayer(
         &name_buf,
     );
     defer cb.free(attn_proj);
-    if (config.glide.last_ffn_input and layer_idx + 1 == config.num_hidden_layers) return cb.add(attn_proj, hidden);
 
     // Residual: add the projected attention output to the *original* (pre-norm)
     // hidden state — pre-norm residual pattern.
@@ -991,63 +829,23 @@ fn finishLayer(
         try cb.layerNorm(hidden_after_attn, mlp_ln_w, mlp_ln_b, H, config.layer_norm_eps);
     defer cb.free(normed_ffn);
 
-    // GLiDE: the whole MLP block (half-internal GeGLU projection, down
-    // projection and residual) in one Metal call from the resident slots, else
-    // the fused GeGLU projection alone.
-    const glide_mlp = config.glide.f16_linears and resident_slots and cb.kind() == .metal and
-        config.checkpoint_layout == .huggingface_fused_qkv_no_bias;
-    if (glide_mlp) {
-        if (try cb.decoderRuntimeApplyLinear(&.{
-            .slot = modernBertLinearSlot(layer_idx, .ffn_in),
-            .input = normed_ffn,
-            .in_dim = H,
-            .out_dim = 2 * intermediate,
-            .glide_geglu_exact = true,
-            .glide_down_slot = modernBertLinearSlot(layer_idx, .ffn_out),
-            .glide_residual = hidden_after_attn,
-        })) |block| return block;
-    }
-
     // GeGLU feed-forward (Wi and Wo both have no bias in ModernBERT's MLP).
-    // Fetched only for the paths below; the fused block uses resident slots.
     const Wi_w = try getLayerWeight(cb, layer_idx, "mlp.Wi.weight", &name_buf);
     defer cb.free(Wi_w);
     const Wo_w = try getLayerWeight(cb, layer_idx, "mlp.Wo.weight", &name_buf);
     defer cb.free(Wo_w);
-    const glide_activated: ?CT = if (glide_mlp)
-        try cb.decoderRuntimeApplyLinear(&.{
-            .slot = modernBertLinearSlot(layer_idx, .ffn_in),
-            .input = normed_ffn,
-            .in_dim = H,
-            .out_dim = 2 * intermediate,
-            .glide_geglu_exact = true,
-        })
-    else
-        null;
-    defer if (glide_activated) |activated| cb.free(activated);
-    const cuda_glide_ffn = if (cb.kind() == .cuda and config.glide.f16_linears and
-        config.checkpoint_layout == .huggingface_fused_qkv_no_bias and
-        !platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_TILED_FFN"))
-        try glideCudaGeGluFfn(cb, normed_ffn, Wi_w, Wo_w, total, H, intermediate)
-    else
-        null;
-    const ffn_out = if (cuda_glide_ffn) |output|
-        output
-    else if (glide_activated) |activated|
-        try linearNoBiasWithSlot(cb, activated, Wo_w, total, intermediate, H, modernBertLinearSlot(layer_idx, .ffn_out))
-    else
-        try geGluFfn(
-            cb,
-            normed_ffn,
-            Wi_w,
-            Wo_w,
-            total,
-            H,
-            intermediate,
-            config.checkpoint_layout == .huggingface_fused_qkv_no_bias,
-            if (resident_slots) modernBertLinearSlot(layer_idx, .ffn_in) else null,
-            if (resident_slots) modernBertLinearSlot(layer_idx, .ffn_out) else null,
-        );
+    const ffn_out = try geGluFfn(
+        cb,
+        normed_ffn,
+        Wi_w,
+        Wo_w,
+        total,
+        H,
+        intermediate,
+        config.checkpoint_layout == .huggingface_fused_qkv_no_bias,
+        if (resident_slots) modernBertLinearSlot(layer_idx, .ffn_in) else null,
+        if (resident_slots) modernBertLinearSlot(layer_idx, .ffn_out) else null,
+    );
     defer cb.free(ffn_out);
 
     // Residual: add FFN output to post-attention hidden state
@@ -1199,61 +997,6 @@ fn linearNoBiasWithSlot(
 // Keep the gate/value split on the active backend. Metal exposes device-side
 // last-dimension slicing, exact GELU, and multiplication, avoiding a
 // per-layer download and re-upload of the large gated projection.
-
-/// GLiDE's CUDA encoder keeps the large GeGLU projection bounded by a token
-/// tile. Other ModernBERT callers retain their existing execution path.
-fn glideCudaGeGluFfn(cb: *const ComputeBackend, input: CT, wi: CT, wo: CT, rows: usize, hidden: usize, intermediate: usize) !?CT {
-    if (rows <= 1024) return null;
-    const slice = cb.vtable.sliceRows2D orelse return null;
-    const copy = cb.vtable.copyRows2D orelse return null;
-    const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(hidden) })) orelse return null;
-    errdefer cb.free(output);
-    var first: usize = 0;
-    while (first < rows) : (first += 1024) {
-        try cb.checkExecutionControl();
-        const count = @min(rows - first, 1024);
-        const input_rows = try slice(cb.ptr, input, first, count, hidden);
-        defer cb.free(input_rows);
-        const result = try geGluFfn(cb, input_rows, wi, wo, count, hidden, intermediate, true, null, null);
-        defer cb.free(result);
-        if (!try copy(cb.ptr, output, first, result, 0, count, hidden)) return error.UnsupportedOperation;
-    }
-    return output;
-}
-
-test "GLiDE CUDA encoder GeGLU tiles preserve row tails" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const hidden = 64;
-    const intermediate = 96;
-    var wi: [2 * intermediate * hidden]f32 = undefined;
-    var wo: [hidden * intermediate]f32 = undefined;
-    for (&wi, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 0.17) * 0.05;
-    for (&wo, 0..) |*value, i| value.* = @cos(@as(f32, @floatFromInt(i)) * 0.21) * 0.05;
-    const wi_ct = try cb.fromFloat32Shape(&wi, &.{ 2 * intermediate, hidden });
-    defer cb.free(wi_ct);
-    const wo_ct = try cb.fromFloat32Shape(&wo, &.{ hidden, intermediate });
-    defer cb.free(wo_ct);
-    for ([_]usize{ 1025, 2049 }) |rows| {
-        const values = try a.alloc(f32, rows * hidden);
-        defer a.free(values);
-        for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 0.037);
-        const input = try cb.fromFloat32Shape(values, &.{ @intCast(rows), hidden });
-        defer cb.free(input);
-        const expected = try geGluFfn(&cb, input, wi_ct, wo_ct, rows, hidden, intermediate, true, null, null);
-        defer cb.free(expected);
-        const actual = (try glideCudaGeGluFfn(&cb, input, wi_ct, wo_ct, rows, hidden, intermediate)).?;
-        defer cb.free(actual);
-        const want = try cb.toFloat32(expected, a);
-        defer a.free(want);
-        const got = try cb.toFloat32(actual, a);
-        defer a.free(got);
-        for (want, got) |reference, value| try std.testing.expectApproxEqAbs(reference, value, 2e-5);
-    }
-}
 
 fn geGluFfn(
     cb: *const ComputeBackend,
@@ -1946,6 +1689,7 @@ fn putTinyHfLayer(allocator: std.mem.Allocator, store: *native_compute.WeightSto
 }
 
 test "HuggingFace ModernBERT config selects fused bias-free checkpoint layout" {
+    try built_architectures.skipUnless(.modern_bert);
     const cfg = try parseConfig(std.testing.allocator, "{\"model_type\":\"modernbert\",\"hidden_size\":768,\"num_hidden_layers\":22,\"num_attention_heads\":12,\"intermediate_size\":1152,\"vocab_size\":50368,\"max_position_embeddings\":8192,\"local_attention\":128,\"global_attn_every_n_layers\":3}");
     try std.testing.expectEqual(CheckpointLayout.huggingface_fused_qkv_no_bias, cfg.checkpoint_layout);
     try std.testing.expect(!cfg.rope_interleaved);
@@ -1954,6 +1698,7 @@ test "HuggingFace ModernBERT config selects fused bias-free checkpoint layout" {
 }
 
 test "ModernBERT row segments drop padding and refuse inner padding" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     const rows = (try rowSegments(a, &.{ 7, 8, 9, 4, 5, 0 }, &.{ 1, 1, 1, 1, 1, 0 }, 2, 3)).?;
     defer rows.deinit(a);
@@ -1968,6 +1713,7 @@ test "ModernBERT row segments drop padding and refuse inner padding" {
 }
 
 test "native ModernBERT row segments preserve two-row padded global and local forwards" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer deinitTestWeightStore(a, &store);
@@ -2014,6 +1760,7 @@ test "native ModernBERT row segments preserve two-row padded global and local fo
 }
 
 test "Transformers 5 ModernBERT config reads per-layer-type rope and layer types" {
+    try built_architectures.skipUnless(.modern_bert);
     const cfg = try parseConfig(std.testing.allocator,
         \\{"model_type":"modernbert","num_hidden_layers":4,"norm_eps":1e-6,
         \\"layer_types":["full_attention","sliding_attention","sliding_attention","full_attention"],
@@ -2029,6 +1776,7 @@ test "Transformers 5 ModernBERT config reads per-layer-type rope and layer types
 }
 
 test "GLiNER2.5 Decide 1B ModernBERT geometry is accepted exactly" {
+    try built_architectures.skipUnless(.modern_bert);
     const cfg = try parseConfig(std.testing.allocator,
         \\{"model_type":"modernbert","vocab_size":50378,"hidden_size":1792,
         \\"intermediate_size":3840,"num_hidden_layers":28,"num_attention_heads":28,
@@ -2050,6 +1798,7 @@ test "GLiNER2.5 Decide 1B ModernBERT geometry is accepted exactly" {
 }
 
 test "ModernBERT rejects unsafe execution geometry" {
+    try built_architectures.skipUnless(.modern_bert);
     for ([_][]const u8{
         "[]",
         "{\"model_type\":\"modernbert\",\"hidden_size\":0}",
@@ -2079,6 +1828,7 @@ test "ModernBERT rejects unsafe execution geometry" {
 }
 
 test "ModernBERT rejects declared semantics its fused kernels do not implement" {
+    try built_architectures.skipUnless(.modern_bert);
     const prefix = "{\"model_type\":\"modernbert\",";
     for ([_][]const u8{
         "\"hidden_activation\":\"relu\"}",
@@ -2117,6 +1867,7 @@ test "ModernBERT rejects declared semantics its fused kernels do not implement" 
 }
 
 test "ModernBERT accepts prepared Laya legacy position metadata without changing RoPE" {
+    try built_architectures.skipUnless(.modern_bert);
     const prefix =
         \\{"model_type":"modernbert","hidden_size":64,"num_hidden_layers":2,
         \\"num_attention_heads":1,"intermediate_size":96,"max_position_embeddings":128,
@@ -2153,6 +1904,7 @@ test "ModernBERT accepts prepared Laya legacy position metadata without changing
 }
 
 test "HuggingFace ModernBERT fused checkpoint omits layer zero attention norm and all biases" {
+    try built_architectures.skipUnless(.modern_bert);
     const allocator = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitTestWeightStore(allocator, &store);
@@ -2222,6 +1974,7 @@ test "HuggingFace ModernBERT fused checkpoint omits layer zero attention norm an
 }
 
 test "HuggingFace ModernBERT GeGLU uses exact erf activation" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitTestWeightStore(a, &store);
@@ -2243,6 +1996,7 @@ test "HuggingFace ModernBERT GeGLU uses exact erf activation" {
 }
 
 test "ModernBERT packed GeGLU preserves odd rows widths and exact activation" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitTestWeightStore(a, &store);
@@ -2275,3 +2029,5 @@ test "ModernBERT packed GeGLU preserves odd rows widths and exact activation" {
         try std.testing.expect(try cb.packedGegluExact(input, rows + 1, width) == null);
     }
 }
+
+const built_architectures = @import("built.zig");

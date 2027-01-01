@@ -17,15 +17,16 @@
 //! embeds this in its provider and drains actual command-buffer handlers before
 //! destroying it. No request allocator, TLS, numerical wrapper or driver policy.
 const std = @import("std");
+const platform = @import("antfly_platform");
 
 pub const Gate = struct {
     pub const capacity = 64;
     mutex: std.atomic.Mutex = .unlocked,
-    next_nonce: std.atomic.Value(u64) = .init(1),
+    next_nonce: platform.atomic.Value(u64) = .init(1),
     records: [capacity]Record = @splat(.{}),
 
     const Record = struct {
-        nonce: std.atomic.Value(u64) = .init(0),
+        nonce: platform.atomic.Value(u64) = .init(0),
         refs: std.atomic.Value(usize) = .init(0),
         owns_gate: std.atomic.Value(bool) = .init(false),
     };

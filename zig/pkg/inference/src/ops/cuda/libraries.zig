@@ -75,6 +75,7 @@ pub const CublasLtMatmulHeuristicResult = extern struct {
 };
 
 const SetWorkspaceFn = *const fn (CublasHandle, ?*anyopaque, usize) callconv(.c) CublasStatus;
+const SscalFn = *const fn (CublasHandle, c_int, *const f32, *anyopaque, c_int) callconv(.c) CublasStatus;
 const SgemmBatchedFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, *const anyopaque, c_int, *const f32, *anyopaque, c_int, c_int) callconv(.c) CublasStatus;
 const GemmBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, *const anyopaque, c_int, c_int, *const f32, *anyopaque, c_int, c_int, c_int, c_int, c_int) callconv(.c) CublasStatus;
 const GemmStridedBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, i64, *const anyopaque, c_int, c_int, i64, *const f32, *anyopaque, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) CublasStatus;
@@ -113,6 +114,7 @@ const CublasTable = struct {
     setStream: *const fn (CublasHandle, ?*anyopaque) callconv(.c) CublasStatus,
     setMathMode: *const fn (CublasHandle, c_int) callconv(.c) CublasStatus,
     setWorkspace: ?SetWorkspaceFn = null,
+    sscal: ?SscalFn = null,
     sgemmBatched: ?SgemmBatchedFn = null,
     gemmGroupedBatchedEx: ?*const fn (CublasHandle, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const f32, *const anyopaque, c_int, [*]const c_int, *const anyopaque, c_int, [*]const c_int, [*]const f32, *anyopaque, c_int, [*]const c_int, c_int, [*]const c_int, c_int) callconv(.c) CublasStatus = null,
     gemmBatchedEx: ?GemmBatchedExFn = null,
@@ -207,6 +209,7 @@ const CublasLibrary = struct {
                 .setStream = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).setStream), "cublasSetStream_v2"),
                 .setMathMode = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).setMathMode), "cublasSetMathMode"),
                 .setWorkspace = lib.lookup(SetWorkspaceFn, "cublasSetWorkspace_v2"),
+                .sscal = lib.lookup(SscalFn, "cublasSscal_v2"),
                 .sgemmBatched = lib.lookup(SgemmBatchedFn, "cublasSgemmBatched"),
                 .gemmGroupedBatchedEx = lib.lookup(@typeInfo(@FieldType(CublasTable, "gemmGroupedBatchedEx")).optional.child, "cublasGemmGroupedBatchedEx"),
                 .gemmBatchedEx = lib.lookup(GemmBatchedExFn, "cublasGemmBatchedEx"),
@@ -433,6 +436,16 @@ pub const Cublas = struct {
         self.* = undefined;
     }
 
+    /// In-place scaling on the same stream as the training collectives.
+    pub fn scaleF32(self: *Cublas, stream: ?*anyopaque, values: *anyopaque, count: usize, factor: f32) !void {
+        const scale = self.library.fns.sscal orelse return error.UnsupportedCublasScale;
+        const n = std.math.cast(c_int, count) orelse return error.InvalidCublasShape;
+        if (n <= 0 or !std.math.isFinite(factor)) return error.InvalidCublasShape;
+        try self.bindStream(stream);
+        try check(scale(self.handle, n, &factor, values, 1));
+        self.calls += 1;
+    }
+
     pub fn supportsWorkspace(self: *const Cublas) bool {
         return self.library.fns.setWorkspace != null;
     }
@@ -614,6 +627,11 @@ pub const Cublas = struct {
     /// Row-major strided views, including interleaved [sequence,head,dim]
     /// attention operands. The caller validates each complete buffer extent.
     pub fn strided(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, lhs: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, width: usize, columns: usize, lhs_ld: usize, rhs_ld: usize, output_ld: usize, lhs_stride: usize, rhs_stride: usize, output_stride: usize, rhs_transposed: bool) !void {
+        return self.stridedScaled(stream, output, lhs, rhs, batches, rows, width, columns, lhs_ld, rhs_ld, output_ld, lhs_stride, rhs_stride, output_stride, rhs_transposed, 1);
+    }
+
+    /// `strided` with the products scaled by `alpha`.
+    pub fn stridedScaled(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, lhs: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, width: usize, columns: usize, lhs_ld: usize, rhs_ld: usize, output_ld: usize, lhs_stride: usize, rhs_stride: usize, output_stride: usize, rhs_transposed: bool, scale: f32) !void {
         const m = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
         const k = std.math.cast(c_int, width) orelse return error.InvalidCublasShape;
         const n = std.math.cast(c_int, columns) orelse return error.InvalidCublasShape;
@@ -626,7 +644,7 @@ pub const Cublas = struct {
         const sc = std.math.cast(i64, output_stride) orelse return error.InvalidCublasShape;
         if (m <= 0 or k <= 0 or n <= 0 or count <= 0 or la < k or lb < (if (rhs_transposed) k else n) or lc < n) return error.InvalidCublasShape;
         try self.bindStream(stream);
-        const alpha: f32 = 1;
+        const alpha: f32 = scale;
         const beta: f32 = 0;
         try check(self.library.fns.sgemmStridedBatched(self.handle, if (rhs_transposed) CUBLAS_OP_T else CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, rhs, lb, sb, lhs, la, sa, &beta, output, lc, sc, count));
         self.calls +|= 1;

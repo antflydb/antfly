@@ -48,6 +48,8 @@
 
 const std = @import("std");
 const ml = @import("ml");
+const capture = @import("../graph/tracing_compute.zig").TracingCompute;
+const GatedMlp = @import("../graph/training.zig").GatedMlp;
 
 const Graph = ml.graph.Graph;
 const Builder = ml.graph.Builder;
@@ -647,14 +649,6 @@ fn swigluMlp(
         layer,
         Shape.init(.f32, &.{ inter_i, hidden_i }),
     );
-    const gate_linear = try bld.linearNoBias(
-        hidden_flat,
-        gate_w,
-        @intCast(total_i),
-        config.hidden_size,
-        config.intermediate_size,
-    );
-
     // --- up_proj (no bias) ---
     const up_w = try parameterFmt(
         bld,
@@ -662,17 +656,6 @@ fn swigluMlp(
         layer,
         Shape.init(.f32, &.{ inter_i, hidden_i }),
     );
-    const up_linear = try bld.linearNoBias(
-        hidden_flat,
-        up_w,
-        @intCast(total_i),
-        config.hidden_size,
-        config.intermediate_size,
-    );
-
-    // swigluActivation = silu(gate_linear) * up_linear.
-    const activated = try bld.swigluActivation(gate_linear, up_linear);
-
     // --- down_proj (no bias) ---
     const down_w = try parameterFmt(
         bld,
@@ -680,13 +663,11 @@ fn swigluMlp(
         layer,
         Shape.init(.f32, &.{ hidden_i, inter_i }),
     );
-    const down_linear = try bld.linearNoBias(
-        activated,
-        down_w,
-        @intCast(total_i),
-        config.intermediate_size,
-        config.hidden_size,
-    );
+    const down_linear = try capture.appendTraining(bld.graph, &.{ hidden_flat, gate_w, up_w, down_w }, GatedMlp{
+        .rows = @intCast(total_i),
+        .hidden = config.hidden_size,
+        .intermediate = config.intermediate_size,
+    });
 
     // Restore `[batch, seq, hidden]` for the residual add.
     const hidden_3d_shape = Shape.init(.f32, &.{ batch_i, seq_i, hidden_i });

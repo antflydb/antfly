@@ -221,6 +221,7 @@ pub fn validateRun(
     defer manifest_parsed.deinit();
     if (manifest_parsed.value != .object) return error.InvalidTrainingManifest;
     const manifest = inspectManifest(manifest_parsed.value.object) catch return error.InvalidTrainingManifest;
+    try @import("gliner2_qat.zig").verifyProjection(compat.testingIo(), out_dir, manifest_parsed.value.object.get("qat") orelse .null);
 
     const io = compat.testingIo();
     var metrics_file = try std.Io.Dir.cwd().openFile(io, metrics_path, .{});

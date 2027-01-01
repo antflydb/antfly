@@ -334,7 +334,7 @@ fn graphModeName() []const u8 {
 }
 
 fn qmatmulVariantName() []const u8 {
-    return platform.env.getenv("ANTFLY_CUDA_QMATMUL_VARIANT") orelse "auto";
+    return "auto";
 }
 
 fn docsForCount(allocator: std.mem.Allocator, source: []const []const u8, count: usize) ![]const []const u8 {

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from ..models.inference_models_response_embedders import InferenceModelsResponseEmbedders
     from ..models.inference_models_response_extractors import InferenceModelsResponseExtractors
     from ..models.inference_models_response_generators import InferenceModelsResponseGenerators
+    from ..models.inference_models_response_memory_modules import InferenceModelsResponseMemoryModules
     from ..models.inference_models_response_readers import InferenceModelsResponseReaders
     from ..models.inference_models_response_rerankers import InferenceModelsResponseRerankers
     from ..models.inference_models_response_rewriters import InferenceModelsResponseRewriters
@@ -48,6 +49,7 @@ class InferenceModelsResponse:
         public_inference_enabled (bool | Unset): Whether public inference execution is enabled on this deployment. When
             false, locally installed models are still listed with `invocable: false` and remote upstreams are not probed.
             Internal database inference is independent. Omitted by standalone inference runtimes without deployment policy.
+        memory_modules (InferenceModelsResponseMemoryModules | Unset): Independently installed memory module checkpoints
     """
 
     object_: InferenceModelsResponseObject
@@ -64,6 +66,7 @@ class InferenceModelsResponse:
     transcribers: InferenceModelsResponseTranscribers
     allow_downloads: bool = True
     public_inference_enabled: bool | Unset = UNSET
+    memory_modules: InferenceModelsResponseMemoryModules | Unset = _attrs_field(default=UNSET, kw_only=True)
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -98,6 +101,10 @@ class InferenceModelsResponse:
 
         public_inference_enabled = self.public_inference_enabled
 
+        memory_modules: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.memory_modules, Unset):
+            memory_modules = self.memory_modules.to_dict()
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -119,6 +126,8 @@ class InferenceModelsResponse:
         )
         if public_inference_enabled is not UNSET:
             field_dict["public_inference_enabled"] = public_inference_enabled
+        if memory_modules is not UNSET:
+            field_dict["memory_modules"] = memory_modules
 
         return field_dict
 
@@ -131,6 +140,7 @@ class InferenceModelsResponse:
         from ..models.inference_models_response_embedders import InferenceModelsResponseEmbedders
         from ..models.inference_models_response_extractors import InferenceModelsResponseExtractors
         from ..models.inference_models_response_generators import InferenceModelsResponseGenerators
+        from ..models.inference_models_response_memory_modules import InferenceModelsResponseMemoryModules
         from ..models.inference_models_response_readers import InferenceModelsResponseReaders
         from ..models.inference_models_response_rerankers import InferenceModelsResponseRerankers
         from ..models.inference_models_response_rewriters import InferenceModelsResponseRewriters
@@ -170,6 +180,13 @@ class InferenceModelsResponse:
 
         public_inference_enabled = d.pop("public_inference_enabled", UNSET)
 
+        _memory_modules = d.pop("memory_modules", UNSET)
+        memory_modules: InferenceModelsResponseMemoryModules | Unset
+        if isinstance(_memory_modules, Unset):
+            memory_modules = UNSET
+        else:
+            memory_modules = InferenceModelsResponseMemoryModules.from_dict(_memory_modules)
+
         inference_models_response = cls(
             object_=object_,
             data=data,
@@ -185,6 +202,7 @@ class InferenceModelsResponse:
             readers=readers,
             transcribers=transcribers,
             public_inference_enabled=public_inference_enabled,
+            memory_modules=memory_modules,
         )
 
         inference_models_response.additional_properties = d

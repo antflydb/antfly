@@ -108,6 +108,29 @@ pub const Module = struct {
         try self.program.launch(ctx, if (self.reference_arithmetic) .input_vjp_training else .input_vjp, f.items, 1, 32, &args);
     }
 
+    /// `run` with the position read from the device word at `position_device`,
+    /// so one recording serves every decode step. The pair program's first
+    /// plane alone (grid height one) runs the same per-head arithmetic as
+    /// `run`, so the bits equal a host-position launch's. Returns false
+    /// under reference arithmetic, which has no device-position program.
+    pub fn runAtPosition(self: *Module, ctx: *Context, r: Request, position_device: DeviceBuffer) !bool {
+        if (self.reference_arithmetic) return false;
+        const f = try footprint(r);
+        try buffer.validateRegions(4, .{ r.input, r.gamma, position_device, r.output }, .{ f.bytes, f.gamma, @sizeOf(u32), f.bytes }, .{ 2, 2, 4, 2 }, 3);
+        if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
+        try self.program.init(ctx);
+        const plane: Plane = .{ .output = r.output.ptr, .input = r.input.ptr, .gamma = r.gamma.ptr, .dim = r.dim, .clip = r.clip };
+        var pair: Pair = .{ .planes = .{ plane, plane } };
+        var heads = r.heads;
+        var address = position_device.ptr;
+        var log_floor = r.log_floor;
+        var eps = r.eps;
+        var alpha = r.log_alpha;
+        var args = [_]?*anyopaque{ &pair, &heads, &address, &log_floor, &eps, &alpha };
+        try self.program.launch(ctx, .pair_at_position, f.items, 1, 32, &args);
+        return true;
+    }
+
     /// Group independent head dimensions and scales on the same position schedule.
     pub fn runPair(self: *Module, ctx: *Context, a: Request, b: Request, position_device: DeviceBuffer) !void {
         if (a.rows != b.rows or a.heads != b.heads or a.position != b.position or a.log_floor != b.log_floor or

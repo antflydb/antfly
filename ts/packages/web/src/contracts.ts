@@ -15,7 +15,6 @@ export type ModelFamily =
   | "laya"
   | "opendecider"
   | "embedding"
-  | "glide"
   | "whisper"
   | "parakeet";
 export type InferenceTask = "extract" | "decide" | "embed" | "transcribe";

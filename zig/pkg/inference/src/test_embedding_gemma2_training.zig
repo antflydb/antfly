@@ -18,6 +18,7 @@
 const finetune = @import("inference_internal").finetune;
 
 test {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try finetune.embedding_gemma2_cuda_encoder.compileProbe();
     try finetune.embedding_gemma2_cuda_session.compileProbe();
     _ = finetune.embedding_gemma2_training;
@@ -34,3 +35,5 @@ test {
     _ = @import("finetune/tools/export_embedding_gemma2_lora.zig");
     _ = @import("finetune/tools/eval_embedding_gemma2_retrieval.zig");
 }
+
+const built_architectures = @import("inference_internal").architectures.built;

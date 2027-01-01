@@ -1,17 +1,17 @@
 {
   "artifacts": {
-    "gliner25_boundary_attention_backward.cubin": "05a8a833d7bd4c778c2fba11a1058358b7e8d702a70af3d03ae72759d4731132",
-    "gliner25_boundary_attention_backward.sm120.cubin": "970bbcabc54d1eb27df0a3e602403b8ea01872979c7686414cf8801804db8b17",
-    "gliner25_boundary_attention_backward.sm80.cubin": "c7383d2e8bff4bf978957e90a00da8f14909837e71e7a98db1e4125ab3bd6c51",
-    "gliner25_boundary_attention_forward.cubin": "ee2118ca61311d70668f1ba0a63540d4e84c41e6b87a2b311db63d68e4fac61f",
-    "gliner25_boundary_attention_forward.sm120.cubin": "8edca6c66d1f8978aecc9a3e73a2598a4f1334aac01813083ce1606149a8c904",
-    "gliner25_boundary_attention_forward.sm80.cubin": "37fb96ad2579196f328df613fd5d7b6a025efe9872531d4d5433f0e073653a5e"
+    "gliner25_boundary_attention_backward.cubin": "745c8fc7330e3cdd5a6b4520e2762c459012cbe453c3ad957f351b4900e1880f",
+    "gliner25_boundary_attention_backward.sm120.cubin": "dd321435378006d2e54bb35fa3f2809541ce0752604c30e01130aa9ec3cc8513",
+    "gliner25_boundary_attention_backward.sm80.cubin": "afedc1bf52ea2b39edb5858182918d2b877d116e988f2614653de8c916c7e62f",
+    "gliner25_boundary_attention_forward.cubin": "816e8dcb23c2136f613c951a17639ab9138659e5484a3a8a26ad04f1f7448b25",
+    "gliner25_boundary_attention_forward.sm120.cubin": "bcf24c6bd9ba253d394fb85a4648574243794e93c2bc1d5174dec82e1e141e7d",
+    "gliner25_boundary_attention_forward.sm80.cubin": "efdb3a7c484c874698baa09a30d71e12f27f277cca5a9d3ed998ee81b245a1b4"
   },
-  "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:12:51_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0",
+  "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Nov_26_13:06:16_PST_2026\nCuda compilation tools, release 13.5, V13.5.79\nBuild cuda_13.5.r13.5/compiler.39514324_0",
   "compiler_by_arch": {
-    "sm_120": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Fri_May_08_10:52:52_AM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.86\nBuild cuda_13.2.r13.2/compiler.37953736_0",
-    "sm_80": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:12:51_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0",
-    "sm_89": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:12:51_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0"
+    "sm_120": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Nov_26_13:06:16_PST_2026\nCuda compilation tools, release 13.5, V13.5.79\nBuild cuda_13.5.r13.5/compiler.39514324_0",
+    "sm_80": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Nov_26_13:06:16_PST_2026\nCuda compilation tools, release 13.5, V13.5.79\nBuild cuda_13.5.r13.5/compiler.39514324_0",
+    "sm_89": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Nov_26_13:06:16_PST_2026\nCuda compilation tools, release 13.5, V13.5.79\nBuild cuda_13.5.r13.5/compiler.39514324_0"
   },
   "options": [
     "-std=c++17",

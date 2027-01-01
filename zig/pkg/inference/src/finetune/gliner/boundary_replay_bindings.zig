@@ -77,13 +77,13 @@ fn string(hash: *Sha, value: []const u8) void {
 }
 fn sameShape(a: Shape, b: Shape) bool {
     return a.dtype == b.dtype and a.rank_ == b.rank_ and a.rank_ <= 8 and
-        std.mem.eql(i64, a.dims[0..a.rank_], b.dims[0..b.rank_]) and
-        std.mem.eql(i64, a.bounds[0..a.rank_], b.bounds[0..b.rank_]);
+        std.mem.eql(i64, a.dims[0..a.rank_], b.dims[0..b.rank_]) and Shape.boundsEq(a, b);
 }
 fn maskBytes(shape: Shape, limits: Limits) !usize {
     if (shape.dtype != .f32 or shape.rank_ == 0 or shape.rank_ > 8) return error.InvalidBoundaryReplayShape;
-    for (shape.dims[0..shape.rank_], shape.bounds[0..shape.rank_]) |dim, bound| {
-        if (dim <= 0 or dim > std.math.maxInt(i32) or bound != 0) return error.InvalidBoundaryReplayShape;
+    if (shape.hasBounds()) return error.InvalidBoundaryReplayShape;
+    for (shape.dims[0..shape.rank_]) |dim| {
+        if (dim <= 0 or dim > std.math.maxInt(i32)) return error.InvalidBoundaryReplayShape;
     }
     const bytes = try transfer.shapeBytes(shape);
     if (bytes > limits.max_mask_bytes) return error.BoundaryReplayLimitExceeded;
@@ -522,6 +522,7 @@ const tiny_replay = encoder.Replay{ .seed = 0xfedcba9876543210, .micro_batch = 0
 const tiny_identity = seeded.StepIdentity{ .binding = @splat(7), .optimizer_step = 0x300000004, .microbatch = tiny_replay.micro_batch };
 
 test "boundary regional replay recipes use encoder ordinary and alternate closure with copied identities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var tiny = try Tiny.init(a);
     defer tiny.graph.deinit();
@@ -546,6 +547,7 @@ test "boundary regional replay recipes use encoder ordinary and alternate closur
 }
 
 test "boundary regional replay refuses missing duplicate cyclic and over-budget recipes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var tiny = try Tiny.init(a);
     defer tiny.graph.deinit();
@@ -602,10 +604,12 @@ fn exerciseGenerated(a: Allocator) !void {
 }
 
 test "boundary regional replay generated masks preserve all counter bits and free host staging before return" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseGenerated(std.testing.allocator);
 }
 
 test "boundary regional replay generated setup and materialization unwind every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseGenerated, .{});
 }
 
@@ -671,14 +675,17 @@ fn invalidMaskSet(a: Allocator, recipes: *const Recipes, masks: []const Mask, io
 }
 
 test "boundary regional replay explicit mask pins reject mutation cancellation missing and duplicate names" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseSupplied(std.testing.allocator);
 }
 
 test "boundary regional replay explicit mask metadata unwinds every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseSupplied, .{});
 }
 
 test "boundary regional replay cached recipes forget construction control and honor current request cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const Gate = struct {
         calls: usize = 0,
         failure: ?anyerror = null,
@@ -725,6 +732,7 @@ test "boundary regional replay cached recipes forget construction control and ho
 }
 
 test "boundary regional replay terminal backing OOM is independent of earlier resize limit miss" {
+    try built_architectures.skipUnless(.gliner);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var owner = HostOwner{ .budget = .{ .backing = failing.allocator(), .limit = 32 } };
     owner.budget.failure_context = &owner;
@@ -743,3 +751,5 @@ test "boundary regional replay terminal backing OOM is independent of earlier re
     try std.testing.expectEqual(error.BoundaryReplayLimitExceeded, owner.translate(error.OutOfMemory));
     try std.testing.expectEqual(.declared_limit, owner.failure.?.kind);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

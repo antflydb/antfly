@@ -292,7 +292,7 @@
       }
 
       const device = await adapter.requestDevice();
-      const shaderSource = await fetch('./shaders/gqa_cached_attention_turbo3.wgsl').then((r) => {
+      const shaderSource = await fetch('./shaders/generated/tile_cached_attention_turbo3.wgsl').then((r) => {
         if (!r.ok) throw new Error(`failed to fetch shader: HTTP ${r.status}`);
         return r.text();
       });
@@ -304,7 +304,7 @@
       const module = device.createShaderModule({ code: shaderSource });
       const pipeline = await device.createComputePipelineAsync({
         layout: 'auto',
-        compute: { module, entryPoint: 'gqa_cached_attention_turbo3' },
+        compute: { module, entryPoint: 'tile_cached_attention_turbo3' },
       });
 
       const qBuffer = makeBuffer(device, q, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);

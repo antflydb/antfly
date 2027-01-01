@@ -92,6 +92,13 @@ class ConversionTests(unittest.TestCase):
             ):
                 conversion.validate_source(source)
 
+    def test_logical_shape_drops_trailing_unit_dimensions(self) -> None:
+        # llama.cpp 1.2's gguf-py lists a 2-D tensor as [n0, n1, 1, 1].
+        self.assertEqual(conversion.logical_shape([2048, 2, 1, 1]), [2048, 2])
+        self.assertEqual(conversion.logical_shape([2048, 2]), [2048, 2])
+        self.assertEqual(conversion.logical_shape([1]), [1])
+        self.assertEqual(conversion.logical_shape([2048, 1, 2, 1]), [2048, 1, 2])
+
     def test_tool_hash_is_mandatory(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tool = Path(raw) / "tool"

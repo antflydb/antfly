@@ -24,6 +24,7 @@
 // differences.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const gguf_format = @import("../gguf/format.zig");
 const gguf_metadata = @import("../gguf/metadata.zig");
 
@@ -98,6 +99,10 @@ pub const max_suppress_token_ids = 64;
 pub const max_vision_deepstack_layers = 64;
 
 pub const Config = struct {
+    /// Set by the loader when every routed expert of this model is resident
+    /// in device memory. Kernel properties that pay only with resident
+    /// experts, and the prepared decoder, follow it.
+    resident_experts: bool = false,
     family: ModelFamily = .gpt2,
     hidden_size: u32 = 768,
     num_hidden_layers: u32 = 12,
@@ -222,9 +227,12 @@ pub const Config = struct {
     qwen35_has_linear_attention: bool = false,
     /// Runtime-only resident Metal policy. Host fallback is unavailable when
     /// the page deliberately owns only device recurrent/convolution state.
-    qwen35_device_only_state: bool = false,
+    recurrent_device_only_state: bool = false,
     // Internal Metal-only vision admission contract; never loaded from model JSON.
     qwen35_metal_resident_vision: bool = false,
+    /// When nonzero, a page encodes at most this many merged vision tokens
+    /// (a LightOnOCR-3 page larger than its budget allows at full size).
+    qwen35_vision_page_token_cap: u32 = 0,
     qwen35_full_attention_interval: u32 = 0,
     qwen35_linear_conv_kernel_dim: u32 = 0,
     qwen35_linear_key_head_dim: u32 = 0,
@@ -254,6 +262,10 @@ pub const Config = struct {
     weight_tying: bool = false,
 
     // Weight naming
+    /// Replaces the leading "model." of model weight names. A prefixed name
+    /// that is missing stays missing: no unprefixed fallback, so a drafter
+    /// served beside its target under a prefix never reads the target's
+    /// weight of the same name.
     weight_prefix: []const u8 = "",
 
     /// Runtime-only storage choice for the native LightOn reader epoch.
@@ -388,23 +400,32 @@ pub const Config = struct {
     /// Structural readiness only. Runtime compatibility remains separately
     /// gated until tensor mapping and strict Metal execution are qualified.
     pub fn hasQwen3VlArchitectureContract(self: Config) bool {
-        if (!self.isQwen3Vl() or !self.isMultimodal() or self.usesMoe()) return false;
-        if (self.video_token_index < 0 or self.boi_token_index < 0 or self.eoi_token_index < 0) return false;
-        if (self.vision_patch_size == 0 or self.vision_temporal_patch_size == 0 or self.vision_spatial_merge_size == 0) return false;
-        if (self.vision_hidden_size == 0 or self.vision_out_hidden_size != self.hidden_size) return false;
-        if (self.vision_num_hidden_layers == 0 or self.vision_num_attention_heads == 0 or self.vision_intermediate_size == 0) return false;
-        if (self.vision_num_position_embeddings == 0 or self.vision_deepstack_visual_indexes_len == 0) return false;
-        if (self.vision_deepstack_visual_indexes_truncated or !self.mrope_interleaved) return false;
-        if (self.mrope_section[0] == 0 or self.mrope_section[1] == 0 or self.mrope_section[2] == 0) return false;
+        return self.qwen3VlArchitectureContractGap() == null;
+    }
+
+    /// The first part of the Qwen3-VL contract this configuration misses, or
+    /// null when it meets it.
+    pub fn qwen3VlArchitectureContractGap(self: Config) ?[]const u8 {
+        if (!self.isQwen3Vl()) return "family";
+        if (!self.isMultimodal()) return "multimodal";
+        if (self.usesMoe()) return "moe";
+        if (self.video_token_index < 0 or self.boi_token_index < 0 or self.eoi_token_index < 0) return "media token ids";
+        if (self.vision_patch_size == 0 or self.vision_temporal_patch_size == 0 or self.vision_spatial_merge_size == 0) return "vision patch geometry";
+        if (self.vision_hidden_size == 0 or self.vision_out_hidden_size != self.hidden_size) return "vision widths";
+        if (self.vision_num_hidden_layers == 0 or self.vision_num_attention_heads == 0 or self.vision_intermediate_size == 0) return "vision layers";
+        if (self.vision_num_position_embeddings == 0) return "vision position embeddings";
+        if (self.vision_deepstack_visual_indexes_len == 0 or self.vision_deepstack_visual_indexes_truncated) return "deepstack indexes";
+        if (!self.mrope_interleaved) return "interleaved M-RoPE";
+        if (self.mrope_section[0] == 0 or self.mrope_section[1] == 0 or self.mrope_section[2] == 0) return "M-RoPE sections";
         // M-RoPE sections count rotary pairs; together they cover head_dim / 2.
-        if (self.headDim() != 2 * (self.mrope_section[0] + self.mrope_section[1] + self.mrope_section[2])) return false;
+        if (self.headDim() != 2 * (self.mrope_section[0] + self.mrope_section[1] + self.mrope_section[2])) return "M-RoPE sections against head_dim";
         var previous: ?u32 = null;
         for (self.visionDeepstackVisualIndexes()) |index| {
-            if (index >= self.vision_num_hidden_layers) return false;
-            if (previous) |value| if (index <= value) return false;
+            if (index >= self.vision_num_hidden_layers) return "deepstack index past the tower";
+            if (previous) |value| if (index <= value) return "deepstack index order";
             previous = index;
         }
-        return true;
+        return null;
     }
 
     /// Qwen3.5 shares Qwen3-VL's vision tower, without DeepStack taps,
@@ -434,6 +455,12 @@ pub const Config = struct {
 
     pub fn isQwen35(self: Config) bool {
         return self.family == .qwen3_5;
+    }
+
+    /// Whether a layer keeps recurrent state (a Gated DeltaNet layer) in
+    /// place of KV rows. Each family with such layers answers here.
+    pub fn layerHasRecurrentState(self: Config, layer_index: usize) bool {
+        return self.layerUsesQwen35LinearAttention(layer_index);
     }
 
     pub fn layerUsesQwen35LinearAttention(self: Config, layer_index: usize) bool {
@@ -490,9 +517,13 @@ pub const Config = struct {
         return false;
     }
 
+    /// Gemma 4's mixed layout: its local layers attend a window and can keep
+    /// only that window in a ring, while its global layers keep the history.
+    /// The layouts with per-layer embeddings and the routed-expert layout
+    /// both qualify.
     pub fn supportsSplitSwaGlobalKvRing(self: Config) bool {
         return self.family == .gemma and
-            self.hasPle() and
+            self.usesGemma4Channels() and
             self.sliding_window > 0 and
             self.hasMixedSlidingAndGlobalAttentionLayers();
     }
@@ -844,7 +875,9 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     if (!has_vlm_wrapper) {
         if (obj.get("model_type")) |v| {
             if (v == .string and obj.get("text_config") != null) {
-                if (isGemma4ModelType(v.string) or
+                // An assistant's checkpoint names its own weights
+                // model.layers.*, without the target's language-model prefix.
+                if ((isGemma4ModelType(v.string) and !isGemma4AssistantModelType(v.string)) or
                     std.mem.eql(u8, v.string, "qwen3_5") or
                     std.mem.eql(u8, v.string, "qwen3_vl") or
                     std.mem.eql(u8, v.string, "qwen3_vl_moe"))
@@ -969,6 +1002,11 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     };
     if (text_obj.get("sliding_window")) |v| if (jsonU32(v)) |val| {
         config.sliding_window = val;
+    };
+    // Qwen2 and Qwen2.5 publish a window with `use_sliding_window: false`:
+    // their attention is full, so the window does not apply.
+    if (text_obj.get("use_sliding_window")) |v| if (v == .bool and !v.bool) {
+        config.sliding_window = 0;
     };
     if (obj.get("num_local_experts")) |v| if (jsonU32(v)) |val| {
         config.num_local_experts = val;
@@ -1430,7 +1468,7 @@ fn parseBackboneGgufMetadata(view: gguf_metadata.View, arch: []const u8, family:
     };
     applyFamilyDefaults(&config);
     if (config.family == .gemma) {
-        // llama.cpp's Gemma/Gemma3 GGUF conversion already bakes the RMSNorm
+        // llama.cpp's Gemma GGUF conversion already bakes the RMSNorm
         // +1 shift into *.norm.weight tensors, so native runtime should not
         // apply the HF safetensors-time offset again.
         config.norm_weight_offset = 0.0;
@@ -1865,10 +1903,8 @@ pub fn detectFamily(model_type: []const u8) ModelFamily {
         // GGUF is recognized, which left the whole deepseek_v4 implementation
         // unreachable from the format it was written for.
         .{ "deepseek4", ModelFamily.deepseek_v4 },
-        .{ "gemma", ModelFamily.gemma },
-        .{ "gemma2", ModelFamily.gemma },
-        .{ "gemma3", ModelFamily.gemma },
-        .{ "gemma3_text", ModelFamily.gemma },
+        // Gemma 1, 2 and 3 ("gemma", "gemma2", "gemma3", "gemma3_text") are
+        // not supported and stay unrecognized.
         .{ "gemma4", ModelFamily.gemma },
         .{ "gemma4_text", ModelFamily.gemma },
         .{ "gemma4_unified", ModelFamily.gemma },
@@ -1979,6 +2015,15 @@ fn applyFamilyDefaults(config: *Config) void {
 }
 
 /// Detect if a model_type string is a decoder-only generative model.
+/// Gemma 1, 2 and 3 model types (HF `model_type` or GGUF
+/// `general.architecture`), which load refuses as unsupported.
+pub fn isUnsupportedGemmaModelType(model_type: []const u8) bool {
+    for ([_][]const u8{ "gemma", "gemma2", "gemma3", "gemma3_text" }) |name| {
+        if (std.mem.eql(u8, model_type, name)) return true;
+    }
+    return false;
+}
+
 pub fn isGenerativeModel(model_type: []const u8) bool {
     if (std.mem.eql(u8, model_type, "jina_embeddings_v5")) return false;
     return detectFamily(model_type) != .other;
@@ -2169,6 +2214,7 @@ fn jsonF32(val: std.json.Value) ?f32 {
 // -- Tests --
 
 test "parse gpt2 config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "gpt2", "n_embd": 768, "n_layer": 12, "n_head": 12, "vocab_size": 50257}
@@ -2181,6 +2227,7 @@ test "parse gpt2 config" {
 }
 
 test "parse llama config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8, "intermediate_size": 11008, "vocab_size": 32000, "rms_norm_eps": 1e-05}
@@ -2196,6 +2243,7 @@ test "parse llama config" {
 }
 
 test "parse bitnet config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -2231,6 +2279,7 @@ test "parse bitnet config" {
 }
 
 test "parse mistral config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "mistral", "hidden_size": 4096, "num_key_value_heads": 8}
@@ -2242,6 +2291,7 @@ test "parse mistral config" {
 }
 
 test "parse jina embeddings v5 config as qwen3 backbone" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -2271,119 +2321,8 @@ test "parse jina embeddings v5 config as qwen3 backbone" {
     try std.testing.expect(config.weight_tying);
 }
 
-test "parse gemma3 multimodal config" {
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3",
-        \\  "image_token_index": 262144,
-        \\  "boi_token_index": 255999,
-        \\  "eoi_token_index": 256000,
-        \\  "mm_tokens_per_image": 256,
-        \\  "text_config": {
-        \\    "hidden_size": 2560,
-        \\    "num_hidden_layers": 34,
-        \\    "num_attention_heads": 8,
-        \\    "intermediate_size": 10240
-        \\  },
-        \\  "vision_config": {
-        \\    "hidden_size": 1152,
-        \\    "num_hidden_layers": 27,
-        \\    "num_attention_heads": 16,
-        \\    "intermediate_size": 4304,
-        \\    "image_size": 896,
-        \\    "patch_size": 14
-        \\  }
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectEqual(ModelFamily.gemma, config.family);
-    try std.testing.expect(!config.usesGemma4Channels());
-    try std.testing.expectEqual(@as(i32, 262144), config.image_token_index);
-    try std.testing.expectEqual(@as(i32, 255999), config.boi_token_index);
-    try std.testing.expectEqual(@as(i32, 256000), config.eoi_token_index);
-    try std.testing.expectEqual(@as(u32, 256), config.mm_tokens_per_image);
-    try std.testing.expectEqual(@as(u32, 1152), config.vision_hidden_size);
-    try std.testing.expectEqual(@as(u32, 27), config.vision_num_hidden_layers);
-    try std.testing.expectEqual(@as(u32, 16), config.vision_num_attention_heads);
-    try std.testing.expectEqual(@as(u32, 4304), config.vision_intermediate_size);
-    try std.testing.expectEqual(@as(u32, 896), config.vision_image_size);
-    try std.testing.expectEqual(@as(u32, 14), config.vision_patch_size);
-    try std.testing.expect(config.isMultimodal());
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), config.norm_weight_offset, 1e-6);
-}
-
-test "parse gemma3 sliding rope defaults" {
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3",
-        \\  "text_config": {
-        \\    "hidden_size": 2560,
-        \\    "num_hidden_layers": 34,
-        \\    "num_attention_heads": 8,
-        \\    "intermediate_size": 10240,
-        \\    "sliding_window": 1024
-        \\  }
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectApproxEqAbs(@as(f32, 1_000_000.0), config.rope_theta, 1e-3);
-    try std.testing.expectApproxEqAbs(@as(f32, 10_000.0), config.rope_local_theta, 1e-3);
-    try std.testing.expect(config.layerUsesSlidingAttention(0));
-    try std.testing.expect(config.layerUsesSlidingAttention(4));
-    try std.testing.expect(!config.layerUsesSlidingAttention(5));
-    try std.testing.expectApproxEqAbs(@as(f32, 10_000.0), config.layerRopeTheta(0), 1e-3);
-    try std.testing.expectApproxEqAbs(@as(f32, 1_000_000.0), config.layerRopeTheta(5), 1e-3);
-}
-
-test "parse functiongemma gemma3_text config" {
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3_text",
-        \\  "hidden_size": 640,
-        \\  "num_hidden_layers": 18,
-        \\  "num_attention_heads": 4,
-        \\  "num_key_value_heads": 1,
-        \\  "intermediate_size": 2048,
-        \\  "vocab_size": 262144,
-        \\  "sliding_window": 512,
-        \\  "rope_theta": 1000000.0,
-        \\  "rms_norm_eps": 0.000001
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectEqual(ModelFamily.gemma, config.family);
-    try std.testing.expect(!config.usesGemma4Channels());
-    try std.testing.expectEqual(@as(u32, 18), config.num_hidden_layers);
-    try std.testing.expectEqual(@as(u32, 4), config.num_attention_heads);
-    try std.testing.expectEqual(@as(u32, 1), config.num_key_value_heads);
-}
-
-test "parse gemma3 ignores generic linear rope freq scaling factor" {
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3",
-        \\  "text_config": {
-        \\    "hidden_size": 2560,
-        \\    "num_hidden_layers": 34,
-        \\    "num_attention_heads": 8,
-        \\    "intermediate_size": 10240,
-        \\    "sliding_window": 1024,
-        \\    "rope_scaling": {
-        \\      "rope_type": "linear",
-        \\      "factor": 8.0
-        \\    }
-        \\  }
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), config.rope_freq_scale, 1e-6);
-}
-
 test "parse mixtral config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "mixtral", "hidden_size": 4096, "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8, "intermediate_size": 14336, "num_local_experts": 8, "num_experts_per_tok": 2, "sliding_window": 4096}
@@ -2398,6 +2337,7 @@ test "parse mixtral config" {
 }
 
 test "parse deepseek v4 config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -2534,6 +2474,7 @@ test "parse deepseek v4 config" {
 }
 
 test "parse deepseek v4 flash public config shape" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -2634,6 +2575,7 @@ test "parse deepseek v4 flash public config shape" {
 }
 
 test "isGenerativeModel" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(isGenerativeModel("gpt2"));
     try std.testing.expect(isGenerativeModel("llama"));
     try std.testing.expect(isGenerativeModel("mistral"));
@@ -2647,6 +2589,7 @@ test "isGenerativeModel" {
 }
 
 test "parse gguf metadata for llama config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -2680,6 +2623,7 @@ test "parse gguf metadata for llama config" {
 }
 
 test "parse gguf metadata for bitnet config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -2724,6 +2668,7 @@ test "parse gguf metadata for bitnet config" {
 }
 
 test "parse gguf metadata for mixtral config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -2757,7 +2702,8 @@ test "parse gguf metadata for mixtral config" {
     try std.testing.expect(config.usesMoe());
 }
 
-test "parse gguf metadata for gemma ignores generic rope scaling factor" {
+test "parse gguf metadata for gemma4 ignores generic rope scaling factor" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -2767,17 +2713,17 @@ test "parse gguf metadata for gemma ignores generic rope scaling factor" {
     try appendLe(u64, allocator, &data, 0);
     try appendLe(u64, allocator, &data, 10);
 
-    try appendMetadataString(allocator, &data, "general.architecture", "gemma");
-    try appendMetadataU32(allocator, &data, "gemma.embedding_length", 2560);
-    try appendMetadataU32(allocator, &data, "gemma.block_count", 34);
-    try appendMetadataU32(allocator, &data, "gemma.attention.head_count", 8);
-    try appendMetadataU32(allocator, &data, "gemma.attention.head_count_kv", 4);
-    try appendMetadataU32(allocator, &data, "gemma.feed_forward_length", 10240);
-    try appendMetadataU32(allocator, &data, "gemma.context_length", 32768);
-    try appendMetadataU32(allocator, &data, "gemma.attention.sliding_window", 1024);
-    try appendMetadataF32(allocator, &data, "gemma.rope.freq_base", 1000000.0);
-    try appendMetadataF32(allocator, &data, "gemma.rope.scaling.factor", 8.0);
-    try appendMetadataF32(allocator, &data, "gemma.attention.layer_norm_rms_epsilon", 0.000001);
+    try appendMetadataString(allocator, &data, "general.architecture", "gemma4");
+    try appendMetadataU32(allocator, &data, "gemma4.embedding_length", 2560);
+    try appendMetadataU32(allocator, &data, "gemma4.block_count", 34);
+    try appendMetadataU32(allocator, &data, "gemma4.attention.head_count", 8);
+    try appendMetadataU32(allocator, &data, "gemma4.attention.head_count_kv", 4);
+    try appendMetadataU32(allocator, &data, "gemma4.feed_forward_length", 10240);
+    try appendMetadataU32(allocator, &data, "gemma4.context_length", 32768);
+    try appendMetadataU32(allocator, &data, "gemma4.attention.sliding_window", 1024);
+    try appendMetadataF32(allocator, &data, "gemma4.rope.freq_base", 1000000.0);
+    try appendMetadataF32(allocator, &data, "gemma4.rope.scaling.factor", 8.0);
+    try appendMetadataF32(allocator, &data, "gemma4.attention.layer_norm_rms_epsilon", 0.000001);
 
     var parsed = try @import("../gguf/format.zig").parse(allocator, data.items);
     defer parsed.deinit(allocator);
@@ -2788,7 +2734,18 @@ test "parse gguf metadata for gemma ignores generic rope scaling factor" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), config.rope_freq_scale, 1e-6);
 }
 
+test "Gemma 1, 2 and 3 model types are not recognized" {
+    for ([_][]const u8{ "gemma", "gemma2", "gemma3", "gemma3_text" }) |model_type| {
+        try std.testing.expectEqual(ModelFamily.other, detectFamily(model_type));
+        try std.testing.expect(!isGenerativeModel(model_type));
+        try std.testing.expect(isUnsupportedGemmaModelType(model_type));
+    }
+    try std.testing.expect(!isUnsupportedGemmaModelType("gemma4"));
+    try std.testing.expectEqual(ModelFamily.gemma, detectFamily("gemma4"));
+}
+
 test "parse gemma4 config with shared kv and per-layer gqa" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -2843,6 +2800,7 @@ test "parse gemma4 config with shared kv and per-layer gqa" {
 }
 
 test "parse gemma4 text-only config defaults" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -2872,6 +2830,7 @@ test "parse gemma4 text-only config defaults" {
 }
 
 test "parse gemma4 12b unified config aliases" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -2954,6 +2913,7 @@ test "parse gemma4 12b unified config aliases" {
 }
 
 test "parse gemma4 12b unified assistant config as mtp draft" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3009,6 +2969,7 @@ test "parse gemma4 12b unified assistant config as mtp draft" {
 }
 
 test "parse gemma4 multi eos and generation suppress tokens" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3041,6 +3002,7 @@ test "parse gemma4 multi eos and generation suppress tokens" {
 }
 
 test "parse GGUF tokenizer eos token metadata" {
+    try built_architectures.skipUnless(.gpt);
     var token_values = [_]gguf_format.MetadataValue{
         .{ .string = "<pad>" },
         .{ .string = "<eos>" },
@@ -3073,6 +3035,7 @@ test "parse GGUF tokenizer eos token metadata" {
 }
 
 test "parse GGUF tokenizer eos token from token string fallback" {
+    try built_architectures.skipUnless(.gpt);
     var token_values = [_]gguf_format.MetadataValue{
         .{ .string = "<pad>" },
         .{ .string = "<eos>" },
@@ -3099,6 +3062,7 @@ test "parse GGUF tokenizer eos token from token string fallback" {
 }
 
 test "parse gemma4 moe fields from text_config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3121,6 +3085,7 @@ test "parse gemma4 moe fields from text_config" {
 }
 
 test "parse gemma4 shared expert config from text_config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3145,12 +3110,14 @@ test "parse gemma4 shared expert config from text_config" {
 }
 
 test "hasSharedExpert false when num_shared_experts is zero" {
+    try built_architectures.skipUnless(.gpt);
     const config: Config = .{};
     try std.testing.expectEqual(@as(u32, 0), config.num_shared_experts);
     try std.testing.expect(!config.hasSharedExpert());
 }
 
 test "parse gguf metadata for gemma4 moe with shared experts" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -3188,6 +3155,7 @@ test "parse gguf metadata for gemma4 moe with shared experts" {
 }
 
 test "parse gguf gemma4 per-layer head_count_kv array" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -3226,6 +3194,7 @@ test "parse gguf gemma4 per-layer head_count_kv array" {
 }
 
 test "parse gemma4 e2b config with layer_types and shared kv" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3296,6 +3265,7 @@ test "parse gemma4 e2b config with layer_types and shared kv" {
 }
 
 test "parse gemma4 e4b uniform-width shared tail" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3321,6 +3291,7 @@ test "parse gemma4 e4b uniform-width shared tail" {
 }
 
 test "parse gemma4 defaults to uniform-width shared tail" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3340,6 +3311,7 @@ test "parse gemma4 defaults to uniform-width shared tail" {
 }
 
 test "parse gguf metadata for gemma4 shared kv config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -3394,6 +3366,7 @@ test "parse gguf metadata for gemma4 shared kv config" {
 }
 
 test "parse gguf metadata for gemma4 assistant mtp fields" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
@@ -3429,6 +3402,7 @@ test "parse gguf metadata for gemma4 assistant mtp fields" {
 }
 
 test "gemma family defaults to gelu_new activation" {
+    try built_architectures.skipUnless(.gpt);
     var config = Config{
         .family = .gemma,
     };
@@ -3437,6 +3411,7 @@ test "gemma family defaults to gelu_new activation" {
 }
 
 test "gemma4 rope_dim_override only limits active rotary lanes" {
+    try built_architectures.skipUnless(.gpt);
     const config = Config{
         .family = .gemma,
         .sliding_window = 512,
@@ -3455,6 +3430,7 @@ test "gemma4 rope_dim_override only limits active rotary lanes" {
 }
 
 test "gemma4 effective theta preserves the wider frequency domain" {
+    try built_architectures.skipUnless(.gpt);
     const config = Config{
         .family = .gemma,
         .sliding_window = 512,
@@ -3490,6 +3466,7 @@ test "gemma4 effective theta preserves the wider frequency domain" {
 }
 
 test "Gemma4 selected KV geometry resolves shared global and local donors" {
+    try built_architectures.skipUnless(.gpt);
     const config = Config{
         .family = .gemma,
         .num_hidden_layers = 10,
@@ -3518,6 +3495,7 @@ test "Gemma4 selected KV geometry resolves shared global and local donors" {
 }
 
 test "KV pool retains full history only for genuinely mixed attention" {
+    try built_architectures.skipUnless(.gpt);
     const mixed_gemma = Config{
         .family = .gemma,
         .num_hidden_layers = 6,
@@ -3599,6 +3577,7 @@ fn appendMetadataU32Array(allocator: std.mem.Allocator, data: *std.ArrayListUnma
 }
 
 test "parse qwen2vl token aliases" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3640,6 +3619,7 @@ test "parse qwen2vl token aliases" {
 }
 
 test "parse qwen3.5 chandra-style hybrid multimodal config" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3739,6 +3719,7 @@ test "parse qwen3.5 chandra-style hybrid multimodal config" {
 }
 
 test "parse Qwen3-VL dense architecture contract" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3804,6 +3785,7 @@ test "parse Qwen3-VL dense architecture contract" {
 }
 
 test "parse colqwen2 vlm_config wrapper" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3843,6 +3825,7 @@ test "parse colqwen2 vlm_config wrapper" {
 }
 
 test "parse colqwen2 merged config lacks native vision detail" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const json =
         \\{
@@ -3866,6 +3849,7 @@ test "parse colqwen2 merged config lacks native vision detail" {
 }
 
 test "LightOnOCR3 official 0.8B config has partial M-RoPE and no DeepStack" {
+    try built_architectures.skipUnless(.gpt);
     const config = try parseConfig(std.testing.allocator, @embedFile("testdata/lightonocr3/config.json"));
     try std.testing.expectEqual(ModelFamily.qwen3_5, config.family);
     try std.testing.expect(config.hasQwen35VisionArchitectureContract());
@@ -3887,6 +3871,7 @@ test "LightOnOCR3 official 0.8B config has partial M-RoPE and no DeepStack" {
 }
 
 test "LightOnOCR3 official 4B config uses grouped recurrent heads and larger vision tower" {
+    try built_architectures.skipUnless(.gpt);
     const config = try parseConfig(std.testing.allocator, @embedFile("testdata/lightonocr3/config-4b.json"));
     try std.testing.expect(config.hasQwen35VisionArchitectureContract());
     try std.testing.expectEqual(@as(u32, 2560), config.hidden_size);
@@ -3914,8 +3899,8 @@ pub const Qwen35OffsetNormInventory = struct {
         layer: usize = 0,
         dim: usize,
         offset: f32,
-        /// Cold value copy of getModelWeight's exact prefixed/original/bare
-        /// lookup order. No pointer into Config or a temporary formatting
+        /// Cold value copy of getModelWeight's lookup order: the prefixed
+        /// name alone, or the original then the bare name. No pointer into Config or a temporary formatting
         /// buffer survives publication to a cold backend preparation owner.
         pub fn lookupCandidates(self: Weight, config: Config) !?LookupCandidates {
             var result: LookupCandidates = .{};
@@ -3928,6 +3913,7 @@ pub const Qwen35OffsetNormInventory = struct {
                 var prefixed_buffer: [256]u8 = undefined;
                 const prefixed = try std.fmt.bufPrint(&prefixed_buffer, "{s}.{s}", .{ config.weight_prefix, logical["model.".len..] });
                 try result.add(prefixed);
+                return result;
             }
             try result.add(logical);
             try result.add(logical["model.".len..]);
@@ -4048,6 +4034,7 @@ fn canonicalConfigField(destination: []u8, value: anytype) void {
 }
 
 test "configuration fingerprints use prefix contents and ignore prefix allocation" {
+    try built_architectures.skipUnless(.gpt);
     var first_prefix = "model.".*;
     var second_prefix = first_prefix;
     const first = Config{ .family = .llama, .weight_prefix = &first_prefix };
@@ -4064,6 +4051,7 @@ test "configuration fingerprints use prefix contents and ignore prefix allocatio
 }
 
 test "configuration fingerprints ignore struct padding and retain numerical policy" {
+    try built_architectures.skipUnless(.gpt);
     var first = Config{ .family = .llama };
     var second = first;
     var fields: [@sizeOf(Config)]bool = @splat(false);
@@ -4093,11 +4081,13 @@ fn checkOwnedConfig(allocator: std.mem.Allocator) !void {
 }
 
 test "owned configuration survives caller mutation and every allocation failure" {
+    try built_architectures.skipUnless(.gpt);
     try checkOwnedConfig(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOwnedConfig, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkOwnedConfig, .{});
 }
 
 test "Qwen35 offset norm inventory matches exact actual LightOn decoder operands without linear or vision guesses" {
+    try built_architectures.skipUnless(.gpt);
     inline for (.{ .{ "testdata/lightonocr3/config.json", @as(usize, 61), @as(usize, 49), @as(usize, 1024) }, .{ "testdata/lightonocr3/config-4b.json", @as(usize, 81), @as(usize, 65), @as(usize, 2560) } }) |case| {
         const config = try parseConfig(std.testing.allocator, @embedFile(case[0]));
         var inventory = Qwen35OffsetNormInventory{ .config = config };
@@ -4138,24 +4128,26 @@ test "Qwen35 offset norm inventory matches exact actual LightOn decoder operands
     }
 }
 
-test "cold offset norm candidates own exact prefixed original and bare lookup order" {
+test "cold offset norm candidates own the prefixed name alone, or the original and bare names" {
+    try built_architectures.skipUnless(.gpt);
     var prefix = [_]u8{ 'm', 'o', 'd', 'e', 'l', '.', 'l', 'a', 'n', 'g', 'u', 'a', 'g', 'e', '_', 'm', 'o', 'd', 'e', 'l' };
     const config = Config{ .family = .qwen3_5, .weight_prefix = &prefix };
     const weight = Qwen35OffsetNormInventory.Weight{ .kind = .query, .layer = 3, .dim = 256, .offset = 1 };
     const names = (try weight.lookupCandidates(config)).?;
     @memset(&prefix, 'X');
-    try std.testing.expectEqual(@as(u2, 3), names.count);
+    try std.testing.expectEqual(@as(u2, 1), names.count);
     try std.testing.expectEqualStrings("model.language_model.layers.3.self_attn.q_norm.weight", names.candidate(0));
-    try std.testing.expectEqualStrings("model.layers.3.self_attn.q_norm.weight", names.candidate(1));
-    try std.testing.expectEqualStrings("layers.3.self_attn.q_norm.weight", names.candidate(2));
     const plain = (try weight.lookupCandidates(.{})).?;
     try std.testing.expectEqual(@as(u2, 2), plain.count);
-    try std.testing.expectEqualStrings(names.candidate(1), plain.candidate(0));
-    try std.testing.expectEqualStrings(names.candidate(2), plain.candidate(1));
+    try std.testing.expectEqualStrings("model.layers.3.self_attn.q_norm.weight", plain.candidate(0));
+    try std.testing.expectEqualStrings("layers.3.self_attn.q_norm.weight", plain.candidate(1));
 }
 
 test "oversized offset norm prefix declines whole optional cache operand without selecting a fallback" {
+    try built_architectures.skipUnless(.gpt);
     const prefix: [300]u8 = @splat('x');
     const weight = Qwen35OffsetNormInventory.Weight{ .kind = .final, .dim = 1024, .offset = 1 };
     try std.testing.expect((try weight.lookupCandidates(.{ .family = .qwen3_5, .weight_prefix = &prefix })) == null);
 }
+
+const built_architectures = @import("../architectures/built.zig");

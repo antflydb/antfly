@@ -41,6 +41,7 @@ pub const model_store = @import("model_store.zig");
 pub const install_layout = @import("install_layout.zig");
 pub const qwen3vl_catalog = @import("qwen3vl_catalog.zig");
 pub const qwen3_embedding_catalog = @import("qwen3_embedding_catalog.zig");
+pub const memorilla_catalog = @import("memorilla_catalog.zig");
 pub const embedding_gemma2_catalog = @import("embedding_gemma2_catalog.zig");
 pub const qwen3_reranker_catalog = @import("qwen3_reranker_catalog.zig");
 
@@ -52,6 +53,7 @@ pub const ModelKind = enum {
     classifier,
     rewriter,
     reader,
+    memory_module,
     transcriber,
     /// GLiNER-style entity/relation/classification extraction models. Also
     /// the discovery hint for the legacy `extractors/` subdirectory layout
@@ -83,6 +85,7 @@ test {
     _ = download;
     _ = qwen3vl_catalog;
     _ = qwen3_embedding_catalog;
+    _ = memorilla_catalog;
     _ = embedding_gemma2_catalog;
     _ = qwen3_reranker_catalog;
 }
@@ -96,6 +99,9 @@ pub const FriendlyAlias = struct {
 
 pub const bge_m3_pinned_revision = "84790c1a606f60d06c6932e4ecdd174b466d84ac";
 pub const bge_m3_pinned_ref = "BAAI/bge-m3:safetensors@" ++ bge_m3_pinned_revision;
+/// TransNet V2 shot-boundary detection (MIT): the ONNX export, pinned.
+pub const transnetv2_pinned_revision = "4b2cef0e4f246904228785e9f0a693a2363e0a6b";
+pub const transnetv2_pinned_ref = "edgetools/transnetv2:transnetv2.onnx@" ++ transnetv2_pinned_revision;
 pub const embeddinggemma2_pinned_ref = "google/embeddinggemma-2:safetensors@914f7f89142e33e77833254d9c9b90c3cef7303b";
 
 pub const friendly_aliases = [_]FriendlyAlias{
@@ -103,6 +109,7 @@ pub const friendly_aliases = [_]FriendlyAlias{
     .{ .alias = "lightonocr3-4b", .ref = lightonocr3.pinned_ref_4b },
     .{ .alias = "bge-m3", .ref = "BAAI/bge-m3" },
     .{ .alias = "nemotron-3-diarization", .ref = "nvidia/Nemotron-3-Diarization:safetensors" },
+    .{ .alias = "transnetv2", .ref = transnetv2_pinned_ref },
     .{ .alias = "gemma4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma-4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma4-e2b-it", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
@@ -157,6 +164,13 @@ test "friendly alias refs parse as public model refs" {
             try std.testing.expect(immutableHubRevision(selection.revision.?));
             const expected_revision = if (std.mem.eql(u8, entry.alias, "lightonocr3-0.8b")) lightonocr3.revision else if (std.mem.eql(u8, entry.alias, "lightonocr3-4b")) lightonocr3.revision_4b else return error.UnexpectedLightOnAlias;
             try std.testing.expectEqualStrings(expected_revision, selection.revision.?);
+        } else if (std.mem.eql(u8, entry.alias, "nemotron-3-diarization")) {
+            try std.testing.expectEqualStrings("safetensors", ref.variant);
+        } else if (std.mem.eql(u8, entry.alias, "transnetv2")) {
+            const selection = try download.parseVariantRevision(ref.variant);
+            try std.testing.expectEqualStrings("transnetv2.onnx", selection.variant);
+            try std.testing.expectEqualStrings(transnetv2_pinned_revision, selection.revision.?);
+            try std.testing.expect(immutableHubRevision(selection.revision.?));
         } else {
             try std.testing.expectEqualStrings("gguf", ref.variant);
         }
@@ -204,6 +218,8 @@ test "Qwen model refs require canonical repositories and preserve bundle variant
     }
     const embedding = try parsePullModelRef("Qwen/Qwen3-Embedding-0.6B-GGUF:f16-bundle-v1");
     try std.testing.expect(qwen3_embedding_catalog.findBundleForHubRef(embedding.owner, embedding.name, embedding.variant) != null);
+    const memory = try parsePullModelRef("Qwen/Qwen3-Embedding-4B:memorilla-f32-safetensors-bundle-v1");
+    try std.testing.expect(memorilla_catalog.findBundleForHubRef(memory.owner, memory.name, memory.variant) != null);
     const reranker = try parsePullModelRef("ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:q8-0-bundle-v1");
     try std.testing.expect(qwen3_reranker_catalog.findBundleForHubRef(reranker.owner, reranker.name, reranker.variant) != null);
     const explicit = try parsePullModelRef("Qwen/Qwen3-Embedding-0.6B-GGUF:f16-bundle-v1@main");
@@ -539,6 +555,7 @@ pub const ModelRegistry = struct {
             .{ .dir = "classifiers", .kind = .classifier },
             .{ .dir = "rewriters", .kind = .rewriter },
             .{ .dir = "readers", .kind = .reader },
+            .{ .dir = "memory_modules", .kind = .memory_module },
             .{ .dir = "transcribers", .kind = .transcriber },
             .{ .dir = "extractors", .kind = .extractor },
         };
@@ -651,6 +668,9 @@ pub const ModelRegistry = struct {
         var labeler = ProgressLabeler{ .inner = caller_sink, .model = ref_str };
         const progress_sink = labeler.sink();
         const ref = try parsePullModelRef(ref_str);
+        if (hub_config.memory_module and (tasks_csv != null or capabilities_csv != null or
+            !std.mem.eql(u8, (try download.parseVariantRevision(ref.variant)).variant, "auto") or projector_selection != .auto))
+            return error.InvalidModelVariant;
         const resolved_models_dir = try resolveModelsDirForWriteAlloc(self.allocator, io, self.models_dir);
         defer self.allocator.free(resolved_models_dir);
 
@@ -690,6 +710,11 @@ pub const ModelRegistry = struct {
                 try download.installedPinnedBundleMatches(self.allocator, io, dest, .{
                     .artifacts = &qwen3vl_catalog.rerankerArtifacts(),
                     .generated = &.{.{ .path = download.bundle_descriptor_filename, .bytes = qwen3vl_catalog.reranker_bundle_manifest }},
+                }, store_config, progress_sink)
+            else if (memorilla_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
+                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{
+                    .artifacts = bundle.artifacts(),
+                    .generated = &.{.{ .path = "model_manifest.json", .bytes = bundle.generated_model_manifest.? }},
                 }, store_config, progress_sink)
             else if (qwen3_embedding_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
                 try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, store_config, progress_sink)
@@ -756,6 +781,18 @@ pub const ModelRegistry = struct {
                 store_config,
                 progress_sink,
             );
+        } else if (memorilla_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
+            try download.downloadPinnedQwen3EmbeddingBundle(
+                self.allocator,
+                io,
+                ref.owner,
+                ref.name,
+                ref.variant,
+                bundle,
+                transaction.staging,
+                store_config,
+                progress_sink,
+            );
         } else if (qwen3_embedding_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
             try download.downloadPinnedQwen3EmbeddingBundle(
                 self.allocator,
@@ -811,7 +848,12 @@ pub const ModelRegistry = struct {
         if (lightonocr3.isHubSource(ref.owner, ref.name, variant_revision.variant)) {
             try download.writeManagedArtifactAndUpdatePlan(self.allocator, io, transaction.staging, "model_manifest.json", lightonocr3.manifest_json);
         }
-        try self.writePulledModelManifest(io, transaction.staging, tasks_csv, capabilities_csv);
+        if (store_config.memory_module) {
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            _ = try @import("memory_module.zig").load(scratch.allocator(), io, transaction.staging);
+            try download.writeManagedArtifactAndUpdatePlan(self.allocator, io, transaction.staging, "model_manifest.json", @import("memory_module.zig").manifest);
+        } else try self.writePulledModelManifest(io, transaction.staging, tasks_csv, capabilities_csv);
         try download.validateManagedDownloadLimits(self.allocator, io, transaction.staging, store_config);
         try download.completeManagedDownload(self.allocator, io, transaction.staging);
 
@@ -935,6 +977,8 @@ pub const ModelRegistry = struct {
     ) !void {
         var existing = try manifest_mod.loadFromManagedPlanDir(self.allocator, dest_dir);
         defer existing.deinit();
+        if (existing.memorilla_profile != null and (tasks_csv != null or capabilities_csv != null))
+            return error.UnsupportedMemorillaArtifact;
         if (existing.model_manifest_path != null and tasks_csv == null and capabilities_csv == null and
             !isGlinerDecisionCandidate(&existing) and existing.gliner_specialty_profile == null)
         {
@@ -1212,6 +1256,7 @@ pub fn isLegacyTaskDir(name: []const u8) bool {
         std.mem.eql(u8, name, "generators") or
         std.mem.eql(u8, name, "classifiers") or
         std.mem.eql(u8, name, "rewriters") or
+        std.mem.eql(u8, name, "memory_modules") or
         std.mem.eql(u8, name, "readers") or
         std.mem.eql(u8, name, "transcribers") or
         std.mem.eql(u8, name, "extractors");
@@ -1227,6 +1272,7 @@ fn modelKindFromManifestType(model_type: manifest_mod.ModelType) ModelKind {
         .classifier => .classifier,
         .rewriter => .rewriter,
         .reader => .reader,
+        .memory_module => .memory_module,
         .transcriber => .transcriber,
     };
 }
@@ -1241,6 +1287,7 @@ fn inferModelKindFromPath(path: []const u8) ModelKind {
         if (std.mem.eql(u8, component, "generators")) return .generator;
         if (std.mem.eql(u8, component, "classifiers")) return .classifier;
         if (std.mem.eql(u8, component, "rewriters")) return .rewriter;
+        if (std.mem.eql(u8, component, "memory_modules")) return .memory_module;
         if (std.mem.eql(u8, component, "readers")) return .reader;
         if (std.mem.eql(u8, component, "transcribers")) return .transcriber;
         if (std.mem.eql(u8, component, "extractors")) return .extractor;
@@ -1270,6 +1317,7 @@ fn modelTypeName(model_type: manifest_mod.ModelType) []const u8 {
         .classifier => "classifier",
         .rewriter => "rewriter",
         .reader => "reader",
+        .memory_module => "memory_module",
         .transcriber => "transcriber",
     };
 }
@@ -1590,6 +1638,7 @@ fn appendManifestTasks(
         .extractor => if (!manifest.laya_declared) try appendUniqueOwnedString(allocator, tasks, "extract"),
         .classifier => if (!manifest.laya_declared) try appendUniqueOwnedString(allocator, tasks, "classify"),
         .rewriter => try appendUniqueOwnedString(allocator, tasks, "rewrite"),
+        .memory_module => try appendUniqueOwnedString(allocator, tasks, "memory_module"),
         .reader => try appendUniqueOwnedString(allocator, tasks, "read"),
         .transcriber => {
             try appendUniqueOwnedString(allocator, tasks, "transcribe");
@@ -1837,7 +1886,7 @@ fn appendInferredInputs(
     else
         .unknown;
     const gguf_projector_has_image = switch (gguf_projector_kind) {
-        .antfly_gemma3, .clip_qwen3vl_image, .clip_inkling2v_image, .clip_gemma4_image, .clip_gemma4_image_audio => true,
+        .clip_qwen3vl_image, .clip_inkling2v_image, .clip_gemma4_image, .clip_gemma4_image_audio => true,
         else => false,
     };
     const gguf_projector_has_audio = switch (gguf_projector_kind) {
@@ -1882,6 +1931,7 @@ fn appendInferredInputs(
                 try appendUniqueOwnedString(allocator, inputs, "audio");
             }
         },
+        .memory_module => try appendUniqueOwnedString(allocator, inputs, "text"),
         .reader => try appendUniqueOwnedString(allocator, inputs, "image"),
         .transcriber => try appendUniqueOwnedString(allocator, inputs, "audio"),
     }
@@ -1943,11 +1993,14 @@ fn manifestTypeFromTasks(tasks: []const []const u8, fallback: manifest_mod.Model
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "generate") or std.mem.eql(u8, task, "generators")) return .generator;
     }
-    for (tasks) |task| {
-        if (std.mem.eql(u8, task, "read") or std.mem.eql(u8, task, "readers")) return .reader;
-    }
+    // A transcriber also serves "read" (audio documents), so it is named
+    // before the reader: the other order publishes a speech model as an
+    // image reader, and its audio requests are refused.
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "transcribe") or std.mem.eql(u8, task, "transcribers")) return .transcriber;
+    }
+    for (tasks) |task| {
+        if (std.mem.eql(u8, task, "read") or std.mem.eql(u8, task, "readers")) return .reader;
     }
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "rewrite") or std.mem.eql(u8, task, "rewriters")) return .rewriter;
@@ -2750,6 +2803,30 @@ test "synthesized pulled manifest accepts plural task directory hints" {
     try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"capabilities\"") == null);
 }
 
+test "synthesized pulled manifest keeps a speech model a transcriber without a task hint" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "models/whisper-tiny");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "models/whisper-tiny/config.json",
+        .data = "{\"model_type\":\"whisper\"}",
+    });
+
+    const model_dir = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "models/whisper-tiny" });
+    defer allocator.free(model_dir);
+
+    const manifest_json = try synthesizePulledModelManifestJson(allocator, model_dir, null, null);
+    defer allocator.free(manifest_json);
+
+    try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"type\":\"transcriber\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"tasks\":[\"transcribe\",\"read\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"inputs\":[\"audio\"]") != null);
+}
+
 test "synthesized pulled manifest records a vad task as an audio classifier" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -3443,6 +3520,55 @@ test "resolveVariant ignores empty and incomplete legacy candidates" {
     const path = (try resolveVariant(a, io, root, "owner/model")).?;
     defer a.free(path);
     try std.testing.expect(std.mem.endsWith(u8, path, "model-q4"));
+}
+
+test "memory module pull discovers a user checkpoint with no built-in model entry" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const local_http = @import("httpx");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "server.py", .data = @embedFile("testdata/hub_snapshot_server.py") });
+    const address = local_http.socket.Address{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var listener = try local_http.TcpListener.init(address, io);
+    const port = listener.getLocalAddress().ip4.port;
+    listener.deinit();
+    var port_buf: [16]u8 = undefined;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "server.py", try std.fmt.bufPrint(&port_buf, "{d}", .{port}), "memory-module" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    defer child.kill(io);
+    try io.sleep(std.Io.Duration.fromMilliseconds(200), .awake);
+    const temporary = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(temporary);
+    const root = try std.fs.path.join(a, &.{ temporary, "models" });
+    defer a.free(root);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(base_url);
+    var registry = ModelRegistry.init(a, root);
+    defer registry.deinit();
+    try registry.pullWithProgress(io, "hf:owner/model", .{ .base_url = base_url, .memory_module = true }, null, null, .auto, .{});
+    const selected = (try resolveInstalledModelSelector(a, io, root, "owner/model", "memory_modules")) orelse return error.ModelNotFound;
+    defer a.free(selected);
+    var dir = try std.Io.Dir.cwd().openDir(io, selected, .{});
+    defer dir.close(io);
+    try dir.access(io, "module/memory.safetensors", .{});
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "unrelated.safetensors", .{}));
+    const entries = try registry.discover(io);
+    defer {
+        for (entries) |entry| {
+            a.free(entry.name);
+            a.free(entry.path);
+        }
+        a.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    if (entries[0].load_error) |err| return err;
+    try std.testing.expectEqual(ModelKind.memory_module, entries[0].kind);
 }
 
 test "model selection registry pull publishes catalog generations and recovers cancellation" {

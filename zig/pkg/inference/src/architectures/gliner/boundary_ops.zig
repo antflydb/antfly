@@ -120,6 +120,7 @@ pub const PoolConfig = struct {
 };
 
 test "gliner boundary content interval means and reverse preserve ragged masks" {
+    try built_architectures.skipUnless(.gliner);
     const shape = ContentShape{ .batch = 2, .words = 3, .dim = 2, .lengths = &.{ 3, 1 } };
     const nan = std.math.nan(f32);
     const values = [_]f32{ 1, 2, 3, 4, 5, 6, 10, 20, nan, nan, nan, nan };
@@ -233,6 +234,7 @@ fn sortedPrefix(comptime T: type, items: []T, requested: usize, comptime less: f
 }
 
 test "GLiNER shared pool sorted prefix preserves exact ranked and quota ties" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_]usize{ 1, 7, 33, 129, 513, 1064 }) |n| {
         const original = try a.alloc(Ranked, n);
@@ -304,6 +306,7 @@ fn selectedCompatibilities(input: PoolInput, row: usize, starts: []const Ranked,
 }
 
 test "GLiNER shared pool SIMD lanes preserve scalar compatibility bits" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_]usize{ 7, 8, 32 }) |k| for ([_]usize{ 3, 17, 128, 257 }) |d| {
         const n = k + 3;
@@ -690,6 +693,7 @@ pub fn bandedAttentionBackward(shape: AttentionShape, q: []const f32, k: []const
 }
 
 test "gliner boundary banded attention uses local context and masks ragged rows" {
+    try built_architectures.skipUnless(.gliner);
     const shape = AttentionShape{ .batch = 2, .positions = 4, .heads = 1, .head_dim = 1, .window = 1, .lengths = &.{ 4, 2 } };
     const q = @as([8]f32, @splat(0));
     const values = [_]f32{ 1, 2, 6, 8, 10, 20, std.math.nan(f32), std.math.nan(f32) };
@@ -700,6 +704,7 @@ test "gliner boundary banded attention uses local context and masks ragged rows"
 }
 
 test "gliner boundary banded attention backward matches finite differences" {
+    try built_architectures.skipUnless(.gliner);
     const shape = AttentionShape{ .batch = 1, .positions = 3, .heads = 1, .head_dim = 2, .window = 1, .lengths = &.{3} };
     var q = [_]f32{ 0.1, 0.3, -0.1, 0.2, 0.4, -0.5 };
     var k = [_]f32{ 0.2, -0.2, 0.3, 0.1, 0.5, -0.3 };
@@ -757,10 +762,12 @@ fn poolAllocationProbe(allocator: std.mem.Allocator) !void {
 }
 
 test "gliner boundary shared pool stable ties deduplicate quotas and unwind every failure" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, poolAllocationProbe, .{});
 }
 
 test "gliner boundary shared pool masks padding and inactive queries per sample" {
+    try built_architectures.skipUnless(.gliner);
     const zeros = @as([12]f32, @splat(0));
     var pool = try buildSharedPool(std.testing.allocator, .{
         .batch = 2,
@@ -782,6 +789,7 @@ test "gliner boundary shared pool masks padding and inactive queries per sample"
 }
 
 test "gliner boundary centered prefixes preserve intervals and masked gradients" {
+    try built_architectures.skipUnless(.gliner);
     const logits = [_]f32{ 10001, 9998, 10004, std.math.nan(f32), 9, 8, 7, 6 };
     const mask = [_]bool{ true, true, true, false, false, false, false, false };
     var prefix: [10]f32 = undefined;
@@ -796,6 +804,7 @@ test "gliner boundary centered prefixes preserve intervals and masked gradients"
 }
 
 test "GLiNER shared pool cached compat and PDQ match full stable reference" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const b = 2;
     const n = 47;
@@ -835,3 +844,5 @@ test "GLiNER shared pool cached compat and PDQ match full stable reference" {
         };
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

@@ -773,6 +773,7 @@ fn findBinding(values: *const BoundInputs, id: NodeId) !Binding {
 }
 
 test "GLiNER2.5 encoder training graph has typed routes and every replayable dropout site" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = engine.TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.arena.deinit();
@@ -821,6 +822,7 @@ test "GLiNER2.5 encoder training graph has typed routes and every replayable dro
 }
 
 test "GLiNER2.5 encoder training bindings preserve padding and repeated route identities" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = engine.TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.arena.deinit();
@@ -863,6 +865,7 @@ test "GLiNER2.5 encoder training bindings preserve padding and repeated route id
 }
 
 test "GLiNER2.5 encoder materialized training admission is resource based and allocation free" {
+    try built_architectures.skipUnless(.gliner);
     const config = testConfig();
     const layout = Layout{ .batch = 1, .sequence = 513, .words = 1, .queries = 1, .classifications = 0, .groups = 1, .relations = 0 };
     const admitted = try plan(&config, layout, .train, .{});
@@ -903,10 +906,12 @@ fn allocationFailureCase(allocator: Allocator) !void {
 }
 
 test "GLiNER2.5 encoder training graph and bindings clean up allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, allocationFailureCase, .{});
 }
 
 test "GLiNER2.5 replay encoder uses compact integer control full relative tables and source dropout streams" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var fixture = engine.TestBatch{};
     var prepared = fixture.prepared();
@@ -986,6 +991,7 @@ test "GLiNER2.5 replay encoder uses compact integer control full relative tables
 }
 
 test "GLiNER2.5 replay encoder regional boundaries survive shared QK LoRA and DoRA rewriting" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const peft = @import("boundary_peft_graph.zig");
     for ([_]peft.Kind{ .lora, .dora }) |kind| {
@@ -1029,6 +1035,7 @@ test "GLiNER2.5 replay encoder regional boundaries survive shared QK LoRA and Do
 }
 
 test "GLiNER2.5 replay encoder long-context graph storage is linear and work admission includes replay" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const config = testConfig();
     const layout = Layout{ .batch = 1, .sequence = 4096, .words = 0, .queries = 0, .classifications = 0, .groups = 0, .relations = 0 };
@@ -1060,6 +1067,7 @@ test "GLiNER2.5 replay encoder long-context graph storage is linear and work adm
 }
 
 test "GLiNER2.5 regional recomputation planning retains boundaries and admits four attention sweeps" {
+    try built_architectures.skipUnless(.gliner);
     var config = testConfig();
     config.encoder.num_hidden_layers = 6;
     const layout = Layout{ .batch = 1, .sequence = 512, .words = 0, .queries = 0, .classifications = 0, .groups = 0, .relations = 0 };
@@ -1081,6 +1089,7 @@ test "GLiNER2.5 regional recomputation planning retains boundaries and admits fo
 }
 
 test "GLiNER2.5 CUDA attention arithmetic is explicit and within encoder admission" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const config = testConfig();
     for ([_]AttentionArithmetic{ .scale_after_sum, .pytorch_fp32 }) |arithmetic| {
@@ -1132,6 +1141,7 @@ fn modernTestConfig() boundary.Config {
 }
 
 test "GLiNER2.5 ModernBERT encoder graph routes the shared trunk and differentiates every encoder weight" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var fixture = engine.TestBatch{};
     var prepared = fixture.prepared();
@@ -1172,6 +1182,7 @@ test "GLiNER2.5 ModernBERT encoder graph routes the shared trunk and differentia
 }
 
 test "GLiNER2.5 ModernBERT encoder bindings mask padded keys and the local window and number positions per row" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var fixture = engine.TestBatch{};
     var prepared = fixture.prepared();
@@ -1214,6 +1225,7 @@ test "GLiNER2.5 ModernBERT encoder bindings mask padded keys and the local windo
 }
 
 test "GLiNER2.5 ModernBERT encoder rejects recomputation, dropout, other arithmetic, and positions past pretraining" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const config = modernTestConfig();
     const layout = Layout{ .batch = 1, .sequence = 16, .words = 3, .queries = 2, .classifications = 0, .groups = 0, .relations = 0 };
@@ -1237,6 +1249,7 @@ test "GLiNER2.5 ModernBERT encoder rejects recomputation, dropout, other arithme
 }
 
 test "GLiNER2.5 ModernBERT fused attention stores no scores, binds one control, and lifts the score cap" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var fixture = engine.TestBatch{};
     var prepared = fixture.prepared();
@@ -1276,3 +1289,5 @@ test "GLiNER2.5 ModernBERT fused attention stores no scores, binds one control, 
     try std.testing.expectError(error.ResourceLimitExceeded, plan(&config, long, .train, limits));
     _ = try planWithProfile(&config, long, .train, .replay_tiled_v1, limits);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

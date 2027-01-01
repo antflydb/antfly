@@ -24,6 +24,7 @@
 //! once, shared across shape specializations and borrowed by invocation frames.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 const pjrt_lib = @import("pjrt");
 const Allocator = std.mem.Allocator;
@@ -2624,7 +2625,7 @@ test "managed PJRT binding clones canonicalize order and reject duplicates" {
             return error.TestUnexpectedResult;
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
 }
 
 test "managed PJRT KV identity hashing agrees with equality" {

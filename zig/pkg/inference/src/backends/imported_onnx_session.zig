@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const antfly_platform = @import("antfly_platform");
 const build_options = @import("build_options");
 const ml = @import("ml");
 const onnx_graph = @import("onnx_graph");
@@ -602,7 +603,7 @@ pub fn createSessionWithOptions(
         try parent.packed_projections.rewrite(allocator, parameter_names_arena.allocator(), &model, &converted);
     }
     const pack_projections = options.static_source == null and requested_backend == .cuda and
-        @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_CUDA_GRAPH_PACK_STATIC_PROJECTIONS");
+        false;
     var projection_plan = if (pack_projections)
         try onnx_projection_pack.Plan.init(allocator, &model, &converted.graph)
     else
@@ -3520,8 +3521,8 @@ fn specializeGraphDynamicDimsForPlanner(graph: *Graph, fallback_dim: i64) void {
 fn specializeShapeDynamicDimsForPlanner(shape: *ml.graph.Shape, fallback_dim: i64) void {
     for (0..shape.rank()) |axis| {
         if (shape.dims[axis] >= 0) continue;
-        shape.dims[axis] = if (shape.bounds[axis] > 0) @min(shape.bounds[axis], fallback_dim) else fallback_dim;
-        shape.bounds[axis] = 0;
+        shape.dims[axis] = if (shape.bound(@intCast(axis))) |limit| @min(limit, fallback_dim) else fallback_dim;
+        shape.clearBound(@intCast(axis));
     }
 }
 
@@ -4153,7 +4154,7 @@ test "mixed resident stages import host controls without reading resident activa
                     try std.testing.expectEqualSlices(f32, &.{ 11, 22, 33, 44 }, row);
                 }
             };
-            try std.testing.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const stage.StageInput, &inputs) });
+            try antfly_platform.allocator.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const stage.StageInput, &inputs) });
         }
         session.close();
         session_open = false;
@@ -4832,7 +4833,7 @@ test "imported prepared input facts distinguish geometry dense host and actual r
             defer output.resident.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const TensorInfo, &info), @as([]const ResidentInput, &resident) });
+    try antfly_platform.allocator.checkAllAllocationFailures(a, Case.run, .{ session, @as([]const TensorInfo, &info), @as([]const ResidentInput, &resident) });
 }
 
 test "imported ONNX CUDA prepared host ingress uses declared buffers through replay and producer retirement" {

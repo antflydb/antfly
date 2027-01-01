@@ -274,6 +274,7 @@ fn parseU32Array(target: anytype, val: std.json.Value) void {
 }
 
 test "parse clap config" {
+    try built_architectures.skipUnless(.clap);
     const json =
         \\{"model_type":"clap","projection_dim":512,"projection_hidden_act":"relu","logit_scale_init_value":14.285714,"text_config":{"vocab_size":50265,"hidden_size":768,"num_hidden_layers":12,"num_attention_heads":12,"intermediate_size":3072,"max_position_embeddings":514,"type_vocab_size":1,"pad_token_id":1},"audio_config":{"hidden_size":768,"patch_embeds_hidden_size":96,"patch_size":4,"patch_stride":[4,4],"num_mel_bins":64,"spec_size":256,"window_size":8,"depths":[2,2,6,2],"num_attention_heads":[4,8,16,32],"mlp_ratio":4.0,"layer_norm_eps":1e-5,"enable_fusion":false}}
     ;
@@ -290,6 +291,7 @@ test "parse clap config" {
 }
 
 test "parse clap gguf metadata" {
+    try built_architectures.skipUnless(.clap);
     const allocator = std.testing.allocator;
     const format = @import("../gguf/format.zig");
     const writer = @import("../gguf/writer.zig");
@@ -341,3 +343,5 @@ test "parse clap gguf metadata" {
     try std.testing.expectEqual(@as(u32, 6), cfg.audio_config.depths[2]);
     try std.testing.expectEqual(@as(u32, 32), cfg.audio_config.num_attention_heads[3]);
 }
+
+const built_architectures = @import("../architectures/built.zig");

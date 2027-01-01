@@ -15,25 +15,4 @@
 
 //! Qualified native program instances and specialization exports.
 
-pub const source_0 =
-    \\extern "C" __global__ void antfly_quantize_f32_q8_1_rows(
-    \\    unsigned char* dst,
-    \\    const float* input,
-    \\    unsigned int rows,
-    \\    unsigned int in_dim
-    \\) {
-    \\    antfly_quantize_q8_1_rows_impl<false>(dst, input, nullptr, rows, in_dim, 0u);
-    \\}
-    \\
-    \\extern "C" __global__ void antfly_quantize_gated_f32_q8_1_rows(
-    \\    unsigned char* dst,
-    \\    const float* gate,
-    \\    const float* up,
-    \\    unsigned int rows,
-    \\    unsigned int in_dim,
-    \\    unsigned int activation
-    \\) {
-    \\    antfly_quantize_q8_1_rows_impl<true>(dst, gate, up, rows, in_dim, activation);
-    \\}
-    \\
-;
+pub const source_0 = @import("antfly_tile").q8_1_quantize.cuda_source;

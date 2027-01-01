@@ -77,7 +77,7 @@ pub fn add(ctx: Context, wasm_jinja: *std.Build.Module, wasm_platform: *std.Buil
     ctx.step("build-bge-m3-benchmark", "Build the managed BGE-M3 format qualification probe").dependOn(&bge_install.step);
     ctx.step("test-cli", "Run standalone inference CLI and configuration tests").dependOn(&suite.run_cli_tests.step);
     const test_step = tests.addDefault(ctx, suite, .{
-        .codegen = checks.createCodegen(ctx).quant_kernel_codegen_test_check,
+        .codegen = checks.createCodegen(ctx).tile_kernel_codegen_check,
         .cuda_source = checks.createCudaSourceCheck(ctx).cuda_artifact_source_policy_check,
         .metal_runtime = checks.createMetalRuntimeTests(ctx).run_quant_kernel_metal_runtime_check_tests,
         .bge_benchmark = ctx.addRunArtifact(bge_tests),

@@ -51,26 +51,11 @@ SCHEMA = "antfly.qwen3vl.native_image_batch_benchmark.v1"
 QWEN3VL_SPATIAL_MERGE_SIZE = 2
 
 # Keep the attestation reproducible without serializing the entire caller
-# environment.  These gates select every documented Qwen3-VL performance path
-# used by the image-ingest benchmark (and their explicit rollbacks).
+# environment.  These gates select Qwen3-VL performance paths used by the
+# image-ingest benchmark (and their explicit rollbacks).
 PERFORMANCE_ENVIRONMENT_KEYS = (
-    "ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM",
-    "ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_MM",
     "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM",
     "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM",
-    "ANTFLY_METAL_ENABLE_VISION_SDPA_HD64_FLASH_Q32",
-    "ANTFLY_METAL_DISABLE_VISION_SDPA_HD64_FLASH_Q32",
-    "ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION",
-    "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION",
-    "ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS",
-    "ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME",
-    "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH",
-    "ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_FRAME",
-    "ANTFLY_METAL_DISABLE_QWEN3VL_FORWARD_FRAME",
-    "ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_FFN",
-    "ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN",
-    "ANTFLY_METAL_ENABLE_QWEN3VL_DECODE_FRAME",
-    "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
 )
 
 # Counter sampling changes timing characteristics, so retain it separately

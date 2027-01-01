@@ -27,6 +27,9 @@
 - Before adding a compatibility export, identify the existing ABI consumer.
   New launch APIs and symbols use operation/layout/precision/schedule names;
   historical model-prefixed symbols remain compatibility adapters only.
+- There is one kernel generator, tile-kernel-codegen. Generated artifacts are
+  rendered in memory (`quant_kernel_compiler.renderArtifactSource`); do not
+  check in standalone copies or manifests of them.
 - Count every new production owner. Renames, generated copies and moving text
   between host/device files do not earn source-reduction credit.
 

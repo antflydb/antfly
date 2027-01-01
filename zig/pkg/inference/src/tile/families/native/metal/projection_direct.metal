@@ -13,12 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry antfly_mpp_bf16_gate_up0
-// native-program:indent 8
-kernel void antfly_mpp_bf16_gate_up0(device bfloat*x[[buffer(0)]],device bfloat*g[[buffer(1)]],device bfloat*u[[buffer(2)]],device float*gb[[buffer(3)]],device float*ub[[buffer(4)]],device ushort*y[[buffer(5)]],constant Params&p[[buffer(6)]],uint2 group[[threadgroup_position_in_grid]]){antfly_mpp_bf16_gate_up<32,64,4>(x,g,u,gb,ub,y,p,group);}
-// native-program:entry antfly_mpp_bf16_gate_up1
-// native-program:indent 8
-kernel void antfly_mpp_bf16_gate_up1(device bfloat*x[[buffer(0)]],device bfloat*g[[buffer(1)]],device bfloat*u[[buffer(2)]],device float*gb[[buffer(3)]],device float*ub[[buffer(4)]],device ushort*y[[buffer(5)]],constant Params&p[[buffer(6)]],uint2 group[[threadgroup_position_in_grid]]){antfly_mpp_bf16_gate_up<64,32,4>(x,g,u,gb,ub,y,p,group);}
 // native-program:entry antfly_gate_split_reduce
 // native-program:indent 8
 kernel void antfly_gate_split_reduce(device const float*s[[buffer(0)]],device const float*gb[[buffer(1)]],device const float*ub[[buffer(2)]],device float*y[[buffer(3)]],constant GateSplitParams&p[[buffer(4)]],uint i[[thread_position_in_grid]]){uint count=p.rows*p.out_dim;if(i>=count)return;float g=0,u=0;for(uint j=0;j<p.pad;j++){g+=s[j*count+i];u+=s[(p.pad+j)*count+i];}g+=gb[i%p.out_dim];u+=ub[i%p.out_dim];y[i]=(g/(1.0f+exp(-g)))*u;}
@@ -40,11 +34,31 @@ kernel void antfly_apply_linear_bias_2d(device float *output [[buffer(0)]], devi
     uint col = gid - (gid / p.out_dim) * p.out_dim;
     output[gid] += bias[col];
 }
+// plan-2106 structural-gap investigation: this stages half weight/input
+// tiles via antfly_qmm_q6_k (zig/lib/tile/src/quant_matmul.zig), like
+// the dense Q4_K kernel and Q6_K's own grouped/routed-expert path;
+// Apple GPU simdgroup_matrix throughput for half is well above float,
+// and parity against a float tile measured bit-identical token ids on
+// every model whose weights reach this kernel. The tile element type
+// is a property of that shared description, not of this kernel body;
+// moving the kernel itself into the quant_matmul family's generated
+// entries (as the structurally identical Q4_K kernel already is) is
+// unsafe here without also relocating this family's other, physically
+// non-sequential generated regions: deleting this native-program:entry
+// from the middle of this file once (to do exactly that) shifted every
+// later entry's index, and the numbered region some such entry lands
+// in is not guaranteed to sit after every hand-written symbol it
+// calls - it scrambled antfly_i2_s_linear_i8 ahead of its
+// antfly_i2_s_projection helper and failed the Metal compile. Keeping
+// this entry at its original position avoids that; only the shared
+// tile type changed.
 // native-program:entry antfly_q6_k_high_row_mm_matrix_m64_n64
 // native-program:indent 11
 kernel void antfly_q6_k_high_row_mm_matrix_m64_n64(device const float *input [[buffer(0)]], device const uchar *weight_q6_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
-    threadgroup uchar shared[16384];
-    antfly_k_mm_matrix_m64_n64<float, float, true>(input, weight_q6_k, output, rows, in_dim, out_dim, thread_pos, group_pos, simdgroup_id, shared);
+    threadgroup float shared_f[2048];
+    const uint first_o = group_pos.x * 64u, first_r = group_pos.y * 64u;
+    if (in_dim <= 0 || (uint(in_dim) & 255u) != 0u || first_r >= uint(rows) || first_o >= uint(out_dim)) return;
+    antfly_qmm_tile<antfly_qmm_q6_k, float, false>(input, weight_q6_k, output, uint(in_dim), uint(out_dim), first_o, first_r, uint(rows), nullptr, 0u, 0u, thread_pos.x, simdgroup_id, shared_f);
 }
 // native-program:entry antfly_q8_0_qkv_linear_mmv
 // native-program:indent 11
@@ -178,6 +192,12 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
     float ts_v = -INFINITY; uint ts_i = 0xffffffffu;
     float raw_v = -INFINITY; uint raw_i = 0xffffffffu;
     float all_m = -INFINITY; float all_s = 0.0f; float tsl_m = -INFINITY; float tsl_s = 0.0f; float raw_m = -INFINITY; float raw_s = 0.0f;
+    // Sampled choice (mode bit 4): the best of logit / temperature plus
+    // Gumbel noise is a draw from softmax(logits / temperature), kept
+    // apart for text and timestamps so the reduce can apply the mass rule.
+    const bool sample = (p.mode & 16u) != 0u;
+    const float inv_t = sample ? 1000.0f / float(max(p.mode >> 16u, 1u)) : 1.0f;
+    float st_v = -INFINITY; uint st_i = 0xffffffffu; float ss_v = -INFINITY; uint ss_i = 0xffffffffu;
     for (uint i = start + uint(tid); i < end; i += uint(tg_size)) {
         float v = logits[i];
         antfly_whisper_best_push(raw_v, raw_i, v, i);
@@ -190,6 +210,10 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
         antfly_whisper_lse_push(all_m, all_s, v);
         if (is_ts) { antfly_whisper_best_push(ts_v, ts_i, v, i); antfly_whisper_lse_push(tsl_m, tsl_s, v); }
         else { antfly_whisper_best_push(text_v, text_i, v, i); }
+        if (sample) {
+            const float pv = v * inv_t + antfly_gumbel_noise(i, p.reserved);
+            if (is_ts) antfly_whisper_best_push(ss_v, ss_i, pv, i); else antfly_whisper_best_push(st_v, st_i, pv, i);
+        }
     }
     const uint n = uint(tg_size);
     sh[0u * n + tid] = best_v; sh[1u * n + tid] = as_type<float>(best_i);
@@ -199,6 +223,8 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
     sh[8u * n + tid] = all_m; sh[9u * n + tid] = all_s;
     sh[10u * n + tid] = tsl_m; sh[11u * n + tid] = tsl_s;
     sh[12u * n + tid] = raw_m; sh[13u * n + tid] = raw_s;
+    sh[14u * n + tid] = st_v; sh[15u * n + tid] = as_type<float>(st_i);
+    sh[16u * n + tid] = ss_v; sh[17u * n + tid] = as_type<float>(ss_i);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = n >> 1u; stride > 0u; stride >>= 1u) {
         if (uint(tid) < stride) {
@@ -216,10 +242,20 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
                 antfly_whisper_lse_merge(m, sm, sh[(2u * c) * n + o], sh[(2u * c + 1u) * n + o]);
                 sh[(2u * c) * n + tid] = m; sh[(2u * c + 1u) * n + tid] = sm;
             }
+            if (sample) for (uint c = 7u; c < 9u; ++c) {
+                uint id = as_type<uint>(sh[(2u * c + 1u) * n + o]);
+                if (id != 0xffffffffu) {
+                    float bv = sh[(2u * c) * n + tid]; uint bi = as_type<uint>(sh[(2u * c + 1u) * n + tid]);
+                    antfly_whisper_best_push(bv, bi, sh[(2u * c) * n + o], id);
+                    sh[(2u * c) * n + tid] = bv; sh[(2u * c + 1u) * n + tid] = as_type<float>(bi);
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) { for (uint c = 0u; c < 14u; ++c) partials[block * 16u + c] = sh[c * n]; partials[block * 16u + 14u] = 0.0f; partials[block * 16u + 15u] = 0.0f; }
+    // The sampled candidates follow the sixteen-float records of every block.
+    if (tid == 0u && sample) { const uint q = ((p.out_dim + block_size - 1u) / block_size) * 16u + block * 4u; for (uint c = 0u; c < 4u; ++c) partials[q + c] = sh[(14u + c) * n]; }
 }
 // native-program:entry antfly_whisper_logits_reduce
 // native-program:indent 11
@@ -260,6 +296,31 @@ kernel void antfly_whisper_logits_reduce(device const float *logits [[buffer(0)]
         }
     }
     if (!chosen && best_i != 0xffffffffu) { tok = best_i; lp = best_v - ((all_s <= 0.0f) ? -INFINITY : (all_m + log(all_s))); }
+    if ((p.mode & 16u) != 0u && (chosen || best_i != 0xffffffffu)) {
+        // Sampled choice under the same rule: a draw among the timestamps
+        // (and eot) when their mass wins, else among every allowed token.
+        // The log-probability is the untempered one of the drawn token.
+        const float inv_t = 1000.0f / float(max(p.mode >> 16u, 1u));
+        float st_v = -INFINITY; uint st_i = 0xffffffffu; float ss_v = -INFINITY; uint ss_i = 0xffffffffu;
+        for (uint b = 0u; b < partial_count; ++b) {
+            const uint q = partial_count * 16u + b * 4u;
+            uint id;
+            id = as_type<uint>(partials[q + 1u]); if (id != 0xffffffffu) antfly_whisper_best_push(st_v, st_i, partials[q + 0u], id);
+            id = as_type<uint>(partials[q + 3u]); if (id != 0xffffffffu) antfly_whisper_best_push(ss_v, ss_i, partials[q + 2u], id);
+        }
+        if (chosen) {
+            const float lse_ts = (tsl_s <= 0.0f) ? -INFINITY : (tsl_m + log(tsl_s));
+            float lse = lse_ts; tok = ss_i;
+            if (eot_ok && eot_logit != -INFINITY) {
+                const float hi = max(lse_ts, eot_logit); lse = hi + log(exp(lse_ts - hi) + exp(eot_logit - hi));
+                if (eot_logit * inv_t + antfly_gumbel_noise(p.eot, p.reserved) >= ss_v) tok = p.eot;
+            }
+            lp = logits[tok] - lse;
+        } else {
+            tok = (ss_i != 0xffffffffu && (st_i == 0xffffffffu || ss_v > st_v)) ? ss_i : st_i;
+            lp = logits[tok] - ((all_s <= 0.0f) ? -INFINITY : (all_m + log(all_s)));
+        }
+    }
     output[14] = as_type<float>(tok); output[15] = lp;
     token_out[p.token_slot] = tok;
     // Advance the timestamp grammar so the next step's window is ready
@@ -373,3 +434,24 @@ kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(
 kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant antfly_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
     antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
 }
+// native-program:entry antfly_f32_affine_gelu_exact_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_affine_gelu_exact_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,1>(x,w,bias,bias,y,p,group); }
+// native-program:entry antfly_f32_affine_residual_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_affine_residual_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],device float*residual[[buffer(5)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,2>(x,w,bias,residual,y,p,group); }
+// native-program:entry antfly_f32_product_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_product_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*y[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,0>(x,w,y,y,y,p,group); }
+// native-program:entry antfly_f16_affine_gelu_tanh_tile32x64
+// native-program:indent 8
+kernel void antfly_f16_affine_gelu_tanh_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,3,float,half,float>(x,w,bias,bias,y,p,group); }
+// native-program:entry antfly_f16_affine_gelu_tanh_f16_output_tile32x64
+// native-program:indent 8
+kernel void antfly_f16_affine_gelu_tanh_f16_output_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device half*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,3,float,half,half>(x,w,bias,bias,y,p,group); }
+// native-program:entry antfly_f16_affine_f16_input_tile32x64
+// native-program:indent 8
+kernel void antfly_f16_affine_f16_input_tile32x64(device half*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,4,half,half,float>(x,w,bias,bias,y,p,group); }
+// native-program:entry antfly_f16_affine_f16_output_tile32x64
+// native-program:indent 8
+kernel void antfly_f16_affine_f16_output_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device half*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,4,float,half,half>(x,w,bias,bias,y,p,group); }

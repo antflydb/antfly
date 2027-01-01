@@ -88,10 +88,7 @@ pub const Adjoint = struct {
     input: Buffer = .{},
 };
 
-/// For Z = X A^T and Y = Z B^T, compute the requested gradients of
-/// Y. Each visit writes its own partials, which the caller can sum into
-/// shared parameter gradients before updating either LoRA factor.
-pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
+pub fn validate(r: Adjoint) !graph.LowRank {
     const s = r.shape;
     if (s.rows == 0 or s.input_width == 0 or s.output_width == 0 or s.rank == 0 or
         (r.weights == null and r.input.ptr == 0)) return error.InvalidShape;
@@ -117,23 +114,82 @@ pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
         if (r.input.ptr != 0) input_bytes else 0,
     }, .{ 4, 4, 4, 4, 4, 16, 4, 4, 4, 4 }, 5);
 
-    // dZ = dY B.
-    try gemm(ctx, blas, r.workspace, r.rank_gradient, r.upstream, r.state.b, s.rows, s.rank, s.output_width, false);
-    if (r.weights) |g| {
-        // dB = dY^T Z; dA = dZ^T X.
-        try gemm(ctx, blas, r.workspace, g.b, r.upstream, r.state.rank_values, s.output_width, s.rank, s.rows, true);
-        try gemm(ctx, blas, r.workspace, g.a, r.rank_gradient, r.state.input, s.rank, s.input_width, s.rows, true);
-    }
-    if (r.input.ptr != 0)
-        // dX = dZ A.
-        try gemm(ctx, blas, r.workspace, r.input, r.rank_gradient, r.state.a, s.rows, s.input_width, s.rank, false);
+    const rule = graph.LowRank{ .linear = .{ .rows = s.rows, .inputs = s.input_width, .outputs = s.output_width }, .rank = s.rank };
+    return rule;
 }
+
+/// For Z = X A^T and Y = Z B^T, compute the requested gradients of
+/// Y. Each visit writes its own partials, which the caller can sum into
+/// shared parameter gradients before updating either LoRA factor.
+pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
+    const rule = try validate(r);
+    try rule.backward(.rank_first, .{
+        .x = r.state.input,
+        .z = r.state.rank_values,
+        .a = r.state.a,
+        .b = r.state.b,
+        .dy = r.upstream,
+        .dz = r.rank_gradient,
+        .weights = r.weights,
+        .dx = if (r.input.ptr != 0) r.input else @as(?Buffer, null),
+    }, Lowering{ .ctx = ctx, .blas = blas, .workspace = r.workspace });
+}
+
+const graph = @import("ml").graph.training;
+pub const Lowering = struct {
+    ctx: *Context,
+    blas: *Blas,
+    workspace: Buffer,
+    pub fn contract(self: @This(), comptime _: graph.LowRank.Target, p: graph.Linear.Product, dst: Buffer, lhs: Buffer, rhs: Buffer) !void {
+        const stride = if (p.transpose_left) p.m else p.k;
+        try self.blas.matmulAttentionStridedTyped(self.ctx, dst, lhs, rhs, self.workspace, p.m, p.n, p.k, stride, p.n, p.n, 1, 0, 0, 0, p.transpose_left, false, true, 1, .f32);
+    }
+};
+
+/// Shared STE for a merged BF16 projection. The dense input VJP is already
+/// handled by the projection using its decoded weights. Only factor gradients
+/// are needed here. Accumulate over all visits to a tied parameter.
+pub const MergedBackward = struct {
+    const Temp = enum { x, dy, z, dz, da, db };
+    storage: Buffer = .{},
+    temps: std.EnumArray(Temp, Buffer) = undefined,
+
+    pub fn init(ctx: *Context, s: Shape) !MergedBackward {
+        const layout = try buffer.WorkspaceLayout(Temp).init(std.EnumArray(Temp, usize).init(.{
+            .x = try matrixBytes(s.rows, s.input_width),
+            .dy = try matrixBytes(s.rows, s.output_width),
+            .z = try matrixBytes(s.rows, s.rank),
+            .dz = try matrixBytes(s.rows, s.rank),
+            .da = try matrixBytes(s.rank, s.input_width),
+            .db = try matrixBytes(s.rank, s.output_width),
+        }));
+        var storage = try Buffer.alloc(ctx, layout.bytes);
+        errdefer storage.free(ctx);
+        return .{ .storage = storage, .temps = try layout.bindNamed(storage) };
+    }
+
+    pub fn run(self: *const MergedBackward, ctx: *Context, blas: *Blas, math: *Math, workspace: Buffer, s: Shape, input: Buffer, upstream: Buffer, factors: Factors, total: ParameterGradients) !void {
+        const x = self.temps.get(.x);
+        const dy = self.temps.get(.dy);
+        const z = self.temps.get(.z);
+        const da = self.temps.get(.da);
+        const db = self.temps.get(.db);
+        try math.convertBf16(ctx, x, input, try std.math.mul(u32, s.rows, s.input_width));
+        try math.convertBf16(ctx, dy, upstream, try std.math.mul(u32, s.rows, s.output_width));
+        try blas.matmulF32WeightF32OutWithWorkspace(ctx, z, x, factors.a, workspace, s.rows, s.input_width, s.rank);
+        try backward(ctx, blas, .{
+            .shape = s,
+            .state = .{ .input = x, .rank_values = z, .a = factors.a, .b = factors.b },
+            .upstream = dy,
+            .rank_gradient = self.temps.get(.dz),
+            .workspace = workspace,
+            .weights = .{ .a = da, .b = db },
+        });
+        try math.accumulateF32(ctx, total.a, da, try std.math.mul(u32, s.input_width, s.rank));
+        try math.accumulateF32(ctx, total.b, db, try std.math.mul(u32, s.output_width, s.rank));
+    }
+};
 
 fn matrixBytes(rows: u32, columns: u32) !usize {
     return std.math.mul(usize, @as(usize, rows) * columns, @sizeOf(f32));
-}
-
-fn gemm(ctx: *Context, blas: *Blas, workspace: Buffer, dst: Buffer, lhs: Buffer, rhs: Buffer, rows: usize, cols: usize, inner: usize, transpose_lhs: bool) !void {
-    const lhs_stride = if (transpose_lhs) rows else inner;
-    try blas.matmulAttentionStridedTyped(ctx, dst, lhs, rhs, workspace, rows, cols, inner, lhs_stride, cols, cols, 1, 0, 0, 0, transpose_lhs, false, true, 1, .f32);
 }

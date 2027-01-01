@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Cleanup = @import("../../execution/cleanup_context.zig").Context;
 const block = @import("block.zig");
 const writable = @import("writable_blocks.zig");
@@ -181,6 +182,43 @@ pub fn geometricKvTokenCapacity(current: usize, required: usize, page_size_token
     return target;
 }
 
+/// Token count a sequence is known to reach: its prompt and the generation
+/// that follows, the latter bounded so a large output limit on a short prompt
+/// does not hold planes it may never fill. Past the bound the planes grow as
+/// they always have.
+pub fn knownSequenceTokens(prompt_tokens: usize, output_tokens: usize) usize {
+    return prompt_tokens +| @min(output_tokens, @max(prompt_tokens / 8, 1024));
+}
+
+/// Page-aligned capacity of a full-history plane sized once for a sequence
+/// whose final token count is known. Two pages of slack hold the page a
+/// decode step maps ahead.
+pub fn knownSequenceBackingTokens(known_tokens: usize, page_size_tokens: usize) ?usize {
+    if (known_tokens == 0 or page_size_tokens == 0) return null;
+    const pages = std.math.divCeil(usize, known_tokens, page_size_tokens) catch return null;
+    const padded = std.math.add(usize, pages, 2) catch return null;
+    return std.math.mul(usize, padded, page_size_tokens) catch null;
+}
+
+/// Capacity a full-history plane ends at when it was sized once for the
+/// known count and the sequence then runs to `total_tokens`: the reservation
+/// itself, or the growth steps past it.
+pub fn sizedOnceKvTokenCapacity(prompt_tokens: usize, output_tokens: usize, page_size_tokens: usize) !usize {
+    const total = std.math.add(usize, prompt_tokens, output_tokens) catch return error.KvCapacityTooSmall;
+    var capacity = knownSequenceBackingTokens(knownSequenceTokens(prompt_tokens, output_tokens), page_size_tokens) orelse return error.KvCapacityTooSmall;
+    while (capacity < total) capacity = try geometricKvTokenCapacity(capacity, capacity + 1, page_size_tokens);
+    return capacity;
+}
+
+test "a plane sized once ends at its reservation or at the growth steps past it" {
+    try std.testing.expectEqual(@as(usize, 262_144 + 32), try sizedOnceKvTokenCapacity(262_080, 64, 16));
+    try std.testing.expectEqual(@as(usize, 2_112 + 32), try sizedOnceKvTokenCapacity(2_000, 100, 16));
+    // 20 + 1,024 known tokens reserve 1,088; 32,768 more grow it by halves.
+    const grown = try sizedOnceKvTokenCapacity(20, 32_768, 16);
+    try std.testing.expect(grown >= 32_788 and grown < 32_788 * 3 / 2 + 32);
+    try std.testing.expectEqual(@as(?usize, null), knownSequenceBackingTokens(0, 16));
+}
+
 pub const SequenceState = struct {
     id: SequenceId,
     active: bool = true,
@@ -208,6 +246,49 @@ pub const DeviceKvRef = struct {
     byte_len: usize,
 };
 
+/// Rows a backend keeps for one sliding layer whose device storage holds only
+/// the rows its window can still read: the window with one page of slack
+/// below it, the largest suffix one write appends, and `headroom` further
+/// rows so a short decode never moves the store. `end_limit_tokens` is the
+/// request's known last token, zero when unknown. Admission and the CUDA
+/// device storage share this number.
+pub fn deviceWindowStoreTokens(window: usize, max_suffix_tokens: usize, end_limit_tokens: usize) !usize {
+    const keep = std.mem.alignForward(usize, try std.math.add(usize, window, 16), 16);
+    const suffix = std.mem.alignForward(usize, @max(max_suffix_tokens, 1), 16);
+    const want = try std.math.add(usize, try std.math.add(usize, keep, suffix), device_window_decode_headroom_tokens);
+    if (end_limit_tokens == 0) return want;
+    return @min(want, std.mem.alignForward(usize, end_limit_tokens, 16));
+}
+pub const device_window_decode_headroom_tokens: usize = 1024;
+
+/// Whether a sliding layer of a request that ends at `end_limit_tokens` keeps
+/// its full history on the device all the same. Below sixteen windows of rows
+/// a window store saves little, and a request that short replays its decode
+/// steps over rows that never move, however many tokens it generates. The
+/// rule depends on the window and the request alone, so request setup,
+/// admission and the device storage reach the same answer.
+pub fn deviceWindowKeepsHistory(window: usize, end_limit_tokens: usize) !bool {
+    if (end_limit_tokens == 0) return false;
+    const keep = std.mem.alignForward(usize, try std.math.add(usize, window, 16), 16);
+    return std.mem.alignForward(usize, end_limit_tokens, 16) <= try std.math.mul(usize, keep, device_window_history_windows);
+}
+pub const device_window_history_windows: usize = 16;
+
+test "a device window store holds the window, one write and decode headroom, bounded by the request" {
+    try std.testing.expectEqual(@as(usize, 1040 + 2048 + 1024), try deviceWindowStoreTokens(1024, 2048, 0));
+    try std.testing.expectEqual(@as(usize, 528 + 16 + 1024), try deviceWindowStoreTokens(512, 1, 0));
+    try std.testing.expectEqual(@as(usize, 96), try deviceWindowStoreTokens(512, 31, 95));
+    try std.testing.expectEqual(@as(usize, 1040 + 2048 + 1024), try deviceWindowStoreTokens(1024, 2048, 262144));
+    try std.testing.expectError(error.Overflow, deviceWindowStoreTokens(std.math.maxInt(usize) - 8, 1, 0));
+    // A request of at most sixteen windows of rows keeps its history; a
+    // longer one, or one whose end is unknown, keeps the window.
+    try std.testing.expect(try deviceWindowKeepsHistory(1024, 16 * 1040));
+    try std.testing.expect(!try deviceWindowKeepsHistory(1024, 16 * 1040 + 1));
+    try std.testing.expect(try deviceWindowKeepsHistory(512, 8000));
+    try std.testing.expect(!try deviceWindowKeepsHistory(512, 8449));
+    try std.testing.expect(!try deviceWindowKeepsHistory(512, 0));
+}
+
 pub const KvSuffixWrite = struct {
     sequence_id: SequenceId,
     layer_index: usize,
@@ -231,6 +312,10 @@ pub const KvSuffixWrite = struct {
     sequence_owned_global: bool = false,
     logical_blocks: ?[]const block.KvBlockId = null,
     page_size_tokens: u16 = 0,
+    /// Set by `prepareDeviceSuffixWrite`: the write starts at the sequence's
+    /// first token and no other KV row in the pool is live, so a backend may
+    /// replace a growing plane without copying it (see `poolRowsDeadBeyond`).
+    no_live_rows: bool = false,
 };
 
 pub const KvLayerGather = struct {
@@ -274,6 +359,8 @@ pub const DeviceKvLayerReserve = struct {
     sequence_owned_global: bool = false,
     logical_blocks: ?[]const block.KvBlockId = null,
     page_size_tokens: u16 = 0,
+    /// As `KvSuffixWrite.no_live_rows`, for a sequence with no tokens yet.
+    no_live_rows: bool = false,
 };
 
 pub const DeviceKvLayer = struct {
@@ -682,7 +769,22 @@ pub const KvStorageRuntime = struct {
         enriched.allow_swa_ring = enriched.allow_swa_ring and sequence_state.block_table.shared_prefix_blocks == 0;
         enriched.logical_blocks = try self.logicalBlocksWithReservations(write.sequence_id);
         enriched.page_size_tokens = page_size;
+        enriched.no_live_rows = write.total_token_count == write.suffix_token_count and self.poolRowsDeadBeyond(sequence_state);
         return enriched;
+    }
+
+    /// True when `state` is the only attached sequence, shares no prefix and
+    /// holds every block in use: no row of the pool outside its own blocks
+    /// is read again. A retained prefix (prompt cache) or another sequence
+    /// keeps its blocks in use, so this is false while either exists.
+    fn poolRowsDeadBeyond(self: *KvStorageRuntime, state: *const SequenceState) bool {
+        if (state.block_table.shared_prefix_blocks != 0) return false;
+        var attached: usize = 0;
+        for (self.sequences.items) |sequence| attached += @intFromBool(sequence.active);
+        if (attached != 1) return false;
+        const pool = self.storage.hostPool() orelse return false;
+        const in_use = pool.liveBlocks() - pool.freeListBlocks();
+        return in_use == state.block_table.blocks.items.len + state.reserved_tail_blocks.items.len;
     }
 
     pub fn reserveLayerKvDeviceCapacity(
@@ -713,6 +815,7 @@ pub const KvStorageRuntime = struct {
             .allow_swa_ring = allow_swa_ring and sequence_state.block_table.shared_prefix_blocks == 0,
             .logical_blocks = try self.logicalBlocksWithReservations(sequence_id),
             .page_size_tokens = self.storage.config.page_size_tokens,
+            .no_live_rows = sequence_state.block_table.tokenCount(self.storage.config.page_size_tokens) == 0 and self.poolRowsDeadBeyond(sequence_state),
         });
     }
 
@@ -874,6 +977,16 @@ pub const KvStorageRuntime = struct {
         const idx = sequenceIndex(sequence_id) orelse return error.InvalidSequenceId;
         if (idx >= self.sequences.items.len) return error.InvalidSequenceId;
         try self.releaseSequenceByIndex(idx, current);
+    }
+
+    /// The CUDA device capacity a request reserved for its whole length
+    /// (`reserveDeviceTokenCapacity`), or null where it set none: none of
+    /// its writes reach past it.
+    pub fn deviceCapacityLimitTokens(self: *const KvStorageRuntime, sequence_id: SequenceId) ?usize {
+        const idx = sequenceIndex(sequence_id) orelse return null;
+        if (idx >= self.sequences.items.len or !self.sequences.items[idx].active) return null;
+        const limit = self.sequences.items[idx].device_capacity_limit_tokens;
+        return if (limit == 0) null else limit;
     }
 
     pub fn tokenCount(self: *const KvStorageRuntime, sequence_id: SequenceId) ?usize {
@@ -1105,6 +1218,13 @@ pub const KvStorageRuntime = struct {
         }
     }
 
+    /// Logical page `index` of a sequence: appended pages, then its reserved
+    /// tail pages in the order they will be appended.
+    fn sequenceBlock(state: *const SequenceState, index: usize) block.KvBlockId {
+        const appended = state.block_table.blocks.items;
+        return if (index < appended.len) appended[index] else state.reserved_tail_blocks.items[index - appended.len];
+    }
+
     pub fn writeLayerKvSuffix(
         self: *KvStorageRuntime,
         sequence_id: SequenceId,
@@ -1123,7 +1243,11 @@ pub const KvStorageRuntime = struct {
         const actual_value_width = v_rows.len / suffix_token_count;
         if (k_rows.len != suffix_token_count * actual_key_width or v_rows.len != suffix_token_count * actual_value_width) return error.InvalidKvShape;
         if (actual_key_width > key_width or actual_value_width > value_width) return error.InvalidKvShape;
-        if (total_token_count > sequence_state.block_table.tokenCount(self.storage.config.page_size_tokens)) return error.KvCapacityTooSmall;
+        // A run-ahead step writes rows the sequence reserved but has not yet
+        // appended, as the device write path does.
+        const page_tokens: usize = self.storage.config.page_size_tokens;
+        const reserved_tokens = (sequence_state.block_table.blocks.items.len + sequence_state.reserved_tail_blocks.items.len) * page_tokens;
+        if (total_token_count > @max(sequence_state.block_table.tokenCount(self.storage.config.page_size_tokens), reserved_tokens)) return error.KvCapacityTooSmall;
 
         const start_token = total_token_count - suffix_token_count;
         try self.ensureWritableRange(sequence_state, start_token, suffix_token_count);
@@ -1132,7 +1256,7 @@ pub const KvStorageRuntime = struct {
                 const token_idx = start_token + suffix_idx;
                 const block_idx = token_idx / self.storage.config.page_size_tokens;
                 const token_offset = token_idx % self.storage.config.page_size_tokens;
-                const block_id = sequence_state.block_table.blocks.items[block_idx];
+                const block_id = sequenceBlock(sequence_state, block_idx);
                 const key_start = suffix_idx * key_width;
                 const value_start = suffix_idx * value_width;
                 try self.storage.writeToken(block_id, layer_index, token_offset, k_rows[key_start .. key_start + key_width], v_rows[value_start .. value_start + value_width]);
@@ -1150,7 +1274,7 @@ pub const KvStorageRuntime = struct {
                 const token_idx = start_token + suffix_idx;
                 const block_idx = token_idx / self.storage.config.page_size_tokens;
                 const token_offset = token_idx % self.storage.config.page_size_tokens;
-                const block_id = sequence_state.block_table.blocks.items[block_idx];
+                const block_id = sequenceBlock(sequence_state, block_idx);
                 const key_start = suffix_idx * actual_key_width;
                 const value_start = suffix_idx * actual_value_width;
                 @memcpy(k_padded[0..actual_key_width], k_rows[key_start .. key_start + actual_key_width]);
@@ -1417,6 +1541,34 @@ test "storage runtime reserves future token capacity without advancing token cou
 
     const logical_blocks_after_append = try runtime.logicalBlocksWithReservations(sequence_id);
     try std.testing.expectEqual(@as(usize, 3), logical_blocks_after_append.len);
+}
+
+test "storage runtime writes a run-ahead row into reserved pages before it is appended" {
+    const allocator = std.testing.allocator;
+    var runtime = try KvStorageRuntime.init(allocator, .{
+        .backend = .native,
+        .dtype = .f32,
+        .page_size_tokens = 4,
+        .num_layers_packed = 1,
+        .num_kv_heads = 1,
+        .head_dim = 4,
+    });
+    defer runtime.deinit();
+
+    const sequence_id = try runtime.attachSequence(runtime.poolId());
+    // Four rows fill the first page; the run-ahead row 4 lands in a reserved
+    // page and row 3 in the appended page.
+    try runtime.appendTokens(sequence_id, 4);
+    try runtime.reserveTokenCapacity(sequence_id, 8);
+    const row = [_]f32{ 1, 2, 3, 4 };
+    try runtime.writeLayerKvSuffix(sequence_id, 0, 5, 1, &row, &row);
+    try std.testing.expectEqual(@as(?usize, 4), runtime.tokenCount(sequence_id));
+    try std.testing.expectError(error.KvCapacityTooSmall, runtime.writeLayerKvSuffix(sequence_id, 0, 9, 1, &row, &row));
+    try runtime.appendTokens(sequence_id, 1);
+    const gathered = try runtime.gatherLayerKv(allocator, sequence_id, 0, 5);
+    defer allocator.free(gathered.k);
+    defer allocator.free(gathered.v);
+    try std.testing.expectEqualSlices(f32, &row, gathered.k[gathered.k.len - 4 ..]);
 }
 
 test "storage runtime can attach sequence with retained blocks" {
@@ -1741,6 +1893,51 @@ test "storage runtime device writes count reserved blocks as capacity" {
     try std.testing.expect(hook_context.last_allow_swa_ring);
 }
 
+test "a device write from a sole sequence's first token marks the pool's other rows dead" {
+    const allocator = std.testing.allocator;
+    var runtime = try KvStorageRuntime.init(allocator, .{
+        .backend = .metal,
+        .dtype = .f32,
+        .page_size_tokens = 4,
+        .num_layers_packed = 1,
+        .num_kv_heads = 1,
+        .head_dim = 4,
+    });
+    defer runtime.deinit();
+    const write = struct {
+        fn at(id: SequenceId, total: usize, suffix: usize) KvSuffixWrite {
+            return .{ .sequence_id = id, .layer_index = 0, .total_token_count = total, .suffix_token_count = suffix, .position_offset = total - suffix, .num_kv_heads = 1, .head_dim = 4 };
+        }
+    };
+
+    // A finished request leaves its blocks on the free list: dead.
+    const first = try runtime.attachSequence(runtime.poolId());
+    try runtime.appendTokens(first, 8);
+    try runtime.releaseSequence(first);
+    const second = try runtime.attachSequence(runtime.poolId());
+    try runtime.reserveTokenCapacity(second, 12);
+    try std.testing.expect((try runtime.prepareDeviceSuffixWrite(write.at(second, 12, 12))).no_live_rows);
+    // A later chunk reads the rows before it.
+    try std.testing.expect(!(try runtime.prepareDeviceSuffixWrite(write.at(second, 12, 4))).no_live_rows);
+
+    // A retained prefix keeps its blocks in use.
+    try runtime.appendTokens(second, 8);
+    var retained: std.ArrayListUnmanaged(block.KvBlockId) = .empty;
+    defer retained.deinit(allocator);
+    try runtime.retainSequencePrefixBlocks(second, 8, &retained);
+    try runtime.releaseSequence(second);
+    const third = try runtime.attachSequence(runtime.poolId());
+    try runtime.reserveTokenCapacity(third, 4);
+    try std.testing.expect(!(try runtime.prepareDeviceSuffixWrite(write.at(third, 4, 4))).no_live_rows);
+    runtime.releaseRetainedBlocks(retained.items);
+    try std.testing.expect((try runtime.prepareDeviceSuffixWrite(write.at(third, 4, 4))).no_live_rows);
+
+    // So does another attached sequence.
+    const other = try runtime.attachSequence(runtime.poolId());
+    try std.testing.expect(!(try runtime.prepareDeviceSuffixWrite(write.at(third, 4, 4))).no_live_rows);
+    try runtime.releaseSequence(other);
+}
+
 test "SWA ring geometry includes the largest in-flight suffix" {
     try std.testing.expectEqual(@as(usize, 0), try swaRingPageCount(128, 512, 128, false));
     try std.testing.expectEqual(@as(usize, 0), try swaRingPageCount(128, 0, 128, true));
@@ -2063,7 +2260,7 @@ test "storage runtime noncontiguous sequence retirement and reuse require no all
     try exerciseRuntimeRetiredSequenceMetadata(std.testing.allocator);
 }
 test "storage runtime sequence and recycler publication unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseRuntimeRetiredSequenceMetadata, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exerciseRuntimeRetiredSequenceMetadata, .{});
 }
 
 test "storage runtime cold recycler metadata failure publishes no sequence or ID gap" {
@@ -2282,7 +2479,7 @@ test "unpublished storage attachment abort skips hooks and full prefill publishe
         }
     };
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 test "prepared storage truncate notifies backend while old logical owner is coherent" {

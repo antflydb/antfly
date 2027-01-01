@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { SourceLink } from "./source-link.ts";
 
-/** One row of `metal_production_schedules` in quant_kernel_compiler.zig. */
+/** One Metal route schedule from the tile-kernel-codegen inventory (`metal_routes`). */
 export const KernelSchedule = z.object({
   threadsPerThreadgroup: z.number().optional(),
   colsPerThreadgroup: z.number().optional(),

@@ -176,6 +176,7 @@ fn testValue(document: document_mod.Plan, window: usize, start: usize, end: usiz
 }
 
 test "gliner boundary long relations rebase Unicode before global repeated mention selection" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"relations\":[{\"type\":\"works\"}]}", .{});
     defer compiled.deinit();
@@ -238,3 +239,5 @@ test "gliner boundary long relations rebase Unicode before global repeated menti
     windows[0].identity = windows[1].identity;
     try std.testing.expectError(error.DuplicateLongDocumentWindow, merge(a, document, &compiled, windows, .{}));
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -51,7 +51,6 @@ pub const ModelLoadPreflight = struct {
     check: *const fn (*anyopaque, []const u8, *const manifest_mod.ModelManifest, backends.BackendType, ?@import("../graph/backend_contracts.zig").A4bInferenceRequest) anyerror!ModelLoadAdmission,
 };
 pub const Host = struct {
-    verification_cache: ?*@import("../registry/published_artifacts.zig").VerificationCache = null,
     preflight: ?ModelLoadPreflight = null,
     context: *anyopaque,
     admission_enabled: bool,
@@ -67,17 +66,18 @@ pub const Host = struct {
 /// No numerical submission, environment mutation or budget widening occurs.
 fn reserveLoadPlan(host: Host, path: []const u8, backend: backends.BackendRuntime, limits: runtime.tier.memory.Limits, plan: *load_plan.ModelLoadAdmissionPlan, allow_automatic: *bool, failure: ?*runtime.tier.memory.AdmissionFailure) !Reservation {
     if (plan.bf16_source_bytes != 0) {
-        const mapped = try plan.mappedBf16Plan();
-        // Reserve the complete selected placement atomically before model
-        // construction. A host-cap denial leaves the ordinary GPU plan intact.
-        if (host.reserve_fn(host.context, path, backend, limits, mapped, host.required_residency, null)) |reservation| {
-            plan.* = mapped;
-            allow_automatic.* = false;
+        // Uploaded BF16 banks first. Where admission cannot fund them, the
+        // coherent device reads the same banks from the file's pages: the
+        // mapped placement, reserved atomically before model construction.
+        if (host.reserve_fn(host.context, path, backend, limits, plan.*, host.required_residency, null)) |reservation| {
+            allow_automatic.* = plan.optional_cuda_peak_weight_bytes != 0 or plan.optional_cuda_resident_weight_bytes != 0 or plan.automatic_cuda_plan_unfunded;
             return reservation;
         } else |err| switch (err) {
             error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {},
             else => return err,
         }
+        plan.* = try plan.mappedBf16Plan();
+        allow_automatic.* = false;
     }
     var capture = runtime.tier.memory.AdmissionFailure.Capture.init(failure);
     const optional = plan.optional_cuda_peak_weight_bytes != 0 or plan.optional_cuda_resident_weight_bytes != 0;
@@ -90,7 +90,7 @@ fn reserveLoadPlan(host: Host, path: []const u8, backend: backends.BackendRuntim
         allow_automatic.* = false;
         return host.reserve_fn(host.context, path, backend, limits, plan.*, host.required_residency, failure);
     };
-    allow_automatic.* = optional;
+    allow_automatic.* = optional or plan.automatic_cuda_plan_unfunded;
     return reservation;
 }
 
@@ -197,6 +197,35 @@ pub fn rememberPreferredLoadError(selected: *?anyerror, candidate: anyerror) voi
     }
 }
 
+fn requiresManagedModelAdmission(enabled: bool, admission: ModelLoadAdmission, profile: ?@import("../models/memorilla_qualification.zig").Profile) bool {
+    return enabled or admission == .managed or profile != null;
+}
+
+test "Memorilla model profiles require retained admission in an unconfigured manager" {
+    try std.testing.expect(!requiresManagedModelAdmission(false, .preflight_checked, null));
+    try std.testing.expect(requiresManagedModelAdmission(true, .preflight_checked, null));
+    try std.testing.expect(requiresManagedModelAdmission(false, .managed, null));
+    try std.testing.expect(requiresManagedModelAdmission(false, .preflight_checked, .qwen3_encoder_f32_v1));
+    try std.testing.expect(requiresManagedModelAdmission(false, .preflight_checked, .qwen3_decoder_f32_kv_f32_v1));
+}
+
+pub fn memorillaBackendOrder(
+    profile: ?@import("../models/memorilla_qualification.zig").Profile,
+    candidates: []const backends.BackendType,
+    scratch: *[1]backends.BackendType,
+) ![]const backends.BackendType {
+    if (profile == null) return candidates;
+    for (candidates) |candidate| if (candidate == .cuda) {
+        scratch[0] = .cuda;
+        return scratch;
+    };
+    for (candidates) |candidate| if (candidate == .metal) {
+        scratch[0] = .metal;
+        return scratch;
+    };
+    return error.UnsupportedMemorillaBackend;
+}
+
 pub fn loadPreferred(
     allocator: std.mem.Allocator,
     host: Host,
@@ -247,7 +276,7 @@ fn loadPreferredWithArtifactsImpl(
         borrowed,
     );
     defer proof.deinit();
-    if (proof.owned != null) proof.artifacts().verification_cache = host.verification_cache;
+    proof.load_inkling2_draft = source_session_manager.load_inkling2_draft;
     const construction_root = try proof.artifacts().constructionPath(model_dir);
     defer proof.artifacts().allocator.free(construction_root);
     // Bind explicit selections once, before any backend policy or admission.
@@ -264,7 +293,8 @@ fn loadPreferredWithArtifactsImpl(
         available_backends,
         &required_backend_scratch,
     );
-    const effective_backends = policy_backends;
+    var memorilla_backend_scratch: [1]backends.BackendType = undefined;
+    const effective_backends = try memorillaBackendOrder(man.memorilla_profile, policy_backends, &memorilla_backend_scratch);
     const fail_closed_cuda_a4b = source_session_manager.a4b_inference_request == null and
         backends.backendOrderSelectsCudaBeforeCpu(effective_backends) and
         (try session_factory.resolveCudaA4bInferenceConfigForModelListing(
@@ -278,7 +308,7 @@ fn loadPreferredWithArtifactsImpl(
     // MissingRequiredWeights, and callers were being told the file did not exist.
     var first_err: ?anyerror = null;
     var laya_resident_attempted = false;
-    const laya_candidate = man.hasCapability("typed_decisions") and !man.glide_declared;
+    const laya_candidate = man.hasCapability("typed_decisions") and !man.decider_declared;
     const laya_packed = laya_candidate and session_factory.isPackedLayaModel(allocator, construction_root);
     for (effective_backends) |backend| {
         if (source_session_manager.gliner_cuda_precision != null and backend != .cuda) continue;
@@ -305,10 +335,10 @@ fn loadPreferredWithArtifactsImpl(
             rememberPreferredLoadError(&first_err, error.A4bRequiresGpu);
             continue;
         }
-        // GLiDE decoders require Metal or CUDA. Skip CPU backends before artifact
+        // Decider requires Metal or CUDA. Skip CPU backends before artifact
         // verification and load admission reserve their weights.
-        if (man.glide_declared and man.glide_backbone == .decoder and backend != .metal and backend != .cuda) {
-            rememberPreferredLoadError(&first_err, error.GlideDecoderRequiresGpu);
+        if (man.decider_declared and backend != .metal and backend != .cuda) {
+            rememberPreferredLoadError(&first_err, error.DeciderRequiresGpu);
             continue;
         }
         if (source_session_manager.kernel_jit.mode.failClosed() and
@@ -345,7 +375,7 @@ fn loadPreferredWithArtifactsImpl(
             }
         else
             .preflight_checked;
-        const managed_admission = host.admission_enabled or load_admission == .managed;
+        const managed_admission = requiresManagedModelAdmission(host.admission_enabled, load_admission, man.memorilla_profile);
         var single_backend = [_]backends.BackendType{backend};
         var backend_session_manager = source_session_manager.withPreferredBackends(allocator, single_backend[0..]);
         const backend_runtime = backend_session_manager.resolveBackendRuntime(backend) catch |err| {
@@ -438,7 +468,7 @@ fn loadPreferredWithArtifactsImpl(
         else if (diarizer)
             diarization_session.open(allocator, backend_session_manager.io, proof.artifacts(), selected_man, backend, control orelse .{})
         else
-            backend_session_manager.loadModelSource(source, null);
+            backend_session_manager.loadModelSourceWithControl(source, null, control);
         if (opened) |loaded_session| {
             var loaded = ManagedSession{ .session = loaded_session, .resource_lease = resource_lease };
             std.debug.assert(loaded.session.close_protection == null);
@@ -545,7 +575,7 @@ fn loadComponentImpl(
     const io = if (control) |active| active.io orelse source_session_manager.io orelse std.Options.debug_io else source_session_manager.io orelse std.Options.debug_io;
     var construction_proof = try ComponentConstruction.init(allocator, io, selected, control, borrowed);
     defer construction_proof.deinit();
-    if (construction_proof.owned != null) construction_proof.artifacts().verification_cache = host.verification_cache;
+    construction_proof.load_inkling2_draft = source_session_manager.load_inkling2_draft;
     var bound = try BoundModelSource.init(&construction_proof, model_path, ModelSource.kindForPath(model_path), null, null);
     defer bound.deinit();
     var device_order_scratch: backends.BackendOrderBuffer = undefined;
@@ -687,6 +717,7 @@ fn loadComponentImpl(
 /// One cold construction owns its publication fence. Bundle callers can lend
 /// their verifier to share checksum proofs across graphs and backend retries.
 pub const ComponentConstruction = struct {
+    load_inkling2_draft: bool = true,
     io: std.Io,
     lease: @import("../registry/publication_lease.zig").Lease,
     owned: ?PublishedArtifacts,
@@ -753,9 +784,9 @@ pub const ComponentConstruction = struct {
         }
         if (man.nativeCompanionPath()) |path| try self.artifacts().verifyPath(path);
         if (adapter) |selected| try self.artifacts().verifyPath(selected.weights);
-        if (man.glide_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
-            const glide_mod = @import("glide.zig");
-            for ([_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file }) |name| {
+        if (man.decider_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
+            const decider_mod = @import("decider.zig");
+            for ([_][]const u8{ decider_mod.readout_file, decider_mod.decision_config_file, decider_mod.joint_config_file }) |name| {
                 const path = try std.fs.path.join(self.artifacts().allocator, &.{ root, name });
                 defer self.artifacts().allocator.free(path);
                 try self.artifacts().verifyPath(path);
@@ -864,6 +895,9 @@ pub const BoundDirectoryManifest = struct {
             }
             if ((result.manifest.inkling2_adapter_config_path == null) != (result.manifest.inkling2_adapter_weights_path == null))
                 return error.IncompleteInkling2Adapter;
+            // Select once, before both weight admission and construction.
+            result.manifest.inkling2_draft_path = null;
+            if (!proof.load_inkling2_draft) return result;
             const draft = try std.fs.path.join(self.allocator, &.{ root, inkling.draft_name });
             defer self.allocator.free(draft);
             if (try proof.artifacts().optionalConstructionPath(draft)) |path| {
@@ -1119,7 +1153,7 @@ const TestLoadAdmissionProbe = struct {
     }
 };
 
-test "CUDA read-only BF16 bank managed admission chooses a funded placement before loading" {
+test "CUDA read-only BF16 bank managed admission uploads the banks where funded and maps them otherwise" {
     const plan_base = load_plan.ModelLoadAdmissionPlan{
         .peak = .{ .host_weight_bytes = 10, .backend_weight_bytes = 100 },
         .resident = .{ .host_weight_bytes = 8, .backend_weight_bytes = 90 },
@@ -1137,7 +1171,8 @@ test "CUDA read-only BF16 bank managed admission chooses a funded placement befo
             .{ .host_limit_bytes = 10, .backend_limit_bytes = 100, .combined_limit_bytes = 110 };
         var reserved = try reserveLoadPlan(probe.host(), "unused", .{ .backend = .cuda }, limits, &plan, &automatic, null);
         try std.testing.expectEqual(mapped, plan.bf16_host_funded);
-        try std.testing.expectEqual(@as(usize, if (mapped) 1 else 2), probe.calls);
+        // The uploaded placement is tried first.
+        try std.testing.expectEqual(@as(usize, if (mapped) 2 else 1), probe.calls);
         try reserved.lease.retain(plan.resident);
         try std.testing.expectEqual(@as(usize, if (mapped) 78 else 8), probe.controller.snapshot().host_weight_bytes);
         try std.testing.expectEqual(@as(usize, if (mapped) 26 else 90), probe.controller.snapshot().backend_weight_bytes);
@@ -1183,4 +1218,32 @@ test "prepared optional CUDA mirrors retry mandatory admission before constructi
     try std.testing.expectError(error.Cancelled, reserveLoadPlan(probe.host(), "never-opened.gguf", .{ .backend = .cuda }, .{}, &plan, &automatic, null));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expectEqual(original.peak.backend_weight_bytes, plan.peak.backend_weight_bytes);
+}
+
+test "prompt lookup skips only the optional Inkling draft in the CUDA model source" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"inkling2_loop"}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data =
+        \\{"weight_map":{"dummy":"model-00001-of-00001.safetensors"}}
+    });
+    const inkling = @import("../architectures/inkling2_checkpoint.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = inkling.shard_name, .data = "target" });
+    try tmp.dir.writeFile(io, .{ .sub_path = inkling.draft_name, .data = "draft" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    for ([_]bool{ true, false }) |enabled| {
+        var proof = try ComponentConstruction.init(a, io, .{ .path = root, .publication = null }, null, null);
+        defer proof.deinit();
+        proof.load_inkling2_draft = enabled;
+        var bound = try BoundModelSource.init(&proof, root, .directory, null, null);
+        defer bound.deinit();
+        const source = (try bound.forBackend(&proof, .cuda)).?;
+        try std.testing.expect(source.manifest.?.inkling2_shard_path != null);
+        try std.testing.expectEqual(enabled, source.manifest.?.inkling2_draft_path != null);
+    }
 }

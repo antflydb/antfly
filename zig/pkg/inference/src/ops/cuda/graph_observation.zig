@@ -158,7 +158,7 @@ test "cold CUDA graph topology introspection unwinds every allocation failure" {
             try std.testing.expectEqual(@as(u64, 3), result.known.static_kernel_nodes);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 /// Optional per-context metadata. Construct only when observations are enabled;

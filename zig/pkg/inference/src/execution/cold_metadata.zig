@@ -16,6 +16,7 @@
 //! Stable, admitted preparation metadata. Numerical banks have their own
 //! physical declarations; metadata never borrows those bytes or an estimate.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const sessions = @import("../backends/session.zig");
 const AdmittedAllocator = @import("../backends/admitted_allocator.zig").AdmittedAllocator;
 const memory = @import("../runtime/tier/memory.zig");
@@ -485,7 +486,7 @@ test "cold metadata owner and payload allocation failures refund every acquired 
             @memset(values, 7);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "cold metadata denial floor survives actual lease partition without granting storage credit" {
@@ -895,5 +896,5 @@ test "sequential decode and initial Shared definitions preserve both live and se
     try sequentialPhaseMetadataCase(std.testing.allocator);
 }
 test "sequential two phase Shared cold creation and partial publication unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, sequentialPhaseMetadataCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sequentialPhaseMetadataCase, .{});
 }

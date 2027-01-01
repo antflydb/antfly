@@ -373,6 +373,128 @@ test "CUDA paged relative attention reads staged BF16 cache with GQA sink and ga
     try std.testing.expectEqual(start + rows, cache.committedTokens());
 }
 
+test "CUDA paged relative attention rows across a 128-key split boundary equal their one-row calls" {
+    // Eight rows from 380: rows 4 and later have 385 or more keys, one more
+    // 128-key split than the first rows, as a speculative verifier's rows
+    // straddle a boundary.
+    try verifyRowsMatchOneRowCalls(8, &.{ 128, 128, 124 });
+    try verifyRowsMatchOneRowCalls(3, &.{ 1, 125 });
+}
+
+fn verifyRowsMatchOneRowCalls(comptime n: usize, commits: []const usize) !void {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var cache: kv.Cache = undefined;
+    try cache.init(std.testing.allocator, &ctx, .{
+        .layout = .{ .page_tokens = 16, .window_tokens = sliding_window, .max_tokens = 512, .max_append_tokens = 128 },
+        .full_slots = 1,
+        .sliding_slots = 1,
+        .kv_heads = kv_heads,
+        .head_dim = head_dim,
+    });
+    defer cache.deinit() catch @panic("unable to drain paged relative attention fixture");
+    for (commits) |count| {
+        var source = try stage(&cache, &ctx, count);
+        defer source.free(&ctx);
+        try cache.commit();
+    }
+    const start = cache.committedTokens();
+    var source = try stage(&cache, &ctx, n);
+    defer source.free(&ctx);
+    errdefer ctx.synchronize() catch {};
+
+    const row_values = q_heads * head_dim;
+    var q: [n * row_values]u16 = undefined;
+    var gate: [q.len]u16 = undefined;
+    var relative: [n * q_heads * relative_extent]u16 = undefined;
+    var sinks: [n * q_heads]u16 = undefined;
+    for (0..n) |row| for (0..q_heads) |head| {
+        const query_head = row * q_heads + head;
+        for (0..head_dim) |d| {
+            q[query_head * head_dim + d] = bf16(sample(start + row, head, d, 1));
+            gate[query_head * head_dim + d] = bf16(sample(start + row, head, d, 11));
+        }
+        for (0..relative_extent) |distance|
+            relative[query_head * relative_extent + distance] = bf16(sample(row, head, distance, 7) * 4);
+        sinks[query_head] = bf16(sample(row, head, 0, 3) * 16);
+    };
+    var q_device = try upload(&ctx, std.mem.sliceAsBytes(&q));
+    defer q_device.free(&ctx);
+    var gate_device = try upload(&ctx, std.mem.sliceAsBytes(&gate));
+    defer gate_device.free(&ctx);
+    var relative_device = try upload(&ctx, std.mem.sliceAsBytes(&relative));
+    defer relative_device.free(&ctx);
+    var sink_device = try upload(&ctx, std.mem.sliceAsBytes(&sinks));
+    defer sink_device.free(&ctx);
+    var host = try buffer.HostBuffer.alloc(&ctx, 2 * q.len * 2);
+    defer host.free(&ctx);
+    var result = try buffer.DeviceBuffer.alloc(&ctx, q.len * 2);
+    defer result.free(&ctx);
+    var module: attention.Module = .{};
+    defer module.deinit(&ctx);
+
+    for ([_]kv.Group{ .full, .sliding }) |group| {
+        var ids: [32]u32 = undefined;
+        const binding = try cache.stagedView(.{ .group = group, .slot = 0 }, &ids);
+        var pages = try upload(&ctx, std.mem.sliceAsBytes(ids[0..binding.range.page_count]));
+        defer pages.free(&ctx);
+        const geometry: attention.Query = .{
+            .rows = n,
+            .start = @intCast(start),
+            .q_heads = q_heads,
+            .kv_heads = kv_heads,
+            .window = if (group == .sliding) sliding_window else 0,
+            .relative_extent = relative_extent,
+            .score_scale = model_scale,
+        };
+        var scratch = try buffer.DeviceBuffer.alloc(&ctx, try attention.scratchBytes(geometry, binding.range.visible_start, binding.range.visible_end));
+        defer scratch.free(&ctx);
+        try module.run(&ctx, .{
+            .geometry = geometry,
+            .kv = binding,
+            .device_page_ids = pages,
+            .query = q_device,
+            .relative = relative_device,
+            .sinks = sink_device,
+            .gate = gate_device,
+            .scratch = scratch,
+            .output = result,
+        });
+        const row_bytes = row_values * 2;
+        const relative_bytes = q_heads * relative_extent * 2;
+        const sink_bytes = q_heads * 2;
+        try result.copyToHost(&ctx, host.bytes()[0 .. n * row_bytes]);
+        try ctx.synchronize();
+        for (0..n) |row| {
+            var one = geometry;
+            one.rows = 1;
+            one.start = @intCast(start + row);
+            try module.run(&ctx, .{
+                .geometry = one,
+                .kv = binding,
+                .device_page_ids = pages,
+                .query = deviceSlice(q_device, row * row_bytes, row_bytes),
+                .relative = deviceSlice(relative_device, row * relative_bytes, relative_bytes),
+                .sinks = deviceSlice(sink_device, row * sink_bytes, sink_bytes),
+                .gate = deviceSlice(gate_device, row * row_bytes, row_bytes),
+                .scratch = scratch,
+                .output = deviceSlice(result, row * row_bytes, row_bytes),
+            });
+        }
+        try result.copyToHost(&ctx, host.bytes()[n * row_bytes ..][0 .. n * row_bytes]);
+        try ctx.synchronize();
+        for (0..n) |row| {
+            const together = host.constBytes()[row * row_bytes ..][0..row_bytes];
+            const alone = host.constBytes()[(n + row) * row_bytes ..][0..row_bytes];
+            if (!std.mem.eql(u8, together, alone)) {
+                std.debug.print("paged relative attention group={s} rows={d} row {d} (position {d}) differs from its one-row call\n", .{ @tagName(group), n, row, start + row });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try cache.commit();
+}
+
 fn deviceSlice(parent: buffer.DeviceBuffer, offset: usize, len: usize) buffer.DeviceBuffer {
     return .{ .ptr = parent.ptr + offset, .len = len, .borrowed = true };
 }

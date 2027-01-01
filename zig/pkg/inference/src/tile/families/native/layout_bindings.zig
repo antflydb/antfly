@@ -26,6 +26,7 @@ pub const cuda = .{
     .concat_rows = (Program{ .operation = .concat }).native(.{ .integer = "unsigned int", .index = "idx", .input = "a", .output = "dst", .rows = "total", .cols = "out_dim", .source_cols = "dim_a", .branch_concat = true }),
 };
 pub const metal = .{
+    .word_copy = @import("antfly_tile").native_layout.WordCopy.native(.{ .index = "gid" }),
     .transpose = @import("antfly_tile").native_layout.metal_transpose.native(.{ .integer = "uint", .shared = "threadgroup", .barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);", .rows = "p.rows", .cols = "p.cols", .x = "tid.x", .y = "tid.y", .group_x = "tg.x", .group_y = "tg.y", .base = "tg.z * p.rows * p.cols" }),
     .slice_rows = (Program{ .operation = .slice }).native(.{ .integer = "uint", .index = "gid", .input = "src", .output = "dst", .rows = "p.rows", .cols = "p.out_cols", .source_cols = "p.cols", .start = "p.start", .row_bounds = true }),
     .concat_rows = (Program{ .operation = .concat }).native(.{ .integer = "uint", .index = "gid", .input = "a", .rows = "p.rows", .cols = "out_dim", .source_cols = "p.dim_a", .second_cols = "p.dim_b" }),

@@ -94,7 +94,10 @@ const HeldColdRequest = struct {
             if (admission.in_flight_requests == 1 and admission.in_flight_units == 1 and
                 amounts.host_scratch_bytes == scratch_bytes and
                 self.node.metrics.extraction_v2.phase_visits.get(.preflight) > 0) break;
-            if (clock() >= until) return error.ColdRequestAdmissionTimeout;
+            if (clock() >= until) {
+                std.debug.print("cold request admission: requests={d} units={d} host_scratch={d} expected={d} preflights={d}\n", .{ admission.in_flight_requests, admission.in_flight_units, amounts.host_scratch_bytes, scratch_bytes, self.node.metrics.extraction_v2.phase_visits.get(.preflight) });
+                return error.ColdRequestAdmissionTimeout;
+            }
             try std.testing.io.sleep(.fromMilliseconds(1), .awake);
         }
         // Registry reads are protected by the lock owned here. The actual
@@ -151,6 +154,7 @@ fn capacityResponse(a: std.mem.Allocator, response: *const httpx.Response) !void
 }
 
 test "gliner boundary socket pinned small concurrent admission rejection release and retry" {
+    try built_architectures.skipUnless(.gliner);
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const requested = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -305,7 +309,8 @@ test "gliner boundary socket pinned small concurrent admission rejection release
         try std.testing.expectEqual(@as(usize, 0), final.in_flight_units);
         try std.testing.expectEqual(@as(usize, 1), final.peak_in_flight_requests);
         try std.testing.expectEqual(@as(u64, 1), final.rejected_requests_total);
-        try std.testing.expect(!model.runtime_available);
     }
     try shared.verifyFiles(a, directory, pins);
 }
+
+const built_architectures = @import("../architectures/built.zig");

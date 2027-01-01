@@ -17,6 +17,23 @@ const std = @import("std");
 const Context = @import("context.zig").Context;
 const runtime_build = @import("runtime.zig");
 
+/// Fails the build on `arch_config != .tag`, which Zig 0.17 miscompiles for a
+/// family a `-Ddev-architectures` build excludes; see tools/arch_config_audit.zig.
+pub fn addArchConfigAudit(ctx: Context) *std.Build.Step.Run {
+    const b = ctx.b;
+    const audit = b.addExecutable(.{
+        .name = "antfly-arch-config-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = ctx.path("tools/arch_config_audit.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    const run = ctx.addRunArtifact(audit);
+    run.addArgs(&.{ "src/architectures/model_definition.zig", "src" });
+    return run;
+}
+
 pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile {
     const b = ctx.b;
     if (ctx.backend.enable_cuda) {
@@ -31,6 +48,11 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
         .dest_sub_path = "antfly-inference-dev",
     });
     if (install_default) b.getInstallStep().dependOn(&install_exe.step);
+    // `-Ddev-architectures=inkling2,...` narrows this binary to those
+    // architectures' subcommands; see src/dev/root.zig.
+    const dev_cli = ctx.step("dev-cli", "Install only antfly-inference-dev (honors -Ddev-architectures)");
+    dev_cli.dependOn(&install_exe.step);
+    dev_cli.dependOn(&addArchConfigAudit(ctx).step);
 
     const run_exe = ctx.addRunArtifact(exe);
     run_exe.step.dependOn(&install_exe.step);
@@ -155,16 +177,48 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
         const install_inkling = b.addInstallArtifact(inkling, .{});
         ctx.step("inkling2-cuda", "Build the native CUDA Inkling 2 generator").dependOn(&install_inkling.step);
 
-        const train_root = b.createModule(.{
-            .root_source_file = ctx.path("src/inkling2_train.zig"),
+        const smoke_root = b.createModule(.{
+            .root_source_file = ctx.path("src/cuda_collective_smoke.zig"),
+            .target = ctx.target,
+            .optimize = ctx.optimize,
+            .link_libc = true,
+        });
+        imports = ctx.graph.inference_mod.import_table.iterator();
+        while (imports.next()) |entry| smoke_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const smoke = b.addExecutable(.{ .name = "cuda-collective-smoke", .root_module = smoke_root });
+        ctx.step("cuda-collective-smoke", "Build the multi-rank training collective probe").dependOn(&b.addInstallArtifact(smoke, .{}).step);
+
+        inline for (.{
+            .{ "inkling2-train-cuda", "src/inkling2_train.zig", "Build the native CUDA Inkling 2 attention and vocabulary LoRA trainer" },
+            .{ "qwen4-train-cuda", "src/qwen4_train.zig", "Build the native CUDA Qwen4 vocabulary LoRA trainer" },
+            .{ "qwen4-training-features", "src/qwen4_training_features.zig", "Capture Qwen4 supervised text features on CUDA" },
+        }) |command| {
+            const root = b.createModule(.{
+                .root_source_file = ctx.path(command[1]),
+                .target = ctx.target,
+                .optimize = ctx.optimize,
+                .link_libc = ctx.backend.link_libc,
+            });
+            imports = ctx.graph.inference_mod.import_table.iterator();
+            while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+            const executable = b.addExecutable(.{ .name = "antfly-inference-" ++ command[0], .root_module = root });
+            ctx.step(command[0], command[2]).dependOn(&b.addInstallArtifact(executable, .{}).step);
+        }
+    }
+
+    if (ctx.backend.enable_cuda or ctx.backend.enable_metal) {
+        const root = b.createModule(.{
+            .root_source_file = ctx.path("src/inkling2_logits.zig"),
             .target = ctx.target,
             .optimize = ctx.optimize,
             .link_libc = ctx.backend.link_libc,
         });
-        imports = ctx.graph.inference_mod.import_table.iterator();
-        while (imports.next()) |entry| train_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
-        const train = b.addExecutable(.{ .name = "antfly-inference-inkling2-train-cuda", .root_module = train_root });
-        ctx.step("inkling2-train-cuda", "Build the native CUDA Inkling 2 attention and vocabulary LoRA trainer").dependOn(&b.addInstallArtifact(train, .{}).step);
+        var imports = ctx.graph.inference_mod.import_table.iterator();
+        while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const logits = b.addExecutable(.{ .name = "antfly-inference-inkling2-logits", .root_module = root });
+        ctx.step("inkling2-logits", "Build the Inkling 2 teacher-forced logits dump for KL divergence").dependOn(&b.addInstallArtifact(logits, .{}).step);
+        const tests = b.addTest(.{ .root_module = root, .filters = &.{"Inkling logits"} });
+        ctx.step("test-inkling2-logits", "Check the Inkling 2 logits dump format and chunking").dependOn(&ctx.addRunArtifact(tests).step);
     }
 
     if (ctx.backend.enable_metal) {

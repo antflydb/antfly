@@ -14,5 +14,8 @@
 // limitations under the License.
 
 test "GLiNER2 cleanup bundle declarations compile" {
+    try built_architectures.skipUnless(.gliner);
     _ = @import("inference_internal").finetune.gliner2;
 }
+
+const built_architectures = @import("inference_internal").architectures.built;

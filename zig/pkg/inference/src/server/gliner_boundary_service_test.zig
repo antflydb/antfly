@@ -214,6 +214,7 @@ pub fn useNativeBackend(node: *Node) void {
 }
 
 test "gliner boundary v2 lightweight model preflight avoids vocabulary and recovers model budget denial" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -282,6 +283,7 @@ test "gliner boundary v2 lightweight model preflight avoids vocabulary and recov
 }
 
 test "gliner boundary v2 pinned small HTTP handler qualification and atomic recovery" {
+    try built_architectures.skipUnless(.gliner);
     const requested_directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -410,6 +412,7 @@ test "gliner boundary v2 pinned small HTTP handler qualification and atomic reco
 // (Node.boundaryUpgradeRequestJsonIfNeeded) instead of routing it into the
 // pre-boundary legacy dispatcher, which cannot run this architecture.
 test "gliner boundary v2 upgrades a plain extraction request without schema_version for the pinned base checkpoint" {
+    try built_architectures.skipUnless(.gliner);
     const requested_directory = platform.env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -468,6 +471,7 @@ test "gliner boundary v2 upgrades a plain extraction request without schema_vers
 // ANTFLY_GLINER25_BASE_MODEL_DIR override above), matching how an operator
 // would actually have it pulled.
 test "gliner boundary provider extractDirect upgrades a plain request for the qualified base checkpoint" {
+    try built_architectures.skipUnless(.gliner);
     const home = platform.env.getenv("HOME") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const directory = try std.fs.path.join(a, &.{ home, ".antfly", "inference", "models", "fastino", "gliner2.5-base-v1" });
@@ -521,6 +525,7 @@ test "gliner boundary provider extractDirect upgrades a plain request for the qu
 // only that every section is served successfully, so this stays a stable
 // regression guard while GLINER25.md records the actual measured numbers.
 test "gliner boundary provider extractDirect throughput on a real corpus matches a live HTTP baseline" {
+    try built_architectures.skipUnless(.gliner);
     // Unchanged from before this section: no explicit backend override, so
     // this keeps measuring whatever Node's default backend selection is
     // (the same thing GLINER25.md's throughput section has always measured).
@@ -534,16 +539,20 @@ test "gliner boundary provider extractDirect throughput on a real corpus matches
 // above, these assert nothing about a live HTTP baseline, only that every
 // section is served on the requested precision/backend.
 test "gliner boundary provider extractDirect throughput on a real corpus fp32 native" {
+    try built_architectures.skipUnless(.gliner);
     try throughputCorpusShape(.native, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary provider extractDirect throughput on a real corpus fp32 Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try throughputCorpusShape(.metal, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary provider extractDirect throughput on a real corpus fp16 encoder native" {
+    try built_architectures.skipUnless(.gliner);
     try throughputCorpusShape(.native, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
 test "gliner boundary provider extractDirect throughput on a real corpus fp16 encoder Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try throughputCorpusShape(.metal, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
@@ -688,9 +697,11 @@ fn resolveModelDirectoryFromEnv(a: Allocator, environment: [:0]const u8) !?Resol
 // zig/GRAPH.md-documented extraction_relation source parser consumes exactly
 // this shape, via examples/antfly-docs-knowledge-base's knowledgeGraphIndexJSON).
 test "gliner boundary long executor HTTP canonical schema_version 2 shape for a real multi-window document with relations native" {
+    try built_architectures.skipUnless(.gliner);
     try longExecutorHttpCanonicalShape(false, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary long executor HTTP canonical schema_version 2 shape for a real multi-window document with relations Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try longExecutorHttpCanonicalShape(true, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
@@ -699,9 +710,11 @@ test "gliner boundary long executor HTTP canonical schema_version 2 shape for a 
 // qualification section for why this document/schema shape is the reviewed
 // evidence for that row too.
 test "gliner boundary long executor HTTP canonical schema_version 2 shape for a real multi-window document with relations fp16 encoder native" {
+    try built_architectures.skipUnless(.gliner);
     try longExecutorHttpCanonicalShape(false, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
 test "gliner boundary long executor HTTP canonical schema_version 2 shape for a real multi-window document with relations fp16 encoder Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try longExecutorHttpCanonicalShape(true, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
@@ -813,16 +826,20 @@ fn longExecutorHttpCanonicalShape(metal: bool, environment: [:0]const u8) !void 
 // checkpoint, so this can assert the canonical shape strictly rather than
 // only when a relation happens to be present.
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 relations shape for a windowed request native" {
+    try built_architectures.skipUnless(.gliner);
     try longExecutorProviderCanonicalShape(false, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 relations shape for a windowed request Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try longExecutorProviderCanonicalShape(true, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 relations shape for a windowed request fp16 encoder native" {
+    try built_architectures.skipUnless(.gliner);
     try longExecutorProviderCanonicalShape(false, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 relations shape for a windowed request fp16 encoder Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try longExecutorProviderCanonicalShape(true, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
@@ -914,9 +931,11 @@ fn longExecutorProviderCanonicalShape(metal: bool, environment: [:0]const u8) !v
 // entry (Node.extractDirect, as examples/antfly-docs-knowledge-base's embedded worker calls
 // it) -- rather than only the ~37KB section the tests above already cover.
 test "gliner boundary long executor HTTP canonical schema_version 2 shape for the corpus-maximum real section" {
+    try built_architectures.skipUnless(.gliner);
     try corpusMaximumHttpCanonicalShape("ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary long executor HTTP canonical schema_version 2 shape for the corpus-maximum real section fp16 encoder" {
+    try built_architectures.skipUnless(.gliner);
     try corpusMaximumHttpCanonicalShape("ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
 fn corpusMaximumHttpCanonicalShape(environment: [:0]const u8) !void {
@@ -998,9 +1017,11 @@ fn corpusMaximumHttpCanonicalShape(environment: [:0]const u8) !void {
 }
 
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 shape for the corpus-maximum real section" {
+    try built_architectures.skipUnless(.gliner);
     try corpusMaximumProviderCanonicalShape("ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 shape for the corpus-maximum real section fp16 encoder" {
+    try built_architectures.skipUnless(.gliner);
     try corpusMaximumProviderCanonicalShape("ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
 fn corpusMaximumProviderCanonicalShape(environment: [:0]const u8) !void {
@@ -1064,16 +1085,20 @@ fn corpusMaximumProviderCanonicalShape(environment: [:0]const u8) !void {
 // both backends and requires a canonical, finite response that agrees across
 // them: a one-word document has no relations and at most one entity.
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 shape for the corpus-minimum real section native" {
+    try built_architectures.skipUnless(.gliner);
     try corpusMinimumProviderShape(false, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 shape for the corpus-minimum real section Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try corpusMinimumProviderShape(true, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 shape for the corpus-minimum real section fp16 encoder native" {
+    try built_architectures.skipUnless(.gliner);
     try corpusMinimumProviderShape(false, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
 test "gliner boundary long executor provider extractDirect canonical schema_version 2 shape for the corpus-minimum real section fp16 encoder Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try corpusMinimumProviderShape(true, "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR");
 }
@@ -1283,9 +1308,11 @@ fn compareLongDocumentPrecisionOutputs(
 }
 
 test "gliner boundary long executor fp32 vs fp16 encoder parity on real long documents native" {
+    try built_architectures.skipUnless(.gliner);
     try longDocumentPrecisionParity(false);
 }
 test "gliner boundary long executor fp32 vs fp16 encoder parity on real long documents Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try longDocumentPrecisionParity(true);
 }
@@ -1441,3 +1468,22 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     };
     return &result;
 }
+
+/// FP32 parity against the pinned captures: CUDA sessions opened while this
+/// is held take neither the F16 tensor-core boundary attention nor the TF32
+/// projections that F32 boundary models default to (each moves confidences by
+/// up to about 1e-3, beyond the captures' 5e-4 tolerance).
+pub const ExactF32Cuda = struct {
+    const weights = @import("../models/cuda_weights.zig");
+
+    pub fn enter() !ExactF32Cuda {
+        weights.test_exact_f32_gliner_boundary = true;
+        return .{};
+    }
+
+    pub fn exit(_: ExactF32Cuda) void {
+        weights.test_exact_f32_gliner_boundary = false;
+    }
+};
+
+const built_architectures = @import("../architectures/built.zig");

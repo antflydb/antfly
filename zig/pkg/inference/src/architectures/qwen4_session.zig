@@ -15,8 +15,12 @@
 
 //! Resident CUDA text generation for the qualified Qwen4-35B-A3B checkpoints.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const Manifest = @import("../models/manifest.zig").ModelManifest;
+const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
+const DeviceBuffer = @import("../ops/cuda/buffer.zig").DeviceBuffer;
+const clock = @import("antfly_platform").time;
 const generation = @import("../pipelines/generation.zig");
 const Utf8Text = @import("../pipelines/utf8_text.zig").Utf8Text;
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
@@ -27,6 +31,8 @@ const core = @import("qwen4_graph.zig");
 const Decode = core.Graph(Device);
 const sync = @import("antfly_platform").sync;
 const PrefillQueue = @import("../runtime/embedding_scheduler.zig").Scheduler;
+const plan_mod = @import("../plan/root.zig");
+const resident_plan = @import("resident_plan.zig");
 pub const max_active_requests = core.execution_streams;
 
 pub const Effort = enum {
@@ -56,6 +62,10 @@ pub const Runtime = struct {
     batch_execution: std.Io.Mutex,
     pending_decode: ?*DecodeStep,
     next_request_id: std.atomic.Value(u64),
+    /// Single-token steps through the plan executor
+    /// (`ANTFLY_QWEN4_PLANNED_DECODE=1`; about 1% behind the request's own
+    /// graph on a GB10); null runs the request's own graph.
+    planned: ?*resident_plan.Planner = null,
     long_prefills: PrefillQueue,
     long_prefill_gate: std.atomic.Mutex,
     model: core.Model,
@@ -69,18 +79,95 @@ pub const Runtime = struct {
         id: u64,
         slot: u3,
         single: ?*anyopaque = null,
+        verify_graphs: [core.execution_streams - 1]?*anyopaque = @splat(null),
         batch: ?*anyopaque = null,
         members: [max_active_requests]u64 = @splat(0),
 
+        /// The plan executor's handle on this request's step.
+        planned: ?*resident_plan.Planner = null,
+        step: ?resident_plan.Step = null,
+
         fn deinit(self: *RequestGraphs) void {
+            for (self.verify_graphs) |exec| self.graph.gpu.ctx.destroyGraphExec(exec);
             self.graph.gpu.ctx.destroyGraphExec(self.single);
             self.graph.gpu.ctx.destroyGraphExec(self.batch);
+            if (self.planned) |planned| if (self.step) |step| planned.unregister(step);
         }
         fn singleToken(self: *RequestGraphs, prediction: u64) !i32 {
+            if (self.planned) |planned| if (self.plannable()) return self.plannedToken(planned, prediction);
             if (self.single == null) self.single = try self.graph.capture(1);
             return self.graph.gpu.token(self.single, prediction);
         }
+
+        fn verify(self: *RequestGraphs, lookup: *Lookup, proposed: []const u32, base: usize, checkpoint: DeviceBuffer) !void {
+            const graph = self.graph;
+            const gpu = graph.gpu;
+            const rows = proposed.len + 1;
+            if (rows > core.execution_streams or base + rows > graph.capacity or graph.external_kv == 0)
+                return error.InvalidSpeculativeState;
+            const exec = &self.verify_graphs[rows - 2];
+            if (exec.* == null) exec.* = try graph.captureVerification(@intCast(rows));
+            const state: DeviceBuffer = .{ .ptr = graph.states, .len = Decode.stateBytes(0), .borrowed = true };
+            const first = (base + 1) * 4;
+            try gpu.upload(graph.tokens + first, std.mem.sliceAsBytes(proposed));
+            try checkpoint.copyFromDevice(&gpu.ctx, state, state.len);
+            try gpu.ctx.launchGraph(exec.*);
+            var choices: [core.execution_streams]u32 = undefined;
+            const predictions: DeviceBuffer = .{ .ptr = graph.predictions + first, .len = rows * 4, .borrowed = true };
+            errdefer gpu.drainOrRestart();
+            try predictions.copyIndexMetadataToHost(&gpu.ctx, std.mem.sliceAsBytes(choices[0..rows]));
+            try gpu.sync();
+            const count = verifiedRows(proposed, choices[0..rows]);
+            if (count < rows) {
+                // KV is append-only. Restore just the recurrent matrices,
+                // convolution rings and cursor, then replay accepted inputs.
+                // Stale KV beyond the cursor is overwritten before any read.
+                try state.copyFromDevice(&gpu.ctx, checkpoint, state.len);
+                const position: u32 = @intCast(base);
+                try gpu.upload(graph.pos, std.mem.asBytes(&position));
+                if (self.single == null) self.single = try graph.capture(1);
+                for (0..count) |_| try gpu.ctx.launchGraph(self.single);
+                try predictions.copyIndexMetadataToHost(&gpu.ctx, std.mem.sliceAsBytes(choices[0..count]));
+                try gpu.sync();
+            }
+            try lookup.verified(proposed, choices[0..count]);
+        }
+
+        /// GGUF weights on the F16 cache, without cache matching: the
+        /// kernels a step launches are the same every time.
+        fn plannable(self: *const RequestGraphs) bool {
+            return self.graph.model.* != .modelopt and !self.graph.fp8 and !self.graph.shared_kv and self.graph.history_hooks == null;
+        }
+
+        /// One token as a planned forward on the plan backend's stream: the
+        /// request's stages (`Decode.stage`) through `residentStage`. They
+        /// read the position and the last token from device state, so the
+        /// plan relaunches the step as one graph from its third token on.
+        fn plannedToken(self: *RequestGraphs, planned: *resident_plan.Planner, prediction: u64) !i32 {
+            planned.lock();
+            defer planned.unlock();
+            const device = self.graph.gpu;
+            // The plan's frames record the backend's stream.
+            const own = device.ctx.stream;
+            device.ctx.stream = planned.stream();
+            defer device.ctx.stream = own;
+            const registered = self.step orelse made: {
+                self.step = try planned.register(self.graph, runStage, self.graph.states);
+                break :made self.step.?;
+            };
+            try planned.run(registered, Decode.stages, plan_mod.key("qwen4-step", &.{@intCast(registered.id)}));
+            return device.awaitToken(prediction);
+        }
+
+        fn runStage(context: *anyopaque, stage: u32) anyerror!void {
+            const graph: *Decode = @ptrCast(@alignCast(context));
+            try graph.stage(stage);
+        }
     };
+
+    fn plannedDecodeRequested() bool {
+        return @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_PLANNED_DECODE");
+    }
 
     const DecodeStep = struct {
         request: *RequestGraphs,
@@ -123,6 +210,12 @@ pub const Runtime = struct {
                 device.dense_staging = try device.allocateWithPurpose(core.nvfp4.dense_staging_bytes, .command_workspace);
             }
         }
+        self.planned = null;
+        if (plannedDecodeRequested() and manifest.usesGgufWeights()) self.planned = resident_plan.Planner.create(allocator, null) catch |err| blk: {
+            std.log.warn("Qwen4 planned decode unavailable: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        errdefer if (self.planned) |planned| planned.destroy(allocator);
         self.resident_bytes = 0;
         for (&self.devices) |*device| self.resident_bytes += device.ctx.device_allocations.snapshot().physical_live;
         std.log.info("loaded Qwen4 native CUDA graph on SM121 with {d} resident bytes and up to {d} FP8 context positions", .{ self.resident_bytes, core.fp8_max_ctx });
@@ -239,6 +332,7 @@ pub const Runtime = struct {
 
     fn close(ptr: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
+        if (self.planned) |planned| planned.destroy(self.allocator);
         for (&self.devices) |*device| device.deinit();
         self.arena.deinit();
         self.allocator.destroy(self);
@@ -247,13 +341,13 @@ pub const Runtime = struct {
 
 // Encode ordinary text separately from the release's control tokens. Reject
 // reserved IDs produced by tokenizers that recognize special strings in data.
-fn appendTextIds(allocator: std.mem.Allocator, tokenizer: Tokenizer, ids: *std.ArrayList(i32), text: []const u8) !void {
+pub fn appendTextIds(allocator: std.mem.Allocator, tokenizer: Tokenizer, ids: *std.ArrayList(i32), text: []const u8) !void {
     const start = ids.items.len;
     try tokenizer.encodeInto(allocator, text, ids);
     for (ids.items[start..]) |id| if (id < 0 or id >= core.end_of_text) return error.UnsupportedQwen4Request;
 }
 
-fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const generation.Message, effort: Effort, context_limit: usize) ![]i32 {
+pub fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const generation.Message, effort: Effort, context_limit: usize) ![]i32 {
     if (messages.len == 0) return error.UnsupportedQwen4Request;
     var ids: std.ArrayList(i32) = .empty;
     errdefer ids.deinit(allocator);
@@ -298,6 +392,19 @@ fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const 
     try ids.append(allocator, core.think_start);
     if (effort == .off) try ids.append(allocator, core.think_end);
     return ids.toOwnedSlice(allocator);
+}
+
+fn verifiedRows(proposed: []const u32, choices: []const u32) usize {
+    for (proposed, 0..) |id, i| if (id != choices[i]) return i + 1;
+    return proposed.len + 1;
+}
+
+test "Qwen4 prompt lookup replay consumes the anchor and matching inputs only" {
+    try built_architectures.skipUnless(.qwen4);
+    const proposal = [_]u32{ 3, 4, 5 };
+    try std.testing.expectEqual(1, verifiedRows(&proposal, &.{ 0, 4, 5, 6 }));
+    try std.testing.expectEqual(2, verifiedRows(&proposal, &.{ 3, 0, 5, 6 }));
+    try std.testing.expectEqual(4, verifiedRows(&proposal, &.{ 3, 4, 5, 6 }));
 }
 
 pub const Pipeline = struct {
@@ -352,12 +459,12 @@ pub const Pipeline = struct {
         if (self.continue_fn) |keep| if (!keep(self.continue_ctx.?)) return error.Cancelled;
     }
 
-    pub fn generate(self: *Pipeline, _: []const generation.Message, _: generation.GenerationConfig) !generation.GenerationResult {
-        return self.decode(null, null);
+    pub fn generate(self: *Pipeline, _: []const generation.Message, config: generation.GenerationConfig) !generation.GenerationResult {
+        return self.decode(config, null, null);
     }
 
-    pub fn generateStreaming(self: *Pipeline, _: []const generation.Message, _: generation.GenerationConfig, ctx: *anyopaque, callback: generation.TokenCallback) !generation.GenerationResult {
-        return self.decode(ctx, callback);
+    pub fn generateStreaming(self: *Pipeline, _: []const generation.Message, config: generation.GenerationConfig, ctx: *anyopaque, callback: generation.TokenCallback) !generation.GenerationResult {
+        return self.decode(config, ctx, callback);
     }
 
     fn afterRotary(raw: *anyopaque, slot: u32, query: u64, k: u64, v: u64, pos: u64, rows: u32) !?core.AttentionHistory {
@@ -375,7 +482,7 @@ pub const Pipeline = struct {
         return null;
     }
 
-    fn decode(self: *Pipeline, ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
+    fn decode(self: *Pipeline, config: generation.GenerationConfig, ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
         try self.check();
         const stream_slot = try self.resident.acquireDevice();
         defer _ = self.resident.available.fetchOr(@as(u8, 1) << stream_slot, .release);
@@ -385,7 +492,18 @@ pub const Pipeline = struct {
         const output_limit = layout.capacity - self.ids.len + 1;
         const plan = self.match_plan;
         const session = self.session.withAdmissionControl(self.control);
-        const metadata = (layout.capacity + 1) * 4;
+        const started = clock.monotonicNs();
+        var lookup = try Lookup.init(config, core.execution_streams - 1, if (plan != null)
+            "attention_matching"
+        else if (layout.fp8)
+            "fp8_cache"
+        else if (!Decode.canBatch(layout))
+            "short_prompt"
+        else
+            null);
+        defer lookup.deinit(self.allocator);
+        const metadata = (layout.capacity + 1) * 4 + lookup.hostBytes(layout.capacity + 1);
+        const checkpoint_bytes = if (lookup.enabled()) Decode.stateBytes(0) else 0;
         const separate_scratch = layout.fp8 and self.resident.model == .modelopt and self.ids.len > layout.rows;
         // Queue before reserving prefill memory. Keep the FIFO turn through
         // scratch release so the next request sees the returned capacity.
@@ -407,14 +525,19 @@ pub const Pipeline = struct {
                     }
                 }
             }
-            break :admit try session.admitRetainedStateWithWorkspace(metadata, layout.state, layout.total() - layout.state + if (plan) |p| p.extraBytes() else 0);
+            break :admit try session.admitRetainedStateWithWorkspace(metadata, layout.state, layout.total() - layout.state + checkpoint_bytes + if (plan) |p| p.extraBytes() else 0);
         };
         defer permit.deinit();
+        try lookup.start(self.allocator, self.ids, output_limit);
         var cache: ?matching.Cache = if (plan) |p| try matching.Cache.init(&gpu.ctx, p) else null;
         defer if (cache) |*owner| owner.deinit();
         var bank: u64 = 0;
         if (layout.fp8) {
             bank = try gpu.allocateWithPurpose(10 * core.fp8LayerBytes(layout.capacity), .kv_state);
+            layout.state = Decode.stateBytes(0);
+        } else if (lookup.enabled()) {
+            // Keep the existing KV allocation outside the rollback image.
+            bank = try gpu.allocateWithPurpose(layout.state - Decode.stateBytes(0), .kv_state);
             layout.state = Decode.stateBytes(0);
         } else if (plan) |p| {
             bank = try gpu.allocateWithPurpose(p.exactBytes(), .kv_state);
@@ -422,7 +545,8 @@ pub const Pipeline = struct {
         }
         defer if (bank != 0) gpu.free(bank);
         const inline_scratch = if (separate_scratch) 0 else layout.scratch;
-        const slab = try gpu.allocateWithPurpose(layout.total() - layout.scratch + inline_scratch, .command_workspace);
+        const slab = try gpu.allocateWithPurpose(layout.total() - layout.scratch + inline_scratch + checkpoint_bytes, .command_workspace);
+        const checkpoint: DeviceBuffer = .{ .ptr = slab + layout.total(), .len = checkpoint_bytes, .borrowed = true };
         defer gpu.free(slab);
         var scratch = if (separate_scratch) try gpu.allocateWithPurpose(layout.scratch, .command_workspace) else slab;
         defer if (separate_scratch and scratch != 0) gpu.free(scratch);
@@ -463,7 +587,11 @@ pub const Pipeline = struct {
                 graph.prefill_continues = false;
                 remaining -= prefix;
             }
-            if (self.resident.model == .modelopt and self.ids.len < core.nvfp4_group_min_rows) {
+            // ANTFLY_QWEN4_DUMP=1 prints stage statistics, which needs the
+            // prefill to run rather than be captured.
+            if ((self.resident.model == .modelopt and self.ids.len < core.nvfp4_group_min_rows) or
+                @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_DUMP"))
+            {
                 // This short, request-specific graph would execute only once.
                 try graph.forward(remaining);
                 break :blk try gpu.awaitToken(graph.predictions + self.ids.len * 4);
@@ -509,8 +637,9 @@ pub const Pipeline = struct {
             } else graph.history_hooks = null;
             if (permit.lease) |*lease| try owner.plan.retainDecodeLease(lease, owner);
         }
-        var graphs: Runtime.RequestGraphs = .{ .graph = &graph, .slot = stream_slot, .id = self.resident.next_request_id.fetchAdd(1, .monotonic) };
+        var graphs: Runtime.RequestGraphs = .{ .graph = &graph, .slot = stream_slot, .id = self.resident.next_request_id.fetchAdd(1, .monotonic), .planned = self.resident.planned };
         defer graphs.deinit();
+        const decoded_at = clock.monotonicNs();
         var in_thought = self.effort != .off;
         var thought: Utf8Text = .{};
         defer thought.bytes.deinit(self.allocator);
@@ -521,7 +650,14 @@ pub const Pipeline = struct {
         var reason: []const u8 = "length";
         for (0..output_limit) |index| {
             try self.check();
-            const id = if (index == 0) first else blk: {
+            const id: i32 = if (index == 0) first else blk: {
+                if (lookup.pending()) |id| break :blk @intCast(id);
+                if (lookup.propose(output_limit - index)) |proposal| {
+                    try graphs.verify(&lookup, proposal, self.ids.len + index - 1, checkpoint);
+                    break :blk @intCast(lookup.pending().?);
+                }
+                const before = lookup.ordinaryStart(index);
+                defer lookup.ordinaryEnd(before);
                 const prediction = graph.predictions + (self.ids.len + index) * 4;
                 if (!graph.shared_kv and Decode.canBatch(layout) and self.control.io != null and @popCount(self.resident.available.load(.acquire)) < max_active_requests - 1)
                     break :blk try self.resident.nextToken(&graphs, prediction, self.control.io.?);
@@ -534,6 +670,7 @@ pub const Pipeline = struct {
                 break;
             }
             try ids.append(self.allocator, id);
+            lookup.commit(@intCast(id));
             if (id == core.think_end or id == core.think_start) {
                 in_thought = id == core.think_start;
                 thought.pending_len = 0;
@@ -549,7 +686,10 @@ pub const Pipeline = struct {
             for (piece) |b| try channel.appendByte(self.allocator, b);
             if (emit_fn) |emit| if (channel.bytes.items.len > prior and !emit(emit_ctx.?, channel.bytes.items[prior..])) return error.Cancelled;
         }
-        return finishResult(self.allocator, &output.bytes, &thought.bytes, &ids, self.ids.len, reason);
+        var result = try finishResult(self.allocator, &output.bytes, &thought.bytes, &ids, self.ids.len, reason);
+        result.speculative = lookup.stats;
+        result.timing_ms = .{ .prefill = (decoded_at -| started) / std.time.ns_per_ms, .decode = (clock.monotonicNs() -| decoded_at) / std.time.ns_per_ms };
+        return result;
     }
 };
 
@@ -568,6 +708,7 @@ fn finishResult(allocator: std.mem.Allocator, output: *std.ArrayList(u8), though
 }
 
 test "Qwen4 result releases each transferred buffer on allocation failure" {
+    try built_architectures.skipUnless(.qwen4);
     const Case = struct {
         fn check(a: std.mem.Allocator) !void {
             var output: std.ArrayList(u8) = .empty;
@@ -588,5 +729,7 @@ test "Qwen4 result releases each transferred buffer on allocation failure" {
     };
     // Force the toOwnedSlice calls to allocate after shrinking is declined.
     var no_remap = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(no_remap.allocator(), Case.check, .{});
+    try platform.allocator.checkAllAllocationFailures(no_remap.allocator(), Case.check, .{});
 }
+
+const built_architectures = @import("built.zig");

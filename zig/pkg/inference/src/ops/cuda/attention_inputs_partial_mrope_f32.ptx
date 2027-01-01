@@ -10,13 +10,13 @@
 .target sm_75
 .address_size 64
 
-	// .globl	lighton_qk_norm_partial_mrope_gate
-// _ZZ34lighton_qk_norm_partial_mrope_gateE7partial has been demoted
-// _ZZ34lighton_qk_norm_partial_mrope_gateE10normalized has been demoted
+	// .globl	antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256
+// _ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E7partial has been demoted
+// _ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E10normalized has been demoted
 .global .align 4 .b8 __cudart_i2opi_f[24] = {65, 144, 67, 60, 153, 149, 98, 219, 192, 221, 52, 245, 209, 87, 39, 252, 41, 21, 68, 78, 110, 131, 249, 162};
 
-.visible .entry lighton_qk_norm_partial_mrope_gate(
-	.param .align 8 .b8 lighton_qk_norm_partial_mrope_gate_param_0[104]
+.visible .entry antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256(
+	.param .align 8 .b8 antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256_param_0[104]
 )
 {
 	.local .align 4 .b8 	__local_depot0[28];
@@ -28,19 +28,19 @@
 	.reg .f64 	%fd<5>;
 	.reg .b64 	%rd<84>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ34lighton_qk_norm_partial_mrope_gateE7partial[1024];
+	.shared .align 4 .b8 _ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E7partial[1024];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ34lighton_qk_norm_partial_mrope_gateE10normalized[1024];
+	.shared .align 4 .b8 _ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E10normalized[1024];
 
 	mov.u64 	%SPL, __local_depot0;
-	mov.b64 	%rd24, lighton_qk_norm_partial_mrope_gate_param_0;
+	mov.b64 	%rd24, antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256_param_0;
 	add.u64 	%rd2, %SPL, 0;
 	mov.u32 	%r1, %tid.x;
 	add.s64 	%rd3, %rd24, 64;
-	ld.param.v2.u32 	{%r52, %r53}, [lighton_qk_norm_partial_mrope_gate_param_0+64];
+	ld.param.v2.u32 	{%r52, %r53}, [antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256_param_0+64];
 	mov.u32 	%r2, %ctaid.y;
 	setp.ge.u32 	%p1, %r2, %r52;
-	ld.param.v2.u32 	{%r56, %r57}, [lighton_qk_norm_partial_mrope_gate_param_0+72];
+	ld.param.v2.u32 	{%r56, %r57}, [antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256_param_0+72];
 	add.s32 	%r59, %r56, %r53;
 	mov.u32 	%r4, %ctaid.x;
 	setp.ge.u32 	%p2, %r4, %r59;
@@ -50,9 +50,9 @@
 	mov.u32 	%r60, %ntid.x;
 	setp.ne.s32 	%p6, %r60, 256;
 	or.pred  	%p7, %p6, %p5;
-	ld.param.u32 	%r61, [lighton_qk_norm_partial_mrope_gate_param_0+80];
+	ld.param.u32 	%r61, [antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256_param_0+80];
 	add.s32 	%r62, %r61, -1;
-	ld.param.u32 	%r63, [lighton_qk_norm_partial_mrope_gate_param_0+76];
+	ld.param.u32 	%r63, [antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256_param_0+76];
 	setp.ge.u32 	%p8, %r62, %r63;
 	or.pred  	%p9, %p8, %p7;
 	and.b32  	%r64, %r61, 1;
@@ -95,7 +95,7 @@ $L__BB0_4:
 	ld.global.f32 	%f1, [%rd76];
 	mul.rn.f32 	%f41, %f1, %f1;
 	shl.b32 	%r73, %r1, 2;
-	mov.u32 	%r74, _ZZ34lighton_qk_norm_partial_mrope_gateE7partial;
+	mov.u32 	%r74, _ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E7partial;
 	add.s32 	%r8, %r74, %r73;
 	st.shared.f32 	[%r8], %f41;
 	bar.sync 	0;
@@ -172,7 +172,7 @@ $L__BB0_18:
 	setp.ne.s32 	%p20, %r1, 0;
 	@%p20 bra 	$L__BB0_20;
 
-	ld.shared.f32 	%f63, [_ZZ34lighton_qk_norm_partial_mrope_gateE7partial+4];
+	ld.shared.f32 	%f63, [_ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E7partial+4];
 	ld.shared.f32 	%f64, [%r8];
 	add.rn.f32 	%f65, %f63, %f64;
 	st.shared.f32 	[%r8], %f65;
@@ -181,7 +181,7 @@ $L__BB0_20:
 	bar.sync 	0;
 	ld.param.u32 	%r75, [%rd3+12];
 	cvt.rn.f32.u32 	%f66, %r75;
-	ld.shared.f32 	%f67, [_ZZ34lighton_qk_norm_partial_mrope_gateE7partial];
+	ld.shared.f32 	%f67, [_ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E7partial];
 	div.rn.f32 	%f68, %f67, %f66;
 	ld.param.f32 	%f69, [%rd3+28];
 	add.rn.f32 	%f70, %f69, %f68;
@@ -192,7 +192,7 @@ $L__BB0_20:
 	add.s64 	%rd34, %rd32, %rd33;
 	ld.global.f32 	%f73, [%rd34];
 	mul.rn.f32 	%f223, %f72, %f73;
-	mov.u32 	%r77, _ZZ34lighton_qk_norm_partial_mrope_gateE10normalized;
+	mov.u32 	%r77, _ZZ54antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256E10normalized;
 	add.s32 	%r78, %r77, %r73;
 	st.shared.f32 	[%r78], %f223;
 	bar.sync 	0;

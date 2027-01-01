@@ -136,7 +136,6 @@ def run_case(args, label, model, case, image, round_index, output_dir):
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("ANTFLY_METAL_DISABLE_LIGHTONOCR3") or key in (
-            "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
             "ANTFLY_INFERENCE_FLORENCE_DISABLE_KV_CACHE",
             "ANTFLY_SERVER_GENERATE_TIMING",
         ):

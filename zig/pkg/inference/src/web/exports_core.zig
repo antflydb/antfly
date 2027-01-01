@@ -180,7 +180,14 @@ export fn load_projector_gguf(
 export fn projector_kind(projector_handle: u32) u32 {
     diagnostics.clear();
     const projector = ctx.runtime.getProjector(projector_handle) catch |err| return fail(u32, err);
-    return @backingInt(projector.kind) + 1;
+    // The browser runtime's projector kind numbers (`_projectorKindFromRaw`
+    // in inference-web.js and the worker's load-projector reply).
+    return switch (projector.kind) {
+        .clip_gemma4_image => 2,
+        .clip_gemma4_audio => 3,
+        .clip_gemma4_image_audio => 4,
+        else => 0,
+    };
 }
 
 export fn unload_projector(projector_handle: u32) void {

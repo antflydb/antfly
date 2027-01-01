@@ -30,6 +30,21 @@ Primitives:
 `gpu_model.zig` renders the model primitives and documents their GPU launch
 contract (binding order, params struct, grid, threads).
 
+## Memorilla on CUDA
+
+`families/dense_gqa_d128.zig` defines the SM 12.1 attention schedules and
+`families/lora_up_add_f32.zig` defines the encoder LoRA update. They share
+the existing Memorilla image and exported symbols for compatibility.
+The CUDA launcher uses the same tile sizes, rank bound and entry points as
+the generator. The span head uses the F32 schedule with all keys visible.
+Causal research prefill can also use BF16 tensor cores. Both schedules write
+zeros for queries that precede the first key, including fully masked tiles.
+
+From `zig/pkg/inference`, regenerate the CUDA source and embedded PTX with
+`zig build tile-kernel-codegen -- --write` followed by
+`python3 scripts/regen_cuda_standalone.py --family memorilla --write`.
+Omit the write flags to verify both outputs.
+
 ## Shared operation contracts
 
 CPU inference uses the shared ordered suppression, SiLU expression, RMS and

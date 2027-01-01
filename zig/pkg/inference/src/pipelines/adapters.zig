@@ -15,12 +15,10 @@
 
 pub const colqwen = @import("multimodal_reranker_colqwen_impl.zig");
 pub const qwen2vl = @import("multimodal_qwen_adapter.zig");
-pub const gemma_multimodal = @import("gemma3_multimodal.zig");
 pub const document_preprocessing_runtime = @import("document_preprocessing_runtime.zig");
 
 test {
     _ = colqwen;
     _ = qwen2vl;
-    _ = gemma_multimodal;
     _ = @import("document_preprocessing_runtime.zig");
 }

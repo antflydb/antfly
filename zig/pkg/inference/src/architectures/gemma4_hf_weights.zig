@@ -101,6 +101,7 @@ pub fn resolve(buffer: []u8, name: []const u8) ![]const u8 {
 }
 
 test "HF projector mapping preserves clipped linear bounds and layer IDs" {
+    try built_architectures.skipUnless(.gpt);
     var buffer: [256]u8 = undefined;
     try std.testing.expectEqualStrings("audio_tower.layers.11.feed_forward2.ffw_layer_1.input_min", try resolve(&buffer, "a.blk.11.ffn_up_1.input_min"));
     try std.testing.expectEqualStrings("vision_tower.encoder.layers.15.self_attn.q_proj.linear.weight", try resolve(&buffer, "v.blk.15.attn_q.weight"));
@@ -108,6 +109,7 @@ test "HF projector mapping preserves clipped linear bounds and layer IDs" {
 }
 
 test "HF projector mapping matches official embeddinggemma2 checkpoint roots" {
+    try built_architectures.skipUnless(.gpt);
     const cases = [_]struct { canonical: []const u8, official: []const u8 }{
         .{ .canonical = "v.patch_embd.weight", .official = "vision_tower.patch_embedder.input_proj.weight" },
         .{ .canonical = "v.position_embd.weight", .official = "vision_tower.patch_embedder.position_embedding_table" },
@@ -136,3 +138,5 @@ test "HF projector mapping matches official embeddinggemma2 checkpoint roots" {
     try std.testing.expectError(error.TensorNotFound, resolve(&buffer, "a.conv1d.2.weight"));
     try std.testing.expectError(error.TensorNotFound, resolve(&buffer, "a.blk.0.per_dim_scale.weight.input_min"));
 }
+
+const built_architectures = @import("built.zig");

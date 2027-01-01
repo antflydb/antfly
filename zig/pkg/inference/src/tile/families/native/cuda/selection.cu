@@ -38,163 +38,6 @@ extern "C" __global__ void antfly_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_M
     {{selection_score_sum}}
     if (tid == 0u) dst[row] = partial[0];
 }
-// native-program:entry antfly_gemma4_mtp_masked_select_f32
-extern "C" __global__ void antfly_gemma4_mtp_masked_select_f32(ANTFLY_CUDA_GEMMA4_MTP_MASKED_SELECT_F32_PARAMS) {
-    antfly_mtp_masked_select_impl(dst, assistant_hidden, antfly_mtp_logits_score{logits}, centroid_weight, token_ordering, hidden_size, vocab_size, num_centroids, top_k, use_inverse_ordering, centroid_weight_dtype);
-}
-// native-program:entry antfly_gemma4_mtp_centroid_scores_hidden_f32
-extern "C" __global__ void antfly_gemma4_mtp_centroid_scores_hidden_f32(
-    float* centroid_scores,
-    const float* assistant_hidden,
-    const void* centroid_weight,
-    unsigned int hidden_size,
-    unsigned int num_centroids,
-    unsigned int centroid_weight_dtype
-) {
-    __shared__ float partial[256];
-    unsigned int centroid = blockIdx.x;
-    unsigned int tid = threadIdx.x;
-    if (centroid >= num_centroids || hidden_size == 0u) return;
-
-    unsigned int row_base = centroid * hidden_size;
-    float sum = 0.0f;
-    for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-        sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
-    }
-    partial[tid] = sum;
-    __syncthreads();
-    {{selection_score_sum}}
-    if (tid == 0u) centroid_scores[centroid] = partial[0];
-}
-// native-program:entry antfly_gemma4_mtp_centroid_topk_u32
-extern "C" __global__ void antfly_gemma4_mtp_centroid_topk_u32(
-    unsigned int* top_centroids,
-    const float* centroid_scores,
-    unsigned int num_centroids,
-    unsigned int top_k
-) {
-    __shared__ float top_scores[128];
-    __shared__ unsigned int top_ids[128];
-    if (threadIdx.x != 0u) return;
-    if (top_k > 128u) top_k = 128u;
-    if (top_k == 0u) return;
-    for (unsigned int i = 0u; i < top_k; ++i) {
-        top_scores[i] = -3.402823466e+38f;
-        top_ids[i] = 0u;
-    }
-    for (unsigned int centroid = 0u; centroid < num_centroids; ++centroid) {
-        float score = centroid_scores[centroid];
-        unsigned int insert_at = top_k;
-        for (unsigned int i = 0u; i < top_k; ++i) {
-            if (score > top_scores[i]) {
-                insert_at = i;
-                break;
-            }
-        }
-        if (insert_at == top_k) continue;
-        for (unsigned int i = top_k - 1u; i > insert_at; --i) {
-            top_scores[i] = top_scores[i - 1u];
-            top_ids[i] = top_ids[i - 1u];
-        }
-        top_scores[insert_at] = score;
-        top_ids[insert_at] = centroid;
-    }
-    for (unsigned int i = 0u; i < top_k; ++i) top_centroids[i] = top_ids[i];
-}
-// native-program:entry antfly_gemma4_mtp_restricted_lm_head_scores_f32
-extern "C" __global__ void antfly_gemma4_mtp_restricted_lm_head_scores_f32(
-    float* partial_values,
-    unsigned int* partial_tokens,
-    const float* assistant_hidden,
-    const void* lm_head_weight,
-    const float* token_ordering,
-    const unsigned int* top_centroids,
-    unsigned int hidden_size,
-    unsigned int vocab_size,
-    unsigned int num_centroids,
-    unsigned int top_k,
-    unsigned int lm_head_dtype
-) {
-    __shared__ float partial[256];
-    unsigned int candidate = blockIdx.x;
-    unsigned int tid = threadIdx.x;
-    unsigned int cluster_size = num_centroids == 0u ? 0u : vocab_size / num_centroids;
-    unsigned int candidate_count = top_k * cluster_size;
-    if (candidate >= candidate_count || cluster_size == 0u || hidden_size == 0u) return;
-
-    unsigned int top_slot = candidate / cluster_size;
-    unsigned int offset = candidate - top_slot * cluster_size;
-    unsigned int ordered_pos = top_centroids[top_slot] * cluster_size + offset;
-    float token_f = ordered_pos < vocab_size ? token_ordering[ordered_pos] : -1.0f;
-    unsigned int token = token_f >= 0.0f ? (unsigned int)token_f : 0u;
-    bool valid = token_f >= 0.0f && token < vocab_size;
-
-    float sum = valid ? 0.0f : -3.402823466e+38f;
-    if (valid) {
-        unsigned int row_base = token * hidden_size;
-        for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-            sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(lm_head_weight, row_base + i, lm_head_dtype);
-        }
-    }
-    partial[tid] = sum;
-    __syncthreads();
-    {{selection_score_sum}}
-    if (tid == 0u) {
-        partial_values[candidate] = partial[0];
-        partial_tokens[candidate] = token;
-    }
-}
-// native-program:entry antfly_gemma4_mtp_reduce_token_scores_f32
-extern "C" __global__ void antfly_gemma4_mtp_reduce_token_scores_f32(
-    unsigned int* dst,
-    const float* partial_values,
-    const unsigned int* partial_tokens,
-    unsigned int candidate_count
-) {
-    __shared__ float block_values[256];
-    __shared__ unsigned int block_indices[256];
-    unsigned int tid = threadIdx.x;
-    float best_score = -3.402823466e+38f;
-    unsigned int best_token = 0u;
-    for (unsigned int i = tid; i < candidate_count; i += blockDim.x) {
-        float score = partial_values[i];
-        unsigned int token = partial_tokens[i];
-        if (score > best_score || (score == best_score && token < best_token)) {
-            best_score = score;
-            best_token = token;
-        }
-    }
-    block_values[tid] = best_score;
-    block_indices[tid] = best_token;
-    __syncthreads();
-{{selection_index_maximum}}
-    if (tid == 0u) dst[0] = block_indices[0];
-}
-// native-program:entry antfly_gemma4_mtp_masked_argmax_f32
-extern "C" __global__ void antfly_gemma4_mtp_masked_argmax_f32(
-    unsigned int* dst,
-    const float* logits,
-    const float* centroid_logits,
-    const float* token_ordering,
-    unsigned int vocab_size,
-    unsigned int num_centroids,
-    unsigned int top_k,
-    unsigned int use_inverse_ordering
-) {
-
-    if (vocab_size == 0u || num_centroids == 0u || top_k == 0u) {
-        if (threadIdx.x == 0u) dst[0] = 0u;
-        return;
-    }
-    if (top_k > 128u) top_k = 128u;
-    unsigned int cluster_size = vocab_size / num_centroids;
-    if (cluster_size == 0u) {
-        if (threadIdx.x == 0u) dst[0] = 0u;
-        return;
-    }
-
-    antfly_mtp_rank_and_select(dst, antfly_mtp_logits_score{logits}, centroid_logits, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
-}
 // native-program:entry antfly_gemma4_mtp_verify_commit_u32
 extern "C" __global__ void antfly_gemma4_mtp_verify_commit_u32(
     unsigned int* result,
@@ -272,8 +115,11 @@ extern "C" __global__ void antfly_gemma4_mtp_verify_commit_u32(
     result[10] = bonus_token;
     result[11] = invalid_model_output;
 }
-// native-program:entry antfly_gemma4_a4b_topk_rows_f32
-extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
+// native-program:entry antfly_moe_topk_rows_f32
+// Top `top_k` experts of each logits row (up to 1024 experts, ties to the
+// lower id), weighted by the softmax over the selected logits and folded
+// with the optional per-expert scale.
+extern "C" __global__ void antfly_moe_topk_rows_f32(
     unsigned int* route_ids,
     float* route_weights,
     const float* logits,
@@ -285,24 +131,29 @@ extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
 ) {
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
-    if (row >= rows || num_experts == 0u || num_experts > 128u ||
+    if (row >= rows || num_experts == 0u || num_experts > 1024u ||
         top_k == 0u || top_k > 8u || top_k > num_experts || blockDim.x != 128u) return;
     __shared__ float values[128];
     __shared__ unsigned int ids[128];
     __shared__ unsigned int selected_ids[8];
     __shared__ float selected_logits[8];
-    const bool valid = tid < num_experts;
-    values[tid] = valid ? __fmul_rn(logits[(size_t)row * num_experts + tid], logit_scale) : -3.402823466e+38f;
-    ids[tid] = valid ? tid : 0xffffffffu;
-    __syncthreads();
 
     for (unsigned int slot = 0u; slot < top_k; ++slot) {
-        bool already_selected = false;
-        for (unsigned int prior = 0u; prior < slot; ++prior) already_selected |= selected_ids[prior] == tid;
-        float candidate = valid && !already_selected ?
-            __fmul_rn(logits[(size_t)row * num_experts + tid], logit_scale) : -3.402823466e+38f;
+        // Each thread's best unselected expert among tid, tid + 128, ...
+        float candidate = -3.402823466e+38f;
+        unsigned int candidate_id = 0xffffffffu;
+        for (unsigned int expert = tid; expert < num_experts; expert += 128u) {
+            bool already_selected = false;
+            for (unsigned int prior = 0u; prior < slot; ++prior) already_selected |= selected_ids[prior] == expert;
+            if (already_selected) continue;
+            const float value = __fmul_rn(logits[(size_t)row * num_experts + expert], logit_scale);
+            if (antfly_a4b_route_better(value, expert, candidate, candidate_id)) {
+                candidate = value;
+                candidate_id = expert;
+            }
+        }
         values[tid] = candidate;
-        ids[tid] = valid && !already_selected ? tid : 0xffffffffu;
+        ids[tid] = candidate_id;
         __syncthreads();
         for (unsigned int stride = 64u; stride != 0u; stride >>= 1u) {
             if (tid < stride && antfly_a4b_route_better(values[tid + stride], ids[tid + stride], values[tid], ids[tid])) {
@@ -392,64 +243,3 @@ extern "C" __global__ void antfly_top8_f32_warp_128(
     }
 }
 #endif
-// native-program:entry antfly_probability_top8_f32_128
-extern "C" __global__ void antfly_probability_top8_f32_128(
-    const float *probabilities, uint2 *routes) {
-    __shared__ float scores[128];
-    __shared__ unsigned ranked[8], gathered[8];
-    const unsigned id = threadIdx.x;
-    const float value = probabilities[blockIdx.x * 128u + id];
-    scores[id] = value;
-    const bool invalid = __syncthreads_or(!isfinite(value) || value < 0.f);
-    if (invalid) {
-        if (id < 8) routes[blockIdx.x * 8u + id] = make_uint2(128u, 0u);
-        return;
-    }
-    // Only the best eight ranks matter. Equal probabilities at the cutoff
-    // enter in expert-ID order, including on completely flat rows.
-    unsigned rank = 0;
-    for (unsigned peer = 0; peer < 128 && rank < 8; ++peer) {
-        const float candidate = scores[peer];
-        rank += candidate > value || (candidate == value && peer < id);
-    }
-    if (rank < 8) ranked[rank] = id;
-    __syncthreads();
-    if (id >= 32) return;
-    if (id < 8) {
-        const unsigned expert = ranked[id];
-        const float cutoff = scores[ranked[7]];
-        const bool tied = scores[expert] == cutoff;
-        unsigned slot = 0;
-        for (unsigned i = 0; i < 8; ++i) {
-            const unsigned other = ranked[i];
-            const bool other_tied = scores[other] == cutoff;
-            slot += (other_tied < tied) || (other_tied == tied && other < expert);
-        }
-        gathered[slot] = expert;
-    }
-    __syncwarp();
-    unsigned expert = id < 8 ? gathered[id] : 128u;
-    // The upstream CUDA network swaps equal valid scores on descending
-    // stages. Preserve those swaps and the original 32-lane padding.
-    #pragma unroll
-    for (unsigned span = 2; span <= 32; span *= 2) {
-        #pragma unroll
-        for (unsigned stride = span / 2; stride; stride /= 2) {
-            const unsigned peer = __shfl_xor_sync(0xffffffffu, expert, stride);
-            const unsigned left = (id & stride) ? peer : expert;
-            const unsigned right = (id & stride) ? expert : peer;
-            const bool left_first = right == 128u || (left != 128u && scores[left] > scores[right]);
-            if (left_first != ((id & span) == 0u)) expert = peer;
-        }
-    }
-    const float selected = id < 8 ? scores[expert] : 0.f;
-    float sum = selected;
-    #pragma unroll
-    for (unsigned stride = 4; stride; stride /= 2)
-        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, stride));
-    const float total = __shfl_sync(0xffffffffu, sum, 0);
-    if (id < 8)
-        routes[blockIdx.x * 8u + id] = total > 0.f
-            ? make_uint2(expert, __float_as_uint(__fdiv_rn(selected, total)))
-            : make_uint2(128u, 0u);
-}

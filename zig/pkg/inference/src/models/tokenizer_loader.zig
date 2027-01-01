@@ -987,7 +987,7 @@ test "selected tokenizer construction owns parse failures and verifies the exact
             try std.testing.expectEqualSlices(i32, &.{1}, ids);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ directory, manifest });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ directory, manifest });
     var decision = manifest;
     decision.gliner_architecture = .span;
     decision.gliner_span_declared = true;

@@ -59,8 +59,9 @@ fn addWork(a: u64, b: u64) !u64 {
 }
 fn shapeBytes(shape: ml.Shape) !usize {
     if (shape.rank_ > 8 or (shape.dtype != .f32 and shape.dtype != .i32)) return error.InvalidRecomputeShape;
-    for (shape.dims[0..shape.rank_], shape.bounds[0..shape.rank_]) |dim, bound| {
-        if (dim <= 0 or dim > std.math.maxInt(i32) or bound != 0) return error.InvalidRecomputeShape;
+    if (shape.hasBounds()) return error.InvalidRecomputeShape;
+    for (shape.dims[0..shape.rank_]) |dim| {
+        if (dim <= 0 or dim > std.math.maxInt(i32)) return error.InvalidRecomputeShape;
     }
     return seeded.shapeBytes(shape);
 }
@@ -186,6 +187,7 @@ fn fixture(a: A, execution: seeded.Execution) !void {
 }
 
 test "boundary recomputed head admission accounts staged programs bindings gradients and pending sums" {
+    try built_architectures.skipUnless(.gliner);
     try fixture(std.testing.allocator, .native);
     // Pure resident compilation/admission, no backend or GPU is constructed.
     try fixture(std.testing.allocator, .resident_metal);
@@ -195,6 +197,7 @@ fn ownership(a: A) !void {
     try fixture(a, .native);
 }
 test "boundary recomputed head admission compilation unwinds every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer std.debug.assert(allocator_state.deinit() == 0);
@@ -203,6 +206,7 @@ test "boundary recomputed head admission compilation unwinds every allocation fa
 }
 
 test "boundary recomputed head admission handles direct no-gradient sessions and compile denials" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var graph = ml.Graph.init(a);
     defer graph.deinit();
@@ -222,3 +226,5 @@ test "boundary recomputed head admission handles direct no-gradient sessions and
     try std.testing.expectError(error.InvalidRecomputeAdmission, headAdmission(a, &session, null, 1024));
     session.active_tape = false;
 }
+
+const built_architectures = @import("../../architectures/built.zig");

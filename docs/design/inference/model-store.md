@@ -1,7 +1,9 @@
 # Managed model store
 
 How `antfly inference pull` lays out models on disk, shares identical bytes,
-removes installations, and reclaims space.
+removes installations, and reclaims space. For the checkpoint layout and
+model compatibility contract for `--type memory_module`, see
+[Memory modules](memory-modules.md).
 
 ## Problems with the previous layout
 

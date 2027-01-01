@@ -56,6 +56,14 @@ static int encode_case(antfly_metal_decode_runtime *r, VisionCheck *c, BOOL refe
         c->batch, c->seq, c->heads, 64, 0, 0, 1, 1, 0, (__bridge void *)(reference ? c->reference : c->out),
         16);
 }
+// The reference runs the same call without the packed MPP pipeline.
+static int encode_reference(antfly_metal_decode_runtime *r, VisionCheck *c) {
+    id<MTLComputePipelineState> pso = r->lightonocr3_vision_mpp_pipeline;
+    r->lightonocr3_vision_mpp_pipeline = nil;
+    const int rc = encode_case(r, c, YES);
+    r->lightonocr3_vision_mpp_pipeline = pso;
+    return rc;
+}
 static void compare_case(VisionCheck *c) {
     float *out = (float *)c->out.contents + 4, *ref = (float *)c->reference.contents + 4;
     float worst = 0;
@@ -102,9 +110,7 @@ static void compare_case(VisionCheck *c) {
             c->heads, c->batch, c->seq, worst);
 }
 static void run_case(antfly_metal_decode_runtime *r, VisionCheck *c, BOOL expected) {
-    setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP", "1", 1);
-    assert(!encode_case(r, c, YES));
-    unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP");
+    assert(!encode_reference(r, c));
     if (expected) {
         assert(!encode_case(r, c, NO));
         compare_case(c);
@@ -166,9 +172,7 @@ int main(void) {
         // release a submitted owner's allocation. A larger call in one buffer
         // declines instead of retaining old and new allocations simultaneously.
         VisionCheck *a = make_case(r, 1, 578), *b = make_case(r, 1, 1672);
-        setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP", "1", 1);
-        assert(!encode_case(r, a, YES));
-        unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP");
+        assert(!encode_reference(r, a));
         assert(!antfly_metal_decode_runtime_begin_frame(r));
         id<MTLSharedEvent> event = [r->device newSharedEvent];
         [r->active_frame_cb encodeWaitForEvent:event value:1];

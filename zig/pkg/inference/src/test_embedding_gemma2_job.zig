@@ -14,9 +14,12 @@
 // limitations under the License.
 
 test {
+    try built_architectures.skipUnless(.embedding_gemma2);
     _ = @import("finetune/embedding_gemma2_job.zig");
     _ = @import("finetune/embedding_gemma2_data.zig");
     _ = @import("finetune/embedding_gemma2_batch.zig");
     _ = @import("finetune/embedding_gemma2_loss.zig");
     _ = @import("finetune/embedding_gemma2_export.zig");
 }
+
+const built_architectures = @import("architectures/built.zig");

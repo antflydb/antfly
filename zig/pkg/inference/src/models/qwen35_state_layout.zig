@@ -29,7 +29,7 @@ pub const Layout = struct {
     pub fn init(config: Config, header_size: usize, header_alignment: usize) !Layout {
         if (header_alignment == 0 or !std.math.isPowerOfTwo(header_alignment) or header_size % header_alignment != 0) return error.InvalidModelConfig;
         var linear: usize = 0;
-        for (0..config.num_hidden_layers) |layer| if (config.layerUsesQwen35LinearAttention(layer) and !config.qwen35_device_only_state) {
+        for (0..config.num_hidden_layers) |layer| if (config.layerUsesQwen35LinearAttention(layer) and !config.recurrent_device_only_state) {
             linear += 1;
         };
         const key = try std.math.mul(usize, config.qwen35_linear_num_key_heads, config.qwen35_linear_key_head_dim);
@@ -50,6 +50,7 @@ pub const Layout = struct {
 };
 
 test "Native recurrent host layout includes all layer headers and checked exact original arrays" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = Config{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
     const layout = try Layout.init(cfg, 32, 8);
     try std.testing.expectEqual(@as(usize, 4), layout.linear_layers);
@@ -62,3 +63,5 @@ test "Native recurrent host layout includes all layer headers and checked exact 
     try std.testing.expectError(error.Overflow, Layout.init(invalid, 32, 8));
     try std.testing.expectError(error.InvalidModelConfig, Layout.init(cfg, 32, 3));
 }
+
+const built_architectures = @import("../architectures/built.zig");

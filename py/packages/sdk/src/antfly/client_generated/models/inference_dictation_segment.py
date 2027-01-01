@@ -17,18 +17,20 @@ T = TypeVar("T", bound="InferenceDictationSegment")
 
 @_attrs_define
 class InferenceDictationSegment:
-    """One phrase bracketed by Whisper timestamp tokens (about 20 ms resolution).
+    """One phrase of the transcript. Whisper brackets phrases with its timestamp tokens (about 20 ms resolution); Parakeet
+    ends a phrase at a sentence mark or a pause of 0.8 s.
 
-    Attributes:
-        text (str):
-        start_ms (int): Phrase start offset in the clip, in milliseconds.
-        end_ms (int): Phrase end offset in the clip, in milliseconds.
-        words (list[InferenceDictationWord]): Word spans estimated inside the phrase by distributing its duration over
-            word lengths.
-        speaker (str | Unset): Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when
-            the phrase had no usable audio.
-        speakers (list[str] | Unset): Every speaker heard during the phrase; more than one for overlapping speech.
-            Absent without diarization.
+        Attributes:
+            text (str):
+            start_ms (int): Phrase start offset in the clip, in milliseconds.
+            end_ms (int): Phrase end offset in the clip, in milliseconds.
+            words (list[InferenceDictationWord]): Word spans inside the phrase. Parakeet measures each word from the frames
+                its first and last tokens were emitted at; Whisper estimates them by distributing the phrase's duration over
+                word lengths.
+            speaker (str | Unset): Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when
+                the phrase had no usable audio.
+            speakers (list[str] | Unset): Every speaker heard during the phrase; more than one for overlapping speech.
+                Absent without diarization.
     """
 
     text: str

@@ -82,43 +82,30 @@ fn profileElapsed(start_ns: u64) u64 {
 }
 
 fn uniqueRelativePositionProjectionEnabled() bool {
-    // wasm-freestanding has no libc/getenv. The toggle is a server-side
-    // debug knob, so the browser path simply takes the default.
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_COMPACT_REL_POS")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn metalEncoderFrameEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ENCODER_FRAME")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn metalEncoderLayerExecutionEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_DEBERTA_LAYER_EXECUTION")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn metalSlotOpsEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_SLOT_OPS")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
-fn metalDebertaWeightMirrorMaxBytes() usize {
-    const mb = platform.env.getenvUsize("ANTFLY_METAL_DEBERTA_WEIGHT_MIRROR_MAX_MB") orelse 768;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
+
+const metal_deberta_weight_mirror_max_bytes: usize = 768 * 1024 * 1024;
+const metal_deberta_mps_attention_scratch_max_bytes: usize = 64 * 1024 * 1024;
 
 /// Maximum retained graph-plan capacity available to the batched MPS
 /// disentangled-attention route. The Objective-C runtime applies the same cap
 /// to the allocator's doubled first-use capacities before selecting the path.
 pub fn metalDebertaMpsAttentionScratchMaxBytes() usize {
     if (@import("builtin").target.cpu.arch.isWasm()) return 0;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_MPS_ATTENTION")) return 0;
-    const mb = platform.env.getenvUsize("ANTFLY_METAL_DEBERTA_MPS_ATTENTION_MAX_MB") orelse 64;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
+    return metal_deberta_mps_attention_scratch_max_bytes;
 }
 
 fn debertaDenseMirrorBytes(config: Config, bytes_per_element: usize) ?usize {
@@ -137,8 +124,6 @@ fn debertaDenseMirrorBytes(config: Config, bytes_per_element: usize) ?usize {
 const DebertaMirrorPreference = struct {
     enabled: bool,
     reservation_bytes: usize,
-    prefer_q8: bool,
-    prefer_bf16: bool,
     prefer_f32_mps: bool,
     prefer_f16_mps: bool,
 };
@@ -148,35 +133,25 @@ fn debertaMirrorPreference(config: Config, prefer_weight_mirrors: bool) DebertaM
     // An exact qualified model policy is not a diagnostic preference: it must
     // neither inherit a process-wide precision experiment nor silently lose
     // its reviewed arithmetic to the ordinary mirror byte cap.
-    const requested = require_f32 or
-        (prefer_weight_mirrors and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS"));
-    const prefer_q8 = requested and !require_f32 and platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_Q8_MIRRORS");
-    const prefer_bf16_requested = requested and !prefer_q8 and
-        !require_f32 and
-        platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_BF16_MIRRORS");
-    const prefer_f32_requested = requested and !prefer_q8 and !prefer_bf16_requested and
-        (require_f32 or platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_F32_MIRRORS"));
-    const mirror_bytes = debertaDenseMirrorBytes(config, if (prefer_f32_requested) @sizeOf(f32) else @sizeOf(u16)) orelse
+    const requested = require_f32 or prefer_weight_mirrors;
+    const mirror_bytes = debertaDenseMirrorBytes(config, if (require_f32) @sizeOf(f32) else @sizeOf(u16)) orelse
         std.math.maxInt(usize);
-    const enabled = requested and (require_f32 or mirror_bytes <= metalDebertaWeightMirrorMaxBytes());
+    const enabled = requested and (require_f32 or mirror_bytes <= metal_deberta_weight_mirror_max_bytes);
     return .{
         .enabled = enabled,
         .reservation_bytes = if (enabled) mirror_bytes else 0,
-        .prefer_q8 = enabled and prefer_q8,
-        .prefer_bf16 = enabled and !prefer_q8 and prefer_bf16_requested,
-        .prefer_f32_mps = enabled and !prefer_q8 and !prefer_bf16_requested and prefer_f32_requested,
-        .prefer_f16_mps = enabled and !prefer_q8 and !prefer_bf16_requested and !prefer_f32_requested,
+        .prefer_f32_mps = enabled and require_f32,
+        .prefer_f16_mps = enabled and !require_f32,
     };
 }
 
 test "DeBERTa PII specialty requires F32 mirrors independent of ordinary preference" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{ .metal_require_f32_weight_mirrors = true };
     const mirrors = debertaMirrorPreference(config, false);
     try std.testing.expect(mirrors.enabled);
     try std.testing.expect(mirrors.prefer_f32_mps);
     try std.testing.expect(!mirrors.prefer_f16_mps);
-    try std.testing.expect(!mirrors.prefer_bf16);
-    try std.testing.expect(!mirrors.prefer_q8);
     try std.testing.expectEqual(debertaDenseMirrorBytes(config, @sizeOf(f32)).?, mirrors.reservation_bytes);
 
     const reservation = metalFastPathReservationBytes(config, false);
@@ -289,6 +264,7 @@ pub fn metalFastPathReservationBytes(config: Config, prefer_weight_mirrors: bool
 }
 
 test "DeBERTa dense pack reservation covers QKV and relative QK caches" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{ .hidden_size = 64, .num_hidden_layers = 2 };
     const expected_per_layer = 5 * 64 * 64 * @sizeOf(u16) + 5 * 64 * @sizeOf(f32);
     try std.testing.expectEqual(
@@ -298,6 +274,7 @@ test "DeBERTa dense pack reservation covers QKV and relative QK caches" {
 }
 
 test "DeBERTa specialty reservation covers prepared linear biases and LayerNorm slots" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{
         .hidden_size = 768,
         .num_hidden_layers = 12,
@@ -310,6 +287,7 @@ test "DeBERTa specialty reservation covers prepared linear biases and LayerNorm 
 }
 
 test "DeBERTa relative cache reservation covers compact and expanded layouts" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{
         .hidden_size = 64,
         .num_hidden_layers = 2,
@@ -491,7 +469,6 @@ pub fn preplanMetalDebertaEncoderFrame(
                 .retain_dense_fallback = true,
                 .dense_fallback_max_bytes = if (mirrors.enabled) 32 * 1024 * 1024 else null,
                 .allow_direct_quant_fallback = mirrors.enabled,
-                .prefer_bf16_fallback = mirrors.prefer_bf16,
                 .prefer_f16_mps_fallback = mirrors.prefer_f16_mps,
                 .prefer_f32_mps_fallback = mirrors.prefer_f32_mps,
                 .require_preferred_dense_precision = config.metal_require_f32_weight_mirrors,
@@ -578,6 +555,7 @@ fn encoderLayerWork(config: Config, tokens: usize) f64 {
 const cancellation_frame_work: f64 = 2 * 2 * 512 * (4 * 768 * 768 + 2 * 768 * 3072);
 
 test "encoder cancellation cadence keeps the base 512-token bound" {
+    try built_architectures.skipUnless(.deberta);
     const base = Config{};
     try std.testing.expectEqual(cancellation_frame_work, 2 * encoderLayerWork(base, 512));
     const large = Config{ .hidden_size = 1024, .num_hidden_layers = 24, .num_attention_heads = 16, .intermediate_size = 4096 };
@@ -1063,8 +1041,6 @@ fn encoderLayer(
         const V = try linearReplicatedToMaybeSharded(cb, hidden, v_w, v_b, total, H, H);
         break :blk ops.LinearTripleResult{ .first = Q, .second = K, .third = V };
     } else blk: {
-        if (try cb.debertaBf16Projections(&.{ .input = hidden, .weights = .{ q_w, k_w, v_w }, .biases = .{ q_b, k_b, v_b }, .count = 3, .rows = total, .hidden = H, .batch = batch, .sequence = seq_len })) |projected|
-            break :blk ops.LinearTripleResult{ .first = projected[0].?, .second = projected[1].?, .third = projected[2].? };
         if (slot_ops) {
             if (try cb.decoderRuntimeApplyLinearQkv(&.{
                 .q_slot = debertaLinearSlot(layer, .q),
@@ -1104,8 +1080,6 @@ fn encoderLayer(
         const K_r = try linearReplicatedToMaybeSharded(cb, rel_emb.embeddings, k_w, k_b, rel_emb.unique_count, H, H);
         break :blk ops.LinearPairResult{ .first = Q_r, .second = K_r };
     } else blk: {
-        if (try cb.debertaBf16Projections(&.{ .input = rel_emb.embeddings, .relative_policy = .{ .layout = .unique_padded_v1, .normalization_eps = eps, .position_buckets = config.position_buckets, .max_position = config.max_position_embeddings }, .weights = .{ q_w, k_w, q_w }, .biases = .{ q_b, k_b, q_b }, .count = 2, .rows = rel_emb.unique_count, .hidden = H, .batch = batch, .sequence = seq_len })) |projected|
-            break :blk ops.LinearPairResult{ .first = projected[0].?, .second = projected[1].? };
         if (slot_ops) {
             // share_att_key: the relative projections reuse the content q/k
             // slots, so the prepared mirrors serve both GEMMs.
@@ -1412,6 +1386,7 @@ fn linearMaybeShardedToReplicated(
 }
 
 test "allAttentionMaskOnes recognizes all-one prefix" {
+    try built_architectures.skipUnless(.deberta);
     try std.testing.expect(allAttentionMaskOnes(&.{ 1, 1, 1 }, 3));
     try std.testing.expect(allAttentionMaskOnes(&.{ 1, 1, 0 }, 2));
     try std.testing.expect(!allAttentionMaskOnes(&.{ 1, 0, 1 }, 3));
@@ -1419,6 +1394,7 @@ test "allAttentionMaskOnes recognizes all-one prefix" {
 }
 
 test "DeBERTa native bucketed relative projections preserve values and clean up allocation failures" {
+    try built_architectures.skipUnless(.deberta);
     const native = @import("../ops/native_compute.zig");
     const Tensor = @import("../backends/tensor.zig").Tensor;
     const a = std.testing.allocator;
@@ -1561,3 +1537,5 @@ test "DeBERTa native bucketed relative projections preserve values and clean up 
     // after the native attention buffers have been released before the FFN.
     try platform.allocator.checkAllAllocationFailures(a, EncoderCheck.run, .{ &store, config });
 }
+
+const built_architectures = @import("built.zig");

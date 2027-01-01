@@ -81,7 +81,7 @@ try {
   // A Sortformer GGUF alone carries its configuration.
   const present = ['config.json', 'processor_config.json'].filter((n) => existsSync(join(DIARIZATION_MODEL, n)));
   await page.locator('input').setInputFiles([...present, weightsName].map((n) => join(DIARIZATION_MODEL, n)));
-  const run = (backend) => page.evaluate(async ({ backend }) => {
+  const run = (backend, plans = false) => page.evaluate(async ({ backend, plans }) => {
     const { InferenceWeb } = await import('/inference-web.js');
     const files = new Map([...document.querySelector('input').files].map((f) => [f.name, f]));
     let gpu = null;
@@ -93,7 +93,7 @@ try {
     const runtime = new InferenceWeb();
     await runtime.init(backend === 'webgpu' ? '/gpu.wasm' : '/cpu.wasm', { worker: true, workerUrl: '/inference-worker.js', wasmMemoryModel: 'wasm32', gpu });
     const loadStart = performance.now();
-    await runtime.loadDiarizationBundle(files);
+    await runtime.loadDiarizationBundle(files, undefined, { plans });
     const loadMs = performance.now() - loadStart;
     const read = async (name) => new Uint8Array(await (await fetch(`/fixtures/${name}`)).arrayBuffer());
     // English, Spanish, English, Spanish: a WAV the browser decodes itself.
@@ -125,9 +125,10 @@ try {
     const quantized = Float32Array.from({ length: pcm.length }, (_, i) => view.getInt16(44 + i * 2, true) / 32768);
     for (let at = 0; at < quantized.length; at += 4000) streamed.push(...(await stream.push(quantized.subarray(at, at + 4000))).regions);
     streamed.push(...(await stream.finish()).regions);
+    const planStats = await runtime.diarizationPlanStats();
     await runtime.unloadDiarizationBundle();
-    return { whole, streamed, loadMs, wholeMs, seconds: pcm.length / 16000 };
-  }, { backend });
+    return { whole, streamed, loadMs, wholeMs, seconds: pcm.length / 16000, planStats };
+  }, { backend, plans });
 
   const merge = (regions) => regions.reduce((out, r) => {
     const last = out.at(-1);
@@ -152,6 +153,16 @@ try {
   const streamAgreement = agreement(gpu.streamed, gpu.whole.regions, endMs);
   console.log(`webgpu stream vs whole: ${(streamAgreement * 100).toFixed(2)}% of frames agree`);
   assert.ok(streamAgreement >= 0.99);
+  // The same forwards through plan execution on WebGPU.
+  const planned = await run('webgpu', true);
+  console.log(`webgpu plan: ${planned.whole.regions.length} regions, rtf ${(planned.wholeMs / 1000 / planned.seconds).toFixed(3)}, stats ${JSON.stringify(planned.planStats)}`);
+  assert.ok(planned.planStats && planned.planStats.forwards > 0 && planned.planStats.guidedForwards > 0, 'plan forwards ran');
+  assert.equal(planned.planStats.divergences, 0);
+  assert.equal(gpu.planStats, null);
+  const planAgreement = agreement(planned.whole.regions, gpu.whole.regions, endMs);
+  console.log(`webgpu plan vs eager: ${(planAgreement * 100).toFixed(2)}% of frames agree`);
+  assert.ok(planAgreement >= 0.99);
+  assert.ok(agreement(planned.streamed, planned.whole.regions, endMs) >= 0.99);
   if (CPU_WASM) {
     const cpu = await run('wasm');
     console.log(`wasm simd: ${cpu.whole.regions.length} regions, rtf ${(cpu.wholeMs / 1000 / cpu.seconds).toFixed(3)}`);

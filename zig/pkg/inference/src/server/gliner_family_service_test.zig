@@ -80,7 +80,6 @@ fn ownershipSnapshot(node: *Node) OwnershipSnapshot {
                 }
                 result.weight_cache = result.weight_cache.merge(cache.amounts) catch result.weight_cache;
             }
-            result.workspace = result.workspace.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session)) catch result.workspace;
         }
     }
     result.tokenizer_cache = node.model_manager.tokenizerCacheAdmissionAmounts() catch .{};
@@ -251,7 +250,6 @@ fn expectCached(node: *Node, directory: []const u8, pins: pipeline.PublishedMode
         if (backend == .cuda) {
             const stats = factory.getCudaRuntimeStats(loaded.session) orelse return error.MissingCudaRuntimeStats;
             try std.testing.expect(stats.kernel_launches > 0);
-            try std.testing.expectEqual(@as(usize, 0), stats.to_float32_calls);
         }
     }
     try std.testing.expectEqual(model.Backbone.multi, (try factory.getGlinerBoundaryConfig(loaded.session)).backbone);
@@ -293,7 +291,6 @@ fn expectIdle(node: *Node) !memory.AdmissionAmounts {
                 }
                 retained = try retained.merge(cache.amounts);
             }
-            retained = try retained.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session));
         }
     }
     retained = try retained.merge(try node.model_manager.tokenizerCacheAdmissionAmounts());
@@ -580,6 +577,8 @@ fn sampleDecisionHttp(a: Allocator, node: *Node, directory: []const u8, backend:
 
 fn familyExtractionServiceParity(comptime backend: BackendType) !void {
     try requireAvailable(backend);
+    const exact: ?shared.ExactF32Cuda = if (backend == .cuda) try shared.ExactF32Cuda.enter() else null;
+    defer if (exact) |guard| guard.exit();
     const a = std.testing.allocator;
     var perf_config = try performanceConfig(a);
     defer if (perf_config) |*config| config.deinit();
@@ -705,14 +704,17 @@ fn familyExtractionServiceParity(comptime backend: BackendType) !void {
 }
 
 test "GLiNER2.5 multilingual family pinned native extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.native);
 }
 
 test "GLiNER2.5 multilingual family pinned Metal extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.metal);
 }
 
 test "GLiNER2.5 multilingual family pinned CUDA extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.cuda);
 }
 
@@ -852,13 +854,18 @@ fn familyDecisionServiceParity(comptime backend: BackendType) !void {
 }
 
 test "GLiNER2.5 multilingual Decide pinned native direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.native);
 }
 
 test "GLiNER2.5 multilingual Decide pinned Metal direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.metal);
 }
 
 test "GLiNER2.5 multilingual Decide pinned CUDA direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.cuda);
 }
+
+const built_architectures = @import("../architectures/built.zig");

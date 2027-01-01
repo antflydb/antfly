@@ -101,7 +101,7 @@ def main():
         "cuModuleGetFunction",
         c.byref(function),
         driver.module,
-        c.c_char_p(b"lighton_qk_norm_partial_mrope_gate"),
+        c.c_char_p(b"antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256"),
     )
     cases = []
     for label, directory, heads, kv in (

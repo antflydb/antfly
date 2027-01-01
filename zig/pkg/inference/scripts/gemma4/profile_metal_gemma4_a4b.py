@@ -86,6 +86,13 @@ SHAPE = re.compile(r"^[1-9]\d*(?:x[1-9]\d*)+$")
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/+-]+$")
 
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
+
+
 class ProfileError(RuntimeError):
     pass
 
@@ -761,6 +768,7 @@ def run_sample(args: argparse.Namespace, layer: int, run: int) -> dict[str, Any]
         str(json_path),
     ]
     with log_path.open("w") as log:
+        command, environment = a4b_env.split(command, environment)
         completed = subprocess.run(
             command,
             env=environment,

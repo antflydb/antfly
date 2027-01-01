@@ -393,6 +393,7 @@ pub fn supervisedBceWithBackend(a: Allocator, logits: []const f32, labels: []con
 }
 
 test "binary backend applies supervised scalar weight before VJP exactly once" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         fn apply(_: *anyopaque, request: *const primitive.elementwise_math.Request) !void {
             try request.validate();
@@ -410,6 +411,7 @@ test "binary backend applies supervised scalar weight before VJP exactly once" {
 }
 
 test "CUDA boundary mixed objectives propagate FP32 precision to inside supervision" {
+    try built_architectures.skipUnless(.gliner);
     const head = model.HeadConfig{
         .candidate_pool = .shared,
         .enable_abstention = false,
@@ -446,6 +448,7 @@ test "CUDA boundary mixed objectives propagate FP32 precision to inside supervis
 }
 
 test "boundary training objectives schedules match pinned hold warmup and anneal endpoints" {
+    try built_architectures.skipUnless(.gliner);
     const head = model.HeadConfig{};
     const initial = try scales(head, .{ .optimizer_step = 0, .total_optimizer_steps = 100 });
     try std.testing.expectEqual(Scales{ .gold_injection = 1, .consistency = 0, .soft_iou = 1 }, initial);
@@ -461,6 +464,7 @@ test "boundary training objectives schedules match pinned hold warmup and anneal
 }
 
 test "CUDA boundary pair loss accumulation preserves the active consistency contribution" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         fn binary(_: *anyopaque, request: *const primitive.elementwise_math.Request) !void {
             try request.validate();
@@ -516,6 +520,7 @@ test "CUDA boundary pair loss accumulation preserves the active consistency cont
 }
 
 test "boundary consistency schedule preserves Python scalar multiplication" {
+    try built_architectures.skipUnless(.gliner);
     const head = model.HeadConfig{};
     const scheduled = try scales(head, .{ .optimizer_step = 2, .total_optimizer_steps = 100 });
     const precise: f32 = @floatCast(head.consistency_loss_weight * scheduled.consistency);
@@ -525,6 +530,7 @@ test "boundary consistency schedule preserves Python scalar multiplication" {
 }
 
 test "boundary soft IoU schedule retains the final scalar rounding boundary" {
+    try built_architectures.skipUnless(.gliner);
     const head = model.HeadConfig{};
     const scheduled = try scales(head, .{ .optimizer_step = 3, .total_optimizer_steps = 100 });
     const precise = scheduledWeight(head.soft_iou_aux_weight, scheduled.soft_iou, true);
@@ -532,3 +538,5 @@ test "boundary soft IoU schedule retains the final scalar rounding boundary" {
     try std.testing.expectEqual(@as(f32, 0.19997000694274902), precise);
     try std.testing.expectEqual(@as(f32, 0.19996999204158783), legacy);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

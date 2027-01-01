@@ -17,6 +17,7 @@
 //! buffers are allocated before execution; capture never allocates. Positions
 //! are sampled across the entire repeat, not just its most recent chunk.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const checkpoint = @import("attention_match_checkpoint.zig");
 const engine = @import("attention_match_engine.zig");
 
@@ -357,7 +358,7 @@ fn allocationFailure(allocator: std.mem.Allocator) !void {
     defer collector.deinit();
 }
 test "attention_match queries clean up all initialization allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
 }
 
 test "attention match query comparison checks every head and coverage" {
@@ -435,5 +436,5 @@ fn studyAllocationFailure(allocator: std.mem.Allocator) !void {
 }
 
 test "attention match bounded study unwinds every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, studyAllocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, studyAllocationFailure, .{});
 }

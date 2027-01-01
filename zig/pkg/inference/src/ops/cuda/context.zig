@@ -45,6 +45,8 @@ pub const DeviceInfo = struct {
     compute_major: i32 = 0,
     compute_minor: i32 = 0,
     multiprocessor_count: i32 = 0,
+    /// Device L2 bytes (0 when the driver does not report it).
+    l2_cache_bytes: usize = 0,
 
     pub fn nameSlice(self: *const DeviceInfo) []const u8 {
         return self.name[0..self.name_len];
@@ -171,6 +173,7 @@ pub const CudaContext = struct {
 
         checkStep(&driver, "cuDeviceComputeCapability", driver.fns.cuDeviceComputeCapability(&info.compute_major, &info.compute_minor, device)) catch |err| return err;
         info.multiprocessor_count = try queryMultiprocessorCount(&driver, device);
+        info.l2_cache_bytes = queryL2CacheBytes(&driver, device);
 
         // Reject incompatible images before retaining a context or allocating
         // device storage. Do not confuse toolkit installation with driver API
@@ -564,6 +567,14 @@ fn queryMultiprocessorCount(driver: *const CudaDriver, device: CUdevice) driver_
     try checkStep(driver, "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)", attribute(&count, 16, device));
     if (count <= 0) return error.InvalidCudaState;
     return count;
+}
+
+fn queryL2CacheBytes(driver: *const CudaDriver, device: CUdevice) usize {
+    const attribute = driver.fns.cuDeviceGetAttribute orelse return 0;
+    var bytes: c_int = 0;
+    // CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE
+    if (attribute(&bytes, 38, device) != driver_mod.CUDA_SUCCESS or bytes <= 0) return 0;
+    return @intCast(bytes);
 }
 
 fn checkStep(driver: *const CudaDriver, step: []const u8, result: driver_mod.CUresult) driver_mod.Error!void {

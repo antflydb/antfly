@@ -23,7 +23,7 @@ const cuda = @import("../ops/cuda/cuda_compute.zig");
 const platform = @import("antfly_platform");
 
 pub fn check(cb: *const ops.ComputeBackend, a: std.mem.Allocator, cfg: gpt_config.Config, prepared: []const *const projector.PreparedImage, host: []const projector.ProjectedImages, limits: projector.Limits) !void {
-    if (cb.kind() != .cuda or prepared.len != host.len) return error.InvalidTensorShape;
+    if (!cb.isDirect(.cuda) or prepared.len != host.len) return error.InvalidTensorShape;
     const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const before = compute.stats.d2h_bytes;
     const device = try projector.encodePreparedProjectedImagesDeviceBatched(cb, a, cfg, prepared, limits);
