@@ -2734,6 +2734,15 @@ test "parakeet batched encoder forward gives each piece of any length its own fo
                 // Three pieces of different lengths.
                 const pieces = [_][]const f32{ samples[0 .. samples.len / 2], samples[samples.len / 3 ..], samples[samples.len / 5 ..][0 .. samples.len / 3 + 777] };
                 try checkBatchedPieces(&model, a, &pieces, "short");
+                // Pieces of one length: their attention and depthwise conv
+                // run together (`conformer_ops.attentionCoreGroup`), in
+                // groups when the score tiles cannot hold all eight.
+                const third = samples.len / 3;
+                const equal = [_][]const f32{ samples[0..third], samples[third..][0..third], samples[samples.len - third ..], samples[third / 2 ..][0..third] };
+                try checkBatchedPieces(&model, a, &equal, "equal");
+                var eight: [8][]const f32 = undefined;
+                for (&eight, 0..) |*piece, i| piece.* = samples[i * (samples.len - third) / 8 ..][0..third];
+                try checkBatchedPieces(&model, a, &eight, "equal eight");
                 // Pieces longer than the position cache holds (the 60 s
                 // chunks' 52 s windows): the batch projects positions
                 // without it.
