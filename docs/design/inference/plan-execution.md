@@ -26306,6 +26306,61 @@ The served texts of the two lanes matched on all four phases. The 5 GB
 figure came from an earlier build. Nothing in the streamed peak is left to
 cut against the reference.
 
+### DiffusionGemma on CUDA: no device-name gate, no switches
+
+Branch `plan-2106-gemma-cuda3`.
+
+**The gate.** The resident BF16 text path (compact BF16 projections, BF16
+source arithmetic, device sampling, grouped expert kernels) was selected
+only on compute capability 12.1 with 30 layers and top-8 routing
+(`residentTextQualified` in `diffusion_gemma_arithmetic.zig`). It now follows
+the mechanism: the checkpoint has canonical BF16 weights (BF16 3-D expert
+banks and a BF16 embedding, any count or shape) and the device loads the
+BF16 kernel images (`grouped_bf16_matmul` and `dense_bf16_tiles` accept its
+capability, SM80 and up); callers with a context still require the BF16
+source arithmetic (`prepareBf16SourceOperations`). On the GB10 nothing
+changes: the serving session still selects the resident text path (test
+below).
+
+**Deleted switches, each keeping its default** (all defaults were the
+faster or equal route, and the vision ones are bit-identical to their
+off state by the earlier word-for-word checks):
+`ANTFLY_DIFFUSIONGEMMA_CUDA_{REFERENCE, CACHE_LINEAR_WORKSPACE,
+FULL_CONDITIONING, COMPACT_PROJECTIONS, FILE_PROJECTIONS}` (now follow the
+resident text scope), `..._CUDA_{COMPACT_VISION_SCORES,
+MASKED_VISION_SOFTMAX, PACKED_VISION_SOFTMAX, SHARE_VISION_QKV_INPUT,
+SHARE_VISION_GATE_UP_INPUT, CACHE_VISION_LINEAR_WORKSPACE,
+PROJECTOR_CACHE, BOUNDED_TEMP_FIT, MEDIA_TEMP_CACHE_MB,
+TOUCH_MAPPED_EXPERT_PAGES, PINNED_FILE_UPLOAD}` (on),
+`..._CUDA_{DEFER_VISION_PROBABILITY_ROUND, DIRECT_EMBEDDING_READ,
+MANAGED_EXPERT_READ, POPULATE_EXPERT_UPLOAD}` (off; the managed-read loader
+is deleted), `ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE` (on) and
+`ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS`. Kept:
+`ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER` (the planned vision tower, 1.6 to 1.7
+times slower than the source tower; it is the plan route that has to win
+before the source tower can go), `ANTFLY_DIFFUSIONGEMMA_MAX_IMAGE_TOKENS`
+(a request budget) and the test fixture paths. The Metal switches are the
+Metal agent's.
+
+**Tests** (GB10, pruned `diffusion_gemma` Debug test binary, filters
+`DiffusionGemma` and `CUDA temporary cache`, shared lane, peak RSS 1.9 GB):
+15 passed, 8 skipped (Metal or fixture-gated), 1 failed. The failure is
+"vision projector matches checkpoint image embeddings" with
+`MissingCheckpoint`: it needs `ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE` beside
+the reference, which the run did not set (a fixture, not the code). The
+rewritten source-tower test gives the per-request F32 weights' words
+exactly on both resident requests (invoice 0 of 760,320 words differ, clip
+0 of 720,896; relative L2 against the Transformers reference 0.0904 in
+every arm). "CUDA serving session selects the resident BF16 text path on a
+qualified device" and "soft-signal projection records in a CUDA plan"
+pass. Timing was not rerun: the served routes are the previous defaults.
+
+Still not done for DiffusionGemma on CUDA: whole 512-token requests 1.3 to
+3.4 times vLLM, memory +14 to 17% at long context, image and video 2.9 to
+5.3 times slower (source tower F32 reference arithmetic), and the opt-in
+8 GiB temporary cache still to be replaced by size-bucketed reuse or
+planned workspaces.
+
 ### Not done
 
 - A video oracle, which needs a working video decoder for transformers
