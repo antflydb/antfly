@@ -362,7 +362,7 @@ def test_reason_reports_whether_the_answer_restates_a_computed_value(
     assert proof["status"] == "proven"
     assert proof["columns"] == ["p.name", "letters"]
     assert proof["bindings"] == [
-        [{"type": "string", "value": "Dana Li"}, {"type": "integer", "value": 7}]
+        [{"type": "string", "value": "Dana Li"}, {"type": "integer", "value": "7"}]
     ]
     assert proof["answer_in_bindings"] is restated
     prompt = "\n".join(

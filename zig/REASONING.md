@@ -778,6 +778,34 @@ although the generator was reachable and never received those requests. A
 saturated server therefore tells clients not to retry a request that is safe
 to retry.
 
+### Changes after the rerun, not yet measured
+
+Both address the rerun's one systematic error, a correct retrieval followed by
+a wrong derivation in the model.
+
+- The prompt and tool description tell the model to derive the final value in
+  the answer statement and return it next to the facts it came from. They list
+  what the engine offers: arithmetic, comparisons, the aggregates `count`,
+  `sum`, `avg`, `min`, `max` and `collect`, and the functions `size`,
+  `substring`, `reverse`, `toUpper`, `toLower`, `trim`, `toInteger`, `toFloat`,
+  `toString`, `abs`, `range`, `head`, `last` and `coalesce`. A test keeps that
+  list inside the engine's function catalogue.
+- The final proof carries `answer_in_bindings`. It is true when the answer
+  text contains a returned value, matched case-insensitively on whole words
+  and numbers, and false when no returned value appears in the answer. False
+  is the useful signal: the model derived its answer after the query, or took
+  it from elsewhere. True is weak, because a short value can occur in an
+  answer by chance. The field is absent when nothing was proven, no answer was
+  generated, or rows were dropped and no retained value matched. Streamed
+  per-statement proof events do not carry it, since the answer does not exist
+  yet; the final result does.
+
+No function was added to the Cypher engine. It has no date functions and no
+`split` or `replace`, so date arithmetic and taking a field out of a stored
+date still happen in the model, and those answers will read
+`answer_in_bindings: false`. Adding them is a change to the shared Cypher
+runtime and its work accounting, and belongs in its own change.
+
 Limits: 20 questions; a stand-in model reached through subagents instead of a
 pinned API model, with no control over sampling; gold paragraphs are 39% of the
 corpus, far denser than a real one; strict F1 penalizes date and number
