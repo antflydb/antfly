@@ -514,7 +514,7 @@ pub const Model = struct {
 
     /// Model operations for incremental `speaker_analysis.Analyzer`s.
     pub fn analysisBackend(self: *Model) analysis.Backend {
-        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence, .wake = wakeHook, .features = featureRowsHook };
+        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence, .wake = wakeHook, .features = if (platform.env.getenv("ANTFLY_AB_DIAR_FEATURES") != null) null else featureRowsHook };
     }
 
     /// Diarize mono PCM at the model's sampling rate with `profile`'s
