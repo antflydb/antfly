@@ -5483,6 +5483,13 @@ pub const ComputeBackend = struct {
         /// The same device op accepts physical heads wider than their rotary prefix.
         mrope_strided_prefix: bool = false,
 
+        /// The most rows a model should give one prompt append (a prefill
+        /// chunk) on this backend, where that is narrower than the model's
+        /// own widest; 0 leaves the model's. A backend sets it where wider
+        /// appends stop buying throughput and their temporaries take the
+        /// memory the weights share (`metal_compute.zig`).
+        prompt_append_rows: u32 = 0,
+
         /// `mrope` with the positions on the device (`[3 * token_count]`
         /// I32, axis-major), so a recorded device frame (a CUDA graph)
         /// relaunches over new positions. Null when the backend has none.

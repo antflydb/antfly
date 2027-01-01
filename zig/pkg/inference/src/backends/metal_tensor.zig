@@ -587,6 +587,7 @@ extern fn antfly_metal_buffer_upload(
     src: *const anyopaque,
     length: usize,
 ) c_int;
+extern fn antfly_metal_buffer_fill_zero(runtime: *anyopaque, handle: *anyopaque, offset: usize, length: usize) c_int;
 extern fn antfly_metal_buffer_copy(
     runtime: *anyopaque,
     src_handle: *anyopaque,
@@ -1595,6 +1596,17 @@ pub const MetalTensor = struct {
         if (antfly_metal_buffer_upload(dev.ref.runtime, dev.ref.handle, dev.byte_offset, input.ptr, input.len) != 0)
             return error.MetalBufferUploadFailed;
         transfer_audit.upload(input.len);
+    }
+
+    /// Zero the tensor's bytes on the device (one blit fill; no host staging).
+    pub fn fillZero(self: *MetalTensor) !void {
+        if (self.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
+        const dev = self.device orelse return error.UnsupportedTensorType;
+        if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
+        if (dev.byte_len == 0) return;
+        self.invalidateHostMirror();
+        if (antfly_metal_buffer_fill_zero(dev.ref.runtime, dev.ref.handle, dev.byte_offset, dev.byte_len) != 0)
+            return error.MetalBufferUploadFailed;
     }
 
     /// Return a host-backed `[]f32` view. For pure host tensors this is
