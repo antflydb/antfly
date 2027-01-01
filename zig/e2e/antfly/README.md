@@ -287,6 +287,13 @@ QuePaxa starts with a build from its first release series. Each cluster
 keeps its original replication mode. The route inventory excludes tests
 that switch binaries during the workload.
 
+Set `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` to also run
+`test_rolling_restarts_protect_index_backlog` on a disposable encrypted
+owner volume. This case inventories each stopped data voter before its
+first restart. After the rolling writes it stops all data voters together,
+checks the same directory owners and store IDs, scans for cleartext
+markers and verifies every replica's named text index before cold recovery.
+
 ### Live ownership transfer during relational TTL
 
 Run from `zig/` on POSIX with a stripped Debug server. The build option
