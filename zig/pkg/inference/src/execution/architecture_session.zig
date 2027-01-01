@@ -505,6 +505,9 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
         .native => &impl.backend_data.native,
         .pjrt => &impl.backend_data.pjrt.native,
     };
+    // Layouts that replace a matrix's GGUF blocks are built here, not in the
+    // first request.
+    if (preparation.backend == .native and host_preparation.intent == .execute) try native_mod.prepareReplacingLayoutsAtLoad(host_data);
     try @import("../backends/compute_factory.zig").initializeNativeWeightPrefetch(host_data, allocator);
     return archSessionHandle(impl);
 }
