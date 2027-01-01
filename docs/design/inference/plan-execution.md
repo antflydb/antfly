@@ -3524,6 +3524,147 @@ After the request it holds 21,000 MiB, about 2 GB above its weights.
 Left to attribute: that 2 GB of cached temporaries and arenas, and the
 0.8 GB a request adds beyond its 4.6 GB of KV.
 
+#### Decode attention by kernel at depth, and the weights the temporary cache kept, 2027-01-01
+
+All rows are plan path, GB10. Served rows come from `reference.sh depth`
+(64 tokens, medians of three requests), with the arms interleaved in one
+exclusive priority hold on a quiet GPU and vLLM 0.35 in the same hold.
+
+**Where decode time goes at depth (measured).** A temporary patch, not
+committed, synchronized after every launch and summed time by kernel and
+grid. It ran on the CLI plan with frames off
+(`ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0`). Decode is the 65-token run
+minus the 1-token run, divided by 64. Per-launch synchronization adds a
+few µs to each launch, so only the large kernels' absolute times mean
+much. µs a token on f06f9978d5:
+
+| Kernel (grid) | 136 tokens | 3,859 | 35,224 |
+| --- | ---: | ---: | ---: |
+| global decode (8 × splits), 8 calls | (short path) | 634 (79 µs/call) | 5,127 (641 µs/call) |
+| sliding decode (8 × 8), 40 calls | (short path) | 1,240 (31 µs/call) | 1,238 |
+| one-row `parallel_chunks`, 48 calls | 734 | — | — |
+| split combine, 48 calls | 306 | 372 | 399 |
+
+At 35,224 tokens a global call reads 143 MB of BF16 KV in 641 µs, which
+is 224 GB/s, about 82% of the GB10's 273 GB/s. A sliding call reads 4.2 MB
+in 31 µs (135 GB/s) on 64 blocks. The rest of the step (routed experts,
+the attention and output projections, mixes) does not change with depth.
+The packed projection matvecs already run at 255–270 GB/s. The CLI's
+`generate` decodes on the logits head (the F32 packed head matvec, 3.1 ms
+a token). Served greedy requests take the greedy head, so that row is not
+served cost.
+
+**Three attention changes, all dropped (measured, served, two rounds,
+ms a token at 136 / 3,859 / 35,224 tokens):**
+
+| Arm | Round 1 | Round 2 |
+| --- | --- | --- |
+| f06f9978d5 (base) | 25.96 / 28.24 / 33.15 | 25.79 / 27.76 / 33.32 |
+| asynchronous tile decode + staged combine | 26.06 / 29.63 / 36.27 | 25.90 / 28.71 / 36.11 |
+| vLLM | 26.48 / 27.73 / 31.99 | |
+
+| Arm (second hold) | Round 1 | Round 2 |
+| --- | --- | --- |
+| f06f9978d5 (base) | 25.73 / 27.65 / 32.14 | 25.70 / 27.98 / 32.34 |
+| staged combine (and the memory fix below) | 25.65 / 28.08 / 32.59 | 25.91 / 28.58 / 33.23 |
+| the same, sliding layers on the pipelined program | 25.66 / 28.04 / 32.58 | 25.87 / 28.45 / 33.03 |
+| vLLM | 26.17 / 27.54 / 31.82 | |
+
+- *Asynchronous tile decode.* 16-byte `cp.async` rows, K two tiles and
+  V three tiles of 32 keys deep, scorers reading keys from shared memory
+  in the shared program's lane order. The partials are bit-identical by
+  construction. It came out 1.4 ms slower at 3,859 tokens and 3 ms slower
+  at 35,224. By ptxas it takes 40 registers and 41.6 KB of shared memory,
+  so two blocks fit an SM against three for the pipelined global program.
+  Its 32-key tiles also mean 1.5 times the latency-bound iterations per
+  split.
+- *Combine staged in shared memory* (same arithmetic): no gain.
+- *Sliding layers on `page16_pipelined_decode<48, 9>`*: no gain.
+
+What remains is bandwidth. The global program is at 82% of peak, and
+vLLM's depth slope (5.6 ms from 136 to 35,224 tokens) is about what its
+BF16 KV reads cost. Beating it at depth needs fewer KV bytes a step, or
+a global kernel near peak bandwidth with more blocks in flight than 48 KB
+of shared memory a block allows. The sliding layers are the only place
+with slack (135 GB/s, 64 blocks), but only through more splits, which
+changes their bits and needs reference validation. Not done.
+
+**The packed weights' BF16 rows stayed on the device (verified,
+0673ebebc0).** A debug ledger dump (temporary patch: the allocation
+ledger's breakdown at load, after each request and at each request's
+peak) showed two things at load:
+- The 883.41 MiB raw BF16 head was still live after the head was packed
+  and `cb.free`d.
+- So were twenty 37.79 MiB buffers, the raw attention rows of the packed
+  projections.
+
+Cause: a freed upload goes to the CUDA temporary cache, and
+`allocUnpinnedDeviceBufferUnlocked` lets a later, smaller request take a
+larger cached buffer. The next weight uploads took those buffers and kept
+them for the model's life, so the trim at the end of the load found
+nothing to free. That is also why nvidia-smi never showed the head's
+885 MiB come back. Fix: `uploadDense` and the head's packing trim the
+temporary cache right after freeing the raw rows, before the next upload.
+
+| MiB, 132,634 tokens, `--kv-budget-mb 25088` | f06f9978d5 + ledger | fix + ledger | llama.cpp |
+| --- | ---: | ---: | ---: |
+| Ledger at load | 19,593 | 17,802 | |
+| Weights in the ledger | 18,693 | 16,901 | 16,331 (+469 host) |
+| First request, nvidia-smi peak | 32,493 | 30,227 | |
+| Second request, nvidia-smi peak | 26,526 | **24,733 (+13.3%)** | 21,823 |
+| After a request | 21,162 | 19,370 | |
+
+At 136 tokens the served per-process peak fell from 19,990–20,226 to
+18,296 MiB.
+
+The fix alone on f06f9978d5 (0673ebebc0) against f06f9978d5 and vLLM,
+served, one hold, two rounds, ms a token at 136 / 3,859 / 35,224 tokens
+(per-process peak MiB at 3,859 / 35,224 in brackets):
+
+| Arm | Round 1 | Round 2 |
+| --- | --- | --- |
+| f06f9978d5 | 26.37 / 28.67 / 33.86 (24,054 / 23,416) | 25.84 / 28.03 / 33.24 (23,664 / 23,416) |
+| 0673ebebc0 | 25.98 / 28.20 / 33.19 (21,991 / 21,724) | 25.93 / 28.72 / 32.61 (22,752 / 21,724) |
+| vLLM | 26.28 / 27.61 / 31.82 | 26.58 / 27.98 / 32.19 |
+
+Decode is unchanged, and the per-process peak is 1.7–2.1 GB lower at
+every depth. Also on 0673ebebc0:
+- `--check-ops 8`: 0 of 8 mismatched rows on every op.
+- `check-rows`: 0 of 66 rows differ at 4 and at 8 rows.
+- Planned, eager and f06f9978d5 texts are identical at 3,859 and 35,224
+  tokens.
+- PLAN_STATS: 54 of 64 steps relaunched, as on f06f9978d5 (one pass,
+  64 tokens).
+- The four release tests pass: vLLM's first token on five images (same
+  distances as 0bb26692c4), one wide append, 35,000 tokens back to back,
+  and prompt rows at once.
+- Served at 132,634 tokens without the ledger patch: 30,390 / 24,733 MiB
+  peak on the first / second request, and 19,370 MiB after.
+
+What the idle 19,370 MiB holds above the 16,901 MiB of weights (ledger):
+- the restore scratch for packed attention on wide appends: 583 MiB,
+  logged under a stale `media_encoder` site;
+- about 920 MiB of unlabelled planned-forward buffers;
+- prompt-prefill and stage temporaries: 326 + 164 + 108 + 82 MiB;
+- about 220 MiB outside the ledger (context and modules).
+
+Freeing the restore scratch per request was measured slower for small
+images (previous section), so it stays.
+
+The vision tower is not in the text figures. It loads with the first image
+request, and the 132k text requests never load it. It stays resident
+after an image request (607 MiB). Unloading it would put a checkpoint read
+and upload on every image request, whose first token is 180–250 ms, so it
+stays loaded.
+
+Not done:
+- The first request's peak (30,227 MiB) is 5.5 GB above the second's.
+  The growth is not in the ledger's per-request peaks, so it comes from
+  allocations outside the `DeviceBuffer` ledger during the first
+  recording (inferred).
+- The decode gap at depth (above).
+- The small-image restore (unchanged).
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
