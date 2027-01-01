@@ -63,13 +63,15 @@ def audit_due(*, elapsed, expected_pages, status):
     )
 
 
-def tick(*, paused, prepare, audit, submit):
+def tick(*, paused, prepare, audit, submit, reconcile=None):
     """Audit one active batch and hand off at most once, under the caller's lock.
 
     prepare returns (stage, payload) or None. It must always select the oldest
     unaudited batch. audit commits a durable checkpoint before returning True.
     submit must revalidate admission, intent and source bindings before writing.
-    Exceptions propagate to the operator. Never retry an ambiguous append.
+    reconcile may only validate a prior intent against a completed receipt
+    and record it as submitted. An ambiguous append must stop for inspection.
+    Exceptions propagate to the operator.
     """
     audited = False
     while True:
@@ -84,12 +86,22 @@ def tick(*, paused, prepare, audit, submit):
         if stage == "submitted":
             if audited:
                 raise RuntimeError("unexpected second submitted batch")
-            if not audit(payload):
+            complete = audit(payload)
+            if complete is False:
                 return "waiting for source receipts"
+            if complete is not True:
+                raise RuntimeError("expected an explicit audit decision")
             audited = True
             continue
-        if stage not in ("sealed", "intent") or (audited and stage == "intent"):
+        if stage == "intent" and not audited:
+            if reconcile is None or reconcile(payload) is not True:
+                raise RuntimeError("inspect interrupted append and checkpoint")
+            return "batch reconciled"
+        if stage != "sealed":
             raise RuntimeError("unexpected append stage")
-        if not submit(payload):
+        submitted = submit(payload)
+        if submitted is False:
             return "waiting for index reconciliation"
+        if submitted is not True:
+            raise RuntimeError("inspect ambiguous submission")
         return "batch submitted"

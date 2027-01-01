@@ -126,6 +126,42 @@ func TestArchiveDisjointRanges(t *testing.T) {
 	}
 }
 
+func TestArchiveInterruptedWaveCleanup(t *testing.T) {
+	// Previous width four. Two parts reached the prefix, the third
+	// was only partially appended, and the fourth is still reusable.
+	dir := t.TempDir()
+	for _, part := range archiveWave(dir, 0, 2048, 256, 4) {
+		if err := os.WriteFile(part.path, []byte("checkpoint"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := resumeArchiveRanges(dir, 600, 2048, 256); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "768-1024" {
+		t.Fatalf("unexpected checkpoints: %v %v", entries, err)
+	}
+	for _, width := range []int{2, 3, 4} {
+		parts := archiveWave(dir, 600, 2048, 256, width)
+		if parts[0].start != 600 || parts[0].end != 768 || parts[1].path != filepath.Join(dir, entries[0].Name()) {
+			t.Fatalf("resume shifted checkpoints: %v", parts)
+		}
+	}
+}
+
+func TestArchiveThrottleDelay(t *testing.T) {
+	now := time.Unix(86400, 0).UTC()
+	if got := rangeDelay(now.Add(37*time.Second).Format(http.TimeFormat), now); got != 37*time.Second {
+		t.Fatal(got)
+	}
+	for _, delay := range []string{" 120 ", "4294967296", "18446744073709551616"} {
+		if got := rangeDelay(delay, now); got <= time.Minute {
+			t.Fatalf("shortened Retry-After %s to %v", delay, got)
+		}
+	}
+}
+
 func TestArchiveRangeResume(t *testing.T) {
 	for _, corrupt := range []int{0, 247, 247 + sha256.Size} {
 		data, _ := rangeFixture(t, 100)

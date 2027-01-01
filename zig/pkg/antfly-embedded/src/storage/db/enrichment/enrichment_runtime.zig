@@ -17799,24 +17799,46 @@ const DocumentPreparationPipeline = struct {
                 defer produced.deinit(a);
                 try checkCancellation(self);
                 try produced.validateForRequests(&.{request});
-                if (produced.items[0].result == .item_error) {
-                    const failure = produced.items[0].result.item_error;
+                const item = &produced.items[0].result;
+                if (item.* == .item_error) {
+                    const failure = item.item_error;
                     if (readerHasRetryAfter(failure.cause) and failure.retryable)
                         return self.refuseAdmission(failure.cause, failure.retry_after_ms orelse retry_after_ms);
-                    return;
                 }
                 const executed_revision = produced.executed_model_revision orelse return;
                 if (!std.mem.eql(u8, &expected_revision, &executed_revision)) return;
-                const value = produced.items[0].result.value;
-                // The selection helper consumes this payload on every outcome.
-                produced.items[0].result = .{ .value = &.{} };
-                try applyRuntimeGeneratedUnitText(self.allocator(), a, unit, value, "ocr_text", "completed", .ocr, runtimeGeneratedTextOutputMode(.ocr, producer_type), self.config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(self.config));
+                switch (item.*) {
+                    .item_error => |failure| {
+                        // These are typed reader completions. The owner still
+                        // decides whether to recover or retain native text.
+                        // Never convert a transport or admission error into OCR.
+                        if (producer_type != .reader or failure.retryable or
+                            (failure.cause != error.ReadOutputTruncated and failure.cause != error.DocumentUnresolved)) return;
+                        try self.stageFailure(unit, failure.cause);
+                    },
+                    .value => |value| {
+                        // The selection helper consumes this payload on every outcome.
+                        item.* = .{ .value = &.{} };
+                        applyRuntimeGeneratedUnitText(self.allocator(), a, unit, value, "ocr_text", "completed", .ocr, runtimeGeneratedTextOutputMode(.ocr, producer_type), self.config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(self.config)) catch |err| {
+                            // Match foreground selection of a validated singleton.
+                            // Transient errors still belong to the owner's retry budget.
+                            if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) != .terminal_request) return err;
+                            try self.stageFailure(unit, err);
+                        };
+                    },
+                }
             }
             self.computed = true;
             // Retain only the bounded selected text/provenance, not the PNG,
             // renderer or invocation allowance while awaiting ordered publish.
             w.deinit();
             self.window = null;
+        }
+        fn stageFailure(self: *Job, unit: *document_extraction_mod.Unit, cause: anyerror) !void {
+            const a = self.allocator();
+            const staged = try stageRuntimeGeneratedUnitFailure(a, unit.*, "ocr_text", .ocr, cause);
+            unit.deinit(a);
+            unit.* = staged;
         }
         fn independentPrimary(config: document_extraction_mod.Config) bool {
             return !config.content_aware or (config.pinned_ocr_reader and config.ocr_mode == .auto and
@@ -17957,6 +17979,31 @@ const DocumentPreparationPipeline = struct {
         }
     }
 
+    // A content-aware result replaces the entire pending page. Compare the
+    // native inputs by value, including the spans used to authorize a crop.
+    // A clone owns different slice addresses even for identical evidence.
+    fn sameNativeInput(original: document_extraction_mod.Unit, pending: document_extraction_mod.Unit) bool {
+        if (!std.mem.eql(u8, pending.extraction_status orelse "", "pending_ocr") or
+            pending.source_sha256 != null or (@hasField(document_extraction_mod.Unit, "page_review") and pending.page_review != null) or
+            pending.ocr_attempted or pending.ocr_recovery != null) return false;
+        inline for (.{ "method", "unit_type" }) |name|
+            if (!std.mem.eql(u8, @field(original, name), @field(pending, name))) return false;
+        inline for (.{ "ocr_trigger_reasons", "ocr_embedded_quality", "tables_json", "extraction_warning", "page_label", "source_path" }) |name| {
+            const before = @field(original, name);
+            const after = @field(pending, name);
+            if ((before == null) != (after == null) or !std.mem.eql(u8, before orelse "", after orelse "")) return false;
+        }
+        inline for (.{ "native_text_quality", "native_text_diagnostics", "page_bbox", "page_rotation" }) |name|
+            if (!std.meta.eql(@field(original, name), @field(pending, name))) return false;
+        inline for (.{ "text_regions", "text_blocks" }) |name| {
+            const before = @field(original, name);
+            const after = @field(pending, name);
+            if (before.len != after.len) return false;
+            for (before, after) |a, b| if (!std.meta.eql(a, b)) return false;
+        }
+        return true;
+    }
+
     fn restoreComputed(self: *@This(), alloc: Allocator, producer: asset_producer_mod.Producer, config: document_extraction_mod.Config, policy: GeneratedTextBatchPolicy, fingerprint: []const u8, source_bytes: []const u8, units: []document_extraction_mod.Unit) !bool {
         if (units.len == 0) return false;
         for (self.jobs) |maybe| if (maybe) |job| {
@@ -17968,17 +18015,7 @@ const DocumentPreparationPipeline = struct {
                 !sameExecutionEnvelope(job.requested_policy, policy) or
                 job.original_first == null or !std.mem.eql(u8, job.original_first.?.text, units[0].text) or
                 job.units.items.len == 0 or !std.mem.eql(u8, job.units.items[0].unit_id, units[0].unit_id) or job.units.items[0].page_number != units[0].page_number) continue;
-            // Text alone does not establish that native evidence, routing
-            // or the page's review status still matches the prefetched input.
-            if (config.content_aware) {
-                const original = job.original_first.?;
-                const pending = units[0];
-                if (!std.mem.eql(u8, pending.extraction_status orelse "", "pending_ocr") or
-                    !std.mem.eql(u8, pending.ocr_trigger_reasons orelse "", original.ocr_trigger_reasons orelse "") or
-                    !std.meta.eql(pending.native_text_diagnostics, original.native_text_diagnostics) or
-                    !std.meta.eql(pending.page_bbox, original.page_bbox) or pending.page_rotation != original.page_rotation or
-                    pending.source_sha256 != null or (@hasField(document_extraction_mod.Unit, "page_review") and pending.page_review != null)) continue;
-            }
+            if (config.content_aware and !sameNativeInput(job.original_first.?, units[0])) continue;
             var cancellation: AssetInvocationCancellation = undefined;
             const scoped = scopedAssetProducer(self.runtime, producer, &cancellation);
             try checkAssetInvocationOwner(self.runtime, self.runtime.active_provider_guard, scoped.invocation_context);
@@ -68879,6 +68916,17 @@ test "document preparation computed reuse requires exact source policy and live 
     units[0].native_text_diagnostics = .{ .invisible_runs = 1 };
     try std.testing.expect(!try pipeline.restoreComputed(a, producer, routed, job.requested_policy, "fingerprint", bytes, &units));
     units[0].native_text_diagnostics = null;
+    units[0].tables_json = try a.dupe(u8, "[]");
+    try std.testing.expect(!try pipeline.restoreComputed(a, producer, routed, job.requested_policy, "fingerprint", bytes, &units));
+    a.free(units[0].tables_json.?);
+    units[0].tables_json = null;
+    var regions = [_]document_extraction_mod.TextRegion{.{ .span = .{ 0, 14 }, .bbox = .{ 0, 12, 20, 16 } }};
+    job.original_first.?.text_regions = &regions;
+    units[0].text_regions = try a.dupe(document_extraction_mod.TextRegion, &regions);
+    try std.testing.expect(DocumentPreparationPipeline.sameNativeInput(job.original_first.?, units[0]));
+    units[0].text_regions[0].bbox[1] = 11;
+    try std.testing.expect(!try pipeline.restoreComputed(a, producer, routed, job.requested_policy, "fingerprint", bytes, &units));
+    units[0].text_regions[0].bbox[1] = 12;
     try std.testing.expect(!job.consumed);
     job.config = foreground;
     var foreground_policy = job.requested_policy;
@@ -68930,6 +68978,7 @@ test "document preparation enforces execution bytes pixels provider guards and O
     const Fake = struct {
         calls: usize = 0,
         refusal: ?anyerror = null,
+        completion: ?inference_work.ItemFailure = null,
         executed_revision: ?[32]u8 = @splat(1),
         fn produce(_: *anyopaque, _: Allocator, _: asset_producer_mod.Request) ![]u8 {
             return error.UnexpectedSerialCall;
@@ -68956,7 +69005,7 @@ test "document preparation enforces execution bytes pixels provider guards and O
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             const items = try alloc.alloc(asset_producer_mod.ProducedItem, 1);
-            items[0] = .{ .identity = .{ .item_id = requests[0].item_id, .source_fingerprint = requests[0].source_fingerprint, .page_number = requests[0].page_number }, .result = .{ .value = try alloc.dupe(u8, "[{\"text\":\"Invoice reference 12345 and total USD 42.00. This is the complete readable document text needed for the review regression.\"}]") } };
+            items[0] = .{ .identity = .{ .item_id = requests[0].item_id, .source_fingerprint = requests[0].source_fingerprint, .page_number = requests[0].page_number }, .result = if (self.completion) |failure| .{ .item_error = failure } else .{ .value = try alloc.dupe(u8, "[{\"text\":\"Invoice reference 12345 and total USD 42.00. This is the complete readable document text needed for the review regression.\"}]") } };
             return .{ .items = items, .execution = inference_work.ExecutionReport.serial(1), .executed_model_revision = self.executed_revision };
         }
     };
@@ -69028,6 +69077,7 @@ test "document preparation enforces execution bytes pixels provider guards and O
         job.original_first = null;
     }
     fake.refusal = null;
+    fake.completion = .{ .cause = error.ReadOutputTruncated };
     // The provider claims pinning support, but missing or different actual
     // execution identity must never make speculative output reusable. This
     // also covers discovery A -> execution B -> discovery A rollback.
@@ -69042,34 +69092,51 @@ test "document preparation enforces execution bytes pixels provider guards and O
     job.original_first.?.deinit(owned);
     job.original_first = null;
     fake.executed_revision = @splat(1);
+    fake.completion = .{ .cause = error.ReadExecutionTimeout, .retryable = true };
     try job.computeFirstPage(producer);
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expect(!job.computed and job.window != null);
+    job.original_first.?.deinit(owned);
+    job.original_first = null;
+    fake.completion = null;
+    try job.computeFirstPage(producer);
+    try std.testing.expectEqual(@as(usize, 4), fake.calls);
     try std.testing.expect(job.computed and job.window == null);
     try std.testing.expectEqual(@as(?u16, 72), units[0].ocr_render_dpi);
     try std.testing.expectEqual(@as(?u16, 72), units[0].ocr_effective_render_dpi);
     // A completely white page skips the provider even during lookahead.
     // The owner can consume that result without obtaining a cropped window.
     const page = &units[0];
-    page.deinit(owned);
-    page.* = try cloneDocumentExtractionUnit(owned, .{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("pdf_text"), .page_number = 1, .extraction_status = @constCast("pending_ocr"), .native_text_diagnostics = .{}, .ocr_trigger_reasons = @constCast("too_short") });
-    if (job.original_first) |*old| old.deinit(owned);
-    job.original_first = null;
-    job.config.content_aware = true;
-    job.config.pinned_ocr_reader = true;
-    job.computed = false;
-    const blank_lease = try PdfWindowCompositeLease.create(a, a, &manager, 16, 1024 * 1024, 1);
-    const mem = blank_lease.allocator();
-    const blank = try mem.alloc(std.meta.Child(@FieldType(document_extraction_mod.RenderedPdfPageRasterBatch, "results")), 1);
-    blank[0] = .{ .page_number = 1, .rendered = .{ .bytes = try mem.alloc(u8, 64 * 64 * 4), .pixel_format = .rgba8, .width = 64, .height = 64, .stride = 256, .requested_dpi = 72, .effective_dpi = 72 } };
-    @memset(blank[0].rendered.?.bytes, 255);
-    const blank_parts = try a.alloc([]u8, 1);
-    blank_parts[0] = try a.dupe(u8, "[]");
-    blank_lease.finishRendering();
-    job.window = .{ .metadata_alloc = a, .unit_indices = try a.dupe(usize, &.{0}), .planned_parts_json = blank_parts, .batch = .{ .raster = .{ .results = blank, .requested_parallelism = 1, .peak_launched_workers = 1, .peak_parallelism = 1, .peak_admitted_pixels = 4096, .peak_admitted_bytes = 16384, .thread_spawn_fallbacks = 0 } }, .lease = blank_lease, .page_output_bytes_cap = 16384 };
-    try job.computeFirstPage(producer);
-    try std.testing.expect(job.computed and job.window == null and !page.ocr_attempted);
-    try std.testing.expectEqualStrings("skipped_blank", page.extraction_status.?);
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    for ([_]?anyerror{ null, error.ReadOutputTruncated, error.DocumentUnresolved }, 0..) |completion, n| {
+        page.deinit(owned);
+        page.* = try cloneDocumentExtractionUnit(owned, .{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(if (completion != null) "native text" else ""), .method = @constCast("pdf_text"), .page_number = 1, .extraction_status = @constCast("pending_ocr"), .native_text_diagnostics = .{}, .ocr_trigger_reasons = @constCast("too_short") });
+        if (job.original_first) |*old| old.deinit(owned);
+        job.original_first = null;
+        job.config.content_aware = true;
+        job.config.pinned_ocr_reader = true;
+        job.computed = false;
+        const blank_lease = try PdfWindowCompositeLease.create(a, a, &manager, 16, 1024 * 1024, 1);
+        const mem = blank_lease.allocator();
+        const blank = try mem.alloc(std.meta.Child(@FieldType(document_extraction_mod.RenderedPdfPageRasterBatch, "results")), 1);
+        blank[0] = .{ .page_number = 1, .rendered = .{ .bytes = try mem.alloc(u8, 64 * 64 * 4), .pixel_format = .rgba8, .width = 64, .height = 64, .stride = 256, .requested_dpi = 72, .effective_dpi = 72 } };
+        @memset(blank[0].rendered.?.bytes, 255);
+        const blank_parts = try a.alloc([]u8, 1);
+        blank_parts[0] = try a.dupe(u8, "[]");
+        blank_lease.finishRendering();
+        job.window = .{ .metadata_alloc = a, .unit_indices = try a.dupe(usize, &.{0}), .planned_parts_json = blank_parts, .batch = .{ .raster = .{ .results = blank, .requested_parallelism = 1, .peak_launched_workers = 1, .peak_parallelism = 1, .peak_admitted_pixels = 4096, .peak_admitted_bytes = 16384, .thread_spawn_fallbacks = 0 } }, .lease = blank_lease, .page_output_bytes_cap = 16384 };
+        fake.completion = if (completion) |cause| .{ .cause = cause } else null;
+        try job.computeFirstPage(producer);
+        try std.testing.expectEqual(@as(usize, 4) + n, fake.calls);
+        if (completion) |cause| {
+            try std.testing.expect(job.computed and job.window == null and page.ocr_attempted);
+            try std.testing.expectEqualStrings("failed_ocr", page.extraction_status.?);
+            try std.testing.expectEqualStrings(@errorName(cause), extraction_completion.unitFailureCode(page.extraction_warning.?));
+            try std.testing.expectEqualStrings("native text", page.text);
+            try std.testing.expectEqual(false, page.ocr_failure_retryable.?);
+            continue;
+        }
+        try std.testing.expect(job.computed and job.window == null and !page.ocr_attempted);
+        try std.testing.expectEqualStrings("skipped_blank", page.extraction_status.?);
+    }
 }
 
 test "document preparation reclaims completed text and pinned source before foreground admission" {

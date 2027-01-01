@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -95,11 +96,13 @@ func (t *rangeThrottle) Error() string {
 }
 
 func rangeDelay(value string, now time.Time) time.Duration {
-	if secs, err := strconv.ParseUint(value, 10, 32); err == nil {
-		return time.Duration(secs) * time.Second
+	value = strings.TrimSpace(value)
+	if secs, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		// Saturate rather than wrap an unusually long server delay and retry early.
+		return time.Duration(min(secs, uint64((1<<63-1)/time.Second))) * time.Second
 	}
 	if when, err := http.ParseTime(value); err == nil {
-		return when.Sub(now)
+		return max(0, when.Sub(now))
 	}
 	return 0
 }
@@ -134,7 +137,12 @@ func (part archiveRange) fetch(ctx context.Context, client *http.Client, source 
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			file.Close()
+		}
+	}()
 	hash := sha256.New()
 	copied, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, n+1))
 	if err != nil {
@@ -148,6 +156,7 @@ func (part archiveRange) fetch(ctx context.Context, client *http.Client, source 
 	if _, err := file.Write(hash.Sum(nil)); err != nil {
 		return err
 	}
+	closed = true
 	return file.Close()
 }
 
@@ -181,21 +190,61 @@ func archiveRangeDir(prefix string) string {
 	return filepath.Join(filepath.Dir(prefix), fmt.Sprintf(".ranges-%x", id))
 }
 
+func archiveWave(dir string, offset, size, chunkSize int64, width int) []archiveRange {
+	parts := make([]archiveRange, 0, width)
+	for offset < size && len(parts) < width {
+		end := offset + min(size-offset, chunkSize-offset%chunkSize)
+		parts = append(parts, archiveRange{offset, end, filepath.Join(dir, fmt.Sprintf("%d-%d", offset, end))})
+		offset = end
+	}
+	return parts
+}
+
+// A crash can advance the contiguous prefix without unlinking any scratch
+// parts. Keep only intervals still reachable in the next four slots, even
+// if the new process has a different width. No directory scan per wave.
+func resumeArchiveRanges(dir string, offset, size, chunkSize int64) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	keep := archiveWave(dir, offset, size, chunkSize, maxArchiveStreams)
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		names, err := f.Readdirnames(64)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	entries:
+		for _, name := range names {
+			for _, part := range keep {
+				if name == filepath.Base(part.path) {
+					continue entries
+				}
+			}
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+}
+
 func appendArchiveRanges(client *http.Client, file *os.File, source string, offset, size int64, streams int, chunkSize int64) error {
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
 	dir := archiveRangeDir(file.Name())
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := resumeArchiveRanges(dir, offset, size, chunkSize); err != nil {
 		return err
 	}
 	for offset < size {
-		batch := make([]archiveRange, 0, streams)
-		for next := offset; next < size && len(batch) < streams; {
-			end := next + min(size-next, chunkSize-next%chunkSize)
-			batch = append(batch, archiveRange{next, end, filepath.Join(dir, fmt.Sprintf("%d-%d", next, end))})
-			next = end
-		}
+		batch := archiveWave(dir, offset, size, chunkSize, streams)
 		// Back off the entire wave. Honor a long Retry-After by stopping
 		// and leaving all verified parts available to the operator.
 		for attempt := 0; ; attempt++ {
@@ -219,13 +268,14 @@ func appendArchiveRanges(client *http.Client, file *os.File, source string, offs
 			if !errors.As(err, &throttle) {
 				return err
 			}
+			delay := time.Second << attempt
 			for _, wait := range waits {
-				throttle.wait = max(wait, throttle.wait)
+				delay = max(wait, delay)
 			}
-			if attempt >= 2 || throttle.wait > time.Minute {
-				return throttle
+			if attempt >= 2 || delay > time.Minute {
+				return &rangeThrottle{delay}
 			}
-			time.Sleep(max(time.Second<<attempt, throttle.wait))
+			time.Sleep(delay)
 		}
 		for _, part := range batch {
 			in, err := os.Open(part.path)

@@ -34,6 +34,7 @@ def advance(queue):
         prepare=queue.prepare_oldest,
         audit=queue.audit_and_checkpoint,
         submit=queue.preflight_and_append,
+        reconcile=queue.reconcile_intent,
     )
 ```
 
@@ -49,9 +50,13 @@ def advance(queue):
   false. A successful one commits its checkpoint before returning true.
 * `preflight_and_append` checks live indexes, authorization and pause state
   again. For a sealed batch, persist an exclusive intent before one append.
-  For an existing intent, reconcile the matching completed load checkpoint
-  without issuing a second write. Stop for inspection on an ambiguous
-  result. Return false only when waiting for index reconciliation.
+  Return true for a recorded submission and false only when waiting for
+  index reconciliation.
+* Only `reconcile_intent` handles an existing intent. Match the completed
+  load receipt, source binding, record count and final input offset. Mark
+  the batch submitted and return true without issuing a second write.
+  Omit this callback to stop on any interrupted append. Ambiguous decisions
+  stop the tick for inspection.
 * Keep archive staging, reporting, manual holds and alias changes separate.
   One tick can audit a finished batch and submit its successor immediately.
   It cannot chain through multiple submissions.
@@ -63,6 +68,8 @@ can now prepare the next primary while the owner finishes the current
 document. One lookahead shares the existing two slots, admission limits and
 cancellation. The owner alone runs recovery, publication and cursor advancement.
 Detector, comparison and preservation dependencies stay with the owner.
+A revision-matched, nonretryable truncated or unresolved page goes straight
+to foreground recovery evaluation without repeating the primary read.
 A missing or changed model generation leaves execution on the ordinary path.
 Both local discovery and the remote reader catalog use the validated install
 receipt generation for immutable selectors. Remote reuse also requires the
@@ -117,7 +124,8 @@ metadata plan, destination and byte budget unchanged.
 Parallel mode requests disjoint 32 MiB byte ranges, validates each HTTP 206
 response and appends in order. Allow up to 128 MiB of temporary space per
 active archive in addition to the ZIP. A restart validates scratch parts
-against their appended SHA-256 digests. The ordinary contiguous prefix also
+against their appended SHA-256 digests and prunes obsolete intervals before
+the next download, including when the stream count changes. The prefix also
 supports resuming with one stream. The final size, archive hashes and ZIP
 directory must pass before publication. A range rejection stops the run.
 A throttle cancels the wave and backs off twice at most. Observe any longer
