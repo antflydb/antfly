@@ -22,6 +22,8 @@ import time
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.util import Timeout
+
 from conftest import (
     ANTFLY_PUBLIC_API_ROOT,
     AUTH_BOOTSTRAP_PASSWORD,
@@ -425,11 +427,13 @@ def enroll_store_root_once(
             time.sleep(min(0.1, remaining))
             continue
         try:
+            # A gateway can spend 12 s obtaining a linearizable catalog read.
+            # Allow that read to finish without renewing the enrollment budget.
             status = client.post(
                 f"{target}/store-roots/enrollment-status",
                 json=identity,
                 auth=auth,
-                timeout=min(5.0, remaining),
+                timeout=Timeout(total=remaining, connect=5, read=13),
                 allow_redirects=False,
             )
         except (requests.Timeout, requests.ConnectionError) as error:

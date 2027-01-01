@@ -19,14 +19,56 @@ Passing subsets on different binaries cannot qualify a release.
 | [Migration](../../zig/ENCRYPTION.md#verify-a-cold-migration) | Keep the original backend through restart. Use v0.3.12 for released-writer runs. Verify the old Lite executable and the selected export separately. |
 | [Replication](../../zig/ENCRYPTION.md#local-encrypted-replica-recovery) | Require original acknowledgements and fencing for standby. Distinguish a cold voter restart from a detached and remounted volume. |
 | [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
-| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Reconcile the four kind reports against one installed image. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
+| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Check all four kind reports against one installed binary and one cluster UID. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
 
 The dated entries below record observations on specific builds. The
 [latest checks](#current-follow-up-checks) track the updated acceptance criteria.
 
 ### Current follow-up checks
 
-The release verifier requires 300 named checks. Eight
+The branch now includes [#2358](https://github.com/antflydb/antfly/pull/2358)
+from main at `611d20a987`. The reader uses one analyzer lease for lexical
+planning and capture. A canceled wait must return the original authority
+error and release earlier pins, including the ranking snapshot when the
+parent filter is waiting. The [release contract](../../scripts/recovery/encryption_qualification.py)
+adds nine required results for analyzer admission, replay, highlight
+sources, statistics and sorting. The focused offline guards passed
+415 tests (log `6115e1ab7dff`). The native checks still need a log
+from this revision.
+
+The encrypted checkpoint run on CLI `83bf18629f8b` hit a cold GET
+timeout, an unconfirmed store-root enrollment, a pgwire startup disconnect
+and a misdirected ticket check. An altered parameter produced SQLSTATE
+`42501` during observation. The fixture now requires the denial on the
+altered EXECUTE itself and observes only the unchanged ticket before and
+afterward. A lost denial fails the case. Enrollment status reads can use
+13 seconds within the same 30-second budget, without resubmitting an
+uncertain enrollment. The CI selection passed 412 tests with network and
+process creation disabled (log `89a7f0176f2c`). The live cases need
+fresh clusters.
+
+### Results before #2358
+
+The stripped Debug package includes CLI `a2a7bdd03438` and
+library `36a9519d03b5`.
+All 7,344 native input hashes matched the worktree at `0280b18f2d`
+(manifest `56033f3f3e87`). The three focused builds completed
+277, 45 and 43 steps. All 830 tests passed. The verifier found
+all 19 selected results, including the six handoff tests and the buffered
+response test (log `1542deb70b01`). Both v0.3.12 Lite upgrades passed
+on this CLI with two verified APFS remounts in 20.60 s (report
+`548ced10cca9`). All six volume tests passed in 486.63 s, including
+three encrypted APFS recovery cases (log `ae08a2530999`).
+
+The architecture, lifecycle and recovery suite passed 9,563 tests
+on this package in 786.30 s (log `a68e96535b45`). It used the
+300-check inventory and ran the managed SQL accounting tests, storage
+policy, voter handoff, release and authorization guards. Separate schema
+runs passed eight plan tests and eleven checkpoint tests (log
+`6a1e7bad4767`). The release gate still requires a native log with all
+mandatory checks and ten live drills on one candidate.
+
+The verifier at this revision required 300 named checks. Eight
 [checkpoint handoff checks](../../scripts/recovery/encryption_qualification.py)
 cover the distinction between a decoder and a durable marker, QuePaxa
 compaction, transfer keys, return receipts, payload completion, journal
@@ -50,12 +92,33 @@ and revocation. The CLI below predates those changes.
 | SQL owners on CLI `83bf18629f8b` | All 33 passed together on encrypted APFS in 1,479.31 s. This includes 28 boot and foreign-key cases and five restore-successor cases. | Report `6c66c72cba10` |
 | Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
 
+The local Kubernetes runner checks the UID of the active `kube-system`
+namespace before and after each drill. All four reports must have the
+same cluster name and UID. A cluster rebuilt under the same name needs
+a fresh set of reports. The kind recovery, receipt, volume and WAL tests
+passed all 719 cases with CLI `83bf18629f8b` and library `36a9519d03b5`
+in 93.73 s (log `d70fb6ae3438`). The live four-drill run on Linux is
+a separate requirement.
+
+On library `36a9519d03b5` all 18 managed SQL queries passed on a
+temporary encrypted APFS volume (Debug, no timing samples, report
+`7509e1b5beda`). With 257 rows of 512 private bytes each, the public
+join opened five cells on the filtered input and none on the sparse
+input. The private join opened 257 on each input. Granting index access
+reduced examined records from 257 to two with the same two decrypted
+cells. The shared private producer opened 257 cells across two references,
+compared with 514 for two independent scans. The 32 benchmark tests
+include redistribution of work between scans with an unchanged total.
+
 The native run on CLI `83bf18629f8b` completed 1,705 build steps and
 43 retrieval steps (log `9b0e1d28a3ab`). The 150 component summaries
 recorded 9,863 passes, 13 skips and no failures or leaks. Components
 overlap. The log includes 293 of the 300 required names. Six storage
 handoff checks and the buffered delivery case need a fresh run on the
-updated sources. This log cannot qualify the newer build.
+updated sources. This log cannot qualify the newer build. The independent
+[reader checks](../../zig/ENCRYPTION.md#what-a-retained-reader-check-proves)
+passed for all three modes on this earlier package. Both 4,096-range
+proof cases used 64 pages and the largest wire page was 462,083 bytes.
 
 The encrypted QuePaxa document transfer on that CLI timed out during
 decrypted verification after the public read pass. The six unanswered
@@ -64,9 +127,13 @@ shares 120 seconds across all rows and reports the row position,
 process exits and error classes on failure. The first access decision
 is final. Successful decryption still requires the exact version and
 contents of each recovered row. The fixture never replays an uncertain
-write. The focused suite passed 44 cases (log `49b90a176248`). The
-offline CI list passed 405 cases in 18.45 s with network calls and
-child processes disabled (log `ea83424bec0f`). A live rerun is required.
+write. The former five-second socket timeout could abandon either of
+two catalog calls with 12-second budgets. A cold GET now allows up to
+30 seconds to read, with a five-second connection cap and the remaining
+pass budget applied to both. It never follows a redirect. The focused
+suite passed 45 cases (log `6bb30099e6cb`). The offline CI list passed
+406 cases in 50.25 s with network calls and child processes disabled
+(log `90aaea7aed8e`). A live rerun is required.
 
 On CLI `712570ccae2d`, 32 of 33 SQL owner cases passed. The remaining
 case encountered local address exhaustion while reading boot status
@@ -1039,7 +1106,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-300 engine regressions and ten packaged drills. The query builder must
+309 engine regressions and ten packaged drills. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior

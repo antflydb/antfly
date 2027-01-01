@@ -3467,31 +3467,14 @@ class CliTests(unittest.TestCase):
                 b"",
             )
 
-    def test_pcre_empty_utf_iteration_is_bytewise_across_platforms(self):
-        self.write("pinned-utf.txt", "éΣ\naéa\n")
-        count = b"10\n"
-        self.assertEqual(
-            self.raw_cli("-P", "--count-matches", "", "pinned-utf.txt").stdout, count
-        )
-        self.assertEqual(
-            self.raw_cli(
-                "--engine=auto", "--count-matches", "(?=)", "pinned-utf.txt"
-            ).stdout,
-            count,
-        )
-        self.assertEqual(
-            self.raw_cli(
-                "-P", "--no-pcre2-unicode", "--count-matches", "", "pinned-utf.txt"
-            ).stdout,
-            b"10\n",
-        )
-        self.assertEqual(
-            self.raw_cli("--count-matches", "", "pinned-utf.txt").stdout, b"10\n"
-        )
-
-    @unittest.skipUnless(shutil.which("rg"), "optional empty UTF match oracle")
-    def test_empty_matches_respect_each_engines_utf_mode(self):
-        self.write("utf", "éΣ\naéa\n")
+    def test_empty_matches_advance_one_byte_in_every_utf_mode(self):
+        # Some builds of rg 16 advance by a Unicode scalar in PCRE mode.
+        # COMPATIBILITY.md pins the byte offsets, including inside UTF-8.
+        text = "éΣ\naéa\n"
+        self.write("utf", text)
+        lines = text.encode().splitlines()
+        count = f"{sum(len(line) + 1 for line in lines)}\n".encode()
+        replaced = b"".join(re.sub(b"", b"R", line) + b"\n" for line in lines)
         for flags, patterns in [
             ([], ["", "(?:)"]),
             (["--no-unicode"], ["", "(?:)"]),
@@ -3500,20 +3483,14 @@ class CliTests(unittest.TestCase):
             (["--engine=auto"], ["(?=)"]),
         ]:
             for pattern in patterns:
-                for output in [["--count-matches"], ["-r", "R"]]:
+                for output, expected in [
+                    (["--count-matches"], count),
+                    (["-r", "R"], replaced),
+                ]:
                     with self.subTest(flags=flags, pattern=pattern, output=output):
-                        args = [*flags, *output, pattern, "utf"]
-                        expected = subprocess.run(
-                            ["rg", *args],
-                            cwd=self.root,
-                            env=self.env,
-                            capture_output=True,
-                            timeout=5,
-                            check=False,
-                        )
                         self.assertEqual(
-                            self.raw_cli(*args, code=expected.returncode).stdout,
-                            expected.stdout,
+                            self.raw_cli(*flags, *output, pattern, "utf").stdout,
+                            expected,
                         )
 
     @unittest.skipUnless(shutil.which("rg"), "optional empty-match boundary oracle")
@@ -3616,30 +3593,18 @@ class CliTests(unittest.TestCase):
             self.raw_cli("--count-matches", "k+", "dense").stdout, b"131072\n"
         )
 
-    @unittest.skipUnless(shutil.which("rg"), "optional engine selection oracle")
     def test_auto_selects_one_engine_for_the_pattern_set(self):
         self.write("utf", "éΣ\n")
-        for patterns in [["", "(?=)"], ["(?=)", ""], ["(?:)", "(?=)"]]:
-            args = [
-                "--engine=auto",
-                "--count-matches",
-                "-e",
-                patterns[0],
-                "-e",
-                patterns[1],
-                "utf",
-            ]
-            expected = subprocess.run(
-                ["rg", *args],
-                cwd=self.root,
-                env=self.env,
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-            self.assertEqual(
-                self.raw_cli(*args, code=expected.returncode).stdout, expected.stdout
-            )
+        for first, second in [("", "(?=)"), ("(?=)", ""), ("(?:)", "(?=)")]:
+            with self.subTest(first=first, second=second):
+                args = ["--engine=auto", "-e", first, "-e", second]
+                self.assertEqual(
+                    self.raw_cli(*args, "--count-matches", "utf").stdout, b"5\n"
+                )
+                self.assertEqual(
+                    self.raw_cli(*args, "-r", "R", "utf").stdout,
+                    b"R\xc3R\xa9R\xceR\xa3R\n",
+                )
 
     def test_typescript_grammar_reaches_decision_evidence(self):
         self.server.mode = "exploration"
@@ -7917,6 +7882,93 @@ class CliTests(unittest.TestCase):
             summary = next(r for r in registered if r["type"] == "summary")
             self.assertTrue(summary["stats"]["complete"])
             self.assertEqual(summary["stats"]["matches"], len(matches(registered)))
+
+    def test_workspace_rebinds_missing_ignore_ancestors(self):
+        self.write("src/a.txt", "initial\n")
+        (self.root / "config").mkdir()
+        with self.workspace("--workspace-watch", "src") as (_, request):
+            can_reuse = request("refresh")[0]["discovery_reused"]
+        for parent in ("config/sub", "missing"):
+            rule = f"{parent}/rules"
+            with (
+                self.subTest(rule=rule),
+                self.workspace("--workspace-watch", "--ignore-file", rule, "src") as (
+                    ready,
+                    request,
+                ),
+            ):
+                self.assertEqual(ready["files"], 1)
+                if can_reuse:
+                    self.assertTrue(request("refresh")[0]["discovery_reused"])
+                (self.root / parent).mkdir()
+                self.assertEqual(request("refresh")[0]["files"], 1)
+                self.write(rule, "*.txt\n")
+                changed = request("refresh")[0]
+                self.assertEqual(changed["files"], 0)
+                self.assertEqual(
+                    changed["revision"],
+                    request("refresh", force_rescan=True)[0]["revision"],
+                )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink path resolution")
+    def test_workspace_missing_ignore_inputs_follow_physical_paths(self):
+        self.write("src/a.txt", "initial\n")
+        (self.root / "external/child").mkdir(parents=True)
+        (self.root / "link").symlink_to("external/child")
+        (self.root / "dangling").symlink_to("external/rules")
+        for rule in ["link/../rules", "dangling"]:
+            with (
+                self.subTest(rule=rule),
+                self.workspace("--workspace-watch", "--ignore-file", rule, "src") as (
+                    ready,
+                    request,
+                ),
+            ):
+                self.assertEqual(ready["files"], 1)
+                rules = self.write("external/rules", "*.txt\n")
+                changed = request("refresh")[0]
+                self.assertEqual(changed["files"], 0)
+                self.assertEqual(
+                    changed["revision"],
+                    request("refresh", force_rescan=True)[0]["revision"],
+                )
+                rules.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink path resolution")
+    def test_workspace_revalidates_indirect_ignore_parent_replacements(self):
+        self.write("src/a.txt", "initial\n")
+        for mode in ["moved", "redirected", "existing"]:
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                (root / "aliases").mkdir(parents=True)
+                original = root / "data/deep/child"
+                original.mkdir(parents=True)
+                if mode == "existing":
+                    (original / "rules").write_text("*.md\n")
+                current = root / "aliases/current"
+                current.symlink_to(original)
+                (self.root / f"link-{mode}").symlink_to(current)
+                with self.workspace(
+                    "--workspace-watch", "--ignore-file", f"link-{mode}/rules", "src"
+                ) as (ready, request):
+                    self.assertEqual(ready["files"], 1)
+                    self.assertEqual(request("refresh")[0]["files"], 1)
+                    if mode == "moved":
+                        original.parent.rename(root / "data/retired")
+                        original.mkdir(parents=True)
+                        (original / "rules").write_text("*.txt\n")
+                    else:
+                        other = root / "other"
+                        other.mkdir()
+                        (other / "rules").write_text("*.txt\n")
+                        current.unlink()
+                        current.symlink_to(other)
+                    changed = request("refresh")[0]
+                    self.assertEqual(changed["files"], 0)
+                    self.assertEqual(
+                        changed["revision"],
+                        request("refresh", force_rescan=True)[0]["revision"],
+                    )
 
     def test_workspace_dirty_refresh_visits_only_changed_entries_and_matches_rescan(
         self,

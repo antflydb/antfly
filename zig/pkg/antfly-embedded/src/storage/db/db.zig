@@ -62473,24 +62473,19 @@ pub const DB = struct {
         // Pin catalog storage as well as analysis before dropping apply:
         // adding an index may relocate the entry array without modifying this
         // entry's analysis. Neither borrowed pointer may outlive its lease.
+        const control: db_query_search.QueryExecutionControl = .{ .cancellation = opts.cancellation, .deadline_ns = opts.execution_deadline_ns };
         {
-            try self.lockApplySharedForPortableRuntime();
-            self.failIfIndexQuarantined(text.index) catch |err| {
-                self.core.unlockApplyShared();
-                return err;
-            };
-            self.core.index_manager.catalog_mutex.lockShared();
-            const selected = self.core.textIndexEntry(text.index) orelse {
-                self.core.index_manager.catalog_mutex.unlockShared();
-                self.core.unlockApplyShared();
-                return error.IndexNotFound;
-            };
-            selected.lockAnalysisShared();
+            try self.lockApplySharedControlled(control.cancellation, control.deadline_ns);
+            var apply_held = true;
+            defer if (apply_held) self.core.unlockApplyShared();
+            try self.failIfIndexQuarantined(text.index);
+            try self.core.index_manager.catalog_mutex.lockSharedControlled(control.cancellation, control.deadline_ns);
+            defer self.core.index_manager.catalog_mutex.unlockShared();
+            const selected = self.core.textIndexEntry(text.index) orelse return error.IndexNotFound;
+            try db_query_search.acquireAnalysisEntry(selected, control);
+            defer selected.unlockAnalysisShared();
             self.core.unlockApplyShared();
-            defer {
-                selected.unlockAnalysisShared();
-                self.core.index_manager.catalog_mutex.unlockShared();
-            }
+            apply_held = false;
             owner.prepare(selected, text) catch |err| return owner.allocationError(err);
         }
         const wait: derived_executor_mod.VisibilityWait = .{ .cancellation = opts.cancellation orelse .none, .deadline_ns = opts.execution_deadline_ns, .clock = self.backend_runtime.monotonicClock() };
@@ -62499,16 +62494,16 @@ pub const DB = struct {
         // ALL captures are released, rather than deadlocking its own worker.
         {
             try wait.check();
-            try self.lockApplySharedForPortableRuntime();
+            try self.lockApplySharedControlled(control.cancellation, control.deadline_ns);
             var locked = true;
             defer if (locked) self.core.unlockApplyShared();
             const sequence = self.core.nextDerivedSequence();
             try self.failIfIndexQuarantined(owner.index_name);
-            self.core.index_manager.catalog_mutex.lockShared();
+            try self.core.index_manager.catalog_mutex.lockSharedControlled(control.cancellation, control.deadline_ns);
             var catalog_held = true;
             defer if (catalog_held) self.core.index_manager.catalog_mutex.unlockShared();
             const entry = self.core.textIndexEntry(owner.index_name) orelse return error.IndexNotFound;
-            entry.lockAnalysisShared();
+            try db_query_search.acquireAnalysisEntry(entry, control);
             const same_projection = entry.instance_id == owner.instance_id and entry.projection_revision == owner.projection_revision and types.indexConfigHash(entry.config) == owner.config_hash;
             entry.unlockAnalysisShared();
             if (!same_projection) return error.PreparedGenerationChanged;
@@ -63433,7 +63428,7 @@ pub const DB = struct {
                 error.OutOfMemory => return err,
                 else => return null,
             };
-            entry.lockAnalysisShared();
+            try db_query_search.acquireAnalysisEntry(entry, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
             defer entry.unlockAnalysisShared();
             const schema = entry.runtime_schema orelse return null;
             break :plan (try doc_values.planAlloc(alloc, schema, requests)) orelse return null;
@@ -63653,16 +63648,21 @@ pub const DB = struct {
         const Control = struct {
             lease: *row_policy_gate_mod.Gate.Lease,
             request: types.SearchRequest,
+            fn checkGrant(raw: *anyopaque) !void {
+                const control: *@This() = @ptrCast(@alignCast(raw));
+                try control.lease.checkAt(@intCast(platform_time.realtimeNs() / std.time.ns_per_s));
+            }
+
             fn check(raw: *anyopaque) !void {
                 const control: *@This() = @ptrCast(@alignCast(raw));
-                if (control.request.cancellation) |signal| if (signal.isCancelled()) return error.Canceled;
+                if (control.request.cancellation) |signal| try signal.check();
                 if (control.request.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
-                try control.lease.checkAt(@intCast(platform_time.realtimeNs() / std.time.ns_per_s));
+                try checkGrant(raw);
             }
         };
         var control: Control = .{ .lease = &lease, .request = scoped };
         try Control.check(&control);
-        const corpus_stats = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.check } });
+        const corpus_stats = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.checkGrant } });
         defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, corpus_stats);
         scoped.distributed_text_stats = corpus_stats;
         try Control.check(&control);
@@ -65071,43 +65071,38 @@ pub const DB = struct {
             }
         }
 
-        var indexed_queries = std.ArrayListUnmanaged(db_query_search.HighlightQuery).empty;
+        // Resolve once, then acquire in catalog order without changing named
+        // query order or dropping a second query against the same index.
+        const Entry = index_manager_mod.IndexManager.TextIndex;
+        const capacity = @max(req.full_text_queries.len, 1);
+        const entries = try alloc.alloc(*Entry, capacity);
+        defer alloc.free(entries);
+        var indexed_queries = try std.ArrayListUnmanaged(db_query_search.HighlightQuery).initCapacity(alloc, capacity);
         defer indexed_queries.deinit(alloc);
-        var locked_entries = std.ArrayListUnmanaged(*index_manager_mod.IndexManager.TextIndex).empty;
-        defer {
-            for (locked_entries.items) |entry| entry.unlockAnalysisShared();
-            locked_entries.deinit(alloc);
-        }
         if (req.full_text_queries.len > 0) {
-            // Composed search executes named queries on their own indexes.
             for (req.full_text_queries) |named| {
                 const entry = self.core.textIndexEntry(named.index_name) orelse continue;
-                var already_locked = false;
-                for (locked_entries.items) |locked| {
-                    if (locked == entry) already_locked = true;
-                }
-                if (!already_locked) {
-                    try locked_entries.append(alloc, entry);
-                    entry.lockAnalysisShared();
-                }
-                try indexed_queries.append(alloc, .{
-                    .query = named.query,
-                    .text_analysis = entry.text_analysis,
-                    .runtime_schema = entry.runtime_schema,
-                });
+                entries[indexed_queries.items.len] = entry;
+                indexed_queries.appendAssumeCapacity(.{ .query = named.query, .text_analysis = .{}, .runtime_schema = null });
             }
         } else if (req.full_text) |query| {
-            const entry = self.core.textIndexEntry(req.primary_text_index_name orelse req.index_name) orelse
+            entries[0] = self.core.textIndexEntry(req.primary_text_index_name orelse req.index_name) orelse
                 self.core.textIndexEntry(null) orelse return;
-            try locked_entries.append(alloc, entry);
-            entry.lockAnalysisShared();
-            try indexed_queries.append(alloc, .{
-                .query = query,
-                .text_analysis = entry.text_analysis,
-                .runtime_schema = entry.runtime_schema,
-            });
+            indexed_queries.appendAssumeCapacity(.{ .query = query, .text_analysis = .{}, .runtime_schema = null });
         }
         if (indexed_queries.items.len == 0) return;
+        const ordered = entries[0..indexed_queries.items.len];
+        const lock_order = if (ordered.len > 1) try alloc.dupe(*Entry, ordered) else ordered;
+        defer if (ordered.len > 1) alloc.free(lock_order);
+        const locked = try db_query_search.acquireAnalysisEntries(lock_order, .{
+            .cancellation = req.cancellation,
+            .deadline_ns = req.execution_deadline_ns,
+        });
+        defer db_query_search.releaseAnalysisEntries(locked);
+        for (indexed_queries.items, ordered) |*query, entry| {
+            query.text_analysis = entry.text_analysis;
+            query.runtime_schema = entry.runtime_schema;
+        }
         if (passages) {
             try db_query_search.attachPassageHighlights(alloc, options, indexed_queries.items, result.hits, req.cancellation orelse .none);
         }
@@ -65408,7 +65403,7 @@ pub const DB = struct {
         if (selected == null or !std.mem.eql(u8, selected.?, hint.field)) return null;
         const fragment = db_query_search.longestAsciiFragment(hint.contains) orelse return null;
         const physical = blk: {
-            entry.lockAnalysisShared();
+            try db_query_search.acquireAnalysisEntry(entry, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
             defer entry.unlockAnalysisShared();
             break :blk (try db_query_search.valueRepresentation(a, entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, hint.field, "substring")) orelse return null;
         };
@@ -67262,7 +67257,11 @@ pub const DB = struct {
                         execution_req.primary_text_index_name,
                         execution_req.index_name,
                     )) orelse break :blk null;
-                    entry.lockAnalysisShared();
+                    try db_query_search.acquireAnalysisEntry(entry, .{
+                        .cancellation = execution_req.cancellation,
+                        .deadline_ns = execution_req.execution_deadline_ns,
+                        .worker_stop = worker_stop,
+                    });
                     defer entry.unlockAnalysisShared();
                     const scratch = @import("../../sql/memory_budget.zig").reclaimingAllocator(alloc);
                     break :blk if (try logicalFilterRequiresStoredScan(scratch, logical, entry)) entry.config.name else null;
@@ -67283,6 +67282,7 @@ pub const DB = struct {
             null
         else
             try db_query_search.resolveStructuredTextDocNumFilterForComposedAlloc(alloc, execution_req, .{
+                .control = .{ .cancellation = execution_req.cancellation, .deadline_ns = execution_req.execution_deadline_ns, .worker_stop = worker_stop },
                 .load_stored = loadStoredSearchDocumentCallback,
                 .load_many_stored_values = loadStoredSearchDocumentManyCallback,
                 .open_logical_sources = openStoredLogicalSourcesCallback,
@@ -67309,7 +67309,6 @@ pub const DB = struct {
             execution_req.filter_query_json = "";
             execution_req.exclusion_query_json = "";
         }
-        try self.proveTextQueryAccessPaths(if (worker_stop != null) alloc else self.alloc, execution_req.index_name, text_query);
         const native_search = @import("../../search/search.zig");
         if (builtin.is_test) if (probe) |test_probe| {
             if (test_probe.meet_in_retrieval) native_search.test_execution_probe = .{
@@ -67363,66 +67362,6 @@ pub const DB = struct {
         return result;
     }
 
-    fn proveTextQueryAccessPaths(self: *DB, alloc: Allocator, index_name: ?[]const u8, text_query: types.TextQuery) !void {
-        switch (text_query) {
-            .term => |term| try self.proveTextFieldAccessPath(alloc, index_name, term.field, null, .slice),
-            .match => |match| try self.proveTextFieldAccessPath(alloc, index_name, match.field, match.analyzer, .slice),
-            .multi_match_bool_prefix => |multi_match| {
-                for (multi_match.fields) |field| try self.proveMultiMatchBoolPrefixAccessPaths(alloc, index_name, field.field);
-            },
-            .prefix => |prefix| try self.proveTextFieldAccessPath(alloc, index_name, prefix.field, null, .automaton_select),
-            .wildcard => |wildcard| try self.proveTextFieldAccessPath(alloc, index_name, wildcard.field, null, .automaton_select),
-            .regexp => |regexp| try self.proveTextFieldAccessPath(alloc, index_name, regexp.field, null, .automaton_select),
-            .fuzzy => |fuzzy| try self.proveTextFieldAccessPath(alloc, index_name, fuzzy.field, null, .automaton_select),
-            .bool_query => |bool_query| {
-                for (bool_query.must) |child| try self.proveTextQueryAccessPaths(alloc, index_name, child);
-                for (bool_query.should) |child| try self.proveTextQueryAccessPaths(alloc, index_name, child);
-                for (bool_query.must_not) |child| try self.proveTextQueryAccessPaths(alloc, index_name, child);
-            },
-            else => {},
-        }
-    }
-
-    fn proveTextFieldAccessPath(self: *DB, alloc: Allocator, index_name: ?[]const u8, field: []const u8, analyzer: ?[]const u8, fragment: algebraic_mod.ir.TensorFragment) !void {
-        _ = try self.core.index_manager.planFullTextLexicalAccessPathAlloc(alloc, index_name, field, analyzer, fragment) orelse return error.IndexNotFound;
-    }
-
-    fn proveOptionalTextFieldAccessPath(self: *DB, alloc: Allocator, index_name: ?[]const u8, field: []const u8, fragment: algebraic_mod.ir.TensorFragment) !bool {
-        const plan = try self.core.index_manager.planFullTextLexicalAccessPathAlloc(alloc, index_name, field, null, fragment);
-        return plan != null;
-    }
-
-    fn proveMultiMatchBoolPrefixAccessPaths(self: *DB, alloc: Allocator, index_name: ?[]const u8, field: []const u8) !void {
-        if (std.mem.endsWith(u8, field, "._index_prefix")) {
-            try self.proveTextFieldAccessPath(alloc, index_name, field, null, .slice);
-            return;
-        }
-
-        try self.proveTextFieldAccessPath(alloc, index_name, field, null, .slice);
-        try self.proveTextFieldAccessPath(alloc, index_name, field, null, .automaton_select);
-        if (isSearchAsYouTypeGeneratedFieldName(field)) return;
-
-        const two_gram = try std.fmt.allocPrint(alloc, "{s}._2gram", .{field});
-        defer alloc.free(two_gram);
-        const has_two_gram = try self.proveOptionalTextFieldAccessPath(alloc, index_name, two_gram, .slice);
-        if (has_two_gram) _ = try self.proveOptionalTextFieldAccessPath(alloc, index_name, two_gram, .automaton_select);
-
-        const three_gram = try std.fmt.allocPrint(alloc, "{s}._3gram", .{field});
-        defer alloc.free(three_gram);
-        const has_three_gram = try self.proveOptionalTextFieldAccessPath(alloc, index_name, three_gram, .slice);
-        if (has_three_gram) _ = try self.proveOptionalTextFieldAccessPath(alloc, index_name, three_gram, .automaton_select);
-
-        const index_prefix = try std.fmt.allocPrint(alloc, "{s}._index_prefix", .{field});
-        defer alloc.free(index_prefix);
-        _ = try self.proveOptionalTextFieldAccessPath(alloc, index_name, index_prefix, .slice);
-    }
-
-    fn isSearchAsYouTypeGeneratedFieldName(field: []const u8) bool {
-        return std.mem.endsWith(u8, field, "._2gram") or
-            std.mem.endsWith(u8, field, "._3gram") or
-            std.mem.endsWith(u8, field, "._index_prefix");
-    }
-
     fn textQueryMetricIndexName(self: *DB, req: types.SearchRequest) ?[]const u8 {
         if (req.index_name) |name| return name;
         const entry = self.core.textIndexEntry(null) orelse return null;
@@ -67434,7 +67373,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("collectSearchRequestTextStats", .{ self, alloc, req });
         var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         defer row_policy_lease.release();
-        try self.lockApplySharedForPortableRuntime();
+        try self.lockApplySharedControlled(req.cancellation, req.execution_deadline_ns);
         defer self.core.unlockApplyShared();
         _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
         const values = try db_query_search.collectSearchRequestTextStats(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), .{
@@ -74002,7 +73941,6 @@ pub const DB = struct {
         const name = try arena.allocator().dupe(u8, entry.config.name);
         try self.failIfIndexQuarantined(name);
 
-        try self.proveTextQueryAccessPaths(a, name, term);
         var seq = self.core.nextDerivedSequence();
         // Pin first. The worker advances its watermark before publishing
         // the pair. Reading these in reverse can reject a newer valid pair.
@@ -74025,8 +73963,12 @@ pub const DB = struct {
         if (seq < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
         var schema = self.core.acquireSchemaView();
         errdefer if (schema) |*v| v.release();
-        entry.lockAnalysisShared();
+        try db_query_search.acquireAnalysisEntry(entry, .{
+            .cancellation = req.cancellation,
+            .deadline_ns = req.execution_deadline_ns,
+        });
         defer entry.unlockAnalysisShared();
+        try db_query_search.proveTextQueryAccessPathsLocked(a, entry, term);
         const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
             .root = self.core.root_generation,
             .schema = self.core.schemaNamespaceGeneration(),
@@ -138662,6 +138604,9 @@ test "db cached chunk cleanup survives another failed shared batch request" {
         .blocked_error = error.UnsupportedEmbeddingProvider,
     };
     var db = try DB.open(alloc, std.mem.span(path), .{
+        // Let the foreground drain cover the source batch. An asynchronous
+        // cleanup can already have advanced replay to a later sequence.
+        .start_optional_runtime_workers = false,
         .enrichment = .{
             .owner_id = "worker-a",
             .dense_embedder = gated.interface(),
@@ -138689,7 +138634,10 @@ test "db cached chunk cleanup survives another failed shared batch request" {
         },
         .sync_level = .write,
     });
+    const source_sequence = db.core.nextEnrichmentSequence();
     try std.testing.expectError(error.EnrichmentWorkerFailed, db.runUntilIdle());
+    // Cleanup of B must leave A's original failure observable by sequence.
+    try std.testing.expectError(error.EnrichmentWorkerFailed, db.enrichment_runtime.?.catchUpUntilForDrain(source_sequence));
     try std.testing.expect(gated.snapshot().blocked_requests > 0);
 
     const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:b", "chunk", "body_chunks_v1");
@@ -211895,6 +211843,164 @@ test "logical query primary lexical planning takes one analysis lease" {
     try std.testing.expectEqualStrings("final", result.hits[0].id);
 }
 
+test "text search pins ranking and filter analysis before replay closes admission" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("ranking-filter-analysis");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{});
+    defer db.close();
+    for ([_][]const u8{ "first", "second" }) |name| {
+        try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    }
+    try db.batch(.{ .writes = &.{
+        .{ .key = "final", .value = "{\"body\":\"keep\"}" },
+        .{ .key = "other", .value = "{\"body\":\"keep skip\"}" },
+        .{ .key = "outside", .value = "{\"body\":\"outside\"}" },
+    }, .sync_level = .full_index });
+
+    const Entry = index_manager_mod.IndexManager.TextIndex;
+    const Counter = std.atomic.Value(usize);
+    const Probe = struct {
+        db: *DB,
+        rank: []const u8,
+        filter: []const u8,
+        peers: ?*Counter = null,
+        cancel: std.atomic.Value(bool) = .init(false),
+        writer_thread: ?std.Thread = null,
+        completed: bool = false,
+        failure: ?anyerror = null,
+
+        threadlocal var active: *@This() = undefined;
+
+        fn writer(self: *@This(), text: *Entry) void {
+            const lock = &text.analysis_mutex;
+            const io = lock.io orelse std.testing.io;
+            lock.lockExclusiveDeadlineIo(io, .fromNow(io, .{ .raw = .fromMilliseconds(2000), .clock = .awake })) catch return;
+            defer lock.unlockExclusive();
+            self.completed = true;
+        }
+
+        fn rendezvous(self: *@This(), threshold: usize) !void {
+            const count = self.peers orelse return;
+            _ = count.fetchAdd(1, .acq_rel);
+            for (0..1000) |_| {
+                if (count.load(.acquire) >= threshold) return;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.PeerDidNotArrive;
+        }
+
+        // This callback comes after the local source pins its ranking reader.
+        // With two searches, let both pin before either writer queues, then
+        // wait until both writers have closed fresh reader admission.
+        fn enqueue(ctx: ?*anyopaque, a: Allocator, name: ?[]const u8) !bool {
+            const text = (try DB.textIndexEntryCallback(ctx, name)) orelse return error.IndexNotFound;
+            try active.rendezvous(2);
+            active.writer_thread = try std.Thread.spawn(.{}, writer, .{ active, text });
+            for (0..1000) |_| {
+                if (text.analysis_mutex.exclusive_waiters.load(.acquire) != 0) break;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.WriterDidNotQueue;
+            try active.rendezvous(4);
+            return DB.textIndexIsChunkBackedCallback(ctx, a, name);
+        }
+
+        fn entry(ctx: ?*anyopaque, name: ?[]const u8) anyerror!?*Entry {
+            if (active.writer_thread != null) active.cancel.store(true, .release);
+            return DB.textIndexEntryCallback(ctx, name);
+        }
+
+        fn returnHits(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, hits: types.SearchResult, _: bool) !types.SearchResult {
+            return hits;
+        }
+
+        const Mode = enum { ids, mixed, text, cancel };
+        fn run(self: *@This(), mode: Mode) !void {
+            active = self;
+            defer active = undefined;
+            defer if (self.writer_thread) |thread| thread.join();
+            var req = types.SearchRequest{ .index_name = self.rank, .primary_text_index_name = self.filter, .include_stored = false, .limit = 3 };
+            if (mode == .text) {
+                req.filter_text = .{ .match = .{ .field = "body", .text = "keep" } };
+                req.exclusion_text = .{ .match = .{ .field = "body", .text = "skip" } };
+            } else {
+                req.filter_query_json = "{\"doc_id\":{\"ids\":[\"final\",\"other\",\"missing\"]}}";
+                req.exclusion_query_json = "{\"doc_id\":{\"ids\":[\"other\"]}}";
+            }
+            if (mode == .cancel) req.cancellation = .fromAtomic(&self.cancel);
+            var result = try db_query_search.searchTextQuery(std.testing.allocator, req, .{ .match_all = {} }, .{
+                .ctx = self.db,
+                .text_index_entry = if (mode == .cancel) entry else DB.textIndexEntryCallback,
+                .text_index_is_chunk_backed = enqueue,
+                .search_match_all = DB.searchMatchAllCallback,
+                .project_stored_search = DB.projectStoredBytesForSearchCallback,
+                .load_stored = loadStoredSearchDocumentCallback,
+                .load_many_stored_values = if (mode == .mixed) loadStoredSearchDocumentManyCallback else null,
+                .live_filter_doc_set = if (mode == .mixed) DB.liveFilterDocSetCallback else null,
+                .resolve_doc_set_doc_ids = DB.resolveDocSetDocIdsCallback,
+                .resolve_doc_ids_to_doc_set = DB.resolveDocIdsToDocSetCallback,
+                .postprocess = returnHits,
+            });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            try std.testing.expectEqualStrings("final", result.hits[0].id);
+        }
+
+        fn reverse(self: *@This()) void {
+            self.run(.text) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    const first = db.core.textIndexEntry("first").?;
+    const second = db.core.textIndexEntry("second").?;
+    // A lost authorization lease during acquisition must release the first
+    // reader and propagate the exact failure without re-running the callback.
+    const Lease = struct {
+        checks: std.atomic.Value(u32) = .init(0),
+        fn check(raw: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.checks.fetchAdd(1, .monotonic) == 1) return error.LeaseExpired;
+        }
+    };
+    var lease = Lease{};
+    var requests = [_]*Entry{ second, first, first };
+    try std.testing.expectError(error.LeaseExpired, db_query_search.acquireAnalysisEntries(&requests, .{
+        .cancellation = .{ .ptr = &lease, .check_fn = Lease.check },
+    }));
+    try std.testing.expectEqual(@as(u32, 2), lease.checks.load(.monotonic));
+    try std.testing.expect(requests[0] == first);
+    for ([_]*Entry{ first, second }) |entry| {
+        try std.testing.expect(entry.analysis_mutex.tryLockExclusive());
+        entry.analysis_mutex.unlockExclusive();
+    }
+
+    for ([_]Probe.Mode{ .ids, .mixed, .text, .cancel }) |mode| {
+        const before = first.analysis_mutex.snapshot().shared_lock_calls;
+        var probe = Probe{ .db = &db, .rank = "first", .filter = "first" };
+        if (mode == .cancel) {
+            try std.testing.expectError(error.Cancelled, probe.run(mode));
+        } else {
+            try probe.run(mode);
+        }
+        try std.testing.expect(probe.completed);
+        try std.testing.expectEqual(before + 1, first.analysis_mutex.snapshot().shared_lock_calls);
+    }
+    var peers = Counter.init(0);
+    var forward = Probe{ .db = &db, .rank = "first", .filter = "second", .peers = &peers };
+    var reverse = Probe{ .db = &db, .rank = "second", .filter = "first", .peers = &peers };
+    const before_a = first.analysis_mutex.snapshot().shared_lock_calls;
+    const before_b = second.analysis_mutex.snapshot().shared_lock_calls;
+    const thread = try std.Thread.spawn(.{}, Probe.reverse, .{&reverse});
+    forward.reverse();
+    thread.join();
+    if (forward.failure) |err| return err;
+    if (reverse.failure) |err| return err;
+    try std.testing.expect(forward.completed and reverse.completed);
+    try std.testing.expectEqual(before_a + 2, first.analysis_mutex.snapshot().shared_lock_calls);
+    try std.testing.expectEqual(before_b + 2, second.analysis_mutex.snapshot().shared_lock_calls);
+}
+
 test "logical query primary sorted discovery sees a final write before text replay" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("catalog-replay-gap");
@@ -216311,6 +216417,14 @@ test "storage.db snapshot admission binds named passage highlights and ancestors
 }
 
 test "storage.db snapshot admission filters a named context ranking on the same primary cut" {
+    try testNamedContextCapture(false);
+}
+
+test "storage.db snapshot admission cancels ranked and parent analyzer waits before releasing the writer" {
+    try testNamedContextCapture(true);
+}
+
+fn testNamedContextCapture(revoke_while_queued: bool) !void {
     const t = std.testing;
     const a = t.allocator;
     const Capture = struct {
@@ -216350,6 +216464,55 @@ test "storage.db snapshot admission filters a named context ranking on the same 
     var stale = req;
     stale.index_alias_fences = &.{ .{ .name = "titles", .incarnation = 42 }, .{ .name = "primary", .incarnation = 43 } };
     try t.expectError(error.CatalogGenerationChanged, Capture.open(&db, stale));
+    if (revoke_while_queued) {
+        const Waiter = struct {
+            database: *DB,
+            request: types.SearchRequest,
+            entry: *index_manager_mod.IndexManager.TextIndex,
+            done: std.Io.Event = .unset,
+            failure: ?anyerror = null,
+
+            fn check(raw: *const anyopaque) anyerror!void {
+                const self: *const @This() = @ptrCast(@alignCast(raw));
+                // Revoke only once this particular analyzer is waiting. The
+                // parent case has already pinned the ranking source by then.
+                if (self.entry.analysis_mutex.shared_waiters.load(.acquire) != 0) return error.LeaseExpired;
+            }
+
+            fn run(self: *@This()) void {
+                defer self.done.set(std.testing.io);
+                self.request.cancellation = .{ .ptr = self, .check_fn = check };
+                var captured = Capture.open(self.database, self.request) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                captured.deinit();
+            }
+        };
+        for ([_][]const u8{ "titles", "primary" }) |name| {
+            const entry = db.core.textIndexEntry(name).?;
+            var waiter = Waiter{ .database = &db, .request = req, .entry = entry };
+            if (comptime builtin.single_threaded or builtin.os.tag == .freestanding) {
+                // Registration precedes even an uncontended admission.
+                waiter.run();
+            } else {
+                entry.analysis_mutex.lockExclusive();
+                const reader = std.Thread.spawn(.{}, Waiter.run, .{&waiter}) catch |err| {
+                    entry.analysis_mutex.unlockExclusive();
+                    return err;
+                };
+                defer reader.join();
+                defer entry.analysis_mutex.unlockExclusive();
+                waiter.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } }) catch return error.ReaderWaitedForWriter;
+                try t.expectEqual(@as(u32, 0), entry.analysis_mutex.shared_waiters.load(.acquire));
+                try t.expect(!entry.analysis_mutex.sharedHoldersPresent());
+            }
+            try t.expectEqual(error.LeaseExpired, waiter.failure orelse return error.ReaderUnexpectedSuccess);
+        }
+    }
+
+    // Successful recapture and replay must remain possible after either
+    // interruption, with documents and filter membership from the same cut.
     var pin = try Capture.open(&db, req);
     defer pin.deinit();
     try t.expectEqualStrings("primary", pin.reader.parent_source.?.name);

@@ -20724,14 +20724,22 @@ pub const IndexManager = struct {
         entry.analysis_mutex.lockShared();
         defer entry.analysis_mutex.unlockShared();
         if (@import("builtin").is_test) if (test_after_analysis_lock) |hook| try hook(entry);
+        _ = alloc;
+        return planFullTextLexicalAccessPathLocked(entry, field, analyzer, fragment);
+    }
+
+    /// The caller already holds this entry's analysis lease. Never re-enter
+    /// admission: replay can queue a writer behind the outstanding read.
+    pub fn planFullTextLexicalAccessPathLocked(
+        entry: *const TextIndex,
+        field: []const u8,
+        analyzer: ?[]const u8,
+        fragment: algebraic_mod.ir.TensorFragment,
+    ) !?algebraic_mod.ir.AccessPathPlan {
         const resolved_analyzer = if (analyzer) |explicit| blk: {
             if (!textFieldAnalyzerMatches(entry, field, explicit)) return null;
             break :blk explicit;
         } else textFieldAnalyzerName(entry, field) orelse return null;
-        // The resolved analyzer and its dictionary belong to this lease.
-        // Re-entering the generic planner would take analysis_mutex again
-        // and deadlock if replay queued a writer after the first acquisition.
-        _ = alloc;
         const identity = algebraic_mod.lexical.DictionaryIdentity.analyzedText(entry.config.name, field, resolved_analyzer);
         const path = algebraic_mod.ir.lexicalAccessPath(entry.config.name, .full_text_postings, identity, true);
         return algebraic_mod.ir.selectUniqueAccessPath(&.{path}, .{

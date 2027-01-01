@@ -201,9 +201,17 @@ func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config 
 		}
 	}
 
+	reuse := func(items []Item) ([]Input, error) {
+		if config.checkGmailReuse {
+			if _, err := c.gmailDeltaLabels(ctx, ref); err != nil {
+				return nil, err
+			}
+		}
+		return checkpointInputs(items), nil
+	}
 	if (!r.Preview && c.ContentStore != nil) || (r.Preview && c.previewSelection == c.hydrationSelection(r)) {
 		if items, ok := c.hydratedItems[key]; ok {
-			return checkpointInputs(items), nil
+			return reuse(items)
 		}
 	}
 	if !r.Preview && (direct || c.ContentStore != nil) && c.Cache != nil {
@@ -221,7 +229,6 @@ func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config 
 			} else if json.Unmarshal(raw, &checkpoint) != nil || checkpoint.Version != 1 || checkpoint.Selection != c.hydrationSelection(r) || len(checkpoint.Items) == 0 || len(checkpoint.Items) > 1001 {
 				return nil, ErrInvalidInput
 			}
-			out := make([]Input, 0, len(checkpoint.Items))
 			for _, item := range checkpoint.Items {
 				validRef := ValidContentRef(item.ContentRef) || (c.NativeAttachments && UsesNativeResource(Source{}, item) && item.ContentRef == "")
 				if direct {
@@ -230,12 +237,11 @@ func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config 
 				if !ownedID(item.ID, r.SourceNamespace) || !validRef || item.Revision == "" || item.Size < 0 || item.Size > maxImportSourceObjectBytes {
 					return nil, ErrInvalidInput
 				}
-				out = append(out, Input{Item: item})
 			}
 			if !direct {
 				c.rememberHydration(key, checkpoint.Items)
 			}
-			return out, nil
+			return reuse(checkpoint.Items)
 		}
 	}
 	var m collaborationMaterial

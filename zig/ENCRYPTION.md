@@ -87,6 +87,23 @@ A mounted volume alone cannot establish recovery. The [release check](../scripts
 also requires migration, controller takeover and standby checks to use
 the same filesystem profile, kernel and architecture.
 
+#### What a retained-reader check proves
+
+The [migration contract](../scripts/recovery/encryption_qualification.py)
+pairs client observations with separate engine tests. Check both kinds
+of evidence on the same binary.
+
+| Mode | Observation on a live cluster | Check inside the storage owner |
+| --- | --- | --- |
+| Raft | A statement on a surviving voter keeps its original rows during peer rewrap and rejoin. A fresh read and a read after release agree on the new rows. | [Snapshot installation](pkg/antfly/src/storage/kernel_owner_test.zig) publishes distinct primary and journal identities. The donor remains pinned until all its outstanding borrows drain. |
+| QuePaxa | The same statement checks apply during rewrap and rejoin. The replacement also resumes an interrupted learner transfer. | [Interrupted enrollment](pkg/antfly/src/storage/kernel_owner_test.zig) preserves the encrypted donor view while the new owner authenticates its checkpoint. |
+| Hot standby | A continuation survives replay and rewrap. The former primary, promoted writer and cold reopened writer all refuse the old continuation after the switch. | [Promotion](pkg/antfly/src/api/standby_reader_test.zig) keeps the old image and key available to outstanding borrows. Collection waits for the last borrow and the old runtime to close. |
+
+Revocation blocks delivery even when the owner has materialized a page.
+Expiry and cancellation can leave an in-use borrow pending cleanup.
+A zero reader count alone cannot authorize key retirement. The retained
+files and every independent copy still need to be reconciled.
+
 ### Verify statement proof paging
 
 The release gate runs the [page boundary fixture](e2e/antfly/test_encrypted_statement_pages.py)
@@ -9655,10 +9672,16 @@ python3 scripts/bench/managed_sql_encryption.py \
 `--check` verifies results and counters without recording latency. The
 harness repeats a selective predicate with and without an index grant,
 checks a miss and a public top-K, then runs public and protected joins
-and a grouped private expression. A count and a sum sharing a public
-filter must open one cell per matching row. A miss must open zero and
-return a count of zero. Counting a materialized producer without reading
-any of its columns must keep its row count and open zero private cells.
+and a grouped private expression. Each entry in `decrypted_cells_per_scan`
+corresponds to an entry in `paths`. For the public join, the sparse
+partner lookup must open zero private cells. For the private equality
+join each scan must open exactly one cell per input row. The checks
+allow the planner to reorder the inputs.
+
+A count and a sum sharing a public filter must open one cell per
+matching row. A miss must open zero cells and return a count of zero.
+Counting a materialized producer without reading any of its columns must
+keep its row count and open zero private cells.
 Two pairs of set queries return identical
 aggregates using public lengths or measured private lengths. With two
 independent scans the private case must open two cells per input row.
@@ -21134,9 +21157,13 @@ authorize a plaintext image paired with a protected witness.
 Use a disposable kind cluster with two workers and a control plane, such
 as Colony's `kind-config.yaml`. Use synthetic data and the default local
 `standard` StorageClass. Each drill obtains an isolated kubeconfig from
-kind, creates its own namespace and deletes it on exit. These drills use
-no provider credentials. Run from the repository root with a local
-image built for the nodes. For Linux arm64 workers on Docker Desktop use
+kind, creates its own namespace and deletes it on exit. The runner reads
+the UID of the active `kube-system` namespace before and after each drill
+and records it as `cluster_uid`. Recreating a cluster under the same
+name changes this UID. Run all four drills on the same cluster before
+teardown. These drills use no provider credentials. Run from the repository
+root with a local image built for the nodes. For Linux arm64 workers on
+Docker Desktop use
 
 ```sh
 (cd zig && zig build antfly -j1 --prefix-exe-dir bin/linux-arm64 \
@@ -21162,8 +21189,9 @@ Save stdout separately from progress messages on stderr. The last command
 rechecks a single JSON report offline against the separately supplied build
 digest and drill name. It also accepts `kind-lite-recovery`,
 `kind-catalog-rotation` and `kind-data-rotation` for the corresponding
-drills. It rejects duplicate fields and mismatched recovery stages. A
-`consistent` result establishes internal agreement only. Preserve reports
+drills. A saved report must include its cluster name and UID. The verifier
+rejects duplicate fields and mismatched recovery stages. A `consistent`
+result establishes internal agreement only. Preserve reports
 in a trusted location and authenticate their provenance separately. The
 verifier cannot independently establish when the drills happened,
 identify a deployed cluster or authorize key retirement from this evidence.
@@ -21171,7 +21199,8 @@ identify a deployed cluster or authorize key retirement from this evidence.
 To check all four reports together, record each SHA-256 digest when
 the drill finishes. Keep the digests separate from the reports. For
 example, the following command requires a matching candidate, cluster
-name and shard count, with the oldest reported start in the last hour.
+name, cluster UID and shard count, with the oldest reported start in the
+last hour.
 
 ```sh
 PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \

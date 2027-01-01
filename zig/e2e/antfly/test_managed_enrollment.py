@@ -40,6 +40,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import Mock, call
 from urllib.parse import urlsplit
 
@@ -76,6 +77,7 @@ from test_post_quantum_ingress import (
     _require_tls_support,
     _tls_certificate,
 )
+from urllib3.util import Timeout
 
 
 def _managed_write_headers():
@@ -276,7 +278,14 @@ def test_managed_point_receipt_reconciles_only_the_original_operation(monkeypatc
 
 
 def _managed_document_get(
-    client, url, *, params=None, auth=None, private_values=(), timeout_s=30
+    client,
+    url,
+    *,
+    params=None,
+    auth=None,
+    private_values=(),
+    timeout_s=30,
+    read_timeout_s=5,
 ):
     """Retry an unavailable read across handoff. Every access decision is final."""
     deadline = time.monotonic() + timeout_s
@@ -288,7 +297,11 @@ def _managed_document_get(
             return None
         try:
             result = client.get(
-                url, auth=auth, params=params, timeout=min(5, remaining)
+                url,
+                auth=auth,
+                params=params,
+                allow_redirects=False,
+                timeout=Timeout(total=remaining, connect=5, read=read_timeout_s),
             )
         except (requests.Timeout, requests.ConnectionError) as error:
             attempts[type(error).__name__] += 1
@@ -311,13 +324,14 @@ def _managed_document_get(
 
 
 def test_managed_document_get_preserves_the_first_access_decision():
-    for status in (200, 403, 404, 409, 500):
+    for status in (200, 307, 403, 404, 409, 500):
         client = Mock()
         decision = requests.Response()
         decision.status_code = status
         client.get.side_effect = [requests.ReadTimeout(), decision]
         assert _managed_document_get(client, "http://fixture", timeout_s=3) is decision
         assert client.get.call_count == 2
+        assert client.get.call_args.kwargs["allow_redirects"] is False
     for status in (503, 504):
         client = Mock()
         client.get.return_value = Mock(status_code=status, text="sensitive")
@@ -326,6 +340,301 @@ def test_managed_document_get_preserves_the_first_access_decision():
                 client, "http://fixture", private_values=("sensitive",)
             )
         assert client.get.call_count == 1
+
+
+def test_managed_document_get_caps_cold_reads_by_the_remaining_window(monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    client = Mock()
+    refusal = requests.Response()
+    refusal.status_code = 403
+    client.get.side_effect = [requests.ReadTimeout(), refusal]
+    clock.monotonic.side_effect = [100, 101, 138]
+    result = _managed_document_get(
+        client, "http://fixture", timeout_s=40, read_timeout_s=30
+    )
+    assert result is refusal
+    first, last = (c.kwargs["timeout"] for c in client.get.call_args_list)
+    assert first.total == 39 and first.connect_timeout == 5
+    first.start_connect()
+    assert first.read_timeout == 30
+    assert last.total == last.connect_timeout == 2
+    last.start_connect()
+    assert 0 < last.read_timeout <= 2
+
+
+def _managed_enrollment_sql(
+    post,
+    url,
+    auth,
+    action,
+    statement,
+    parameters,
+    ticket=None,
+    expected=200,
+    prepared_id=None,
+):
+    """Only an identical, authenticated ticket can recover a lost completion."""
+    if action not in ("prepare", "observe", "execute") or (
+        action != "prepare" and not ticket
+    ):
+        raise AssertionError("invalid managed SQL request")
+    if expected != 200 and (action != "observe" or expected != 403):
+        raise AssertionError("negative executions require the single-shot denial probe")
+    request = {"parameters": parameters}
+    if prepared_id is None:
+        request["statement"] = statement
+    else:
+        url += f"/prepared/{prepared_id}/execute"
+    managed = {} if ticket is None else {"ticket": ticket}
+    attempts = Counter()
+    deadline = time.monotonic() + 60
+    attempt = action
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = post(
+                url,
+                json={**request, "managed_write": {**managed, "action": attempt}},
+                auth=auth,
+                timeout=Timeout(total=remaining, connect=5, read=25),
+                allow_redirects=False,
+            )
+        except (requests.ConnectionError, requests.Timeout) as error:
+            attempts[attempt, type(error).__name__] += 1
+        else:
+            if time.monotonic() > deadline:
+                break
+            status = response.status_code
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            code = body.get("code") if isinstance(body, dict) else None
+            if not isinstance(code, str) or not re.fullmatch(r"[0-9A-Z]{5}", code):
+                code = None
+            if (
+                status in (503, 504)
+                or (status, code) == (409, "40003")
+                or (action == "execute" and (status, code) == (400, "57014"))
+            ):
+                attempts[attempt, status, code] += 1
+            else:
+                required = 200 if attempt != action else expected
+                if (
+                    status != required
+                    or response.headers.get("Cache-Control") != "no-store"
+                ):
+                    raise AssertionError(
+                        f"managed SQL {attempt} HTTP {status} code={code}"
+                    )
+                if not isinstance(body, dict):
+                    raise AssertionError("invalid managed SQL response")
+                if required == 403 and code != "42501":
+                    raise AssertionError(
+                        "expected SQLSTATE 42501 for revoked managed ticket"
+                    )
+                if attempt == action:
+                    return body
+                # A successful observation is not the EXECUTE completion.
+                # Reuse the original ticket, including when it is committed.
+                observed = body.get("managed_write")
+                if not isinstance(observed, dict) or observed.get("state") not in (
+                    "unknown",
+                    "committed",
+                ):
+                    raise AssertionError("unusable managed SQL ticket observation")
+                attempts[attempt, observed["state"]] += 1
+                attempt = action
+                continue
+        # An uncertain execution always goes through OBSERVE. Unavailable
+        # observations stay in this state and never reissue a mutation.
+        if action == "execute":
+            attempt = "observe"
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    raise AssertionError(f"managed SQL unavailable: {dict(attempts)}")
+
+
+def test_managed_enrollment_sql_observes_one_ticket_across_response_loss(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+
+    def reply(status, body):
+        response = Mock(status_code=status, headers={"Cache-Control": "no-store"})
+        response.json.return_value = body
+        return response
+
+    def run(post, action="execute", expected=200):
+        return _managed_enrollment_sql(
+            post,
+            "http://owner/sql",
+            ("user", "private"),
+            action,
+            None,
+            [24],
+            "original",
+            expected,
+            prepared_id="session",
+        )
+
+    ok = reply(200, {"rows_affected": 1})
+    denied = reply(403, {"code": "42501", "message": "private"})
+    for state in ("unknown", "committed"):
+        observed = reply(200, {"managed_write": {"state": state}})
+        post = Mock(
+            side_effect=[requests.ReadTimeout(), reply(503, None), observed, ok]
+        )
+        assert run(post) == {"rows_affected": 1}
+        assert post.call_count == 4
+        for item, action in zip(
+            post.call_args_list,
+            ("execute", "observe", "observe", "execute"),
+            strict=True,
+        ):
+            assert item.args == ("http://owner/sql/prepared/session/execute",)
+            assert item.kwargs["allow_redirects"] is False
+            assert item.kwargs["timeout"].connect_timeout == 5
+            assert item.kwargs["json"] == {
+                "parameters": [24],
+                "managed_write": {"action": action, "ticket": "original"},
+            }
+
+    for history in (
+        [denied],
+        [reply(307, None)],
+        [requests.ReadTimeout(), denied],
+        [
+            reply(409, {"code": "40003"}),
+            reply(200, {"managed_write": {"state": "expired"}}),
+        ],
+    ):
+        post = Mock(side_effect=history)
+        with pytest.raises(AssertionError) as failure:
+            run(post)
+        assert "private" not in str(failure.value)
+        assert post.call_count == len(history)
+
+    for body in ({}, {"code": "40003"}, {"code": "42501private"}):
+        post = Mock(return_value=reply(403, body))
+        with pytest.raises(AssertionError, match="42501"):
+            run(post, "observe", 403)
+        post.assert_called_once()
+    post = Mock(return_value=denied)
+    assert run(post, "observe", 403)["code"] == "42501"
+    with pytest.raises(AssertionError, match="single-shot"):
+        run(post, expected=403)
+    post.assert_called_once()
+
+    def blocked(*_args, **kwargs):
+        now[0] += min(25, kwargs["timeout"].total)
+        raise requests.ReadTimeout("private")
+
+    post = Mock(side_effect=blocked)
+    with pytest.raises(AssertionError, match="managed SQL unavailable"):
+        run(post)
+    assert [
+        p.kwargs["json"]["managed_write"]["action"] for p in post.call_args_list
+    ] == ["execute", "observe", "observe"]
+    assert post.call_args_list[-1].kwargs["timeout"].total == 9.5
+
+
+def _require_managed_intent_denial(
+    post, url, *, auth, statement, changed_parameters, ticket, observe_original
+):
+    """A denial of OBSERVE cannot stand in for a denial of EXECUTE."""
+
+    def uncommitted():
+        if observe_original()["managed_write"] != {"state": "unknown"}:
+            raise AssertionError("original ticket changed during intent denial")
+
+    uncommitted()
+    try:
+        response = post(
+            url,
+            auth=auth,
+            json={
+                "statement": statement,
+                "parameters": changed_parameters,
+                "managed_write": {"action": "execute", "ticket": ticket},
+            },
+            timeout=Timeout(total=30, connect=5, read=30),
+            allow_redirects=False,
+        )
+    except (requests.ConnectionError, requests.Timeout):
+        # A lost denial is not proof. Read only the original authorized
+        # tuple, never replay the changed request or print its contents.
+        uncommitted()
+        raise AssertionError("missing direct managed EXECUTE denial") from None
+    uncommitted()
+    if (
+        response.status_code != 403
+        or response.headers.get("Cache-Control") != "no-store"
+    ):
+        raise AssertionError(
+            f"expected no-store EXECUTE denial, got HTTP {response.status_code}"
+        )
+    try:
+        denied = response.json().get("code") == "42501"
+    except (ValueError, AttributeError):
+        denied = False
+    if not denied:
+        raise AssertionError("expected SQLSTATE 42501 for mismatched intent")
+
+
+def test_managed_intent_denial_requires_a_direct_refusal_and_unchanged_ticket():
+    def reply(status=403, code="42501", cache="no-store"):
+        response = Mock(status_code=status, headers={"Cache-Control": cache})
+        response.json.return_value = {"code": code, "message": "private"}
+        return response
+
+    def probe(post, observe):
+        _require_managed_intent_denial(
+            post,
+            "http://owner/sql",
+            auth=("writer", "private"),
+            statement="INSERT",
+            changed_parameters=[25],
+            ticket="original",
+            observe_original=observe,
+        )
+
+    pending = {"managed_write": {"state": "unknown"}}
+    committed = {"managed_write": {"state": "committed"}}
+    for result, expected in (
+        (reply(), None),
+        (reply(200), "EXECUTE denial"),
+        (reply(307), "EXECUTE denial"),
+        (reply(503), "EXECUTE denial"),
+        (reply(code="40003"), "42501"),
+        (reply(cache="public"), "no-store"),
+        (requests.ReadTimeout("private"), "missing direct"),
+        (requests.ConnectionError("private"), "missing direct"),
+    ):
+        observe = Mock(return_value=pending)
+        post = Mock(side_effect=[result])
+        if expected is None:
+            probe(post, observe)
+        else:
+            with pytest.raises(AssertionError, match=expected) as failure:
+                probe(post, observe)
+            assert "private" not in str(failure.value)
+        assert observe.call_count == 2
+        post.assert_called_once()
+        sent = post.call_args.kwargs
+        assert sent["allow_redirects"] is False
+        assert sent["timeout"].total == 30 and sent["timeout"].connect_timeout == 5
+        assert sent["json"]["parameters"] == [25]
+        assert sent["json"]["managed_write"] == {
+            "action": "execute",
+            "ticket": "original",
+        }
+    for observations in ([committed], [pending, committed]):
+        post = Mock(return_value=reply())
+        with pytest.raises(AssertionError, match="original ticket changed"):
+            probe(post, Mock(side_effect=observations))
+        assert post.call_count == len(observations) - 1
 
 
 def _submit_document_batch(send, *, timeout_s):
@@ -352,6 +661,9 @@ def test_managed_document_batch_never_retries_an_ambiguous_reply():
     assert _submit_document_batch(lambda: next(consecutive), timeout_s=5) is accepted
 
 
+_CHECKPOINT_ROSTER = hashlib.sha256(
+    b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
+).hexdigest()
 _CHECKPOINT_ENTRIES = 4096
 _CHECKPOINT_WRITES = _CHECKPOINT_ENTRIES + 64
 _CHECKPOINT_TRIGGER = "checkpoint-after-restore"
@@ -430,8 +742,14 @@ class _CheckpointDocumentReceipts:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise AssertionError("checkpoint read deadline expired")
+                # A cold GET can make two 12 s catalog reads before the
+                # point exchange. Keep the 5 s connect cap without canceling
+                # an admitted read while the voter finishes routing.
                 response = read_document(
-                    tables + f"/documents/{key}", params, timeout_s=remaining
+                    tables + f"/documents/{key}",
+                    params,
+                    timeout_s=remaining,
+                    read_timeout_s=30,
                 )
                 self.check_cold_row(key, response, expected, decrypted=decrypted)
                 if time.monotonic() >= deadline:
@@ -464,6 +782,202 @@ def _checkpoint_metadata(cluster, deadline: float) -> dict | None:
     response.raise_for_status()
     snapshot = response.json()
     return snapshot if time.monotonic() < deadline else None
+
+
+def _checkpoint_voter(row, *, term, minimum):
+    # Managed file cohorts publish their own Raft status, including when
+    # the ordinary shard host is QuePaxa. The durable applied watermark
+    # can trail the live membership index while a checkpoint is flushing.
+    return (
+        type(row.get("raft_term")) is int
+        and row["raft_term"] == term
+        and row.get("local_voter") is True
+        and row.get("voter_count") == 3
+        and row.get("voter_set_known") is True
+        and _binary_hex(row["voter_set_fingerprint"]) == _CHECKPOINT_ROSTER
+        and row.get("joint_consensus") is False
+        and row.get("transition_pending") is False
+        and type(row.get("raft_applied_index")) is int
+        and row["raft_applied_index"] >= minimum
+    )
+
+
+class _CheckpointPair(NamedTuple):
+    term: int
+    roots: dict[int, int]
+    reporters: dict[int, int]
+    applied: dict[int, int]
+
+
+def _checkpoint_transfer_pair(snapshot, group, donor, spare, cut, *, before=None):
+    """One current donor and spare quorum, independent of the disk being reseeded."""
+    members = {donor, spare}
+    if len(members) != 2 or not members <= {4, 5, 6} or cut <= 0:
+        raise AssertionError("invalid managed transfer pair")
+
+    def identity(value, bits):
+        # The public numeric encoding may quote a wide unsigned integer.
+        if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,38}", value):
+            value = int(value)
+        return value if type(value) is int and 0 < value < 1 << bits else None
+
+    stores = {}
+    rows = {}
+    for store in snapshot["stores"]:
+        node = store["store_id"]
+        if node in members:
+            if node in stores:
+                return None
+            stores[node] = store
+        for row in store.get("group_statuses", ()):
+            if row["group_id"] == group:
+                if node in rows:
+                    return None
+                rows[node] = row
+    if members != stores.keys() or not members <= rows.keys():
+        return None
+    term = rows[donor].get("raft_term")
+    if type(term) is not int or term <= (before.term if before else 0):
+        return None
+    for node, row in rows.items():
+        if row["raft_term"] > term or (
+            row["raft_term"] == term and row["local_leader"] is not (node == donor)
+        ):
+            return None
+    pair = _CheckpointPair(term, {}, {}, {})
+    for node, store in stores.items():
+        row = rows[node]
+        root = identity(store.get("replica_root_incarnation"), 128)
+        reporter = identity(store.get("reporter_incarnation"), 64)
+        if (
+            store.get("node_id") != node
+            or store.get("live") is not True
+            or store.get("drain_requested") is not False
+            or not identity(store.get("status_generation"), 64)
+            or not reporter
+            or not root
+            or not _checkpoint_voter(row, term=term, minimum=cut)
+        ):
+            return None
+        if before and (
+            reporter == before.reporters[node] or root != before.roots[node]
+        ):
+            return None
+        pair.roots[node] = root
+        pair.reporters[node] = reporter
+        pair.applied[node] = row["raft_applied_index"]
+    if len(set(pair.reporters.values())) != 2 or len(set(pair.roots.values())) != 2:
+        return None
+    return pair
+
+
+def _wait_checkpoint_transfer_pair(cluster, group, donor, spare, cut, *, before=None):
+    deadline = time.monotonic() + 60
+
+    def sample():
+        snapshot = _checkpoint_metadata(cluster, deadline)
+        if snapshot is None:
+            return None
+        if snapshot["status"]["metadata_incarnation"] != cluster.catalog_incarnation:
+            raise AssertionError("checkpoint catalog incarnation changed")
+        return _checkpoint_transfer_pair(
+            snapshot, group, donor, spare, cut, before=before
+        )
+
+    ready = wait_until(sample, timeout_s=60, interval_s=0.5)
+    assert ready is not None, (
+        "managed checkpoint quorum unavailable",
+        group,
+        donor,
+        spare,
+        cut,
+    )
+    return ready
+
+
+def test_checkpoint_transfer_requires_fresh_donor_and_spare_from_one_report():
+    def sample(term, boot):
+        def store(node):
+            return dict(
+                store_id=node,
+                node_id=node,
+                live=True,
+                drain_requested=False,
+                reporter_incarnation=boot + node,
+                replica_root_incarnation=str((1 << 100) + node),
+                status_generation=1 if boot else 80,
+                group_statuses=[
+                    dict(
+                        group_id=23,
+                        local_leader=node == 4,
+                        local_voter=True,
+                        voter_count=3,
+                        voter_set_known=True,
+                        voter_set_fingerprint=list(bytes.fromhex(_CHECKPOINT_ROSTER)),
+                        raft_term=term,
+                        raft_membership_index=4210,
+                        raft_applied_index=4100 + node,
+                        joint_consensus=False,
+                        transition_pending=False,
+                    )
+                ],
+            )
+
+        # No ordinary placement or report from the lagging disk is needed.
+        return {
+            "status": {"metadata_incarnation": "cohort"},
+            "stores": [store(4), store(6)],
+        }
+
+    def select(snapshot, **kwargs):
+        return _checkpoint_transfer_pair(snapshot, 23, 4, 6, 4100, **kwargs)
+
+    old = select(sample(8, 0))
+    fresh = sample(9, 100)
+    current = select(fresh, before=old)
+    assert current.term == 9 and current.applied == {4: 4104, 6: 4106}
+    assert select(sample(8, 100), before=old) is None
+    assert select(sample(9, 0), before=old) is None
+    for node in (4, 6):
+        position = 0 if node == 4 else 1
+        for field, bad in (
+            ("reporter_incarnation", node),
+            ("replica_root_incarnation", "9"),
+            ("reporter_incarnation", 0),
+            ("status_generation", 0),
+            ("live", False),
+            ("node_id", 5),
+            ("drain_requested", True),
+        ):
+            broken = sample(9, 100)
+            broken["stores"][position][field] = bad
+            assert select(broken, before=old) is None, (node, field)
+        for field, bad in (
+            ("group_id", 24),
+            ("raft_applied_index", 4099),
+            ("raft_term", 10),
+            ("local_leader", node != 4),
+            ("local_voter", False),
+            ("voter_count", 2),
+            ("voter_set_known", False),
+            ("voter_set_fingerprint", [0] * 32),
+            ("transition_pending", True),
+            ("joint_consensus", True),
+        ):
+            broken = sample(9, 100)
+            broken["stores"][position]["group_statuses"][0][field] = bad
+            assert select(broken, before=old) is None, (node, field)
+    duplicate = sample(9, 100)
+    duplicate["stores"].append(duplicate["stores"][0])
+    assert select(duplicate, before=old) is None
+    conflicting = sample(9, 100)
+    conflicting["stores"].append(
+        dict(
+            store_id=5,
+            group_statuses=[dict(group_id=23, raft_term=9, local_leader=True)],
+        )
+    )
+    assert select(conflicting, before=old) is None
 
 
 def test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe():
@@ -693,7 +1207,7 @@ def test_checkpoint_document_recovery_shares_one_deadline_across_rows(monkeypatc
         with pytest.raises(AssertionError, match="deadline expired"):
             receipts.check_cold_rows(keys, read, "/t", expected, decrypted=True)
         read.assert_called_once_with(
-            "/t/documents/prefix", {"decrypt": "true"}, timeout_s=119
+            "/t/documents/prefix", {"decrypt": "true"}, timeout_s=119, read_timeout_s=30
         )
 
     read.reset_mock()
@@ -1737,7 +2251,7 @@ def _managed_error_classes(offsets):
                     rb"stage=(?:preparation|connection|admission|binding|receipt|execution|completion) "
                     rb"request=(?:signaled|expired|active) err="
                     rb"(?=(?:Canceled|Cancelled|QueryCanceled|DeadlineExceeded|Timeout)(?:\s|$))|"
-                    rb"pgwire statement failed internally err=|managed checkpoint "
+                    rb"pgwire (?:startup|statement) failed internally err=|managed checkpoint "
                     rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
                     rb"managed SQL (?:failed|deferred) action=(?:prepare|execute|observe) stage=[a-z_]+ err=|"
                     rb"SQL command busy stage=[a-z_]+ phase=[a-z_]+ pending=|"
@@ -1769,6 +2283,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         + b"managed SQL deferred action=prepare stage=admission err=SqlConnectionBusy ticket=private\n"
         + b"pgwire enrollment unresolved phase=notification class=DeadlineExceeded principal=private\n"
         + b"pgwire enrollment unresolved phase=other class=private\n"
+        + b"pgwire startup failed internally err=StartupTimeout detail=private\n"
         + b"pgwire statement stopped job=execute stage=execution request=active err=Timeout sql=private\n"
         + b"pgwire statement stopped job=probe stage=preparation request=expired err=QueryCanceled catalog=private\n"
         + b"pgwire statement stopped job=private stage=preparation request=expired err=Timeout\n"
@@ -1786,6 +2301,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "metadata-2" in result and "data-4" in result and "-9" in result
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
     assert "phase=notification class=DeadlineExceeded" in result
+    assert "pgwire startup failed internally err=StartupTimeout" in result
     assert "delivery unconfirmed group=7 err=Timeout" in result
     assert "term=1 index=93 budget_ms=5900 err=DeadlineExceeded" in result
     assert "job=execute stage=execution request=active err=Timeout" in result
@@ -2179,9 +2695,6 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     def checkpoint_data_leader(
         self, group: int, *, offline: int | None = None, after_term: int = 0
     ) -> int:
-        expected_roster = hashlib.sha256(
-            b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
-        ).hexdigest()
         last_reports = []
         probes = Counter()
         deadline = time.monotonic() + 45
@@ -2211,15 +2724,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             leaders = [
                 store
                 for store, report in reports
-                if int(report["raft_term"]) == term
-                and report["local_leader"]
-                and report["local_voter"]
-                and int(report["voter_count"]) == 3
-                and report["voter_set_known"]
-                and _binary_hex(report["voter_set_fingerprint"]) == expected_roster
-                and not report["joint_consensus"]
-                and not report["transition_pending"]
-                and int(report["raft_applied_index"]) > 0
+                if report["local_leader"] is True
+                and _checkpoint_voter(report, term=term, minimum=1)
             ]
             if len(leaders) == 1 and leaders[0] != offline:
                 return leaders[0]
@@ -2242,7 +2748,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     "joint": report["joint_consensus"],
                     "transition": report["transition_pending"],
                     "roster": report["voter_set_known"]
-                    and _binary_hex(report["voter_set_fingerprint"]) == expected_roster,
+                    and _binary_hex(report["voter_set_fingerprint"])
+                    == _CHECKPOINT_ROSTER,
                 }
                 for store, report in last_reports
             }
@@ -2888,10 +3395,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         write_row: Callable[[str], None],
     ) -> tuple[str, str]:
         voter, saved = lagging
-        assert self.checkpoint_data_leader(group) == donor, self.debug_logs()
         _, cut_index, cut_term = artifact.stem.split("-")
         cut = int(cut_index)
-        applied_before = self.require_checkpoint_prefix(group, donor, minimum=cut)
+        spare = next(node for node in range(4, 7) if node not in (donor, voter))
+        before = _wait_checkpoint_transfer_pair(self, group, donor, spare, cut)
+        applied_before = before.applied[donor]
         replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
         traffic = _CheckpointTraffic(self.cohort_tls_log, donor, voter)
         errors_since = _managed_log_offsets(self)
@@ -2912,13 +3420,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             / f"group-{group}-18446744073709551615.sealed-partial"
         )
         partial.touch(exist_ok=False)
-        spare = next(node for node in range(4, 7) if node not in (donor, voter))
         self.restart_crashed_node(metadata=False, index=donor - 4)
         self.restart_crashed_node(metadata=False, index=voter - 4)
         try:
             assert (
                 self.checkpoint_data_leader(
-                    group, offline=spare, after_term=int(cut_term)
+                    group, offline=spare, after_term=max(before.term, int(cut_term))
                 )
                 == donor
             ), self.debug_logs()
@@ -2926,6 +3433,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             self.restart_crashed_node(metadata=False, index=spare - 4)
 
         assert not partial.exists(), partial
+        # Listener readiness cannot establish recovery. Require the donor
+        # and the returning spare on their original disks before enrolling a
+        # writer. The lagging voter still needs the following write to catch up.
+        _wait_checkpoint_transfer_pair(self, group, donor, spare, cut, before=before)
         trigger = _CHECKPOINT_TRIGGER
         write_row(trigger)
         selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
@@ -3153,13 +3664,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert public.headers["Cache-Control"] == "private, no-store"
             assert int(public.headers["X-Antfly-Version"]) > 0
 
-            def read_document(url, params=None, *, timeout_s=30):
+            def read_document(url, params=None, *, timeout_s=30, read_timeout_s=5):
                 return _managed_document_get(
                     session,
                     url,
                     params=params,
                     private_values=(notes, diagnosis),
                     timeout_s=timeout_s,
+                    read_timeout_s=read_timeout_s,
                 )
 
             def check_projection(fields, expected, endpoint=document, *, decrypt=True):
@@ -6122,12 +6634,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
     def connect(node_id, user="admin", password=AUTH_BOOTSTRAP_PASSWORD):
         offsets = _managed_log_offsets(cluster)
+        started = time.monotonic()
         try:
             return _connect_after_publication(open_session, node_id, user, password)
         except psycopg.OperationalError as exc:
             # The encrypted volume is detached at teardown. Keep the phase
             # and error class without copying credentials or signed tickets.
-            exc.add_note(_managed_checkpoint_diagnostics(cluster, offsets))
+            exc.add_note(
+                f"pgwire startup metadata={node_id} elapsed_s={time.monotonic() - started:.2f} "
+                + _managed_checkpoint_diagnostics(cluster, offsets)
+            )
             raise
 
     origin = cluster.current_metadata_worker_id()
@@ -6352,82 +6868,17 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         def managed_sql(
             action, statement, parameters, ticket=None, expected=200, prepared_id=None
         ):
-            managed = {"action": action}
-            if ticket is not None:
-                managed["ticket"] = ticket
-            request = {"parameters": parameters, "managed_write": managed}
-            if prepared_id is None:
-                url = http_sql_url
-                request["statement"] = statement
-            else:
-                url = http_sql_url + f"/prepared/{prepared_id}/execute"
-
-            reconcile = False
-            attempts = Counter()
-
-            def call():
-                nonlocal reconcile
-                attempt = "observe" if reconcile else action
-                payload = {**request, "managed_write": {**managed, "action": attempt}}
-                try:
-                    response = requests.post(
-                        url,
-                        json=payload,
-                        auth=(writer, password),
-                        timeout=5,
-                    )
-                except (requests.ConnectionError, requests.Timeout) as error:
-                    attempts[attempt, type(error).__name__] += 1
-                    reconcile = action == "execute"
-                    return None
-                if (
-                    response.status_code in (503, 504)
-                    or (
-                        response.status_code == 409
-                        and response.json().get("code") == "40003"
-                    )
-                    or (
-                        action == "execute"
-                        and ticket is not None
-                        and expected == 200
-                        and response.status_code == 400
-                        and response.json().get("code") == "57014"
-                    )
-                ):
-                    # Do not include ticket bytes, SQL parameters or response
-                    # bodies in the retry diagnostics.
-                    try:
-                        code = response.json().get("code")
-                    except (ValueError, AttributeError):
-                        code = None
-                    if not isinstance(code, str) or len(code) != 5:
-                        code = None
-                    attempts[attempt, response.status_code, code] += 1
-                    # Observe the original ticket before retrying an execution
-                    # whose completion may have been lost at the deadline.
-                    reconcile = action == "execute"
-                    return None
-                if reconcile:
-                    assert response.status_code == 200, response.text
-                    state = response.json()["managed_write"]["state"]
-                    assert state in ("unknown", "committed"), state
-                    attempts[attempt, state] += 1
-                    # Reissue the same ticket to check the original SQL
-                    # completion, including when OBSERVE found its receipt.
-                    reconcile = False
-                    return None
-                return response
-
-            response = wait_until(
-                call,
-                timeout_s=20,
-                interval_s=0.25,
-                ready_when=lambda result: result is not None,
+            return _managed_enrollment_sql(
+                requests.post,
+                http_sql_url,
+                (writer, password),
+                action,
+                statement,
+                parameters,
+                ticket,
+                expected,
+                prepared_id,
             )
-            assert response is not None, (dict(attempts), cluster.debug_logs())
-            assert response.status_code == expected, response.text
-            assert response.headers.get("Cache-Control") == "no-store"
-            return response.json()
 
         with ExitStack() as sql_connections:
             reader_conn = sql_connections.enter_context(
@@ -6526,12 +6977,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             insert_ticket = managed_sql("prepare", http_insert, insert_parameters)[
                 "managed_write"
             ]["ticket"]
-            managed_sql(
-                "execute",
-                http_insert,
-                [http_key, 25, insert_parameters[2]],
-                insert_ticket,
-                expected=403,
+            _require_managed_intent_denial(
+                requests.post,
+                http_sql_url,
+                auth=(writer, password),
+                statement=http_insert,
+                changed_parameters=[http_key, 25, insert_parameters[2]],
+                ticket=insert_ticket,
+                observe_original=lambda: managed_sql(
+                    "observe", http_insert, insert_parameters, insert_ticket
+                ),
             )
             assert (
                 managed_sql("execute", http_insert, insert_parameters, insert_ticket)[

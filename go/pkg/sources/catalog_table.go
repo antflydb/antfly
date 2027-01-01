@@ -258,11 +258,11 @@ func (s CatalogStore) readPage(ctx context.Context, keys []string) ([]byte, erro
 	// The publisher owns HTTP retries. Recompute the budget at each dispatch
 	// to include time spent on earlier pages, attempts, and retry backoff.
 	if publisher, ok := s.Client.(*Publisher); ok {
-		return retrySourceRead(ctx, nil, func(wait context.Context) ([]byte, error) {
+		return retrySourceRead(ctx, nil, func(wait context.Context, cancel context.CancelFunc) ([]byte, error) {
 			if err := setBudget(wait); err != nil {
 				return nil, err
 			}
-			return publisher.callContentType(wait, "POST", tablePath(s.table())+"/query", request, "application/json")
+			return publisher.callContentType(wait, cancel, "POST", tablePath(s.table())+"/query", request, "application/json")
 		})
 	}
 	if err := setBudget(ctx); err != nil {

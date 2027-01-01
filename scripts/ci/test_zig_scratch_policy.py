@@ -7121,6 +7121,36 @@ class EncryptionQualificationPolicy(unittest.TestCase):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_ranked_planning_uses_the_reader_analysis_lease(self):
+        root = ROOT / "antfly-embedded/src/storage/db"
+        db = (root / "db.zig").read_text()
+        search = (root / "query/search_exec.zig").read_text()
+        # Only the three kernel probes have no execution control. A new
+        # request path must use the cancellable reader or an existing pin.
+        for name in ("searchTextKernel", "textKernelTermStats", "countTextKernel"):
+            self.assertEqual(function_flow(db, name).count(".lockAnalysisShared("), 1)
+        self.assertEqual(db.count(".lockAnalysisShared("), 3)
+        self.assertNotIn(".lockAnalysisShared(", search)
+        for source in (db, search):
+            self.assertNotIn(".analysis_mutex.lockShared(", source)
+        for source, name, admission in (
+            (db, "captureTextReaderLocked", "acquireAnalysisEntry("),
+            (search, "searchTextQueryScoped", "acquireAnalysisEntries("),
+        ):
+            body = function_flow(source, name)
+            self.assertLess(
+                body.index(admission), body.index("proveTextQueryAccessPathsLocked(")
+            )
+            self.assertNotIn("planFullTextLexicalAccessPathAlloc(", body)
+        for name in ("proveTextFieldAccessPath", "proveOptionalTextFieldAccessPath"):
+            body = function_flow(search, name)
+            self.assertIn("planFullTextLexicalAccessPathLocked(", body)
+        shared = function_flow(search, "acquireAnalysisEntry")
+        self.assertIn(".analysis_mutex.lockSharedChecked(", shared)
+        for field in ("cancellation", "worker_stop", "deadline_ns"):
+            self.assertIn(f"control.{field}", shared)
+        self.assertIn("retainShared(", function_flow(search, "lockAnalysis"))
+
     def test_pgwire_portals_confirm_authority_after_the_last_catalog_wait(self):
         source = (ROOT / "antfly/src/api/sql/transport/pgwire.zig").read_text()
 

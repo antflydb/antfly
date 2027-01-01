@@ -296,7 +296,28 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         assert name in migration.AUTHORIZATION_TESTS
         assert name.startswith(prefixes), name
     assert set(generation) <= set(migration.AUTHORIZATION_TESTS)
-    for name in (close, admission, embedding, *providers, *generation, *delivery):
+    analyzer = (
+        "storage.db snapshot admission cancels ranked and parent analyzer waits before releasing the writer",
+        "published text query pins no readers after admission timeout or cancellation",
+        "published text query pins highlight source on Lite",
+        "published text query pins highlight source on LSM",
+        "logical query primary lexical planning takes one analysis lease",
+        "text search pins ranking and filter analysis before replay closes admission",
+        "text search pins no secondary analyzer for empty or stored parent predicates",
+        "text stats use postings when segment source is omitted",
+        "match_all native doc values sort streams candidates without exact candidate cap",
+    )
+    assert set(analyzer) <= set(migration.AUTHORIZATION_TESTS)
+    assert all(f'"{name}"' in ladder for name in analyzer)
+    for name in (
+        close,
+        admission,
+        embedding,
+        *providers,
+        *generation,
+        *delivery,
+        *analyzer,
+    ):
         incomplete = "".join(row for key, row in checks.items() if key != name)
         with pytest.raises(ValueError, match=name):
             gate.engine_checks(

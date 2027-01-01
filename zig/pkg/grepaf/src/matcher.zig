@@ -175,8 +175,8 @@ pub const Matcher = struct {
         errdefer program.release();
         try program.compileAll(o);
         if (o.engine == .auto and program.advanced.items.len > 0 and program.regular.items.len + program.direct.items.len > 0) {
-            // Upstream chooses one dialect for the entire pattern set. Mixing
-            // byte and UTF empty-match semantics changes counts/replacements.
+            // A pattern requiring PCRE selects its dialect for the entire set,
+            // including literals compiled before encountering that pattern.
             program.clearPatterns();
             var selected = o.*;
             selected.engine = .pcre2;
@@ -571,6 +571,18 @@ fn quote(a: Allocator, raw: []const u8) ![]u8 {
     }
     return out.toOwnedSlice(a);
 }
+test "automatic engine selection recompiles literals and regular patterns together" {
+    const a = std.testing.allocator;
+    var o = Options{ .engine = .auto };
+    defer o.deinit(a);
+    try o.patterns.appendSlice(a, &.{ "literal", "a[0-9]+", "(?=b)" });
+    var m = try Matcher.init(a, &o);
+    defer m.deinit();
+    try std.testing.expectEqual(0, m.program.direct.items.len);
+    try std.testing.expectEqual(0, m.program.regular.items.len);
+    try std.testing.expectEqual(3, m.program.advanced.items.len);
+}
+
 test "Unicode captures and replacement use source byte ranges" {
     const a = std.testing.allocator;
     var o = Options{ .ignore_case = true };
