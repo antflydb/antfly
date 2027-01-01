@@ -1182,7 +1182,7 @@ def main():
     comparison.add_argument(
         "--restore-baseline",
         type=Path,
-        help="Compare this earlier CLI with --binary on the same encrypted archive",
+        help="Compare a distinct earlier CLI build with --binary on the same encrypted archive",
     )
     parser.add_argument(
         "--work-dir",
@@ -1321,6 +1321,8 @@ def main():
     )
     before = fingerprints()
     check_inputs()
+    if before.get("baseline_binary_sha256") == before["binary_sha256"]:
+        parser.error("--restore-baseline and --binary must be distinct CLI builds")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         report = benchmark(
             args, Path(directory).resolve(), check_inputs, reader_library
