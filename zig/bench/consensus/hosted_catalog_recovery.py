@@ -471,7 +471,8 @@ def read_mixed_document(
     counter=None,
     timeout=8,
 ):
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     retries = Counter()
     uri = reader + (
         f"/db/v1/tables/placed/documents/{key}?consistency={MIXED_READ_CONSISTENCY}"
@@ -488,6 +489,13 @@ def read_mixed_document(
                 remaining = deadline - time.monotonic()
                 assert remaining > 0, (key, count, retries)
                 status, body, headers = json_response(uri, "GET", timeout=remaining)
+            except TimeoutError as err:
+                err.add_note(
+                    f"ReadIndex GET key={key} count={count} reader={reader} "
+                    f"start_ns={int(started * 1e9)} timeout_s={timeout} "
+                    f"attempt_budget_s={remaining:.3f} prior_retries={dict(retries)}"
+                )
+                raise
             finally:
                 if admission is not None:
                     admission.release()
@@ -14663,6 +14671,40 @@ def verify_cold_catalog_objects(
     )
 
 
+def stop_catalog_writer(cluster, writer, pause_ms):
+    """Optionally hold the surviving quorum across a mixed-workload crash."""
+    if not pause_ms:
+        cluster.stop(writer)
+        return
+    assert len(cluster.processes) == 3 and writer in cluster.processes
+    survivors = []
+    with ExitStack() as resume:
+        for node, process in cluster.processes.items():
+            if node == writer:
+                continue
+            assert process.poll() is None, f"metadata voter {node} already exited"
+            process.send_signal(signal.SIGSTOP)
+            resume.callback(process.send_signal, signal.SIGCONT)
+            survivors.append(node)
+        cluster.stop(writer)
+        start = time.monotonic_ns()
+        time.sleep(pause_ms / 1000)
+        elapsed = time.monotonic_ns() - start
+    print(
+        json.dumps(
+            {
+                "phase": "metadata_survivor_pause",
+                "writer": writer,
+                "survivors": survivors,
+                "requested_ms": pause_ms,
+                "start_ns": start,
+                "elapsed_ms": elapsed / 1e6,
+            }
+        ),
+        flush=True,
+    )
+
+
 def exercise_placed(
     binary,
     root,
@@ -14682,6 +14724,7 @@ def exercise_placed(
     snapshot_repair_interrupt=False,
     previous_replacement_metadata_binary=None,
     mixed_metadata_crash=False,
+    mixed_metadata_pause_ms=0,
     **workload,
 ):
     ranked = metadata_backend == "quepaxa" and bool(workload.get("journaled_ddl"))
@@ -14735,7 +14778,7 @@ def exercise_placed(
             if before_stop is not None:
                 before_stop()
             crash_ns = time.monotonic_ns()
-            cluster.stop(writer)
+            stop_catalog_writer(cluster, writer, mixed_metadata_pause_ms)
             return writer, crash_ns
 
         assert_initial_placement(
@@ -15702,6 +15745,13 @@ if __name__ == "__main__":
         action="store_true",
         help="Kill the metadata leader or worker between catalog creates while the data workload runs",
     )
+    parser.add_argument(
+        "--mixed-metadata-pause-ms",
+        type=int,
+        default=0,
+        metavar="MS",
+        help="Pause both metadata survivors during --mixed-metadata-crash for a routing outage",
+    )
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument(
         "--mixed-default-schema",
@@ -16052,6 +16102,12 @@ if __name__ == "__main__":
             "--mixed-voter-crash requires matching backends and --mixed-rows with at least two clients and four iterations. "
             "It reads through both survivors and does not use catalog creates or row lifecycle options."
         )
+    if args.mixed_metadata_pause_ms < 0 or (
+        args.mixed_metadata_pause_ms and not args.mixed_metadata_crash
+    ):
+        parser.error(
+            "--mixed-metadata-pause-ms requires --mixed-metadata-crash and a nonnegative duration"
+        )
     if args.mixed_metadata_crash and (
         args.mixed_catalog_creates < 2 * args.mixed_catalog_concurrency
         or (args.metadata_backend == "quepaxa") != args.quepaxa_data
@@ -16197,6 +16253,7 @@ if __name__ == "__main__":
                 mixed_catalog_concurrency=args.mixed_catalog_concurrency,
                 mixed_catalog_kind=args.mixed_catalog_kind,
                 mixed_metadata_crash=args.mixed_metadata_crash,
+                mixed_metadata_pause_ms=args.mixed_metadata_pause_ms,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary
                 else None,

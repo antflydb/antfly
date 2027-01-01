@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 import urllib.error
@@ -12,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
+from unittest.mock import call as expected_call
 
 from hosted_catalog_recovery import (
     CatalogFaultCut,
@@ -39,6 +41,7 @@ from hosted_catalog_recovery import (
     read_mixed_document,
     recovery_snapshot,
     restart_catalog_majority,
+    stop_catalog_writer,
     request,
     submit_relocation_transaction,
     verify_relocated_transactions,
@@ -90,6 +93,62 @@ class VoterCountTests(unittest.TestCase):
 
 
 class CatalogSurvivorTests(unittest.TestCase):
+    def test_baseline_stops_only_the_writer(self):
+        cluster = Mock(processes={i: Mock() for i in (1, 2, 3)})
+        with patch("hosted_catalog_recovery.time.sleep") as wait:
+            stop_catalog_writer(cluster, 2, 0)
+        cluster.stop.assert_called_once_with(2)
+        wait.assert_not_called()
+        for process in cluster.processes.values():
+            process.send_signal.assert_not_called()
+
+    def test_metadata_pause_brackets_writer_loss_and_records_the_survivors(self):
+        trace = Mock()
+        trace.first.poll.return_value = trace.third.poll.return_value = None
+        cluster = Mock(
+            processes={1: trace.first, 2: Mock(), 3: trace.third}, stop=trace.stop
+        )
+        with (
+            patch("hosted_catalog_recovery.time.sleep", trace.wait),
+            patch("sys.stdout", new_callable=io.StringIO) as report,
+        ):
+            stop_catalog_writer(cluster, 2, 5350)
+        self.assertEqual(
+            trace.mock_calls,
+            [
+                expected_call.first.poll(),
+                expected_call.first.send_signal(signal.SIGSTOP),
+                expected_call.third.poll(),
+                expected_call.third.send_signal(signal.SIGSTOP),
+                expected_call.stop(2),
+                expected_call.wait(5.35),
+                expected_call.third.send_signal(signal.SIGCONT),
+                expected_call.first.send_signal(signal.SIGCONT),
+            ],
+        )
+        event = json.loads(report.getvalue())
+        self.assertEqual(event["survivors"], [1, 3])
+        self.assertEqual(event["requested_ms"], 5350)
+        cluster.processes[2].send_signal.assert_not_called()
+
+    def test_pause_failure_resumes_every_process_already_stopped(self):
+        for failure in ("pause", "stop", "wait"):
+            with (
+                self.subTest(failure=failure),
+                patch("hosted_catalog_recovery.time.sleep") as wait,
+            ):
+                first, last = Mock(), Mock()
+                first.poll.return_value = last.poll.return_value = None
+                cluster = Mock(processes={1: first, 2: Mock(), 3: last})
+                fault = {"pause": last.send_signal, "stop": cluster.stop, "wait": wait}
+                fault[failure].side_effect = RuntimeError(failure)
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    stop_catalog_writer(cluster, 2, 3000)
+                resumed = [expected_call(signal.SIGSTOP), expected_call(signal.SIGCONT)]
+                self.assertEqual(first.send_signal.call_args_list, resumed)
+                if failure != "pause":
+                    self.assertEqual(last.send_signal.call_args_list, resumed)
+
     def test_crash_on_other_survivor_is_reported_before_cold_restart(self):
         cluster = Mock(processes={2: Mock(), 3: Mock()})
         cluster.processes[2].poll.return_value = None
@@ -609,6 +668,21 @@ class ComparisonTests(unittest.TestCase):
         reader.close()
         second.close.assert_called_once()
         self.assertEqual(first.close.call_count, 2)
+
+    def test_read_timeout_reports_budget_without_issuing_another_read(self):
+        failure = TimeoutError("timed out")
+        permit = Mock()
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[1, 1, 1.5]),
+            patch("hosted_catalog_recovery.json_response", side_effect=failure) as get,
+            self.assertRaises(TimeoutError) as caught,
+        ):
+            read_mixed_document("peer", "row", 1, False, admission=permit, timeout=2)
+        self.assertIs(caught.exception, failure)
+        self.assertIn("key=row count=1 reader=peer", failure.__notes__[0])
+        self.assertIn("attempt_budget_s=1.500", failure.__notes__[0])
+        permit.release.assert_called_once()
+        get.assert_called_once()
 
     def test_cold_document_backoff_releases_admission_and_shares_deadline(self):
         busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))

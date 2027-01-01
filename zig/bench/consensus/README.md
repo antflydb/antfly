@@ -2457,6 +2457,37 @@ surviving data voter and checks the complete response for every original
 receipt. Each endpoint must also report an unknown outcome for an
 unsubmitted nonce for an existing sequence.
 
+For a temporary loss of **all** catalog authority, add
+`--mixed-metadata-pause-ms 1000` to the crash command. The fixture suspends
+both surviving metadata processes, kills the writer, holds the survivors
+for the requested interval and resumes them even if injection fails.
+The `metadata_survivor_pause` event reports the writer, survivors and
+measured hold time. Strong reads keep the same eight-second deadline
+across local admission, HTTP attempts and server-directed backoff.
+A timed-out GET reports its start time, remaining attempt budget and
+earlier refusals. Keep these diagnostic runs separate from the matched
+single-voter failure measurements.
+
+A 5,350 ms pause on the stripped Debug server at `132c2b3815` exposed a
+read availability limit. The trial used 16 clients, 75 write/read pairs
+per client and 64 creates across four catalog clients. In a Raft diagnostic
+repeat, both followers still reported the stopped leader after the GET
+deadline. They resumed 5.37 s after the fault. A status probe observed the
+new leader at 8.79 s and an authoritative catalog read succeeded at 8.80 s.
+The [metadata configuration](../../pkg/antfly/src/metadata/runtime.zig)
+uses 30 election ticks before jitter at a default 100 ms cadence.
+[Paused processes miss ticks](../../pkg/antfly/src/raft/runtime_loop.zig).
+The timed-out reads failed the trial. QuePaxa completed the same pause
+and cold majorities verified all 1,200 increments and 64 catalog receipts.
+
+With a one-second pause, Raft recovered all 1,200 increments and 64
+receipts. QuePaxa reported unknown outcomes for eight increments in one
+batch. Its wait for local application of slot 298 expired much later in
+the workload. Both readers then observed all eight attempted counts.
+The fixture kept those responses unconfirmed and failed the trial.
+Neither a later document value nor a timeout establishes which command
+produced the value.
+
 Three interleaved pairs on December 12, 2026 used identical stripped arm64
 macOS Debug binaries on a shared workstation. All six trials verified 400
 updates, 400 strong reads, and 16 catalog creates before checking both cold
