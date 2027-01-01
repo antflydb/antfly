@@ -119,8 +119,11 @@ the same CLI, component log and enrollment driver throughout the run.
 Keep the top-level Python modules in `scripts/recovery`, `zig/bench/consensus`
 and `zig/e2e/antfly` fixed, along with the non-test Python scripts in
 `scripts` and the E2E project configuration and lock file. The runner
-checks their names and file generations at each checkpoint and compares
-their digests on resume. A change requires a fresh checkpoint directory.
+checks names and file generations before and after each drill, including
+ordinary CI runs without checkpoints. Resume also checks the content
+digests. A change requires a fresh run. The runner clears
+`PYTHONOPTIMIZE` for local pytest processes so that imported volume
+and recovery helpers keep their assertions.
 The live runner checks before the first drill that the CLI resolves
 to an executable file named `antfly`. The enrollment driver uses this
 name to select subcommands. An offline audit only reads the archived
@@ -2360,6 +2363,13 @@ python3 scripts/bench/verify_embedded_archive_restore.py \
   --min-archive-bytes 2147483648 --max-peak-rss-bytes 1073741824 \
   --max-verification-rss-bytes 1073741824 --max-cold-reopen-rss-bytes 1073741824
 ```
+
+The [live restore benchmark](../scripts/bench/embedded_archive_restore.py)
+checks both the restored reader and a separate cold reader when
+`--cold-reopen` is set. Each full-text, dense, sparse and graph index
+must reach its replay target with no pending catch-up or repair. An
+update to an existing document can leave the index count unchanged
+while its stored value is still stale.
 
 The [offline check](../scripts/bench/verify_embedded_archive_restore.py)
 matches the source archive, workload, library, restored rows and cold

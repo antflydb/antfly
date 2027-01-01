@@ -63,6 +63,33 @@ error name, keeping proof bytes, credentials and response bodies out of
 the log. All 403 offline CI cases passed in 22.39 s (log `849bb8bae082`),
 including lost replies, stale identities and status deadlines.
 
+### Fixture integrity and restore replay
+
+Both live release paths now stop when a helper appears, disappears,
+changes or is replaced with an identical file during a drill. The tests
+exercise all four changes with and without a progress journal. The
+focused release suite passed 548 tests. The local transport suite passed
+2,082 tests in 315.01 s (log `734cf0c60731`), including checks that
+imported helpers retain their assertions. These suites overlap.
+
+On encrypted APFS, Debug library `36a9519d03b5` passed four fresh export,
+restore and cold reopen checks with the updated replay checks. Each saved
+report also passed [independent review](../../zig/ENCRYPTION.md#check-saved-export-and-cold-restore-measurements).
+
+| Workload | Rows | Review SHA-256 prefix |
+| --- | ---: | --- |
+| Primary only, two tables | 96 | `b26d589ff1c9` |
+| Full text on the smallest two-table fixture | 2 | `3ee8ff4d61ef` |
+| Full-text search | 96 | `960a25ae2624` |
+| Text, dense, sparse and graph | 96 | `02ce9066660e` |
+
+A [directory check](../../zig/ENCRYPTION.md#mixed-directory-recovery)
+on the same library and CLI `83bf18629f8b` exercised the original and
+successor keys on 65 rows. Both returned all eight dense self hits and
+passed the text, sparse and bidirectional graph probes. Report
+`066925d89860` covers one trial. These small runs check correctness.
+The large restore and timing gates require stripped ReleaseFast builds.
+
 ### Released inputs for #2341
 
 Use [v0.3.12](https://github.com/antflydb/antfly/releases/tag/v0.3.12) for
