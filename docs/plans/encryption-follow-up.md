@@ -26,7 +26,30 @@ The dated entries below record observations on specific builds. The
 
 ### Current follow-up checks
 
-The latest stripped Debug package includes CLI `a2a7bdd03438` and
+The branch now includes [#2358](https://github.com/antflydb/antfly/pull/2358)
+from main at `611d20a987`. The reader uses one analyzer lease for lexical
+planning and capture. A canceled wait must return the original authority
+error and release earlier pins, including the ranking snapshot when the
+parent filter is waiting. The [release contract](../../scripts/recovery/encryption_qualification.py)
+adds nine required results for analyzer admission, replay, highlight
+sources, statistics and sorting. The focused offline guards passed
+415 tests (log `6115e1ab7dff`). The native checks still need a log
+from this revision.
+
+The encrypted checkpoint run on CLI `83bf18629f8b` hit a cold GET
+timeout, an unconfirmed store-root enrollment, a pgwire startup disconnect
+and a misdirected ticket check. An altered parameter produced SQLSTATE
+`42501` during observation. The fixture now requires the denial on the
+altered EXECUTE itself and observes only the unchanged ticket before and
+afterward. A lost denial fails the case. Enrollment status reads can use
+13 seconds within the same 30-second budget, without resubmitting an
+uncertain enrollment. The CI selection passed 412 tests with network and
+process creation disabled (log `89a7f0176f2c`). The live cases need
+fresh clusters.
+
+### Results before #2358
+
+The stripped Debug package includes CLI `a2a7bdd03438` and
 library `36a9519d03b5`.
 All 7,344 native input hashes matched the worktree at `0280b18f2d`
 (manifest `56033f3f3e87`). The three focused builds completed
@@ -34,7 +57,8 @@ All 7,344 native input hashes matched the worktree at `0280b18f2d`
 all 19 selected results, including the six handoff tests and the buffered
 response test (log `1542deb70b01`). Both v0.3.12 Lite upgrades passed
 on this CLI with two verified APFS remounts in 20.60 s (report
-`548ced10cca9`).
+`548ced10cca9`). All six volume tests passed in 486.63 s, including
+three encrypted APFS recovery cases (log `ae08a2530999`).
 
 The architecture, lifecycle and recovery suite passed 9,563 tests
 on this package in 786.30 s (log `a68e96535b45`). It used the
@@ -44,7 +68,7 @@ runs passed eight plan tests and eleven checkpoint tests (log
 `6a1e7bad4767`). The release gate still requires a native log with all
 mandatory checks and ten live drills on one candidate.
 
-The release verifier requires 300 named checks. Eight
+The verifier at this revision required 300 named checks. Eight
 [checkpoint handoff checks](../../scripts/recovery/encryption_qualification.py)
 cover the distinction between a decoder and a durable marker, QuePaxa
 compaction, transfer keys, return receipts, payload completion, journal
@@ -1082,7 +1106,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-300 engine regressions and ten packaged drills. The query builder must
+309 engine regressions and ten packaged drills. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior
