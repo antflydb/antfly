@@ -13521,6 +13521,7 @@ pub fn storageOwnerRestoreControlJson(owner_ptr: ?*anyopaque, request: *const ke
             .filesystem_io = io,
         },
         .proposer = .{ .ptr = &capture, .propose = Capture.propose },
+        .target_at_final_address = true,
     }, input.value, .{
         .cancellation = ownerQueryCancellation(&request.control),
         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
