@@ -15,6 +15,7 @@
 
 """Check listener-local row grants through a certified mixed merge and cold rejoin."""
 
+import json
 import os
 from urllib.parse import quote
 
@@ -38,6 +39,33 @@ def _check_ranking(result, expected):
     assert sorted(ids) == sorted(expected)
 
 
+def _ranking_failure_code(body):
+    """Only report known API classifications. Error bodies may contain row data."""
+    if len(body) > 2048:
+        return "unclassified"
+    if body.strip() == b"query failed":
+        return "query_failed"
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return "unclassified"
+    if not isinstance(payload, dict):
+        return "unclassified"
+    code = payload.get("code", payload.get("error"))
+    if code in (
+        "table_storage_unreadable",
+        "query_timeout",
+        "distributed_query_unavailable",
+        "storage_read_temporarily_unavailable",
+        "index_rebuilding",
+        "retained_query_snapshot_unavailable",
+        "unsupported_query_request",
+        "forbidden",
+    ):
+        return code
+    return "unclassified"
+
+
 def _check_reader(api, table, documents, allowed):
     # The same query scores all three source documents, including the
     # transferred donor as its strongest candidate. No caller-side filter.
@@ -57,7 +85,12 @@ def _check_reader(api, table, documents, allowed):
                 timeout=30,
                 allow_redirects=False,
             )
-            assert response.status_code == 200
+            if response.status_code != 200:
+                grant = "filtered" if allowed else "unrestricted"
+                raise AssertionError(
+                    f"{index} ranking ({grant}) HTTP {response.status_code} "
+                    f"code={_ranking_failure_code(response.content)}"
+                )
             (result,) = response.json()["responses"]
             _check_ranking(result, visible)
             return response.content
@@ -136,13 +169,24 @@ def test_encrypted_guarded_merge_row_grants(
 
 @pytest.mark.parametrize(
     "case",
-    ["exact", "empty", "duplicate", "extra", "stale", "point", "body", "profile"],
+    [
+        "exact",
+        "unrestricted",
+        "empty",
+        "duplicate",
+        "extra",
+        "stale",
+        "point",
+        "body",
+        "profile",
+    ],
 )
 def test_merge_grant_evidence(monkeypatch, case):
     from unittest.mock import MagicMock
 
     docs = {_DONOR: {"content": "hidden donor"}, _RECEIVER: {"content": "visible"}}
     ids = {
+        "unrestricted": [_DONOR, _RECEIVER, "z:untouched"],
         "empty": [],
         "duplicate": [_RECEIVER, _RECEIVER],
         "extra": [_DONOR, _RECEIVER],
@@ -164,21 +208,55 @@ def test_merge_grant_evidence(monkeypatch, case):
         ]
     }
     session.post.side_effect = [ranking, profiles]
-    hidden = MagicMock(status_code=200 if case == "point" else 404, content=b"")
+    hidden = MagicMock(
+        status_code=200 if case in ("point", "unrestricted") else 404, content=b""
+    )
+    hidden.json.return_value = docs[_DONOR]
     visible = MagicMock(status_code=200)
     visible.json.return_value = docs[_RECEIVER]
     session.get.side_effect = [hidden, visible]
 
     def check():
-        _check_reader("http://fixture/db/v1", "table", docs, _RECEIVER)
+        allowed = None if case == "unrestricted" else _RECEIVER
+        _check_reader("http://fixture/db/v1", "table", docs, allowed)
 
-    if case == "exact":
+    if case in ("exact", "unrestricted"):
         check()
         assert session.auth == (_READER, _READER)
         assert session.get.call_count == 2
-        assert session.post.call_count == 2
+        assert session.post.call_count == (1 if case == "unrestricted" else 2)
         for call in session.post.call_args_list:
             assert "filter_query" not in call.kwargs["json"]
     else:
         with pytest.raises(AssertionError):
             check()
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        (b"query failed", "query_failed"),
+        (
+            b'{"code":"table_storage_unreadable","message":"private"}',
+            "table_storage_unreadable",
+        ),
+        (b'{"error":"forbidden","message":"private"}', "forbidden"),
+        (b'{"code":"private"}', "unclassified"),
+        (b"private", "unclassified"),
+        (b'{"code":"query_timeout"}' + b" " * 2048, "unclassified"),
+    ],
+)
+def test_merge_ranking_failure_is_bounded(monkeypatch, body, code):
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.post.return_value = MagicMock(status_code=500, content=body)
+    monkeypatch.setattr(requests, "Session", lambda: session)
+    with pytest.raises(AssertionError) as failure:
+        _check_reader("http://fixture/db/v1", "table", {}, None)
+    assert (
+        str(failure.value) == f"generated ranking (unrestricted) HTTP 500 code={code}"
+    )
+    assert session.post.call_count == 1
+    session.get.assert_not_called()
