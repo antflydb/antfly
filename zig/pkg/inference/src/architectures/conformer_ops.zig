@@ -923,18 +923,24 @@ fn attentionCoreGroup(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     const projection = try positions.projectedFor(cb, allocator, w, layer, t);
     defer projection.deinit(cb);
     var span = if (w.clock) |clock| try clock.start() else null;
-    const qu = try headMajor(cb, q_u, rows, heads, head_dim);
+    const query_shape = shapeI64(.{ entries, t, head_dim });
+    const qu_rows = try headMajor(cb, q_u, rows, heads, head_dim);
+    defer cb.free(qu_rows);
+    const qu = try cb.primReshape(qu_rows, &query_shape);
     defer cb.free(qu);
     const qv = try headMajor(cb, q_v, rows, heads, head_dim);
     defer cb.free(qv);
-    const k_heads = try headMajor(cb, k, rows, heads, head_dim);
+    const k_rows = try headMajor(cb, k, rows, heads, head_dim);
+    defer cb.free(k_rows);
+    const k_heads = try cb.primReshape(k_rows, &query_shape);
     defer cb.free(k_heads);
-    const v_heads = try headMajor(cb, v, rows, heads, head_dim);
+    const v_rows = try headMajor(cb, v, rows, heads, head_dim);
+    defer cb.free(v_rows);
+    const v_heads = try cb.primReshape(v_rows, &query_shape);
     defer cb.free(v_heads);
     const p = 2 * t - 1;
     const r_heads = try headMajor(cb, projection.tensor, p, heads, head_dim);
     defer cb.free(r_heads);
-    const query_shape = shapeI64(.{ entries, t, head_dim });
     const score_shape = shapeI64(.{ entries, t, t });
     const softmax = blk: {
         // Every sequence's position scores against the one shared table.
@@ -961,7 +967,9 @@ fn attentionCoreGroup(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     const context = try cb.primDotGeneral(softmax.probabilities, v_heads, &score_shape, &query_shape, &.{2}, &.{1}, &.{0}, &.{0});
     defer cb.free(context);
     const head_rows = shapeI64(.{ heads, rows, head_dim });
-    const row_major = try cb.primTranspose(context, &.{ 1, 0, 2 }, &head_rows);
+    const by_head = try cb.primReshape(context, &head_rows);
+    defer cb.free(by_head);
+    const row_major = try cb.primTranspose(by_head, &.{ 1, 0, 2 }, &head_rows);
     defer cb.free(row_major);
     const output = try cb.primReshape(row_major, &shapeI64(.{ rows, heads * head_dim }));
     if (span) |*value| try value.charge("attention_core_ns");
