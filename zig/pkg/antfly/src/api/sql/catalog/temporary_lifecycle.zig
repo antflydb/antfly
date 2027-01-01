@@ -17,6 +17,7 @@
 //! outbox retains a nonce before delivery, so response loss never creates a
 //! second DROP or requires storing schemas/rows in connection metadata.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const producer = @import("../session/command_producer.zig");
 const namespaces = @import("../../../system_catalog/temporary_namespace_index.zig");
@@ -28,7 +29,7 @@ const Context = local.api_operation.RequestContext;
 fn page(server: *http.ApiHttpServer, a: A, context: Context, owner: producer.TemporaryOwner, after: ?u64) !namespaces.NamedPage {
     const bytes = try server.source.systemCatalog(a, context, .{ .sql_relation_boot_read = .{ .temporary_namespaces = .{ .connection = owner }, .after = after, .limit = 1 } });
     defer a.free(bytes);
-    const result = try std.json.parseFromSliceLeaky(namespaces.NamedPage, a, bytes, .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(namespaces.NamedPage, a, bytes, .{ .allocate = .alloc_always });
     if (result.entries.len > 1 or (result.entries.len == 0 and result.next != null)) return error.InvalidSqlBackendResponse;
     for (result.entries) |target| {
         try target.reference.validate();
@@ -83,7 +84,7 @@ pub fn advance(server: *http.ApiHttpServer, input: Context, backing: A, source: 
     const probe: wire.TemporaryProbe = .{ .owner = pending.owner, .database_id = job.database_id, .namespace_id = job.namespace_id, .nonce = job.nonce, .include_work = true, .rejoin_active = true };
     const observed_bytes = try server.source.systemCatalog(a, context, .{ .sql_relation_boot_read = .{ .temporary_retirement = probe } });
     defer a.free(observed_bytes);
-    const observed = try std.json.parseFromSliceLeaky(?wire.Observation, a, observed_bytes, .{});
+    const observed = try record_reader.parseFromSliceLeaky(?wire.Observation, a, observed_bytes, .{});
     if (observed) |value| {
         const outcome = value.outcome orelse return error.InvalidSqlBackendResponse;
         try value.requireFor(outcome.query);
@@ -130,7 +131,7 @@ pub fn advance(server: *http.ApiHttpServer, input: Context, backing: A, source: 
         else => return err,
     };
     defer a.free(body);
-    const manifest = try std.json.parseFromSliceLeaky(local.system_catalog_domain.scope_retirement.Manifest, a, body, .{});
+    const manifest = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.scope_retirement.Manifest, a, body, .{});
     const captured = manifest.scope.namespace orelse return error.InvalidSqlBackendResponse;
     if (!std.meta.eql(manifest.metadata_incarnation, source.registration.lease.backend.incarnation)) return error.CatalogGenerationChanged;
     if (manifest.metadata_group_id != source.registration.group or manifest.scope.kind != .namespace or manifest.scope.database.id != job.database_id or captured.id != job.namespace_id or
@@ -170,7 +171,7 @@ pub fn retireLostNativeEntry(server: *http.ApiHttpServer, backing: A, current_bo
     context.sql_completion_submission = null;
     context.sql_command_fence = null;
     const selected_bytes = try server.source.systemCatalog(a, context, .{ .sql_relation_boot_read = .{ .lost_temporary = .{ .entry = entry, .boot = current_boot } } });
-    const selected = try std.json.parseFromSliceLeaky(boots.LostTemporaryTarget, a, selected_bytes, .{});
+    const selected = try record_reader.parseFromSliceLeaky(boots.LostTemporaryTarget, a, selected_bytes, .{});
     if (selected.retired) {
         if (selected.namespace != null or selected.held != null) return error.InvalidSqlBackendResponse;
         return;
@@ -198,7 +199,7 @@ pub fn retireLostNativeEntry(server: *http.ApiHttpServer, backing: A, current_bo
             .cascade = true,
             .sql_temporary_owner = owner,
         } });
-        const manifest = try std.json.parseFromSliceLeaky(local.system_catalog_domain.scope_retirement.Manifest, a, manifest_bytes, .{});
+        const manifest = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.scope_retirement.Manifest, a, manifest_bytes, .{});
         const captured = manifest.scope.namespace orelse return error.InvalidSqlBackendResponse;
         if (manifest.scope.kind != .namespace or captured.id != target.reference.namespace_id or manifest.scope.database.id != target.reference.database_id or
             captured.sql_temporary_owner == null or !captured.sql_temporary_owner.?.eql(owner) or manifest.creator.kind != .bootstrap or !manifest.cascade or manifest.force) return error.InvalidSqlBackendResponse;
@@ -214,7 +215,7 @@ pub fn retireLostNativeEntry(server: *http.ApiHttpServer, backing: A, current_bo
         request = .{ .admission = .{ .nonce = digest[0..16].*, .head = manifest.catalog_revision }, .operation = .{ .reserve_lost_temporary = manifest } };
     }
     const reply = try server.source.systemCatalog(a, context, .{ .scope_retirement_submit = request });
-    const observed = try std.json.parseFromSliceLeaky(wire.Observation, a, reply, .{});
+    const observed = try record_reader.parseFromSliceLeaky(wire.Observation, a, reply, .{});
     if (observed.outcome) |outcome| {
         if (!std.mem.eql(u8, &outcome.query.nonce, &request.admission.nonce)) return error.InvalidSqlBackendResponse;
         try observed.requireFor(outcome.query);

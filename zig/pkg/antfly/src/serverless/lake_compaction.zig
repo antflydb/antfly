@@ -15,6 +15,7 @@
 
 //! Native bounded compaction with exact remote intent replay.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.serverless_external_source_mod.lake_catalog;
 const configured = @import("configured_object_store_support.zig");
@@ -64,7 +65,7 @@ pub fn run(a: A, binding: local.serverless_external_source_catalog_binding.Bindi
         const document = try std.json.parseFromSliceLeaky(V, scratch, value.body, .{});
         if (document.object.get("version") == null) {
             // Earlier exact commit intents retain their original replay contract.
-            const attempt = try std.json.parseFromSliceLeaky(Attempt, scratch, value.body, .{});
+            const attempt = try record_reader.parseFromSliceLeaky(Attempt, scratch, value.body, .{});
             var committed = try configured.executeLakeCatalogAlloc(a, binding, options, context, .{ .commit = .{ .id = attempt.id, .expected_metadata_location = attempt.expected, .body = attempt.body, .timestamp_ms = attempt.timestamp_ms } });
             defer committed.deinit(a);
             var result = attempt.result;
@@ -72,7 +73,7 @@ pub fn run(a: A, binding: local.serverless_external_source_catalog_binding.Bindi
             result.complete = true;
             return result;
         }
-        progress = try std.json.parseFromSliceLeaky(Progress, scratch, value.body, .{ .allocate = .alloc_always });
+        progress = try record_reader.parseFromSliceLeaky(Progress, scratch, value.body, .{ .allocate = .alloc_always });
         if (progress.version != 2 or !std.mem.eql(u8, progress.operation_id, job.operation_id) or progress.file > progress.selection.files.len or progress.outputs.len > 65536) return error.InvalidLakeCompaction;
         if (progress.result.complete) return progress.result;
     } else {

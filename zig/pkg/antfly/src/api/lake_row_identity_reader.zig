@@ -16,6 +16,7 @@
 //! Index-scoped resolver views share one pinned, immutable publication owner.
 //! Each view carries its exact original space, including same-label rewrites.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const identity = @import("lake_row_identity.zig");
 const navigation = @import("lake_source_navigation.zig");
@@ -435,7 +436,7 @@ const Owner = struct {
         if (self.navigations.get(ref.artifact_id)) |resolver| return resolver;
         const oa = self.arena.allocator();
         const encoded = try std.json.Stringify.valueAlloc(oa, root, .{});
-        const owned = try std.json.parseFromSliceLeaky(navigation.Root, oa, encoded, .{ .allocate = .alloc_always });
+        const owned = try record_reader.parseFromSliceLeaky(navigation.Root, oa, encoded, .{ .allocate = .alloc_always });
         const resolver = try self.a.create(navigation.Resolver);
         errdefer self.a.destroy(resolver);
         resolver.* = .{ .root = owned, .store = self.artifacts, .cached = self.cached, .token = self.pages.cancellation };
@@ -1131,11 +1132,7 @@ test "external lake public tie row cursors seek both directions and release fail
     const out = arena.allocator();
     var expected: [64][]const u8 = undefined;
     for (&expected, 0..) |*id, i| id.* = try local.storage_rowsource_identity.allocId(out, .{ .external = .{ .identity_version = 2, .source_id = "source", .snapshot_id = "snapshot", .file_id = files[i / 32], .row_group_ordinal = @intCast(i / 32), .row_ordinal = i % 32 } });
-    std.mem.sort([]const u8, &expected, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.order(u8, l, r) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(&expected);
     for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |seek| {
         const cursor = (try PublicRows.open(&binding, a, reverse, if (seek) expected[32] else null)).?;
         defer cursor.close(cursor.ptr);

@@ -223,12 +223,28 @@ fn abortedKey(fence: Fence) [abort_prefix.len + 9]u8 {
     return out;
 }
 
+// Both rollback forms must validate the actual mounted owner before
+// deleting its topology fence. A stale abort watermark can cover an
+// earlier attempt, but cannot reopen an unrelated or sealed graph.
+fn rollbackHandoff(txn: anytype, mounted: Fence) !bool {
+    if (mounted.role == .truncate_parent) {
+        try @import("generation_retirement.zig").stageCancel(txn, mounted);
+        return false;
+    }
+    try @import("generation_retirement.zig").requireClear(txn);
+    if (mounted.role != .rewrite_source) return false;
+    try @import("../../empty_generation_handoff.zig").stageCancel(txn, mounted);
+    return @import("../../graph_retirement_seal.zig").stageCancel(txn, mounted);
+}
+
 /// A split rollback knows its durable transition/attempt even when a begin's
 /// reply (or the begin itself) was lost. Keep an exact transition tombstone,
 /// independent of its unknown admission epoch, so delayed begins stay dead.
 /// These small structural receipts require an authoritative metadata history
 /// horizon before collection; elapsed wall time is not a correctness proof.
-pub fn stageAbortTransition(txn: anytype, expected: Fence) !void {
+/// Returns whether graph admission should reopen after commit.
+pub fn stageAbortTransition(txn: anytype, expected: Fence) !bool {
+    var reopen_graph = false;
     try @import("../../artifact_reconcile_intent.zig").requireAbsent(txn);
     _ = try expected.encode();
     if (expected.role != .split_source and expected.role != .split_destination and expected.role != .merge_source and expected.role != .merge_destination and expected.role != .rewrite_source and expected.role != .truncate_parent) return error.InvalidIntegrityTopologyFence;
@@ -239,8 +255,7 @@ pub fn stageAbortTransition(txn: anytype, expected: Fence) !void {
     } else 0;
     if (try current(txn)) |fence| {
         if (fence.role == expected.role and fence.transition_id == expected.transition_id and fence.attempt <= expected.attempt) {
-            if (fence.role == .rewrite_source) try @import("../../empty_generation_handoff.zig").stageCancel(txn, fence);
-            if (fence.role == .truncate_parent) try @import("generation_retirement.zig").stageCancel(txn, fence) else try @import("generation_retirement.zig").requireClear(txn);
+            reopen_graph = try rollbackHandoff(txn, fence);
             try stageReceipt(txn, fence);
             try txn.delete(fence_key);
         }
@@ -248,6 +263,7 @@ pub fn stageAbortTransition(txn: anytype, expected: Fence) !void {
     var attempt: [8]u8 = undefined;
     std.mem.writeInt(u64, &attempt, @max(previous, expected.attempt), .little);
     try txn.put(&key, &attempt);
+    return reopen_graph;
 }
 
 /// Call under the DB apply fence immediately before acquiring participant
@@ -378,7 +394,9 @@ pub fn stageSchemaValidationRelease(txn: anytype, released: @import("../schema_c
 
 /// Cancelling an ambiguously delivered begin consumes its epoch even if the
 /// begin has not arrived yet. Never releases another live lifecycle owner.
-pub fn stageCancel(txn: anytype, expected: Fence) !void {
+/// Returns whether graph admission should reopen after commit.
+pub fn stageCancel(txn: anytype, expected: Fence) !bool {
+    var reopen_graph = false;
     if (expected.role == .index_build) return error.PrivateIndexCancellationRequired;
     if (expected.role == .schema_validation) return error.SchemaValidationCancellationRequired;
     try @import("../../artifact_reconcile_intent.zig").requireAbsent(txn);
@@ -386,14 +404,14 @@ pub fn stageCancel(txn: anytype, expected: Fence) !void {
     if (try current(txn)) |actual| {
         if (actual.admission_epoch == expected.admission_epoch and !actual.eql(expected)) return error.IntegrityTopologyChanged;
         if (actual.eql(expected)) {
-            if (expected.role == .rewrite_source) try @import("../../empty_generation_handoff.zig").stageCancel(txn, expected);
-            if (expected.role == .truncate_parent) try @import("generation_retirement.zig").stageCancel(txn, expected) else try @import("generation_retirement.zig").requireClear(txn);
+            reopen_graph = try rollbackHandoff(txn, actual);
             try txn.delete(fence_key);
         }
     } else {
         try @import("generation_retirement.zig").requireClear(txn);
     }
     try stageReceipt(txn, expected);
+    return reopen_graph;
 }
 
 test "relational integrity topology fence codec detects corrupt ownership identity" {
@@ -466,9 +484,9 @@ test "relational integrity topology cancels exact pending parent generation befo
     var other = fence;
     other.transition_id += 1;
     try std.testing.expectError(error.IntegrityTopologyChanged, retirement.stageCancel(&txn, other));
-    try stageCancel(&txn, fence);
+    try std.testing.expect(!try stageCancel(&txn, fence));
     try std.testing.expect(txn.fence == null and txn.pending == null and txn.receipt != null);
     try std.testing.expect((try completed(&txn)).?.eql(fence));
-    try stageCancel(&txn, fence);
+    try std.testing.expect(!try stageCancel(&txn, fence));
     try std.testing.expectEqual(@as(u64, 2), try nextEpoch(&txn));
 }

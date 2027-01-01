@@ -29,17 +29,25 @@ from recovery.envelope_rotation import (
     storage_controls,
     authenticate_controls,
 )
-from recovery.evidence import canonical_json_sha256
+from recovery.evidence import (
+    canonical_json_sha256,
+    file_generation,
+    pin_inventory_file,
+    remaining_seconds,
+)
 from recovery.key_dependency import transfer_descriptors
 from recovery.native import native_report
-from recovery.raft_rotation import commitment
+from recovery.raft_rotation import commitment, snapshot_receipt
 from recovery.retained_bindings import match_raft_snapshot
 from recovery.retained_inventory import directory_envelope_members
 from recovery.staging import sync_directory
 from recovery.stopped_rotation import (
+    add_execution_limits,
     approved_plan,
+    check_rotation_size,
     check_rotation_inputs,
     main,
+    rotation_budget,
     run_locked,
     runtime_locks,
 )
@@ -71,7 +79,9 @@ def reconcile(args, root, fd):
         "keep rotation inputs outside voter root",
     )
 
-    def scan(*, sync_parents=()):
+    digest_cache = {}
+
+    def scan(*, sync_parents=(), installed=None):
         check_rotation_inputs(root, fd, pins)
         # The native rewrap command acquires this same lock during each
         # replacement. Release it between scans so the writer can enter.
@@ -83,11 +93,32 @@ def reconcile(args, root, fd):
             for directory in (base / "retained", base):
                 if directory in sync_parents:
                     sync_directory(directory)
-            observed = directory_envelope_members(root, track_payloads=True)[2]
+            if installed is not None:
+                # The native receipt authenticates the staged image. Bind the
+                # installed name before touching another copy of this cut.
+                target = Path(installed["path"])
+                require(
+                    target.parent.resolve(strict=True) == target.parent,
+                    "voter changed during rotation",
+                )
+                generation = file_generation(target.lstat())
+                _, digest = pin_inventory_file(target, generation, digest_cache)
+                require(
+                    digest == installed["sha256"], "snapshot changed during rotation"
+                )
+            _, _, observed, snapshot_files = directory_envelope_members(
+                root, track_payloads=True
+            )
+            # Reject an oversized live/retained roster before hashing its files,
+            # including any replacement recovered after an interrupted rename.
+            check_rotation_size(observed[path] for path in snapshot_files)
+            if installed is not None:
+                require(
+                    observed.get(target) == generation,
+                    "snapshot changed during rotation",
+                )
         check_rotation_inputs(root, fd, pins)
         return observed
-
-    digest_cache = {}
 
     def inventory():
         return collect(
@@ -174,7 +205,9 @@ def reconcile(args, root, fd):
                 generation[2],
                 successor=successor if advance else None,
             )
-            receipt = native_report(command, 300)
+            receipt = native_report(
+                command, remaining_seconds(rotation_budget().deadline)
+            )
         match_raft_snapshot(row, receipt)
         transfer_descriptors(receipt, required=True)
         ring = rings["successor" if installed or advance else "current"]
@@ -201,7 +234,7 @@ def reconcile(args, root, fd):
             require(
                 commitment(receipt) == commitment(before[ref])
                 if installed
-                else receipt == before[ref],
+                else snapshot_receipt(receipt) == snapshot_receipt(before[ref]),
                 "snapshot differs from approved cut",
             )
         if not installed:
@@ -223,7 +256,7 @@ def reconcile(args, root, fd):
         )
         row["sha256"] = receipt["sha256"]
         observed[ref] = dict(receipt, changed=False)
-        fresh = scan()
+        fresh = scan(installed=row)
         target = Path(row["path"])
         # A successful rename changes the parent directories and ctime on
         # any other name of the old inode. Pin every unrelated file exactly.
@@ -256,7 +289,7 @@ def reconcile(args, root, fd):
     )
 
 
-def run(argv=None):
+def run(argv=None, *, encoded=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", required=True)
     parser.add_argument("--root", type=Path, required=True)
@@ -274,9 +307,10 @@ def run(argv=None):
     parser.add_argument(
         "--batch-size", type=int, default=1, help="names per advance (1 to 128)"
     )
+    add_execution_limits(parser)
     args = parser.parse_args(argv)
     require(1 <= args.batch_size <= 128, "invalid snapshot batch size")
-    return run_locked(args, reconcile)
+    return run_locked(args, reconcile, encoded=encoded)
 
 
 if __name__ == "__main__":

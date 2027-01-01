@@ -17,6 +17,7 @@
 //! observation, not caller-supplied authority. Serving adapters must establish
 //! metadata ReadIndex and authenticate/revalidate the service and incarnation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const capture = @import("source_scope_capture.zig");
 const A = std.mem.Allocator;
 pub const max_request_bytes = 2048;
@@ -62,7 +63,7 @@ pub const Reply = struct {
 };
 pub fn decodeRequest(a: A, bytes: []const u8) !Request {
     if (bytes.len == 0 or bytes.len > max_request_bytes) return error.InvalidSourceControl;
-    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceControl;
+    var parsed = record_reader.parseFromSlice(Request, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceControl;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -86,7 +87,7 @@ pub fn encodeReply(a: A, request: Request, snapshot: capture.Snapshot) ![]u8 {
 /// callers use Snapshot.deinit, exactly as with local applied-store capture.
 pub fn decodeReply(a: A, request: Request, bytes: []const u8) !capture.Snapshot {
     if (bytes.len == 0 or bytes.len > max_reply_bytes) return error.SourceControlCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceControlCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceControlCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(request);
     var value = parsed.value.snapshot;

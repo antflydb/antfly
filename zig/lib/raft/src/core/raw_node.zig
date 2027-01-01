@@ -309,14 +309,37 @@ pub const RawNode = struct {
         return result;
     }
 
+    /// An outstanding append may leave a previously committed prefix
+    /// readable. Never substitute that prefix for a newer ReadIndex.
+    pub fn takeConfirmedReadStates(self: *RawNode, alloc: std.mem.Allocator, durable_term: types.Term, durable_index: types.Index) ![]types.ReadState {
+        const r = &self.raft;
+        const index = r.log.committed;
+        if (r.soft_state.role != .leader or r.soft_state.leader_id != r.cfg.id or
+            r.hard_state.current_term != durable_term or durable_term == 0 or
+            index == 0 or index != r.log.applied or index != durable_index or
+            r.lead_transferee != null or r.pending_conf_index > index or
+            r.conf_state.voters_outgoing.len != 0 or r.pending_snapshot != null or r.snapshot_in_progress or
+            r.log.term(index) != durable_term) return &.{};
+        return self.takeMatchingReadStates(alloc, durable_index, durable_term);
+    }
+
+    fn readable(read: types.ReadState, durable_index: types.Index, quorum_term: ?types.Term) bool {
+        if (quorum_term) |term| return read.index == durable_index and read.local_quorum_term == term;
+        return read.index <= durable_index;
+    }
+
     pub fn takeDurableReadStates(self: *RawNode, alloc: std.mem.Allocator, durable_index: types.Index) ![]types.ReadState {
+        return self.takeMatchingReadStates(alloc, durable_index, null);
+    }
+
+    fn takeMatchingReadStates(self: *RawNode, alloc: std.mem.Allocator, durable_index: types.Index, quorum_term: ?types.Term) ![]types.ReadState {
         var out = std.ArrayListUnmanaged(types.ReadState).empty;
         errdefer {
             for (out.items) |*read| read.deinit(alloc);
             out.deinit(alloc);
         }
         for (self.raft.read_states.items) |read| {
-            if (read.index > durable_index) continue;
+            if (!readable(read, durable_index, quorum_term)) continue;
             const owned = try read.clone(alloc);
             out.append(alloc, owned) catch |err| {
                 var failed = owned;
@@ -327,7 +350,7 @@ pub const RawNode = struct {
         const result = try out.toOwnedSlice(alloc);
         var retained: usize = 0;
         for (self.raft.read_states.items) |read| {
-            if (read.index <= durable_index) {
+            if (readable(read, durable_index, quorum_term)) {
                 var removed = read;
                 removed.deinit(self.raft.alloc);
             } else {

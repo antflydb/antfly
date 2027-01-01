@@ -16,6 +16,7 @@
 //! Scope-bound encrypted secrets in the native file's private metadata catalog.
 //! Host authorization selects the scope; the file/index is a trusted boundary.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const docstore = @import("docstore.zig");
 const native = @import("native.zig");
 const contract = @import("../../common/secret_contract.zig");
@@ -156,7 +157,7 @@ pub const Store = struct {
             errdefer alloc.free(key);
             try entries.append(alloc, .{ .key = key, .revision = entry.revision });
         }
-        std.mem.sort(contract.Metadata, entries.items, {}, struct {
+        stable_sort.sort(contract.Metadata, entries.items, {}, struct {
             fn less(_: void, a: contract.Metadata, b: contract.Metadata) bool {
                 return std.mem.lessThan(u8, a.key, b.key);
             }

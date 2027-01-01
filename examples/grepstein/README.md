@@ -201,6 +201,61 @@ OCR failure block qualification, even when full-text search is ready. Run it
 before semantic/graph enrichment; a successful receipt measures extraction
 coverage, not OCR transcription accuracy, source authorization or public readiness.
 
+### Start a fresh PDF table with grounded recovery
+
+To process a sealed PDF publication directly with the 0.8B reader
+and selective 4B recovery, use a fresh state directory and table. The
+first generation owns `document_units_v1`, `document_chunks_v1` and
+`document_text`. It has no dependency on historical readings or decisions.
+The fresh-load example follows the models served by your provider.
+For exact replay use `migration-reader.example.json` and specify an
+explicit revision for each additional model. Supply the server's source connection and inference settings
+for your deployment.
+
+```bash
+load_pdf() {
+  ./grepstein load --state "$STATE" --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+    --source-connection "$GCS_SOURCE_CONNECTION" \
+    --inference-url "$ANTFLY_INFERENCE_URL" \
+    --inference-secret antfly.antfly_inference.api_key \
+    --reader-config reader.example.json --grounding \
+    --recovery-model lightonai/LightOnOCR-3-4B:safetensors \
+    "$@"
+}
+load_pdf --create-table --create-only
+load_pdf
+./grepstein wait --url "$ANTFLY_URL" --table "$PDF_TABLE"
+./grepstein qualify --state "$STATE" --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+  --concurrency 2 --output "$STATE/extraction-qualification.json"
+```
+
+Run `load_pdf` again after an interruption. Keep the same model selectors,
+connections and routing flags on resume and when loading a new publication
+with `--append-only`. The client checks the recipe before inserting records.
+Keep the original publication and checkpoint together.
+
+Grounding enables content-aware routing and separates literal text from
+generated descriptions. For this recipe the primary render is bounded at
+150 dpi, 1,600 pixels on the long edge and 2 MP. Recovery uses 240 dpi,
+2,880 pixels and 6 MP. Execution allows one image per batch, 8,192 output
+tokens per item and up to four recovery regions. The optional
+`--detector-model` takes a detector model name or pin. For content-aware routing
+without grounding, replace `--grounding` with `--content-aware`. All of
+these routing options require Antfly readers and the PDF profile.
+
+To benchmark a single grounded reader, keep `--grounding`, set the model
+in the reader configuration to `lightonai/LightOnOCR-3-4B:safetensors`
+and omit `--recovery-model`. Both `load` and the literal migration stage
+accept this recipe with or without a detector. The primary render and token
+limits stay the same. No alternate reader or recovery crops are scheduled.
+
+Measure the first pass before reviewing any pages. Save the source hashes,
+window boundaries, model revisions, execution settings and qualification
+receipt alongside the search and citation results. Use a separate
+comparison against frozen readings for historical quality checks.
+
+### Single-reader PDF settings
+
 The PDF OCR profile uses LightOnOCR-3-4B on shared Antfly
 inference. For a throughput pilot, pass
 `--reader-config lightonocr-0.8b-reader.example.json` to select the
@@ -213,8 +268,7 @@ the [reader admission preflight](../../docs/reference/inference-runtime.md#quali
 before starting the pilot. Use the pilot's model revision, render size and
 output allowance. The reported scratch floor is for one page; measure throughput
 and transcription quality separately.
-The native `/read` contract uses
-an image-only prompt; the extraction producer sends no prompt to readers.
+The single-reader example sends an image to `/read` with no prompt.
 The profile permits up to 8192 output tokens per page, matching the native
 reader's dense-page ceiling. Redacted DOJ call-detail tables can exceed 2048
 because their HTML table structure and repeated redaction cells are part of the
@@ -359,7 +413,7 @@ do not count as labels. This heuristic can flag unlabeled galleries. Compare
 the original before making a correction. Previously published pages retain
 their stored classifications until refreshed.
 
-With a pinned reader, alternate OCR model and positive region budget, eligible
+With an Antfly reader, alternate OCR model and positive region budget, eligible
 contact sheets get one full-page alternate read within that budget. Existing
 native tables and grounded spans are protected. Acceptance requires preserving
 the original tokens in order and a visible numbered label for each image. If
@@ -542,6 +596,15 @@ transcriptions available for manual review. Omission disables the fallback.
 Updating the execution setting preserves completed artifacts. Use a targeted
 reprocess to try it on previously failed work. Qualification on individual
 pages does not establish the recovery rate for the corpus.
+
+On a truncated sparse page, an explicitly configured higher-resolution
+recovery render can supply two overlapping observations. If one contains
+useful text and the other returns nothing or just the footer, a third slot
+can isolate a single printed label. This costs at most one additional read
+within the existing call and time limits. These observations stay separate
+and never complete a page automatically. A grounded reader can stop before
+the token limit if a caption or redaction enters a sustained loop. Such
+a response still counts as truncated.
 
 The LightOnOCR models return
 Markdown, including table structure, through the same native reader API.
@@ -858,7 +921,7 @@ Build both binaries from the same checkout, then run the real PDF-to-grep path:
 (cd examples/grepstein && GOWORK=off GOEXPERIMENT=simd \
   ANTFLY_GREPSTEIN_E2E_BINARY="$PWD/../../zig/zig-out/bin/antfly" \
   ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/grepaf" \
-  go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy)$' -count=1 -v)
+  go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy|GroundedLoad)$' -count=1 -v)
 ```
 
 This starts a standalone Antfly server and a loopback GCS protocol fixture,
@@ -1048,6 +1111,10 @@ not implement that engine feature.
 
 ## Grow the qualified table without repeating sample OCR
 
+See [ingestion throughput](benchmarks/ingestion-throughput.md) for five-minute
+completion checks, bounded handoff, reader overlap, the footer recovery
+benchmark and optional parallel archive downloads with `--range-streams`.
+
 Keep the sample's table, state directory, sealed publication, document IDs,
 immutable GCS generations, page-window size, reader and index configuration.
 Raw staging never calls Antfly. Do not recreate the sample table or replace a
@@ -1124,8 +1191,8 @@ that no acquisition/staging process is running before removing an abandoned
 `archives/.lock` directory; the workflow file lock releases automatically. Defaults bound compressed and total uncompressed
 inputs to 270 GB each, with an 8 GiB maximum member. Each release/revision seals
 its own raw GCS catalog. Downloads retain revision-bound partial files and resume
-only exact HTTP ranges, falling back to a full replacement download when a
-server ignores Range. Full size, SHA-1, MD5 and ZIP structure must validate before
+only exact HTTP ranges. If a server ignores Range, a single stream can restart
+from byte zero. Parallel downloads stop instead. Full size, SHA-1, MD5 and ZIP structure must validate before
 an archive becomes a usable source. Staging then verifies acquisition receipts,
 hashes every member, reuses verified GCS objects, and records object generations.
 No table keys, inference credentials, OCR, transcription or index creation are
@@ -1623,14 +1690,14 @@ pilot can be reused. Job success alone does not prove coverage.
 
 To evaluate a new literal pipeline, give it an unused suffix. The `stage`
 command above also accepts `--content-aware`, `--grounding` and
-`--detector-model` with an immutable detector revision. Grounding and
-detection each enable content-aware routing. They require the pinned
-reader and recovery configuration. Omit those flags to retain the
+`--detector-model` with a detector name or pin. Grounding and
+detection each enable content-aware routing. They support plain names and pinned
+reader and recovery configurations. Omit those flags to retain the
 existing recipe.
 
 For a new grounded stage, freeze both physical producers
 `document_units_v1` and `document_units_v2` and the source window.
-Use `--pipeline v3_preserved --grounding` with pinned readers on a
+Use `--pipeline v3_preserved --grounding` with your selected readers on a
 runtime supporting PDF comparison protocol 28. This isolates the stage
 from v3 and leaves the serving alias on v1. By default the candidate
 uses its own text and checks both frozen transcripts. V2 has not passed
@@ -1651,17 +1718,45 @@ within 2,880 pixels and six megapixels. Both share the existing per-page
 call budget. A crop, barcode or generated description is only evidence
 for review.
 
-To find migration blockers before building the candidate indexes, run
+To include quality warnings in the review queue before building the candidate indexes, run
 
 ```sh
 grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
   --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
 ```
 
+For page-level findings, open the queue's `review_path` on the private
+Admin origin. It identifies the PDF window, original page, source version
+and candidate generation. The dashboard checks the source before showing
+the page and checks the generation when you load the full transcript.
+Regenerate the queue if either has changed. The link grants no access and
+carries no review decision. Keep the file and review links private.
+A window with invalid literal evidence, an invalid photo stamp or invalid
+quality metadata keeps its findings but has no review links. Repair its
+structural evidence first. Admin checks the entire window on every review.
+
+Both coverage policies check every independent v3 record before refusing
+a migration. Invalid source or page bindings invalidate that record.
+A changed publication seal or review journal invalidates the entire scan.
+Repairs and promotion still require their own checks.
+
+Add `--coverage available` for a private list of v3 blockers against
+serving v1. This checks both frozen readings and the review journal. It
+counts advisory pages separately and uses the same page policy as
+`migrate validate --coverage available`. The diagnostic skips index
+readiness and never authorizes a promotion. A rejected refresh adds a
+`refresh_failed` entry with the accepted sequence and terminal error.
+The last published generation remains available for inspection. Only a
+failed page can receive a correction while the refresh is unresolved.
+Other pages open read-only, even if v1 already had the same failures.
+Repair or retry the affected record, then regenerate the queue before
+verifying a sibling. A refresh that changes during review invalidates
+the preview.
+
 Use the exact candidate suffix. The queue file must be new and private.
 Each line identifies a record and, when bound, the original PDF page and
 candidate generation. One page can have multiple reasons. A preserved v3
-window with a complete list of terminal OCR failures reports `failed_ocr`
+window under complete coverage with a full inventory of terminal OCR failures reports `failed_ocr`
 on each affected page alongside any literal differences. Repair those
 failures before reviewing the window. The queue still checks the other
 pages against both baselines. Inconsistent manifests, retryable failures
@@ -1680,7 +1775,18 @@ receipt or promote an alias.
 
 Qualification retries an interrupted manifest or unit read at most twice
 with the same cursor and snapshot. It stops on a changed generation or a
-conflict. It never replays an export, review or write.
+conflict. It never replays an export, review or write. All workers share
+one credential. HTTP 401 stops the scan and cancels outstanding reads.
+Refresh the credential and rerun with a new private queue file. Discard
+the partial queue. A record-specific denial (HTTP 403) still appears as
+an unverified record in the diagnostic queue.
+
+A failed page can include `error_code`, `recovery_result` and
+`v1_text_change`. The last field compares fallback bytes to the frozen
+literal baseline. Values are `unchanged`, `shorter`, `longer` and `changed`
+for different text of equal size. A length change tells you where to
+investigate. It provides no evidence of correctness. An unchanged
+transcript with a new failure still blocks publication.
 
 On older contact sheets, `v1_contact_labels` and `v2_contact_labels`
 can help explain a discrepancy. With `repeated_layer_labels`, numbered
@@ -1688,8 +1794,68 @@ filenames match the OCR grid in order and recur in the appended text
 layer. Check the other text, cell positions and original page too.
 `check_grid_labels` flags a difference from the grid. With
 `check_layer_labels` the extra layer has different filenames or counts.
+`check_grid_positions` means the printed names match a simple grid
+in order. Check the layout and any surrounding text against the PDF.
 These are hints for reviewers. The complete readings still determine
 the comparison and its fingerprint.
+
+For `available` against serving v1, a machine-generated attachment grid
+can become one positioned line per photo. Require sequential placeholders,
+matching row widths, every printed label in order (including duplicates,
+ratings and captions), the heading, any credit and the footer. Each line
+needs a distinct PDF span in the correct row and column on an unrotated
+page. An appended PDF layer must account for exactly the same lines,
+including repeats. A changed mark or an extra line keeps the page open.
+
+For a four-column numeric ledger, the old export can put its first data
+row in the header and number the remaining rows from zero. Compare that
+layout to an empty header followed by all the data rows only when both
+machine readings retain the same PDF rows. Check every digit against both
+tables, including leading zeroes, and require the exact footer. A sibling
+correction can mark an otherwise completed ledger's OCR task `partial`.
+The same comparison applies when the only reason is `unverified_text_layer`
+and the native layer has complete run and glyph diagnostics. Keep the
+warning and the comparison against both readings in review. Never project
+these comparison rules into a transcript or a human decision.
+
+Private review distinguishes exact readings, matching grids and grids
+with different headings. Inspect each suggestion against the original.
+Only a whole-page reading with the expected identifier can supply a draft.
+For a matching grid, the alternate must include all sequential image
+placeholders or leave those exact cells empty. A mixture, a missing cell
+or a changed mark invalidates the match. The heading and page identifier
+must agree for a draft. Each appended PDF line must already occur in the
+grid, including repeats. Otherwise the reading stays available for comparison
+only. Crops remain separate observations even when their labels
+agree. If a detected region times out, the private preview can still show
+bound observations from earlier slots. It marks the interruption. The
+failed retry cursor stays intact and no crop can supply a page draft.
+The original suggestion stays visible. These checks preserve review
+fingerprints, warnings, corrections and the `complete` policy.
+
+To replay a private, independently checked snapshot without serving data,
+run this from `examples/grepstein` on each target branch.
+
+```sh
+GOWORK=off GOEXPERIMENT=simd GREPSTEIN_FROZEN_PDF=/private/path/windows.ndjson \
+  go test -run '^TestFrozenPDFQualification$' -count=1 -timeout 20m -v .
+```
+
+Start the newline-delimited file with `{"records":1,"pages":2}` using
+the totals for the capture. Supply one line per record with `id`, `doc`
+(the frozen document), `pages`, `previous` and `candidate` (relative
+directories), `expected` (sorted distinct blocked original page numbers,
+including `[]` for clear records), and `rejected` (whether a refresh was
+rejected). Keep all files private. Use `v1` and `v2` in the previous
+directory and `v3_preserved` in the candidate directory. Each stem needs
+a `.json` page array in source order and a `-receipt.json` raw artifact
+response. Compare changes against the prior capture before updating the
+expected pages. The test opens each distinct reviewable hold against the
+same snapshot and checks the generation and review binding or read-only
+preview. It skips invalid evidence that requires regeneration. It supplies
+empty journal heads, runs entirely in process and has no promotion or
+inference path. Run live qualification
+separately to check current generations, reviews and indexed search.
 
 A quality issue can also carry a `recovery_interruption` code, even when
 the manifest reports zero failed OCR pages. Check reader readiness and
@@ -1807,7 +1973,7 @@ text is unchanged. A terminal failure inherited from v1 may retain native
 text when its full evidence checks pass. Missing or unrecognized task
 evidence, unsupported comparisons, lost text and changed review decisions
 remain blockers. Keep the existing private journal readable during
-qualification. The runner scans current fragment and whole-page decision
+qualification. Both coverage policies scan current fragment and whole-page decision
 keys before and after the walk and checks individual decisions against the
 published source and transcript. Run the strict review queue separately
 to see outstanding work. No review is written by a migration.
@@ -1846,7 +2012,7 @@ independently versioned literal and visual artifacts. The companion name is
 `<name>_visuals`. For a standalone caption pipeline use the declared name.
 Update each artifact separately. The legacy visual configuration still works.
 
-Choose one pinned reader or vision generator. With `granularity: auto`, a reader
+Choose one reader or vision generator by name or explicit revision. With `granularity: auto`, a reader
 uses grounded regions and a generator gives a page description. Use `region`
 for grounded output or `page` for a single description. Selection defaults to
 `auto`. Use `all` for every eligible page or `explicit` with up to 4,096 sorted,
@@ -1903,7 +2069,7 @@ grounding` for native reader grounding, `regions` for prompted boxes, or
 `page` for a whole-page description without localized evidence. For example,
 to use a hosted image generator with server-configured credentials, pass
 `--caption-provider openai --caption-model "$MODEL" --caption-revision "$REVISION" --caption-format page`.
-Record the deployment's immutable 40- or 64-digit lowercase hex revision.
+Omit `--caption-revision` for a rolling deployment. If supplied, use a 40- or 64-digit hex revision.
 Use the native artifact configuration for providers that require additional
 settings such as a project ID. Keep Antfly routing options off external requests.
 
@@ -1997,11 +2163,12 @@ in the bottom margin. Missing evidence, empty detections and malformed boxes
 provide no hint. Opening the comparison runs no inference and grants no
 verification. The reviewer decision remains bound to the published page.
 For a failed page or a completed page flagged for review, **Use full-page
-suggestion as draft** loads an attributable whole-page alternative into
-the editor. It never submits the draft. Crops, figure markup and readings
-missing the required page stamp remain evidence for comparison only. When a
-suggestion differs from either earlier transcript, confirm before loading it.
-Remove generated commentary and check every visible word before publishing.
+suggestion as draft** requires an exact v1 match and a valid page stamp.
+A contact sheet can also supply a draft when its cells, heading and stamp
+match the original grid. The editor leaves synthetic image cells empty.
+Check every visible word, mark and any extra PDF text against the original.
+Crops and other readings remain visible for comparison only. Loading a draft
+never publishes or verifies the page.
 
 Use **Review full v2 transcript** or **Review full v3 transcript** on a
 flagged page. Compare every line, identifier and table cell with the
@@ -2026,7 +2193,10 @@ runner. Its existing CLI credential needs read access to that table. Freeze
 review edits and reprocessing during final validation and alias promotion.
 `verified_literal_pages` counts explicit decisions applied to quality flags
 or partial OCR. Machine quality counts remain visible. A missing journal,
-stale or revoked decision cannot clear a flag. The decision never waives
+stale or revoked decision cannot clear a flag. When a refreshed transcript
+no longer has a machine warning, Admin can reopen the page for a fresh
+decision if an earlier verification or published fragment exists. A
+`review_state` entry requires checking the current generation. The decision never waives
 failed extraction, a broken source binding or invalid structural evidence.
 
 To open a private qualification queue entry, select its generation
@@ -2082,6 +2252,40 @@ structure and redactions. Wait for indexing, reload, and verify the entire
 new generation. If it differs from either reading, explicitly confirm the
 differences. Human verification can resolve an incorrect historical
 reading. It never edits the frozen producer.
+
+**Optional AI verification for preserved v3.** Human review remains the
+default. Keep the private advisor’s suggestions separate from verification.
+A delegated reviewer must compare the entire visible original with the
+current transcript and both frozen readings. Leave incomplete, ambiguous
+and conflicting readings pending. Never reconstruct a covered field.
+
+On a private reviewer endpoint, set `GREPSTEIN_AI_REVIEWERS` to a JSON map
+of reviewer names to SHA-256 token digests. Use unique names and tokens
+of at least 32 random bytes, separate from human credentials. The reviewer
+name is an operator-assigned identity. It does not prove model lineage.
+Keep bearer credentials off public and IAP services. An AI token can
+record a decision and retract its own decision. It cannot change text,
+publish fragments, call an advisor or issue human verification.
+
+Use the same page GET and POST for `v3_preserved`. Send `verify_ai` with
+the unchanged `verification`, `version`, `row_version`, `previous` from
+`decision.event`, and `previous_ai` from `ai_decision.event` (empty when
+absent). Set `acknowledge_difference` only when `verification.change` is
+present. Read back `ai_verified` and the reviewer in `ai_decision`.
+A human can use **Revoke AI review** or submit `revoke_ai` with the same
+guards and no acknowledgment. Revocation blocks another AI decision on
+that binding. A human can still review the transcript.
+
+The journal uses a separate AI head and immutable events. Previous
+versions ignore these heads. Human decisions take precedence. Changes to
+the source, generation, correction, fragments or comparison evidence
+invalidate the AI decision. It can never clear a failed extraction.
+For an operator-approved qualification run, set
+`GREPSTEIN_TRUSTED_AI_REVIEWERS='["review-bot"]'` only on the process
+running qualification. Use the same list for validation and promotion
+if authorized. Omitting it ignores AI decisions. The queue footer counts
+`ai_verified_literal_pages` separately from `verified_literal_pages`.
+Neither AI decisions nor the trust list set a human verification flag.
 
 An `unverified_text_layer` flag means the visible scan may disagree with
 its invisible text. Check dates, identifiers and addresses even if both

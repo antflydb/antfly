@@ -52,7 +52,12 @@ def test_public_route_match_preserves_encoded_keys_and_action_suffixes():
 
 @pytest.mark.parametrize(
     "fixture",
-    ["three_by_three_backup_cluster", "tenant_cluster", "managed_enrollment_cluster"],
+    [
+        "three_by_three_backup_cluster",
+        "tenant_cluster",
+        "managed_enrollment_cluster",
+        "replication_backend",
+    ],
 )
 @pytest.mark.parametrize("failure", [None, "call", "teardown"])
 def test_replication_report_pairs_only_successful_same_scenario_requests(
@@ -90,7 +95,12 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
             host="localhost",
             additional_data_ports={7: (8001, 8002)},
         )
-        item = SimpleNamespace(nodeid=nodeid, funcargs={fixture: cluster})
+        value = (
+            SimpleNamespace(name=metadata, owner=cluster)
+            if fixture == "replication_backend"
+            else cluster
+        )
+        item = SimpleNamespace(nodeid=nodeid, funcargs={fixture: value})
         hook = recorder.pytest_runtest_call(item)
         next(hook)
         request = requests.Request(
@@ -189,6 +199,50 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert row["matched_by_role"] == {"metadata": jobs, "data": reads}
 
 
+def test_checkpoint_coverage_preserves_managed_enrollment_profile(
+    monkeypatch, tmp_path
+):
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"build")
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    monkeypatch.setattr(
+        requests.Session,
+        "send",
+        lambda *args, **kwargs: SimpleNamespace(history=[], status_code=200),
+    )
+    test = (
+        "test_managed_enrollment.py::"
+        "test_managed_enrollment_publishes_after_pgwire_client_disconnect"
+    )
+
+    def run(profile, metadata, data, host="gateway"):
+        nodeid = f"{test}[{profile}]"
+        cluster = SimpleNamespace(
+            metadata_command_prefix=(binary,),
+            data_command_prefix=(binary,),
+            cli_binary=binary,
+            backend=metadata,
+            data_backend=data,
+            metadata_admin_urls=["http://catalog"],
+            data_urls=["http://gateway"],
+        )
+        with recorder.observe_cluster(SimpleNamespace(nodeid=nodeid), cluster):
+            requests.get(f"http://{host}/db/v1/tables/docs/documents/a")
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=nodeid, when="teardown", passed=True)
+        )
+
+    case = "relational-strict-pq-compacted-catchup"
+    run(case, "raft", "raft")
+    run(case + "-quepaxa", "quepaxa", "raft")
+    run("relational-aes-strict-pq-compacted-catchup-quepaxa-host", "quepaxa", "quepaxa")
+    run(case + "-quepaxa-host", "quepaxa", "quepaxa", host="catalog")
+    assert recorder.coverage.report()["matched"] == 0
+    run(case + "-quepaxa-host", "quepaxa", "quepaxa")
+    row = recorder.coverage.report()["routes"][f"GET {DOCUMENT}"]
+    assert row["matched_by_role"] == {"data": [f"{test}[{case}]"], "metadata": []}
+
+
 def _add_catalog_dispatch(routes, matrix):
     for role, operations in matrix.CATALOG_ROLES.items():
         for operation in operations:
@@ -196,6 +250,20 @@ def _add_catalog_dispatch(routes, matrix):
                 operation, {"matched": [matrix.CATALOG_DISPATCH], "matched_by_role": {}}
             )
             row["matched_by_role"][role] = [matrix.CATALOG_DISPATCH]
+
+
+@pytest.mark.parametrize("name", ["standalone", "hot_standby"])
+def test_conformance_excludes_deployment_only_fixtures(tmp_path, name):
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    item = SimpleNamespace(
+        nodeid=f"test_conformance[{name}]",
+        funcargs={"replication_backend": SimpleNamespace(name=name, owner=object())},
+    )
+    hook = recorder.pytest_runtest_call(item)
+    next(hook)
+    with pytest.raises(StopIteration):
+        next(hook)
+    assert not recorder.pending
 
 
 def test_catalog_dispatch_matrix_requires_each_listener_on_both_engines():
@@ -244,7 +312,33 @@ def test_backup_dispatch_requires_the_actual_listener_to_recover_the_reply():
         roles[role] = [case]
 
 
-def test_lost_reply_requires_the_configured_submission_and_recovery_listeners():
+def test_recovery_pairs_native_owner_handoffs_on_data_sql():
+    import replication_matrix as matrix
+
+    prefix = "test_sql_boot_enrollment.py::"
+    cases = {
+        case
+        for case in matrix.scenarios(include_recovery=True)
+        if case.startswith(prefix)
+    }
+    for parent in ("replicated", "parent-only"):
+        for point in ("stage", "activated", "released"):
+            case = (
+                f"{prefix}test_encrypted_private_fk_owner_loss"
+                f"[{parent}-{point}-{{engine}}]"
+            )
+            assert case in cases
+    assert f"{prefix}test_encrypted_fk_distinct_owners[{{engine}}]" in cases
+    assert (
+        f"{prefix}test_enrolled_owner_becomes_encrypted_replacement_voter[{{engine}}]"
+        in cases
+    )
+    assert not any("before-stamp" in case for case in cases)  # Debug-only injection.
+    for case in cases:
+        assert matrix.RECOVERY_ROLES[case] == {"data": ("POST /db/v1/sql",)}
+
+
+def test_recovery_requires_the_configured_submission_and_recovery_listeners():
     import replication_matrix as matrix
 
     cases = matrix.scenarios(include_recovery=True)
@@ -311,7 +405,27 @@ def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():
     pending.json = lambda: {"code": "graph_cycle", "retryable": True}
     with pytest.raises(AssertionError):
         assert_catalog_outcome(pending, "graph_cycle")
-    assert record == [pending.text, "unknown-v1", "transaction_outcome_unknown"]
+    pending.json = lambda: {"code": "backup_outcome_ambiguous", "retryable": True}
+    with pytest.raises(AssertionError):
+        assert_catalog_outcome(pending, "backup_outcome_ambiguous")
+    pending.json = lambda: {"code": "backup_outcome_ambiguous", "retryable": False}
+    assert_catalog_outcome(pending, "backup_outcome_ambiguous")
+    for result in (
+        {"error": "artifact_producer_in_use", "retryable": True},
+        {"error": "artifact_already_exists", "retryable": False},
+    ):
+        pending.json = lambda result=result: result
+        with pytest.raises(AssertionError):
+            assert_catalog_outcome(pending, "artifact_producer_in_use")
+    pending.json = lambda: {"error": "artifact_producer_in_use", "retryable": False}
+    assert_catalog_outcome(pending, "artifact_producer_in_use")
+    assert record == [
+        pending.text,
+        "unknown-v1",
+        "transaction_outcome_unknown",
+        "backup_outcome_ambiguous",
+        "artifact_producer_in_use",
+    ]
 
 
 def _catalog_contract():
@@ -592,7 +706,7 @@ def test_loopback_s3_matrix_pairs_formats_and_publication_faults():
     full = list(matrix.node_ids(matrix.scenarios(True, include_loopback_s3=True)))
     assert full[: len(base)] == base
     added = full[len(base) :]
-    assert len(added) == 16
+    assert len(added) == 24
     for engine in ("raft", "quepaxa"):
         for backup_format in ("native", "portable"):
             for fault in (
@@ -600,6 +714,8 @@ def test_loopback_s3_matrix_pairs_formats_and_publication_faults():
                 "aggregate",
                 "unavailable",
                 "decision_unavailable",
+                "cleanup_conflict",
+                "marker_full",
             ):
                 assert (
                     "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"
@@ -618,9 +734,13 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
             "requested_split_preserves_rows_on_both_ranges",
             "autoscaling_finalizes_shard_split_from_size_threshold",
             "requested_reallocation_merges_undersized_ranges",
+            "autoscaling_adds_data_node_and_assigns_placements",
+            "autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads",
         ):
             node = f"test_scaling.py::test_{case}[{engine}]"
             assert extended[len(base) :].count(node) == 1
+        cold = f"test_scaling.py::test_autoscaling_adds_data_node_and_assigns_placements[{engine}-cold-metadata]"
+        assert extended[len(base) :].count(cold) == 1
         for fault in ("reply_loss", "follower_delivery"):
             assert (
                 sum(
@@ -649,6 +769,16 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
             )
             == 1
         )
+        for interruption in (
+            "dag_source_commit_reply-lost_reply",
+            "dag_source_commit_reply-blocked_delivery",
+            "dag_source_cleanup_reply-lost_cleanup",
+        ):
+            node = (
+                "test_graph.py::test_hosted_dag_transactions_across_replica_sets"
+                f"[{interruption}-{engine}]"
+            )
+            assert recovery.count(node) == 1
         for shards in (1, 2):
             node = f"test_graph.py::test_hosted_generated_dag_publication[{shards}-{engine}]"
             assert recovery.count(node) == 1
@@ -670,7 +800,13 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
 
 @pytest.mark.parametrize(
     "fixture",
-    ["drain_scaling_cluster", "split_scaling_cluster", "manual_merge_cluster"],
+    [
+        "drain_scaling_cluster",
+        "scale_out_scaling_cluster",
+        "split_scaling_cluster",
+        "manual_merge_cluster",
+        "resolution_cluster",
+    ],
 )
 def test_scaling_report_pairs_only_replicated_listeners(tmp_path, monkeypatch, fixture):
     recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
@@ -694,9 +830,16 @@ def test_scaling_report_pairs_only_replicated_listeners(tmp_path, monkeypatch, f
         for replicas, port in ((1, 8000), (3, 8001), (3, 8000)):
             cluster.replication_factor = replicas
             node = f"test_scaling.py::test_split[{replicas}-{port}-{engine}]"
-            item = SimpleNamespace(nodeid=node, funcargs={fixture: cluster})
+            scaling_out = fixture == "scale_out_scaling_cluster"
+            value = (cluster, True) if scaling_out else cluster
+            item = SimpleNamespace(nodeid=node, funcargs={fixture: value})
+            if scaling_out:
+                cluster.data_base_urls = ["http://data:8001"]
             hook = recorder.pytest_runtest_call(item)
             next(hook)
+            if scaling_out:
+                # Only requests to the newly bound listener should count.
+                cluster.data_base_urls = ["http://data:8000"]
             requests.get(f"http://data:{port}/db/v1/tables/t/documents/k")
             with pytest.raises(StopIteration):
                 next(hook)

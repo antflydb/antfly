@@ -17,6 +17,7 @@
 //! keeps its one producer evaluation; TRUNCATE has none. Every control binds
 //! the exact source kind, admitted job and immutable staging plan.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const jobs = @import("../api/restore_jobs.zig");
 const stages = @import("restore_staging.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -141,7 +142,7 @@ fn validateTruncateAdmission(backing: A, req: jobs.StartRequest) !void {
     const a = region.allocator();
     const expected_namespace = try std.fmt.allocPrint(a, "sql-truncate:{s}", .{req.destination_authorization_principal});
     if (!std.mem.eql(u8, expected_namespace, req.idempotency_namespace)) return error.InvalidGenerationPublication;
-    const plan = std.json.parseFromSliceLeaky(stages.Plan, a, req.generation_plan_json.?, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+    const plan = record_reader.parseFromSliceLeaky(stages.Plan, a, req.generation_plan_json.?, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
     plan.validate(a) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
     const id = try stages.idForAttempt(try jobs.jobIdForIdempotency(a, req.idempotency_namespace, req.idempotency_key.?), 1);
     const expected_location = try std.fmt.allocPrint(a, "metadata://empty-generation/{s}", .{std.fmt.bytesToHex(id, .lower)});
@@ -171,7 +172,7 @@ pub fn admit(server: anytype, a: A, context: operation.RequestContext, req: jobs
     // Even malformed accepted bytes cannot be classified as unsubmitted.
     context.markSQLSubmission();
     defer a.free(raw);
-    var parsed = std.json.parseFromSlice(Admission, a, raw, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    var parsed = record_reader.parseFromSlice(Admission, a, raw, .{}) catch return error.MetadataMutationOutcomeUnknown;
     defer parsed.deinit();
     return .{ .result = switch (parsed.value.result) {
         .accepted => |bytes| .{ .accepted = a.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown },
@@ -202,7 +203,7 @@ pub fn bindAdmission(a: A, source: anytype, context: operation.RequestContext, r
         inline else => |bytes| a.free(bytes),
     };
     if (result == .unknown) return .{ .result = result };
-    var state = std.json.parseFromSlice(jobs.JobState, a, result.accepted, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
+    var state = record_reader.parseFromSlice(jobs.JobState, a, result.accepted, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
     defer state.deinit();
     if (state.value.phase == .failed) return .{ .result = result };
     const id = stages.idForAttempt(state.value.job_id, state.value.staging_attempt_id) catch return error.MetadataMutationOutcomeUnknown;
@@ -218,7 +219,7 @@ pub fn bindAdmission(a: A, source: anytype, context: operation.RequestContext, r
         a.free(result.accepted);
         return .{ .result = .{ .accepted = accepted }, .plan_digest = retained.value.plan_digest };
     }
-    var header = std.json.parseFromSlice(struct { plan_digest: stages.Digest, plan: struct { id: stages.Id } }, a, bytes, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
+    var header = record_reader.parseFromSlice(struct { plan_digest: stages.Digest, plan: struct { id: stages.Id } }, a, bytes, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
     defer header.deinit();
     if (!std.mem.eql(u8, &header.value.plan.id, &id) or std.mem.allEqual(u8, &header.value.plan_digest, 0)) return error.MetadataMutationOutcomeUnknown;
     return .{ .result = result, .plan_digest = header.value.plan_digest };
@@ -253,7 +254,7 @@ pub fn projectRetainedTruncateResult(a: A, source: anytype, context: operation.R
 
 fn requireRetainedTruncateJob(a: A, bytes: []const u8, id: stages.Id) !std.json.Parsed(stages.Job) {
     if (bytes.len > stages.max_encoded_bytes) return error.InvalidGenerationPublication;
-    var retained = try std.json.parseFromSlice(stages.Job, a, bytes, .{});
+    var retained = try record_reader.parseFromSlice(stages.Job, a, bytes, .{});
     errdefer retained.deinit();
     if (!std.mem.eql(u8, &retained.value.plan.id, &id) or retained.value.plan.truncate_preparation == null) return error.InvalidGenerationPublication;
     var validation: std.heap.ArenaAllocator = .init(a);

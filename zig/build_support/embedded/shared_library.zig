@@ -587,14 +587,21 @@ pub const NativeExecutable = struct {
     link: *std.Build.Step.Run,
     binary: std.Build.LazyPath,
     map: ?std.Build.LazyPath = null,
+    analysis: ?std.Build.LazyPath = null,
     runtime: ?std.Build.LazyPath = null,
 };
 
-pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8) NativeExecutable {
-    return executableLink(b, object, name, false);
+fn analysisMap(link: *std.Build.Step.Run, enabled: bool) ?std.Build.LazyPath {
+    if (!enabled) return null;
+    link.addArg("--analysis-map");
+    return link.addOutputFileArg("antfly.analysis.map");
 }
 
-pub fn executableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8, emit_map: bool) NativeExecutable {
+pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8) NativeExecutable {
+    return executableLink(b, object, name, false, false);
+}
+
+pub fn executableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8, emit_map: bool, analysis: bool) NativeExecutable {
     const resolved = object.root_module.resolved_target.?;
     const target = resolved.result;
     if (target.os.tag == .linux) {
@@ -606,9 +613,10 @@ pub fn executableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []co
         link.addArg(@tagName(object.root_module.optimize.?));
         const binary = link.addOutputFileArg(name);
         const map = link.addOutputFileArg("antfly.map");
+        const raw = analysisMap(link, analysis);
         link.addFileArg(object.getEmittedBin());
         link.step.max_rss = 7 * 1024 * 1024 * 1024;
-        return .{ .link = link, .binary = binary, .map = map };
+        return .{ .link = link, .binary = binary, .map = map, .analysis = raw };
     }
     std.debug.assert(target.os.tag == .macos);
     const link = b.addSystemCommand(&.{"python3"});
@@ -627,6 +635,7 @@ pub fn executableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []co
         link.step.max_rss = 6 * 1024 * 1024 * 1024;
         break :blk link.addOutputFileArg("antfly.map");
     } else null;
+    const raw = analysisMap(link, analysis);
     link.addArg("--");
     // Relocatable Mach-O entry objects localize bundled private runtime
     // symbols. Keep the toolchain's runtimes in a separate archive so Debug
@@ -645,7 +654,7 @@ pub fn executableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []co
     runtime.bundle_ubsan_rt = false; // The root already defines the handlers.
     // Providers may already supply UBSan. Search the fallback archive last
     // so ld64.lld does not pull a second definition into the mapped server.
-    if (emit_map) return .{ .link = link, .binary = binary, .map = map, .runtime = runtime.getEmittedBin() };
+    if (emit_map) return .{ .link = link, .binary = binary, .map = map, .analysis = raw, .runtime = runtime.getEmittedBin() };
     link.addFileArg(runtime.getEmittedBin());
     return .{ .link = link, .binary = binary };
 }

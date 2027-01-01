@@ -298,8 +298,9 @@ fn repairPreparedRestoreUntilComplete(
     // restored generation is admitted into a distinct Raft history even when
     // metadata intentionally preserves the logical group id, so publishing
     // that fence would make the first destination entry look conflicting (or
-    // already applied). Clear it on the isolated candidate before either
-    // portable deferred repair or native inline repair can publish the root.
+    // already applied). This is also the resume path for candidates prepared
+    // by an older binary. Recheck and detach any surviving drained timeline
+    // together with its receipt before repair can publish the root.
     try restored.clearOrderedApplyReceipt();
     // Legacy/portable repair may require table-managed provider wiring and is
     // completed by the provisioning restore job. Native selective repair is
@@ -852,16 +853,16 @@ fn applyManifestNativeRestore(
         manifest_source_path,
         db_mod.native_backup.max_manifest_bytes,
     );
-    defer alloc.free(raw);
     if (raw.len != shard.native_manifest_size_bytes or
         !sha256Matches(raw, shard.native_manifest_sha256))
     {
+        alloc.free(raw);
         return error.BackupArtifactIntegrityMismatch;
     }
 
-    var generation = try db_mod.native_backup.parseManifestBytes(alloc, raw);
+    var generation = try db_mod.native_backup.parseOwnedManifestBytes(alloc, raw);
     defer generation.deinit();
-    const generation_bytes = try db_mod.native_backup.declaredGenerationBytes(generation.value(), @intCast(raw.len));
+    const generation_bytes = try db_mod.native_backup.declaredGenerationBytes(generation.value(), shard.native_manifest_size_bytes);
     if (generation_bytes != shard.artifact_size_bytes) {
         const seal = @import("db/native_backup_seal.zig");
         const receipt_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ shard.snapshot_path, seal.export_receipt_name });
@@ -1238,7 +1239,7 @@ fn applyPortableRestore(
         if (location.* != .file) return error.InvalidStagedRestoreSource;
         try backups_api.validateArtifactRelativePath(shard.snapshot_path);
         break :source try std.fs.path.join(alloc, &.{ location.file, shard.snapshot_path });
-    } else try stageRestoreFile(alloc, io, path, location, shard.snapshot_path);
+    } else try stageRestoreFile(alloc, io, path, location, shard.snapshot_path, restore.cancellation);
     defer {
         if (!direct) {
             if (std.fs.path.dirname(afb_path)) |staging_dir| destroyPathIfExistsWithIo(io, staging_dir);
@@ -1403,15 +1404,79 @@ fn stageRestoreFile(
     path: []const u8,
     location: *backups_api.BackupLocation,
     snapshot_path: []const u8,
+    cancellation: CancellationToken,
 ) ![]u8 {
+    try cancellation.check();
     const staging_path = try std.fmt.allocPrint(alloc, "{s}.restore-source/{s}", .{ path, std.fs.path.basename(snapshot_path) });
     errdefer alloc.free(staging_path);
     const staging_dir = std.fs.path.dirname(staging_path) orelse return error.InvalidBackupRequest;
     destroyPathIfExistsWithIo(io, staging_dir);
     errdefer destroyPathIfExistsWithIo(io, staging_dir);
     try fs_paths.createDirPathPortable(io, staging_dir);
-    try backups_api.copyFileFromLocationUsingIo(alloc, io, location, snapshot_path, staging_path);
+    try backups_api.copyFileFromLocationUsingIoWithCancellation(alloc, io, location, snapshot_path, staging_path, cancellation);
     return staging_path;
+}
+
+test "portable restore staging honors cancellation and retries from an intact repository" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const path = try std.fmt.allocPrint(alloc, "{s}/target", .{root});
+    defer alloc.free(path);
+    const body = try alloc.alloc(u8, 256 * 1024 + 1);
+    defer alloc.free(body);
+    @memset(body, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "data.afb", .data = body });
+    var local: backups_api.BackupLocation = .{ .file = root };
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var remote: backups_api.BackupLocation = .{ .remote = try backups_api.RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer remote.deinit(alloc);
+    try remote.remote.writeBytes(alloc, "data.afb", body, "application/octet-stream");
+
+    const Admission = struct {
+        dir: std.Io.Dir,
+        io: std.Io,
+        size: usize,
+        remote: bool,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const stat = self.dir.statFile(self.io, "target.restore-source/data.afb", .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            // Stop after the first local chunk, or once an atomic download
+            // has drained and handed control back to the owner.
+            if (stat.size > 0 and (if (self.remote) stat.size == self.size else stat.size < self.size))
+                return error.DeadlineExceeded;
+        }
+
+        fn stopTransport(_: *const anyopaque) bool {
+            return true;
+        }
+    };
+    for ([_]*backups_api.BackupLocation{ &local, &remote }) |location| {
+        const admission: Admission = .{ .dir = tmp.dir, .io = io, .size = body.len, .remote = location.* == .remote };
+        const token: CancellationToken = .{ .ptr = &admission, .check_fn = Admission.check };
+        if (admission.remote) {
+            var interrupted = token;
+            interrupted.is_cancelled_fn = Admission.stopTransport;
+            try std.testing.expectError(error.Canceled, stageRestoreFile(alloc, io, path, location, "data.afb", interrupted));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "target.restore-source", .{}));
+        }
+        try std.testing.expectError(error.DeadlineExceeded, stageRestoreFile(alloc, io, path, location, "data.afb", token));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "target.restore-source", .{}));
+        const staged = try stageRestoreFile(alloc, io, path, location, "data.afb", .none);
+        defer alloc.free(staged);
+        const copied = try std.Io.Dir.cwd().readFileAlloc(io, staged, alloc, .limited(body.len + 1));
+        defer alloc.free(copied);
+        try std.testing.expectEqualSlices(u8, body, copied);
+        try tmp.dir.deleteTree(io, "target.restore-source");
+    }
 }
 
 pub fn cleanupSnapshotsForPublishedRestore(alloc: std.mem.Allocator, io: std.Io, path: []const u8) void {

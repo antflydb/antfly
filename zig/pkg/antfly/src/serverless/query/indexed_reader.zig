@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const document_segment_mod = @import("../document_segment/mod.zig");
 const segment_mod = @import("../segment/mod.zig");
@@ -107,6 +108,7 @@ pub fn searchPlanAllocWithStats(
         .use_text = plan.usesTextLane(),
         .use_vector = plan.usesVectorLane(),
         .use_sparse = plan.usesSparseLane(),
+        .admission = plan.admission,
     }, plan.request, stats);
 }
 
@@ -115,6 +117,7 @@ const ResolvedSearchLanes = struct {
     use_text: bool,
     use_vector: bool,
     use_sparse: bool,
+    admission: ?*query_plan.SearchPlan.Admission = null,
 };
 
 fn searchResolvedAllocWithStats(
@@ -125,6 +128,21 @@ fn searchResolvedAllocWithStats(
     stats: *SearchExecutionStats,
 ) ![]query_request.SearchHit {
     try session.checkCancellation();
+    const rows = if (lanes.admission) |scope| blk: {
+        try scope.check();
+        break :blk scope.rows;
+    } else null;
+    // Page the authorized relation, never the global top-k. Use the existing
+    // bounded full-result budget and one overflow sentinel. A short approximate
+    // vector list cannot prove which authorized rows belong to this page.
+    const max_candidates = @import("antfly_local_sources").storage_db_aggregations_contract.max_aggregation_source_hits;
+    var candidates = req;
+    if (rows != null) {
+        if (lanes.mode == .hybrid) return error.RowPolicyUnsupported;
+        candidates.offset = 0;
+        candidates.limit = max_candidates + 1;
+        if (lanes.use_vector) candidates.search_effort = 1;
+    }
     var read_remaining: u64 = 512 * 1024 * 1024;
     const facts_reader = try @import("document_facts_reader.zig").Reader.create(alloc, session, &read_remaining);
     defer if (facts_reader) |reader| reader.destroy();
@@ -132,13 +150,14 @@ fn searchResolvedAllocWithStats(
     defer materializer_mod.freeDocuments(alloc, docs);
 
     const scored_docs = switch (lanes.mode) {
-        .text => try searchTextAlloc(alloc, session, req),
-        .vector => try searchVectorAlloc(alloc, session, req, stats),
-        .hybrid => try searchHybridAllocResolved(alloc, session, req, lanes, stats),
-        .sparse => try searchSparseAlloc(alloc, session, req),
+        .text => try searchTextAlloc(alloc, session, candidates),
+        .vector => try searchVectorAlloc(alloc, session, candidates, stats),
+        .hybrid => try searchHybridAllocResolved(alloc, session, candidates, lanes, stats),
+        .sparse => try searchSparseAlloc(alloc, session, candidates),
     };
     defer freeScoredDocs(alloc, scored_docs);
     try session.checkCancellation();
+    if (rows != null and scored_docs.len > max_candidates) return error.QueryCandidateBudgetExceeded;
 
     const final_scored_docs = if (req.filter_text != null or req.exclusion_text != null)
         try applyTextFilterSetsAlloc(alloc, session, scored_docs, req)
@@ -146,7 +165,7 @@ fn searchResolvedAllocWithStats(
         scored_docs;
     defer if (final_scored_docs.ptr != scored_docs.ptr) freeScoredDocs(alloc, final_scored_docs);
 
-    const hits = try alloc.alloc(query_request.SearchHit, final_scored_docs.len);
+    const hits = try alloc.alloc(query_request.SearchHit, if (rows != null) @min(req.limit, final_scored_docs.len) else final_scored_docs.len);
     var initialized_hits: usize = 0;
     errdefer {
         for (hits[0..initialized_hits]) |hit| {
@@ -155,20 +174,41 @@ fn searchResolvedAllocWithStats(
         }
         alloc.free(hits);
     }
+    var skip = if (rows != null) req.offset else 0;
     for (final_scored_docs, 0..) |scored, idx| {
-        if (idx % 64 == 0) try session.checkCancellation();
-        if (facts_reader) |reader| {
+        if (initialized_hits == hits.len) break;
+        if (idx % 64 == 0) {
+            try session.checkCancellation();
+            if (lanes.admission) |scope| try scope.check();
+        }
+        if (req.filter_prefix) |prefix| if (!std.mem.startsWith(u8, scored.doc_id, prefix)) continue;
+        const candidate: query_request.SearchHit = if (facts_reader) |reader| blk: {
             const fact = try reader.lookup(scored.doc_id) orelse return error.DocumentBodyNotFound;
             const id = try alloc.dupe(u8, scored.doc_id);
             errdefer alloc.free(id);
-            hits[idx] = .{ .doc_id = id, .body = try reader.readBodyAlloc(fact), .score = scored.score, .distance = scored.distance };
-        } else {
+            break :blk .{ .doc_id = id, .body = try reader.readBodyAlloc(fact), .score = scored.score, .distance = scored.distance };
+        } else blk: {
             const body = findBody(docs, scored.doc_id) orelse return error.DocumentBodyNotFound;
-            hits[idx] = try cloneSearchHitAlloc(alloc, scored, body);
+            break :blk try cloneSearchHitAlloc(alloc, scored, body);
+        };
+        var retained = false;
+        defer if (!retained) {
+            alloc.free(candidate.doc_id);
+            alloc.free(candidate.body);
+        };
+        if (rows) |predicate| {
+            if (!try predicate.matchesStored(alloc, candidate.doc_id, candidate.body)) continue;
+            if (skip > 0) {
+                skip -= 1;
+                continue;
+            }
         }
+        hits[initialized_hits] = candidate;
         initialized_hits += 1;
+        retained = true;
     }
-    return hits;
+    if (lanes.admission) |scope| try scope.check();
+    return if (initialized_hits == hits.len) hits else try alloc.realloc(hits, initialized_hits);
 }
 
 fn cloneSearchHitAlloc(alloc: Allocator, scored: ScoredDoc, body: []const u8) !query_request.SearchHit {
@@ -466,7 +506,7 @@ fn searchTextSegmentSpecAlloc(
     }
 
     try cancellation.check();
-    std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
     try cancellation.check();
     return try clipScoredDocsAlloc(alloc, scored.items, offset, limit, min_score);
 }
@@ -693,7 +733,7 @@ fn searchSparseSegmentSpecAlloc(
         );
     }
     try cancellation.check();
-    std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
     try cancellation.check();
     return try clipScoredDocsAlloc(alloc, scored.items, offset, limit, min_score);
 }
@@ -783,7 +823,7 @@ fn searchSparseArtifactAlloc(
             null,
         );
     }
-    std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
     return try clipScoredDocsAlloc(alloc, scored.items, req.offset, req.limit, req.min_score);
 }
 
@@ -818,7 +858,7 @@ fn searchVectorSegmentAlloc(
         };
     }
     try cancellation.check();
-    std.mem.sort(ScoredCluster, clusters, {}, lessScoredCluster);
+    stable_sort.sort(ScoredCluster, clusters, {}, lessScoredCluster);
     try cancellation.check();
     const probes = effectiveProbeCount(req, vector_segment.base_probe_count, clusters);
     stats.actual_probe_count = probes;
@@ -862,7 +902,7 @@ fn searchVectorSegmentAlloc(
                 });
             }
             try cancellation.check();
-            std.mem.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
+            stable_sort.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
             try cancellation.check();
             const local_cap = if (normalizedSearchEffort(req.search_effort) == 1) local_candidates.items.len else clusterCandidateCap(local_candidates.items, cluster, needed, probes, probe_rank);
             stats.quantized_candidate_count += local_candidates.items.len;
@@ -888,7 +928,7 @@ fn searchVectorSegmentAlloc(
     if (candidates.items.len == 0) return try alloc.alloc(ScoredDoc, 0);
 
     try cancellation.check();
-    std.mem.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
+    stable_sort.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
     try cancellation.check();
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, vector_segment.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
@@ -933,7 +973,7 @@ fn searchVectorSegmentAlloc(
             @intFromFloat(similarity * 1000.0),
             distance,
         );
-        std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
         trimScoredDocsToNeeded(alloc, &scored, needed);
     }
     return try clipScoredDocsAlloc(alloc, scored.items, req.offset, req.limit, req.min_score);
@@ -1032,7 +1072,7 @@ fn searchVectorArtifactAlloc(
             .score = routingScoreForQuery(effective_query, query_measure, cluster.centroid, header.metric),
         };
     }
-    std.mem.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
+    stable_sort.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
     const probes = effectiveProbeCount(req, header.base_probe_count, ranked_clusters);
     stats.actual_probe_count = probes;
 
@@ -1079,7 +1119,7 @@ fn searchVectorArtifactAlloc(
                     .error_bound = error_bound,
                 });
             }
-            std.mem.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
+            stable_sort.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
             const local_cap = if (normalizedSearchEffort(req.search_effort) == 1) local_candidates.items.len else clusterCandidateCap(local_candidates.items, cluster, needed, probes, probe_rank);
             stats.quantized_candidate_count += local_candidates.items.len;
             if (local_cap < local_candidates.items.len) stats.cluster_prune_count += 1;
@@ -1121,7 +1161,7 @@ fn searchVectorArtifactAlloc(
 
     if (candidates.items.len == 0) return try alloc.alloc(ScoredDoc, 0);
 
-    std.mem.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
+    stable_sort.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, header.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
 
@@ -1171,7 +1211,7 @@ fn searchVectorArtifactAlloc(
             @intFromFloat(similarity * 1000.0),
             distance,
         );
-        std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
         trimScoredDocsToNeeded(alloc, &scored, needed);
     }
     var merged = std.StringArrayHashMapUnmanaged(ScoredDocValue).empty;
@@ -1233,7 +1273,7 @@ fn warmVectorArtifact(
             .score = routingScoreForQuery(effective_query, query_measure, cluster.centroid, header.metric),
         };
     }
-    std.mem.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
+    stable_sort.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
     const probes = effectiveProbeCount(req, header.base_probe_count, ranked_clusters);
 
     for (ranked_clusters[0..probes]) |cluster_hit| {
@@ -1621,7 +1661,7 @@ fn ownedScoredDocsFromFloatMap(
         };
         initialized += 1;
     }
-    std.mem.sort(ScoredDoc, scored, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
     const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
     alloc.free(scored);
     return out;
@@ -1647,7 +1687,7 @@ fn ownedScoredDocsFromValueMap(
         };
         initialized += 1;
     }
-    std.mem.sort(ScoredDoc, scored, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
     const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
     alloc.free(scored);
     return out;

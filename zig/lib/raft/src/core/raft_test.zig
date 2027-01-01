@@ -1066,6 +1066,47 @@ test "append response at snapshot index aborts snapshot catch-up and resumes rep
     try std.testing.expectEqual(@as(types.Index, 12), fixture.raft.messages.items[0].entries[0].index);
 }
 
+test "leader defers a busy snapshot read without consuming a transfer attempt" {
+    const Reader = struct {
+        fn busy(_: *anyopaque, _: std.mem.Allocator) !types.Snapshot {
+            return error.SnapshotTemporarilyUnavailable;
+        }
+        fn invalid(_: *anyopaque, _: std.mem.Allocator) !types.Snapshot {
+            return error.SnapshotPayloadIdentityMismatch;
+        }
+    };
+    var fixture = try initLeaderFromSnapshot();
+    defer fixture.storage.deinit();
+    defer fixture.raft.deinit();
+    const raft = &fixture.raft;
+    const store = fixture.storage.storage();
+    var methods = store.vtable.*;
+    methods.snapshot = Reader.busy;
+    raft.storage = .{ .ptr = store.ptr, .vtable = &methods };
+    raft.progress[1] = .{ .match_index = 0, .next_index = 1, .state = .probe, .recent_active = true };
+    const generation = raft.next_snapshot_attempt_generation;
+    const heartbeat: message_mod.Message = .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 12 };
+    for (0..2) |_| {
+        try raft.step(heartbeat);
+        try std.testing.expectEqual(0, raft.messages.items.len);
+        try std.testing.expectEqual(generation, raft.next_snapshot_attempt_generation);
+        try std.testing.expectEqual(1, raft.progress[1].next_index);
+        try std.testing.expect(!raft.progress[1].probe_sent);
+        try std.testing.expect(raft.progress[1].pending_snapshot_attempt == null);
+    }
+    methods.snapshot = Reader.invalid;
+    try std.testing.expectError(error.SnapshotPayloadIdentityMismatch, raft.step(heartbeat));
+    try std.testing.expectEqual(0, raft.messages.items.len);
+    raft.storage = store;
+    try raft.step(heartbeat);
+    try std.testing.expectEqual(1, raft.messages.items.len);
+    try std.testing.expectEqual(message_mod.MessageType.snapshot, raft.messages.items[0].msg_type);
+    try std.testing.expectEqual(11, raft.messages.items[0].snapshot.?.metadata.index);
+    try std.testing.expectEqual(generation, raft.progress[1].pending_snapshot_attempt.?.generation);
+    try raft.step(heartbeat);
+    try std.testing.expectEqual(1, raft.messages.items.len);
+}
+
 test "leader provides snapshot to active follower behind compaction" {
     var fixture = try initLeaderFromSnapshot();
     defer fixture.raft.deinit();

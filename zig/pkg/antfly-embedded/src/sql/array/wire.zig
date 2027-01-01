@@ -18,6 +18,7 @@
 //! cells; dimensions and SQL NULL flags are authoritative. SQL NULL arrays
 //! remain outer null cells, not this non-NULL envelope.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const arrays = @import("value.zig");
 const casts = @import("../builtin_cast.zig");
 const operators = @import("../operators.zig");
@@ -492,7 +493,7 @@ fn decodeBytesImpl(a: A, kind: arrays.ElementType, input: []const u8, options: O
     var dimensions_wire: usize = 2;
     while (try axes.next()) |raw| {
         if (rank == dimensions.len) return options.limit();
-        const axis = std.json.parseFromSliceLeaky(struct { length: Json, lower_bound: Json }, metadata.allocator(), raw, .{ .parse_numbers = false }) catch |err| return if (err == error.OutOfMemory or err == error.DuplicateField) err else error.InvalidSqlArrayShape;
+        const axis = record_reader.parseFromSliceLeaky(struct { length: Json, lower_bound: Json }, metadata.allocator(), raw, .{ .parse_numbers = false }) catch |err| return if (err == error.OutOfMemory or err == error.DuplicateField) err else error.InvalidSqlArrayShape;
         const length = std.math.cast(u32, try dimensionInteger(axis.length)) orelse return error.InvalidSqlArrayShape;
         const lower = std.math.cast(i32, try dimensionInteger(axis.lower_bound)) orelse return error.InvalidSqlArrayShape;
         if (length == 0) return error.InvalidSqlArrayShape;

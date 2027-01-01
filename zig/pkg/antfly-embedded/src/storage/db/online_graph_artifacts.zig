@@ -61,18 +61,22 @@ pub const Plan = struct {
             !(try source.matchesSemanticDigest(alloc, source_binding.semantic_digest)) or
             !(try receiver.matchesSemanticDigest(alloc, receiver_binding.semantic_digest)) or
             !std.meta.eql(try source.semanticDigest(alloc), try receiver.semanticDigest(alloc))) return error.ArtifactCatalogDrift;
+        return fromIndexes(alloc, source.indexes, receiver.indexes);
+    }
+
+    fn fromIndexes(alloc: Allocator, source: []const u8, receiver: []const u8) !Plan {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const owned = arena.allocator();
         var target: std.StringHashMapUnmanaged(view.Entry) = .empty;
-        var receiver_view = try view.Iterator.init(receiver.indexes);
+        var receiver_view = try view.Iterator.init(receiver);
         while (try receiver_view.next()) |entry| {
             const inserted = try target.getOrPut(owned, entry.name);
             if (inserted.found_existing) return error.InvalidArtifactCatalogCommand;
             inserted.value_ptr.* = entry;
         }
         var bindings: std.StringHashMapUnmanaged(Binding) = .empty;
-        var source_view = try view.Iterator.init(source.indexes);
+        var source_view = try view.Iterator.init(source);
         while (try source_view.next()) |entry| {
             if (entry.kind != 3) continue;
             const destination = target.get(entry.name) orelse return error.ArtifactCatalogDrift;
@@ -120,6 +124,96 @@ pub const Plan = struct {
     pub fn donorPostimage(self: *const Plan, alloc: Allocator, key: []const u8, raw: []const u8) ![]u8 {
         const binding = try self.bindingFor(key);
         return rebindValue(alloc, key, raw, binding.name, binding.receiver, binding.source);
+    }
+};
+
+/// Statement merges certify the same logical image on every voter. The
+/// ordered catalogs can use different local generations, including inside
+/// contender keys and nested edge payloads. Normalize only that component
+/// for the signed image, then bind it to the receiving catalog on apply.
+pub const Timeline = struct {
+    plan: ?Plan = null,
+    digest: ?[32]u8 = null,
+    const canonical_generation = 1;
+
+    // The map and all its entries have the lifetime of the page/read arena.
+    pub fn capture(arena: Allocator, txn: anytype, namespace: [24]u8) !Timeline {
+        const ordered = (try catalogs.load(arena, txn)) orelse
+            return fromInitialCatalog(arena, try catalogs.catalogs(txn));
+        defer ordered.deinit();
+        const command = ordered.value.command;
+        if (!try command.catalogs.hasGraph()) return .{};
+        if (!std.meta.eql(command.namespace, namespace)) return error.ArtifactCatalogDrift;
+        return fromCatalog(arena, command.catalogs, command.binding);
+    }
+
+    // Synchronous graphs declared at table creation can have a durable
+    // index catalog without an ordered publication catalog. Bind their
+    // exact local generations and compare semantics at the sealed cut.
+    // Use a distinct digest domain so an ordered producer can never be
+    // paired with this form. A DAG requires its ordered enrollment.
+    fn fromInitialCatalog(arena: Allocator, catalog: catalogs.Catalogs) !Timeline {
+        if (!try catalog.hasGraph()) return .{};
+        var indexes = try view.Iterator.init(catalog.indexes);
+        while (try indexes.next()) |entry| {
+            if (entry.kind != 3) continue;
+            const config = try std.json.parseFromSliceLeaky(std.json.Value, arena, entry.config, .{});
+            if (config != .object) return error.InvalidArtifactCatalogCommand;
+            if (config.object.get("edge_types")) |edges| {
+                if (edges != .array) return error.InvalidArtifactCatalogCommand;
+                if (@import("../../api/index_metadata.zig").hasDagEdgeType(edges)) return error.UnsupportedTimelineEffect;
+            }
+        }
+        const plan = try Plan.fromIndexes(arena, catalog.indexes, catalog.indexes);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-merge/initial-graph-catalog/v1");
+        hash.update(&try catalog.semanticDigest(arena));
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return .{ .plan = plan, .digest = digest };
+    }
+
+    fn fromCatalog(arena: Allocator, catalog: catalogs.Catalogs, binding: catalogs.Binding) !Timeline {
+        if (!binding.supportsProducerWitnesses()) return error.UnsupportedTimelineEffect;
+        const plan = try Plan.init(arena, catalog, binding, catalog, binding);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-merge/graph-catalog/v1");
+        hash.update(&binding.semantic_digest);
+        var protocol: [2]u8 = undefined;
+        std.mem.writeInt(u16, &protocol, binding.effect_protocol, .big);
+        hash.update(&protocol);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return .{ .plan = plan, .digest = digest };
+    }
+
+    fn localBinding(self: *const Timeline, key: []const u8) !Binding {
+        const plan = if (self.plan) |*p| p else return error.UnsupportedTimelineEffect;
+        return plan.bindingFor(key);
+    }
+
+    pub fn exportArtifact(self: *const Timeline, a: Allocator, key: []const u8, raw: []const u8) !Effect {
+        var selected = try self.localBinding(key);
+        selected.receiver = canonical_generation;
+        return rebindWithBinding(a, key, raw, selected);
+    }
+
+    pub fn importArtifact(self: *const Timeline, a: Allocator, key: []const u8, raw: []const u8) !Effect {
+        var selected = try self.localBinding(key);
+        selected.source = canonical_generation;
+        return rebindWithBinding(a, key, raw, selected);
+    }
+
+    pub fn validateDocument(a: Allocator, document: []const u8, key: []const u8, value: []const u8) !void {
+        const owner = (try keys.decodeDocumentComponentAlloc(a, key)) orelse return error.InvalidMergePage;
+        defer a.free(owner);
+        if (!std.mem.eql(u8, owner, document)) return error.InvalidMergePage;
+        try validate(key, value);
+        const generation = if (keys.isGraphEdgeArtifactKey(key))
+            try edgeGeneration(value)
+        else
+            std.mem.readInt(u64, value[4..12], .big);
+        if (generation != canonical_generation) return error.InvalidMergePage;
     }
 };
 
@@ -399,6 +493,51 @@ test "online graph transfer pinned plan preserves distinct logical endpoints" {
     var wrong = source_binding;
     wrong.digest[0] ^= 1;
     try std.testing.expectError(error.ArtifactCatalogDrift, Plan.init(alloc, test_source, wrong, test_receiver, receiver_binding));
+}
+
+test "db ordered timeline merge normalizes only graph generations under one signed image" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = try Timeline.fromCatalog(a, test_source, .{ .epoch = 1, .digest = test_source.digest(), .semantic_digest = try test_source.semanticDigest(a), .effect_protocol = 16 });
+    const receiver = try Timeline.fromCatalog(a, test_receiver, .{ .epoch = 2, .digest = test_receiver.digest(), .semantic_digest = try test_receiver.semanticDigest(a), .effect_protocol = 16 });
+    try std.testing.expectEqual(source.digest, receiver.digest);
+    const initial = try Timeline.fromInitialCatalog(a, test_source);
+    const other = try Timeline.fromInitialCatalog(a, test_receiver);
+    try std.testing.expect(initial.digest != null);
+    try std.testing.expectEqual(initial.digest, other.digest);
+    try std.testing.expect(!std.meta.eql(initial.digest, source.digest));
+    var declaration: std.ArrayList(u8) = .empty;
+    const dag = "{\"edge_types\":[{\"topology\":\"dag\"}]}";
+    try declaration.appendSlice(a, test_source.indexes[0..18]);
+    var length: [4]u8 = undefined;
+    std.mem.writeInt(u32, &length, dag.len, .little);
+    try declaration.appendSlice(a, &length);
+    try declaration.appendSlice(a, dag);
+    try declaration.appendSlice(a, test_source.indexes[test_source.indexes.len - 8 ..]);
+    try std.testing.expectError(error.UnsupportedTimelineEffect, Timeline.fromInitialCatalog(a, .{ .indexes = declaration.items }));
+    const doc = "mine\x00doc";
+    const edge = try keys.graphEdgeArtifactKeyWithSourceAlloc(a, doc, "g", "links", "target", "source");
+    const raw = try codec.encodeGraphEdgeAlloc(a, null, 7, 1, 0, 0, "");
+    const wire = try source.exportArtifact(a, edge, raw);
+    try Timeline.validateDocument(a, doc, wire.key, wire.value.?);
+    try std.testing.expectError(error.InvalidMergePage, Timeline.validateDocument(a, "other", wire.key, wire.value.?));
+    try std.testing.expectError(error.InvalidMergePage, Timeline.validateDocument(a, doc, edge, raw));
+    try std.testing.expectError(error.GraphGenerationMismatch, receiver.importArtifact(a, edge, raw));
+    try std.testing.expectError(error.GraphGenerationMismatch, receiver.exportArtifact(a, edge, raw));
+    try std.testing.expectError(error.UnsupportedTimelineEffect, (Timeline{}).importArtifact(a, wire.key, wire.value.?));
+    const stored = try receiver.importArtifact(a, wire.key, wire.value.?);
+    try std.testing.expectEqual(@as(u64, 9), try edgeGeneration(stored.value.?));
+    try std.testing.expectEqualDeep(wire, try receiver.exportArtifact(a, stored.key, stored.value.?));
+    const prefix = try keys.graphAssetStateIndexPrefixAlloc(a, doc, "g");
+    const state = try std.mem.concat(a, u8, &.{ prefix, "source\x00\x00" });
+    const contender = try keys.graphGlobalEdgeContenderKeyAlloc(a, "g", 7, edge, 2, state);
+    const witness = try contenders.encodeAlloc(a, 7, 2, edge, state, raw);
+    const normalized = try source.exportArtifact(a, contender, witness);
+    try Timeline.validateDocument(a, doc, normalized.key, normalized.value.?);
+    const imported = try receiver.importArtifact(a, normalized.key, normalized.value.?);
+    try std.testing.expectEqualSlices(u8, try keys.graphGlobalEdgeContenderKeyAlloc(a, "g", 9, edge, 2, state), imported.key);
+    try std.testing.expectEqualDeep(normalized, try receiver.exportArtifact(a, imported.key, imported.value.?));
 }
 
 test "online graph transfer requires explicit source effect protocol for values and tombstones" {

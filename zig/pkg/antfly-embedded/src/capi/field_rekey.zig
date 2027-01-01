@@ -20,6 +20,7 @@ const h = @import("handles.zig");
 const tables = @import("tables.zig");
 const protected = @import("protected_tables.zig");
 const catalog = @import("../storage/lite/embedded_catalog.zig");
+const copy = @import("../storage/lite/protected_copy.zig");
 const values = @import("../storage/lite/protected_documents.zig");
 
 pub const Request = struct {
@@ -29,6 +30,26 @@ pub const Request = struct {
     field_key_id: []const u8,
     max_rows: u32 = 128,
     cancel: bool = false,
+    /// A stage-only turn stops after the successor has passed a cold reopen.
+    /// Supplying the receipt requires this exact, already completed copy.
+    stage_only: bool = false,
+    /// Expected durable cursor before this bounded copy turn.
+    after_rows: ?u64 = null,
+    copy_limits: ?copy.Limits = null,
+    verified_successor: ?struct { file_id: []const u8, rows_copied: u64 } = null,
+
+    fn start(self: Request, io: std.Io) !copy.Work {
+        if (self.max_rows == 0 or self.max_rows > 256) return error.InvalidArgument;
+        if (self.after_rows != null and (!self.stage_only or self.verified_successor != null)) return error.InvalidArgument;
+        if (self.cancel) {
+            if (self.stage_only or self.verified_successor != null) return error.InvalidArgument;
+            if (self.copy_limits) |limits| {
+                if (limits.timeout_ms == null or limits.max_batch_bytes != null) return error.InvalidArgument;
+            }
+        }
+        const limits: copy.Limits = self.copy_limits orelse .{};
+        return limits.start(io);
+    }
 };
 
 const Result = struct {
@@ -37,6 +58,7 @@ const Result = struct {
     cancelled: bool = false,
     file_id: [16]u8,
     cleanup: ?Cleanup = null,
+    staged_file_id: ?[16]u8 = null,
 
     pub fn jsonStringify(self: Result, writer: anytype) !void {
         try writer.beginObject();
@@ -46,6 +68,10 @@ const Result = struct {
         }
         try writer.objectField("file_id");
         try writer.write(std.fmt.bytesToHex(self.file_id, .lower)[0..]);
+        if (self.staged_file_id) |id| {
+            try writer.objectField("staged_file_id");
+            try writer.write(std.fmt.bytesToHex(id, .lower)[0..]);
+        }
         if (self.cleanup) |cleanup| {
             try writer.objectField("cleanup");
             try writer.write(cleanup);
@@ -56,8 +82,8 @@ const Result = struct {
 
 const Cleanup = enum { removed, absent, deferred };
 
-fn cleanupCancelled(handle: *h.Handle, id: u64, protection: catalog.Protection, file: catalog.RetiredGeneration, secret: []const u8) Cleanup {
-    const removed = protected.reclaimCancelledRekey(handle, id, protection, file, secret) catch return .deferred;
+fn cleanupCancelled(handle: *h.Handle, id: u64, protection: catalog.Protection, file: catalog.RetiredGeneration, secret: []const u8, work: copy.Work) Cleanup {
+    const removed = protected.reclaimCancelledRekey(handle, id, protection, file, secret, work) catch return .deferred;
     return if (removed) .removed else .absent;
 }
 
@@ -88,7 +114,7 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
     const authority = handle.protected_authority orelse return error.Forbidden;
     try values.requireOperator(authority.secret, secret);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.ReadOnly;
-    if (request.max_rows == 0 or request.max_rows > 256) return error.InvalidArgument;
+    const work = try request.start(authority.io.io());
     inline for (.{ request.file_key_id, request.field_key_id }) |id| try @import("../common/secret_contract.zig").validateName(id);
     const operation = try decodeId(request.operation_id);
     const expected = try decodeId(request.expected_file_id);
@@ -107,7 +133,7 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
             return .{
                 .cancelled = true,
                 .file_id = entry.value.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy,
-                .cleanup = cleanupCancelled(handle, id, entry.value, file, secret),
+                .cleanup = cleanupCancelled(handle, id, entry.value, file, secret, work),
             };
         }
     }
@@ -115,6 +141,13 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
     const active = switch (source) {
         inline else => |t| try t.confirmEnrollment(secret),
     };
+    if (request.verified_successor) |claim| {
+        const candidate = entry.value.field_rekey orelse return error.SourceFileChanged;
+        const claimed_id = try decodeId(claim.file_id);
+        if (!candidate.source_fenced or !std.mem.eql(u8, &candidate.operation_id, &operation) or
+            !std.mem.eql(u8, &claimed_id, &candidate.successor.file_id)) return error.SourceFileChanged;
+        if (candidate.rows_copied) |rows| if (rows != claim.rows_copied) return error.SourceFileChanged;
+    }
     var matching = false;
     if (entry.value.field_rekey) |job| {
         matching = std.mem.eql(u8, &operation, &job.operation_id);
@@ -123,7 +156,7 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
                 !std.mem.eql(u8, job.file_key_id, request.file_key_id) or
                 !std.mem.eql(u8, job.field_key_id, request.field_key_id)) return error.InvalidProtectedFieldPolicy;
             if (job.rows_copied) |rows| {
-                if (request.cancel or !std.mem.eql(u8, &job.successor.file_id, &active)) return error.InvalidProtectedFieldPolicy;
+                if (request.cancel or request.stage_only or !std.mem.eql(u8, &job.successor.file_id, &active)) return error.InvalidProtectedFieldPolicy;
                 return .{ .complete = true, .rows_copied = rows, .file_id = active };
             }
         } else if (job.rows_copied == null) return error.FileBusy;
@@ -146,10 +179,13 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
             var scratch = std.heap.ArenaAllocator.init(handle.alloc);
             defer scratch.deinit();
             try stable.appendRetiredFile(scratch.allocator(), entry.value.retired_generations, candidate, secret);
+            // Finish the fence release and signed cancellation together.
+            // If cleanup later expires, a retry uses that exact record.
+            try work.check();
             try fence(source, secret, job.successor.file_id, .release);
             stable.field_rekey = null;
             try tables.replaceProtection(handle, id, stable);
-            return .{ .cancelled = true, .file_id = active, .cleanup = cleanupCancelled(handle, id, entry.value, candidate, secret) };
+            return .{ .cancelled = true, .file_id = active, .cleanup = cleanupCancelled(handle, id, entry.value, candidate, secret, work) };
         }
         return .{ .cancelled = true, .file_id = active };
     }
@@ -159,7 +195,9 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
     field_wrapping.wrapping_key_id = request.field_key_id;
     try file_wrapping.validate();
     try field_wrapping.validate();
+    try work.check();
     if (!matching) {
+        if ((request.after_rows orelse 0) != 0) return error.SourceFileChanged;
         var admitted = entry.value;
         admitted.enrolled_file_id = active;
         const reservation = try protected.reserve(handle, admitted);
@@ -185,13 +223,20 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
             .wrappers = .{ .file = &file_wrapping, .field = &field_wrapping },
         } });
         defer target.close();
+        const window: values.Table.RekeyWindow = if (request.verified_successor) |verified|
+            .{ .sealed_rows = verified.rows_copied }
+        else if (request.after_rows) |rows|
+            .{ .after_rows = rows }
+        else
+            .next;
         const progress = switch (source) {
             inline else => |t, kind| page: {
                 const successor = @field(target, @tagName(kind));
                 try successor.verifyFieldWrapper(secret, job.field_key_id);
-                break :page try t.copyFieldRekeyPage(successor, secret, request.max_rows);
+                break :page try t.advanceFieldRekey(successor, secret, request.max_rows, window, work);
             },
         };
+        try work.check();
         if (!progress.complete) return .{ .rows_copied = progress.rows_copied, .file_id = active };
         const receipt = switch (target) {
             inline else => |t| try t.signedEnrollment(secret),
@@ -215,8 +260,38 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
         },
     }
     try fence(source, secret, job.successor.file_id, .verify);
+    try work.check();
+    if (request.stage_only) {
+        reopened.close();
+        return .{ .file_id = active, .rows_copied = job.rows_copied.?, .staged_file_id = job.successor.file_id };
+    }
     try tables.replaceProtection(handle, id, destination.protection.?);
     handle.protected_owners.getPtr(id).?.* = reopened;
     source.close();
     return .{ .complete = true, .rows_copied = job.rows_copied.?, .file_id = job.successor.file_id };
+}
+
+test "field rekey cancellation accepts a cleanup deadline without a copy window" {
+    const t = std.testing;
+    var request: Request = .{
+        .operation_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .expected_file_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        .file_key_id = "next-file",
+        .field_key_id = "next-field",
+        .cancel = true,
+    };
+    try t.expect((try request.start(t.io)).deadline == null);
+    request.copy_limits = .{ .timeout_ms = 10_000 };
+    var work = try request.start(t.io);
+    try t.expect(work.deadline != null);
+    work.deadline.?.ns = std.math.minInt(i96);
+    try t.expectError(error.Canceled, work.check());
+    try t.expectError(error.Canceled, work.cancellation().check());
+    request.copy_limits = .{ .timeout_ms = 1, .max_batch_bytes = 1 };
+    try t.expectError(error.InvalidArgument, request.start(t.io));
+    request.copy_limits = .{ .timeout_ms = 0 };
+    try t.expectError(error.InvalidArgument, request.start(t.io));
+    request.copy_limits = .{ .timeout_ms = 1 };
+    request.stage_only = true;
+    try t.expectError(error.InvalidArgument, request.start(t.io));
 }

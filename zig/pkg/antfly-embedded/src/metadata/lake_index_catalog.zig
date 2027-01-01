@@ -16,6 +16,7 @@
 //! Native metadata authority for immutable external-lake index generations.
 //! Builder leases and published coverage are pinned with the table definition.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const manifest = @import("../serverless/segment/sidecar_manifest.zig");
 const base = @import("../serverless/manifest/base_source.zig");
@@ -409,7 +410,7 @@ fn artifactValid(ref: artifacts.ArtifactRef) !void {
 }
 pub fn parse(a: A, bytes: []const u8) !std.json.Parsed(State) {
     if (bytes.len > max_json_bytes) return error.InvalidLakeIndexCatalog;
-    const parsed = try std.json.parseFromSlice(State, a, if (bytes.len == 0) "{}" else bytes, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(State, a, if (bytes.len == 0) "{}" else bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;
@@ -767,7 +768,7 @@ fn cloneQueryDefinitionFaultCase(a: A) !void {
     try std.testing.expect(copy.lake_index_catalog_json.ptr != table.lake_index_catalog_json.ptr);
     const encoded = try std.json.Stringify.valueAlloc(a, copy, .{});
     defer a.free(encoded);
-    var decoded = try std.json.parseFromSlice(domain.QueryDefinition, a, encoded, .{ .allocate = .alloc_always });
+    var decoded = try record_reader.parseFromSlice(domain.QueryDefinition, a, encoded, .{ .allocate = .alloc_always });
     defer decoded.deinit();
     try std.testing.expectEqualStrings(table.lake_index_catalog_json, decoded.value.lake_index_catalog_json);
     try std.testing.expectEqual(table.table_id, decoded.value.table_id);

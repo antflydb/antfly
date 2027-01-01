@@ -19,22 +19,34 @@ const local = @import("antfly_local_sources");
 const DB = local.storage_db_db.DB;
 const engine = local.storage_engine;
 const contract = engine.session_contract;
-const TypeContract = @import("antfly_runtime_abi").native_abi.TypeContract;
+// Only the directory, allocator and receipt cross the test harness boundary.
+// A test DB can contain pointers to test-only index and worker layouts.
+// Construct the complete object graph here so both sides of the actual
+// client/provider ABI use production layouts, even for nested owners.
 pub const antfly_sources = @import("source_owner_storage.zig");
 pub const capi_dependencies = @import("capi_dependencies.zig");
 comptime {
+    @export(&probeRanked, .{ .name = "antfly_ranked_read_client_probe_v1", .visibility = .hidden });
     @export(&probeDocument, .{ .name = "antfly_read_document_client_probe_v1", .visibility = .hidden });
     @export(&probe, .{ .name = "antfly_read_session_client_probe_v1", .visibility = .hidden });
 }
-fn probe(pointer: ?*anyopaque, layout: *const TypeContract, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
+fn probe(path: [*]const u8, len: usize, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
     output.* = .{};
-    mark(output, "db_layout");
-    if (!layout.matches(TypeContract.of(DB))) return failed(output, error.UnsupportedVersion);
-    const raw = pointer orelse return failed(output, error.InvalidArgument);
-    if (@intFromPtr(raw) % @alignOf(DB) != 0) return failed(output, error.InvalidArgument);
-    const db: *DB = @ptrCast(@alignCast(raw));
-    run(db, allocator.*, output) catch |err| return failed(output, err);
+    mark(output, "fixture");
+    if (@import("builtin").is_test or !engine.enabled) return failed(output, error.UnsupportedVersion);
+    probeFixture(path[0..len], allocator.*, output) catch |err| return failed(output, err);
     return 0;
+}
+
+fn probeFixture(path: []const u8, alloc: std.mem.Allocator, output: *contract.ProbeResult) !void {
+    var database = try DB.open(alloc, path, .{});
+    defer database.close();
+    try database.setSchemaJson(alloc,
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"label":{"type":"string"},"amount":{"type":"number","x-antfly-sql-type":"numeric"},"numbers":{"type":"sql_array","x-antfly-sql-type":"int64","nullable":true}},"additionalProperties":false}}}}
+    );
+    try database.batch(.{ .timestamp_ns = 100, .writes = &.{.{ .key = "a", .value = "{\"id\":9007199254740993,\"label\":\"retained across close\"}" }} });
+    try database.batch(.{ .writes = &.{.{ .key = "typed-values", .value = "{\"amount\":9007199254740993.2500,\"numbers\":{\"dimensions\":[{\"length\":2,\"lower_bound\":-3}],\"values\":[\"9007199254740993\",null],\"sql_nulls\":[false,true]}}" }} });
+    try run(&database, alloc, output);
 }
 fn failed(output: *contract.ProbeResult, err: anyerror) u32 {
     const text = @errorName(err);
@@ -130,6 +142,18 @@ fn run(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
     mark(out, "close_statement");
     snapshot.deinit();
     snapshot_open = false;
+    mark(out, "session_lookup_batch");
+    var hydration = std.heap.ArenaAllocator.init(alloc);
+    defer hydration.deinit();
+    const a = hydration.allocator();
+    const layout = try local.sql_catalog.Row.TypedLayout.init(a, &.{ "id", "label" });
+    const hydrated = try session.lookupSqlBatch(a, &.{ "missing", "a" }, layout, .{ .target_bytes = 256 * 1024 });
+    if (hydrated.consumed != 2 or hydrated.primary_lookups != 2 or hydrated.rows.len != 2 or hydrated.rows[0] != null) return error.InvalidArgument;
+    const limited = try session.lookupSqlBatch(a, &.{ "missing", "a" }, layout, .{ .target_bytes = 256 * 1024, .records = 1 });
+    if (limited.primary_lookups != 1 or limited.consumed != 1 or limited.rows.len != 1 or limited.rows[0] != null) return error.InvalidArgument;
+    const original = hydrated.rows[1] orelse return error.InvalidArgument;
+    if ((try original.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
+    // Hydration neither advances the ordered iterator nor refreshes the cut.
     mark(out, "page");
     var page = try session.nextViewPage(alloc, 1);
     var page_open = true;
@@ -150,9 +174,14 @@ fn run(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
         if (err != error.Canceled) return err;
         out.canceled = 1;
     }
+    mark(out, "cancel_session_lookup");
+    if (session.lookupSqlBatch(a, &.{"missing"}, layout, .{ .target_bytes = 256 * 1024 })) |_| return error.InvalidArgument else |err| {
+        if (err != error.Canceled) return err;
+    }
     mark(out, "close_session");
     session.deinit();
     session_open = false;
+    if (!std.mem.eql(u8, (try original.typed_cells.?.at(1)).value.string, "retained across close")) return error.InvalidArgument;
     mark(out, "reader_batch");
     try verifyReader(db, alloc, out);
     mark(out, "numeric_array_values");
@@ -248,8 +277,8 @@ fn verifyReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !
     const a = arena.allocator();
     const layout = try local.sql_catalog.Row.TypedLayout.init(a, &.{ "id", "label" });
     mark(out, "reader_lookup_batch");
-    const batch = try reader.lookupSqlBatch(a, &.{ "a", "missing" }, layout, 256 * 1024);
-    if (batch.rows.len != 2 or batch.consumed != 2 or batch.rows[1] != null) return error.InvalidArgument;
+    const batch = try reader.lookupSqlBatch(a, &.{ "a", "missing" }, layout, .{ .target_bytes = 256 * 1024 });
+    if (batch.rows.len != 2 or batch.consumed != 2 or batch.primary_lookups != 2 or batch.rows[1] != null) return error.InvalidArgument;
     const row = batch.rows[0] orelse return error.InvalidArgument;
     if ((try row.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
     mark(out, "reader_lookup_json");
@@ -266,15 +295,123 @@ fn verifyReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !
     if ((try typed.typed_cells.?.at(0)).value.integer != 9007199254740993 or (try row.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
 }
 
-fn probeDocument(pointer: ?*anyopaque, layout: *const TypeContract, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
+fn probeRanked(path: [*]const u8, len: usize, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
     output.* = .{};
-    mark(output, "document_reader");
-    if (@import("builtin").is_test or !engine.enabled or !layout.matches(TypeContract.of(DB))) return failed(output, error.UnsupportedVersion);
-    const raw = pointer orelse return failed(output, error.InvalidArgument);
-    if (@intFromPtr(raw) % @alignOf(DB) != 0) return failed(output, error.InvalidArgument);
-    const db: *DB = @ptrCast(@alignCast(raw));
-    verifyDocumentReader(db, allocator.*, output) catch |err| return failed(output, err);
+    mark(output, "fixture");
+    if (@import("builtin").is_test or !engine.enabled) return failed(output, error.UnsupportedVersion);
+    probeRankedFixture(path[0..len], allocator.*, output) catch |err| return failed(output, err);
     return 0;
+}
+
+fn probeRankedFixture(path: []const u8, alloc: std.mem.Allocator, output: *contract.ProbeResult) !void {
+    var database = try DB.open(alloc, path, .{ .ttl_cleanup = .{ .enabled = false } });
+    defer database.close();
+    try database.setSchemaJson(alloc,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try database.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\"}" }}, .sync_level = .full_index });
+    try verifyRankedReader(&database, alloc, output);
+    mark(output, "ranked_current");
+    // A published read may still select the preceding compatible cut
+    // during a merge. Check that its hits agree with the reported cut.
+    {
+        const current = try captureText(&database, alloc, .{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "current" } },
+            .limit = 1,
+        });
+        defer current.deinit();
+        const stats = try current.componentStats(alloc, 0);
+        defer local.search_distributed_stats.deinitTextFieldStats(alloc, stats);
+        var page = try current.search(alloc, &.{stats});
+        defer page.deinit();
+        if (page.read_revision != current.read_revision) return error.MixedReadRevision;
+        switch (current.read_revision) {
+            1 => if (page.hits.len != 0) return error.MixedReadRevision,
+            2 => if (page.hits.len != 1) return error.MissingReplacement,
+            else => return error.UnexpectedRevision,
+        }
+    }
+    // Read-your-writes requires the bounded minimum-revision contract.
+    mark(output, "ranked_minimum");
+    var ordinary = try database.search(alloc, .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "current" } },
+        .limit = 1,
+        .read_mode = .at_least,
+        .minimum_revision = 2,
+    });
+    defer ordinary.deinit();
+    if (ordinary.hits.len != 1 or ordinary.read_revision != 2) return error.UnexpectedReplacementPage;
+}
+
+fn captureText(db: *DB, alloc: std.mem.Allocator, request: local.storage_db_types.SearchRequest) !local.storage_statement_read_fence.RankedRead {
+    var fence = (try db.tryStatementReadFence()) orelse return error.Backpressured;
+    defer fence.release();
+    return db.captureRankedReadAtFence(alloc, &fence, .{ .table = "docs", .table_id = 1, .schema_version = 1, .request = request });
+}
+
+fn verifyRankedReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
+    var signal = std.atomic.Value(bool).init(false);
+    const request = local.storage_db_types.SearchRequest{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .include_stored = true,
+        .include_all_fields = true,
+        .limit = 1,
+        .cancellation = local.storage_db_types.CancellationToken.fromAtomic(&signal),
+    };
+    try db.updateRange(.{ .start = "a", .end = "z" });
+    mark(out, "ranked_capture");
+    const read = try captureText(db, alloc, request);
+    defer read.deinit();
+    const expected_range = @TypeOf(read).rangeDigest("a", "z");
+    if (!std.mem.eql(u8, &expected_range, &read.range_digest)) return error.UnexpectedRankedRange;
+    if (read.publication == null) return error.MissingRankedPublication;
+    var policy = try db.beginSearchPolicyLease();
+    defer policy.release();
+    mark(out, "ranked_replace");
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"current\"}" }}, .sync_level = .full_index });
+    mark(out, "ranked_score");
+    try policy.check();
+    try read.validate();
+    const stats = try read.componentStats(alloc, 0);
+    defer local.search_distributed_stats.deinitTextFieldStats(alloc, stats);
+    var page = try read.search(alloc, &.{stats});
+    defer page.deinit();
+    if (page.hits.len != 1 or page.read_revision != read.read_revision or read.read_revision != 1) return error.UnexpectedRankedPage;
+    var doc = try std.json.parseFromSlice(std.json.Value, alloc, page.hits[0].stored_data orelse return error.MissingDocument, .{});
+    defer doc.deinit();
+    const value = doc.value.object.get("body") orelse return error.MissingDocument;
+    if (!std.mem.eql(u8, value.string, "archive")) return error.MixedReadRevision;
+    out.owner_page = 1;
+    mark(out, "ranked_cancel");
+    signal.store(true, .release);
+    if (read.search(alloc, &.{stats})) |unexpected| {
+        var result = unexpected;
+        result.deinit();
+        return error.ExpectedCancellation;
+    } else |err| if (err != error.Cancelled) return err;
+    out.canceled = 1;
+}
+
+fn probeDocument(path: [*]const u8, len: usize, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
+    output.* = .{};
+    mark(output, "fixture");
+    if (@import("builtin").is_test or !engine.enabled) return failed(output, error.UnsupportedVersion);
+    probeDocumentFixture(path[0..len], allocator.*, output) catch |err| return failed(output, err);
+    return 0;
+}
+
+fn probeDocumentFixture(path: []const u8, alloc: std.mem.Allocator, output: *contract.ProbeResult) !void {
+    var database = try DB.open(alloc, path, .{});
+    defer database.close();
+    try database.setSchemaJson(alloc,
+        \\{"version":1,"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"padding":{"type":"string"},"v":{"type":"array","items":{"type":"number"}}},"additionalProperties":false}}}}
+    );
+    try database.addIndex(.{ .name = "document_vector", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":2}" });
+    try verifyDocumentReader(&database, alloc, output);
 }
 fn verifyDocumentReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
     const padding = try alloc.alloc(u8, 32 * 1024);
@@ -397,7 +534,7 @@ fn verifyNativeValues(db: *DB, alloc: std.mem.Allocator) !void {
     const a = arena.allocator();
     const point = (try reader.lookupSqlRow(a, "typed-values")) orelse return error.InvalidArgument;
     const layout = try local.sql_catalog.Row.TypedLayout.init(a, &.{ "amount", "numbers" });
-    const batch = try reader.lookupSqlBatch(a, &.{"typed-values"}, layout, 1024 * 1024);
+    const batch = try reader.lookupSqlBatch(a, &.{"typed-values"}, layout, .{ .target_bytes = 1024 * 1024 });
     if (batch.consumed != 1 or batch.rows.len != 1) return error.InvalidArgument;
     reader.deinit();
     open = false;

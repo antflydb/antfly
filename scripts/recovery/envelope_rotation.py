@@ -27,6 +27,7 @@ from .authority import read_bytes
 from .checkpoint_archive import checkpoint_archive_dependencies
 from .drills import verify_denial_diagnostic
 from .evidence import (
+    check_catalog_generation,
     file_generation,
     mutable_table_primary,
     unique_fields,
@@ -35,11 +36,13 @@ from .evidence import (
 from .generations import recovery_generation
 from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
 from .managed_generations import JOURNAL_LOCKS, require_idle
-from .native import verify_directory_control
+from .native import run_command, verify_directory_control
 from .staging import sync_directory
 from .quepaxa import (
+    CATALOG_GROUP,
     CATALOG_STORES,
     catalog_directory,
+    catalog_snapshot_owner,
     metadata_role,
     parse_consensus_owner,
 )
@@ -50,10 +53,12 @@ from .replica_directories import (
     managed_wal_path,
     raft_catalog_location,
     replica_wal_path,
+    voter_walk_root,
 )
 from .key_dependency import (
     DIRECTORY_POLICY_FIELDS,
     EnvelopeDependency,
+    quepaxa_generation,
     valid_name,
     valid_nonempty_pin,
 )
@@ -218,11 +223,16 @@ def rewrap_command(binary, path, owner, current, successor):
     ]
 
 
-def verify(binary, path, owner, keyring, allowed_ids):
-    result = subprocess.run(
+def verify(
+    binary, path, owner, keyring, allowed_ids, *, deadline=None, memory_bytes=None
+):
+    result = run_command(
         verification_command(binary, path, owner, keyring),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL if memory_bytes is not None else subprocess.PIPE,
+        deadline=deadline,
+        memory_bytes=memory_bytes,
         timeout=30,
         check=True,
     )
@@ -232,8 +242,28 @@ def verify(binary, path, owner, keyring, allowed_ids):
     return row
 
 
-def verified_successor(binary, path, owner, current, successor, old, new, before):
-    row = verify(binary, path, owner, successor, (new["id"],))
+def verified_successor(
+    binary,
+    path,
+    owner,
+    current,
+    successor,
+    old,
+    new,
+    before,
+    *,
+    deadline=None,
+    memory_bytes=None,
+):
+    row = verify(
+        binary,
+        path,
+        owner,
+        successor,
+        (new["id"],),
+        deadline=deadline,
+        memory_bytes=memory_bytes,
+    )
     EnvelopeDependency.directory_rotation(
         before,
         row,
@@ -242,10 +272,13 @@ def verified_successor(binary, path, owner, current, successor, old, new, before
         predecessor=old["id"],
         successor=new["id"],
     )
-    denied = subprocess.run(
+    denied = run_command(
         verification_command(binary, path, owner, current),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        deadline=deadline,
+        memory_bytes=memory_bytes,
         timeout=30,
         check=False,
     )
@@ -254,11 +287,14 @@ def verified_successor(binary, path, owner, current, successor, old, new, before
     return row
 
 
-def rewrap(binary, path, owner, current, successor):
-    subprocess.run(
+def rewrap(binary, path, owner, current, successor, *, deadline=None):
+    run_command(
         rewrap_command(binary, path, owner, current, successor),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        # Only the subsequent authenticated reopen is evidence.
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        deadline=deadline,
         timeout=60,
         check=True,
     )
@@ -322,7 +358,17 @@ def storage_controls(path, pins, *, require_logged=False):
     }
 
 
-def authenticate_controls(binary, path, owner, ring, envelope_digest, controls):
+def authenticate_controls(
+    binary,
+    path,
+    owner,
+    ring,
+    envelope_digest,
+    controls,
+    *,
+    deadline=None,
+    memory_bytes=None,
+):
     for kind, (source, digest) in controls.items():
         verify_directory_control(
             binary,
@@ -333,6 +379,8 @@ def authenticate_controls(binary, path, owner, ring, envelope_digest, controls):
             kind,
             digest,
             envelope_digest,
+            deadline=deadline,
+            memory_bytes=memory_bytes,
         )
 
 
@@ -349,6 +397,8 @@ def inspect_rotation(
     before,
     *,
     after_write=False,
+    deadline=None,
+    memory_bytes=None,
 ):
     """Recover progress from an authenticated predecessor or successor on disk."""
     _, digest = pin_inventory_file(path / "directory.key", generation, {})
@@ -356,15 +406,41 @@ def inspect_rotation(
     if pending:
         require(not after_write, "rewrap left predecessor in place")
         ring = current
-        row = verify(binary, path, owner, current, (old["id"],))
+        row = verify(
+            binary,
+            path,
+            owner,
+            current,
+            (old["id"],),
+            deadline=deadline,
+            memory_bytes=memory_bytes,
+        )
         require(before is None or row == before, "predecessor receipt changed")
     else:
         ring = successor
         row = verified_successor(
-            binary, path, owner, current, successor, old, new, before
+            binary,
+            path,
+            owner,
+            current,
+            successor,
+            old,
+            new,
+            before,
+            deadline=deadline,
+            memory_bytes=memory_bytes,
         )
     require(row["sha256"] == digest, "directory receipt differs from disk")
-    authenticate_controls(binary, path, owner, ring, digest, controls)
+    authenticate_controls(
+        binary,
+        path,
+        owner,
+        ring,
+        digest,
+        controls,
+        deadline=deadline,
+        memory_bytes=memory_bytes,
+    )
     if not pending and not after_write:
         # The previous native writer may have exited between rename and
         # directory sync. Resume skips that writer, so repeat its publication
@@ -617,11 +693,12 @@ def require_voter_roots(items, base, roots):
         if voter_control_family(base, item) is None:
             continue
         store = Path(os.path.abspath(base / item["path"])).parent
-        if store not in roots and roots.isdisjoint(store.parents):
+        required = voter_walk_root(store, item["owner"])
+        if required not in roots and roots.isdisjoint(required.parents):
             raise ValueError("voter WAL inventory requires a covering directory root")
 
 
-def _check_metadata_pairs(base, items):
+def _check_metadata_pairs(base, items, generations):
     """Reconcile native catalog and agent stores per physical root on replay."""
     directories = {}
     raft_pairs = {}
@@ -646,14 +723,15 @@ def _check_metadata_pairs(base, items):
             continue
         if store in directories:
             raise ValueError("duplicate QuePaxa store directory")
-        directories[store] = key["owner"]
+        directories[store] = key
 
     for pair in raft_pairs.values():
         if pair.keys() != {"wal", "apply"} or len(set(pair.values())) != 1:
             raise ValueError("incomplete or inconsistent Raft catalog pair")
 
     pairs = {}
-    for store, owner in directories.items():
+    for store, key in directories.items():
+        owner = key["owner"]
         location = catalog_directory(store, owner, directories)
         if location is None:
             continue
@@ -661,9 +739,34 @@ def _check_metadata_pairs(base, items):
             raise ValueError("QuePaxa metadata WAL in data voter directory")
         root, role = location
         identity = parse_consensus_owner(owner)[:-1]
+        incarnation, _, group, _, node = identity
+        if role == "wal" and group == CATALOG_GROUP:
+            # Each disk keeps its original signer enrollment even when it is
+            # no longer a live voter. A selected WAL cannot stand in for the
+            # initial journal, or vice versa, under the same consensus owner.
+            pin = quepaxa_generation(key)
+            if (store.parent != root) != (pin is not None) or (
+                pin is not None
+                and (
+                    pin.get("catalog_owner") != catalog_snapshot_owner(incarnation)
+                    or pin["catalog_node"] != node
+                    or store.parent.name != "quepaxa-wal-" + pin["id"]
+                )
+            ):
+                raise ValueError("QuePaxa catalog WAL differs from selection")
+            if generations is not None:
+                enrollment = (
+                    pin["voter_generation"]
+                    if pin
+                    else key.get("quepaxa_voter_generation")
+                )
+                check_catalog_generation(root, generations, enrollment)
         # Retained images can share all consensus identifiers with the live
         # voter. Never join a projection to the WAL on a different disk.
-        pairs.setdefault(root, {})[role] = identity
+        pair = pairs.setdefault(root, {})
+        if role in pair:
+            raise ValueError("duplicate QuePaxa metadata role on one disk")
+        pair[role] = identity
     for pair in pairs.values():
         if pair.keys() != CATALOG_STORES.keys() or len(set(pair.values())) != 1:
             raise ValueError("incomplete or inconsistent QuePaxa metadata pair")
@@ -679,7 +782,7 @@ def check_voter_controls(base, items, receipts, *, family, generations=None):
         and voter_control_family(base, item) == family
     ]
     if family == "metadata":
-        _check_metadata_pairs(base, items)
+        _check_metadata_pairs(base, items, generations)
     if not keys:
         return []
     stores = {Path(os.path.abspath(base / key["path"])).parent for key in keys}

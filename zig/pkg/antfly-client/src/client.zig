@@ -179,15 +179,98 @@ pub const AntflyClient = struct {
     // --- Table operations ---
 
     pub fn createTable(self: *AntflyClient, table_name: []const u8, body: openapi.types.CreateTableRequest) !void {
-        if (self.catalog_scope) |scope| {
-            var resp = try self.inner.createNamespaceTable(scope.database, scope.namespace, table_name, body);
-            defer resp.deinit();
-            if (resp.status_code >= 300) return self.apiErrorFromResponse(&resp);
-            return;
+        return self.createTableWithReadinessTimeout(table_name, body, 30_000);
+    }
+
+    /// Submit CREATE once. If the catalog has committed but the table cannot
+    /// yet serve, spend at most timeout_ms observing that same scoped URL.
+    /// TableCreatePending means the caller should inspect the table, never
+    /// repeat the mutation. The initial POST uses the client's normal timeout.
+    pub fn createTableWithReadinessTimeout(self: *AntflyClient, table_name: []const u8, body: openapi.types.CreateTableRequest, timeout_ms: u64) !void {
+        const path = try self.tablePathAlloc(table_name);
+        defer self.allocator.free(path);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.inner.base_url, path });
+        defer self.allocator.free(url);
+        const headers: ?[]const [2][]const u8 = if (self.inner.auth_header) |*header| @as(*const [1][2][]const u8, header) else null;
+        var progress = CreateProgress{ .name = table_name };
+        defer if (progress.id) |id| self.allocator.free(id);
+        {
+            const json = try httpx.json.Json.stringifyRequest(self.allocator, body);
+            defer self.allocator.free(json);
+            var raw = try self.inner.http.post(url, .{ .json = json, .headers = headers, .max_retries = 0, .follow_redirects = false });
+            const ready = if (self.catalog_scope != null)
+                try self.createdImmediately(openapi.client.CreateNamespaceTableResponse, &raw, &progress)
+            else
+                try self.createdImmediately(openapi.client.CreateTableResponse, &raw, &progress);
+            if (ready) return;
         }
-        var resp = try self.inner.createTable(table_name, body);
+
+        const io = self.inner.http.io;
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds +| @as(i128, timeout_ms) * std.time.ns_per_ms;
+        var backoff_ns: i128 = 100 * std.time.ns_per_ms;
+        while (true) {
+            const remaining = deadline - std.Io.Clock.awake.now(io).nanoseconds;
+            if (remaining <= 0) return error.TableCreatePending;
+            const remaining_ms: u64 = @intCast(@divFloor(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+            if (self.inner.http.get(url, .{ .headers = headers, .timeout_ms = remaining_ms, .max_retries = 0, .follow_redirects = false })) |response| {
+                var raw = response;
+                var resp = try openapi.ApiResponse(openapi.types.TableStatus).fromResponse(self.allocator, &raw);
+                defer resp.deinit();
+                if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.TableCreatePending;
+                switch (resp.status_code) {
+                    200 => {
+                        const table = (resp.data orelse return error.InvalidApiResponse).value;
+                        if (try progress.ready(self.allocator, table)) return;
+                    },
+                    404, 408, 425, 429, 500, 502, 503, 504 => {},
+                    else => return self.apiErrorFromResponse(&resp),
+                }
+            } else |err| {
+                if (err != error.Timeout and !httpx.isRetryableTransportError(err)) return err;
+            }
+            const delay = @min(backoff_ns, deadline - std.Io.Clock.awake.now(io).nanoseconds);
+            if (delay <= 0) return error.TableCreatePending;
+            try io.sleep(.fromNanoseconds(@intCast(delay)), .awake);
+            backoff_ns = @min(backoff_ns * 2, std.time.ns_per_s);
+        }
+    }
+
+    const CreateProgress = struct {
+        name: []const u8,
+        id: ?[]const u8 = null,
+        awaiting_timeline: bool = false,
+
+        fn ready(self: *@This(), allocator: std.mem.Allocator, table: openapi.types.TableStatus) !bool {
+            if (!std.mem.eql(u8, table.name, self.name)) return error.InvalidApiResponse;
+            if (self.id) |id| {
+                if (!std.mem.eql(u8, id, table.table_id orelse return error.InvalidApiResponse)) return error.TableCreateSuperseded;
+            }
+            // Lite and legacy tables omit the field. Once this owner reports
+            // a pending timeline, only explicit completion satisfies CREATE.
+            if (table.statement_ready orelse !self.awaiting_timeline) return true;
+            self.awaiting_timeline = true;
+            if (self.id == null) {
+                if (table.table_id) |id| self.id = try allocator.dupe(u8, id);
+            }
+            return false;
+        }
+    };
+
+    fn createdImmediately(self: *AntflyClient, comptime Result: type, raw: *httpx.Response, progress: *CreateProgress) !bool {
+        var resp = try openapi.ApiResponse(Result).fromResponse(self.allocator, raw);
         defer resp.deinit();
         if (resp.status_code >= 300) return self.apiErrorFromResponse(&resp);
+        const result = (resp.data orelse return error.InvalidApiResponse).value;
+        if (result == .status_202) {
+            const status = result.status_202.status;
+            if (std.mem.eql(u8, status, "committed_visibility_pending") or
+                std.mem.eql(u8, status, "committed_repair_required")) return false;
+            if (std.mem.eql(u8, status, "committed_superseded")) return error.TableCreateSuperseded;
+            if (std.mem.eql(u8, status, "committed_repair_unavailable")) return error.TableCreateRepairUnavailable;
+            return error.TableCreateUnconfirmed;
+        }
+        if (Result == openapi.client.CreateNamespaceTableResponse) return progress.ready(self.allocator, result.status_201);
+        return true;
     }
 
     pub fn dropTable(self: *AntflyClient, table_name: []const u8) !void {
@@ -457,7 +540,7 @@ pub const AntflyClient = struct {
         key: []const u8,
         params: openapi.client.LookupKeyParams,
     ) !openapi.ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        var resp = try (if (self.catalog_scope) |scope| self.inner.lookupNamespaceTableDocument(scope.database, scope.namespace, table_name, key, .{ .fields = params.fields, .consistency = params.consistency, .decrypt = params.decrypt }) else self.inner.lookupKey(table_name, key, params));
+        var resp = try (if (self.catalog_scope) |scope| self.inner.lookupNamespaceTableDocument(scope.database, scope.namespace, table_name, key, .{ .fields = params.fields, .consistency = params.consistency, .decrypt = params.decrypt, .filter_query = params.filter_query }) else self.inner.lookupKey(table_name, key, params));
         if (resp.status_code >= 300) {
             defer resp.deinit();
             return self.apiErrorFromResponse(&resp);
@@ -662,6 +745,10 @@ pub const AntflyClient = struct {
     }
 
     pub fn restoreTableWithOptions(self: *AntflyClient, table_name: []const u8, body: openapi.types.RestoreRequest, options: RestoreOptions) !openapi.ApiResponse(openapi.types.RestoreJob) {
+        if (body.table_manifest_sha256) |pin| {
+            if (body.destination_primary_key_policy_id != null or pin.len != 64 or
+                std.mem.indexOfNone(u8, pin, "0123456789abcdef") != null) return error.InvalidTableManifestDigest;
+        }
         if (body.destination_primary_key_policy_id) |id| {
             if (id.len != 32 or std.mem.allEqual(u8, id, '0') or std.mem.indexOfNone(u8, id, "0123456789abcdef") != null)
                 return error.InvalidRestoreDestinationKeyPolicy;
@@ -674,11 +761,13 @@ pub const AntflyClient = struct {
         errdefer resp.deinit();
         if (resp.status_code != 202 or resp.data == null) return error.InvalidRestoreResponse;
         const job = resp.data.?.value;
-        if (job.job_id.len == 0 or !std.mem.eql(u8, job.backup_id, body.backup_id) or !std.mem.eql(u8, job.scope, "table"))
+        try verifyRestoreAdmission(job, body.backup_id, "table", options.idempotency_key);
+        try self.verifyRestoreTarget(table_name, job.table_name);
+        if (!std.mem.eql(u8, body.table_manifest_sha256 orelse "", job.table_manifest_sha256 orelse ""))
             return error.InvalidRestoreResponse;
         if (body.destination_primary_key_policy_id) |policy| {
             try verifyDestinationPolicy(policy, job);
-            try verifyNativeAdmission(job, options.idempotency_key);
+            try verifyNativeAdmission(job);
         }
         return resp;
     }
@@ -699,16 +788,85 @@ pub const AntflyClient = struct {
             std.mem.indexOfNone(u8, hex, "0123456789abcdef") == null;
     }
 
-    // A signed table restore must return the exact admission that can be
-    // replayed after failover. Generic jobs and detached historical reads
-    // intentionally have no such requirement.
-    fn verifyNativeAdmission(job: openapi.types.RestoreJob, key: ?[]const u8) !void {
-        if (std.mem.trim(u8, job.job_id, " \r\n\t").len == 0 or
-            std.mem.trim(u8, job.table_name orelse "", " \r\n\t").len == 0) return error.InvalidRestoreResponse;
+    /// Restore IDs are opaque strings, including 19-digit values. Validate
+    /// the wire shape without converting through a numeric representation.
+    pub fn validRestoreJobId(job_id: []const u8) bool {
+        return job_id.len > 0 and job_id.len <= 19 and job_id[0] != '0' and
+            std.mem.indexOfNone(u8, job_id, "0123456789") == null;
+    }
+
+    fn verifyRestoreJob(job: openapi.types.RestoreJob) !void {
+        if (job.table_manifest_sha256) |pin| {
+            if (pin.len != 64 or std.mem.indexOfNone(u8, pin, "0123456789abcdef") != null or
+                !std.mem.eql(u8, job.scope, "table") or job.native_manifest_sha256 != null or
+                job.destination_primary_key_policy_id != null) return error.InvalidRestoreResponse;
+        }
+        // The generated OpenAPI type models both enums as strings.
+        const Phase = enum { queued, running, succeeded, failed, cancelled };
+        if (!validRestoreJobId(job.job_id) or std.meta.stringToEnum(Phase, job.phase) == null or
+            (!std.mem.eql(u8, job.scope, "table") and !std.mem.eql(u8, job.scope, "cluster")))
+            return error.InvalidRestoreResponse;
+        try verifyRestoreCompletion(job);
+    }
+
+    /// Pinned table jobs record exactly one durable publication at completion.
+    /// Released unpinned jobs can lack per-table checkpoints, and cluster jobs
+    /// can skip existing tables. Neither may report pending durability as success.
+    fn verifyRestoreCompletion(job: openapi.types.RestoreJob) !void {
+        if (!std.mem.eql(u8, job.phase, "succeeded")) return;
+        if (job.durability_pending_table_count != 0) return error.InvalidRestoreResponse;
+        if (job.result) |result| {
+            if (result != .object) return error.InvalidRestoreResponse;
+            if (result.object.get("durability")) |value| {
+                if (value != .string or !std.mem.eql(u8, value.string, "durable")) return error.InvalidRestoreResponse;
+            }
+            if (result.object.get("status")) |value| {
+                if (value != .string or !std.mem.eql(u8, value.string, "completed")) return error.InvalidRestoreResponse;
+            }
+            inline for (.{ "failed_table_count", "durability_pending_table_count" }) |name| {
+                if (result.object.get(name)) |value| {
+                    if (value != .integer or value.integer != 0) return error.InvalidRestoreResponse;
+                }
+            }
+        }
+        if (job.table_manifest_sha256 == null and job.native_manifest_sha256 == null and job.destination_primary_key_policy_id == null) return;
+        if (!std.mem.eql(u8, job.scope, "table") or job.cancel_requested or job.attempt_id <= 0 or
+            (job.total_table_count orelse 1) != 1 or job.published_table_count != 1 or job.completed_table_count != 1)
+            return error.InvalidRestoreResponse;
+    }
+
+    fn verifyRestoreAdmission(job: openapi.types.RestoreJob, backup_id: []const u8, scope: []const u8, key: ?[]const u8) !void {
+        try verifyRestoreJob(job);
+        if (!std.mem.eql(u8, job.backup_id, backup_id) or !std.mem.eql(u8, job.scope, scope))
+            return error.InvalidRestoreResponse;
         if (key) |expected| {
             if (!std.mem.eql(u8, expected, job.idempotency_key orelse return error.InvalidRestoreResponse))
                 return error.InvalidRestoreResponse;
         }
+    }
+
+    fn verifyRestoreTarget(self: *const AntflyClient, requested: []const u8, observed: ?[]const u8) !void {
+        // Portable receipts may omit table_name. Signed native receipts
+        // additionally require a nonempty name in verifyNativeAdmission.
+        var name = observed orelse return;
+        // Mirror system_catalog.Target.displayNameAlloc. Check the known
+        // prefix without splitting dots that belong to a literal table name.
+        if (self.catalog_scope) |scope| {
+            if (!std.mem.eql(u8, scope.database, "default") or !std.mem.eql(u8, scope.namespace, "public")) {
+                for ([_][]const u8{ scope.database, ".", scope.namespace, "." }) |prefix| {
+                    if (!std.mem.startsWith(u8, name, prefix)) return error.InvalidRestoreResponse;
+                    name = name[prefix.len..];
+                }
+            }
+        }
+        if (!std.mem.eql(u8, name, requested)) return error.InvalidRestoreResponse;
+    }
+
+    // A signed table restore must return the exact admission that can be
+    // replayed after failover. Generic jobs and detached historical reads
+    // intentionally have no such requirement.
+    fn verifyNativeAdmission(job: openapi.types.RestoreJob) !void {
+        if (std.mem.trim(u8, job.table_name orelse "", " \r\n\t").len == 0) return error.InvalidRestoreResponse;
         if ((job.manifest_policy_generation orelse 0) == 0 or !validNativeIdentity(job.manifest_repository_id))
             return error.RestoreManifestPolicyMismatch;
         const empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -722,8 +880,14 @@ pub const AntflyClient = struct {
     /// Compare each observation with the accepted job, including after a
     /// worker change. A new attempt may advance without changing admission.
     pub fn verifyRestoreProgress(initial: openapi.types.RestoreJob, observed: openapi.types.RestoreJob) !void {
-        if (!std.mem.eql(u8, initial.job_id, observed.job_id) or
+        try verifyRestoreJob(initial);
+        try verifyRestoreJob(observed);
+        // The same idempotency key derives the same job ID even after a
+        // terminal record expires. A new admission has a new creation time.
+        if (initial.created_at_ms != observed.created_at_ms or
+            !std.mem.eql(u8, initial.job_id, observed.job_id) or
             !std.mem.eql(u8, initial.backup_id, observed.backup_id) or
+            !std.mem.eql(u8, initial.table_manifest_sha256 orelse "", observed.table_manifest_sha256 orelse "") or
             !std.mem.eql(u8, initial.scope, observed.scope) or
             !std.mem.eql(u8, initial.table_name orelse "", observed.table_name orelse "") or
             !std.mem.eql(u8, initial.idempotency_key orelse "", observed.idempotency_key orelse ""))
@@ -767,8 +931,7 @@ pub const AntflyClient = struct {
         errdefer resp.deinit();
         if (resp.status_code != 202 or resp.data == null) return error.InvalidRestoreResponse;
         const job = resp.data.?.value;
-        if (job.job_id.len == 0 or !std.mem.eql(u8, job.backup_id, body.backup_id) or !std.mem.eql(u8, job.scope, "cluster"))
-            return error.InvalidRestoreResponse;
+        try verifyRestoreAdmission(job, body.backup_id, "cluster", options.idempotency_key);
         return resp;
     }
 
@@ -784,6 +947,7 @@ pub const AntflyClient = struct {
     /// Returns the restore status response without converting non-success
     /// statuses so callers can honor the endpoint's retry contract.
     pub fn getRestoreJobResponse(self: *AntflyClient, job_id: []const u8) !openapi.ApiResponse(openapi.types.RestoreJob) {
+        if (!validRestoreJobId(job_id)) return error.InvalidRestoreJobId;
         return checkedRestoreJob(job_id, try self.inner.getRestoreJob(job_id));
     }
 
@@ -791,6 +955,7 @@ pub const AntflyClient = struct {
     /// while bounding a waiter's HTTP request by the remaining poll budget.
     pub fn getRestoreJobResponseWithTimeout(self: *AntflyClient, job_id: []const u8, timeout_ms: u64) !openapi.ApiResponse(openapi.types.RestoreJob) {
         if (timeout_ms == 0) return error.Timeout;
+        if (!validRestoreJobId(job_id)) return error.InvalidRestoreJobId;
         const encoded = try httpx.PercentEncoding.encode(self.allocator, job_id);
         defer self.allocator.free(encoded);
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore/jobs/{s}", .{ self.inner.base_url, encoded });
@@ -809,14 +974,18 @@ pub const AntflyClient = struct {
     fn checkedRestoreJob(job_id: []const u8, response: openapi.ApiResponse(openapi.types.RestoreJob)) !openapi.ApiResponse(openapi.types.RestoreJob) {
         var resp = response;
         errdefer resp.deinit();
-        if (resp.data) |parsed| {
-            if (!std.mem.eql(u8, parsed.value.job_id, job_id)) return error.InvalidRestoreResponse;
-        }
+        // Preserve status and body for the caller's retry/diagnostic policy.
+        if (resp.status_code >= 300) return resp;
+        if (resp.status_code != 200 or resp.data == null) return error.InvalidRestoreResponse;
+        const job = resp.data.?.value;
+        try verifyRestoreJob(job);
+        if (!std.mem.eql(u8, job.job_id, job_id)) return error.InvalidRestoreResponse;
         return resp;
     }
 
     pub fn cancelRestoreJob(self: *AntflyClient, job_id: []const u8) !openapi.ApiResponse(openapi.types.RestoreJob) {
-        var resp = try self.inner.cancelRestoreJob(job_id);
+        if (!validRestoreJobId(job_id)) return error.InvalidRestoreJobId;
+        var resp = try checkedRestoreJob(job_id, try self.inner.cancelRestoreJob(job_id));
         if (resp.status_code >= 300) {
             defer resp.deinit();
             return self.apiErrorFromResponse(&resp);
@@ -1097,6 +1266,205 @@ fn base64Encode(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
 test "AntflyClient compiles" {
     _ = AntflyClient;
     _ = ApiError;
+}
+
+test "backup and restore client compares admission against the public destination" {
+    const alloc = std.testing.allocator;
+    var http = httpx.Client.initWithConfig(alloc, std.testing.io, .{});
+    defer http.deinit();
+    var client = try AntflyClient.init(alloc, &http, "http://127.0.0.1:8080");
+    defer client.deinit();
+
+    try client.verifyRestoreTarget("sales.docs", null);
+    try client.verifyRestoreTarget("sales.docs", "sales.docs");
+    try std.testing.expectError(error.InvalidRestoreResponse, client.verifyRestoreTarget("sales.docs", "docs"));
+    client.catalog_scope = .{};
+    try client.verifyRestoreTarget("docs", "docs");
+    try std.testing.expectError(error.InvalidRestoreResponse, client.verifyRestoreTarget("docs", "default.public.docs"));
+    client.catalog_scope = .{ .database = "sales" };
+    try client.verifyRestoreTarget("q1.docs", "sales.public.q1.docs");
+    try std.testing.expectError(error.InvalidRestoreResponse, client.verifyRestoreTarget("q1.docs", "q1.docs"));
+    try std.testing.expectError(error.InvalidRestoreResponse, client.verifyRestoreTarget("q1.docs", "other.public.q1.docs"));
+    client.catalog_scope = .{ .namespace = "internal" };
+    try client.verifyRestoreTarget("docs", "default.internal.docs");
+    try std.testing.expectError(error.InvalidRestoreResponse, client.verifyRestoreTarget("docs", "default.internal.other"));
+}
+
+fn restoreJobForTest() openapi.types.RestoreJob {
+    return .{
+        .job_id = "9007199254740993",
+        .idempotency_key = "retained",
+        .attempt_id = 1,
+        .scope = "cluster",
+        .backup_id = "daily",
+        .phase = "running",
+        .cancel_requested = false,
+        .durability_pending_table_count = 0,
+        .published_table_count = 0,
+        .completed_table_count = 0,
+        .created_at_ms = 100,
+        .updated_at_ms = 100,
+    };
+}
+
+fn restoreResponseForTest(status: u16, job: openapi.types.RestoreJob) !openapi.ApiResponse(openapi.types.RestoreJob) {
+    const alloc = std.testing.allocator;
+    const bytes = try std.json.Stringify.valueAlloc(alloc, job, .{});
+    defer alloc.free(bytes);
+    return .{
+        .allocator = alloc,
+        .status_code = status,
+        .data = try std.json.parseFromSlice(openapi.types.RestoreJob, alloc, bytes, .{ .allocate = .alloc_always }),
+    };
+}
+
+test "backup and restore client requires opaque resumable job IDs" {
+    var job = restoreJobForTest();
+    for ([_][]const u8{ "1", "9007199254740993", "9223372036854775807", "9999999999999999999" }) |id| {
+        try std.testing.expect(AntflyClient.validRestoreJobId(id));
+        job.job_id = id;
+        try AntflyClient.verifyRestoreAdmission(job, "daily", "cluster", "retained");
+        var status = try AntflyClient.checkedRestoreJob(id, try restoreResponseForTest(200, job));
+        defer status.deinit();
+        try std.testing.expectEqualStrings(id, status.data.?.value.job_id);
+    }
+    for ([_][]const u8{ "", "0", "01", "-1", "+1", "1 ", "1\n", "1/2", "1e4", "18446744073709551615" }) |id| {
+        try std.testing.expect(!AntflyClient.validRestoreJobId(id));
+        job.job_id = id;
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreAdmission(job, "daily", "cluster", "retained"));
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(id, try restoreResponseForTest(200, job)));
+    }
+}
+
+test "backup and restore client requires durable pinned publication" {
+    const verify = AntflyClient.verifyRestoreJob;
+    const pin: [64]u8 = @splat('a');
+    const policy: [32]u8 = @splat('b');
+    const table: openapi.types.RestoreJob = .{
+        .job_id = "1",
+        .attempt_id = 1,
+        .scope = "table",
+        .table_name = "docs",
+        .backup_id = "daily",
+        .phase = "succeeded",
+        .cancel_requested = false,
+        .durability_pending_table_count = 0,
+        .published_table_count = 1,
+        .completed_table_count = 1,
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+    };
+    var portable = table;
+    portable.table_manifest_sha256 = &pin;
+    var native = table;
+    native.native_manifest_sha256 = &pin;
+    native.destination_primary_key_policy_id = &policy;
+    for ([_]openapi.types.RestoreJob{ portable, native }) |job| {
+        try verify(job);
+        inline for (.{ "attempt_id", "published_table_count", "completed_table_count" }) |field| {
+            var incomplete = job;
+            @field(incomplete, field) = 0;
+            try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreAdmission(incomplete, "daily", "table", null));
+            try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(job.job_id, try restoreResponseForTest(200, incomplete)));
+            try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreProgress(job, incomplete));
+            try std.testing.expectError(error.InvalidRestoreResponse, verify(incomplete));
+        }
+        var cancelled = job;
+        cancelled.cancel_requested = true;
+        try std.testing.expectError(error.InvalidRestoreResponse, verify(cancelled));
+        cancelled.phase = "cancelled";
+        try verify(cancelled);
+        var other = job;
+        other.total_table_count = 2;
+        try std.testing.expectError(error.InvalidRestoreResponse, verify(other));
+    }
+
+    var historical = table;
+    historical.completed_table_count = 0;
+    historical.published_table_count = 0;
+    try verify(historical);
+    var cluster = table;
+    cluster.scope = "cluster";
+    cluster.table_name = null;
+    cluster.total_table_count = 3;
+    cluster.completed_table_count = 2;
+    cluster.published_table_count = 2;
+    try verify(cluster);
+    cluster.durability_pending_table_count = 1;
+    try std.testing.expectError(error.InvalidRestoreResponse, verify(cluster));
+    cluster.durability_pending_table_count = 0;
+    for ([_][]const u8{ "{\"status\":\"partial\"}", "{\"failed_table_count\":1}", "{\"durability_pending_table_count\":1}" }) |raw| {
+        var result = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+        defer result.deinit();
+        cluster.result = result.value;
+        try std.testing.expectError(error.InvalidRestoreResponse, verify(cluster));
+    }
+    var pending = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"restore\":\"committed\",\"durability\":\"pending\"}", .{});
+    defer pending.deinit();
+    native.result = pending.value;
+    try std.testing.expectError(error.InvalidRestoreResponse, verify(native));
+}
+
+test "backup and restore client validates admission and detached status phases" {
+    var job = restoreJobForTest();
+    for ([_][]const u8{ "queued", "running", "succeeded", "failed", "cancelled" }) |phase| {
+        job.phase = phase;
+        try AntflyClient.verifyRestoreAdmission(job, "daily", "cluster", "retained");
+        var status = try AntflyClient.checkedRestoreJob(job.job_id, try restoreResponseForTest(200, job));
+        defer status.deinit();
+        try std.testing.expectEqualStrings(phase, status.data.?.value.phase);
+    }
+    for ([_][]const u8{ "", "rejected", "canceled", "SUCCEEDED" }) |phase| {
+        job.phase = phase;
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreAdmission(job, "daily", "cluster", "retained"));
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(job.job_id, try restoreResponseForTest(200, job)));
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreProgress(restoreJobForTest(), job));
+    }
+}
+
+test "backup and restore client rejects malformed success while preserving HTTP failures" {
+    const alloc = std.testing.allocator;
+    var job = restoreJobForTest();
+    try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob("42", try restoreResponseForTest(200, job)));
+    try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(job.job_id, try restoreResponseForTest(202, job)));
+    for ([_]u16{ 200, 204 }) |code| {
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(job.job_id, .{ .allocator = alloc, .status_code = code }));
+    }
+    job.scope = "unknown";
+    try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(job.job_id, try restoreResponseForTest(200, job)));
+    for ([_]u16{ 403, 404, 503 }) |code| {
+        var response = try AntflyClient.checkedRestoreJob(job.job_id, .{ .allocator = alloc, .status_code = code, .err_body = try alloc.dupe(u8, "detail") });
+        defer response.deinit();
+        try std.testing.expectEqual(code, response.status_code);
+        try std.testing.expectEqualStrings("detail", response.err_body.?);
+    }
+}
+
+test "backup and restore client pins the exact staged manifest on every poll" {
+    var initial = restoreJobForTest();
+    initial.scope = "table";
+    initial.table_name = "docs";
+    initial.table_manifest_sha256 = &@as([64]u8, @splat('a'));
+    var observed = initial;
+    observed.attempt_id += 1;
+    try AntflyClient.verifyRestoreProgress(initial, observed);
+    for ([_]?[]const u8{ null, "", &@as([64]u8, @splat('b')), &@as([64]u8, @splat('A')) }) |changed| {
+        observed.table_manifest_sha256 = changed;
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreProgress(initial, observed));
+    }
+}
+
+test "backup and restore client distinguishes worker handoff from a reused admission key" {
+    const accepted = restoreJobForTest();
+    var completed = accepted;
+    completed.attempt_id += 1;
+    completed.updated_at_ms = 200;
+    completed.phase = "succeeded";
+    try AntflyClient.verifyRestoreProgress(accepted, completed);
+    for ([_]i64{ 90, 110 }) |created| {
+        completed.created_at_ms = created;
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreProgress(accepted, completed));
+    }
 }
 
 test "normalizeBaseUrl accepts local and CloudAF URLs" {

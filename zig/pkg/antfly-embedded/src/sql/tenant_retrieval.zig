@@ -17,6 +17,8 @@
 //! No index, edge, label or document survives a request. There is no
 //! catch-up window for deleted evidence or an audience change.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const coverage = @import("exact_search.zig").coverage;
 const A = std.mem.Allocator;
 const Json = std.json.Value;
@@ -290,9 +292,9 @@ pub fn runPaged(a: A, req: Request, tenant: String, audience: String, withdrawn:
         }
         const entity = entry.value_ptr.*;
         if (row[4].string.len > 4096 or row[5].string.len > 32768 or row[6].string.len > 32768) return error.SqlProgramLimitExceeded;
-        const vector: []const f64 = if (vectors != null) &.{} else std.json.parseFromSliceLeaky([]const f64, a, row[5].string, .{}) catch return error.InvalidSqlParameters;
+        const vector: []const f64 = if (vectors != null) &.{} else record_reader.parseFromSliceLeaky([]const f64, a, row[5].string, .{}) catch return error.InvalidSqlParameters;
         if (vectors == null and vector.len != req.vector.len) return error.InvalidSqlParameters;
-        const neighbors = std.json.parseFromSliceLeaky([]const String, a, row[6].string, .{}) catch return error.InvalidSqlParameters;
+        const neighbors = record_reader.parseFromSliceLeaky([]const String, a, row[6].string, .{}) catch return error.InvalidSqlParameters;
         edge_count += neighbors.len;
         if (neighbors.len > 128 or edge_count > @as(usize, if (matches != null) 262144 else 32768)) return error.SqlProgramLimitExceeded;
         for (neighbors) |target| try validKey(target);
@@ -407,10 +409,10 @@ pub fn runPaged(a: A, req: Request, tenant: String, audience: String, withdrawn:
     }
     for (hits) |*hit| {
         const ids = nodes[names.get(hit.entity_id).?].evidence.items;
-        std.mem.sort(String, ids, {}, less);
+        stable_sort.sort(String, ids, {}, less);
         hit.evidence = ids;
     }
-    std.mem.sort(Hit, hits, {}, Hit.before);
+    stable_sort.sort(Hit, hits, {}, Hit.before);
     return .{ .hits = hits, .eligible = eligible, .candidates = potential orelse candidates, .exact = exact };
 }
 

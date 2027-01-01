@@ -16,6 +16,7 @@
 //! Bounded read-only grant observations across private compiled boundaries.
 //! Request binding is mandatory; an observation is not a command receipt.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const control = @import("history_consumer.zig");
 pub const max_bytes = 4096;
 pub const Request = struct {
@@ -82,14 +83,14 @@ pub const Reply = struct {
 };
 pub fn decodeRequest(a: std.mem.Allocator, raw: []const u8) !Request {
     if (raw.len > max_bytes) return error.InvalidHistoryAdmission;
-    var parsed = std.json.parseFromSlice(Request, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
+    var parsed = record_reader.parseFromSlice(Request, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
 }
 pub fn decodeReply(a: std.mem.Allocator, raw: []const u8, request: Request) !Reply {
     if (raw.len > max_bytes) return error.HistoryCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(request);
     return parsed.value;

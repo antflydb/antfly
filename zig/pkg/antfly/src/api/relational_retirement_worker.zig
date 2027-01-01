@@ -17,6 +17,8 @@
 //! fencing, outgoing-reference drain, unique-claim drain, and publication.
 //! Each row page and its checkpoint share the ordinary durable 2PC decision.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const metadata = @import("../metadata/relational_retirement.zig");
 const records = @import("antfly_local_sources").common_topology_records;
 const native = @import("antfly_local_sources").storage_db_relational_integrity_retirement_contract;
@@ -92,7 +94,7 @@ fn readStatus(alloc: Allocator, reader: reads.TableReadSource, table: []const u8
     const request_json = if (include_catalog) "{\"kind\":\"retirement\",\"mode\":\"status\"}" else "{\"kind\":\"retirement\",\"mode\":\"status\",\"include_catalog\":false}";
     var response = (try reader.lookup(alloc, table, start, .{ .relational_integrity_jobs_json = request_json, .execution_deadline_ns = control.deadline_ns, .execution_io = control.deadline_io, .cancellation = control.cancellation }, .read_index)) orelse return error.IntegrityCatalogUnavailable;
     defer response.deinit(alloc);
-    return std.json.parseFromSlice(Status, alloc, response.json, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSlice(Status, alloc, response.json, .{ .allocate = .alloc_always });
 }
 
 // Only admission may refresh this read. Background progress checks have
@@ -232,7 +234,7 @@ fn beginInternal(alloc: Allocator, reader: reads.TableReadSource, tables: []cons
         if (range.restore_backup_id.len != 0) return error.TableTransitionActive;
         try owners.append(owned, .{ .group_id = range.group_id, .range_id = range.range_id, .start = range.start_key, .end = range.end_key orelse "" });
     };
-    std.mem.sort(metadata.Job.Owner, owners.items, {}, struct {
+    stable_sort.sort(metadata.Job.Owner, owners.items, {}, struct {
         fn less(_: void, a: metadata.Job.Owner, b: metadata.Job.Owner) bool {
             return std.mem.order(u8, a.start, b.start) == .lt;
         }
@@ -348,7 +350,7 @@ fn drainPage(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Tab
             .cancellation = control.cancellation,
         }, .read_index)) orelse return error.ConstraintRetirementChanged;
         defer response.deinit(owned);
-        var page = try std.json.parseFromSlice(struct { rows: []const planner.BackfillRow, command: native.Command, phase: native.Phase }, owned, response.json, .{ .allocate = .alloc_always });
+        var page = try record_reader.parseFromSlice(struct { rows: []const planner.BackfillRow, command: native.Command, phase: native.Phase }, owned, response.json, .{ .allocate = .alloc_always });
         defer page.deinit();
         if (!std.mem.eql(u8, page.value.command.expected orelse return error.ConstraintRetirementChanged, expected) or
             !std.mem.eql(u8, page.value.command.routing_key, owner_start)) return error.ConstraintRetirementChanged;

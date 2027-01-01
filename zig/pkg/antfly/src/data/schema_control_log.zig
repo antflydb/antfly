@@ -18,6 +18,7 @@
 //! JSON on every validation page. Neither decoding nor a root generation is
 //! metadata permission. The actual applying entry supplies group/term/index.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
 const A = std.mem.Allocator;
 pub const protocol_version = @import("../common/data_raft_protocol.zig").batch_schema_owner_control_protocol_version;
@@ -92,7 +93,7 @@ pub fn decode(a: A, bytes: []const u8) !Decoded {
     if (header_len == 0 or header_len > max_header_bytes or command_len > contract.Command.max_raft_wire_bytes or
         header_len + command_len != bytes.len - 48) return error.InvalidReplicatedBatch;
     const metadata = bytes[16..][0..header_len];
-    var parsed = std.json.parseFromSlice(Header, a, metadata, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err|
+    var parsed = record_reader.parseFromSlice(Header, a, metadata, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidReplicatedBatch;
     errdefer parsed.deinit();
     try validateHeader(parsed.value);

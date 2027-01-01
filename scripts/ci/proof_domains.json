@@ -69,6 +69,10 @@
     "selection": "antfly/managed-table/rotation-selection/v2/mldsa87/v1",
     "source_apply": "antfly/source-apply/mldsa87/v1",
     "source_physical_ack": "antfly/source-physical-ack/mldsa87/v1",
+    "statement_ack": "antfly/statement/ack/mldsa87/v1",
+    "statement_copy": "antfly/statement/copy/mldsa87/v1",
+    "statement_freeze": "antfly/statement/freeze/mldsa87/v1",
+    "statement_owner": "antfly/statement/owner/mldsa87/v1",
     "store_root_enrollment": "antfly/store-root-enrollment/v2/ml-dsa-87"
   },
   "root_acceptance": {

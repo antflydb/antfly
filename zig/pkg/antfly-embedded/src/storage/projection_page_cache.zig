@@ -74,7 +74,7 @@ pub const Cache = struct {
     reclaimer: u64 = 0,
     // Only the manager's serialized idle pass advances this hand.
     idle_hand: usize = 0,
-    entries: [slot_count]Entry = @splat(.{}),
+    entries: [slot_count]Entry,
     extra: []Entry = &.{},
     test_mapping_slots: if (testing) ?usize else void = if (testing) null else {},
 
@@ -117,7 +117,12 @@ pub const Cache = struct {
         errdefer reservation.release();
         const self = try std.heap.page_allocator.create(Cache);
         errdefer std.heap.page_allocator.destroy(self);
-        self.* = .{ .manager = manager, .metadata = reservation };
+        self.* = .{ .manager = manager, .metadata = reservation, .entries = undefined };
+        // Copy a small block of typed defaults. Filling individual entries
+        // is slower in Debug, and a full directory literal costs 320 KiB.
+        const block_len = 64;
+        const blocks: *[@divExact(slot_count, block_len)][block_len]Entry = @ptrCast(&self.entries);
+        @memset(blocks, @splat(.{}));
         // File pages retain their original placement. Extra mapping slots
         // remain optional and are fully charged, including their directory.
         const extra_count: usize = if (manager.dense_snapshot_ordinal_windows and manager.dense_snapshot_ordinal_ranges)

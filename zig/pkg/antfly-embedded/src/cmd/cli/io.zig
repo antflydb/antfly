@@ -83,6 +83,29 @@ pub fn reportFailure(err: anyerror) bool {
     return true;
 }
 
+// These IDs identify writes whose outcomes the server cannot confirm. Only
+// copy the fields from their specific error contracts. Other endpoints can
+// return free-form text or URLs under the same names.
+fn copyBackupRecoveryIds(a: std.mem.Allocator, status: u16, fields: std.json.ObjectMap, safe: *std.json.ObjectMap) !void {
+    if (status == 503) {
+        const outcome = fields.get("admission_outcome") orelse return;
+        if (outcome != .string or !std.mem.eql(u8, outcome.string, "unknown")) return;
+        const id = fields.get("job_id") orelse return;
+        if (id != .string or !antfly_client.AntflyClient.validRestoreJobId(id.string)) return;
+        try safe.put(a, "admission_outcome", outcome);
+        try safe.put(a, "job_id", id);
+    } else if (status == 409) {
+        const code = fields.get("code") orelse return;
+        if (code != .string or !std.mem.eql(u8, code.string, "backup_outcome_ambiguous")) return;
+        for ([_][]const u8{ "backup_id", "artifact_backup_id" }) |name| {
+            const id = fields.get(name) orelse continue;
+            if (id != .string) continue;
+            @import("../../api/backups.zig").validateBackupId(id.string) catch continue;
+            try safe.put(a, name, id);
+        }
+    }
+}
+
 pub fn httpDiagnostic(status: u16, body: ?[]const u8) void {
     if (!policy.enabled) return;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -127,6 +150,7 @@ pub fn httpDiagnostic(status: u16, body: ?[]const u8) void {
             }) |key| if (value.object.get(key)) |field| {
                 safe.put(a, key, field) catch {};
             };
+            copyBackupRecoveryIds(a, status, value.object, &safe) catch {};
         }
     }
     emitError("HttpFailure", .http, status, .{ .object = safe });

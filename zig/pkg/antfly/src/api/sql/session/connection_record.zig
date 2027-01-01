@@ -17,6 +17,7 @@
 //! transaction ID: DISCARD ALL owns a connection's idle resources, while an
 //! in-flight or uncertain transaction keeps the connection fenced.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const settings = @import("antfly_local_sources").sql_setting_catalog;
 
 pub const prefix = "\x00sql-connection-v1/";
@@ -106,7 +107,7 @@ pub fn loadTxn(txn: anytype, alloc: std.mem.Allocator, id: []const u8) !std.json
         else => return err,
     };
     if (raw.len > max_record_bytes) return error.InvalidSqlConnection;
-    var parsed = std.json.parseFromSlice(Record, alloc, raw, .{ .allocate = .alloc_always }) catch return error.InvalidSqlConnection;
+    var parsed = record_reader.parseFromSlice(Record, alloc, raw, .{ .allocate = .alloc_always }) catch return error.InvalidSqlConnection;
     errdefer parsed.deinit();
     try parsed.value.validate();
     if (!std.mem.eql(u8, &parsed.value.id, id)) return error.InvalidSqlConnection;

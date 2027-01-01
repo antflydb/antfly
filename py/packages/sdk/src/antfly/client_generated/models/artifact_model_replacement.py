@@ -20,11 +20,11 @@ class ArtifactModelReplacement:
     """
     Attributes:
         provider (str): Existing provider for this role.
-        model (str): Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+        model (str): Provider model ID. An Antfly registry model accepts an optional inline @ pin.
         role (ArtifactModelReplacementRole | Unset): Select an existing artifact invocation. Query-time rerankers use
             named configuration and have no stored work. Default: ArtifactModelReplacementRole.READER.
-        revision (str | Unset): Registry revision, omitted for a model ID that already includes its version. Hosted
-            visual descriptions require an explicit revision.
+        revision (str | Unset): Optional registry or hosted caption deployment revision. Omit when the ID includes a
+            version.
         reprocess (ModelReprocessOptions | Unset):
     """
 

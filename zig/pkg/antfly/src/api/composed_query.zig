@@ -16,6 +16,7 @@
 //! Paged composition over immutable leaf cuts. Visibility resolves before
 //! ranking, and continuation stores only per-source positions, never an archive.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -176,7 +177,7 @@ fn executeBudget(a: A, body: []const u8, executor: Executor, budget: *local.sql_
     var orders: std.ArrayList(Order) = .empty;
     if (root.object.get("order_by")) |value| {
         const encoded = try std.json.Stringify.valueAlloc(scratch, value, .{});
-        const parsed = try std.json.parseFromSliceLeaky([]Order, scratch, encoded, .{});
+        const parsed = try record_reader.parseFromSliceLeaky([]Order, scratch, encoded, .{});
         if (parsed.len == 0 or parsed.len > 8) return error.InvalidQueryRequest;
         try orders.appendSlice(scratch, parsed);
     } else try orders.append(scratch, .{ .field = "_score", .desc = true });
@@ -234,7 +235,7 @@ const Continuation = struct { version: u16, fingerprint: []const u8, sources: []
 fn clone(a: A, value: anytype, comptime T: type) !T {
     const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(bytes);
-    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
 }
 /// Canonicalize object keys recursively; JSON spelling/order must not change a
 /// cursor's query identity. Array order remains semantically significant.
@@ -516,7 +517,7 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
     if (cursor) |value| {
         if (offset != 0 or count or value != .string) return error.InvalidQueryRequest;
         const bytes = if (executor.load_cursor) |load| try load(executor.ptr, scratch, value.string) else value.string;
-        restored = std.json.parseFromSliceLeaky(Continuation, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidQueryRequest;
+        restored = record_reader.parseFromSliceLeaky(Continuation, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidQueryRequest;
         if (restored.?.version != 3) return error.InvalidQueryRequest;
         // The cursor pins the saved-source incarnation and query expression.
         // Retrying it against a replacement source cannot restore that cut.

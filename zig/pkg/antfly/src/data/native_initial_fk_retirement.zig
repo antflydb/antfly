@@ -17,6 +17,7 @@
 //! cancellation. This journal makes the image discoverable across a crash
 //! before the first provision receipt, including an interrupted first open.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const publication = @import("../metadata/fk_generation_publication.zig");
@@ -211,7 +212,7 @@ fn read(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) !?M
         else => return err,
     };
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(Marker, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Marker, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     var canonical: [21]u8 = undefined;
@@ -238,7 +239,7 @@ fn readProvision(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, marker: Mark
         else => return err,
     };
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(BindingProof, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(BindingProof, a, bytes, .{});
     defer parsed.deinit();
     const proof = &parsed.value;
     // The runtime pins the signer to both SQL and FK enrollment. Never

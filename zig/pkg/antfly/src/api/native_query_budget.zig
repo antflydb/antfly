@@ -19,6 +19,7 @@
 //! consumes a slot. Changes are conservative: partially shared cuts may charge
 //! the same extent twice. Reader authority is never revoked to make room.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objectstore = @import("objectstore");
 const local = @import("antfly_local_sources");
 const A = std.mem.Allocator;
@@ -65,7 +66,7 @@ pub const Store = struct {
         };
     }
     fn parse(a: A, saved: ?objectstore.GetResult) !Ledger {
-        const ledger = if (saved) |value| try std.json.parseFromSliceLeaky(Ledger, a, value.body, .{ .allocate = .alloc_always }) else Ledger{};
+        const ledger = if (saved) |value| try record_reader.parseFromSliceLeaky(Ledger, a, value.body, .{ .allocate = .alloc_always }) else Ledger{};
         if (ledger.version != 1 or ledger.entries.len > 4096 or ledger.positions.len > 4096) return error.CatalogGenerationChanged;
         return ledger;
     }

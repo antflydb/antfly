@@ -49,6 +49,8 @@ fn Box(comptime T: type) type {
     };
 }
 
+const SnapshotRetention = @import("snapshot_retention.zig");
+
 fn ParentBox(comptime T: type) type {
     return struct {
         allocator: Allocator,
@@ -58,6 +60,9 @@ fn ParentBox(comptime T: type) type {
         owner_closed: bool = false,
         finalizing: bool = false,
         parent_release: ?ParentRelease = null,
+        // Only the immutable root can own a dependency. Its original
+        // destructor already waits for all cursors and transitive forks.
+        retention: SnapshotRetention = .{},
 
         fn retainChild(self: *@This()) !void {
             platform.sync.lockYielding(&self.mutex);
@@ -121,8 +126,12 @@ fn ParentBox(comptime T: type) type {
         fn finalizeAbort(self: *@This()) void {
             const allocator = self.allocator;
             const parent_release = self.parent_release;
+            // The metadata allocator may belong to the storage owner.
+            // Release the owner only after destroying its last allocation.
+            var retention = self.retention;
             self.handle.abort();
             allocator.destroy(self);
+            retention.deinit();
             if (parent_release) |parent| parent.release(parent.ptr);
         }
     };
@@ -644,6 +653,7 @@ pub const ReadTxn = struct {
         get: *const fn (*anyopaque, []const u8) anyerror![]const u8,
         get_many_sorted: ?*const fn (*anyopaque, []const []const u8, []?[]const u8) anyerror!void = null,
         open_cursor: *const fn (Allocator, *anyopaque) anyerror!Cursor,
+        bind_snapshot: ?*const fn (*anyopaque, SnapshotRetention) anyerror!void = null,
         fork_read: ?*const fn (Allocator, *anyopaque) anyerror!ReadTxn = null,
         open_read_scope: ?*const fn (Allocator, *anyopaque) anyerror!ReadScope = null,
         snapshot_prefix_cache_key: ?*const fn (*anyopaque, []const u8, []u8) ?[]const u8 = null,
@@ -651,6 +661,16 @@ pub const ReadTxn = struct {
         count_prefix: ?*const fn (*anyopaque, []const u8) anyerror!u64 = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    /// Consume one dependency before publishing an independent read.
+    /// Forks inherit it from the root and cannot install another one.
+    pub fn bindSnapshot(self: *ReadTxn, dependency: SnapshotRetention) !void {
+        var owned = dependency;
+        if (owned.readers == null) return;
+        errdefer owned.deinit();
+        const bind = self.vtable.bind_snapshot orelse return error.ReadSnapshotForkUnsupported;
+        try BoundaryAbi.call("bind_snapshot", self.boundary_dispatch, bind, .{ self.ptr, owned });
+    }
 
     /// A process-local key for exactly this pinned data and namespace.
     /// Equal keys permit reusing decoded inline values across read handles.
@@ -902,12 +922,63 @@ pub const NamespaceReadTxn = struct {
     }
 };
 
+/// Generic read/modify/write operations acquire both gates in fixed
+/// order. The projection gate is first so a queued generic writer cannot
+/// block ordered metadata while a background projection is computing.
+const WriterLease = struct {
+    projection: ?*std.atomic.Mutex = null,
+    primary: ?*std.atomic.Mutex = null,
+    start: u64 = 0,
+    caller: usize = 0,
+
+    const trace = @import("db/write_stall_trace.zig");
+
+    fn acquire(store: *const Store, options: backend_types.BatchOptions, caller: usize) !WriterLease {
+        const gate = store.write_gate orelse return .{};
+        const separate = store.projection_gate != null and store.write_serialization == .gate and
+            store.write_serialization.gate == gate;
+        var held = WriterLease{
+            .projection = if (separate and options.write_domain != .primary) store.projection_gate else null,
+            .primary = if (separate and options.write_domain == .projection) null else gate,
+        };
+        if (held.projection) |mutex| try lock(store, mutex, options.try_write_gate);
+        errdefer if (held.projection) |mutex| mutex.unlock();
+        if (held.primary) |mutex| try lock(store, mutex, options.try_write_gate);
+        if (trace.enabled()) {
+            held.start = platform.time.monotonicNs();
+            held.caller = caller;
+        }
+        return held;
+    }
+
+    fn lock(store: *const Store, mutex: *std.atomic.Mutex, nonblocking: bool) !void {
+        if (!nonblocking) return store.lockWriteGate(mutex);
+        if (!mutex.tryLock()) {
+            trace.deferred("serialized_write_gate", @intFromPtr(mutex), 0);
+            return error.WriterLocked;
+        }
+    }
+
+    fn release(self: WriterLease, gate: ?*std.atomic.Mutex, comptime action: []const u8) void {
+        const mutex = gate orelse self.projection orelse return;
+        const end = if (self.start != 0) platform.time.monotonicNs() else 0;
+        if (gate) |primary| primary.unlock();
+        if (self.projection) |projection| projection.unlock();
+        if (end -| self.start >= 100 * std.time.ns_per_ms) {
+            std.log.info("antfly_stall_gate lock={d} action={s} caller=0x{x} start_ns={d} end_ns={d}", .{
+                @intFromPtr(mutex), action, self.caller, self.start, end,
+            });
+        }
+    }
+};
+
 pub const WriteTxn = struct {
     allocator: Allocator,
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
     write_gate: ?*std.atomic.Mutex = null,
+    writer_lease: WriterLease = .{},
 
     pub const VTable = struct {
         abort: *const fn (Allocator, *anyopaque) void,
@@ -958,13 +1029,13 @@ pub const WriteTxn = struct {
     pub fn abort(self: *WriteTxn) void {
         const gate = self.write_gate;
         self.vtable.abort(self.allocator, self.ptr);
-        if (gate) |mutex| mutex.unlock();
+        self.writer_lease.release(gate, "txn_abort");
         self.* = undefined;
     }
 
     pub fn commit(self: *WriteTxn) !void {
         try BoundaryAbi.call("commit", self.boundary_dispatch, self.vtable.commit, .{ self.allocator, self.ptr });
-        if (self.write_gate) |mutex| mutex.unlock();
+        self.writer_lease.release(self.write_gate, "txn_commit");
         self.* = undefined;
     }
 
@@ -1186,6 +1257,7 @@ pub const Batch = struct {
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
     write_gate: ?*std.atomic.Mutex = null,
+    writer_lease: WriterLease = .{},
 
     pub const VTable = struct {
         abort: *const fn (Allocator, *anyopaque) void,
@@ -1254,7 +1326,7 @@ pub const Batch = struct {
     pub fn abort(self: *Batch) void {
         const gate = self.write_gate;
         self.vtable.abort(self.allocator, self.ptr);
-        if (gate) |mutex| mutex.unlock();
+        self.writer_lease.release(gate, "batch_abort");
         self.* = undefined;
     }
 
@@ -1277,14 +1349,15 @@ pub const Batch = struct {
             // the pre-split contract that a failed `commit` leaves `self`
             // safely abortable, even though there is nothing left to abort.
             self.vtable = &consumed_vtable;
-            if (self.write_gate) |gate| gate.unlock();
+            self.writer_lease.release(self.write_gate, "batch_staged");
             self.write_gate = null;
+            self.writer_lease = .{};
             return ticket;
         }
         try BoundaryAbi.call("commit", self.boundary_dispatch, self.vtable.commit, .{ self.allocator, self.ptr });
         const gate = self.write_gate;
+        self.writer_lease.release(gate, "batch_commit");
         self.* = undefined;
-        if (gate) |mutex| mutex.unlock();
         return Ticket.alreadyDurable();
     }
 
@@ -1567,13 +1640,13 @@ pub const Store = struct {
     /// The backend owns this gate and must outlive all stores/transactions.
     /// Reads and computation outside a write transaction remain concurrent.
     write_gate: ?*std.atomic.Mutex = null,
+    projection_gate: ?*std.atomic.Mutex = null,
     write_serialization: WriteSerialization = .unsupported,
     /// Borrowed from the DB executor. A native sleep on its only thread
     /// would prevent the current writer from running to commit or abort.
     write_gate_io: ?std.Io = null,
 
-    fn lockWriteGate(self: *Store) void {
-        const gate = self.write_gate orelse return;
+    fn lockWriteGate(self: *const Store, gate: *std.atomic.Mutex) void {
         if (gate.tryLock()) return;
         const io = self.write_gate_io orelse return platform.sync.lockYielding(gate);
         const protection = io.swapCancelProtection(.blocked);
@@ -1584,6 +1657,14 @@ pub const Store = struct {
 
     pub fn writeSerialization(self: *const Store) WriteSerialization {
         return if (self.write_gate != null) .intrinsic else self.write_serialization;
+    }
+
+    /// Scheduling hint for optional observations only. Writers can enter
+    /// immediately after this sample. It grants no read or write authority.
+    pub fn writeLeaseHeld(self: *const Store) bool {
+        if (self.write_gate) |gate| if (@atomicLoad(std.atomic.Mutex, gate, .monotonic) != .unlocked) return true;
+        if (self.projection_gate) |gate| if (@atomicLoad(std.atomic.Mutex, gate, .monotonic) != .unlocked) return true;
+        return false;
     }
 
     pub const ReplayCallback = *const fn (*anyopaque, u64, []const u8) anyerror!void;
@@ -1720,41 +1801,46 @@ pub const Store = struct {
     }
 
     pub fn beginWrite(self: *Store) !WriteTxn {
-        self.lockWriteGate();
-        return self.openWriteWithGate();
+        const held = try WriterLease.acquire(self, .{}, @returnAddress());
+        return self.openWriteWithLease(held);
     }
 
-    /// Skip this attempt if another transaction holds the serialization gate.
+    /// Skip this attempt if another transaction holds a required gate.
     /// The underlying backend open can still perform I/O.
     pub fn tryBeginWrite(self: *Store) !?WriteTxn {
-        if (self.write_gate) |mutex| if (!mutex.tryLock()) return null;
-        return try self.openWriteWithGate();
+        const held = WriterLease.acquire(self, .{ .try_write_gate = true }, @returnAddress()) catch |err| switch (err) {
+            error.WriterLocked => return null,
+        };
+        return try self.openWriteWithLease(held);
     }
 
-    fn openWriteWithGate(self: *Store) !WriteTxn {
-        errdefer if (self.write_gate) |mutex| mutex.unlock();
+    fn openWriteWithLease(self: *Store, held: WriterLease) !WriteTxn {
+        errdefer held.release(held.primary, "open_failed");
         var txn = try BoundaryAbi.call("begin_write", self.boundary_dispatch, self.vtable.begin_write, .{ self.allocator, self.ptr });
-        txn.write_gate = self.write_gate;
+        txn.write_gate = held.primary;
+        txn.writer_lease = held;
         return txn;
     }
 
     pub fn beginBatch(self: *Store) !Batch {
-        self.lockWriteGate();
-        errdefer if (self.write_gate) |mutex| mutex.unlock();
+        const held = try WriterLease.acquire(self, .{}, @returnAddress());
+        errdefer held.release(held.primary, "open_failed");
         var batch = try BoundaryAbi.call("begin_batch", self.boundary_dispatch, self.vtable.begin_batch, .{ self.allocator, self.ptr });
-        batch.write_gate = self.write_gate;
+        batch.write_gate = held.primary;
+        batch.writer_lease = held;
         return batch;
     }
 
     pub fn beginBatchWithOptions(self: *Store, options: backend_types.BatchOptions) !Batch {
-        if (self.vtable.begin_batch_with_options) |begin_batch_with_options| {
-            self.lockWriteGate();
-            errdefer if (self.write_gate) |mutex| mutex.unlock();
-            var batch = try BoundaryAbi.call("begin_batch_with_options", self.boundary_dispatch, begin_batch_with_options, .{ self.allocator, self.ptr, options });
-            batch.write_gate = self.write_gate;
-            return batch;
-        }
-        return try self.beginBatch();
+        const held = try WriterLease.acquire(self, options, @returnAddress());
+        errdefer held.release(held.primary, "open_failed");
+        var batch = if (self.vtable.begin_batch_with_options) |begin|
+            try BoundaryAbi.call("begin_batch_with_options", self.boundary_dispatch, begin, .{ self.allocator, self.ptr, options })
+        else
+            try BoundaryAbi.call("begin_batch", self.boundary_dispatch, self.vtable.begin_batch, .{ self.allocator, self.ptr });
+        batch.write_gate = held.primary;
+        batch.writer_lease = held;
+        return batch;
     }
 
     pub fn sync(self: *Store, force: bool) !void {
@@ -1978,9 +2064,10 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
         fn close(_: Allocator, ptr: *anyopaque) void {
             const state = unbox(ptr);
             const box_allocator = state.allocator;
+            const parent_owner = state.parent;
             state.handle.close();
-            if (state.parent) |retained_parent| retained_parent.release(retained_parent.ptr);
             box_allocator.destroy(state);
+            if (parent_owner) |owner| owner.release(owner.ptr);
         }
 
         fn first(ptr: *anyopaque) anyerror!?Entry {
@@ -2132,6 +2219,13 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
             return try cursorFromWithParent(alloc, cursor, parentReleaseFor(parent));
         }
 
+        fn bindSnapshot(ptr: *anyopaque, retention: SnapshotRetention) anyerror!void {
+            const root = unbox(ptr);
+            if (root.parent_release != null or root.retention.readers != null or root.child_count != 0 or
+                root.owner_closed or root.finalizing) return error.InvalidArgument;
+            root.retention = retention;
+        }
+
         pub fn forkRead(alloc: Allocator, ptr: *anyopaque) anyerror!ReadTxn {
             const parent = unbox(ptr);
             try parent.retainChild();
@@ -2170,6 +2264,7 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
             .get = vt.get,
             .get_many_sorted = vt.getManySorted,
             .open_cursor = vt.openCursor,
+            .bind_snapshot = vt.bindSnapshot,
             .fork_read = if (@hasDecl(Handle, "forkBorrowedRead")) vt.forkRead else null,
             .open_read_scope = if (@hasDecl(Handle, "openReadScope")) vt.openReadScope else null,
         },
@@ -3899,7 +3994,7 @@ fn TestForeignDispatch(comptime Interface: type) type {
     };
 }
 
-test "erased read handles preserve missing-key errors through the owning dispatcher" {
+test "erased read handles preserve missing-key errors through the owning dispatcher for row heap reads" {
     const Mock = struct {
         fn abort(_: Allocator, _: *anyopaque) void {}
         fn get(_: *anyopaque, _: []const u8) anyerror![]const u8 {
@@ -3928,6 +4023,9 @@ test "erased read handles preserve missing-key errors through the owning dispatc
     try std.testing.expectError(error.NotFound, read.forkRead());
     try std.testing.expectError(error.NotFound, read.openReadScope(std.testing.allocator));
     try std.testing.expectEqual(@as(usize, 5), Foreign.calls);
+    const heap = @import("row_heap.zig").Reader.from(ReadTxn, &read);
+    try std.testing.expectError(error.NotFound, heap.get("missing"));
+    try std.testing.expectEqual(@as(usize, 6), Foreign.calls);
 
     const ProbeForeign = TestForeignDispatch(ProbeTxn);
     ProbeForeign.calls = 0;
@@ -3937,6 +4035,9 @@ test "erased read handles preserve missing-key errors through the owning dispatc
     try std.testing.expectError(error.NotFound, probe.getLeased("missing"));
     try std.testing.expect(!try probe.contains("missing"));
     try std.testing.expectEqual(@as(usize, 3), ProbeForeign.calls);
+    const probe_heap = @import("row_heap.zig").Reader.from(ProbeTxn, &probe);
+    try std.testing.expectError(error.NotFound, probe_heap.get("missing"));
+    try std.testing.expectEqual(@as(usize, 4), ProbeForeign.calls);
 }
 
 test "erased read scopes dispatch bounded reads and score operations by their exact method" {

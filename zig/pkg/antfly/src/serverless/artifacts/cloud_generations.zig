@@ -17,6 +17,8 @@
 //! generation, including edges between map pages. Updates rewrite only touched
 //! paths; query readers never install mutable bindings on shared store owners.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const objectstore = @import("objectstore");
 const api = @import("store.zig");
 const local = @import("antfly_local_sources");
@@ -431,7 +433,7 @@ pub const Reader = struct {
         }
         const bytes = try self.readBytes(a, ref, token);
         defer a.free(bytes);
-        const node = try std.json.parseFromSliceLeaky(Node, a, bytes, .{ .allocate = .alloc_always });
+        const node = try record_reader.parseFromSliceLeaky(Node, a, bytes, .{ .allocate = .alloc_always });
         try node.validate(depth);
         try self.validateDomain(node, ref);
         if (bytes.len > self.cacheLimit()) return node;
@@ -472,7 +474,7 @@ pub const Reader = struct {
             freeRef(ca, owned_ref);
             ca.free(owned);
         };
-        const decoded = std.json.parseFromSliceLeaky(Node, parsed.allocator(), owned, .{ .allocate = .alloc_if_needed }) catch return node;
+        const decoded = record_reader.parseFromSliceLeaky(Node, parsed.allocator(), owned, .{ .allocate = .alloc_if_needed }) catch return node;
         const cost = owned.len + parsed.queryCapacity() + @sizeOf(std.heap.ArenaAllocator) + @sizeOf(Cached) + owned_ref.artifact_id.len + owned_ref.checksum.len + owned_ref.generation.len;
         if (cost > self.cacheLimit()) return node;
         var index: usize = 0;
@@ -963,7 +965,7 @@ pub const Writer = struct {
             const records = try a.alloc(Record, entries.count());
             var it = entries.valueIterator();
             for (records) |*record| record.* = it.next().?.*;
-            std.mem.sort(Record, records, {}, struct {
+            stable_sort.sort(Record, records, {}, struct {
                 fn less(_: void, l: Record, r: Record) bool {
                     return std.mem.order(u8, l.id, r.id) == .lt;
                 }
@@ -1746,7 +1748,7 @@ pub fn collectOpeningPages(reader: *Reader, a: A, token: Token) ![]const local.m
         const entry = queue[position];
         if (entry.ref.byte_len > remaining) continue;
         const bytes = try reader.readBytes(sa, entry.ref, token);
-        const node = try std.json.parseFromSliceLeaky(Node, sa, bytes, .{ .allocate = .alloc_always });
+        const node = try record_reader.parseFromSliceLeaky(Node, sa, bytes, .{ .allocate = .alloc_always });
         try node.validate(entry.depth);
         try reader.validateDomain(node, entry.ref);
         const owned_ref = try cloneRef(a, entry.ref);

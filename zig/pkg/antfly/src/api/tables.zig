@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const metadata_api = @import("../metadata/api.zig");
@@ -1307,7 +1309,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
     defer parsed.deinit();
     // Keep typed expression operands exact without changing the numeric value
     // representation expected by storage settings and artifact index parsers.
-    var exact_schema = try std.json.parseFromSlice(struct { schema: ?std.json.Value = null, sql_persistence: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+    var exact_schema = try record_reader.parseFromSlice(struct { schema: ?std.json.Value = null, sql_persistence: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
     defer exact_schema.deinit();
 
     const root = switch (parsed.value) {
@@ -1322,7 +1324,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
     if (root.get("sql_persistence") != null) {
         if (!allow_private_index_fields) return error.InvalidCreateTableRequest;
         if (exact_schema.value.sql_persistence) |value| {
-            req.sql_persistence = std.json.parseFromValueLeaky(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCreateTableRequest;
+            req.sql_persistence = record_reader.parseFromValueLeaky(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCreateTableRequest;
             req.sql_persistence.?.validate() catch return error.InvalidCreateTableRequest;
         } else return error.InvalidCreateTableRequest;
     }
@@ -1559,12 +1561,12 @@ fn regenerateAlgebraicIndexValueAlloc(
         try derived.object.put(alloc, "materializations", try cloneJsonValueAlloc(alloc, recipes));
     }
 
-    var source_config = try std.json.parseFromValue(algebraic_mod.index.Config, alloc, source, .{
+    var source_config = try record_reader.parseFromValue(algebraic_mod.index.Config, alloc, source, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
     defer source_config.deinit();
-    var derived_config = try std.json.parseFromValue(algebraic_mod.index.Config, alloc, derived, .{
+    var derived_config = try record_reader.parseFromValue(algebraic_mod.index.Config, alloc, derived, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -1840,6 +1842,7 @@ pub fn validateBatchWritesAgainstTableSchema(
     try schema_mod.validateBatchWritesAgainstTableSchema(alloc, schema, writes);
 }
 
+pub const validatePrimaryWriteSchema = @import("antfly_local_sources").api_local_tables.validatePrimaryWriteSchema;
 pub const validateWritesAgainstTableSchema = @import("antfly_local_sources").api_local_tables.validateWritesAgainstTableSchema;
 
 pub const deriveRuntimeTableSchema = @import("antfly_local_sources").api_local_tables.deriveRuntimeTableSchema;
@@ -2290,6 +2293,136 @@ fn validateRuntimeDerivableSchemaJson(alloc: std.mem.Allocator, schema_json: []c
     defer runtime_schema_mod.freeSchema(alloc, runtime_schema);
 }
 
+fn needsHybridBackground(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !bool {
+    if (req.dense_queries.len == 0 or req.full_text_queries.len < 2 or req.aggregations_json.len == 0) return false;
+    const query = @import("antfly_local_sources").api_query;
+    const shapes = try query.parseAggregationRequestsJson(alloc, req.aggregations_json);
+    defer query.freeAggregationRequests(alloc, shapes);
+    const aggregation_contract = @import("antfly_local_sources").storage_db_aggregations_contract;
+    return aggregation_contract.supportsStatementDomain(shapes, true) and !aggregation_contract.supportsStatementRows(shapes);
+}
+
+/// The graph and the primary rows must share one statement. An incidental
+/// text index or a cross-request cut would change the reader contract.
+pub fn primaryReachablePage(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !bool {
+    return @import("antfly_local_sources").api_local_query_contract.primaryMembershipPage(req) and
+        try @import("distributed_reachable.zig").hasPredicate(alloc, req);
+}
+
+pub fn hasDocumentStatementOwner(table: *const metadata_table_manager.TableRecord) bool {
+    return table.statement_timeline != null and table.storage.engine == .local;
+}
+
+pub fn timelineDocumentStatement(table: *const metadata_table_manager.TableRecord, req: db_mod.types.SearchRequest) bool {
+    return liveDocumentStatement(hasDocumentStatementOwner(table), req);
+}
+
+/// A first ID page or count on an active timeline uses the primary reader.
+/// Explicit retained reads keep their original index and snapshot recipe.
+pub fn timelinePrimaryRows(table: *const metadata_table_manager.TableRecord, req: db_mod.types.SearchRequest) bool {
+    return timelineDocumentStatement(table, req) and primaryRowPopulation(req);
+}
+
+/// The catalog selects the owner before planning. A planner declining a live
+/// document request does not give permission to execute it as independent
+/// group reads. Retained carriers, Lake, graph traversal and hierarchy
+/// navigation already enter through their own owners.
+pub fn liveDocumentStatement(active: bool, req: db_mod.types.SearchRequest) bool {
+    return active and req.document_authority_mode == .none and req.read_mode != .snapshot and
+        req.remote_snapshot == null and req.native_query_cut == null and req.lake_read == null and
+        req.graph_queries.len == 0 and req.graph_retrievers.len == 0 and req.graph_metric_queries.len == 0 and
+        req.graph_metric_rerank == null and req.hierarchy_children == null;
+}
+
+pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
+    return liveDocumentStatement(active, req) and primaryRowPopulation(req);
+}
+
+pub fn graphRequestHasRetrievalLane(req: db_mod.types.SearchRequest) bool {
+    if (req.full_text != null or
+        req.filter_text != null or
+        req.dense != null or
+        req.sparse != null or
+        req.full_text_queries.len > 0 or
+        req.dense_queries.len > 0 or
+        req.sparse_queries.len > 0)
+        return true;
+    return switch (req.query) {
+        .match_all => false,
+        else => true,
+    };
+}
+
+/// The graph coordinator needs the source identity generation even when
+/// no hit list seeds the graph. This operation has no ranked text input.
+pub fn graphIdentityOnly(req: db_mod.types.SearchRequest) bool {
+    return req.graph_queries.len != 0 and !graphRequestHasRetrievalLane(req) and
+        req.graph_retrievers.len == 0 and req.graph_metric_queries.len == 0 and
+        req.graph_metric_rerank == null and req.aggregations_json.len == 0 and
+        req.relation_aggregations_json.len == 0 and req.doc_value_aggregations_json.len == 0 and
+        req.hierarchy_children == null and req.document_authority_mode == .none and
+        req.native_query_cut == null and req.remote_snapshot == null and req.lake_read == null and
+        req.read_mode != .snapshot;
+}
+
+// A traversal owns its graph callbacks and edge clock. Its explicit
+// match-all retrieval still reads primary rows, exactly like a document
+// query. A graph-only request instead takes an empty generation stamp
+// and must never grow an implicit document scan.
+pub fn graphPrimaryPage(active: bool, req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    if (!active or req.graph_queries.len == 0 or !graphRequestHasRetrievalLane(req)) return null;
+    var rows = req;
+    rows.clearGraphQueries();
+    if (!liveDocumentStatement(active, rows) or !@import("antfly_local_sources").api_local_query_contract.primaryMembershipPage(rows))
+        return null;
+    rows.graph_ttl_now_ns = 0;
+    rows.graph_query_diagnostic_sink = null;
+    rows.graph_table_read_authorizer = null;
+    return rows;
+}
+
+/// A reduction over an ID-ordered page does not introduce a text index.
+/// Choose the same population before binding defaults and computing stats.
+/// Only the coordinator strips reductions from the owner request.
+pub fn primaryRowPopulation(req: db_mod.types.SearchRequest) bool {
+    const contract = @import("antfly_local_sources").api_local_query_contract;
+    if (req.order_by.len == 0 or req.limit == 0 or req.count_only or
+        (req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0))
+        return contract.primaryStatementRows(req);
+    if (req.relationAggregationsNeedLists()) return false;
+    var rows = req;
+    rows.aggregations_json = "";
+    rows.clearRelationAggregations();
+    return contract.primaryStatementRows(rows);
+}
+
+// The implicit match-all list for a filtered member query includes every
+// opted-in producer. Counts and pages must select the same list before
+// collecting producer grants, including when the page orders by ID.
+fn filteredMemberIndex(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    req: db_mod.types.SearchRequest,
+) !?[]u8 {
+    if (req.return_mode != .member or
+        req.full_text == null or req.full_text.? != .match_all or table.indexes_json.len == 0 or
+        (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and req.filter_text == null and req.exclusion_text == null) or
+        try @import("distributed_reachable.zig").hasPredicate(alloc, req)) return null;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
+    if (catalog != .object) return error.InvalidTableIndexMetadata;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    try index_metadata.aliases.addDefaultTextSources(a, catalog, &names);
+    if (names.count() == 0) return null;
+    const active = (try selectActiveFullTextIndexName(a, table)) orelse return error.UnsupportedQueryRequest;
+    const config = catalog.object.get(active) orelse return error.InvalidTableIndexMetadata;
+    if (!index_metadata.aliases.usesDefaultTextSources(config)) return null;
+    return try alloc.dupe(u8, active);
+}
+
 pub fn routeQueryRequestToActiveReadIndex(
     alloc: std.mem.Allocator,
     table: *const metadata_table_manager.TableRecord,
@@ -2297,14 +2430,44 @@ pub fn routeQueryRequestToActiveReadIndex(
 ) !void {
     try fillDefaultNamedTextIndexes(alloc, table, req);
     try validateNamedFullTextQueryIndexes(alloc, table.indexes_json, req.full_text_queries);
-    if (!queryNeedsPrimaryTextIndex(req.*)) return;
+    // The default text index is incidental for exact row reductions.
+    // Binding it here changes owner admission and can force independent
+    // shard reads. Explicit index selections still follow normal routing.
+    // Choose the base reader before assigning an incidental text index.
+    // The graph coordinator must make the same choice after admission.
+    const primary = timelinePrimaryRows(table, req.*) or
+        graphPrimaryPage(hasDocumentStatementOwner(table), req.*) != null;
+    if (req.graph_queries.len != 0 and req.sparse_queries.len == 1) {
+        // The graph coordinator owns the traversal. Route its named sparse
+        // seed exactly like the same filtered list without a traversal.
+        // An explicit text binding still requires a text-capable owner.
+        var seed = req.*;
+        seed.clearGraphQueries();
+        if (timelineDocumentStatement(table, seed) and
+            @import("antfly_local_sources").storage_db_query_control_contract.singleSparseStatement(seed)) return;
+    }
+    if (!primary and (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*))) return;
+    const hybrid_background = !primary and try needsHybridBackground(alloc, req.*);
+    if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;
 
-    const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse {
-        if (req.full_text != null and req.primary_text_index_name == null) try checkAmbiguousTextIndex(alloc, table);
-        return;
-    };
+    const active_name = if (primary)
+        (try filteredMemberIndex(alloc, table, req.*)) orelse return
+    else
+        (try selectActiveFullTextIndexName(alloc, table)) orelse {
+            if (hybrid_background) return error.UnsupportedQueryRequest;
+            if (req.full_text != null and req.primary_text_index_name == null) try checkAmbiguousTextIndex(alloc, table);
+            return;
+        };
     errdefer alloc.free(active_name);
 
+    if (hybrid_background) {
+        if (req.primary_text_index_name) |name| {
+            if (!std.mem.eql(u8, name, active_name)) return error.UnsupportedQueryRequest;
+        }
+        var bound = req.*;
+        bound.primary_text_index_name = active_name;
+        if (!@import("antfly_local_sources").api_local_query_contract.hasUniqueHybridPrimary(bound)) return error.UnsupportedQueryRequest;
+    }
     if (req.primary_text_index_name == null) {
         req.primary_text_index_name = try alloc.dupe(u8, active_name);
     }
@@ -2509,6 +2672,7 @@ fn buildTableStatusWithRanges(
         null;
     return .{
         .name = table.name,
+        .statement_ready = if (table.requires_statement_timeline) !table.awaitingStatementTimeline() else null,
         .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table.table_id}),
         .description = if (table.description.len > 0) table.description else null,
         .storage = .{
@@ -2899,7 +3063,7 @@ fn generatedFieldCapabilitiesPublicSliceAlloc(a: std.mem.Allocator, capabilities
         group.representations.appendAssumeCapacity(takePublicFieldRepresentation(a, capability));
     }
     _ = try publicFieldGroup(a, &groups, &index, .computed, "_score", null);
-    for (groups.items) |*group| std.mem.sort(metadata_openapi.FieldRepresentation, group.representations.items, {}, struct {
+    for (groups.items) |*group| stable_sort.sort(metadata_openapi.FieldRepresentation, group.representations.items, {}, struct {
         fn less(_: void, left: metadata_openapi.FieldRepresentation, right: metadata_openapi.FieldRepresentation) bool {
             inline for (.{ "field", "document_schema", "name", "analyzer", "path_pattern", "field_pattern", "match_mapping_type" }) |member| {
                 const order = std.mem.order(u8, @field(left, member) orelse "", @field(right, member) orelse "");
@@ -2910,7 +3074,7 @@ fn generatedFieldCapabilitiesPublicSliceAlloc(a: std.mem.Allocator, capabilities
             return std.mem.order(u8, left.provenance, right.provenance) == .lt;
         }
     }.less);
-    std.mem.sort(PublicFieldGroup, groups.items, {}, struct {
+    stable_sort.sort(PublicFieldGroup, groups.items, {}, struct {
         fn less(_: void, left: PublicFieldGroup, right: PublicFieldGroup) bool {
             const order = std.mem.order(u8, @tagName(left.kind), @tagName(right.kind));
             if (order != .eq) return order == .lt;
@@ -3199,7 +3363,7 @@ fn parseTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !schema_o
         try schema_impl.normalizeStoredTtl(temporary, &value);
         break :blk try std.json.Stringify.valueAlloc(temporary, value, .{});
     } else schema_json;
-    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, canonical, .{
+    var schema = try record_reader.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, canonical, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
         .parse_numbers = false,
@@ -3216,7 +3380,7 @@ fn parseTableIndexes(
     // Stored optional metadata may not satisfy the current CreatedIndex schema.
     const canonical_json = try indexes_api.encodeIndexConfigMap(alloc, indexes_json);
     defer alloc.free(canonical_json);
-    return try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.CreatedIndex), alloc, canonical_json, .{
+    return try record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.CreatedIndex), alloc, canonical_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -3232,7 +3396,7 @@ fn parseReplicationSources(
         try encodeTableReplicationSourcesAlloc(alloc, snapshot, table)
     else
         table.replication_sources_json;
-    return try std.json.parseFromSliceLeaky([]metadata_openapi.ReplicationSource, alloc, raw, .{
+    return try record_reader.parseFromSliceLeaky([]metadata_openapi.ReplicationSource, alloc, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -3469,7 +3633,7 @@ fn publicArtifactEnrichmentsAlloc(alloc: std.mem.Allocator, indexes_json: []cons
     for (summaries.items, out) |item, *value| {
         var redacted = item;
         _ = redacted.object.swapRemove("producer_json");
-        value.* = try std.json.parseFromValueLeaky(indexes_openapi.EnrichmentConfig, alloc, redacted, .{ .ignore_unknown_fields = true });
+        value.* = try record_reader.parseFromValueLeaky(indexes_openapi.EnrichmentConfig, alloc, redacted, .{ .ignore_unknown_fields = true });
     }
     return out;
 }
@@ -4329,9 +4493,10 @@ fn antflyTypeName(value: runtime_schema_mod.AntflyType) []const u8 {
 }
 
 pub fn queryNeedsPrimaryTextIndex(req: db_mod.types.SearchRequest) bool {
+    if (@import("antfly_local_sources").storage_db_query_control_contract.singleSparseStatement(req)) return false;
     if (req.hierarchy_children != null) return false;
     if (req.full_text != null) return true;
-    if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0) return true;
+    if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0 or req.list_filters.len > 0 or req.doc_filter_bindings.len > 0) return true;
     if (req.full_text_queries.len > 0) return false;
 
     return switch (req.query) {
@@ -4368,7 +4533,7 @@ pub fn schemaVersionAlloc(alloc: std.mem.Allocator, schema_json: []const u8) !u3
     if (schema_json.len == 0) return 0;
     // Skip schema bodies and index definitions when only the version is needed.
     const Header = struct { version: std.json.Value = .{ .integer = 0 } };
-    var parsed = std.json.parseFromSlice(Header, alloc, schema_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Header, alloc, schema_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.UnexpectedToken => return error.InvalidSchemaUpdateRequest,
         else => return err,
     };
@@ -4533,11 +4698,7 @@ fn appendCanonicalSchemaJson(
             var key_index: usize = 0;
             var it = object.iterator();
             while (it.next()) |entry| : (key_index += 1) keys[key_index] = entry.key_ptr.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.lessThan);
+            @import("sort_strings.zig").sort(keys);
 
             try out.append(alloc, '{');
             for (keys, 0..) |key, index| {
@@ -4563,7 +4724,7 @@ fn appendCanonicalSchemaJson(
                     items[initialized] = try canonicalSchemaJsonAlloc(alloc, item, null, kind);
                     initialized += 1;
                 }
-                std.mem.sort([]u8, items, {}, struct {
+                stable_sort.sort([]u8, items, {}, struct {
                     fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
                         return std.mem.order(u8, lhs, rhs) == .lt;
                     }
@@ -4599,7 +4760,7 @@ pub const removeBindingHistory = schema_mod.binding_history.removeBindingHistory
 const stampSchemaLifetimes = schema_mod.binding_history.stampSchemaLifetimes;
 
 pub fn indexBirthVersion(alloc: std.mem.Allocator, schema: []const u8, name: []const u8) !u32 {
-    var projection = std.json.parseFromSlice(IndexLifetimesProjection, alloc, schema, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var projection = record_reader.parseFromSlice(IndexLifetimesProjection, alloc, schema, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return schemaVersion(schema),
     };
@@ -7072,6 +7233,148 @@ test "metadata.query routing selects read schema full text index" {
     try routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &req);
     try std.testing.expectEqualStrings("full_text_index_v0", req.index_name.?);
     try std.testing.expectEqualStrings("full_text_index_v0", req.primary_text_index_name.?);
+
+    var reduction: db_mod.types.SearchRequest = .{
+        .limit = 0,
+        .count_only = true,
+        .aggregations_json = "{\"h\":{\"type\":\"date_histogram\",\"field\":\"at\",\"calendar_interval\":\"hour\"}}",
+    };
+    defer if (reduction.index_name) |name| std.testing.allocator.free(name);
+    defer if (reduction.primary_text_index_name) |name| std.testing.allocator.free(name);
+    try routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &reduction);
+    try std.testing.expect(reduction.index_name == null and reduction.primary_text_index_name == null);
+}
+
+test "metadata.query filtered member counts bind only the published mixed default list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = default_schema_json,
+        .indexes_json =
+        \\{"full_text_index_v0":{"type":"full_text","_index_incarnation":7},
+        \\ "other_text":{"type":"full_text"},
+        \\ "public_text":{"type":"full_text","sources":[{"artifact":"public_chunks","field":"text"}]},
+        \\ "enrichments":[{"kind":"chunk","name":"passages","field":"statement","full_text_index":true},
+        \\                {"kind":"chunk","name":"public_chunks","field":"text"}]}
+        ,
+        .statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 1 },
+    };
+    var parsed = try @import("antfly_local_sources").api_query.parsePublicQueryRequest(a, null, "docs",
+        \\{"filter_query":{"term":{"path":"/text","value":"coast"}},"count":true,"limit":0,"fields":[]}
+    );
+    defer parsed.deinit(a);
+    var filtered = parsed.req;
+    try std.testing.expect(timelinePrimaryRows(&table, filtered));
+    try routeQueryRequestToActiveReadIndex(a, &table, &filtered);
+    try std.testing.expectEqualStrings(default_full_text_index_name, filtered.index_name.?);
+    try std.testing.expectEqualStrings(default_full_text_index_name, filtered.primary_text_index_name.?);
+    try std.testing.expect(!timelinePrimaryRows(&table, filtered));
+    try std.testing.expectEqualStrings(parsed.req.filter_query_json, filtered.filter_query_json);
+
+    var parent = parsed.req;
+    parent.return_mode = .parent;
+    var page = parsed.req;
+    page.count_only = false;
+    page.limit = 10;
+    var ordered = page;
+    ordered.order_by = &.{.{ .field = "_id" }};
+    var replay = ordered;
+    replay.read_mode = .snapshot;
+    for ([_]*db_mod.types.SearchRequest{ &page, &ordered, &replay }) |req| {
+        try routeQueryRequestToActiveReadIndex(a, &table, req);
+        try std.testing.expectEqualStrings(filtered.index_name.?, req.index_name.?);
+        try std.testing.expectEqualStrings(filtered.primary_text_index_name.?, req.primary_text_index_name.?);
+        try std.testing.expectEqualStrings(filtered.filter_query_json, req.filter_query_json);
+        try std.testing.expect(!timelinePrimaryRows(&table, req.*));
+    }
+    var plain = db_mod.types.SearchRequest{ .return_mode = .member, .limit = 10, .order_by = ordered.order_by };
+    var unfiltered = db_mod.types.SearchRequest{ .return_mode = .member, .limit = 0 };
+    for ([_]*db_mod.types.SearchRequest{ &parent, &plain, &unfiltered }) |req| {
+        try routeQueryRequestToActiveReadIndex(a, &table, req);
+        try std.testing.expect(timelinePrimaryRows(&table, req.*));
+    }
+    table.full_text_read_index = "public_text";
+    var independent = parsed.req;
+    try routeQueryRequestToActiveReadIndex(a, &table, &independent);
+    try std.testing.expect(timelinePrimaryRows(&table, independent));
+    table.full_text_read_index = null;
+    table.indexes_json = default_indexes_json;
+    var ordinary = parsed.req;
+    try routeQueryRequestToActiveReadIndex(a, &table, &ordinary);
+    try std.testing.expect(timelinePrimaryRows(&table, ordinary));
+}
+
+test "metadata.query routing preserves explicit text and retained reads on an active timeline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = default_schema_json,
+        .indexes_json = default_indexes_json,
+        .statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 1 },
+    };
+    const page = db_mod.types.SearchRequest{ .order_by = &.{.{ .field = "_id" }} };
+    try std.testing.expect(timelinePrimaryRows(&table, page));
+    var lookup = page;
+    lookup.document_authority_mode = .lookup;
+    try std.testing.expect(!timelinePrimaryRows(&table, lookup));
+    var cursor = page;
+    cursor.search_after = &.{.{ .string = @constCast("a") }};
+    try std.testing.expect(!timelinePrimaryRows(&table, cursor));
+    var snapshot = page;
+    snapshot.remote_snapshot = "retained";
+    snapshot.read_mode = .snapshot;
+    var text = db_mod.types.SearchRequest{ .query = .{ .match = .{ .field = "body", .text = "hello" } } };
+    for ([_]*db_mod.types.SearchRequest{ &snapshot, &text }) |req| {
+        try routeQueryRequestToActiveReadIndex(a, &table, req);
+        try std.testing.expectEqualStrings(default_full_text_index_name, req.index_name.?);
+    }
+    table.statement_timeline = null;
+    var legacy = page;
+    try routeQueryRequestToActiveReadIndex(a, &table, &legacy);
+    try std.testing.expectEqualStrings(default_full_text_index_name, legacy.index_name.?);
+}
+
+test "metadata.query hybrid background binds exactly one published primary regardless of scorer order" {
+    const a = std.testing.allocator;
+    const table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = "{\"version\":0}",
+        .indexes_json = "{\"full_text_index_v0\":{\"type\":\"full_text\"},\"other\":{\"type\":\"full_text\"},\"vec\":{\"type\":\"embeddings\",\"dimension\":2}}",
+        .placement_role = "data",
+    };
+    var lists = [_]db_mod.types.NamedFullTextQuery{
+        .{ .name = "one", .index_name = "other", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
+        .{ .name = "two", .index_name = "other", .query = .{ .match = .{ .field = "body", .text = "other" } } },
+    };
+    var req: db_mod.types.SearchRequest = .{
+        .full_text_queries = &lists,
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 2 } }},
+        .aggregations_json = "{\"all\":{\"type\":\"significant_terms\",\"field\":\"body\"}}",
+    };
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &table, &req));
+    lists[1].index_name = "full_text_index_v0";
+    lists[0].index_name = "full_text_index_v0";
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &table, &req));
+    lists[0].index_name = "other";
+    var ambiguous = table;
+    ambiguous.schema_json = "{\"version\":7}";
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &ambiguous, &req));
+    req.primary_text_index_name = "other";
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &table, &req));
+    req.primary_text_index_name = null;
+    try routeQueryRequestToActiveReadIndex(a, &table, &req);
+    defer a.free(req.index_name.?);
+    defer a.free(req.primary_text_index_name.?);
+    try std.testing.expectEqualStrings("full_text_index_v0", req.primary_text_index_name.?);
+    try std.testing.expectEqualStrings("full_text_index_v0", req.index_name.?);
+    try std.testing.expectEqualStrings("other", req.full_text_queries[0].index_name);
 }
 
 test "metadata.query routing validates named full text retrieval and keeps schema filters separate" {

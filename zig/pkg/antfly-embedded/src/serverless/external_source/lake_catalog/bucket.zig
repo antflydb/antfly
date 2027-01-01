@@ -15,6 +15,7 @@
 
 //! Shared Iceberg bucket layout for native writers, compaction and scans.
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const m = @import("metadata.zig");
 const avro = @import("avro_writer.zig");
 const A = std.mem.Allocator;
@@ -101,7 +102,7 @@ pub fn group(a: A, spec: Spec, rows: []const V) ![]const Group {
     const items = try a.alloc(Item, rows.len);
     defer a.free(items);
     for (rows, items, 0..) |row, *item, i| item.* = .{ .bucket = try spec.value(row), .index = i };
-    std.mem.sort(Item, items, {}, struct {
+    stable_sort.sort(Item, items, {}, struct {
         fn less(_: void, l: Item, r: Item) bool {
             const lb = l.bucket orelse std.math.maxInt(u32);
             const rb = r.bucket orelse std.math.maxInt(u32);

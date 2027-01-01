@@ -41,6 +41,7 @@
 //! no schemaless or pre-v2 compatibility path.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const enum_values = @import("../../../common/sql_enum_value.zig");
 const named_types = @import("../../../system_catalog/named_types.zig");
@@ -70,6 +71,15 @@ const checksum_group_footer_len: usize = @sizeOf(u64) + checksum_len;
 const sparse_entry_len: usize = @sizeOf(u32) * 2; // ordinal + payload start
 const sparse_null_flag: u32 = 1 << 31;
 const sparse_ordinal_mask: u32 = ~sparse_null_flag;
+
+/// All sparse row hash paths must use the same stable bytewise column order.
+pub fn sortCellsByName(cells: []Cell, columns: []const runtime_schema.RelationalColumn) void {
+    stable_sort.sort(Cell, cells, columns, struct {
+        fn lessThan(schema: []const runtime_schema.RelationalColumn, lhs: Cell, rhs: Cell) bool {
+            return std.mem.lessThan(u8, schema[lhs.ordinal].name, schema[rhs.ordinal].name);
+        }
+    }.lessThan);
+}
 
 /// One reconstructable column value. Owns nothing: `path` and (for `bytes_val`)
 /// the value bytes borrow either the caller's buffers (when serializing) or the
@@ -224,7 +234,7 @@ pub const PhysicalLayout = struct {
                 fixed_pos = std.math.add(usize, fixed_pos, fixedColumnWidth(column)) catch return error.InvalidSchema;
             }
         }
-        std.mem.sort(u32, hash_ordinals, columns, struct {
+        stable_sort.sort(u32, hash_ordinals, columns, struct {
             fn lessThan(schema_columns: []const runtime_schema.RelationalColumn, lhs: u32, rhs: u32) bool {
                 return std.mem.lessThan(u8, schema_columns[lhs].name, schema_columns[rhs].name);
             }
@@ -881,11 +891,7 @@ pub fn validateCanonicalAndMaterializeOrdinalRootWithLayoutAlloc(
             try root.object.put(root_alloc, try root_alloc.dupe(u8, column.name), logical);
         }
         std.debug.assert(count == cells.len);
-        std.mem.sort(Cell, cells, table_schema.relational_columns, struct {
-            fn lessThan(columns: []const runtime_schema.RelationalColumn, lhs: Cell, rhs: Cell) bool {
-                return std.mem.lessThan(u8, columns[lhs.ordinal].name, columns[rhs.ordinal].name);
-            }
-        }.lessThan);
+        sortCellsByName(cells, table_schema.relational_columns);
         const computed_hash = try document_content_hash.hashRelationalSparseCellsCanonicalWithLayout(alloc, cells, table_schema, layout);
         if (!std.mem.eql(u8, &stored_hash, &computed_hash)) return error.RelationalRowSemanticHashMismatch;
     } else {

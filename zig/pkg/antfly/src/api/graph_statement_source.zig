@@ -15,7 +15,9 @@
 
 //! Retains prepared owner routes and leased private graph channels for one
 //! statement. Routing plans are built before read-index/capture work begins.
+const CursorCleanup = @import("retained_read_client.zig").Client.SnapshotCleanup;
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const local = @import("antfly_local_sources");
 const reads = local.api_table_read_source;
@@ -48,8 +50,8 @@ pub const Statement = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const owned = arena.allocator();
-        const record = try std.json.parseFromSliceLeaky(local.system_catalog_domain.Resource, owned, input.catalog_json, .{ .allocate = .alloc_always });
-        const records = if (input.catalogs_json.len == 0) try owned.dupe(local.system_catalog_domain.Resource, &.{record}) else try std.json.parseFromSliceLeaky([]const local.system_catalog_domain.Resource, owned, input.catalogs_json, .{ .allocate = .alloc_always });
+        const record = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.Resource, owned, input.catalog_json, .{ .allocate = .alloc_always });
+        const records = if (input.catalogs_json.len == 0) try owned.dupe(local.system_catalog_domain.Resource, &.{record}) else try record_reader.parseFromSliceLeaky([]const local.system_catalog_domain.Resource, owned, input.catalogs_json, .{ .allocate = .alloc_always });
         if (records.len == 0 or records.len > 64) return error.CypherOwnerBudgetExceeded;
         const graphs = try owned.alloc(cypher.catalog.Graph, records.len);
         const versions = try owned.alloc(cypher.rpc.Version, records.len);
@@ -61,11 +63,11 @@ pub const Statement = struct {
         const copied = try owned.alloc(Plan, plans.len);
         for (plans, copied) |plan, *out| {
             out.* = plan;
-            out.table = try std.json.parseFromSliceLeaky(port.GraphTable, owned, try std.json.Stringify.valueAlloc(owned, plan.table, .{}), .{ .allocate = .alloc_always });
+            out.table = try record_reader.parseFromSliceLeaky(port.GraphTable, owned, try std.json.Stringify.valueAlloc(owned, plan.table, .{}), .{ .allocate = .alloc_always });
             const ranges = try owned.alloc(cypher.distributed.KeyRange, plan.ranges.len);
             for (plan.ranges, ranges) |range, *copy| copy.* = .{ .start = try owned.dupe(u8, range.start), .end = if (range.end) |end| try owned.dupe(u8, end) else null };
             out.ranges = ranges;
-            out.fence.route = try std.json.parseFromSliceLeaky(@TypeOf(plan.fence.route), owned, try std.json.Stringify.valueAlloc(owned, plan.fence.route, .{}), .{ .allocate = .alloc_always });
+            out.fence.route = try record_reader.parseFromSliceLeaky(@TypeOf(plan.fence.route), owned, try std.json.Stringify.valueAlloc(owned, plan.fence.route, .{}), .{ .allocate = .alloc_always });
             out.fence.admission_deadline_ns = input.deadline_ns;
             out.fence.admission_deadline_io = null;
             out.fence.admission_cancellation = input.cancellation;
@@ -145,8 +147,9 @@ pub const Statement = struct {
             defer arena.deinit();
             const a = arena.allocator();
             const request = try std.json.Stringify.valueAlloc(a, cypher.rpc.Request{ .operation = .validate, .graph_incarnation = self.statement.graph.incarnation, .graph_revision = self.statement.graph.revision }, .{});
-            const response = try read.invoke(a, request);
+            const response = try read.invokeWithCancellation(a, request, self.statement.input.cancellation);
             a.free(response);
+            try checkpoint(self.statement);
         }
         fn release(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -210,18 +213,11 @@ pub const Statement = struct {
         fn callTyped(ptr: *anyopaque, a: std.mem.Allocator, request: cypher.rpc.Request) !cypher.rpc.Reply {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try validate(ptr);
-            if (self.read.vtable.invoke_typed == null) {
-                // Legacy local owners still need the reclaimable wire path;
-                // forwarding a foreign reply arena would retain row scratch.
-                const body = try std.json.Stringify.valueAlloc(a, request, .{});
-                defer a.free(body);
-                if (body.len > 1 << 20) return error.CypherRequestTooLarge;
-                const response = try self.invoke(a, body);
-                defer a.free(response);
-                if (response.len > 32 << 20) return error.CypherResponseTooLarge;
-                return std.json.parseFromSliceLeaky(cypher.rpc.Reply, a, response, .{ .allocate = .alloc_always });
-            }
-            return self.read.invokeTyped(a, request);
+            // Both native and legacy wire owners need reclaimable scratch
+            // and the same signal. Only reply values escape into the arena.
+            const result = try self.read.invokeTypedWithCancellation(a, cypher.backend.reclaimingAllocator(a), request, self.statement.input.cancellation);
+            try validate(ptr);
+            return result;
         }
         fn invoke(self: *@This(), a: std.mem.Allocator, body: []const u8) ![]u8 {
             // Arena vtables have different addresses across compiled libraries.
@@ -229,10 +225,14 @@ pub const Statement = struct {
             // can release quota as it decodes each document. Transfer only the
             // private JSON response back into the caller's requested allocator.
             const temporary = cypher.backend.reclaimingAllocator(a);
-            if (temporary.ptr == a.ptr and temporary.vtable == a.vtable) return self.read.invoke(a, body);
-            const response = try self.read.invoke(temporary, body);
-            defer temporary.free(response);
-            return a.dupe(u8, response);
+            const response = try self.read.invokeWithCancellation(temporary, body, self.statement.input.cancellation);
+            const result = if (temporary.ptr == a.ptr and temporary.vtable == a.vtable) response else copy: {
+                defer temporary.free(response);
+                break :copy try a.dupe(u8, response);
+            };
+            errdefer a.free(result);
+            try validate(self);
+            return result;
         }
     };
     fn capture(ptr: *anyopaque, a: std.mem.Allocator, target: cypher.distributed.Target) !?cypher.distributed.Fence {
@@ -252,12 +252,12 @@ pub const Statement = struct {
         try checkpoint(ptr);
         var arena = std.heap.ArenaAllocator.init(cypher.backend.reclaimingAllocator(a));
         defer arena.deinit();
-        const header = try std.json.parseFromSliceLeaky(struct { graph_incarnation: u64, graph_revision: u64, operation: []const u8 }, arena.allocator(), body, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSliceLeaky(struct { graph_incarnation: u64, graph_revision: u64, operation: []const u8 }, arena.allocator(), body, .{ .ignore_unknown_fields = true });
         const graph = for (self.graphs) |entry| {
             if (entry.incarnation == header.graph_incarnation and entry.revision == header.graph_revision) break entry;
         } else return error.CatalogGenerationChanged;
         if (std.mem.eql(u8, header.operation, "normalize") or std.mem.eql(u8, header.operation, "project")) {
-            const request = try std.json.parseFromSliceLeaky(cypher.rpc.Request, arena.allocator(), body, .{});
+            const request = try record_reader.parseFromSliceLeaky(cypher.rpc.Request, arena.allocator(), body, .{});
             const permitted = for (graph.labels) |label| {
                 if (std.mem.eql(u8, label.table, request.table)) break true;
             } else false;
@@ -275,7 +275,7 @@ pub const Statement = struct {
             for (self.set.targets, self.set.snapshots) |target, snapshot| {
                 const owner: *Owner = @ptrCast(@alignCast(snapshot.ptr));
                 const bytes = try owner.invoke(arena.allocator(), body);
-                const cut = try std.json.parseFromSliceLeaky(observation.Cut, arena.allocator(), bytes, .{});
+                const cut = try record_reader.parseFromSliceLeaky(observation.Cut, arena.allocator(), bytes, .{});
                 const plan = try self.planFor(target);
                 try owners.append(arena.allocator(), .{ .table = target.table, .fence = plan.fence, .predicates = cut.predicates, .proofs = cut.proofs });
             }
@@ -324,19 +324,17 @@ pub const Statement = struct {
         try checkpoint(ptr);
         var views: std.ArrayList(reads.RelationalReadView) = .empty;
         defer views.deinit(a);
-        errdefer for (views.items) |view| view.deinit();
+        errdefer CursorCleanup.releaseViews(views.items);
         for (self.set.targets, self.set.snapshots) |target, snapshot| {
             if (!std.mem.eql(u8, target.table, table)) continue;
-            if (views.items.len == 256) return error.SqlProgramLimitExceeded;
+            if (views.items.len == CursorCleanup.max_owners) return error.SqlProgramLimitExceeded;
+            // A successful open must immediately join the shared cleanup.
+            try views.ensureUnusedCapacity(a, 1);
             const owner: *Owner = @ptrCast(@alignCast(snapshot.ptr));
-            const view = try owner.read.openSql(a, table, from, to, opts);
-            views.append(a, view) catch |err| {
-                view.deinit();
-                return err;
-            };
+            views.appendAssumeCapacity(try owner.read.openSql(a, table, from, to, opts));
         }
         if (views.items.len == 0) return error.UndefinedGraphTable;
-        const result = try @import("../storage/relational_read_set.zig").Set.create(a, views.items, true);
+        const result = try CursorCleanup.combine(a, views.items, true);
         views.items.len = 0;
         return result;
     }
@@ -368,4 +366,74 @@ test "graph admission batches preserve reclaimable allocators for legacy owner c
     defer arena.deinit();
     const reply = try Statement.Owner.callTyped(&owner, arena.allocator(), .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 });
     try std.testing.expectEqual(@as(usize, 3), reply.work);
+}
+
+test "graph admission propagates the statement cancellation through validation and compiled owner calls" {
+    const abi = @import("antfly_runtime_abi");
+    const Fixture = struct {
+        signal: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        fn dispatch(contract: *const abi.native_abi.CallContract, callback: *const anyopaque, args: *const anyopaque, output: ?*anyopaque) callconv(.c) abi.error_abi.Status {
+            return abi.callback_abi.Boundary(port.GraphRead.VTable).local_dispatch(contract, callback, args, output);
+        }
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: []const u8) ![]u8 {
+            return error.TestUnexpectedResult;
+        }
+        fn invoke(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, cancellation: @import("antfly_cancellation").CancellationToken) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(cancellation.ptr == @as(*const anyopaque, &self.signal));
+            self.calls += 1;
+            if (self.calls == 3) self.signal.store(true, .release);
+            return a.dupe(u8, "{}");
+        }
+        fn typed(ptr: *anyopaque, _: std.mem.Allocator, _: std.mem.Allocator, _: cypher.rpc.Request, cancellation: @import("antfly_cancellation").CancellationToken) !cypher.rpc.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(cancellation.ptr == @as(*const anyopaque, &self.signal));
+            self.calls += 1;
+            self.signal.store(true, .release);
+            return .{};
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var statement: Statement = undefined;
+    statement.a = a;
+    statement.input = .{ .catalog_json = "", .tables = &.{}, .cut_id = @splat('a'), .expires_ms = std.math.maxInt(u64), .ttl_now_ns = 1, .cancellation = .fromAtomic(&fixture.signal) };
+    statement.graph = .{ .name = "g", .incarnation = 1, .revision = 1, .labels = &.{}, .relationships = &.{} };
+    const read: port.GraphRead = .{
+        .ptr = &fixture,
+        .vtable = &.{ .invoke = Fixture.unexpected, .invoke_with_cancellation = Fixture.invoke, .release = undefined },
+        .boundary_dispatch = Fixture.dispatch,
+    };
+    var capture: Statement.Capture = .{ .statement = &statement, .fence = .{ .graph_finalizes_validation = true, .ptr = &fixture, .vtable = undefined }, .plan = undefined, .read = read };
+    try Statement.Capture.validate(&capture);
+    var owner: Statement.Owner = .{ .a = a, .statement = &statement, .read = read, .client = undefined, .routing_arena = .init(a), .table = "docs" };
+    defer owner.routing_arena.deinit();
+    const reply = try Statement.Owner.call(&owner, a, "{}");
+    defer a.free(reply);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try std.testing.expectError(error.Canceled, Statement.Owner.callTyped(&owner, arena.allocator(), .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 }));
+    try std.testing.expectError(error.Canceled, Statement.Capture.validate(&capture));
+    try std.testing.expectEqual(3, fixture.calls);
+    fixture.signal.store(false, .release);
+    var native = read.vtable.*;
+    native.invoke_typed_with_cancellation = Fixture.typed;
+    owner.read.vtable = &native;
+    try std.testing.expectError(error.Canceled, Statement.Owner.callTyped(&owner, arena.allocator(), .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 }));
+    try std.testing.expectEqual(4, fixture.calls);
+}
+
+test "graph admission reserves SQL cursor cleanup storage before opening an owner" {
+    var statement: Statement = undefined;
+    statement.input = .{ .catalog_json = "", .tables = &.{}, .cut_id = @splat('a'), .expires_ms = std.math.maxInt(u64), .ttl_now_ns = 1 };
+    var owner: Statement.Owner = undefined;
+    // The legacy owner lacks open_sql. Reaching it would fail with
+    // SqlStatementSnapshotRequired before this allocation failure.
+    owner.read = .{ .ptr = &owner, .vtable = &.{ .invoke = undefined, .release = undefined } };
+    statement.set.targets = &.{.{ .table = "docs", .table_id = 1, .group_id = 1 }};
+    statement.set.snapshots = &.{.{ .ptr = &owner, .backend = undefined, .validate = undefined, .close = undefined }};
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, Statement.openSql(&statement, failing.allocator(), "docs", "", "", .{}));
+    try std.testing.expectError(error.SqlStatementSnapshotRequired, Statement.openSql(&statement, std.testing.allocator, "docs", "", "", .{}));
 }

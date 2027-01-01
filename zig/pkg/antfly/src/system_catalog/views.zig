@@ -16,6 +16,8 @@
 //! Durable view definitions and attribute bindings. The catalog transaction
 //! supplies current source states; this module grants no execution permission.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const sources = @import("antfly_local_sources");
 const definitions = sources.sql_view_definition;
 const identities = sources.system_catalog_column_identities;
@@ -319,7 +321,7 @@ pub const Record = struct {
         const result = try a.alloc(Dependency, seen.count());
         var keys = seen.keyIterator();
         for (result) |*dependency| dependency.* = keys.next().?.*;
-        std.mem.sort(Dependency, result, {}, struct {
+        stable_sort.sort(Dependency, result, {}, struct {
             fn less(_: void, left: Dependency, right: Dependency) bool {
                 if (left.kind != right.kind) return @backingInt(left.kind) < @backingInt(right.kind);
                 if (left.id != right.id) return left.id < right.id;
@@ -338,7 +340,7 @@ pub const Record = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Record) {
         if (bytes.len > max_bytes) return error.CatalogCommandTooLarge;
-        var parsed = try std.json.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate(a);
         const canonical = try std.json.Stringify.valueAlloc(a, parsed.value, .{});

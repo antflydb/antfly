@@ -40,9 +40,16 @@ from conftest import (
     _serverless_combined_command,
     _standalone_stateful_command,
     internal_service_headers,
+    ready_index_status,
     resolve_binary_path,
 )
+from helpers import table_create_not_applied
 from port_reservations import LoopbackPortReservations
+from store_root_fixture import (
+    enroll_internal_store_root,
+    local_store_proof,
+    registered_store_root,
+)
 
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 
@@ -571,6 +578,7 @@ class SecretDeployment:
                 self.add(f"metadata-{i}", command + ["--id", str(i + 1)], p, cfg)
             for node in self.nodes:
                 self.ready(node)
+            self.replica_roots = {}
             for node_id in range(4, 7 if quepaxa else 5):
                 data_name = "data" if node_id == 4 else f"data-{node_id}"
                 api_port, raft_port = self.ports.reserve_many(2)
@@ -601,12 +609,72 @@ class SecretDeployment:
                     cfg["replication_factor"] = 3
                     command.append("--quepaxa-data")
                 node = self.add(data_name, command, [raft_port, api_port], cfg)
+                self.replica_roots[node_id] = self.root / data_name / "data-replicas"
                 if node_id == 4:
                     self.consumer = node
             self.admin = self.nodes[1]
         for node in self.nodes:
             self.ready(node)
         return self
+
+    def metadata_leader(self):
+        for node in self.nodes[:3]:
+            if node["proc"].poll() is not None:
+                continue
+            try:
+                response = requests.get(
+                    f"{node['url']}/metadata/v1/status",
+                    headers=internal_service_headers(),
+                    timeout=3,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                continue
+            if response.status_code == 503:
+                continue
+            response.raise_for_status()
+            if response.json().get("metadata_raft_role") == "leader":
+                return node
+        return None
+
+    def enroll_consumer_roots(self):
+        def authorities():
+            if self.mode == "quepaxa":
+                return [node["url"] for node in self.nodes[:3]]
+            leader = self.metadata_leader()
+            return [] if leader is None else [leader["url"]]
+
+        def registered():
+            voters = authorities()
+            if not voters:
+                return None
+            try:
+                if self.mode == "quepaxa":
+                    response = requests.post(
+                        f"{voters[0]}/internal/v1/catalog/linearizable-snapshot",
+                        json={},
+                        headers=internal_service_headers(),
+                        timeout=3,
+                    )
+                else:
+                    response = requests.get(
+                        f"{voters[0]}/metadata/v1/admin/snapshot", timeout=3
+                    )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if response.status_code == 503:
+                return None
+            response.raise_for_status()
+            snapshot = response.json()
+            if all(registered_store_root(snapshot, n) for n in self.replica_roots):
+                return snapshot["status"]["metadata_incarnation"]
+            return None
+
+        incarnation = eventually(registered)
+        for node_id, root in self.replica_roots.items():
+            proof = local_store_proof(self.binary, root, node_id, incarnation)
+            enroll_internal_store_root(
+                proof, authorities, lambda: "consumer root enrollment failed"
+            )
 
     def put(self, value, key=KEY, node=None):
         response = self.request(
@@ -655,6 +723,9 @@ def assert_committed_write(response):
 
 
 def create_consumer(deployment, provider):
+    if deployment.mode in ("distributed", "quepaxa"):
+        deployment.enroll_consumer_roots()
+
     def create():
         response = deployment.request(
             deployment.consumer,
@@ -670,8 +741,8 @@ def create_consumer(deployment, provider):
             if deployment.mode == "serverless"
             else {"num_shards": 1},
         )
-        if response.status_code == 503:
-            return False  # Data-node routing/reporting may lag the first election.
+        if table_create_not_applied(response):
+            return False
         assert_committed_write(response)
         return True
 
@@ -716,6 +787,20 @@ def create_consumer(deployment, provider):
         },
     )
     assert response.status_code in (200, 201, 202), response.text
+    if deployment.mode in ("distributed", "quepaxa"):
+        # The index definition can commit before the shard installs the
+        # embedding producer. Wait for the public projection before issuing
+        # the one write whose provider observation we are testing.
+        def queryable():
+            response = deployment.request(
+                deployment.consumer, "GET", "/tables/secret_consumer/indexes/embedding"
+            )
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable")
+
+        eventually(queryable)
 
 
 def use_secret(deployment, provider, expected):
@@ -864,22 +949,10 @@ def test_distributed_secret_follower_failover_revocation_and_outage(
         deployment.launch()
         metadata = deployment.nodes[:3]
 
-        def leader():
-            for node in metadata:
-                if node["proc"].poll() is not None:
-                    continue
-                response = requests.get(
-                    f"{node['url']}/metadata/v1/status",
-                    headers=internal_service_headers(),
-                    timeout=5,
-                )
-                response.raise_for_status()
-                if response.json().get("metadata_raft_role") == "leader":
-                    return node
-            return None
-
         # Raft needs a live leader. Any QuePaxa voter can accept the CAS.
-        original = eventually(leader) if backend == "raft" else metadata[0]
+        original = (
+            eventually(deployment.metadata_leader) if backend == "raft" else metadata[0]
+        )
         deployment.admin = next(node for node in metadata if node is not original)
         # Even an authenticated data node cannot submit a publication using
         # only the internal service identity and a fabricated keyring grant.
@@ -923,7 +996,9 @@ def test_distributed_secret_follower_failover_revocation_and_outage(
         use_secret(deployment, provider, "follower-committed-secret")
         original["proc"].kill()
         original["proc"].wait(timeout=10)
-        replacement = eventually(leader) if backend == "raft" else metadata[2]
+        replacement = (
+            eventually(deployment.metadata_leader) if backend == "raft" else metadata[2]
+        )
         assert replacement is not original
         deployment.admin = replacement
         assert deployment.metadata()[KEY]["revision"] == committed["revision"]

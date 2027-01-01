@@ -27,10 +27,9 @@ from uuid import uuid4
 import pytest
 import requests
 import test_backup_restore as backups
-
 from conftest import ready_index_status
 from helpers import PhaseTimings, start_http_server, wait_until
-
+from replication_coverage import assert_catalog_outcome
 
 # Server ownership is dynamic/direct, outside static fixture inference.
 pytestmark = pytest.mark.e2e_resource("antfly_process")
@@ -166,7 +165,6 @@ def test_distributed_grouped_generation_survives_cold_data_quorum(
     request, monkeypatch, three_by_three_backup_cluster
 ):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_api_urls[0])
     monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "")
     api = request.getfixturevalue("stateful_api")
@@ -359,21 +357,20 @@ def _exercise_grouped_generation(
                 "authored_vectors",
                 {"type": "embeddings", "external": True, "dimension": 3},
             )
-        api.put(
-            f"/tables/{table}/artifacts/turns/enrichment",
-            {
-                "kind": "group",
-                "source": {
-                    "group_by": "thread_id",
-                    "order_by": "ordinal",
-                    "segment_by": "turn_id",
-                    "field": "text",
-                    "filter": {"term": {"speaker": ["user", "assistant"]}},
-                    "max_bytes": 8192,
-                    "max_members": max_members,
-                },
+        turns_path = f"/tables/{table}/artifacts/turns/enrichment"
+        turns = {
+            "kind": "group",
+            "source": {
+                "group_by": "thread_id",
+                "order_by": "ordinal",
+                "segment_by": "turn_id",
+                "field": "text",
+                "filter": {"term": {"speaker": ["user", "assistant"]}},
+                "max_bytes": 8192,
+                "max_members": max_members,
             },
-        )
+        }
+        api.put(turns_path, turns)
         claims_config = {
             "kind": "asset",
             "source_artifact_name": "turns",
@@ -564,11 +561,31 @@ def _exercise_grouped_generation(
         ), api.debug_logs()[-16000:]
         assert "claim-a" not in graph_nodes()
 
+        # claims_graph consumes turns through the claims producer. Changing
+        # the group key in place would leave the old thread's edges behind.
+        regrouped = copy.deepcopy(turns)
+        regrouped["source"]["group_by"] = "speaker"
+        with pytest.raises(requests.HTTPError) as conflict:
+            api.put(turns_path, regrouped)
+        response = conflict.value.response
+        assert_catalog_outcome(response, "artifact_producer_in_use")
+        assert response.json()["artifact"] == "turns"
+
+        def check_group_source():
+            artifacts = api.get(f"/tables/{table}/artifacts")["artifacts"]
+            assert [
+                item["source"]["group_by"]
+                for item in artifacts
+                if item["name"] == "turns"
+            ] == ["thread_id"]
+
+        check_group_source()
         # Readiness and producer receipts survive a real server restart. A
         # visibility retry of identical source content must not call the model.
         with lock:
             before_restart = list(calls)
         restart()
+        check_group_source()
         write(
             table,
             inserts={"0001": row("Turn A Amended alpha", 1, "a")},

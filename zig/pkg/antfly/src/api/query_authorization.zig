@@ -21,6 +21,19 @@ const std = @import("std");
 const types = @import("antfly_local_sources").storage_db_types;
 const Request = types.SearchRequest;
 
+pub const checkCoordinator = response.checkCoordinator;
+pub const coordinatorFailure = response.coordinatorFailure;
+pub const permissionFailure = response.permissionFailure;
+pub const ownerRequest = response.ownerRequest;
+
+/// Keep the grant last in the exact outer conjunction recognized by
+/// stripInjectedPolicyAlloc. An ordinary retained owner verifies the grant
+/// is already present before consuming the complete filter on its own.
+pub fn filterWithRowGrantAlloc(alloc: std.mem.Allocator, filter_json: []const u8, row_filter_json: []const u8) ![]u8 {
+    if (filter_json.len == 0) return alloc.dupe(u8, row_filter_json);
+    return std.fmt.allocPrint(alloc, "{{\"conjuncts\":[{s},{s}]}}", .{ filter_json, row_filter_json });
+}
+
 pub const Membership = enum {
     /// Candidate membership and final hydration use the admitted retrieval
     /// predicate, which already includes row authorization.
@@ -49,6 +62,14 @@ fn fieldSource(comptime field: RequestField) Source {
         .identity_read_generation,
         .remote_snapshot,
         .native_query_cut,
+        .read_mode,
+        .prefer_published_statement,
+        .minimum_revision,
+        .minimum_revision_token,
+        .minimum_revision_domain,
+        .minimum_statement,
+        .minimum_shard_revisions,
+        .telemetry_statement_id,
         .lake_read,
         .graph_owning_table,
         .graph_ttl_now_ns,
@@ -174,6 +195,7 @@ fn fieldSource(comptime field: RequestField) Source {
         .resolved_doc_filter_wire_context,
         .graph_query_diagnostic_sink,
         .public_query_started_ns,
+        .telemetry_preparation,
         .public_query_clock,
         .require_algebraic_filter_resolution,
         .distributed_text_stats,
@@ -237,6 +259,24 @@ test "artifact graph expansion operators cannot supply their own authorization o
     inline for (.{ "authorization_filter_query_json", "graph_table_read_authorizer", "derived_release", "recorded_context_audience", "privacy_policy_version", "remote_snapshot", "parsed_filter", "parsed_exclusion", "cancellation", "execution_deadline_ns" }) |field| {
         try std.testing.expect(@hasField(Request, field));
         try std.testing.expect(!@hasField(Operation, field));
+    }
+}
+
+test "artifact graph expansion inherits statement visibility and trace identity" {
+    const parent = Request{
+        .read_mode = .at_least,
+        .minimum_revision_token = "revision",
+        .minimum_statement = .{ .table_id = 7, .lineage = @splat(3), .instant = 42 },
+        .telemetry_statement_id = 71,
+        .telemetry_preparation = .{ .preflight_ns = 27 },
+    };
+    inline for (.{ Membership.authorized_rows, Membership.retrieval }) |scope| {
+        const child = derive(parent, scope, .{});
+        try std.testing.expectEqual(parent.read_mode, child.read_mode);
+        try std.testing.expectEqualStrings(parent.minimum_revision_token.?, child.minimum_revision_token.?);
+        try std.testing.expectEqualDeep(parent.minimum_statement, child.minimum_statement);
+        try std.testing.expectEqual(parent.telemetry_statement_id, child.telemetry_statement_id);
+        try std.testing.expectEqual(0, child.telemetry_preparation.elapsed());
     }
 }
 
@@ -590,11 +630,12 @@ pub fn Release(comptime Grant: type) type {
             inline for (comptime std.meta.tags(Field).*) |field| {
                 @field(sink, @tagName(field)) = switch (field) {
                     .ptr => self,
+                    .boundary_dispatch => response.Delivery.local_dispatch,
                     .start_fn => start,
                     .write_fn => write,
                     .typed_result => if (original.typed_result != null) .{ .ptr = self, .consume = typed } else null,
                     .native_graph_result => if (original.native_graph_result != null) .{ .ptr = self, .consume = graph } else null,
-                    .prefer_retained_snapshot, .max_bytes, .preparation_bytes, .spill_io, .consume_columns, .hydrator => @field(original, @tagName(field)),
+                    .authorization, .prefer_retained_snapshot, .max_bytes, .preparation_bytes, .spill_io, .consume_columns, .hydrator => @field(original, @tagName(field)),
                 };
             }
             return sink;
@@ -606,7 +647,7 @@ pub fn Release(comptime Grant: type) type {
             errdefer self.stream = .failed;
             try self.grant.?.revalidate();
             const sink = self.original.?;
-            try sink.start_fn(sink.ptr, size);
+            try sink.start(size);
             self.expected = size;
             self.stream = .started;
         }
@@ -620,7 +661,7 @@ pub fn Release(comptime Grant: type) type {
             if (bytes.len > self.expected - self.written) return error.QueryDeliveryFailed;
             if (bytes.len != 0) try self.grant.?.revalidate();
             const sink = self.original.?;
-            try sink.write_fn(sink.ptr, bytes);
+            try sink.write(bytes);
             self.written += bytes.len;
         }
 
@@ -631,7 +672,7 @@ pub fn Release(comptime Grant: type) type {
             self.stream = .failed;
             try self.grant.?.revalidate();
             const sink = @field(self.original.?, field).?;
-            try sink.consume(sink.ptr, value);
+            try sink.deliver(value);
             self.stream = .consumed;
         }
 
@@ -668,6 +709,85 @@ pub fn Release(comptime Grant: type) type {
             return result;
         }
     };
+}
+
+test "artifact graph expansion operators recheck each buffered projection with a fresh resolver" {
+    const Resolver = struct {
+        withdrawn: ?[]const u8 = null,
+
+        fn authorizer(self: *const @This()) types.GraphTableReadAuthorizer {
+            return .{ .ctx = self, .authorize_table = table, .authorize_projection = project };
+        }
+
+        fn table(_: ?*const anyopaque, a: std.mem.Allocator, logical: []const u8) !types.GraphTableReadAuthorization {
+            try std.testing.expectEqualStrings("targets", logical);
+            return .{ .allowed = true, .physical_table_name = try a.dupe(u8, "table:4") };
+        }
+
+        fn project(ctx: ?*const anyopaque, physical: []const u8, fields: []const []const u8) !types.RecordedContextAudience {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            try std.testing.expectEqualStrings("table:4", physical);
+            try std.testing.expectEqual(1, fields.len);
+            const narrowed = if (self.withdrawn) |name| std.mem.eql(u8, name, fields[0]) else false;
+            return .{
+                .artifacts = fields,
+                .allowed_source_ids = if (narrowed) &.{"t:1"} else &.{ "t:1", "t:2" },
+            };
+        }
+    };
+    const Grant = struct {
+        reads: *const ForeignReads,
+        current: *const Resolver,
+
+        pub fn revalidate(self: @This()) !void {
+            try self.reads.revalidateWith(std.testing.allocator, self.current.authorizer());
+        }
+    };
+    const a = std.testing.allocator;
+    const admitted = Resolver{};
+    for ([_]?[]const u8{ null, "brief", "topics" }) |withdrawn| {
+        var current = Resolver{};
+        var buffered = ForeignReads.init(a, admitted.authorizer());
+        defer buffered.deinit();
+        var release = Release(Grant){ .grant = .{ .reads = &buffered, .current = &current } };
+        {
+            var attempt = ForeignReads.init(a, buffered.authorizer());
+            defer attempt.deinit();
+            const ranked = derive(.{
+                .graph_table_read_authorizer = attempt.authorizer(),
+                .derived_release = release.checkpoint(),
+            }, .retrieval, .{});
+            var access = try ranked.graph_table_read_authorizer.?.authorize(a, "targets");
+            defer access.deinit(a);
+            var selector: [1][]const u8 = undefined;
+            for ([_][]const u8{ "brief", "topics" }) |field| {
+                selector[0] = field;
+                const child = derive(ranked, .authorized_rows, .{ .fields = &selector, .include_all_fields = false });
+                const audience = try child.graph_table_read_authorizer.?.authorizeProjection(access.physical_table_name.?, child.fields);
+                try std.testing.expectEqual(2, audience.allowed_source_ids.len);
+                try child.derived_release.?.revalidate();
+            }
+            selector[0] = "reused";
+            try attempt.revalidate(a);
+        }
+        // The original resolver and its borrowed field lists are gone. The
+        // physical target still grants the same read on both projections.
+        buffered.original = null;
+        current.withdrawn = withdrawn;
+        const payload =
+            \\{"brief":"summary","topics":["topic"]}
+        ;
+        const json = try a.dupe(u8, payload);
+        if (withdrawn != null) {
+            try std.testing.expectError(error.Forbidden, release.finish(a, .{ .json = json }));
+            current.withdrawn = null;
+            try std.testing.expectError(error.Forbidden, release.checkpoint().?.revalidate());
+        } else {
+            var result = try release.finish(a, .{ .json = json });
+            defer result.deinit(a);
+            try std.testing.expectEqualStrings(payload, result.json);
+        }
+    }
 }
 
 test "artifact graph expansion checks release before every owned or synchronous result" {

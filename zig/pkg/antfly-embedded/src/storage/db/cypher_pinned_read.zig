@@ -41,6 +41,22 @@ pub const Snapshot = struct {
     hierarchy_enrichments: []Enrichment = &.{},
     ttl_duration_ns: u64 = 0,
     pub const Graph = struct { name: []const u8, identity: cypher.catalog.IndexIdentity, context: graph.GraphIndex.EdgeReadContext, owner: *@import("catalog/index_manager.zig").IndexManager.GraphReadOwner };
+
+    /// A restored copy can share every logical identifier while mounting
+    /// different files and keys. Only the original primary can supply this cut.
+    pub fn requireCurrent(self: *const Snapshot, db: anytype) !void {
+        if (!self.primary.belongsTo(db.core.store)) return error.PreparedGenerationChanged;
+        const gate = &db.local_execution.row_policy_gate;
+        if (gate.currentPhase() != self.row_policy_phase or
+            gate.generation.load(.acquire) != self.row_policy_generation or
+            gate.catalog_epoch.load(.acquire) != self.row_policy_catalog_epoch) return error.RowPolicyCatalogChanged;
+    }
+
+    pub fn forkPrimary(self: *Snapshot, db: anytype) !docstore.DocStore.Txn {
+        try self.requireCurrent(db);
+        return self.primary.forkRead();
+    }
+
     pub fn deinit(self: *Snapshot) void {
         if (comptime engine.enabled) return @import("../engine.zig").call("cypherPinnedSnapshotDeinit", .{self}) catch @panic("incompatible storage owner");
         for (self.graphs) |*entry| {
@@ -67,7 +83,9 @@ pub fn capture(db: anytype, a: A, fence: anytype, definition: cypher.catalog.Gra
     return captureSelected(db, a, fence, names.items, @import("antfly_platform").time.realtimeNs());
 }
 pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const u8, now: u64) !Snapshot {
-    if (fence.owner != @as(*const anyopaque, db) or !fence.primary.active or !fence.replay.active) return error.CypherSnapshotRequired;
+    if (fence.owner != @as(*const anyopaque, db) or !fence.primary.active or !fence.replay.active or
+        fence.primary.admission != db.core.snapshot_admission or fence.replay.admission != db.core.snapshot_replay_admission)
+        return error.CypherSnapshotRequired;
     db.core.lockApplyShared();
     var locked = true;
     defer if (locked) db.core.unlockApplyShared();
@@ -82,8 +100,9 @@ pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const
     const policy_epoch = policy.catalog_epoch.load(.acquire);
     var schema = db.core.acquireSchemaView();
     defer if (schema) |*view| view.release();
-    var primary = try db.core.store.beginReadTxn();
+    var primary = try db.core.store.beginStatementRead(db, .retain);
     errdefer primary.abort();
+    try db.requireCypherPrimaryAdmission(&primary);
     const population = if (try @import("doc_identity.zig").readVisibilitySummaryTxn(&primary)) |summary| summary.live_ordinals else null;
     var indexes = db.core.relational_indexes.acquire();
     errdefer if (indexes) |*pinned| pinned.deinit();
@@ -119,12 +138,16 @@ pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const
         if (duplicate) continue;
         // `_hierarchy` is read from the published hierarchy, not an index cut.
         if (std.mem.eql(u8, index_name, @import("hierarchy_graph.zig").index_name)) continue;
-        const identity = (try db.cypherGraphIndexIdentity(a, index_name)) orelse return error.IndexNotFound;
-        db.core.lockApplyShared();
+        try db.lockApplySharedForGraphRead();
         defer db.core.unlockApplyShared();
+        const identity = (try db.cypherGraphIndexIdentityLocked(a, index_name)) orelse return error.IndexNotFound;
         const owner = try db.core.index_manager.retainGraphReadOwner(index_name);
         errdefer owner.release();
         const entry = db.core.graphIndex(index_name) orelse return error.IndexNotFound;
+        // Base rows and contributor history can be committed separately.
+        // Never wait for an in-flight replay while holding a capture fence.
+        if (!entry.apply_mutex.tryLock()) return error.CypherSnapshotNotReady;
+        defer entry.apply_mutex.unlock();
         var context = try entry.index.beginEdgeReadContextWithProof(.both);
         errdefer context.deinit();
         const name = try a.dupe(u8, index_name);
@@ -141,6 +164,7 @@ pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const
 /// Synchronous projection over the same retained primary/index/policy cut as
 /// scan(). Relational readers enforce policy and TTL before exposing a borrow.
 pub fn visit(db: anytype, a: A, cut: *Snapshot, from: []const u8, to: []const u8, input: types.ScanOptions, visitor: types.ScanVisitor) !void {
+    try cut.requireCurrent(db);
     var schema = db.core.acquireSchemaView();
     defer if (schema) |*view| view.release();
     if ((if (schema) |view| view.version() else 0) != cut.schema_version) return error.CatalogGenerationChanged;
@@ -160,6 +184,7 @@ pub fn visit(db: anytype, a: A, cut: *Snapshot, from: []const u8, to: []const u8
     try session.checkpoint();
 }
 pub fn scan(db: anytype, a: A, cut: *Snapshot, from: []const u8, to: []const u8, input: types.ScanOptions) !types.ScanResult {
+    try cut.requireCurrent(db);
     var schema = db.core.acquireSchemaView();
     defer if (schema) |*view| view.release();
     if ((if (schema) |view| view.version() else 0) != cut.schema_version) return error.CatalogGenerationChanged;
@@ -172,7 +197,7 @@ pub fn scan(db: anytype, a: A, cut: *Snapshot, from: []const u8, to: []const u8,
     if (schema != null and schema.?.storageMode() == .relational) {
         opts.sql_document_preimage = true;
         var statement: @TypeOf(db.*).RelationalStatementSnapshot = retained: {
-            var read = try cut.primary.forkRead();
+            var read = try cut.forkPrimary(db);
             errdefer read.abort();
             const lease = try db.acquireCypherReadAuthority(temporary, opts.row_policy_principal_proof, opts.row_policy_database);
             break :retained .{ .index_catalog_captured = true, .indexes = if (cut.indexes) |pinned| .{ .head = pinned.head, .plan = pinned.plan.clone() } else null, .read = read, .schema_version = cut.schema_version, .row_policy_lease = lease, .row_policy_phase = cut.row_policy_phase, .row_policy_generation = cut.row_policy_generation, .row_policy_catalog_epoch = cut.row_policy_catalog_epoch };
@@ -207,6 +232,7 @@ pub fn get(db: anytype, a: A, cut: *Snapshot, key: []const u8, opts: types.Looku
 /// One native batch owns one schema/policy/read cut and one projection plan.
 /// Results retain input order and missing/hidden identities remain null.
 pub fn getMany(db: anytype, a: A, cut: *Snapshot, keys: []const []const u8, input: types.ScanOptions) ![]?types.LookupResult {
+    try cut.requireCurrent(db);
     if (keys.len > 128) return error.CypherOwnerBudgetExceeded;
     var scratch = std.heap.ArenaAllocator.init(cypher.backend.reclaimingAllocator(a));
     defer scratch.deinit();
@@ -264,7 +290,7 @@ pub fn getMany(db: anytype, a: A, cut: *Snapshot, keys: []const []const u8, inpu
     defer authority.release();
     const evaluation = try db.captureDocumentPolicy(temporary, schema, opts, cut);
     defer if (evaluation) |check| check.deinit();
-    var read = try cut.primary.forkRead();
+    var read = try cut.forkPrimary(db);
     defer read.abort();
     const projection = @import("document_query.zig");
     const lookup: types.LookupOptions = .{ .privacy_policy_version = opts.privacy_policy_version, .fields = opts.fields, .cypher_presence_fields = opts.cypher_presence_fields, .cypher_projection_json = opts.cypher_projection_json, .include_all_fields = opts.include_all_fields };
@@ -331,11 +357,12 @@ pub fn adjacencyRoutes(a: A, cut: *Snapshot) ![]const cypher.backend.AdjacencyRo
 }
 
 pub fn edges(db: anytype, a: A, cut: *Snapshot, name: []const u8, key: []const u8, edge_types: []const []const u8, direction: graph.EdgeDirection, cursor: ?graph.CypherEdgeScanCursor, limits: graph.EdgePageLimits) !graph.CypherEdgePage {
+    try cut.requireCurrent(db);
     if (std.mem.eql(u8, name, @import("hierarchy_graph.zig").index_name)) {
         db.core.lockApplyShared();
         defer db.core.unlockApplyShared();
         var page_cut = cut.*;
-        page_cut.primary = try cut.primary.forkRead();
+        page_cut.primary = try cut.forkPrimary(db);
         defer page_cut.primary.abort();
         return db.hierarchyCypherEdgePageLocked(a, key, edge_types, direction, cursor, limits, &page_cut);
     }
@@ -344,10 +371,8 @@ pub fn edges(db: anytype, a: A, cut: *Snapshot, name: []const u8, key: []const u
     } else return error.IndexNotFound;
     db.core.lockApplyShared();
     defer db.core.unlockApplyShared();
-    const config = db.core.index_manager.get(name) orelse return error.CatalogGenerationChanged;
-    const identity = db.core.index_manager.coverageIdentityForIndex(name) orelse return error.CatalogGenerationChanged;
-    const fingerprint = identity.config_fingerprint orelse try @import("../internal_keys.zig").derivedCoverageConfigFingerprint(a, config.config_json);
-    if (identity.generation != pinned.identity.incarnation or fingerprint != pinned.identity.config_hash) return error.CatalogGenerationChanged;
+    const identity = (try db.cypherGraphIndexIdentityLocked(a, name)) orelse return error.CatalogGenerationChanged;
+    if (identity.incarnation != pinned.identity.incarnation or identity.config_hash != pinned.identity.config_hash) return error.CatalogGenerationChanged;
     const entry = db.core.graphIndex(name) orelse return error.CatalogGenerationChanged;
     var page_read = try pinned.context.fork();
     defer page_read.deinit();

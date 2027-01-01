@@ -32,6 +32,7 @@ import tempfile
 
 from cache_overlay import compile_state, link_children, own
 from check_image_owner_cache import construction_sources, run_phase
+from owner_build_options import add_owner_build_options, owner_build_flags
 
 ZIG = Path(__file__).resolve().parents[1]
 SOURCES = {
@@ -81,12 +82,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument(
-        "--no-local-inference",
-        dest="local_inference",
-        action="store_false",
-        help="Build all cache phases with -Dlocal-inference=false.",
-    )
+    add_owner_build_options(parser)
     args = parser.parse_args(argv)
     if args.timeout < 1:
         parser.error("timeout must be positive")
@@ -105,7 +101,7 @@ def build_command(args):
         "-Dshared-image-operations=true",
         "-Doptimize=debug",
         "-Dstrip=true",
-        *([] if args.local_inference else ["-Dlocal-inference=false"]),
+        *owner_build_flags(args),
         "-Dcpu=baseline",
         "-Dmetal=false",
         "-Dcuda=false",

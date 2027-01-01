@@ -17,6 +17,7 @@
 //! derives identity high water, schema generations and attribute references;
 //! private ingress cannot supply an already fabricated attachment directory.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const calls = @import("../system_catalog/server_call.zig");
@@ -66,7 +67,7 @@ fn preparePhased(a: A, store: anytype, group: u64, request: calls.RelationTrigge
         .create => |create| block: {
             phase.* = .routine;
             const bytes = try store.sqlRoutineSnapshot(a, group, routines.SnapshotRequest{ .targets = &.{}, .reference = create.function, .kind = .function }, local.api_operation.RequestContext{});
-            const snapshot = try std.json.parseFromSliceLeaky(routines.Snapshot, a, bytes, .{});
+            const snapshot = try record_reader.parseFromSliceLeaky(routines.Snapshot, a, bytes, .{});
             try snapshot.validate(.{ .targets = &.{}, .reference = create.function, .kind = .function });
             if (!std.mem.eql(u8, &snapshot.incarnation, &request.guard.incarnation)) return error.CatalogGenerationChanged;
             const function = snapshot.found orelse return error.SqlUndefinedFunction;

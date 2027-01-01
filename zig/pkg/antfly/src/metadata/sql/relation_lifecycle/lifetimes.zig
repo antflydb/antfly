@@ -18,6 +18,7 @@
 //! records contain ownership/digests, never user row payloads or a second SQL
 //! catalog. Session close and node recovery enumerate bounded owner cuts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const persistence = local.common_topology_records.RelationPersistence;
 const Table = local.common_topology_records.TableRecord;
@@ -83,7 +84,7 @@ pub fn read(a: A, reader: anytype, group: u64, table: u64) !?Entry {
     var key: [256]u8 = undefined;
     const raw = (try optional(reader, try tableKey(&key, group, table))) orelse return null;
     if (raw.len > max_record_bytes) return error.InvalidSqlRelationPersistence;
-    var parsed = try std.json.parseFromSlice(Entry, a, raw, .{});
+    var parsed = try record_reader.parseFromSlice(Entry, a, raw, .{});
     defer parsed.deinit();
     const entry = parsed.value;
     try entry.validate();

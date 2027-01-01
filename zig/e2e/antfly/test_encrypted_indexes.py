@@ -49,6 +49,7 @@ def test_dense_audit_accounts_for_payloads_without_current(
     extra = retired / "wal-1.afpw"
     extra.touch()
     seen = []
+    at_eof = True
 
     def verify(binary, primary, owner, ring, name, command, path, *args):
         seen.append((command, path))
@@ -82,7 +83,7 @@ def test_dense_audit_accounts_for_payloads_without_current(
                 "kind": "hbc_posting",
                 "generation": 1,
                 "checkpoint_prefix": 1,
-                "checkpoint_at_eof": True,
+                "checkpoint_at_eof": at_eof,
                 "aes256_gcm_records": 1,
             }
         generation = 7 if path == segment else 0
@@ -100,11 +101,40 @@ def test_dense_audit_accounts_for_payloads_without_current(
     assert ("index-wal", extra) not in seen
     extra.write_bytes(b"no control")
     extra_fields = {}
-    encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    at_eof = False
+    notes = {}
+    pending = encrypted_indexes.verify_dense_postings(
+        *probe_args, "dense", recovery_notes=notes
+    )
+    assert pending == {extra, active / "wal-1.afpw"}
+    assert notes[extra]["serving_postings"] is False
+    assert notes[active / "wal-1.afpw"]["serving_postings"] is True
     assert ("index-wal", extra) in seen
     extra_fields["committed_bytes"] = 1
     with pytest.raises(ValueError, match="wal-1.afpw"):
         encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+
+    # A torn replacement of the serving checkpoint cannot exempt an older
+    # generation from authentication or make its WAL a committed extent.
+    staged = active / "CURRENT.tmp-905"
+    staged.write_bytes(b"partial")
+    with pytest.raises(ValueError, match="wal-1.afpw"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
+    extra_fields.clear()
+    with pytest.raises(ValueError, match="unfinished vector publication"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    seen.clear()
+    interrupted_notes = {}
+    interrupted = encrypted_indexes.scan_interrupted_dense_postings(
+        *probe_args, "dense", recovery_notes=interrupted_notes
+    )
+    assert interrupted == set(interrupted_notes) == pending | {staged}
+    assert ("index-artifact", segment) in seen
+    for wal in pending:
+        assert interrupted_notes[wal] == notes[wal]
+    assert staged.read_bytes() == b"partial"
 
 
 def test_dense_postings_use_physical_index_names(tmp_path, monkeypatch, probe_args):
@@ -720,6 +750,56 @@ def test_vector_audit_verifies_sealed_active_and_retained_files(
                 False if note["generation"] == 3 else None
             )
         assert seen == {path.name for path in store.iterdir()}
+
+    # The writer may have died before renaming a complete or torn
+    # checkpoint. The recovery scan cannot make an invalid WAL valid.
+    staged = store / "CURRENT.tmp-905"
+    staged.write_bytes(b"partial")
+    with pytest.raises(ValueError, match="unfinished vector publication"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    notes = {}
+    seen.clear()
+    if fault and fault != "tail":
+        with pytest.raises(ValueError, match="member|segment|WAL"):
+            encrypted_indexes.scan_interrupted_dense_postings(
+                *probe_args, "dense", recovery_notes=notes
+            )
+    else:
+        interrupted = encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes=notes
+        )
+        assert interrupted == set(notes) == pending | {staged}
+        assert seen == {p.name for p in store.iterdir() if p != staged}
+    assert staged.read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize(
+    "suffix", ["", "01", "-1", "18446744073709551616", "9.partial"]
+)
+def test_recovery_rejects_unknown_vector_checkpoint_name(tmp_path, probe_args, suffix):
+    store = tmp_path / "vector-blocks"
+    store.mkdir()
+    (store / ("CURRENT.tmp-" + suffix)).touch()
+    with pytest.raises(ValueError, match="invalid vector checkpoint staging file"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
+
+
+def test_recovery_requires_the_published_vector_checkpoint(tmp_path, probe_args):
+    store = tmp_path / "vector-blocks"
+    store.mkdir()
+    sibling = store / "CURRENT.tmp-0"
+    sibling.touch()
+    with pytest.raises(ValueError, match="missing published vector checkpoint"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
+    (store / "CURRENT").hardlink_to(sibling)
+    with pytest.raises(ValueError, match="invalid vector checkpoint staging file"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
 
 
 def test_stopped_vector_inventory_keeps_retired_segments_and_nonempty_wals(tmp_path):

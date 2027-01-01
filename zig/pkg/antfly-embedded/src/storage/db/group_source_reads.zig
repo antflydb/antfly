@@ -16,6 +16,7 @@
 //! Snapshot-bounded private read ports. Wire cursors use base64 so physical
 //! keys (including NUL and non-UTF8 bytes) never pass through JSON strings.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const groups = @import("group_sources.zig");
 const index = @import("group_source_index.zig");
 const state = @import("group_source_state.zig");
@@ -112,7 +113,7 @@ pub fn directory(a: A, txn: anytype, prefix: []const u8, after: []const u8, limi
             }
             try rows.append(a, .{ .key_base64 = try encode(a, payload), .value_base64 = try encode(a, value) });
         } else {
-            const group = try std.json.parseFromSliceLeaky(state.Group, a, payload, .{});
+            const group = try record_reader.parseFromSliceLeaky(state.Group, a, payload, .{});
             if (!bounds.contains(try group.anchor(a)) or !try state.hasPending(a, txn, group)) {
                 row = try cursor.next();
                 continue;

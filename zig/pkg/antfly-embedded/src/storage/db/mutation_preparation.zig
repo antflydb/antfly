@@ -1102,8 +1102,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         pub fn restorePreparedEnrichmentsForRows(self: anytype, a: Allocator, req: types.BatchRequest, extracted: []const mapper.ExtractedWrite, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, packet: execution_resources.PreparedEnrichments) !PrecomputedGeneratedBatch {
-            if (packet.mode == .seeds) return restoreSeedPreparation(a, req, plan, packet);
             try requirePreparedEnrichmentCatalog(self, a, packet, plan);
+            if (packet.mode == .seeds) return restoreSeedPreparation(a, req, plan, packet);
             if (!@import("commit_requirements.zig").catalogSupportedFor(plan.*, if (packet.version == 1) .replay_v1 else .admission)) return error.InvalidBatchRequest;
             var budget = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             var supplied: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
@@ -1138,7 +1138,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (plan.artifact_catalogs) |catalogs| {
                 if (std.mem.eql(u8, &packet.catalog_digest, &catalogs.digest())) return;
             }
-            if (packet.mode != .direct) return error.VersionConflict;
+            // Both seeds and direct effects are frozen against the same
+            // ordered authority. An older local plan cannot cast a negative
+            // vote for an input the ordered catalog still accepts.
             const authority = packet.authority orelse return error.VersionConflict;
             const inventory = @import("artifact_inventory.zig");
             var txn = try S.ownerField(self, "core").*.store.beginProbeTxn();
@@ -2250,7 +2252,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     errdefer if (text_owned) memo.alloc.free(text);
                     const generation = try memo.generation(embedder, requestEmbeddingName(request));
                     const forced = containsName(force_names, requestArtifactName(request)) or containsName(force_names, requestEmbeddingName(request));
-                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), generation.revision);
+                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), generation.cacheRevision());
                     if (memo.dense.contains(key_value) or pending.contains(key_value)) {
                         memo.alloc.free(text);
                         text_owned = false;
@@ -2392,9 +2394,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     var text_owned = true;
                     errdefer if (text_owned) memo.alloc.free(text);
-                    const revision = try memo.sparseRevision(embedder, requestEmbeddingName(request));
+                    const generation = try memo.sparseGeneration(embedder, requestEmbeddingName(request));
+                    const revision = generation.revision;
                     const forced = containsName(force_names, requestArtifactName(request)) or containsName(force_names, requestEmbeddingName(request));
-                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), revision);
+                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), generation.cacheRevision());
                     if (memo.sparse.contains(key_value) or pending.contains(key_value)) {
                         memo.alloc.free(text);
                         text_owned = false;

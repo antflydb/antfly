@@ -408,6 +408,36 @@ directory holds adapters for the external `search-benchmark-game` harness:
 `antfly-zig` delegates to the root `search-bench` step, and `tantivy-kernel` is
 the Tantivy comparison engine. See [the full-text benchmark](bench/full_text/BENCHMARK.md).
 
+### Stable sorting and JSON decoding
+
+Use `common/stable_sort.zig` in embedded code or
+`@import("antfly_local_sources").common_stable_sort` in server code when
+equal keys must retain input order. Debug shares the rotation code and uses
+up to 512 elements of stack scratch, capped at 32 KiB unless a single element
+is larger. Large merges can move O(n log² n) elements over the whole sort.
+Other modes alias `std.mem.sort`.
+
+Use `@import("antfly-json").records` for typed server and embedded reads.
+Debug shares field lookup for ordinary structs of up to 255 fields.
+Small value-tree conversions (fewer than eight fields), custom parse hooks,
+tuples and unsupported layouts use standard decoding. Other modes use
+`std.json` directly. Dynamic `std.json.Value` trees and scalar reads can use
+the standard parser directly. The standalone WAL-only WebAssembly host
+keeps its two standard reads to avoid a new build dependency.
+
+Generated HTTP body parsers use `antfly-json.openApi` in all modes. It
+checks schema metadata before using the shared reader and delegates
+unsupported schemas to the standard parser. Change the module configuration
+in `build_support/openapi.zig` and regenerate the checked-in sources together.
+
+Run `python3 tools/measure_json_wire.py HEAD --operation collections --rounds 31`
+from this directory. Use `--operation structures` for stable sort and placement
+maps. Use `--operation cache-wire` for three borrowed-pointer maps and five
+replication envelopes. It checks the removed entries and the hash of the
+serialized bytes against standard map and writer implementations. Compare paired timings and stripped size separately. Some controls
+use the same implementation in both binaries, so a small nonzero difference
+can reflect code placement or measurement variability.
+
 ### PDF-only iteration
 
 Build the native PDF machinery without the Antfly server or storage kernel:

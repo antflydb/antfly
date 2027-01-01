@@ -371,6 +371,19 @@ pub fn statsSnapshot(
     return .ok;
 }
 
+pub fn directoryStoreId(raw: ?*anyopaque, version: u32, present: *u8, store_id: *[16]u8) callconv(.c) abi.Status {
+    present.* = 0;
+    store_id.* = @splat(0);
+    if (version != abi.abi_version) return .invalid_abi;
+    const handle = asHandle(raw) orelse return .invalid_argument;
+    const scope = handle.wal.directoryStoreId() catch |err| return statusFromError(err);
+    if (scope) |id| {
+        store_id.* = id;
+        present.* = 1;
+    }
+    return .ok;
+}
+
 pub fn lastLsn(raw: ?*anyopaque, out_last_lsn: *u64) callconv(.c) abi.Status {
     out_last_lsn.* = 0;
     const handle = asHandle(raw) orelse return .invalid_argument;

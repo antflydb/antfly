@@ -20,12 +20,36 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
 
 	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
+
+// Respect explicit native bindings, including legacy top-level selectors.
+// Never mutate the caller's settings when supplying canonical defaults.
+func extractionResourceConfig(field string, input map[string]any) map[string]any {
+	if _, ok := input["source"]; ok {
+		return input
+	}
+	source := resourceMetadata(field)
+	for _, key := range []string{"content_type", "version"} {
+		_, literal := input[key]
+		_, selector := input[key+"_field"]
+		if literal || selector {
+			delete(source, key+"_field")
+		}
+	}
+	if len(source) == 0 {
+		return input
+	}
+	config := make(map[string]any, len(input)+1)
+	maps.Copy(config, input)
+	config["source"] = source
+	return config
+}
 
 // PreviewProcessing constructs native declarations without writes or provider
 // calls. Provider-specific model/prompt settings remain ordinary native config.
@@ -40,7 +64,8 @@ func PreviewProcessing(input management.ProcessingPreset) (management.Processing
 	case "extract":
 		preset.Field = ""
 		preset.ResourceField = "content.resource"
-		preset.Producer = map[string]any{"type": "document_extraction", "config": input.ProducerConfig}
+		config := extractionResourceConfig(preset.ResourceField, input.ProducerConfig)
+		preset.Producer = map[string]any{"type": "document_extraction", "config": config}
 	case "transcription":
 		preset.Field = ""
 		preset.ResourceField = "content.resource"

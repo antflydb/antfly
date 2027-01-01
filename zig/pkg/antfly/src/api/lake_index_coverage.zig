@@ -17,6 +17,7 @@
 //! Provider versions are required; file sizes and snapshot labels alone cannot
 //! authorize persistent index reuse. Footer discovery does not change identity.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const Source = local.serverless_query_lake_serving.ServingSource;
 const Context = local.serverless_query_lake_read_context.Context;
@@ -178,7 +179,7 @@ pub fn pinData(source: *Source, context: Context, previous: ?local.serverless_ex
     const order: []usize = if (sorted) &.{} else try a.alloc(usize, files.len);
     defer a.free(order);
     for (order, 0..) |*index, i| index.* = i;
-    if (!sorted) std.mem.sort(usize, order, source.inventory, struct {
+    if (!sorted) stable_sort.sort(usize, order, source.inventory, struct {
         fn less(inventory: local.serverless_external_source_types.Inventory, left: usize, right: usize) bool {
             return std.mem.order(u8, inventory.files[left].file_id, inventory.files[right].file_id) == .lt;
         }

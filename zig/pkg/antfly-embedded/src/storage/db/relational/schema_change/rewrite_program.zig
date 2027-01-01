@@ -16,6 +16,8 @@
 //! Pure immutable rewrite program binding shared by API admission and native
 //! snapshot/tail evaluation. No DB owner or filesystem authority is imported.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const contract = @import("rewrite_contract.zig");
 const transform = @import("../rows/row_transform.zig");
 const staging = @import("../../restore_staging_contract.zig");
@@ -91,7 +93,7 @@ pub const ProgramSet = struct {
             initialized += 1;
             for (programs[0 .. initialized - 1]) |previous| if (previous.source.version() == program.source.version()) return error.InvalidRestoreStagingCommand;
         }
-        std.mem.sort(transform.Program, programs, {}, struct {
+        stable_sort.sort(transform.Program, programs, {}, struct {
             fn less(_: void, a: transform.Program, b: transform.Program) bool {
                 return a.source.version() < b.source.version();
             }
@@ -146,7 +148,7 @@ pub const ProgramSet = struct {
             if (!std.mem.eql(u8, &actual_active, &self.document_active_digest)) return error.RestoreStagingScopeChanged;
         }
         for (definitions) |json| {
-            var parsed = try std.json.parseFromSlice(struct { version: u32 = 0 }, alloc, json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(struct { version: u32 = 0 }, alloc, json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             if (self.document_validator != null) {
                 if (self.document_read_validator) |read| if (read.schema.version == parsed.value.version) {

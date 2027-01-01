@@ -18,6 +18,7 @@
 //! Allocating methods borrow an attempt arena, except release which owns its
 //! temporary arena. Receipts contain bounded recovery authority, never row WAL.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources").api_local_table_writes;
 const control = @import("source_control.zig");
 const delivery = @import("source_delivery.zig");
@@ -401,7 +402,7 @@ pub const Adapter = struct {
         try self.validateScope(scope);
         try pending.validate();
         if (pending.destination != .native or !std.mem.eql(u8, &pending.plan_digest, &planDigest(scope, pending.delivery_manifest))) return error.SourcePayloadConflict;
-        const value = std.json.parseFromSliceLeaky(Manifest, a, pending.delivery_manifest, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        const value = record_reader.parseFromSliceLeaky(Manifest, a, pending.delivery_manifest, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.SourceAdmissionCorrupt,
         };
@@ -508,7 +509,7 @@ pub const Adapter = struct {
     fn receipt(self: *Adapter, a: A, scope: control.Scope, bytes: []const u8) !Receipt {
         try self.validateScope(scope);
         if (bytes.len == 0 or bytes.len > 8192) return error.SourceAdmissionCorrupt;
-        const value = std.json.parseFromSliceLeaky(Receipt, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        const value = record_reader.parseFromSliceLeaky(Receipt, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.SourceAdmissionCorrupt,
         };

@@ -17,6 +17,7 @@
 //! and coordinator records travel with their logical owner, while global
 //! covering/work indexes are reconstructed under the receiver's writer fence.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const groups = @import("group_sources.zig");
 const identity = @import("group_source_identity.zig");
 const index = @import("group_source_index.zig");
@@ -96,7 +97,7 @@ pub fn validate(a: A, selected: []const u8, value: ?[]const u8) !void {
             // The table identity is supplied by the certified transfer scope
             // during companion reconstruction. Verify key-bound bytes here.
             if (raw.len < 36 or !std.mem.eql(u8, raw[0..4], "GSI1") or !std.mem.eql(u8, raw[raw.len - 32 ..], &queue.checksum(selected, raw[4 .. raw.len - 32]))) return error.InvalidGroupedSourceTransfer;
-            const projection = try std.json.parseFromSliceLeaky(index.Projection, a, raw[4 .. raw.len - 32], .{});
+            const projection = try record_reader.parseFromSliceLeaky(index.Projection, a, raw[4 .. raw.len - 32], .{});
             if (!std.mem.eql(u8, projection.member.document, owner.document)) return error.InvalidGroupedSourceTransfer;
         },
         identity.outbox_kind => {
@@ -108,7 +109,7 @@ pub fn validate(a: A, selected: []const u8, value: ?[]const u8) !void {
             const payload = try metadataPayload(selected, raw);
             _ = try std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{});
             if (owner.suffix.len == 1 and owner.suffix[0] == 13) {
-                const membership = try std.json.parseFromSliceLeaky(state.UnitMembership, a, payload, .{});
+                const membership = try record_reader.parseFromSliceLeaky(state.UnitMembership, a, payload, .{});
                 _ = try state.membershipSnapshotKey(a, owner.document, membership);
             }
         },
@@ -141,7 +142,7 @@ pub fn reconstruct(a: A, txn: anytype, table: u128, selected: []const u8, value:
         identity.metadata_kind => {
             if (owner.suffix[0] == 11) {
                 const payload = try metadataPayload(selected, value.?);
-                const epoch = try std.json.parseFromSliceLeaky(struct { revision: u64 }, a, payload, .{ .ignore_unknown_fields = true });
+                const epoch = try record_reader.parseFromSliceLeaky(struct { revision: u64 }, a, payload, .{ .ignore_unknown_fields = true });
                 try state.ensureLeaseFloor(a, txn, table, epoch.revision);
             }
             if (owner.suffix[0] == 1) {

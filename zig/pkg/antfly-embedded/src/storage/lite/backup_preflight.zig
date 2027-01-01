@@ -16,6 +16,7 @@
 //! Dependency inventory is independent of destination evaluation. No producer,
 //! template helper, network client, or target database is executed here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const codec = @import("../backup_codec.zig");
@@ -215,7 +216,7 @@ pub const Report = struct {
         defer if (parsed) |*p| p.deinit();
         if (destination_json) |bytes| {
             if (bytes.len > 1024 * 1024) return error.PreflightLimitExceeded;
-            parsed = try std.json.parseFromSlice(Destination, self.allocator, bytes, .{});
+            parsed = try record_reader.parseFromSlice(Destination, self.allocator, bytes, .{});
             if (parsed.?.value.version != 1 or parsed.?.value.configuration_id.len == 0) return error.InvalidDestinationCapabilities;
             for (parsed.?.value.requirements, 0..) |cap, i| {
                 if (cap.requirement_sha256.len != 64) return error.InvalidDestinationCapabilities;
@@ -564,7 +565,7 @@ pub const Inspector = struct {
             var normalized_group: ?[]u8 = null;
             defer if (normalized_group) |json| self.allocator.free(json);
             if (raw_group.len > 0) {
-                const parsed = try std.json.parseFromSlice(@import("../db/group_sources.zig").Config, self.allocator, raw_group, .{});
+                const parsed = try record_reader.parseFromSlice(@import("../db/group_sources.zig").Config, self.allocator, raw_group, .{});
                 defer parsed.deinit();
                 try parsed.value.validate();
                 const json = try std.json.Stringify.valueAlloc(self.allocator, parsed.value, .{});
@@ -607,7 +608,7 @@ pub const Inspector = struct {
     fn replicationSources(self: *@This(), raw: Value) !void {
         if (raw != .array) return error.InvalidBackupRequest;
         const Source = @import("antfly_metadata_openapi").ReplicationSource;
-        var parsed = try std.json.parseFromValue([]Source, self.allocator, raw, .{});
+        var parsed = try record_reader.parseFromValue([]Source, self.allocator, raw, .{});
         defer parsed.deinit();
         if (parsed.value.len > self.options.max_definitions) return error.PreflightLimitExceeded;
         for (parsed.value) |source| {
@@ -631,7 +632,7 @@ pub const Inspector = struct {
     }
 
     fn priorContext(self: *@This(), value: Value) !void {
-        const parsed = try std.json.parseFromValue(@import("../db/group_sources.zig").PriorContext, self.allocator, value, .{});
+        const parsed = try record_reader.parseFromValue(@import("../db/group_sources.zig").PriorContext, self.allocator, value, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         try self.selector("prior_context.render", parsed.value.render, parsed.value.artifact, .prior_context, false, false);

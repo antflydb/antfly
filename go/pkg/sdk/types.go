@@ -279,8 +279,9 @@ type (
 	TransformOpType = oapi.TransformOpType
 
 	// Key scan types
-	ScanKeysRequest = oapi.ScanKeysRequest
-	LookupKeyParams = oapi.LookupKeyParams
+	ScanKeysRequest                    = oapi.ScanKeysRequest
+	LookupKeyParams                    = oapi.LookupKeyParams
+	LookupNamespaceTableDocumentParams = oapi.LookupNamespaceTableDocumentParams
 
 	// AI Agent types
 	ClassificationTransformationResult = oapi.ClassificationTransformationResult

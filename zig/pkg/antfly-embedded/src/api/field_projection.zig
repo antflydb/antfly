@@ -17,6 +17,7 @@
 //! existing SQL scalar IR/VM; CASE and NULL semantics have one implementation.
 //! Binding discovers all dependencies for authorization without loading them.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sql = @import("../sql/scalar.zig");
 const ast = @import("../sql/ast.zig");
 const A = std.mem.Allocator;
@@ -99,7 +100,7 @@ fn prepareRequest(a: A, request: Request) !Encoding {
     return .{ .json = try std.json.Stringify.valueAlloc(a, request, .{}), .plan = checked };
 }
 pub fn decode(a: A, encoded: []const u8) !Plan {
-    var request = try std.json.parseFromSlice(Request, a, encoded, .{});
+    var request = try record_reader.parseFromSlice(Request, a, encoded, .{});
     defer request.deinit();
     return Plan.init(a, request.value);
 }
@@ -276,7 +277,7 @@ pub const Plan = struct {
         try std.json.Stringify.value(input, .{}, &counter.writer);
         if (counter.fullCount() > 16 * 1024 * 1024) return error.DecisionLimitExceeded;
         const owned = try std.json.Stringify.valueAlloc(a, input, .{});
-        const request = try std.json.parseFromSliceLeaky(Request, a, owned, .{});
+        const request = try record_reader.parseFromSliceLeaky(Request, a, owned, .{});
         if (request.fields.len > 4160 or request.params != .object) return error.InvalidQueryRequest;
         self.params = request.params;
         var hasher = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&.{});

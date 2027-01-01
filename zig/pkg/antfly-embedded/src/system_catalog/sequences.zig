@@ -18,6 +18,7 @@
 //! transaction but not its schema revision. These pure values grant no write
 //! authority: the existing Raft owner must validate identity and commit them.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub const Integer = enum {
     int16,
@@ -266,7 +267,7 @@ pub const Descriptor = struct {
     }
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Descriptor {
         if (bytes.len > 2048) return error.InvalidSequenceDefinition;
-        var parsed = std.json.parseFromSlice(Descriptor, a, bytes, .{}) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Descriptor, a, bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSequenceDefinition,
         };

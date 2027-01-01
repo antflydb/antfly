@@ -16,6 +16,7 @@
 //! Storage-authored local publication receipts. Provider bytes and skip state
 //! cannot certify a parent revision. Ordered owners use causal proofs instead.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const prefix = "\x00\x00__artifact_local_publication:";
 const keys = @import("../internal_keys.zig");
@@ -97,7 +98,7 @@ pub fn stageCatalogCompatibility(a: A, txn: anytype) !void {
         error.NotFound => return,
         else => return err,
     };
-    const parsed = try std.json.parseFromSlice([]@import("catalog/enrichment_catalog.zig").EnrichmentConfig, a, raw, .{});
+    const parsed = try record_reader.parseFromSlice([]@import("catalog/enrichment_catalog.zig").EnrichmentConfig, a, raw, .{});
     defer parsed.deinit();
     for (parsed.value) |entry| {
         if (entry.kind != .asset or entry.execution_json.len == 0) continue;

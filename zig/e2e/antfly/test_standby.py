@@ -47,6 +47,7 @@ from conftest import (
     wait_for_listener,
     wait_for_server,
 )
+import retained_statement_qualification as statements
 from port_reservations import LoopbackPortReservations
 from recovery_files import BLOCK, assert_same_contents, file_sha256
 from replication_recovery_workload import (
@@ -168,6 +169,7 @@ class HAStandaloneNode:
         self.admin_token = admin_token
         self.proc: subprocess.Popen[str] | None = None
         self.extra_runtime_args: list[str] = []
+        self.metadata_keyring: Path | None = None
 
     @property
     def node_root(self) -> Path:
@@ -314,6 +316,8 @@ class HAStandaloneNode:
     def _launch(self, command):
         command.extend(self.extra_runtime_args)
         env = os.environ.copy()
+        if self.metadata_keyring is not None:
+            env["ANTFLY_STANDALONE_METADATA_KEYRING"] = str(self.metadata_keyring)
         if self.admin_token_env is not None:
             command.extend(["--admin-token-env", self.admin_token_env])
             assert self.admin_token is not None
@@ -725,6 +729,18 @@ class HACluster:
             setup.callback(self.standby.close)
             setup.pop_all()
 
+    def remount_stopped_volume(self, volume_offline):
+        """Release both writers and their diagnostics before remounting the HA roots."""
+        nodes = self.primary, self.standby
+        assert all(node.proc is None for node in nodes)
+        for node in nodes:
+            node.log_file.close()
+        with volume_offline():
+            assert not self.root.exists()
+        assert self.root.parent.is_mount() and self.root.is_dir()
+        for node in nodes:
+            node.log_file = node.log_path.open("a")
+
     def configure_table_identity(self, *, shard_id: int, table_id: int) -> None:
         for node in (self.primary, self.standby):
             node.shard_id = shard_id
@@ -926,7 +942,7 @@ class HACluster:
 def _standby_storage(request):
     if os.environ.get(
         "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"
-    ) != "1" or request.node.name not in (
+    ) != "1" or request.node.originalname not in (
         "test_standby_promotion_preserves_context_vectors",
         "test_released_plaintext_standby_verifier_upgrade",
         "test_standby_promotion_preserves_artifact_source_access",
@@ -1484,6 +1500,7 @@ def test_standby_requires_hybrid_tls_with_private_ca(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pq_authentication: bool,
+    record_property,
 ):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
@@ -1812,6 +1829,9 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                             RuntimeError, match=f"error\\.{expected_failure}"
                         ):
                             ha_cluster.standby.restart()
+                        record_property(
+                            "standby_tls_step", f"{case}:{expected_failure}"
+                        )
                         continue
 
                     ha_cluster.standby.restart()
@@ -1819,7 +1839,7 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                         ha_cluster, seed["backup_lsn"], require_live_replication=True
                     )
                     key = f"doc:{case}"
-                    _write_and_wait_for_standby_durability(
+                    acknowledged_lsn, _ = _write_and_wait_for_standby_durability(
                         ha_cluster, table_name, {key: {"title": case}}
                     )
                     written[key] = case
@@ -1830,10 +1850,12 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                             ]
                             == title
                         )
+                    record_property("standby_tls_step", f"{case}:{acknowledged_lsn}")
                     if case == "replacement":
                         # Keep the verified upstream available until the
                         # promotion decision is backed by the durable cut.
                         required_lsn = _primary_lsn(ha_cluster)
+                        assert required_lsn == acknowledged_lsn
                         fence = _promotion_fence_request(ha_cluster, required_lsn)
                         ha_cluster.primary.admin_post("/fence", fence)
                         ha_cluster.standby.admin_post("/fence", fence)
@@ -1845,8 +1867,13 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                         old_primary_write = ha_cluster.primary.batch_write_response(
                             table_name, {"doc:fenced": {"title": "must not commit"}}
                         )
-                        assert old_primary_write.status_code >= 400, (
+                        assert old_primary_write.status_code == 409, (
                             old_primary_write.text
+                        )
+                        assert old_primary_write.text == "fenced primary rejects writes"
+                        record_property("standby_tls_step", "old_primary:fenced")
+                        record_property(
+                            "standby_tls_step", f"promotion:{promoted['switch_lsn']}"
                         )
                         ha_cluster.standby.stop()
                 finally:
@@ -1878,6 +1905,9 @@ def test_standby_requires_hybrid_tls_with_private_ca(
     _wait_for_promoted_primary_missing_lookup(ha_cluster, table_name, "doc:fenced")
     for key, title in written.items():
         assert ha_cluster.standby.lookup_key(table_name, key)["title"] == title
+    record_property(
+        "standby_tls_step", f"reopened:{write_check['decision']['durable_lsn']}"
+    )
 
 
 def _bootstrap_table_standby(
@@ -2639,6 +2669,7 @@ def test_standby_metadata_seed_activation_and_retirement(ha_cluster, monkeypatch
         stores,
         ring,
         _auth_ring(ring.parent, "metadata-next"),
+        generation=generation,
     )
     if volume:
         from encrypted_volumes import record_volume_evidence
@@ -2797,9 +2828,9 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
     return api
 
 
-def _assert_standby_verifier(api, identity):
+def _assert_standby_verifier(api, identity, *, nonadmin="both_tables"):
     path = "/store-roots/enrollment-status"
-    _as(api, "both_tables", "both_tables")
+    _as(api, nonadmin, nonadmin)
     denied = api.request_raw("POST", path, json=identity, timeout=15)
     assert denied.status_code == 403, denied.text
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3098,10 +3129,18 @@ def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkey
     assert api.lookup_key("docs", "old") == rows["old"]
 
 
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
 def test_released_plaintext_standby_verifier_upgrade(
-    pinned_plaintext_writer, ha_cluster, monkeypatch
+    pinned_plaintext_writer, ha_cluster, monkeypatch, storage_mode
 ):
-    """Open an actual pre-enrollment seed, then recover its upgraded successor."""
+    """Recover the released seed and reopen the promoted writer without its upstream."""
+    from dataclasses import replace
+
+    import test_replication_conformance as replication
+    from encryption_qualification import Workload
+    from standby_migration import _assert_index, _assert_rows
+    from standby_qualification import _standby_rows
+
     cluster = ha_cluster
     if not cluster.verifier_volume:
         pytest.skip("requires two disposable encrypted volumes")
@@ -3110,11 +3149,15 @@ def test_released_plaintext_standby_verifier_upgrade(
     current = primary.binary
     primary.binary = pinned_plaintext_writer
     primary.start()
-    table = "historical"
-    row = {"body": os.urandom(32).hex()}
-    primary.create_table(table)
-    primary.batch_write(table, {"old": row})
-    assert primary.lookup_key(table, "old") == row
+    workload = Workload(storage_mode, table="historical")
+    table = workload.table
+    primary.create_table(
+        table,
+        schema=workload.definition().get("schema"),
+        storage={"dense_embeddings": "primary_lsm"},
+    )
+    primary.batch_write(table, workload.rows)
+    _assert_rows(primary, workload)
     binding = {
         "topology_id": "released",
         "topology_generation": 1,
@@ -3171,26 +3214,114 @@ def test_released_plaintext_standby_verifier_upgrade(
     historical = HACluster(current, workspace=cluster.root)
     try:
         _start_captured_standby(historical, old, "released-seed", binding, offline=True)
-        assert _wait_for_standby_lookup(historical, table, "old") == row
+        _standby_rows(historical, workload)
     finally:
         historical.close()
 
+    if storage_mode == "relational":
+        # v0.3 HA rejects POST /rows/query. Prove the released writer built
+        # the physical by_body index on a cold standalone maintenance open.
+        primary.start(standalone_setup=True)
+        _assert_index(primary, workload)
+        primary.stop()
+
     primary.binary = current
     primary.start(standalone_setup=True)
-    assert primary.lookup_key(table, "old") == row
+    _assert_rows(primary, workload)
+    if storage_mode == "relational":
+        _assert_index(primary, workload)
     primary.stop()
     identity = _standby_verifier(primary)
     assert identity["pq_key_id"]
+    # Preserve a candidate write in the seed as well as a later RemoteApply
+    # write. Bind the original public enrollment across the HA restart.
     primary.start()
-    assert primary.lookup_key(table, "old") == row
-    added = {"body": os.urandom(32).hex()}
-    primary.batch_write(table, {"new": added})
+    primary.batch_write(table, {"upgraded": workload.later})
+    workload = Workload(
+        storage_mode, table=table, rows=workload.rows | {"upgraded": workload.later}
+    )
+    _assert_rows(primary, workload)
     successor = dict(binding, target_pvc_uid="standby-after-upgrade")
     upgraded = capture("upgraded-seed", successor)
     repaired = _recover_captured_verifiers(cluster, upgraded)
-    _start_captured_standby(cluster, repaired, "upgraded-seed", successor)
-    assert _wait_for_standby_lookup(cluster, table, "old") == row
-    assert _wait_for_standby_lookup(cluster, table, "new") == added
+    seed_lsn = _start_captured_standby(cluster, repaired, "upgraded-seed", successor)
+    # Enroll the first standby before requiring its RemoteApply ACK.
+    # A schema replay at primary startup can itself require that ACK, so
+    # waiting for the first client write to seed the slot would deadlock.
+    _wait_for_primary_slot_applied(cluster, "standby-a", seed_lsn)
+    primary.stop()
+    assert _standby_verifier(primary) == identity
+    cluster.configure_table_identity(shard_id=0, table_id=0)
+    primary.start()
+    resumed = max(seed_lsn, _primary_lsn(cluster))
+    _wait_for_standby_applied(cluster, resumed, require_live_replication=True)
+    _wait_for_primary_slot_applied(cluster, "standby-a", resumed)
+    _assert_rows(primary, workload)
+    _standby_rows(cluster, workload)
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        url = primary.url + DB_API_ROOT
+        # The seed covers the whole instance. Identified writes still use
+        # the table's real group, independent of the zero-valued HA shard.
+        group = replication._public_group(session, url, table)
+        backend = replication.ReplicationBackend(
+            "hot_standby", cluster, session, url, table, group
+        )
+        key = "released-standby-upgrade"
+        change = {"later": workload.later}
+        batch = {"sync_level": "write", "inserts": change}
+        expected = {
+            "status": "committed",
+            "inserted": 1,
+            "deleted": 0,
+            "transformed": 0,
+        }
+        response = backend.batch(batch, key=key)
+        lsn, _ = _wait_for_batch_durability(cluster, response)
+        assert lsn > resumed
+        # A reply can precede the durable RemoteApply ACK. Leave the first
+        # retry for the cold promoted writer even when that reply was pending.
+        if response.status_code != 503:
+            assert response.status_code == 201, response.text
+            assert response.json() == expected
+        policy = primary.admin_get(
+            "/primary/status",
+            sync_mode="remote_apply",
+            sync_selection="first",
+            sync_required=1,
+            sync_standby=["standby-a"],
+        )["snapshot"]["durability"]
+        assert policy["status"] == "satisfied" and policy["mode"] == "remote_apply"
+        assert policy["progress_lsn"] >= lsn and policy["satisfied_count"] == 1
+        committed = backend.lookup("later")
+        assert committed[0] == workload.later
+        _standby_rows(cluster, workload, include_later=True)
+        backend.api_url = replication._promote_applied_standby(
+            cluster, table, acknowledged_lsn=lsn
+        )
+        promoted = replace(workload, rows=workload.rows | change)
+
+        def check_promoted():
+            assert replication._public_group(session, backend.api_url, table) == group
+            _assert_rows(cluster.standby, promoted)
+            assert backend.lookup("later") == committed
+            if storage_mode == "relational":
+                _assert_index(cluster.standby, promoted, hot_standby=True)
+
+        check_promoted()
+        # Reopen both fences, replay this exact receipt and refuse a fresh
+        # mutation while the replacement synchronous replica is absent.
+        fence = cluster.standby.admin_get("/fence/current")["receipt"]
+        replication._restart_promoted_receipt(
+            backend,
+            monkeypatch,
+            fence["required_lsn"],
+            key,
+            batch,
+            expected,
+            writer_lsn=_promoted_writer_lsn(cluster.standby, fence),
+        )
+        check_promoted()
     assert file_sha256(checkpoint).hex() == artifact["sha256"]
 
 
@@ -3341,18 +3472,153 @@ def _seed_context_standby(
     return identity, check_revoked
 
 
-def _promote_context_standby(cluster, lsn, identity):
-    cluster.standby.restart()
-    _wait_for_standby_applied(cluster, lsn, require_live_replication=True)
-    fence = _promotion_fence_request(cluster, lsn)
-    cluster.primary.admin_post("/fence", fence)
-    cluster.standby.admin_post("/fence", fence)
-    promotion = cluster.standby.admin_post("/promotion/current-fence", {})
-    assert promotion["promotion"]["data_loss_possible"] is False
+def _authenticated_promoted_writer(cluster, identity):
     promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
     assert _wait_for_admin_auth(promoted.auth_url)
-    _assert_standby_verifier(promoted, identity)
+    # Keep the account that owns the two retained-page keys cold. The
+    # independent seeded user still has read access but cannot enroll roots.
+    _assert_standby_verifier(promoted, identity, nonadmin="revoked")
     return promoted
+
+
+def _promote_context_standby(cluster, lsn, identity):
+    from test_replication_conformance import _promote_applied_writer
+
+    receipt = _promote_applied_writer(cluster, acknowledged_lsn=lsn)
+    return _authenticated_promoted_writer(cluster, identity), receipt
+
+
+def _wait_for_promoted_primary_snapshot(
+    standby, *, timeout_s=HA_TRANSITION_RETRY_TIMEOUT_S
+):
+    # The durable write decision can precede adoption of the live primary.
+    # Only retry that startup window. The first snapshot is the proof, even
+    # if it exposes a different timeline or an unexpected WAL position.
+    deadline = time.monotonic() + timeout_s
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = standby.admin_get_response(
+                "/primary/status", request_timeout_s=min(10.0, remaining)
+            )
+        except ConnectionRefusedError:
+            pass
+        except requests.ConnectionError as error:
+            # Requests wraps urllib3's MaxRetryError. Its reason carries
+            # the underlying socket failure, not just the diagnostic text.
+            inner = error.args[0] if error.args else error
+            reason = getattr(inner, "reason", inner)
+            if not isinstance(reason, ConnectionRefusedError) and not isinstance(
+                getattr(reason, "__cause__", None), ConnectionRefusedError
+            ):
+                raise
+        else:
+            if not (
+                response.status_code == 409
+                and response.content == b"PrimaryUnavailable"
+            ):
+                document = standby._check(response)
+                assert response.status_code == 200
+                return document["snapshot"]
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(HA_TRANSITION_RETRY_INTERVAL_S, remaining))
+    raise AssertionError("promoted primary status unavailable before the deadline")
+
+
+def _promoted_writer_lsn(standby, receipt):
+    # The switch is immutable. Statements on the new timeline can advance
+    # its WAL before the crash. Reopen exactly that observed writer prefix.
+    snapshot = _wait_for_promoted_primary_snapshot(standby)
+    assert snapshot["identity"] == receipt["identity"]
+    current = snapshot["current_lsn"]
+    assert type(current) is int and current >= receipt["required_lsn"] + 1
+    return current
+
+
+def _rewrap_promoted_auth(cluster):
+    """Change only the stopped writer's auth envelope. The former primary still needs its key."""
+    previous = Path(os.environ["ANTFLY_AUTH_DIRECTORY_KEYRING"])
+    successor = _auth_ring(cluster.root, "directory-promoted")
+    former, writer = (
+        (node.node_root / "metadata" / "auth").resolve(strict=True)
+        for node in (cluster.primary, cluster.standby)
+    )
+    assert not writer.samefile(former)
+    command = [cluster.standby.binary, "storage"]
+
+    def verify(root, ring, *, unavailable=False):
+        result = subprocess.run(
+            [*command, "verify-auth-store", root, ring],
+            capture_output=True,
+            timeout=60,
+        )
+        if unavailable:
+            assert result.returncode > 0 and not result.stdout
+            assert b"Unavailable" in result.stderr
+            return
+        result.check_returncode()
+        report = json.loads(result.stdout)
+        directory = report["directory"]
+        assert directory["key_dependency"]["member"] == report["owner"]
+        assert directory["sha256"] == file_sha256(root / "directory.key").hex()
+        return report
+
+    before = verify(writer, previous)
+    assert before["directory"]["wrapping_key_id"] == "directory"
+    assert before["user_records"] > 0 and before["policy_records"] > 0
+    subprocess.run(
+        [
+            *command,
+            "rewrap-directory-primary",
+            writer,
+            before["owner"],
+            previous,
+            successor,
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    verify(writer, previous, unavailable=True)
+    after = verify(writer, successor)
+    for field in ("owner", "user_records", "policy_records"):
+        assert after[field] == before[field]
+    assert after["directory"]["store_id"] == before["directory"]["store_id"]
+    assert after["directory"]["sha256"] != before["directory"]["sha256"]
+    assert after["directory"]["wrapping_key_id"] == "directory-promoted"
+    retained = verify(former, previous)
+    assert retained["directory"]["wrapping_key_id"] == "directory"
+    assert retained["directory"]["store_id"] != after["directory"]["store_id"]
+    verify(former, successor, unavailable=True)
+    return successor
+
+
+def _restart_promoted_statement_writer(cluster, receipt, identity, monkeypatch):
+    """Reopen the persisted promotion with no upstream or warm auth cache."""
+    from test_replication_conformance import _assert_recovered_writer
+
+    primary, standby = cluster.primary, cluster.standby
+
+    def check_fence(node):
+        current = node.admin_get("/fence/current")
+        assert current["held"] is True and current["receipt"] == receipt
+
+    tail = receipt["required_lsn"]
+    check_fence(primary)
+    check_fence(standby)
+    assert _primary_lsn(cluster) == tail
+
+    before_restart = _promoted_writer_lsn(standby, receipt)
+
+    primary.stop()
+    standby.stop()
+    successor = _rewrap_promoted_auth(cluster)
+    monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(successor))
+    standby.start()
+    _assert_recovered_writer(cluster, receipt["identity"], tail)
+    check_fence(standby)
+    assert _promoted_writer_lsn(standby, receipt) == before_restart
+    return _authenticated_promoted_writer(cluster, identity)
 
 
 def _check_promoted_source_revocation(client, verify, denied, check_revoked):
@@ -4180,7 +4446,7 @@ def test_standby_promotion_preserves_context_vectors(
     check_revoked(api, denied)
     lsn = _primary_lsn(cluster)
     _wait_for_standby_applied(cluster, lsn)
-    promoted = _promote_context_standby(cluster, lsn, identity)
+    promoted, _ = _promote_context_standby(cluster, lsn, identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
     pending.check_revoked(promoted, expected_ids)
     # The promoted receiver must enforce the streamed key withdrawal
@@ -4259,6 +4525,57 @@ def _check_statement_index(client, documents, *, allowed, downstream=False):
     assert hits["hits"] == []
     assert hits["total"] == {"relation": "exact", "value": len(expected)}
     return found, counted
+
+
+def _standby_projection(client, case, credential, *, revoked=False):
+    """Read every seeded and streamed key through the supported HA projection."""
+    relational = case.mode == "relational"
+    path = "rows/query" if relational else "documents"
+    response = requests.post(
+        f"{client.url}/tables/{case.table}/{path}",
+        json={"fields": ["body"], "limit": len(case.rows) + 2},
+        headers={"Authorization": f"Bearer {credential['encoded']}"},
+        timeout=30,
+    )
+    if revoked:
+        assert "X-Antfly-Version" not in response.headers
+        _assert_query_withheld(
+            response,
+            (
+                '"_id"',
+                '"row"',
+                '"body"',
+                '"version"',
+                '"later"',
+                *case.rows,
+                *(row["body"] for row in case.rows.values()),
+                case.later["body"],
+            ),
+            (401,),
+        )
+        return response
+    assert response.status_code == 200, (case.mode, response.status_code)
+    actual = {}
+    for line in response.text.splitlines():
+        item = json.loads(line)
+        key = item.pop("_id")
+        assert key not in actual, "duplicate standby projection"
+        actual[key] = item["row"] if relational else item
+    case.assert_rows(actual, include_later=True)
+    return response
+
+
+def _standby_sql_guard(client, case, credential):
+    # This POST can also carry mutations. HA rejects it before credential
+    # dispatch, so a 503 here cannot prove key withdrawal.
+    response = statements.fetch(client, case, credential)
+    assert response.status_code == 503, (case.mode, response.status_code)
+    assert response.json() == {
+        "error": "mutation is not continuously replicated while HA is active",
+        "code": "ha_mutation_not_replicated",
+        "surface": "unclassified_non_get",
+    }
+    return response
 
 
 def _check_standby_statement_grants(
@@ -4341,9 +4658,29 @@ def _check_standby_statement_grants(
         "no_selector",
         [("outputs", "read"), ("inputs", "read"), ("reports", "read"), *extra_grants],
     )
+    # Keep the SQL workload on the authenticated statement listener. Both
+    # tables and their grants must exist before the standalone seed is cut.
+    cases = () if cypher else statements.cases()
+    for case in cases:
+        # Seed creation runs outside HA. The standalone single-shard default
+        # owns vectors separately, which neither standby role can replicate.
+        definition = statements.definition(case)
+        definition["storage"] = {"dense_embeddings": "primary_lsm"}
+        api.create_table(case.table, definition)
+        storage = api.get(f"/tables/{case.table}")["storage"]
+        assert storage["dense_embeddings"] == "primary_lsm", case.mode
+        api.batch_write(case.table, {"inserts": case.rows, "sync_level": "full_index"})
+        api.post(permissions, statements.grant(case))
     keys = "/auth/v1/users/both_tables/api-keys"
     reader = api.post(keys, {"name": "regranted"})
     retired = api.post(keys, {"name": "withdraw-after-stream"})
+    for case in cases:
+        before = statements.allowed(case, statements.fetch(api, case, reader))
+        statements.withdraw(api, permissions, case)
+        blocked = statements.denied(case, statements.fetch(api, case, reader), 403)
+        api.post(permissions, statements.grant(case))
+        restored = statements.allowed(case, statements.fetch(api, case, reader))
+        _record_revocation(request, f"seed-sql-{case.mode}", before, blocked, restored)
     retained = {}
     digests = {}
 
@@ -4489,6 +4826,20 @@ def _check_standby_statement_grants(
         extra_grants=extra_grants,
     )
     publish("streamed", replicated=True)
+    pages = {}
+    authorized_pages = {}
+    for case in cases:
+        responses = []
+        with statements.bearer_reader(api, reader) as listener:
+            authorized_pages[case.mode] = statements.StandbyPage.capture(listener, case)
+        with statements.bearer_reader(api, retired) as listener:
+            page = statements.StandbyPage.capture(listener, case, responses=responses)
+            write(case.table, "later", case.later, replicated=True)
+            page.resume(listener, responses=responses)
+            pages[case.mode] = page
+        _record_revocation(request, f"streamed-retained-{case.mode}", *responses)
+        live = _standby_projection(api, case, retired)
+        _record_revocation(request, f"streamed-{case.mode}-projection", live)
     echo_generator.stop()
     # Order the credential withdrawal after the streamed publication and
     # wait for its replay before restarting the receiver with no generator.
@@ -4500,12 +4851,46 @@ def _check_standby_statement_grants(
     _confirm_answer_withdrawal(cluster, api, keys, retired["key_id"], before, response)
     lsn = _primary_lsn(cluster)
     documents = ("seeded", "streamed")
+    promoted_pages = {}
 
     def no_access(client):
         return [check(client, key, allowed=False) for key in documents]
 
-    def verify(client):
-        role = "primary" if client is api else "promoted"
+    def verify(client, *, role="promoted"):
+        for case in cases:
+            observed, fresh = pages[case.mode].assert_withdrawn(client, retired, reader)
+            _record_revocation(request, f"{role}-retained-{case.mode}", *observed)
+            authorized = []
+            # A 401 for the withdrawn bearer alone cannot prove whether
+            # replay preserved the original cut or promotion fenced it.
+            original = authorized_pages[case.mode]
+            with statements.bearer_reader(client, reader) as listener:
+                if role == "primary":
+                    original.resume(listener, responses=authorized)
+                elif role == "promoted":
+                    original.assert_fenced(listener, case, responses=authorized)
+                else:
+                    assert role == "cold-promoted"
+                    original.assert_promoted_unavailable(
+                        listener, case, responses=authorized
+                    )
+            if role == "promoted":
+                assert case.mode not in promoted_pages
+                promoted_pages[case.mode] = fresh
+            _record_revocation(
+                request, f"{role}-authorized-page-{case.mode}", *authorized
+            )
+            current = _standby_projection(client, case, reader)
+            rejected = _standby_projection(client, case, retired, revoked=True)
+            _record_revocation(
+                request, f"{role}-{case.mode}-projection", current, rejected
+            )
+            _record_revocation(
+                request,
+                f"{role}-sql-guard-{case.mode}",
+                _standby_sql_guard(client, case, reader),
+                _standby_sql_guard(client, case, retired),
+            )
         use(client, reader)
         reports = [check(client, key, allowed=True) for key in documents]
         results = _check_statement_index(
@@ -4532,10 +4917,22 @@ def _check_standby_statement_grants(
         step = "cypher" if cypher else "statement"
         _record_revocation(request, f"{role}-{step}", *reports, *refused, rejected)
 
-    verify(api)
+    verify(api, role="primary")
     check_revoked(api, no_access)
-    promoted = _promote_context_standby(cluster, lsn, identity)
+    promoted, receipt = _promote_context_standby(cluster, lsn, identity)
     _check_promoted_source_revocation(promoted, verify, no_access, check_revoked)
+    if cases:
+        assert promoted_pages.keys() == set(statements.MODES)
+        recovered = _restart_promoted_statement_writer(
+            cluster, receipt, identity, monkeypatch
+        )
+        for case in cases:
+            observed = promoted_pages[case.mode].assert_reopened(
+                recovered, case, retired, reader
+            )
+            _record_revocation(request, f"cold-promoted-resume-{case.mode}", *observed)
+        verify(recovered, role="cold-promoted")
+        check_revoked(recovered, no_access)
 
 
 def test_standby_promotion_preserves_ranked_graph_grants(
@@ -4900,7 +5297,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     confirmed = api.request_raw("DELETE", path, timeout=60)
     assert confirmed.status_code == 404, confirmed.status_code
     assert _primary_lsn(cluster) == committed
-    promoted = _promote_context_standby(cluster, committed, identity)
+    promoted, _ = _promote_context_standby(cluster, committed, identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
     _record_revocation(
         request,
@@ -4957,13 +5354,16 @@ def test_standby_promotion_preserves_artifact_source_access(
         },
     )
     source = {"org": "permitted", "title": "protected title", "layout": 1}
-    documents = ("seeded", "current", "stale", "denied")
+    documents = ("seeded", "current", "stale", "denied", "rebound")
+    publications = {}
 
     def publish(keys, *, replicated):
         for table, rows in (
             ("inputs", {key: source for key in keys}),
             ("outputs", {key: {"source": key, "body": key} for key in keys}),
         ):
+            if table == "outputs" and "rebound" in rows:
+                rows["rebound"]["body"] = "initial binding"
             payload = {
                 "inserts": rows,
                 "sync_level": "write" if table == "inputs" else "enrichments",
@@ -5174,10 +5574,23 @@ def test_standby_promotion_preserves_artifact_source_access(
             )
             if allowed:
                 assert report.status_code == 200, report.text
-                expected_versions = 2 if key == "current" else 1
-                versions = report.json()["versions"]
+                expected_versions = 2 if key in ("current", "rebound") else 1
+                data = report.json()
+                versions = data["versions"]
                 assert len(versions) == expected_versions
                 assert "row_digest" not in report.text
+                # Compare immutable manifests, not just counts reconstructed
+                # independently from the promoted reader's reverse index.
+                retained_versions = publications.setdefault(key, versions)
+                assert versions == retained_versions, key
+                latest = versions[0]
+                assert latest["version"] == data["freshness"]["version"] > 0
+                assert all(version["generation"] > 0 for version in versions)
+                if key == "rebound":
+                    assert versions[1] == original
+                    assert latest["version"] > original["version"]
+                    assert latest["output_digest"] != original["output_digest"]
+                    assert latest["inputs"] == original["inputs"]
                 retained[key] = sorted(version["version"] for version in versions)
             else:
                 assert report.status_code == 403, report.text
@@ -5186,20 +5599,22 @@ def test_standby_promotion_preserves_artifact_source_access(
                 )
         return retained
 
+    def hidden_history(client, key):
+        for suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
+            response = client.request_raw(
+                "GET",
+                f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+                + suffix,
+            )
+            assert response.status_code == 404, response.text
+            assert "versions" not in response.text and "pending" not in response.text
+
     def check_lineage(client, retained, *, scoped):
         # The refreshed point value is readable. Its older input image
         # cannot be proved against today's row, so the full report is not.
         if scoped:
-            for suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
-                response = client.request_raw(
-                    "GET",
-                    "/tables/outputs/documents/current/artifacts/brief/dependencies"
-                    + suffix,
-                )
-                assert response.status_code == 404, response.text
-                assert (
-                    "versions" not in response.text and "pending" not in response.text
-                )
+            for key in ("current", "rebound"):
+                hidden_history(client, key)
         # Reverse impact can release each authorized edge independently.
         # Keep a seeded control so an empty reverse index cannot pass.
         for key in documents:
@@ -5217,7 +5632,7 @@ def test_standby_promotion_preserves_artifact_source_access(
             )
             impact = response.json()
             expected = retained[key]
-            if scoped and key == "current":
+            if scoped and key in ("current", "rebound"):
                 expected = expected[-1:]
             if scoped and key == "stale":
                 expected = []
@@ -5283,7 +5698,7 @@ def test_standby_promotion_preserves_artifact_source_access(
                 _as(client, credential, credential)
             denied_derived(client)
             check_lineage(client, retained, scoped=True)
-            for key in ("seeded", "current"):
+            for key in ("seeded", "current", "rebound"):
                 assert projection(client, key) == accepted[key], key
             for key in ("stale", "denied"):
                 assert projection(client, key) == {"body": key}
@@ -5314,17 +5729,61 @@ def test_standby_promotion_preserves_artifact_source_access(
         assert "protected title" in json.dumps(accepted[key]), key
         assert projection(api, key) == accepted[key], key
 
+    def replace(table, key, row):
+        response = api.request_raw(
+            "POST",
+            f"/tables/{table}/batch",
+            json={
+                "inserts": {key: row},
+                "sync_level": "write" if table == "inputs" else "enrichments",
+            },
+            timeout=60,
+        )
+        _wait_for_batch_durability(cluster, response)
+
+    # Change only a field outside the projection. The same scoped key,
+    # predicate and selected title must not authorize the old publication.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    dependencies = "/tables/outputs/documents/rebound/artifacts/brief/dependencies"
+    (original,) = api.get(dependencies)["versions"]
+    (bound_input,) = original["inputs"]
+    assert bound_input["key"] == "rebound" and bound_input["revision"]
+    scoped_header = f"Bearer {reader_key['encoded']}"
+    api.s.headers["Authorization"] = scoped_header
+    assert projection(api, "rebound") == accepted["rebound"]
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    changed_row = {**source, "layout": 2}
+    replace("inputs", "rebound", changed_row)
+    assert projection(api, "rebound") == accepted["rebound"]
+    api.s.headers["Authorization"] = scoped_header
+    assert (
+        api.get("/tables/inputs/documents/rebound?fields=org,title,layout")
+        == changed_row
+    )
+    assert projection(api, "rebound") == {"body": "initial binding"}
+    hidden_history(api, "rebound")
+
+    # Force a new publication by changing the owner body, without changing
+    # the source projection revision. It must survive replay with no model.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    replace("outputs", "rebound", {"source": "rebound", "body": "rebound"})
+    assert _wait_until(
+        lambda: (_statement(api, "outputs", "rebound", "brief") or "").startswith(
+            "rebound\n"
+        ),
+        timeout=30,
+    )
+    accepted["rebound"] = projection(api, "rebound")
+    assert "protected title" in json.dumps(accepted["rebound"])
+    api.s.headers["Authorization"] = scoped_header
+    assert projection(api, "rebound") == accepted["rebound"]
+    hidden_history(api, "rebound")
+
     # Replace one streamed publication before the outage. The artifact ID
     # stays the same, so also check the indexed contents after promotion.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     updated = {**source, "title": "protected title refreshed"}
-    update = api.request_raw(
-        "POST",
-        "/tables/inputs/batch",
-        json={"inserts": {"current": updated}, "sync_level": "write"},
-        timeout=60,
-    )
-    _wait_for_batch_durability(cluster, update)
+    replace("inputs", "current", updated)
     assert _wait_until(
         lambda: "refreshed" in (_statement(api, "outputs", "current", "brief") or ""),
         timeout=30,
@@ -5363,7 +5822,7 @@ def test_standby_promotion_preserves_artifact_source_access(
     lsn, _ = _wait_for_batch_durability(cluster, mutation)
     verify(api)
     check_revoked(api, denied)
-    promoted = _promote_context_standby(cluster, lsn, identity)
+    promoted, _ = _promote_context_standby(cluster, lsn, identity)
     # Wait for failed regeneration to settle before checking retained
     # results. Replay must work without producing the missing data anew.
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)

@@ -263,11 +263,29 @@ pub const SparseIndex = struct {
         return error.UnsupportedPlatform;
     }
 
+    pub const ReadTxn = @import("../backend_erased.zig").ReadTxn;
+
+    pub fn beginReadTxn(_: *SparseIndex) !ReadTxn {
+        return error.UnsupportedPlatform;
+    }
+
+    pub fn matchesProjection(_: *SparseIndex, _: Allocator, _: []const u8, _: ?[]const u8) !bool {
+        return error.UnsupportedPlatform;
+    }
+
+    pub fn nextDocNumAt(_: *ReadTxn) !u64 {
+        return error.UnsupportedPlatform;
+    }
+
     pub fn search(_: *SparseIndex, _: Allocator, _: *const SparseVector, _: u32) ![]SearchResult {
         return error.UnsupportedPlatform;
     }
 
     pub fn searchConstrained(_: *SparseIndex, _: Allocator, _: *const SparseVector, _: u32, _: SearchConstraints) ![]SearchResult {
+        return error.UnsupportedPlatform;
+    }
+
+    pub fn searchConstrainedAt(_: *SparseIndex, _: *ReadTxn, _: Allocator, _: *const SparseVector, _: u32, _: SearchConstraints) ![]SearchResult {
         return error.UnsupportedPlatform;
     }
 

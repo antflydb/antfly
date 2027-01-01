@@ -16,6 +16,7 @@
 //! Construction-time ordinal graph. Identifiers are owned once, independent
 //! of degree; only integer edges survive between input documents/batches.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const wire = @import("packed.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const edge_type = @import("antfly_local_sources").graph_edge_type;
@@ -223,14 +224,14 @@ pub const Builder = struct {
 /// work when repeated partitions make poor progress.
 fn sortChecked(comptime T: type, values: []T, context: anytype, comptime less: fn (@TypeOf(context), T, T) bool, token: CancellationToken) !void {
     try token.check();
-    if (token.ptr == null or values.len <= 256) return std.mem.sort(T, values, context, less);
+    if (token.ptr == null or values.len <= 256) return stable_sort.sort(T, values, context, less);
     try sortPartitions(T, values, context, less, token, 2 * @as(usize, std.math.log2_int(usize, values.len)));
     try token.check();
 }
 
 fn sortPartitions(comptime T: type, values: []T, context: anytype, comptime less: fn (@TypeOf(context), T, T) bool, token: CancellationToken, depth: usize) !void {
     try token.check();
-    if (values.len <= 256) return std.mem.sort(T, values, context, less);
+    if (values.len <= 256) return stable_sort.sort(T, values, context, less);
     if (depth == 0) return heapSortChecked(T, values, context, less, token);
     const pivot = values[values.len / 2];
     var left: usize = 0;

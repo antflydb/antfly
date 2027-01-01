@@ -46,9 +46,9 @@ fn trial(dir: std.Io.Dir, ring: *Keyring, replacement: *Keyring, wrong: *Keyring
             offset += count;
         }
         if (sealer) |*s| try s.finish();
+        try output.interface.flush();
+        try file.sync(io);
     }
-    try output.interface.flush();
-    try file.sync(io);
     const written = now();
     const size = (try file.stat(io)).size;
     if (!encrypted) try std.testing.expectEqual(length, size);
@@ -110,14 +110,16 @@ fn trial(dir: std.Io.Dir, ring: *Keyring, replacement: *Keyring, wrong: *Keyring
     var target = rotated.writer(io, workspace[1024 * 1024 ..][0 .. 64 * 1024]);
     var rotation = std.heap.FixedBufferAllocator.init(workspace[0 .. 320 * 1024]);
     const rotate_start = now();
-    if (rekey) {
-        try codec.rekey(rotation.allocator(), io, ring.provider(), replacement.provider(), &source.interface, &target.interface, length);
-    } else {
-        try codec.rewrap(rotation.allocator(), io, ring.provider(), replacement.provider(), &source.interface, &target.interface, length);
-    }
-    try target.interface.flush();
-    try rotated.sync(io);
-    const synced = now();
+    const synced = durable: {
+        var issued = if (rekey)
+            try codec.rekey(rotation.allocator(), io, ring.provider(), replacement.provider(), &source.interface, &target.interface, length)
+        else
+            try codec.rewrap(rotation.allocator(), io, ring.provider(), replacement.provider(), &source.interface, &target.interface, length);
+        defer issued.deinit();
+        try target.interface.flush();
+        try rotated.sync(io);
+        break :durable now();
+    };
     const rotated_size = (try rotated.stat(io)).size;
     var check = std.heap.FixedBufferAllocator.init(workspace[0 .. 768 * 1024]);
     try std.testing.expectError(error.Unavailable, codec.IndexedFile.init(check.allocator(), io, rotated, ring.provider(), rotated_size, length));

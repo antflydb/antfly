@@ -123,18 +123,8 @@ func (d *Document) UnmarshalJSON(raw []byte) error {
 // source's identity.namespace, or "" for a source that has not set one, in
 // which case this is exactly the legacy RecordKey check).
 func SourceRow(id, sourceID, namespace string, document Document) (map[string]any, error) {
-	if document.Version != SourceRecordVersion {
-		return nil, fmt.Errorf("source publication requires neutral record v%d", SourceRecordVersion)
-	}
-	if _, present := document.Metadata["relative_key"].(string); namespace != "" && !present {
-		return nil, fmt.Errorf("record is missing its relative key")
-	}
-	key, err := IdentityKey(sourceID, namespace, configString(document.Metadata, "relative_key"), configString(document.Metadata, "identity"))
-	if err != nil || key != id {
-		return nil, fmt.Errorf("record identity differs from source ownership")
-	}
-	if configString(document.Metadata, "source_id") != sourceID {
-		return nil, fmt.Errorf("source identity differs from row ownership")
+	if err := validateSourceIdentity(id, sourceID, namespace, document); err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(document)
 	if err != nil {
@@ -150,6 +140,23 @@ func SourceRow(id, sourceID, namespace string, document Document) (map[string]an
 	return row, nil
 }
 
+func validateSourceIdentity(id, sourceID, namespace string, document Document) error {
+	if document.Version != SourceRecordVersion {
+		return fmt.Errorf("source publication requires neutral record v%d", SourceRecordVersion)
+	}
+	if _, present := document.Metadata["relative_key"].(string); namespace != "" && !present {
+		return fmt.Errorf("record is missing its relative key")
+	}
+	key, err := IdentityKey(sourceID, namespace, configString(document.Metadata, "relative_key"), configString(document.Metadata, "identity"))
+	if err != nil || key != id {
+		return fmt.Errorf("record identity differs from source ownership")
+	}
+	if configString(document.Metadata, "source_id") != sourceID {
+		return fmt.Errorf("source identity differs from row ownership")
+	}
+	return nil
+}
+
 func (h *syncHit) UnmarshalJSON(raw []byte) error {
 	var hit struct {
 		ID     string          `json:"_id"`
@@ -163,15 +170,17 @@ func (h *syncHit) UnmarshalJSON(raw []byte) error {
 		return nil
 	}
 	var identity struct {
-		ID       string          `json:"id"`
-		SourceID string          `json:"source_id"`
-		DocType  string          `json:"doc_type"`
-		Grep     json.RawMessage `json:"grep"`
+		ID         string          `json:"id"`
+		SourceID   string          `json:"source_id"`
+		DocType    string          `json:"doc_type"`
+		PendingFor string          `json:"source_pending_for"`
+		Grep       json.RawMessage `json:"grep"`
 	}
 	if err := json.Unmarshal(hit.Source, &identity); err != nil {
 		return err
 	}
 	h.Source.ID, h.Source.SourceID, h.Source.DocType = identity.ID, identity.SourceID, identity.DocType
+	h.Source.PendingFor = identity.PendingFor
 	value := hit.Source
 	if len(identity.Grep) > 0 {
 		value = identity.Grep

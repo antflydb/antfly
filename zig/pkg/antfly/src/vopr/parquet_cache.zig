@@ -61,7 +61,7 @@ pub const Scenario = struct {
         active_fault_id: ?vopr.id.StableId = null,
 
         fn open(self: *@This(), durability: lake.PersistentObjectRangeCacheDurability) !lake.PersistentObjectRangeCache {
-            return lake.PersistentObjectRangeCache.initWithPolicy(self.sim.io(), "/parquet-cache", .{
+            return lake.PersistentObjectRangeCache.initWithPolicy(self.sim.io(), "/parquet-cache", .plaintext, .{
                 .max_total_bytes = 4096,
                 .max_entries = 8,
                 .max_write_queue_bytes = 4096,

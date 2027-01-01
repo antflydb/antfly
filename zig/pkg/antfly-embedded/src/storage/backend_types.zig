@@ -152,6 +152,18 @@ pub const CommitProgress = struct {
 pub threadlocal var commit_progress: ?*CommitProgress = null;
 
 pub const BatchOptions = struct {
+    /// A caller holding a shared progress driver can yield the entire
+    /// operation before opening a writer. Never skip serialization.
+    try_write_gate: bool = false,
+    /// A writer claims the domains whose data it can inspect or mutate.
+    /// Unknown or mixed operations must serialize with both.
+    write_domain: enum { general, projection, primary } = .general,
+    /// Short primary metadata operations require admission before staging.
+    /// Longer intent batches reserve only at the atomic publication boundary.
+    reserve_publication_at_open: bool = false,
+    /// Only isolated workers can queue at publication while holding a
+    /// staged primary overlay. Consensus drivers must yield immediately.
+    worker_publication: bool = false,
     /// A synchronous primary batch in a private restore generation. Backends
     /// may use physical writes without changing the commit durability policy.
     unpublished_restore: bool = false,
@@ -180,6 +192,10 @@ pub const BatchOptions = struct {
     /// carries no durability meaning (see apply_state.zig's
     /// contributeProgressDeferred for why that distinction matters).
     durability: enum { durable, ride_along } = .durable,
+
+    pub fn reservesAtOpen(self: @This()) bool {
+        return self.write_domain == .primary and self.reserve_publication_at_open;
+    }
 };
 
 pub const BulkIngestFinishOptions = struct {

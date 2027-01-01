@@ -16,6 +16,7 @@
 //! Retained source plan handoff. A manifest is recovery input, not proof of
 //! reservation, native seal, owner registration, commitment or source ACK.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const plans = @import("completion_plan.zig");
 const authority = @import("../metadata/source_checkpoint_authority.zig");
@@ -146,7 +147,7 @@ pub const Manifest = struct {
 };
 pub fn parse(a: A, encoded: []const u8, expected: Digest) !std.json.Parsed(Manifest) {
     if (encoded.len == 0 or encoded.len > max_manifest_bytes or !std.mem.eql(u8, &manifestDigest(encoded), &expected)) return error.SourcePayloadConflict;
-    var result = std.json.parseFromSlice(Manifest, a, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var result = record_reader.parseFromSlice(Manifest, a, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     errdefer result.deinit();
     try result.value.validate();
     return result;
@@ -223,7 +224,7 @@ pub const Frozen = struct {
         try manifest.validate();
         const encoded = try std.json.Stringify.valueAlloc(owned, manifest, .{});
         if (encoded.len > max_manifest_bytes) return error.HistoryTooLarge;
-        const retained = try std.json.parseFromSliceLeaky(Manifest, owned, encoded, .{ .allocate = .alloc_always });
+        const retained = try record_reader.parseFromSliceLeaky(Manifest, owned, encoded, .{ .allocate = .alloc_always });
         return .{ .arena = arena, .manifest = retained, .encoded_manifest = encoded, .bytes = bytes };
     }
 };

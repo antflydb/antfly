@@ -56,12 +56,14 @@ fn matchesMarker(scope: *const Protection, marker: [64]u8) bool {
         std.crypto.timing_safe.eql([64]u8, scope.unloggedMarker(), marker);
 }
 
-fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, marker: [64]u8) !void {
-    var check = try envelope.open(alloc, managed, encoded);
+fn verified(managed: envelope.Managed, encoded: []const u8, marker: [64]u8) !record.KeyDependency {
+    var dependency: record.KeyDependency = undefined;
+    var check = try envelope.unlock(managed, encoded, &dependency);
     defer check.deinit();
     var scope = Protection.initForManaged(managed.io, &check);
     defer scope.deinit();
     if (!matchesMarker(&scope, marker)) return error.AuthenticationFailed;
+    return dependency;
 }
 
 fn environmentCipher(variable: [:0]const u8) !?envelope.WalCipher {
@@ -124,7 +126,8 @@ pub fn mount(backend: anytype) !void {
         else => return err,
     };
     errdefer if (existing) |bytes| a.free(bytes);
-    var material = if (existing) |encoded| try envelope.open(a, managed, encoded) else blk: {
+    var dependency: record.KeyDependency = undefined;
+    var material = if (existing) |encoded| try envelope.unlock(managed, encoded, &dependency) else blk: {
         if (backend.options.backend.read_only or !backend.options.backend.create_if_missing) return error.LsmDirectoryKeyMissing;
         std.debug.assert(backend.root_writer_registered);
         try requireFreshRoot(storage, a, root);
@@ -143,34 +146,39 @@ pub fn mount(backend: anytype) !void {
     errdefer scope.deinit();
 
     const encoded = existing orelse blk: {
-        const bytes = try material.wrap(a, managed.io, managed);
+        const wrapped = try material.wrapTracked(a, managed.io, managed);
+        const bytes = wrapped.encoded;
         errdefer a.free(bytes);
-        try verified(a, managed, bytes, scope.runMarker());
+        dependency = try verified(managed, bytes, scope.runMarker());
+        if (!wrapped.dependency.eql(dependency)) return error.AuthenticationFailed;
         try publish(storage, a, path, bytes);
         break :blk bytes;
     };
     backend.owned_directory_protection = scope;
     backend.options.wal_protection = scope;
     backend.directory_key_envelope = encoded;
+    backend.directory_key_dependency = dependency;
     backend.current_directory_key = managed;
 }
 
 /// Called with the directory writer lease. A stopped store authenticates the
 /// current envelope against the on-disk marker with one provider unwrap.
-pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed: envelope.Managed, next: envelope.Managed, mounted: ?[]const u8, marker: [64]u8, active_id: ?[]const u8) ![]u8 {
+pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed: envelope.Managed, next: envelope.Managed, mounted: ?[]const u8, marker: [64]u8, active_id: ?[]const u8) !envelope.Wrapped {
     const path = try std.fs.path.join(a, &.{ root, envelope.basename });
     defer a.free(path);
     const disk = try storage.readFileAlloc(a, path, envelope.max_envelope_bytes + 1);
-    defer a.free(disk);
+    var returned_disk = false;
+    defer if (!returned_disk) a.free(disk);
     if (mounted) |old| if (!std.mem.eql(u8, old, disk)) return error.LsmDirectoryKeyChanged;
     if (active_id) |id| {
         if (std.mem.eql(u8, (try record.decode(disk)).key_id, id)) {
             // A prior writer may have renamed the verified envelope and died
             // before fsync or acknowledgement. The recipient and live mode
             // marker must both authenticate before confirming that result.
-            if (verified(a, next, disk, marker)) {
+            if (verified(next, disk, marker)) |dependency| {
                 try storage.syncParentAbsolute(path);
-                return a.dupe(u8, disk);
+                returned_disk = true;
+                return .{ .encoded = disk, .dependency = dependency };
             } else |err| switch (err) {
                 // Replacement keyrings can reuse an ID with new key bytes.
                 // In that case the source must still authenticate normally.
@@ -184,13 +192,14 @@ pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed
     var scope = Protection.initForManaged(managed.io, &material);
     defer scope.deinit();
     if (!matchesMarker(&scope, marker)) return error.AuthenticationFailed;
-    const encoded = try material.wrap(a, managed.io, next);
+    const wrapped = try material.wrapTracked(a, managed.io, next);
+    const encoded = wrapped.encoded;
     errdefer a.free(encoded);
-    if (active_id) |id| if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, id))
+    if (active_id) |id| if (!std.mem.eql(u8, wrapped.dependency.key_id, id))
         return error.LsmDirectoryKeyChanged;
-    try verified(a, next, encoded, marker);
+    if (!wrapped.dependency.eql(try verified(next, encoded, marker))) return error.AuthenticationFailed;
     try publish(storage, a, path, encoded);
-    return encoded;
+    return wrapped;
 }
 
 pub fn rewrap(backend: anytype, provider: ?record.KeyProvider) !void {
@@ -199,14 +208,17 @@ pub fn rewrap(backend: anytype, provider: ?record.KeyProvider) !void {
     const old = backend.directory_key_envelope.?;
     var next = managed;
     if (provider) |new| next.provider = new;
-    const encoded = try replaceEnvelope(a, backend.storage.?, backend.root_dir.?, managed, next, old, backend.owned_directory_protection.?.runMarker(), null);
+    const wrapped = try replaceEnvelope(a, backend.storage.?, backend.root_dir.?, managed, next, old, backend.owned_directory_protection.?.runMarker(), null);
+    // The verified bytes and receipt move together. Nothing fallible remains
+    // between durable publication and the in-memory pointer swap.
     // Checkpoint capture needs the lock only while the published envelope
     // pointer changes. Provider I/O and durable writes run off the hot lock.
     const runtime = @import("runtime.zig");
     const Backend = @TypeOf(backend.*);
     const locked = runtime.lockBackend(Backend, backend);
     defer runtime.unlockBackend(Backend, backend, locked);
-    a.free(old);
-    backend.directory_key_envelope = encoded;
+    backend.directory_key_envelope = wrapped.encoded;
+    backend.directory_key_dependency = wrapped.dependency;
     backend.current_directory_key = next;
+    a.free(old);
 }

@@ -20,6 +20,7 @@
 //! source inventory that the existing Parquet footer discovery path can enrich.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const external_source = @import("../external_source/types.zig");
 const iceberg_avro = @import("../external_source/iceberg_avro.zig");
@@ -1369,7 +1370,7 @@ pub fn positionDeleteAppliesToFile(file: external_source.FileEntry, delete_file:
 }
 
 fn sortAndDeduplicateExternalRowRefs(refs: []rowsource.RowRef) usize {
-    std.mem.sort(rowsource.RowRef, refs, {}, externalRowRefLessThan);
+    stable_sort.sort(rowsource.RowRef, refs, {}, externalRowRefLessThan);
     if (refs.len == 0) return 0;
     var out: usize = 1;
     for (refs[1..]) |row_ref| {

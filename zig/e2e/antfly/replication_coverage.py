@@ -34,6 +34,7 @@ import requests
 from replication_matrix import (
     CATALOG_CAPABILITY_FIELDS,
     CATALOG_DISPATCH,
+    MANAGED_ENROLLMENT,
     publish_report,
 )
 
@@ -68,7 +69,15 @@ def assert_catalog_outcome(response, expected):
     elif expected == "unknown-v1":
         assert response.status_code == 409, response.text
         assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == expected
-    elif expected in ("graph_cycle", "transaction_outcome_unknown"):
+    elif expected == "artifact_producer_in_use":
+        assert response.status_code == 409, response.text
+        result = response.json()
+        assert result["error"] == expected and result["retryable"] is False, result
+    elif expected in (
+        "graph_cycle",
+        "transaction_outcome_unknown",
+        "backup_outcome_ambiguous",
+    ):
         assert response.status_code == 409, response.text
         result = response.json()
         assert result["code"] == expected and result["retryable"] is False, result
@@ -233,16 +242,25 @@ class Recorder:
             cluster = item.funcargs.get("tenant_cluster")
         if cluster is None:
             cluster = item.funcargs.get("managed_enrollment_cluster")
+        if cluster is None:
+            backend = item.funcargs.get("replication_backend")
+            if backend is not None and backend.name in ("raft", "quepaxa"):
+                cluster = backend.owner
         if cluster is not None:
             with self.observe_cluster(item, cluster):
                 yield
             return
         for name in (
+            "catalog_cluster",
             "drain_scaling_cluster",
+            "scale_out_scaling_cluster",
             "split_scaling_cluster",
             "manual_merge_cluster",
+            "resolution_cluster",
         ):
             cluster = item.funcargs.get(name)
+            if name == "scale_out_scaling_cluster" and cluster is not None:
+                cluster, _cold_metadata = cluster
             if cluster is not None and cluster.replication_factor == 3:
                 with self.observe_cluster(item, cluster, scaling=True):
                     yield
@@ -265,18 +283,25 @@ class Recorder:
 
     @contextmanager
     def observe_cluster(self, item, cluster, *, scaling=False):
-        # Scaling fixtures start both roles from one backend setting. They
-        # expose all three data listeners up front and have no extra gateways.
+        # Scaling fixtures start both roles from one backend setting.
         data_backend = cluster.backend if scaling else cluster.data_backend
         backend = f"{cluster.backend}/{data_backend}"
-        # Preserve the other fixture IDs. Two workloads with different
-        # durability options must not qualify as the same scenario.
-        scenario = re.sub(
-            r"(?<=[\[-])" + re.escape(cluster.backend) + r"(?=[\]-])",
-            "{engine}",
-            item.nodeid,
-            count=1,
-        )
+        # Managed enrollment keeps the unsuffixed Raft IDs used by the
+        # transport runner. Only the full QuePaxa deployment has this suffix.
+        # Preserve the cipher, checkpoint mode and every other fixture ID.
+        if (
+            backend == "quepaxa/quepaxa"
+            and item.nodeid.startswith(f"{MANAGED_ENROLLMENT}[")
+            and item.nodeid.endswith("-quepaxa-host]")
+        ):
+            scenario = item.nodeid.removesuffix("-quepaxa-host]") + "]"
+        else:
+            scenario = re.sub(
+                r"(?<=[\[-])" + re.escape(cluster.backend) + r"(?=[\]-])",
+                "{engine}",
+                item.nodeid,
+                count=1,
+            )
 
         def current_binaries():
             return tuple(
@@ -291,30 +316,36 @@ class Recorder:
             )
 
         binaries = current_binaries()
-        data = cluster.data_base_urls if scaling else cluster.data_urls
         metadata = cluster.metadata_urls if scaling else cluster.metadata_admin_urls
-        data_origins = {_origin(urlsplit(url)) for url in data}
+        data_origins = (
+            set() if scaling else {_origin(urlsplit(url)) for url in cluster.data_urls}
+        )
         metadata_origins = {_origin(urlsplit(url)) for url in metadata}
         hits = set()
         rejections = set()
         outcomes = set()
         send = requests.Session.send
 
+        def is_data_listener(origin):
+            if scaling:
+                # A scaling operation can add a voter or rebind its API port.
+                return any(
+                    origin == _origin(urlsplit(url)) for url in cluster.data_base_urls
+                )
+            # Extra gateways are started after placement to force remote
+            # participant writes. Their API ports are reserved by the fixture.
+            return origin in data_origins or any(
+                origin == ("http", cluster.host, ports[0])
+                for ports in cluster.additional_data_ports.copy().values()
+            )
+
         def observe(session, request, **kwargs):
             response = send(session, request, **kwargs)
             url = urlsplit(request.url)
-            # Extra gateways are started after placement to force remote
-            # participant writes. Their API ports are reserved by the fixture.
             origin = _origin(url)
             if origin in metadata_origins:
                 role = "metadata"
-            elif origin in data_origins or (
-                not scaling
-                and any(
-                    origin == ("http", cluster.host, ports[0])
-                    for ports in cluster.additional_data_ports.copy().values()
-                )
-            ):
+            elif is_data_listener(origin):
                 role = "data"
             else:
                 return response

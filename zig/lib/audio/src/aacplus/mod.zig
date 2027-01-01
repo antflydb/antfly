@@ -17,8 +17,11 @@
 //! PCM16-scale floats, matching lib/audio's AAC core convention before downmix.
 const std = @import("std");
 const core = @import("core.zig");
+const native = @import("native.zig");
 const Sink = @import("../pcm_sink.zig").Sink;
 const work = @import("../work_control.zig");
+pub const provideNativeDecoder = native.provide;
+
 pub const max_packet_bytes = 64 * 1024;
 const padding = 8192;
 pub const Decoder = struct {
@@ -43,9 +46,9 @@ pub const Decoder = struct {
         self.state.aacPlusEnabled = true;
         self.state.desiredChannels = if (channels == 0) 2 else channels;
         self.state.outputFormat = 0;
-        if (core.PVMP4AudioDecoderInitLibrary(&self.state, memory.ptr) != 0) return error.UnsupportedAudioFormat;
+        if (native.init(&self.state, memory.ptr) != 0) return error.UnsupportedAudioFormat;
         self.load(config);
-        if (core.PVMP4AudioDecoderConfig(&self.state, memory.ptr) != 0 or self.state.samplingRate <= 0 or self.state.samplingRate > 192000) return error.UnsupportedAudioFormat;
+        if (native.configure(&self.state, memory.ptr) != 0 or self.state.samplingRate <= 0 or self.state.samplingRate > 192000) return error.UnsupportedAudioFormat;
         return self;
     }
     pub fn deinit(self: *Decoder) void {
@@ -73,7 +76,7 @@ pub const Decoder = struct {
         self.load(unit);
         self.state.pOutputBuffer = &self.output;
         self.state.pOutputBuffer_plus = self.output[2048..].ptr;
-        if (core.PVMP4AudioDecodeFrame(&self.state, self.memory.ptr) != 0) return error.UnsupportedAudioFormat;
+        if (native.decode(&self.state, self.memory.ptr) != 0) return error.UnsupportedAudioFormat;
         if (self.state.inputBufferUsedLength < 0 or self.state.inputBufferUsedLength > unit.len or self.state.frameLength != 1024 or self.state.samplingRate <= 0 or self.state.samplingRate > 192000 or (self.state.aacPlusUpsamplingFactor != 1 and self.state.aacPlusUpsamplingFactor != 2) or self.state.encodedChannels < 1 or self.state.encodedChannels > 2) return error.UnsupportedAudioFormat;
         const native_channels: u8 = @intCast(self.state.desiredChannels);
         const ps = self.state.extendedAudioObjectType == core.MP4AUDIO_PS;

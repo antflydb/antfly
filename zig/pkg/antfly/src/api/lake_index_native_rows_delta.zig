@@ -15,6 +15,8 @@
 
 //! Authenticated sparse slot planning for completed native ordered indexes.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const parent = @import("lake_index_native_rows.zig");
 const ordered = @import("lake_index_ordered_rows.zig");
@@ -188,7 +190,7 @@ fn planSlots(a: A, out: A, entry: *Entry, provider: *Provider, store: *stores.Ar
     entry.edits = try out.alloc(dictionaries.Edit, edits.count());
     var values = edits.valueIterator();
     for (entry.edits) |*edit| edit.* = values.next().?.*;
-    std.mem.sort(dictionaries.Edit, entry.edits, {}, struct {
+    stable_sort.sort(dictionaries.Edit, entry.edits, {}, struct {
         fn less(_: void, l: dictionaries.Edit, r: dictionaries.Edit) bool {
             return l.slot < r.slot;
         }
@@ -196,9 +198,9 @@ fn planSlots(a: A, out: A, entry: *Entry, provider: *Provider, store: *stores.Ar
     const selected = try out.alloc(u32, retired.count());
     var slots = retired.keyIterator();
     for (selected) |*slot| slot.* = slots.next().?.*;
-    std.mem.sort(u32, selected, {}, std.sort.asc(u32));
+    stable_sort.sort(u32, selected, {}, std.sort.asc(u32));
     entry.retired = selected;
-    std.mem.sort([16]u8, row_edits.items, {}, struct {
+    stable_sort.sort([16]u8, row_edits.items, {}, struct {
         fn less(_: void, left: [16]u8, right: [16]u8) bool {
             return std.mem.order(u8, &left, &right) == .lt;
         }
@@ -416,5 +418,5 @@ pub fn build(a: A, out: A, provider: *Provider, store: *stores.ArtifactStore, sc
         first = end;
     }
     // Transfer only owned public declarations out of the planning arena.
-    return try std.json.parseFromSliceLeaky([]const Declared, out, try std.json.Stringify.valueAlloc(ca, result.items, .{}), .{ .allocate = .alloc_always });
+    return try record_reader.parseFromSliceLeaky([]const Declared, out, try std.json.Stringify.valueAlloc(ca, result.items, .{}), .{ .allocate = .alloc_always });
 }

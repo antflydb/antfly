@@ -82,6 +82,19 @@ pub fn addPair(b: *std.Build, options: std.Build.TestOptions, implementation: *s
 /// both through Zig's run steps (including its foreign-execution support),
 /// then validate the union before allowing either partition to execute.
 pub fn runPair(b: *std.Build, consumer: Artifact, implementation: *std.Build.Step.Compile) *std.Build.Step.Run {
+    return runPairWithConsumerContracts(b, consumer, implementation, &.{});
+}
+
+/// Some public contracts are reachable through both roots. Assign their
+/// namespaces to the linked consumer and use the same partition for the
+/// inventory audit and execution. Private implementation suites stay physical.
+pub fn runPairWithConsumerContracts(
+    b: *std.Build,
+    consumer: Artifact,
+    implementation: *std.Build.Step.Compile,
+    consumer_contracts: []const []const u8,
+) *std.Build.Step.Run {
+    const support = @import("../../../build_support/antfly/test_support.zig");
     // One physical executable serves several public selections. Derive its
     // compile selection from those callers, including their storage regression
     // patterns; no second inventory of individual test names is maintained.
@@ -92,6 +105,8 @@ pub fn runPair(b: *std.Build, consumer: Artifact, implementation: *std.Build.Ste
     const audit = b.addSystemCommand(&.{"python3"});
     audit.addFileArg2(b.path("tools/audit_test_selection.py"), .{ .make_absolute = true });
     for (consumer.object.filters) |filter| audit.addArgs(&.{ "--filter", filter });
+    // Each assigned namespace must actually be present on the consumer.
+    for (consumer_contracts) |prefix| audit.addArgs(&.{ "--filter", prefix });
     const args = buildArguments(b) orelse &.{};
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -108,6 +123,7 @@ pub fn runPair(b: *std.Build, consumer: Artifact, implementation: *std.Build.Ste
     for ([_]*std.Build.Step.Compile{ consumer.executable, implementation }) |artifact| {
         const inventory = b.addRunArtifact(artifact);
         inventory.addArgs(&.{ "--list-tests", "--allow-empty-test-filter" });
+        if (artifact == implementation) support.addRuntimeSkipTestFilters(inventory, consumer_contracts);
         audit.addArg("--inventory");
         audit.addFileArg2(inventory.captureStdErr(.{}), .{ .make_absolute = true });
     }
@@ -115,6 +131,7 @@ pub fn runPair(b: *std.Build, consumer: Artifact, implementation: *std.Build.Ste
     audit.addPassthruArgs();
     const implementation_run = @import("../../../build_support/antfly/test_support.zig").addFilteredTestRunArtifactWithRuntimeFilters(b, implementation, consumer.object.filters);
     implementation_run.addArgs(&.{ "--allow-empty-test-filter", "--allow-empty-owner" });
+    support.addRuntimeSkipTestFilters(implementation_run, consumer_contracts);
     implementation_run.step.dependOn(&audit.step);
     const consumer_run = consumer.run(b);
     consumer_run.addArgs(&.{ "--allow-empty-test-filter", "--allow-empty-owner" });

@@ -41,9 +41,23 @@ fn key(authority: publication.Authority, root: u128, artifact: []const u8) Key {
     return result;
 }
 
+// ANA2 co-published both sides at the same position. ANA3 keeps the
+// same bounded record and output revision slot for retirement, and binds
+// the source position into the document digest. The position comes from
+// the pinned primary, never from the mutable vector index.
+fn inputBinding(document: []const u8, input: publication.Position) !publication.Digest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly:authored-input:v3:");
+    hash.update(&try input.encode());
+    hash.update(document);
+    var value: publication.Digest = undefined;
+    hash.final(&value);
+    return value;
+}
+
 fn recordDigest(selected: *const Key, raw: []const u8) publication.Digest {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly:authored-acceptance:v2:");
+    hash.update(if (std.mem.startsWith(u8, raw, "ANA3")) "antfly:authored-acceptance:v3:" else "antfly:authored-acceptance:v2:");
     hash.update(selected);
     hash.update(raw);
     var result: publication.Digest = undefined;
@@ -112,6 +126,14 @@ const Vector = struct {
     source_digest: publication.Digest,
     output_digest: publication.Digest,
     timestamp: u64,
+    // A partial write retains exactly one side. A receipt must describe
+    // the actual physical versions of both, without advancing the untouched
+    // stream or manufacturing a new primary write.
+    retained: union(enum) {
+        none,
+        output: *const Accepted,
+        input: publication.Position,
+    } = .none,
 };
 const Postimage = struct { bytes: []const u8, value_digest: publication.Digest, matched: bool = false };
 
@@ -151,6 +173,10 @@ pub const Prepared = struct {
             for (authored) |write| {
                 if (seen.contains(write.key)) continue;
                 const value = final.get(write.key) orelse continue;
+                // A second ingress can replace a slot before the batch is
+                // sealed. Only the explicit writer of the final bytes can
+                // attest to them, even if both payloads say "authored".
+                if (!std.mem.eql(u8, value, write.value)) continue;
                 const header = try codec.decodeHeader(value);
                 if (!header.flags.authored) continue;
                 const parsed = (try keys.parseEmbeddingArtifactKeyAlloc(a, write.key)) orelse return error.InvalidBatchRequest;
@@ -173,6 +199,114 @@ pub const Prepared = struct {
         }
         result.arena = arena;
         return result;
+    }
+
+    /// External vectors are independent of the primary's JSON. An omitted
+    /// sibling keeps its payload and native index entry. Only renew an
+    /// existing local receipt for the exact source and output we inspected
+    /// under the mutation owner. In particular, a generated output is never
+    /// converted into caller input by observing its header.
+    pub fn retainExternal(
+        self: *Prepared,
+        alloc: std.mem.Allocator,
+        txn: anytype,
+        names: []const []const u8,
+        rows: anytype,
+        overwritten: []const bool,
+        authored: anytype,
+        writes: anytype,
+        deletes: []const []const u8,
+    ) !void {
+        const authority = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        var final: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+        for (writes) |write| try final.put(scratch.allocator(), write.key, write.value);
+        for (deletes) |deleted| try final.put(scratch.allocator(), deleted, null);
+
+        const a = self.arena.allocator();
+        var vectors: std.ArrayListUnmanaged(Vector) = .empty;
+        var row_arena = std.heap.ArenaAllocator.init(alloc);
+        defer row_arena.deinit();
+        for (authored) |write| {
+            // A vector-only update has no primary or TTL postimage. Only an
+            // explicit caller write for an external slot can take this path.
+            const value = (final.get(write.key) orelse continue) orelse continue;
+            if (!std.mem.eql(u8, value, write.value) or !(try codec.decodeHeader(value)).flags.authored) continue;
+            _ = row_arena.reset(.retain_capacity);
+            const tmp = row_arena.allocator();
+            const slot = (try keys.parseEmbeddingArtifactKeyAlloc(tmp, write.key)) orelse return error.InvalidBatchRequest;
+            for (names) |name| {
+                if (std.mem.eql(u8, slot.artifact_name, name)) break;
+            } else continue;
+            const document = slot.doc_key;
+            if (final.contains(try keys.documentKeyAlloc(tmp, document)) or final.contains(try keys.relationalRowKeyAlloc(tmp, document)) or
+                final.contains(try keys.ttlKeyAlloc(tmp, document))) continue;
+            const source = publication.capturePrimarySource(tmp, txn, authority.namespace, document) catch |err| switch (err) {
+                error.EnrichmentSourceChanged => continue,
+                else => return err,
+            };
+            const input = source.input_position orelse continue;
+            try final.put(scratch.allocator(), write.key, null);
+            try vectors.append(a, .{
+                .document = try a.dupe(u8, document),
+                .artifact = write.key,
+                .primary = &.{},
+                .ttl = &.{},
+                .source_digest = source.content_digest,
+                .output_digest = try self.remember(a, write.key, value),
+                .timestamp = source.timestamp,
+                .retained = .{ .input = input },
+            });
+        }
+        for (rows, overwritten) |row, replaced| {
+            if (!replaced) continue;
+            _ = row_arena.reset(.retain_capacity);
+            const tmp = row_arena.allocator();
+            const document = row.key;
+            const doc = try keys.documentKeyAlloc(tmp, document);
+            const rel = try keys.relationalRowKeyAlloc(tmp, document);
+            if (final.contains(doc) and final.contains(rel)) continue;
+            const primary = if (final.contains(doc)) doc else rel;
+            const value = (final.get(primary) orelse continue) orelse continue;
+            const ttl = try keys.ttlKeyAlloc(tmp, document);
+            const clock = (final.get(ttl) orelse continue) orelse continue;
+            const version = @import("../ttl.zig").writeVersion(clock) orelse continue;
+            if (version == 0) continue;
+            var source: ?publication.Source = null;
+            for (names) |name| {
+                const artifact = try keys.embeddingArtifactKeyForDocumentAlloc(tmp, document, name);
+                // An explicit replacement, clear, or deletion always wins.
+                if (final.contains(artifact)) continue;
+                const previous = (try readCurrent(txn, self.root, document, artifact)) orelse continue;
+                if (source == null) source = try publication.capturePrimarySource(tmp, txn, authority.namespace, document);
+                if (!previous.matchesSource(source.?)) return error.EnrichmentSourceChanged;
+                const raw = try txn.getLeasedWithScratch(artifact, tmp);
+                if (!(try codec.decodeHeader(raw)).flags.authored or !std.meta.eql(previous.output_digest, digest(raw)))
+                    return error.EnrichmentSourceChanged;
+
+                const owned = try a.dupe(u8, artifact);
+                try final.put(scratch.allocator(), owned, null);
+                const primary_key = try a.dupe(u8, primary);
+                const ttl_key = try a.dupe(u8, ttl);
+                _ = try self.remember(a, ttl_key, clock);
+                const prior = try a.create(Accepted);
+                prior.* = previous;
+                try vectors.append(a, .{
+                    .document = document,
+                    .artifact = owned,
+                    .primary = primary_key,
+                    .ttl = ttl_key,
+                    .source_digest = try self.remember(a, primary_key, value),
+                    .output_digest = previous.output_digest,
+                    .timestamp = version,
+                    .retained = .{ .output = prior },
+                });
+            }
+        }
+        if (vectors.items.len == 0) return;
+        try vectors.appendSlice(a, self.vectors);
+        self.vectors = try vectors.toOwnedSlice(a);
     }
 
     /// A writer retry starts fresh. Merely preparing or enqueueing a batch is
@@ -215,19 +349,48 @@ pub const Prepared = struct {
         const encoded_position = try position.encode();
         const acceptance = try acceptanceAuthority(txn, authority);
         for (self.vectors) |vector| {
-            if (!self.postimages.get(vector.primary).?.matched or !self.postimages.get(vector.ttl).?.matched or
-                !self.postimages.get(vector.artifact).?.matched) continue;
+            const primary = vector.retained == .input or self.postimages.get(vector.primary).?.matched;
+            const timestamp = vector.retained == .input or self.postimages.get(vector.ttl).?.matched;
+            const selected = key(acceptance, self.root, vector.artifact);
+            const input = if (vector.retained == .input) vector.retained.input else position;
+            if (vector.retained != .none and !std.meta.eql(try publication.inputRevision(txn, authority.namespace, vector.document), @as(?publication.Position, input)))
+                return error.EnrichmentSourceChanged;
+            const artifact = if (vector.retained == .output) retained: {
+                const prior = vector.retained.output;
+                if (!primary or !timestamp) return error.EnrichmentSourceChanged;
+                // Compare both small witnesses in the actual commit. This
+                // cannot revive an output deleted or regenerated since the
+                // probe and does not emit another vector replay record.
+                const revision = try publication.artifactRevision(txn, authority.namespace, vector.artifact);
+                if (!std.meta.eql(revision, @as(?publication.Position, prior.output_position)) or !std.meta.eql(selected, prior.reference))
+                    return error.EnrichmentSourceChanged;
+                const current = try txn.get(&selected);
+                try validateRecord(&selected, current);
+                if (!std.mem.eql(u8, current[checksum_offset..], &prior.record_digest) or
+                    !std.mem.eql(u8, current[4..36], &authority.catalog_digest)) return error.EnrichmentSourceChanged;
+                break :retained true;
+            } else self.postimages.get(vector.artifact).?.matched;
+            if (@import("builtin").mode == .debug and @import("write_stall_trace.zig").enabled()) {
+                std.log.debug("authored vector observation shard={d} epoch={d} clock={s} primary={} timestamp={} artifact={}", .{
+                    publication.namespaceFromBytes(authority.namespace).shard_id, acceptance.epoch, @tagName(position), primary, timestamp, artifact,
+                });
+            }
+            if (!primary or !timestamp or !artifact) continue;
+            if (vector.retained == .input and !std.meta.eql(try publication.artifactRevision(txn, authority.namespace, vector.artifact), @as(?publication.Position, position)))
+                return error.EnrichmentSourceChanged;
             var raw: [record_len]u8 = undefined;
-            @memcpy(raw[0..4], "ANA2");
+            const separate = vector.retained != .none;
+            @memcpy(raw[0..4], if (separate) "ANA3" else "ANA2");
             @memcpy(raw[4..36], &authority.catalog_digest);
-            @memcpy(raw[36..68], &digest(vector.document));
+            const binding = if (separate) try inputBinding(vector.document, input) else digest(vector.document);
+            @memcpy(raw[36..68], &binding);
             @memcpy(raw[68..100], &vector.source_digest);
             std.mem.writeInt(u64, raw[100..108], vector.timestamp, .little);
-            @memcpy(raw[108..141], &encoded_position);
+            const output = if (vector.retained == .output) try vector.retained.output.output_position.encode() else encoded_position;
+            @memcpy(raw[108..141], &output);
             @memcpy(raw[141..173], &vector.output_digest);
             const revision_key = publication.artifactRevisionKey(authority.namespace, vector.artifact);
             @memcpy(raw[173..205], revision_key[revision_key.len - 32 ..]);
-            const selected = key(acceptance, self.root, vector.artifact);
             @memcpy(raw[checksum_offset..], &recordDigest(&selected, raw[0..checksum_offset]));
             try txn.put(&selected, &raw);
         }
@@ -236,6 +399,7 @@ pub const Prepared = struct {
 
 pub const Accepted = struct {
     source: publication.Source,
+    output_position: publication.Position,
     output_digest: publication.Digest,
     reference: Key,
     record_digest: publication.Digest,
@@ -259,23 +423,49 @@ pub fn collectObsoletePage(alloc: std.mem.Allocator, store: anytype, root: u128)
 /// Reads local acceptance, not transferable provenance. The caller retains
 /// the pinned snapshot and document slice; adoption must issue new evidence.
 pub fn readCurrent(txn: anytype, root: u128, document: []const u8, artifact: []const u8) !?Accepted {
-    if (root == 0) return null;
-    const authority = (try publication.authority(txn)) orelse return null;
+    return (try lookup(txn, root, document, artifact)).accepted;
+}
+
+/// A stalled census must distinguish a missing local certificate from a
+/// legitimately superseded one without logging document or vector data.
+pub const Lookup = struct {
+    pub const Status = enum { unbound, missing, catalog, input, output, accepted };
+    status: Status,
+    accepted: ?Accepted = null,
+};
+
+pub fn lookup(txn: anytype, root: u128, document: []const u8, artifact: []const u8) !Lookup {
+    return lookupRecord(txn, root, document, artifact, null);
+}
+
+/// Only a malformed local certificate is evidence of an incompatible row.
+/// An authority or storage failure cannot justify aborting a transfer.
+pub fn readCurrentForMerge(txn: anytype, root: u128, document: []const u8, artifact: []const u8) !?Accepted {
+    return (try lookupRecord(txn, root, document, artifact, error.InvalidMergePage)).accepted;
+}
+
+fn lookupRecord(txn: anytype, root: u128, document: []const u8, artifact: []const u8, comptime evidence_error: ?anyerror) !Lookup {
+    if (root == 0) return .{ .status = .unbound };
+    const authority = (try publication.authority(txn)) orelse return .{ .status = .unbound };
     const selected = key(try acceptanceAuthority(txn, authority), root, artifact);
-    const raw = txn.get(&selected) catch |err| if (err == error.NotFound) return null else return err;
-    try validateRecord(&selected, raw);
+    const raw = txn.get(&selected) catch |err| if (err == error.NotFound) return .{ .status = .missing } else return err;
+    validateRecord(&selected, raw) catch |err| return evidence_error orelse err;
     const revision_key = publication.artifactRevisionKey(authority.namespace, artifact);
-    if (!std.mem.eql(u8, raw[173..205], revision_key[revision_key.len - 32 ..])) return error.ArtifactCatalogCorrupt;
-    if (!std.mem.eql(u8, raw[4..36], &authority.catalog_digest) or !std.mem.eql(u8, raw[36..68], &digest(document))) return null;
+    if (!std.mem.eql(u8, raw[173..205], revision_key[revision_key.len - 32 ..])) return evidence_error orelse error.ArtifactCatalogCorrupt;
+    if (!std.mem.eql(u8, raw[4..36], &authority.catalog_digest)) return .{ .status = .catalog };
     const position = try publication.Position.decode(raw[108..141]);
-    const input = (try publication.inputRevision(txn, authority.namespace, document)) orelse return null;
-    const output = (try publication.artifactRevision(txn, authority.namespace, artifact)) orelse return null;
-    if (!std.meta.eql(position, input) or !std.meta.eql(position, output)) return null;
-    return .{ .source = .{ .document_key = document, .content_digest = raw[68..100].*, .timestamp = std.mem.readInt(u64, raw[100..108], .little), .input_position = position }, .output_digest = raw[141..173].*, .reference = selected, .record_digest = raw[checksum_offset..][0..32].* };
+    const input = (try publication.inputRevision(txn, authority.namespace, document)) orelse return .{ .status = .input };
+    if (std.mem.eql(u8, raw[0..4], "ANA2")) {
+        if (!std.mem.eql(u8, raw[36..68], &digest(document))) return .{ .status = .catalog };
+        if (!std.meta.eql(position, input)) return .{ .status = .input };
+    } else if (!std.mem.eql(u8, raw[36..68], &try inputBinding(document, input))) return .{ .status = .input };
+    const output = (try publication.artifactRevision(txn, authority.namespace, artifact)) orelse return .{ .status = .output };
+    if (!std.meta.eql(position, output)) return .{ .status = .output };
+    return .{ .status = .accepted, .accepted = .{ .source = .{ .document_key = document, .content_digest = raw[68..100].*, .timestamp = std.mem.readInt(u64, raw[100..108], .little), .input_position = input }, .output_position = output, .output_digest = raw[141..173].*, .reference = selected, .record_digest = raw[checksum_offset..][0..32].* } };
 }
 
 fn validateRecord(selected: *const Key, raw: []const u8) !void {
-    if (raw.len != record_len or !std.mem.eql(u8, raw[0..4], "ANA2") or
+    if (raw.len != record_len or (!std.mem.eql(u8, raw[0..4], "ANA2") and !std.mem.eql(u8, raw[0..4], "ANA3")) or
         !std.mem.eql(u8, raw[checksum_offset..], &recordDigest(selected, raw[0..checksum_offset]))) return error.ArtifactCatalogCorrupt;
     const position = publication.Position.decode(raw[108..141]) catch return error.ArtifactCatalogCorrupt;
     try position.requireNamespace(publication.namespaceFromBytes(selected[prefix.len..][0..24].*));
@@ -377,6 +567,8 @@ pub const PreparedRetirement = struct {
             const current = txn.get(&candidate.selected) catch |err| if (err == error.NotFound) continue else return err;
             if (!std.mem.eql(u8, current, &candidate.record)) continue;
             if (try outputIsCurrent(txn, authority, &candidate.record)) continue;
+            if (@import("builtin").mode == .debug and @import("write_stall_trace.zig").enabled())
+                std.log.debug("authored vector retirement shard={d} epoch={d}", .{ publication.namespaceFromBytes(authority.namespace).shard_id, authority.epoch });
             try txn.delete(&candidate.selected);
         }
         const next = self.nextValue();
@@ -755,6 +947,16 @@ test "ordered artifact inventory authored acceptance requires exact physical wri
             defer read.abort();
             try std.testing.expect((try readCurrent(&read, 41, "doc", artifact)) == null);
         }
+        // Sample an output-only edit. A concurrent publication of identical
+        // bytes at another input position must still fence this edit out.
+        var stale = try Prepared.init(alloc, 41, writes[2..3], actual[2..]);
+        defer stale.deinit();
+        {
+            var probe = try store.beginProbeTxn();
+            defer probe.abort();
+            try stale.retainExternal(alloc, &probe, &.{"vector"}, writes[0..0], &.{}, writes[2..3], actual[2..], &.{});
+            try std.testing.expectEqual(1, stale.vectors.len);
+        }
         var prepared = try Prepared.init(alloc, 41, writes[2..3], actual);
         defer prepared.deinit();
         {
@@ -774,6 +976,8 @@ test "ordered artifact inventory authored acceptance requires exact physical wri
         }
         std.mem.writeInt(u64, marker[8..16], 2, .little);
         try store.putBatchWithReplayAndParticipant(null, actual, &.{}, null, .{}, prepared.participant());
+        std.mem.writeInt(u64, marker[8..16], 3, .little);
+        try std.testing.expectError(error.EnrichmentSourceChanged, store.putBatchWithReplayAndParticipant(null, actual[2..], &.{}, null, .{}, stale.participant()));
         {
             var read = try store.beginReadTxn();
             defer read.abort();
@@ -791,6 +995,9 @@ test "ordered artifact inventory authored acceptance requires exact physical wri
             var read = try store.beginReadTxn();
             defer read.abort();
             try std.testing.expectError(error.ArtifactCatalogCorrupt, readCurrent(&read, 42, "doc", artifact));
+            try std.testing.expectError(error.InvalidMergePage, readCurrentForMerge(&read, 42, "doc", artifact));
+            const accepted = (try readCurrentForMerge(&read, 41, "doc", artifact)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(u8, &digest(value), &accepted.output_digest);
         }
         // A protocol-only activation advances authority without changing the
         // meaning of explicit vectors. Preserve the bounded certificate domain
@@ -1004,6 +1211,33 @@ fn testPreparedAllocations(alloc: std.mem.Allocator) !void {
     prepared.reset();
     var checks = prepared.postimages.valueIterator();
     while (checks.next()) |check| try std.testing.expect(!check.matched);
+}
+
+test "ordered artifact inventory authored final payload must belong to explicit ingress" {
+    const alloc = std.testing.allocator;
+    const primary = try keys.documentKeyAlloc(alloc, "owner");
+    defer alloc.free(primary);
+    const ttl = try keys.ttlKeyAlloc(alloc, "owner");
+    defer alloc.free(ttl);
+    const slot = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, "owner", "a");
+    defer alloc.free(slot);
+    const old = try codec.encodeAuthoredDenseEmbeddingAlloc(alloc, &.{ 8, 5 });
+    defer alloc.free(old);
+    const replacement = try codec.encodeAuthoredDenseEmbeddingAlloc(alloc, &.{ 4, 3 });
+    defer alloc.free(replacement);
+    const writes = [_]@import("../docstore.zig").KVPair{
+        .{ .key = primary, .value = "{}" },
+        .{ .key = ttl, .value = &.{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .key = slot, .value = old },
+        .{ .key = slot, .value = replacement },
+    };
+    var imported = try Prepared.init(alloc, 41, writes[2..3], &writes);
+    defer imported.deinit();
+    try std.testing.expectEqual(0, imported.vectors.len);
+    var direct = try Prepared.init(alloc, 41, writes[2..], &writes);
+    defer direct.deinit();
+    try std.testing.expectEqual(1, direct.vectors.len);
+    try std.testing.expectEqualDeep(digest(replacement), direct.vectors[0].output_digest);
 }
 
 test "ordered artifact inventory authored preparation is deduplicated and allocation safe" {

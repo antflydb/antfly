@@ -24,6 +24,8 @@ test {
     _ = state;
     _ = runtime;
     _ = @import("metadata/quepaxa_successor_reconciliation.zig");
+    _ = @import("metadata/quepaxa_snapshot.zig");
+    _ = @import("metadata/quepaxa_online_merge.zig");
     _ = authority;
     _ = incarnation;
     _ = reconcile_lease;

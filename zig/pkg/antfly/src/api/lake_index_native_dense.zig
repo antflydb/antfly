@@ -16,6 +16,8 @@
 //! Remote dense generations use the native HBC posting authority and its
 //! retained immutable checkpoint. No second posting codec or ranking implementation is involved.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const probe = @import("lake_execution_probe_hooks.zig");
 const local = @import("antfly_local_sources");
 const state = @import("lake_index_native_state.zig");
@@ -120,7 +122,7 @@ pub fn loadRoot(a: A, store: stores.ArtifactStore, ref: local.serverless_manifes
     if (ref.kind != .vector_segment or !supportsMetadata(ref.metadata_version) or ref.byte_len > files.max_root_bytes) return error.InvalidNativeLakeDenseRoot;
     const bytes = try artifacts.readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, cancellation, cache);
     defer a.free(bytes);
-    const root = try std.json.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
+    const root = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
     if (root.version != ref.metadata_version or root.binding.sidecar_kind != .vector or root.binding.column_bindings.len != 1 or root.config_json.len > 256 * 1024 or root.dims == 0 or root.dims > 65536) return error.InvalidNativeLakeDenseRoot;
     try root.binding.validate();
     try root.generation.validate();
@@ -206,7 +208,7 @@ pub const FreshVectors = struct {
     }
     pub fn flush(self: *FreshVectors, backend: *local.storage_lsm_backend.Backend) !void {
         if (self.entries.items.len == 0) return;
-        std.mem.sort(local.storage_lsm_backend.TableEntry, self.entries.items, {}, less);
+        stable_sort.sort(local.storage_lsm_backend.TableEntry, self.entries.items, {}, less);
         for (self.entries.items[1..], self.entries.items[0 .. self.entries.items.len - 1]) |entry, previous| {
             if (std.mem.eql(u8, entry.namespace_name.?, previous.namespace_name.?) and std.mem.eql(u8, entry.key, previous.key)) return error.NativeLakeVectorIdentityCollision;
         }
@@ -697,7 +699,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         }
         const declaration: Declared = .{ .name = wanted.name, .binding = binding, .artifact = .{ .kind = .vector_segment, .name = wanted.name, .metadata_version = metadata_version, .artifact_id = uploaded.artifact_id, .byte_len = uploaded.byte_len, .checksum = uploaded.checksum } };
         const encoded = try std.json.Stringify.valueAlloc(ca, declaration, .{});
-        try result.append(out, try std.json.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always }));
+        try result.append(out, try record_reader.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always }));
     }
     return result.toOwnedSlice(out);
 }
@@ -763,7 +765,7 @@ pub fn publishGeneration(a: A, out: A, checkpoint: *const local.storage_hbc_adap
     const relative = try std.fmt.allocPrint(a, "posting-segments/wal-{d}.afpw", .{checkpoint.wal_generation});
     defer a.free(relative);
     try result.append(out, try files.publishPrefix(a, out, checkpoint.storage, physical, relative, checkpoint.wal_committed_bytes, store, cancellation, budget, reuse));
-    std.mem.sort(files.File, result.items, {}, struct {
+    stable_sort.sort(files.File, result.items, {}, struct {
         fn less(_: void, left: files.File, right: files.File) bool {
             return std.mem.order(u8, left.path, right.path) == .lt;
         }
@@ -820,7 +822,7 @@ pub const VectorLoader = struct {
         const slots = try a.alloc(Slot, ids.len);
         defer a.free(slots);
         for (slots, metadata, 0..) |*slot, key, position| slot.* = .{ .key = key orelse return error.MissingCommittedVectorPayload, .position = position };
-        std.mem.sort(Slot, slots, {}, struct {
+        stable_sort.sort(Slot, slots, {}, struct {
             fn less(_: void, left: Slot, right: Slot) bool {
                 return std.mem.order(u8, left.key, right.key) == .lt;
             }

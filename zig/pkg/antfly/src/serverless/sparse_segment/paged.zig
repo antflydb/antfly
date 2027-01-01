@@ -15,6 +15,7 @@
 
 //! Sparse projections and term postings updated through native copy-on-write pages.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const common = @import("../paged_projection.zig");
 const tree = @import("../graph_segment/page_tree.zig");
 const PageStore = @import("../graph_segment/page_store.zig").PageStore;
@@ -51,7 +52,7 @@ pub fn publishAlloc(a: A, pages: *PageStore, prior: ?manifest.ArtifactRef, delta
             a.free(old);
         }
         if (old[0]) |record| {
-            const features = try std.json.parseFromSlice([]Feature, a, record.value, .{});
+            const features = try record_reader.parseFromSlice([]Feature, a, record.value, .{});
             defer features.deinit();
             for (features.value) |feature| try postings.put(scratch, try common.postingKey(scratch, feature.term, id), null);
         }

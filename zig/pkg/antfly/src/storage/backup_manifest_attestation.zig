@@ -16,6 +16,7 @@
 //! Detached dual signatures over a versioned repository manifest statement.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const BackupCipher = @import("antfly_local_sources").storage_encrypted_backup.Cipher;
 
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -158,7 +159,7 @@ pub const RecoveryPolicy = struct {
         if (!std.fs.path.isAbsolute(manifest_path)) return error.InvalidBackupAttestationPolicy;
         const encoded = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, alloc, .limited(max_retained_config_bytes));
         defer alloc.free(encoded);
-        const document = std.json.parseFromSlice(RetainedDocument, alloc, encoded, .{}) catch |err| switch (err) {
+        const document = record_reader.parseFromSlice(RetainedDocument, alloc, encoded, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidBackupAttestationPolicy,
         };
@@ -235,7 +236,7 @@ const PolicyDocument = struct {
 
     fn parse(alloc: std.mem.Allocator, encoded: []const u8) !std.json.Parsed(PolicyDocument) {
         if (encoded.len == 0 or encoded.len > max_policy_bytes) return error.InvalidBackupAttestationPolicy;
-        return std.json.parseFromSlice(PolicyDocument, alloc, encoded, .{}) catch |err| switch (err) {
+        return record_reader.parseFromSlice(PolicyDocument, alloc, encoded, .{}) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.InvalidBackupAttestationPolicy,
         };

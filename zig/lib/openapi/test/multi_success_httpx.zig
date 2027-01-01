@@ -15,8 +15,11 @@
 
 //! Owned in-memory HTTP response fixture; no listener or network required.
 const std = @import("std");
+pub const PercentEncoding = @import("encoding").PercentEncoding;
 pub const Client = struct {
-    pub fn get(_: *Client, _: []const u8, _: anytype) !Response {
+    expected_url: ?[]const u8 = null,
+    pub fn get(self: *Client, url: []const u8, _: anytype) !Response {
+        if (self.expected_url) |expected| try std.testing.expectEqualStrings(expected, url);
         return Response.init(202, "{\"name\":\"documents\"}");
     }
 };
@@ -24,13 +27,23 @@ pub const Response = struct {
     status: struct { code: u16 },
     body: ?[]const u8,
     allocator: std.mem.Allocator,
-
+    media_type: ?[]const u8 = null,
     pub fn init(code: u16, body: ?[]const u8) !Response {
         return .{
             .status = .{ .code = code },
             .body = if (body) |bytes| try std.testing.allocator.dupe(u8, bytes) else null,
             .allocator = std.testing.allocator,
         };
+    }
+    pub fn takeBodyAlloc(self: *Response, destination: std.mem.Allocator) ![]u8 {
+        const body = self.body.?;
+        if (self.allocator.ptr != destination.ptr or self.allocator.vtable != destination.vtable)
+            return destination.dupe(u8, body);
+        self.body = null;
+        return @constCast(body);
+    }
+    pub fn contentType(self: *const Response) ?[]const u8 {
+        return self.media_type;
     }
     pub fn ok(self: Response) bool {
         return self.status.code >= 200 and self.status.code < 300;

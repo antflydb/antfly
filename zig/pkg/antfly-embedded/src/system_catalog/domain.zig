@@ -17,6 +17,7 @@
 //! names and IDs are immutable. No SQL, HTTP, storage engine, or control loop
 //! dependencies belong here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub const default_database_name = "default";
 pub const default_namespace_name = "public";
@@ -65,6 +66,9 @@ pub fn namespaceRelation(kind: Kind) bool {
 /// Request-owned query preparation data, excluding topology and unrelated
 /// tables. Read schema and index generations are captured together.
 pub const QueryDefinition = struct {
+    /// Used only for planning. The execution owner validates the active
+    /// timeline against the route before admitting a statement.
+    statement_timeline: ?@import("../common/topology_records.zig").TableRecord.StatementTimeline = null,
     sql_persistence: ?RelationPersistence.Descriptor = null,
     full_text_read_index: ?[]const u8 = null,
     native_service: ?ServiceOwner = null,
@@ -77,6 +81,19 @@ pub const QueryDefinition = struct {
     lake_index_catalog_json: []const u8 = "",
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        if (self.statement_timeline) |timeline| return jw.write(.{
+            .statement_timeline = timeline,
+            .native_service = self.native_service,
+            .storage_engine = self.storage_engine,
+            .table_id = self.table_id,
+            .object_storage_generation = self.object_storage_generation,
+            .schema_json = self.schema_json,
+            .read_schema_json = self.read_schema_json,
+            .indexes_json = self.indexes_json,
+            .lake_index_catalog_json = self.lake_index_catalog_json,
+            .full_text_read_index = self.full_text_read_index,
+            .sql_persistence = self.sql_persistence,
+        });
         if (self.sql_persistence != null) return jw.write(.{ .native_service = self.native_service, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = self.schema_json, .read_schema_json = self.read_schema_json, .indexes_json = self.indexes_json, .lake_index_catalog_json = self.lake_index_catalog_json, .full_text_read_index = self.full_text_read_index, .sql_persistence = self.sql_persistence });
         if (self.native_service != null and self.full_text_read_index != null) return jw.write(.{ .native_service = self.native_service, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = self.schema_json, .read_schema_json = self.read_schema_json, .indexes_json = self.indexes_json, .lake_index_catalog_json = self.lake_index_catalog_json, .full_text_read_index = self.full_text_read_index });
         if (self.native_service != null) return jw.write(.{ .native_service = self.native_service, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = self.schema_json, .read_schema_json = self.read_schema_json, .indexes_json = self.indexes_json, .lake_index_catalog_json = self.lake_index_catalog_json });
@@ -96,7 +113,18 @@ pub const QueryDefinition = struct {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(table),
         };
-        return .{ .sql_persistence = table.sql_persistence, .full_text_read_index = table.full_text_read_index, .storage_engine = table.storage.engine, .table_id = table.table_id, .object_storage_generation = table.object_storage_generation, .schema_json = table.schema_json, .read_schema_json = table.read_schema_json, .indexes_json = if (@hasField(T, "query_indexes_json")) (if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json) else table.indexes_json, .lake_index_catalog_json = table.lake_index_catalog_json };
+        return .{
+            .statement_timeline = if (@hasField(T, "statement_timeline")) table.statement_timeline else null,
+            .sql_persistence = table.sql_persistence,
+            .full_text_read_index = table.full_text_read_index,
+            .storage_engine = table.storage.engine,
+            .table_id = table.table_id,
+            .object_storage_generation = table.object_storage_generation,
+            .schema_json = table.schema_json,
+            .read_schema_json = table.read_schema_json,
+            .indexes_json = if (@hasField(T, "query_indexes_json")) (if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json) else table.indexes_json,
+            .lake_index_catalog_json = table.lake_index_catalog_json,
+        };
     }
     pub fn clone(self: @This(), alloc: std.mem.Allocator) !@This() {
         const schema = try alloc.dupe(u8, self.schema_json);
@@ -107,7 +135,13 @@ pub const QueryDefinition = struct {
         errdefer alloc.free(indexes);
         const full_text_read_index = if (self.full_text_read_index) |name| try alloc.dupe(u8, name) else null;
         errdefer if (full_text_read_index) |name| alloc.free(name);
-        return .{ .sql_persistence = self.sql_persistence, .native_service = self.native_service, .full_text_read_index = full_text_read_index, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = schema, .read_schema_json = read_schema, .indexes_json = indexes, .lake_index_catalog_json = try alloc.dupe(u8, self.lake_index_catalog_json) };
+        var copy = self;
+        copy.full_text_read_index = full_text_read_index;
+        copy.schema_json = schema;
+        copy.read_schema_json = read_schema;
+        copy.indexes_json = indexes;
+        copy.lake_index_catalog_json = try alloc.dupe(u8, self.lake_index_catalog_json);
+        return copy;
     }
     pub fn requireRequestAccess(self: @This(), capability: ?ServiceOwner, owner: ?RelationPersistence.Owner) !void {
         try @import("../common/service_ownership.zig").requireAccess(self.native_service, capability);
@@ -479,15 +513,27 @@ pub const Resource = struct {
         }
         if (self.sql_relation_id) |id| if (self.kind != .table or self.id == 0 or id == 0 or id > max_relation_oid) return error.InvalidCatalogRecord;
     }
+    /// Native integrity commands reflect the released resource layout,
+    /// including the null service and default graph fields on a table.
+    /// Keep the shorter public catalog JSON independent of that commitment.
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return (std.mem.eql(u8, field, "sql_publications") and self.sql_publications == null) or
-            (std.mem.eql(u8, field, "sql_all_publications") and self.sql_all_publications == null) or
-            (std.mem.eql(u8, field, "sql_security_labels") and self.sql_security_labels.len == 0) or ((std.mem.eql(u8, field, "graph_tables") or std.mem.eql(u8, field, "graph_indexes") or std.mem.eql(u8, field, "graph_revision")) and self.kind != .graph) or (std.mem.eql(u8, field, "sql_relation_id") and self.sql_relation_id == null) or (std.mem.eql(u8, field, "sql_temporary_owner") and self.sql_temporary_owner == null) or (std.mem.eql(u8, field, "sql_owner") and self.sql_owner == null) or (std.mem.eql(u8, field, "signature") and self.signature == null) or (std.mem.eql(u8, field, "native_service") and self.native_service == null) or (std.mem.eql(u8, field, "description") and self.description == null);
+        if (comptime std.mem.eql(u8, field, "sql_publications")) return self.sql_publications == null;
+        if (comptime std.mem.eql(u8, field, "sql_all_publications")) return self.sql_all_publications == null;
+        if (comptime std.mem.eql(u8, field, "sql_security_labels")) return self.sql_security_labels.len == 0;
+        if (comptime std.mem.eql(u8, field, "sql_relation_id")) return self.sql_relation_id == null;
+        if (comptime std.mem.eql(u8, field, "sql_temporary_owner")) return self.sql_temporary_owner == null;
+        if (comptime std.mem.eql(u8, field, "sql_owner")) return self.sql_owner == null;
+        if (comptime std.mem.eql(u8, field, "signature")) return self.signature == null;
+        if (comptime std.mem.eql(u8, field, "description")) return self.description == null;
+        return false;
     }
+
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            if (!self.nativeJsonSkipField(field)) {
+            const graph_field = comptime std.mem.eql(u8, field, "graph_tables") or std.mem.eql(u8, field, "graph_indexes") or std.mem.eql(u8, field, "graph_revision");
+            const service = comptime std.mem.eql(u8, field, "native_service");
+            if ((!graph_field or self.kind == .graph) and (!service or self.native_service != null) and !self.nativeJsonSkipField(field)) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }
@@ -802,7 +848,7 @@ pub const StateIndex = struct {
             }
             if (r.kind == .role) {
                 if (r.parent_id != 0 or r.storage_name.len != 0 or r.tablespace_id != 0 or r.native_service != null or !std.mem.eql(u8, r.location_json, "null")) return error.InvalidCatalogRecord;
-                var role = try std.json.parseFromSlice(@import("privileges.zig").Role, alloc, r.source_json, .{});
+                var role = try record_reader.parseFromSlice(@import("privileges.zig").Role, alloc, r.source_json, .{});
                 defer role.deinit();
                 try role.value.validate();
                 if (role.value.id != r.id or !std.mem.eql(u8, role.value.name, r.name) or (try role_origins.getOrPut(alloc, role.value.instance)).found_existing) return error.InvalidCatalogRecord;
@@ -1005,7 +1051,7 @@ pub const StateIndex = struct {
             }
             if (record.scope == .role) {
                 const resource = self.ids.get(.{ .kind = .role, .id = record.scope.role }).?;
-                var role = try std.json.parseFromSlice(privileges.Role, alloc, resource.source_json, .{});
+                var role = try record_reader.parseFromSlice(privileges.Role, alloc, resource.source_json, .{});
                 defer role.deinit();
                 for (record.grants) |grant| try memberships.append(alloc, .{ .role = role.value.principal(), .member = grant.grantee, .inherit = grant.inherit, .set = grant.set });
             }
@@ -1210,7 +1256,7 @@ pub const MutableState = struct {
         if (publications.len > 1024) return error.RowPolicyLimitExceeded;
         const bytes = try std.json.Stringify.valueAlloc(alloc, publications, .{});
         defer alloc.free(bytes);
-        var owned = try std.json.parseFromSlice([]const @import("policies.zig").Publication, alloc, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice([]const @import("policies.zig").Publication, alloc, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         for (owned.value, 0..) |publication, i| {
             try publication.validateShape();
@@ -1223,7 +1269,7 @@ pub const MutableState = struct {
         if (records.len > @import("policies.zig").max_stored_definitions) return error.RowPolicyLimitExceeded;
         const bytes = try std.json.Stringify.valueAlloc(alloc, records, .{});
         defer alloc.free(bytes);
-        var owned = try std.json.parseFromSlice([]const @import("policies.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice([]const @import("policies.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         for (owned.value, 0..) |policy, i| {
             try policy.validateShape();
@@ -1236,7 +1282,7 @@ pub const MutableState = struct {
         if (records.len > 1024) return error.SettingLimitExceeded;
         const bytes = try std.json.Stringify.valueAlloc(alloc, records, .{});
         defer alloc.free(bytes);
-        var owned = try std.json.parseFromSlice([]const @import("settings.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice([]const @import("settings.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         for (owned.value, 0..) |setting, i| {
             try setting.validate();
@@ -1280,7 +1326,7 @@ pub const MutableState = struct {
         if (state.privileges.len != 0) {
             const bytes = try std.json.Stringify.valueAlloc(alloc, state.privileges, .{});
             defer alloc.free(bytes);
-            self.owned_privileges = try std.json.parseFromSlice([]const @import("privileges.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
+            self.owned_privileges = try record_reader.parseFromSlice([]const @import("privileges.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
             self.value.privileges = self.owned_privileges.?.value;
         }
         self.value.resources = self.rows.items;
@@ -2182,7 +2228,7 @@ fn relationGuardOwnershipCase(a: std.mem.Allocator) !void {
     try std.testing.expect(owned.constraint_name_admission.?.names[0].name.ptr != guard.constraint_name_admission.?.names[0].name.ptr);
     const bytes = try std.json.Stringify.valueAlloc(a, owned, .{});
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(RelationMutationGuard, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(RelationMutationGuard, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     try std.testing.expectEqualStrings("items_id_check", parsed.value.constraint_name_admission.?.names[0].name);
@@ -2676,6 +2722,8 @@ pub fn httpStatus(err: anyerror) u16 {
         error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation => 409,
         error.CheckpointLeaderUnavailable => 503,
         error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier => 400,
+        error.InvalidBackupCohort => 400,
+        error.BackupCohortChanged => 409,
         error.InvalidIndexOwnerReceipt => 400,
         error.InvalidStoreRootEnrollment, error.InvalidInitialFkRetirementAck => 400,
         error.InitialChildRootReceiptChanged, error.InitialFkRetirementReporterChanged, error.InitialFkRetirementWorkChanged, error.InitialFkRetirementPublicationChanged, error.InitialFkRetirementReservationChanged => 409,
@@ -2806,7 +2854,7 @@ test "system catalog mutation planning releases allocations on every failure" {
 pub fn cloneStateAlloc(alloc: std.mem.Allocator, state: State) !std.json.Parsed(State) {
     const bytes = try std.json.Stringify.valueAlloc(alloc, state, .{});
     defer alloc.free(bytes);
-    return std.json.parseFromSlice(State, alloc, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSlice(State, alloc, bytes, .{ .allocate = .alloc_always });
 }
 
 test "standalone mutable catalog owns imported setting defaults" {
@@ -3357,7 +3405,7 @@ fn relationRenameGuardOwnershipCase(a: std.mem.Allocator) !void {
     try std.testing.expect(copy.object_renames[0].from.ptr != guard.object_renames[0].from.ptr);
     const bytes = try std.json.Stringify.valueAlloc(a, copy, .{});
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(RelationMutationGuard, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(RelationMutationGuard, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     try std.testing.expectEqualDeep(guard.object_renames, parsed.value.object_renames);

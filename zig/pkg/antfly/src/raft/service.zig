@@ -127,7 +127,12 @@ const TestSingleNodeFactory = struct {
     }
 };
 
-const test_transition_table_contract: metadata.TransitionTableContract = .{
+// These low-level transition tests issue ordinary split admissions. A
+// distributed document table requires a completed timeline and a parent cut.
+pub const test_transition_table_contract: metadata.TransitionTableContract = .{
+    .schema_json =
+    \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"title":{"type":"keyword"},"body":{"type":"keyword"}},"additionalProperties":false}}}}
+    ,
     .table_id = 1,
     .table_name = "docs",
     .indexes_json = "{}",
@@ -1572,6 +1577,7 @@ test "managed host service seeds queued transitions from projected metadata stor
             .table_contract = .{
                 .table_id = 13,
                 .table_name = "docs",
+                .schema_json = test_transition_table_contract.schema_json,
                 .indexes_json = "{}",
                 .source_identity = .{ .shard_id = 1300, .range_id = 1300 },
                 .target_identity = .{ .shard_id = 1300, .range_id = 1300 },
@@ -1581,6 +1587,7 @@ test "managed host service seeds queued transitions from projected metadata stor
             .{ .upsert_table = .{
                 .table_id = 13,
                 .name = "docs",
+                .schema_json = transition_record.table_contract.schema_json,
                 .indexes_json = "{}",
             } },
             .{ .upsert_range = .{

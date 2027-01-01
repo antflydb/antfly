@@ -582,6 +582,65 @@ def test_operator_journal_reopens_approved_key_and_all_logged_controls(operator)
         operator.replay(clear)
 
 
+@pytest.mark.parametrize(
+    "change", ["same", "reused", "reassigned", "retiring", "member"]
+)
+def test_shared_retained_manifest_binds_one_descriptor(
+    tmp_path, monkeypatch, capsys, change
+):
+    plans = []
+    for name in ("first", "mirror"):
+        base = tmp_path / name
+        control = operator_store(base, monkeypatch, capsys)
+        pages = control.verified["archive_dependencies"]
+        prior = pages[-1]["source"]
+        if change == "member":
+            # A digest can appear as a UTF-8 string or byte array.
+            prior["manifest_sha256"] = [97] * 32 if name == "first" else "a" * 32
+        if name == "mirror":
+            dep = prior["key_dependency"]
+            if change == "member":
+                dep["member"] = dep["member"].replace("/donor-2", "/donor-3")
+            elif change == "reused":
+                pages[-1]["converted"] = copy.deepcopy(pages[0]["source"])
+            elif change != "same":
+                dep["key_reference"] = change
+
+        # Both independently pinned journals and WALs must verify in isolation.
+        _qualify_retirement(
+            base,
+            control.binary,
+            control.store,
+            control.owner,
+            control.ring,
+            control.verified,
+            "retiring",
+        )
+        plan = json.loads((base / "plan.json").read_bytes())
+        (scope,) = plan["scopes"]
+        scope["id"] = name
+        for field in ("report", "inventory", "replica_envelopes"):
+            scope[field] = str(base / scope[field])
+        plans.append(plan)
+
+    # Overlapping manifest bytes must have one authenticated descriptor
+    # even when every directory is independently registered and retained.
+    first, mirror = plans
+    first["scopes"].extend(mirror["scopes"])
+    combined = tmp_path / "combined.json"
+    combined.write_text(json.dumps(first))
+    code, result = _invoke(fleet.main, combined, "--dependency-manifest")
+    if change in ("same", "reused"):
+        assert (code, result["status"]) == (0, fleet.CLEAR), result["scopes"]
+        return
+    assert (code, result["status"]) == (2, fleet.UNVERIFIED), result["scopes"]
+    assert set(result["fleet"]["unverified_scopes"]) == {"first", "mirror"}
+    assert "dependency_manifest" not in result
+    if change == "retiring":
+        (blocked,) = result["fleet"]["keys"][0]["dependencies"]
+        assert blocked["scope_id"] == "mirror"
+
+
 def test_report_only_archive_requires_inventory_even_without_wal_coverage(operator):
     code, report = operator.collect("unrelated")
     assert code == 0

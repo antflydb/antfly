@@ -16,6 +16,7 @@
 //! Final-result locators survive ranking; native ordinals belong only to a
 //! joined pack batch. Source coverage and key validation stay with the hydrator.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const types = local.storage_db_types;
 const Wave = @import("lake_text_pack_wave.zig");
@@ -51,7 +52,7 @@ pub fn run(a: A, io: ?std.Io, hits: []types.SearchHit, locations: *const Locatio
     const indices = try a.alloc(usize, hits.len);
     defer a.free(indices);
     for (hits, winners, 0..) |hit, *winner, i| winner.* = .{ .position = i, .location = locations.get(hit.id).? };
-    std.mem.sort(Winner, winners, {}, Winner.less);
+    stable_sort.sort(Winner, winners, {}, Winner.less);
     for (winners, indices) |winner, *index| index.* = winner.position;
     var begin: usize = 0;
     while (begin < winners.len) {

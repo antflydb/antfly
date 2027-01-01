@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const metadata_openapi = @import("antfly_metadata_openapi");
 const foreign_mod = @import("../../foreign/mod.zig");
@@ -149,7 +150,7 @@ pub fn parseSupportedJoinRequestValueAlloc(
     if (root != .object) return error.InvalidQueryRequest;
     const join_value = root.object.get("join") orelse return null;
     if (join_value == .null) return null;
-    var parsed_request = std.json.parseFromSlice(metadata_openapi.QueryRequest, alloc, body, .{
+    var parsed_request = record_reader.parseFromSlice(metadata_openapi.QueryRequest, alloc, body, .{
         .allocate = .alloc_always,
     }) catch return error.InvalidQueryRequest;
     defer parsed_request.deinit();

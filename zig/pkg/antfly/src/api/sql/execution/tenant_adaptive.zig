@@ -16,6 +16,7 @@
 //! Versioned indexes in the private control table. Primary changes,
 //! postings and the coverage checkpoint share the stream-head predicate.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const time = @import("antfly_platform").time;
 const local = @import("antfly_local_sources");
 const docs = @import("tenant_documents.zig");
@@ -78,7 +79,7 @@ const Store = struct {
 
     fn reverse(self: Store, key: S, generation: u64) !?layout.Reverse {
         const bytes = try self.read(key) orelse return null;
-        const prior = try std.json.parseFromSliceLeaky(layout.Reverse, self.a, bytes, .{});
+        const prior = try record_reader.parseFromSliceLeaky(layout.Reverse, self.a, bytes, .{});
         if (prior.generation < generation) return null;
         if (prior.generation != generation or prior.terms.len > 260) return error.VersionConflict;
         return prior;
@@ -149,7 +150,7 @@ fn advance(store: Store, state: *layout.State, data: docs.Batch) !void {
         while (lines.next()) |line| {
             if (pass != 0) return;
             count += 1;
-            const id = (try std.json.parseFromSliceLeaky(struct { _id: S }, x.a, line, .{ .ignore_unknown_fields = true }))._id;
+            const id = (try record_reader.parseFromSliceLeaky(struct { _id: S }, x.a, line, .{ .ignore_unknown_fields = true }))._id;
             try x.key(id);
             if (count > 128 or !std.mem.lessThan(u8, state.through, id)) return error.InvalidSqlBackendResponse;
             if (!data.inserts.object.contains(id) and !removed.contains(id)) {
@@ -321,7 +322,7 @@ fn denseRowsWithin(x: Access, ids: engine.Terms, allocator: A) !?S {
     var out: std.ArrayList(u8) = .empty;
     while (lines.next()) |line| {
         try x.context.ensureActive();
-        const id = (try std.json.parseFromSliceLeaky(struct { _id: S }, scoped.a, line, .{ .ignore_unknown_fields = true }))._id;
+        const id = (try record_reader.parseFromSliceLeaky(struct { _id: S }, scoped.a, line, .{ .ignore_unknown_fields = true }))._id;
         if (!ids.contains(id)) continue;
         if (!remaining.swapRemove(id)) return error.InvalidSqlBackendResponse;
         try out.appendSlice(scoped.a, line);
@@ -335,7 +336,7 @@ const Ranked = struct {
     responses: []const struct { hits: struct { hits: []const struct { _id: S } } },
 
     fn parse(a: A, result: S) !Ranked {
-        const ranked = try std.json.parseFromSliceLeaky(Ranked, a, result, .{ .ignore_unknown_fields = true });
+        const ranked = try record_reader.parseFromSliceLeaky(Ranked, a, result, .{ .ignore_unknown_fields = true });
         if (ranked.responses.len != 1) return error.InvalidSqlBackendResponse;
         return ranked;
     }

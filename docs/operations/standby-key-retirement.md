@@ -77,6 +77,50 @@ there are no credential seeds. Use `--keyring-profiles` and a named
 `recovery_profile` to select different rings for different copies.
 Assign the same profile to a directory and its WAL controls.
 
+Keep the collector's `standby_roots` map alongside `copies` when combining
+inventories. Each absolute root records its role (`capture` or `activation`)
+and encrypted seed count. Compare the roots with the independently approved
+standby locations before signing off on the inventory digest. Both offline
+reconciliation and the mounted audit check roles and counts even if a root
+loses its last listed seed. The mounted audit also walks each root and checks
+the topology and content. Recollect any earlier topology-bound inventory that
+lacks this map. Inventory data alone cannot prove a location omitted from
+both the approved scope and the collection.
+
+Before collection, use the deployment and archive register to approve a
+`retained_roots` map on each local audit entry of the retirement plan, next
+to `scope`. Version 9 requires an explicit map on every local entry. Use
+`{}` only after confirming there are no separately retained copies or
+activation roots for that entry. Use canonical absolute paths. Bind every
+seed reference under the capture or activation that owns it, including
+interrupted installs. Keep a seedless activation in the plan with an
+empty list. A reference
+belongs to just one root in the audit. For example, a captured metadata
+stream, a standby with that generation installed, and a detached archive
+have separate identities even when two of them contain identical bytes.
+
+```json
+{
+  "retained_roots": {
+    "/mnt/captures": {"kind": "capture", "refs": ["capture-metadata-42"]},
+    "/mnt/standby-a": {"kind": "activation", "refs": ["installed-metadata-42"]},
+    "/mnt/detached/daily.afe": {"kind": "afe", "refs": ["daily"]}
+  }
+}
+```
+
+Leave directory envelopes and native repositories under the existing
+`scope` roots. A dedicated archive directory can use `archives` with an
+exhaustive list of references. After the last copy is deleted, keep the
+archive directory in the plan with an empty `refs` list. Reconciliation
+still checks that the directory exists, contains no unlisted files and
+remains unchanged until the decision. Declare a Raft transfer tree at its
+`snapshots` directory with kind `raft_transfers`. Give any other loose
+copy its exact path, format and one reference. If a root or member
+changes, reconcile it against the external register and collect fresh
+evidence before proceeding. Never generate approval from the scan that
+it is meant to check.
+
 The version 1 register maps each absolute `directory.key` path under
 `envelopes` to its `owner`, the envelope digest in `sha256`, and `use`
 set to `retained`. The catalog owner is `antfly/standalone/metadata/v1`.

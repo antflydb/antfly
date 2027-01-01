@@ -16,6 +16,7 @@
 //! Public read-only recovery identity and generated publication projection.
 //! A checksum detects damaged handles; it is not a signature or authorization.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const publication = @import("../metadata/relational_index/publication.zig");
 const wire = @import("antfly_indexes_openapi").types;
@@ -76,7 +77,7 @@ pub fn read(source: anytype, alloc: Allocator, context: local.api_operation.Requ
     defer alloc.free(bytes);
     try context.ensureActive();
     if (bytes.len == 0 or bytes.len > publication.AdmissionStatus.max_wire_bytes) return error.InvalidCatalogRecord;
-    var observed = try std.json.parseFromSlice(publication.AdmissionStatus, alloc, bytes, .{});
+    var observed = try record_reader.parseFromSlice(publication.AdmissionStatus, alloc, bytes, .{});
     defer observed.deinit();
     return project(alloc, index_name, encoded, request, observed.value);
 }
@@ -96,7 +97,7 @@ pub fn readTable(source: anytype, alloc: Allocator, context: local.api_operation
     defer alloc.free(bytes);
     try context.ensureActive();
     if (bytes.len == 0 or bytes.len > 16 * 1024) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(domain.ResolvedMany, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(domain.ResolvedMany, alloc, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validateRelations(request);
     const owner = parsed.value.relations[0] orelse return error.TableNotFound;

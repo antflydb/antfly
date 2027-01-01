@@ -15,6 +15,7 @@
 
 //! Operator intent only. No request field selects a placement or an identity.
 const std = @import("std");
+const stable_sort = @import("stable_sort.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 
@@ -256,7 +257,7 @@ pub const Policy = struct {
             r.node_ids = try a.dupe(u64, r.node_ids);
             n += 1;
         }
-        std.mem.sort(Rule, rules, {}, Rule.before);
+        stable_sort.sort(Rule, rules, {}, Rule.before);
         const staging = try a.dupe(u64, self.staging_table_ids);
         errdefer a.free(staging);
         var copy = self;
@@ -357,7 +358,7 @@ pub const Plan = struct {
             end[n + 2] = '0';
             try spans.append(a, .{ .start = start, .end = end, .rule = rule });
         }
-        std.mem.sort(Span, spans.items, {}, Span.less);
+        stable_sort.sort(Span, spans.items, {}, Span.less);
         result.spans = try spans.toOwnedSlice(a);
         return result;
     }

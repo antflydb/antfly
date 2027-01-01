@@ -41,6 +41,22 @@ test "pg spool artifact shared mount requires provisioned incarnation and shares
     var collector = try successor.sharedSpoolArtifactStore(namespace, .{});
     try (adapter.Registry{ .store = producer, .io = std.testing.io }).requireAvailable(true, @import("antfly_local_sources").api_operation.RequestContext{});
     try (adapter.Registry{ .store = collector, .io = std.testing.io }).requireAvailable(true, @import("antfly_local_sources").api_operation.RequestContext{});
+    const Stat = struct {
+        fn canceled(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            return error.Canceled;
+        }
+
+        fn denied(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            return error.AccessDenied;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    vtable.dirStatFile = Stat.canceled;
+    try std.testing.expectError(error.Canceled, producer.requireSpoolMounted(io, namespace));
+    vtable.dirStatFile = Stat.denied;
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, producer.requireSpoolMounted(io, namespace));
+    try producer.requireSpoolMounted(std.testing.io, namespace);
     var scope: artifacts.UploadScope = .{ .domain = @splat(3), .attempt = @splat(5) };
     std.mem.writeInt(u64, scope.attempt[0..8], 1, .big);
     var payload = try producer.putScoped(scope, "already visible", .{});

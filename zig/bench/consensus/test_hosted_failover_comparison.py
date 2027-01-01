@@ -5,27 +5,35 @@ import errno
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
+from unittest.mock import call as expected_call
 
+from archive_hosted_comparison import export, replay
 from hosted_catalog_recovery import (
     CatalogFaultCut,
     ColdReader,
     ContendedCounter,
     CrashRead,
+    PlacedTableReadiness,
+    SqlCatalogFixture,
     UnconfirmedIncrement,
+    assert_data_capacity_failure,
     assert_mixed_document,
     assert_storage_error_transport,
     catalog_sequence_identities,
     check_counter_history,
-    crash_payload,
     check_unconfirmed_sequence,
+    crash_payload,
     create_mixed_catalog_objects,
+    drive_wal_fault,
     journal_counters,
     journal_deltas,
     longest_ack_gap_ms,
@@ -35,8 +43,9 @@ from hosted_catalog_recovery import (
     read_cold_receipt,
     read_mixed_document,
     recovery_snapshot,
-    restart_catalog_majority,
     request,
+    restart_catalog_majority,
+    stop_catalog_writer,
     submit_relocation_transaction,
     verify_relocated_transactions,
     write_failure_evidence,
@@ -45,6 +54,7 @@ from hosted_failover_comparison import (
     PROFILES,
     arguments,
     catalog_totals,
+    digest,
     retained_storage,
     trial_medians,
     trial_metrics,
@@ -87,6 +97,175 @@ class VoterCountTests(unittest.TestCase):
 
 
 class CatalogSurvivorTests(unittest.TestCase):
+    @staticmethod
+    def outcomes(*values):
+        headers = HTTPMessage()
+        for value in values:
+            headers.add_header("X-Antfly-Raft-Mutation-Outcome", value)
+        return headers
+
+    def test_create_requires_a_committed_success_receipt(self):
+        committed = self.outcomes("committed-v1")
+        success = b'{"success":{"revision":1}}'
+        catalog = SqlCatalogFixture(Mock())
+        self.assertEqual(
+            catalog.created((200, success, committed)), {"success": {"revision": 1}}
+        )
+        for response in (
+            (200, b'{"rejected":"CatalogOccupancyNotReady"}', committed),
+            (200, b'{"rejected":"CatalogGenerationChanged"}', committed),
+            (200, b"null", committed),
+            (200, success, self.outcomes("unknown-v1")),
+            (200, success, self.outcomes("committed-v1", "unknown-v1")),
+            (503, success, committed),
+        ):
+            with self.subTest(response=response), self.assertRaises(AssertionError):
+                catalog.created(response)
+
+    def test_create_retry_requires_one_unambiguous_refusal(self):
+        command = {"mutation": {"table_id": 7}}
+        success = (200, b'{"success":{}}', self.outcomes("committed-v1"))
+        for outcomes, retry in (
+            (("not-proposed-v1",), True),
+            (("not-applied-v1",), True),
+            ((), False),
+            (("unknown-v1",), False),
+            (("committed-v1",), False),
+            (("not-applied-v1", "unknown-v1"), False),
+            (("not-proposed-v1", "not-proposed-v1"), False),
+        ):
+            with self.subTest(outcomes=outcomes):
+                refused = (503, b"DeadlineExceeded", self.outcomes(*outcomes))
+                catalog = SqlCatalogFixture(Mock())
+                catalog.sql_catalog = Mock(side_effect=[refused, success])
+                with patch("hosted_catalog_recovery.time.sleep"):
+                    result = catalog.submit(1, command)
+                self.assertEqual(result, success if retry else refused)
+                self.assertEqual(
+                    catalog.sql_catalog.call_args_list,
+                    [expected_call(1, {"sql_catalog_mutate": command})] * (1 + retry),
+                )
+
+    def test_decoder_timeout_repeats_preparation_with_the_original_nonce(self):
+        catalog = SqlCatalogFixture(Mock())
+        ambiguous = (
+            503,
+            b"MetadataMutationOutcomeUnknown",
+            self.outcomes("unknown-v1"),
+        )
+        catalog.sql_catalog = Mock(
+            side_effect=[ambiguous, (200, b'{"prepared":true}', self.outcomes())]
+        )
+        with patch("hosted_catalog_recovery.time.sleep"):
+            self.assertEqual(catalog.prepare(1, "rows", "test"), {"prepared": True})
+        first, second = catalog.sql_catalog.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[1].keys(), {"sql_catalog_prepare"})
+        catalog.sql_catalog = Mock(return_value=ambiguous)
+        self.assertEqual(catalog.submit(1, {"mutation": {}}), ambiguous)
+        catalog.sql_catalog.assert_called_once()
+
+    def test_decoder_rejoin_requires_a_proven_refusal_and_two_empty_receipts(self):
+        command = {"mutation": {"table_id": 7}}
+        reason = b"TableTopologyProtocolUpgradeRequired"
+        rejected = (426, reason, self.outcomes("not-proposed-v1"))
+        for reply, receipts in (
+            ((426, reason, self.outcomes()), []),
+            ((426, reason, self.outcomes("unknown-v1")), []),
+            ((426, b"unexpected error", rejected[2]), []),
+            ((503, reason, rejected[2]), []),
+            (rejected, [{"success": {}}]),
+            (rejected, [None, {"success": {}}]),
+        ):
+            with self.subTest(reply=reply, receipts=receipts):
+                catalog = SqlCatalogFixture(Mock())
+                catalog.submit = Mock(return_value=reply)
+                catalog.observe = Mock(side_effect=receipts)
+                with self.assertRaises(AssertionError):
+                    catalog.rejoin_create_decoder(command, 2, 1, (2, 3))
+                catalog.submit.assert_called_once_with(2, command)
+                catalog.cluster.start.assert_not_called()
+
+    def test_decoder_rejoin_checks_both_survivors_before_electing_a_writer(self):
+        command = {"mutation": {"table_id": 7}}
+        catalog = SqlCatalogFixture(Mock())
+        catalog.submit = Mock(
+            return_value=(
+                426,
+                b"TableTopologyProtocolUpgradeRequired",
+                self.outcomes("not-proposed-v1"),
+            )
+        )
+        catalog.observe = Mock(return_value=None)
+        with (
+            patch("hosted_catalog_recovery.await_ready") as ready,
+            patch("hosted_catalog_recovery.await_raft_metadata_leader", return_value=3),
+        ):
+            result = catalog.rejoin_create_decoder(command, 2, 1, (2, 3))
+        ready.assert_called_once_with(catalog.cluster, (1, 2, 3))
+        self.assertEqual(result, 3)
+        self.assertEqual(
+            catalog.observe.call_args_list,
+            [expected_call(2, command), expected_call(3, command)],
+        )
+        catalog.submit.assert_called_once_with(2, command)
+
+    def test_baseline_stops_only_the_writer(self):
+        cluster = Mock(processes={i: Mock() for i in (1, 2, 3)})
+        with patch("hosted_catalog_recovery.time.sleep") as wait:
+            stop_catalog_writer(cluster, 2, 0)
+        cluster.stop.assert_called_once_with(2)
+        wait.assert_not_called()
+        for process in cluster.processes.values():
+            process.send_signal.assert_not_called()
+
+    def test_metadata_pause_brackets_writer_loss_and_records_the_survivors(self):
+        trace = Mock()
+        trace.first.poll.return_value = trace.third.poll.return_value = None
+        cluster = Mock(
+            processes={1: trace.first, 2: Mock(), 3: trace.third}, stop=trace.stop
+        )
+        with (
+            patch("hosted_catalog_recovery.time.sleep", trace.wait),
+            patch("sys.stdout", new_callable=io.StringIO) as report,
+        ):
+            stop_catalog_writer(cluster, 2, 5350)
+        self.assertEqual(
+            trace.mock_calls,
+            [
+                expected_call.first.poll(),
+                expected_call.first.send_signal(signal.SIGSTOP),
+                expected_call.third.poll(),
+                expected_call.third.send_signal(signal.SIGSTOP),
+                expected_call.stop(2),
+                expected_call.wait(5.35),
+                expected_call.third.send_signal(signal.SIGCONT),
+                expected_call.first.send_signal(signal.SIGCONT),
+            ],
+        )
+        event = json.loads(report.getvalue())
+        self.assertEqual(event["survivors"], [1, 3])
+        self.assertEqual(event["requested_ms"], 5350)
+        cluster.processes[2].send_signal.assert_not_called()
+
+    def test_pause_failure_resumes_every_process_already_stopped(self):
+        for failure in ("pause", "stop", "wait"):
+            with (
+                self.subTest(failure=failure),
+                patch("hosted_catalog_recovery.time.sleep") as wait,
+            ):
+                first, last = Mock(), Mock()
+                first.poll.return_value = last.poll.return_value = None
+                cluster = Mock(processes={1: first, 2: Mock(), 3: last})
+                fault = {"pause": last.send_signal, "stop": cluster.stop, "wait": wait}
+                fault[failure].side_effect = RuntimeError(failure)
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    stop_catalog_writer(cluster, 2, 3000)
+                resumed = [expected_call(signal.SIGSTOP), expected_call(signal.SIGCONT)]
+                self.assertEqual(first.send_signal.call_args_list, resumed)
+                if failure != "pause":
+                    self.assertEqual(last.send_signal.call_args_list, resumed)
+
     def test_crash_on_other_survivor_is_reported_before_cold_restart(self):
         cluster = Mock(processes={2: Mock(), 3: Mock()})
         cluster.processes[2].poll.return_value = None
@@ -197,7 +376,211 @@ class RelocationOutcomeTests(unittest.TestCase):
                     )
 
 
+class WalPressureTests(unittest.TestCase):
+    marker = b"warning: QuePaxa WAL full group_id=12 voter=100 available_bytes=1024\n"
+
+    def setUp(self):
+        self.path = Mock()
+        self.log = io.BytesIO(self.marker)
+        self.path.open.return_value = self.log
+        self.batch = {"sync_level": "write", "transforms": [{"key": "first"}]}
+        self.headers = {"Idempotency-Key": "12:full-disk"}
+        for name in ("json_request", "time.sleep", "time.monotonic"):
+            mock = patch("hosted_catalog_recovery." + name)
+            setattr(self, name.split(".")[-1], mock.start())
+            self.addCleanup(mock.stop)
+
+    def drive(self):
+        return drive_wal_fault(
+            "http://writer/batch",
+            self.batch,
+            self.headers,
+            self.path,
+            len(self.marker),
+            12,
+            100,
+        )
+
+    def test_unknown_response_before_wal_fault_keeps_identity_and_deadline(self):
+        def send(*args, **kwargs):
+            self.log.seek(0, io.SEEK_END)
+            if self.json_request.call_count == 1:
+                self.log.write(b"lsm maintenance failed: error.NoSpaceLeft\n")
+                self.log.write(self.marker.replace(b"voter=100", b"voter=101"))
+                return 409, b'{"code":"transaction_outcome_unknown","retryable":true}'
+            self.log.write(self.marker)
+            return 503, b"unavailable"
+
+        self.json_request.side_effect = send
+        self.monotonic.side_effect = [10, 10, 11, 12]
+        self.assertEqual(self.drive(), [409, 503])
+        self.assertEqual(self.json_request.call_count, 2)
+        for call, timeout in zip(
+            self.json_request.call_args_list, (35, 33), strict=True
+        ):
+            self.assertEqual(call.args, ("http://writer/batch", "POST", self.batch))
+            self.assertEqual(call.kwargs, {"headers": self.headers, "timeout": timeout})
+
+    def test_prior_wal_marker_and_failed_request_do_not_prove_this_fault(self):
+        self.monotonic.side_effect = [10, 10, 45]
+        self.json_request.return_value = 504, b"timeout"
+        with self.assertRaisesRegex(AssertionError, "WAL fault not observed"):
+            self.drive()
+        self.json_request.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_an_unretryable_conflict_cannot_drive_a_second_probe(self):
+        self.monotonic.side_effect = [10, 10]
+        self.json_request.return_value = (
+            409,
+            b'{"code":"transaction_outcome_unknown","retryable":false}',
+        )
+        with self.assertRaises(AssertionError):
+            self.drive()
+        self.json_request.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_rejects_anonymous_or_successful_pressure_writes(self):
+        self.headers.clear()
+        with self.assertRaisesRegex(AssertionError, "identified write"):
+            self.drive()
+        self.json_request.assert_not_called()
+        self.headers["Idempotency-Key"] = "12:full-disk"
+        self.monotonic.side_effect = [10, 10]
+        self.json_request.return_value = 201, b'{"status":"committed"}'
+        with self.assertRaises(AssertionError):
+            self.drive()
+        self.json_request.assert_called_once()
+
+
+class MatchedArchiveTests(unittest.TestCase):
+    def setUp(self):
+        path = (
+            Path(__file__).parent
+            / "results"
+            / "hosted-matched-2027-01-01-release-macos-arm64.jsonl"
+        )
+        self.trials = [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_verified_replay_covers_both_orders_and_cold_recovery(self):
+        result = replay(self.trials)
+        self.assertEqual(set(result["trial_medians"]), set(PROFILES))
+        for engines in result["trial_medians"].values():
+            self.assertEqual(set(engines), {"raft", "quepaxa"})
+        self.assertFalse(result["trace_append_sync"])
+        self.assertEqual(
+            result["catalog_totals"]["catalog_concurrent"]["raft"]["count"], 128
+        )
+
+    def test_rejects_missing_repeated_or_reordered_trials(self):
+        for records in (
+            [],
+            self.trials[:-1],
+            self.trials + self.trials[:1],
+            [self.trials[1], self.trials[0], *self.trials[2:]],
+        ):
+            with self.assertRaises(ValueError):
+                replay(records)
+
+    def test_rejects_mixed_builds_and_instrumented_baselines(self):
+        one = self.trials[1]
+        for changed in (
+            dict(binary_sha256="0" * 64),
+            dict(cooldown_seconds=one["cooldown_seconds"] + 1),
+            dict(trace_append_sync=True),
+            dict(arguments=one["arguments"][:-1]),
+        ):
+            with self.assertRaises(ValueError):
+                replay([self.trials[0], one | changed, *self.trials[2:]])
+        one["observations"][0]["voter_resources"]["cluster"]["append_sync_calls"] = 1
+        with self.assertRaisesRegex(ValueError, "Instrumented"):
+            replay(self.trials)
+
+    def test_export_rejects_changed_executable_log_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            binary = directory / "antfly"
+            binary.write_bytes(b"fixture")
+            sha = digest(binary)
+            trials = []
+            for row in self.trials:
+                row["binary_sha256"] = sha
+                trials.append(
+                    {
+                        "label": row["label"],
+                        "command": arguments(binary, row["engine"], row["profile"], 75),
+                        "observations": row["observations"],
+                        "cooldown_seconds": row["cooldown_seconds"],
+                        "retained_storage": row["retained_storage"],
+                    }
+                )
+                log = directory / f"{row['label']}.log"
+                log.write_text(
+                    "".join(json.dumps(item) + "\n" for item in row["observations"])
+                )
+            report = replay(self.trials) | {"trials": trials}
+            path = directory / "comparison.json"
+            path.write_text(json.dumps(report))
+
+            def run():
+                return export(directory, binary, report["commit"], 75)
+
+            self.assertEqual(run(), self.trials)
+            report["trial_medians"]["steady"]["raft"]["sampled_cpu_s"] += 1
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "trial_medians"):
+                run()
+            log.write_text("")
+            with self.assertRaisesRegex(ValueError, "Log does not match"):
+                run()
+            binary.write_bytes(b"replacement")
+            with self.assertRaisesRegex(ValueError, "different executable"):
+                run()
+
+    def test_rejects_partial_storage_and_unrecovered_writes(self):
+        trial = self.trials[-1]
+        storage = trial["retained_storage"]["metadata"]
+        storage["total_bytes"] += 1
+        with self.assertRaisesRegex(ValueError, "storage"):
+            replay(self.trials)
+        storage["total_bytes"] -= 1
+        cold = next(
+            row
+            for row in trial["observations"]
+            if row["phase"] == "public_voter_crash_cold_verification"
+        )
+        cold["acknowledged_recovered"] -= 1
+        with self.assertRaisesRegex(ValueError, "Incomplete recovery"):
+            replay(self.trials)
+
+
 class ComparisonTests(unittest.TestCase):
+    def test_capacity_fault_must_match_the_group_and_storage_layer(self):
+        wal = b"warning: QuePaxa WAL full group_id=12 voter=100 available_bytes=1000\n"
+        table = (
+            b"error: lsm appendFileAbsolute finish failed "
+            b"path=/db/table-db/wal/1 bytes=1024 err=NoSpaceLeft\n"
+        )
+        assert_data_capacity_failure(wal, 12, 100, projection_only=False)
+        assert_data_capacity_failure(table, 12, 100, projection_only=True)
+        for log, group, voter, projection in (
+            (wal, 13, 100, False),
+            (wal, 12, 10, False),
+            (wal, 12, 100, True),
+            (table, 12, 100, False),
+            (table + wal, 12, 100, True),
+            (
+                b"lsm maintenance background round failed: error.NoSpaceLeft",
+                12,
+                100,
+                False,
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                assert_data_capacity_failure(
+                    log, group, voter, projection_only=projection
+                )
+
     def test_pressure_recovery_rejects_lost_callback_errors_after_fault(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root) / "voter.log"
@@ -455,17 +838,27 @@ class ComparisonTests(unittest.TestCase):
                 "warning: data raft batch outcome missing group_id=6 index=42",
                 "warning: public table batch outcome unknown table=placed err=DeadlineExceeded",
             ]
+            raft_apply = [
+                "warning: data apply backlog group_id=6 capacity=true durable_index=260",
+                "warning: data raft local apply group_id=6 target=261 budget_ms=0 elapsed_ms=0",
+                "warning: data raft apply wait timed out group_id=6 target=261 applied=260",
+            ]
             path.write_text(
-                "\n".join(errors)
+                "\n".join(errors + raft_apply)
                 + "\n"
                 + "warning: data raft pre-admission failed phase=metadata_refresh\n"
                 * 60
+                + "warning: QuePaxa write wait interrupted group_id=5 slot=3 err=Canceled\n"
+                * 32
                 + "warning: data read-index wait failed error=ReadIndexTimeout\n" * 40
                 + "info: antfly_stall_lookup phase=lookup_unavailable err=StorageBusy\n"
                 + "warning: data raft document apply deferred\n" * 100
             )
             report = write_failure_evidence(path)
             self.assertEqual(report["unconfirmed"], errors)
+            self.assertEqual(report["raft_apply"], raft_apply)
+            self.assertEqual(len(report["interrupted_waits"]), 8)
+            self.assertIn("slot=3 err=Canceled", report["interrupted_waits"][-1])
             self.assertEqual(len(report["refusals"]), 8)
             self.assertEqual(len(report["reads"]), 12)
             self.assertIn("StorageBusy", report["reads"][-1])
@@ -503,6 +896,21 @@ class ComparisonTests(unittest.TestCase):
         reader.close()
         second.close.assert_called_once()
         self.assertEqual(first.close.call_count, 2)
+
+    def test_read_timeout_reports_budget_without_issuing_another_read(self):
+        failure = TimeoutError("timed out")
+        permit = Mock()
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[1, 1, 1.5]),
+            patch("hosted_catalog_recovery.json_response", side_effect=failure) as get,
+            self.assertRaises(TimeoutError) as caught,
+        ):
+            read_mixed_document("peer", "row", 1, False, admission=permit, timeout=2)
+        self.assertIs(caught.exception, failure)
+        self.assertIn("key=row count=1 reader=peer", failure.__notes__[0])
+        self.assertIn("attempt_budget_s=1.500", failure.__notes__[0])
+        permit.release.assert_called_once()
+        get.assert_called_once()
 
     def test_cold_document_backoff_releases_admission_and_shares_deadline(self):
         busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
@@ -623,6 +1031,14 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(second["port_retries"], 1)
         self.assertEqual(second["attempted"], {"writer_0": 1, "writer_1": 1})
         self.assertEqual(second["observed"], {"writer_0": 1, "writer_1": 0})
+        for observation in (first, second):
+            self.assertEqual(
+                observation["write_failures"],
+                {
+                    "writer_0": {"status": 409, "body": "write outcome unknown"},
+                    "writer_1": {"error": "ConnectionResetError"},
+                },
+            )
 
     def test_independent_unknown_increments_read_each_key_without_replay(self):
         both = Barrier(2, timeout=5)
@@ -662,6 +1078,10 @@ class ComparisonTests(unittest.TestCase):
         )
         for d in diagnostics:
             self.assertEqual(d["attempted"], {"count": 1})
+            self.assertEqual(
+                d["write_failures"],
+                {"count": {"status": 409, "body": "write outcome unknown"}},
+            )
 
     def test_failed_read_before_cut_keeps_original_error(self):
         process = Mock()
@@ -891,6 +1311,66 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 placement_intents_complete([ready[0], invalid], ids)
 
+    def test_placement_waits_for_the_enrolled_table_to_activate(self):
+        enroll = Mock()
+        gate = PlacedTableReadiness()
+        voters = (100, 101, 102)
+        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        placed = {"name": "placed", "table_id": 7, "requires_statement_timeline": True}
+        view = {"tables": [placed], "status": {"metadata_incarnation": "abc"}}
+        for _ in range(2):
+            self.assertFalse(gate.ready(view, voters, stores, enroll))
+        enroll.assert_called_once_with("abc", voters)
+        placed["statement_timeline"] = {"activation_epoch": 1}
+        self.assertTrue(gate.ready(view, voters, stores, enroll))
+        for target, change in (
+            (placed, {"table_id": 8}),
+            (placed, {"requires_statement_timeline": False}),
+            (placed, {"statement_timeline": {"activation_epoch": 0}}),
+            (view["status"], {"metadata_incarnation": "abc2"}),
+            (stores[101], {"replica_root_incarnation": 888}),
+        ):
+            with patch.dict(target, change), self.assertRaises(AssertionError):
+                gate.ready(view, voters, stores, enroll)
+        enroll.assert_called_once_with("abc", voters)
+
+    def test_public_create_enrolls_before_the_first_installation(self):
+        gate = PlacedTableReadiness()
+        voters = tuple(range(100, 105))
+        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        enroll = Mock()
+        old = {"name": "physical:prior", "table_id": 3}
+        view = {"tables": [old], "status": {"metadata_incarnation": "abc"}}
+        gate.before_public_create(view, voters, stores, enroll)
+        enroll.assert_called_once_with("abc", voters)
+        gate.before_public_create(view, voters, stores, enroll)
+        self.assertIsNone(gate.placed(view))
+        with (
+            patch.dict(stores[104], {"replica_root_incarnation": 111}),
+            self.assertRaises(AssertionError),
+        ):
+            gate.enroll_once(view, voters, stores, enroll)
+        table = {
+            "name": "physical:placed",
+            "table_id": 7,
+            "requires_statement_timeline": True,
+        }
+        with self.assertRaises(AssertionError):
+            gate.placed({"tables": [old, table, {"name": "another", "table_id": 9}]})
+        view["tables"].append(table)
+        self.assertIs(gate.placed(view), table)
+        self.assertFalse(gate.ready(view, voters, stores, enroll))
+        table["statement_timeline"] = {"activation_epoch": 2}
+        self.assertTrue(gate.ready(view, voters, stores, enroll))
+        enroll.assert_called_once_with("abc", voters)
+
+    def test_placement_without_a_statement_timeline_needs_no_proof(self):
+        enroll = Mock()
+        gate = PlacedTableReadiness()
+        view = {"tables": [{"name": "placed", "table_id": 7}]}
+        self.assertTrue(gate.ready(view, (), {}, enroll))
+        enroll.assert_not_called()
+
     def test_retained_storage_counts_offline_voters_and_excludes_process_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -961,10 +1441,8 @@ class ComparisonTests(unittest.TestCase):
                 ["quepaxa" if item == "raft" else item for item in raft], quepaxa
             )
 
-    def test_longer_trials_require_the_full_history_and_cold_count(self):
-        command = arguments("antfly", "raft", "contended", 150)
-        offset = command.index("--mixed-rows")
-        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+    @staticmethod
+    def _trial_rows():
         measured = {
             "phase": "steady",
             "data_backend": "raft",
@@ -1004,6 +1482,107 @@ class ComparisonTests(unittest.TestCase):
             "verified_expired_receipts": 0,
             "verified_receipt_endpoints": 2,
         }
+        return measured, data, catalog
+
+    def test_lifecycle_needs_all_six_operations_and_a_cold_delete_check(self):
+        profile = "row_lifecycle"
+        self.assertIn(profile, PROFILES)
+        self.assertIn("--mixed-row-lifecycle", arguments("antfly", "raft", profile))
+        self.assertNotIn("--mixed-row-lifecycle", arguments("antfly", "raft", "steady"))
+        measured, data, catalog = self._trial_rows()
+        measured.update(
+            row_lifecycle=True,
+            writers_per_key=1,
+            counter_history_verified=False,
+            longest_write_ack_gap_ms=7,
+            operations_per_s=200,
+        )
+        data.update(recovered_counters=16, verified_deleted_documents=16)
+        times = {
+            "updates": 10,
+            "inserts": 6,
+            "deletes": 8,
+            "strong_reads": 11,
+            "reads_after_insert": 12,
+            "reads_after_delete": 9,
+        }
+        for kind, latency in times.items():
+            measured[kind] = {"count": 2400, "p99_ms": latency}
+        rows = [measured, data, catalog]
+        verify(rows, "raft", profile, 150)
+        for kind in times:
+            for change in ({"count": 2399}, {"p99_ms": float("nan")}):
+                with (
+                    self.subTest(kind=kind, change=change),
+                    patch.dict(measured[kind], change),
+                    self.assertRaises(ValueError),
+                ):
+                    verify(rows, "raft", profile, 150)
+        with self.assertRaises(ValueError):
+            verify(rows, "raft", "steady", 150)
+        for record, change in (
+            (data, {"verified_deleted_documents": 15}),
+            (measured, {"row_lifecycle": False}),
+            (measured, {"longest_write_ack_gap_ms": -1}),
+        ):
+            with patch.dict(record, change), self.assertRaises(ValueError):
+                verify(rows, "raft", profile, 150)
+        measured["catalog_creates"].update(operations_per_s=5, p99_ms=70)
+        measured["voter_resources"]["cluster"].update(
+            sampled_cpu_s=5, sampled_peak_rss_bytes=99
+        )
+        metrics = trial_metrics(profile, measured, {"data": {"total_bytes": 16}})
+        self.assertEqual(metrics["insert_p99_ms"], 6)
+        self.assertEqual(metrics["delete_p99_ms"], 8)
+        self.assertEqual(metrics["update_p99_ms"], 10)
+        self.assertEqual(metrics["read_after_insert_p99_ms"], 12)
+        self.assertEqual(metrics["read_after_delete_p99_ms"], 9)
+        self.assertEqual(metrics["strong_read_p99_ms"], 11)
+        self.assertEqual(metrics["longest_write_ack_gap_ms"], 7)
+
+    def test_lifecycle_ack_gap_includes_intervening_inserts_and_deletes(self):
+        replies = []
+        gaps = []
+
+        def send(_url, _method, request, **_kwargs):
+            self.assertEqual(request["sync_level"], "write")
+            for field, outcome in (
+                ("inserts", "inserted"),
+                ("transforms", "transformed"),
+                ("deletes", "deleted"),
+            ):
+                if field in request:
+                    replies.append(outcome)
+                    return 201, json.dumps({"status": "committed", outcome: 1}), {}
+            self.fail("unexpected write")
+
+        def gap(times):
+            gaps.append(len(list(times)))
+            return gaps[-1]
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send),
+            patch("hosted_catalog_recovery.assert_mixed_document", return_value={}),
+            patch("hosted_catalog_recovery.longest_ack_gap_ms", side_effect=gap),
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            measure_public_mixed_rows(
+                "writer", ["reader"], "raft", 1, 2, row_lifecycle=True
+            )
+        row = json.loads(output.getvalue())
+        self.assertEqual(
+            replies, ["inserted"] + ["transformed", "inserted", "deleted"] * 2
+        )
+        self.assertEqual(row["updates"]["longest_ack_gap_ms"], 2)
+        self.assertEqual(row["longest_write_ack_gap_ms"], 6)
+        self.assertCountEqual(gaps, [2, 6])
+        self.assertEqual(row["reads_after_delete"]["count"], 2)
+
+    def test_longer_trials_require_the_full_history_and_cold_count(self):
+        command = arguments("antfly", "raft", "contended", 150)
+        offset = command.index("--mixed-rows")
+        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+        measured, data, catalog = self._trial_rows()
         verify([measured, data, catalog], "raft", "contended", 150)
         for record, field, short in (
             (data, "verified_increments", 2399),
@@ -1111,6 +1690,31 @@ class ComparisonTests(unittest.TestCase):
             post_crash_new_catalog_commits=31,
         )
         verify([measured, data, catalog], "quepaxa", fault)
+        pause = {
+            "phase": "metadata_survivor_pause",
+            "writer": 2,
+            "survivors": [3, 1],
+            "requested_ms": 1000,
+            "elapsed_ms": 1001.25,
+        }
+        with patch.dict(measured, crashed_metadata_voter=2):
+            rows = [pause, measured, data, catalog]
+            with self.assertRaisesRegex(ValueError, "survivor pause"):
+                verify(rows, "quepaxa", fault)
+            verify(rows, "quepaxa", fault, metadata_pause_ms=1000)
+            for events in (rows[1:], [pause] + rows):
+                with self.assertRaises(ValueError):
+                    verify(events, "quepaxa", fault, metadata_pause_ms=1000)
+            for field, invalid in (
+                ("writer", 3),
+                ("survivors", [3, 2]),
+                ("survivors", [3, 1, 1]),
+                ("requested_ms", 500),
+                ("elapsed_ms", 999.999),
+                ("elapsed_ms", float("nan")),
+            ):
+                with patch.dict(pause, {field: invalid}), self.assertRaises(ValueError):
+                    verify(rows, "quepaxa", fault, metadata_pause_ms=1000)
         for outstanding, after in ((0, 34), (4, 30), (3, 30)):
             with (
                 patch.dict(

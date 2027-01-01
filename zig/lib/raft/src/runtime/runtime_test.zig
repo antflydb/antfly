@@ -346,6 +346,10 @@ const ApplyRecorder = struct {
     snapshot_materializations: std.atomic.Value(usize) = .init(0),
     snapshot_failures_remaining: std.atomic.Value(usize) = .init(0),
     snapshot_prepare_failures_remaining: usize = 0,
+    published_compactions: usize = 0,
+    last_compacted_group: core.types.GroupId = 0,
+    last_compact_index: core.types.Index = 0,
+    last_snapshot_index: core.types.Index = 0,
     materialized_groups: [8]std.atomic.Value(core.types.GroupId) = @as([8]std.atomic.Value(core.types.GroupId), @splat(.init(0))),
     block_snapshot_materialization: bool = false,
     snapshot_materialization_started: std.Io.Event = .unset,
@@ -406,10 +410,19 @@ const ApplyRecorder = struct {
             .ptr = self,
             .vtable = &.{
                 .prepare_snapshot = prepareSnapshot,
+                .snapshot_compacted = snapshotCompacted,
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
             },
         };
+    }
+
+    fn snapshotCompacted(ptr: *anyopaque, group_id: core.types.GroupId, compact_index: core.types.Index, snapshot_index: core.types.Index) !void {
+        const self: *ApplyRecorder = @ptrCast(@alignCast(ptr));
+        self.published_compactions += 1;
+        self.last_compacted_group = group_id;
+        self.last_compact_index = compact_index;
+        self.last_snapshot_index = snapshot_index;
     }
 
     fn prepareSnapshot(ptr: *anyopaque, group_id: core.types.GroupId, applied_index: core.types.Index) !?runtime.storage_iface.SnapshotSource {
@@ -540,6 +553,8 @@ const TransportRecorder = struct {
     batched_peer_count: usize = 0,
     batched_group_count: usize = 0,
     heartbeats: usize = 0,
+    read_heartbeat: ?[16]u8 = null,
+    heartbeat_reply: ?[16]u8 = null,
     appends: usize = 0,
 
     fn iface(self: *TransportRecorder) runtime.transport_iface.Transport {
@@ -576,6 +591,10 @@ const TransportRecorder = struct {
     fn recordKinds(self: *@This(), messages: []const core.Message) void {
         for (messages) |msg| {
             if (msg.msg_type == .heartbeat or msg.msg_type == .heartbeat_response) self.heartbeats += 1;
+            if (msg.msg_type == .heartbeat and msg.to == 2 and msg.context.len == 16)
+                self.read_heartbeat = msg.context[0..16].*;
+            if (msg.msg_type == .heartbeat_response and msg.context.len == 16)
+                self.heartbeat_reply = msg.context[0..16].*;
             if (msg.msg_type == .append_entries or msg.msg_type == .append_entries_response or msg.msg_type == .request_vote or msg.msg_type == .request_vote_response) self.appends += 1;
         }
     }
@@ -729,6 +748,56 @@ fn drainGroup(host: *runtime.MultiRaft, group_id: core.types.GroupId) !usize {
     return passes;
 }
 
+test "multi raft slow async persistence lets a different group certify a read" {
+    const alloc = std.testing.allocator;
+    var slow = core.MemoryStorage.init(alloc);
+    defer slow.deinit();
+    var healthy = core.MemoryStorage.init(alloc);
+    defer healthy.deinit();
+    var storage = StorageRecorder{ .alloc = alloc, .async_begin = true };
+    defer storage.deinit();
+    var apply = ApplyRecorder{ .alloc = alloc };
+    var host = runtime.MultiRaft.init(alloc, .{ .max_pending_persistence_tasks = 1 }, .{
+        .group_storage = storage.iface(),
+        .state_machine = apply.iface(),
+    });
+    defer host.deinit();
+    for ([_]*core.MemoryStorage{ &slow, &healthy }, 1..) |store, id| {
+        try storage.registerStore(id, store);
+        try addSingleNodeGroup(&host, id, store, true);
+        try host.campaignGroup(id);
+        _ = try drainGroup(&host, id);
+    }
+
+    const before = apply.applied_entries;
+    const reads = apply.applied_read_states;
+    storage.release_persistence = false;
+    try host.propose(1, "pending");
+    _ = try host.processReady(1);
+    try std.testing.expect(host.pending_persistence.contains(1));
+
+    // Saturate the persistence queue. No durable change is needed for
+    // the established second leader to answer its own ReadIndex.
+    try host.readIndex(2, "independent-read");
+    _ = try drainGroup(&host, 2);
+    try std.testing.expectEqual(reads + 1, apply.applied_read_states);
+    try std.testing.expectEqual(before, apply.applied_entries);
+    try std.testing.expect(host.pending_persistence.contains(1));
+    try std.testing.expectEqual(@as(u64, 1), try slow.storage().lastIndex());
+
+    // The first group has a single voter. Its new ReadIndex already
+    // covers the outstanding write and cannot use the earlier prefix.
+    try host.readIndex(1, "after-pending");
+    _ = try host.processReady(1);
+    try std.testing.expectEqual(reads + 1, apply.applied_read_states);
+    storage.release_persistence = true;
+    _ = try drainGroup(&host, 1);
+    try std.testing.expectEqual(before + 1, apply.applied_entries);
+    try std.testing.expectEqual(reads + 2, apply.applied_read_states);
+    try std.testing.expectEqual(@as(u64, 2), apply.last_read_index);
+    try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
+}
+
 test "multi raft slow async persistence keeps heartbeats live without releasing durability acknowledgements" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
@@ -778,17 +847,57 @@ test "multi raft slow async persistence keeps heartbeats live without releasing 
     try std.testing.expectEqual(previous_appends, transport.appends);
     try std.testing.expectEqual(previous_applied, apply.applied_entries);
     try std.testing.expectEqual(@as(u64, 1), try store.storage().lastIndex());
+    // The leader's previous commit is installed. Confirm its prefix
+    // with a real ReadIndex heartbeat while the next append is held.
+    const reads = apply.applied_read_states;
+    try host.readIndex(19, "same-group");
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads, apply.applied_read_states);
+    // A forwarded response at the very same index is not a local
+    // quorum confirmation. It must remain in the regular Ready path.
+    try host.step(19, .{ .msg_type = .read_index_response, .from = 2, .to = 1, .log_index = 1, .context = @constCast("forwarded") });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads, apply.applied_read_states);
+    var context = transport.read_heartbeat orelse return error.MissingReadHeartbeat;
+    // Echoing a context on a rejected heartbeat cannot establish quorum.
+    try host.step(19, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 1, .context = &context, .reject = true });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads, apply.applied_read_states);
+    try host.step(19, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 1, .context = &context });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads + 1, apply.applied_read_states);
+    try std.testing.expectEqual(@as(u64, 1), apply.last_read_index);
+    try std.testing.expectEqual(previous_applied, apply.applied_entries);
+    try std.testing.expectEqual(previous_appends, transport.appends);
+    try std.testing.expect(host.pending_persistence.contains(19));
     storage.release_persistence = true;
     _ = try drainGroup(&host, 19);
+    // The deferred response drains exactly once with the normal Ready.
+    try std.testing.expectEqual(reads + 2, apply.applied_read_states);
     try std.testing.expect(!host.persistenceIsStalledAt(pending_started + 12_300 * std.time.ns_per_ms, timeout));
     try std.testing.expectEqual(@as(u64, 0), host.metricsSnapshot().pending_persistence_age_ms);
     try std.testing.expectEqual(@as(u64, 2), try store.storage().lastIndex());
     try std.testing.expect(transport.appends > previous_appends);
+    try host.step(19, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 1, .log_index = 2 });
+    _ = try drainGroup(&host, 19);
+    try std.testing.expectEqual(@as(u64, 2), host.group(19).?.status().applied_index);
     // Failure also leaves the barrier closed; repeated rounds cannot retry
     // partial completion or accidentally release the retained responses.
     storage.release_persistence = false;
     try host.propose(19, "failed-sync");
     _ = try host.processReady(19);
+    // Quorum confirmation cannot outlive this leadership while a
+    // second Ready is pending. Step down before the owner drains it.
+    const confirmed = apply.applied_read_states;
+    transport.read_heartbeat = null;
+    try host.readIndex(19, "leadership-lost");
+    _ = try host.processReady(19);
+    context = transport.read_heartbeat orelse return error.MissingReadHeartbeat;
+    try host.step(19, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 1, .context = &context });
+    try host.step(19, .{ .msg_type = .heartbeat, .from = 3, .to = 1, .term = 2, .commit_index = 2 });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(core.types.StateRole.follower, host.group(19).?.status().soft.role);
+    try std.testing.expectEqual(confirmed, apply.applied_read_states);
     const before_failure = transport.appends;
     storage.persist_failures_remaining = 1;
     storage.release_persistence = true;
@@ -1212,6 +1321,19 @@ test "multi raft runRound ticks and drains work" {
 }
 
 test "multi raft compacts active applied log after retained entry window" {
+    try checkAppliedLogWindow(.{
+        .applied_log_retained_entries = 2,
+        .applied_log_compaction_min_interval_entries = 1,
+    });
+}
+
+test "multi raft compacts large applied batches before the entry interval" {
+    // Four nine-byte payloads reach the high water mark. Two remain
+    // after each snapshot. Eight proposals require repeated compaction.
+    try checkAppliedLogWindow(.{ .applied_log_payload_high_water = 36 });
+}
+
+fn checkAppliedLogWindow(cfg: runtime.RuntimeConfig) !void {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
 
@@ -1221,10 +1343,7 @@ test "multi raft compacts active applied log after retained entry window" {
 
     var apply_recorder = ApplyRecorder{ .alloc = std.testing.allocator, .materialize_artifact = true };
 
-    var host = runtime.MultiRaft.init(std.testing.allocator, .{
-        .applied_log_retained_entries = 2,
-        .applied_log_compaction_min_interval_entries = 1,
-    }, .{
+    var host = runtime.MultiRaft.init(std.testing.allocator, cfg, .{
         .group_storage = storage_recorder.iface(),
         .state_machine = apply_recorder.iface(),
     });
@@ -1240,6 +1359,15 @@ test "multi raft compacts active applied log after retained entry window" {
         defer std.testing.allocator.free(payload);
         try host.propose(63, payload);
         try std.testing.expectEqual(@as(usize, 1), try drainGroup(&host, 63));
+        const n = proposal_index + 1;
+        if (cfg.applied_log_payload_high_water != 0 and n >= 4 and n % 2 == 0) {
+            const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+            while (host.group(63).?.raw_node.raft.log.firstIndex() < n and clock.monotonicNs() < deadline) {
+                _ = try host.drainReady(0);
+                sleepOneMillisecond();
+            }
+            try std.testing.expectEqual(n, host.group(63).?.raw_node.raft.log.firstIndex());
+        }
     }
 
     const completion_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
@@ -1463,6 +1591,10 @@ test "multi raft retries a failed snapshot build without requiring another write
     try std.testing.expectEqual(@as(usize, 1), metrics.snapshot_compaction_failures);
     try std.testing.expect(metrics.snapshot_compaction_retries >= 1);
     try std.testing.expectEqual(@as(usize, 1), metrics.snapshot_compaction_completions);
+    try std.testing.expectEqual(1, apply_recorder.published_compactions);
+    try std.testing.expectEqual(65, apply_recorder.last_compacted_group);
+    try std.testing.expectEqual(1, apply_recorder.last_compact_index);
+    try std.testing.expectEqual(2, apply_recorder.last_snapshot_index);
 }
 
 test "multi raft does not replay apply when snapshot preparation is deferred" {
@@ -1585,6 +1717,14 @@ test "multi raft shutdown cancels a blocked snapshot materialization" {
 }
 
 test "multi raft snapshot scheduling is fair when a hot group requeues" {
+    try checkSnapshotFairness(false);
+}
+
+test "multi raft paused snapshot owner releases the publication slot and resumes its newest candidate" {
+    try checkSnapshotFairness(true);
+}
+
+fn checkSnapshotFairness(pause: bool) !void {
     var hot_store = core.MemoryStorage.init(std.testing.allocator);
     defer hot_store.deinit();
     var cold_store = core.MemoryStorage.init(std.testing.allocator);
@@ -1630,7 +1770,19 @@ test "multi raft snapshot scheduling is fair when a hot group requeues" {
         try std.testing.expectEqual(@as(usize, 1), try drainGroup(&host, 66));
     }
 
+    if (pause) try host.quiesceGroup(66);
     apply_recorder.release_snapshot_materialization.set(std.testing.io);
+    if (pause) {
+        const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+        while (try cold_store.storage().firstIndex() == 1 and clock.monotonicNs() < deadline) {
+            _ = try host.drainReady(0);
+            sleepOneMillisecond();
+        }
+        try std.testing.expectEqual(@as(u64, 2), try cold_store.storage().firstIndex());
+        try std.testing.expectEqual(@as(u64, 1), try hot_store.storage().firstIndex());
+        try std.testing.expectEqual(@as(usize, 2), apply_recorder.snapshot_materializations.load(.acquire));
+        try host.resumeGroup(66);
+    }
     const completion_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
     while (apply_recorder.snapshot_materializations.load(.acquire) < 3 and clock.monotonicNs() < completion_deadline) {
         _ = try host.drainReady(0);
@@ -1639,6 +1791,13 @@ test "multi raft snapshot scheduling is fair when a hot group requeues" {
     try std.testing.expect(apply_recorder.snapshot_materializations.load(.acquire) >= 3);
     try std.testing.expectEqual(@as(core.types.GroupId, 66), apply_recorder.materialized_groups[0].load(.acquire));
     try std.testing.expectEqual(@as(core.types.GroupId, 67), apply_recorder.materialized_groups[1].load(.acquire));
+    if (pause) {
+        while (try hot_store.storage().firstIndex() == 1 and clock.monotonicNs() < completion_deadline) {
+            _ = try host.drainReady(0);
+            sleepOneMillisecond();
+        }
+        try std.testing.expectEqual(@as(u64, 6), try hot_store.storage().firstIndex());
+    }
 }
 
 test "multi raft quiescing skips host round and drain fairness" {
@@ -3592,6 +3751,52 @@ test "multi raft retryable async apply acknowledges only completed groups" {
     }
 }
 
+test "multi raft returns read heartbeats when local apply and read delivery are blocked" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |asynchronous| {
+        var store = core.MemoryStorage.init(a);
+        defer store.deinit();
+        store.setHardState(.{ .current_term = 1, .voted_for = 2, .commit_index = 1 });
+        try store.append(&.{.{ .index = 1, .term = 1 }});
+        try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+        var storage = StorageRecorder{ .alloc = a };
+        defer storage.deinit();
+        try storage.registerStore(51, &store);
+        var transport = TransportRecorder{ .alloc = a };
+        var apply = RetryableApplyRecorder{ .failure = error.WriterBusy };
+        var host = runtime.MultiRaft.init(a, .{ .max_group_apply_tasks = 1 }, .{
+            .group_storage = storage.iface(),
+            .transport = transport.iface(),
+            .state_machine = apply.iface(),
+        });
+        defer host.deinit();
+        try host.addGroup(.{ .group_id = 51, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 51, .peers = &.{ 1, 2, 3 }, .async_storage_writes = asynchronous }, .storage = store.storage() });
+        _ = try host.processReady(51);
+        try std.testing.expectEqual(1, host.pending_apply.items.len);
+        try std.testing.expectEqual(0, host.pending_persistence.count());
+
+        // This ReadState must wait behind the committed entry. The leader's
+        // independent read-index probes must still reach a quorum.
+        try host.step(51, .{ .msg_type = .read_index_response, .from = 2, .to = 1, .log_index = 1, .context = @constCast("local") });
+        for (0..3) |i| {
+            var ctx: [16]u8 = @splat(@intCast(i + 1));
+            try host.step(51, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = 1, .commit_index = 1, .context = &ctx });
+            _ = try host.processReady(51);
+            try std.testing.expectEqual(@as(?[16]u8, ctx), transport.heartbeat_reply);
+            try std.testing.expectEqual(i + 1, transport.heartbeats);
+            try std.testing.expectEqual(0, apply.blocked_reads);
+            try std.testing.expectEqual(0, apply.applied_count);
+            try std.testing.expectEqual(1, host.pending_apply.items.len);
+        }
+        apply.failure = null;
+        for (0..6) |_| _ = try host.processReady(51);
+        try std.testing.expectEqual(1, apply.applied_count);
+        try std.testing.expectEqual(1, apply.blocked_reads);
+        try std.testing.expectEqual(3, transport.heartbeats);
+        try std.testing.expectEqual(0, host.pending_apply.items.len);
+    }
+}
+
 test "multi raft completed append keeps heartbeats live while apply admission is blocked" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
@@ -3627,6 +3832,40 @@ test "multi raft completed append keeps heartbeats live while apply admission is
     _ = try drainGroup(&host, 21);
     try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
     try std.testing.expectEqual(@as(u64, 2), try store.storage().lastIndex());
+}
+
+test "multi raft drains the durable commit before admitting checkpoint maintenance" {
+    const a = std.testing.allocator;
+    var store = core.MemoryStorage.init(a);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = a, .async_begin = true };
+    defer storage.deinit();
+    try storage.registerStore(22, &store);
+    var apply = ApplyRecorder{ .alloc = a };
+    var host = runtime.MultiRaft.init(a, .{}, .{ .group_storage = storage.iface(), .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 22, &store, true);
+    try host.campaignGroup(22);
+    _ = try drainGroup(&host, 22);
+    const before = apply.applied_entries;
+    try host.propose(22, "commit-before-checkpoint");
+    try std.testing.expect(try host.processReady(22));
+    try std.testing.expect(host.pending_persistence.contains(22));
+    storage.maintenance_due = true;
+    try std.testing.expect(try host.processReady(22));
+    try std.testing.expectEqual(before, apply.applied_entries);
+    // Some stores also persist the commit-only HardState. Let those
+    // completions through, stopping exactly when the checkpoint starts.
+    for (0..8) |_| {
+        if (!storage.maintenance_due) break;
+        _ = try host.processReady(22);
+    }
+    try std.testing.expect(!storage.maintenance_due);
+    try std.testing.expect(host.pending_persistence.contains(22));
+    try std.testing.expectEqual(before + 1, apply.applied_entries);
+    _ = try drainGroup(&host, 22);
+    try std.testing.expectEqual(0, host.pending_persistence.count());
+    try std.testing.expectEqual(before + 1, apply.applied_entries);
 }
 
 test "multi raft idle checkpoint admission is bounded and durable-prefix reads complete while I/O is held" {
@@ -3708,6 +3947,186 @@ test "multi raft election waits for its own durable term and vote without restar
     try std.testing.expectEqual(core.types.StateRole.leader, host.group(23).?.status().soft.role);
 }
 
+test "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail" {
+    const t = std.testing;
+    const id = 26;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = t.allocator, .async_begin = true };
+    defer storage.deinit();
+    try storage.registerStore(id, &store);
+    var apply = ApplyRecorder{ .alloc = t.allocator };
+    var host = runtime.MultiRaft.init(t.allocator, .{
+        .applied_log_retained_entries = 1,
+        .applied_log_compaction_min_interval_entries = 1,
+    }, .{ .group_storage = storage.iface(), .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, id, &store, true);
+    try host.campaignGroup(id);
+    _ = try drainGroup(&host, id);
+    try host.propose(id, "before-learner");
+    _ = try drainGroup(&host, id);
+    // A zero-step maintenance pass can submit a build, but publishing
+    // the async completion consumes a Ready step for this group.
+    const initial_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (apply.published_compactions == 0 and clock.monotonicNs() < initial_deadline) {
+        _ = try host.drainReady(1);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(1, apply.published_compactions);
+    try t.expectEqual(2, apply.last_snapshot_index);
+    try t.expectEqual(2, try store.storage().firstIndex());
+    try t.expectEqual(0, store.snapshot_state.metadata.conf_state.learners.len);
+
+    const grp = host.group(id).?;
+    try grp.proposeConfChange(.{ .change_type = .add_learner_node, .node_id = 2 });
+    _ = try drainGroup(&host, id);
+    const current = grp.status();
+    try t.expectEqual(3, current.applied_index);
+    try t.expectEqualSlices(core.types.NodeId, &.{2}, current.conf_state.learners);
+    try grp.admitSnapshotTransfer(current.hard.current_term, current.conf_state);
+
+    // Stop between materialization and durable publication. A second
+    // learner request during this interval cannot see the new image yet.
+    storage.release_compaction = false;
+    try host.requestLearnerCheckpoint(id);
+    const pending_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (storage.retained_compact_index == null and clock.monotonicNs() < pending_deadline) {
+        _ = try host.drainReady(0);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(@as(?u64, 1), storage.retained_compact_index);
+    try host.requestLearnerCheckpoint(id);
+    try t.expect(host.snapshot_candidates.contains(id));
+    storage.release_compaction = true;
+    _ = try drainGroup(&host, id);
+    _ = try host.drainReady(0);
+    try t.expect(!host.snapshot_candidates.contains(id));
+    try t.expectEqual(2, host.metricsSnapshot().snapshot_compaction_requests);
+    try t.expectEqual(2, apply.published_compactions);
+    try t.expectEqual(3, store.snapshot_state.metadata.index);
+    try t.expectEqual(try grp.termAt(3), store.snapshot_state.metadata.term);
+    try t.expect(store.snapshot_state.metadata.conf_state.eql(current.conf_state));
+    try t.expectEqual(2, try store.storage().firstIndex());
+
+    // Repeated requests on the idle group must consult the published cut,
+    // even after the completed build has left the worker and queue.
+    for (0..3) |_| {
+        try host.requestLearnerCheckpoint(id);
+        _ = try host.drainReady(0);
+        try t.expect(!host.snapshot_candidates.contains(id));
+        try t.expectEqual(2, host.metricsSnapshot().snapshot_compaction_requests);
+    }
+    try t.expectEqual(2, apply.snapshot_materializations.load(.acquire));
+
+    try host.propose(id, "later-entry");
+    _ = try drainGroup(&host, id);
+    try host.requestLearnerCheckpoint(id);
+    const newer_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (apply.published_compactions < 3 and clock.monotonicNs() < newer_deadline) {
+        _ = try host.drainReady(1);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(3, apply.snapshot_materializations.load(.acquire));
+    try t.expectEqual(3, apply.published_compactions);
+    try t.expectEqual(4, store.snapshot_state.metadata.index);
+    try t.expectEqual(2, try store.storage().firstIndex());
+    try t.expectEqual(0, host.metricsSnapshot().snapshot_compaction_failures);
+}
+
+test "multi raft replacement retains the voter suffix through a newer checkpoint and restart" {
+    const t = std.testing;
+    const id = 26;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = t.allocator, .async_begin = true, .release_compaction = false };
+    defer storage.deinit();
+    try storage.registerStore(id, &store);
+    var apply = ApplyRecorder{ .alloc = t.allocator };
+    const cfg = runtime.RuntimeConfig{ .applied_log_retained_entries = 1, .applied_log_compaction_min_interval_entries = 32 };
+    const hooks = runtime.RuntimeHooks{ .group_storage = storage.iface(), .state_machine = apply.iface() };
+    var changes = [_]core.types.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 2 }};
+    const cut = 2;
+    var term: u64 = undefined;
+    {
+        var host = runtime.MultiRaft.init(t.allocator, cfg, hooks);
+        defer host.deinit();
+        try addSingleNodeGroup(&host, id, &store, true);
+        try host.campaignGroup(id);
+        _ = try drainGroup(&host, id);
+        const grp = host.group(id).?;
+        try host.propose(id, "last reporter cut");
+        _ = try drainGroup(&host, id);
+        try t.expectEqual(cut, grp.status().applied_index);
+        term = grp.status().hard.current_term;
+        try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, grp.status().conf_state, cut));
+        try host.propose(id, "missed write");
+        _ = try drainGroup(&host, id);
+        try host.proposeConfChangeV2(id, .{ .changes = &changes });
+        _ = try drainGroup(&host, id);
+        try host.propose(id, "later write");
+        _ = try drainGroup(&host, id);
+        const conf = grp.status().conf_state;
+        try t.expectEqual(5, grp.status().applied_index);
+        try grp.admitLearnerSnapshotTransfer(term, conf, cut);
+        try grp.admitLearnerSnapshotTransfer(term, conf, cut);
+        try t.expectError(error.SnapshotRetentionConflict, grp.admitLearnerSnapshotTransfer(term, conf, cut + 1));
+        try t.expectError(error.SnapshotRetentionConflict, grp.admitSnapshotTransfer(term, conf));
+        try host.step(id, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = term, .log_index = 5 });
+        _ = try drainGroup(&host, id);
+        try t.expect(grp.learnerReadyForPromotion(2, 5));
+        try host.requestLearnerCheckpoint(id);
+        const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+        while (storage.retained_compact_index == null and clock.monotonicNs() < deadline) {
+            _ = try host.drainReady(0);
+            sleepOneMillisecond();
+        }
+        try t.expectEqual(@as(?u64, cut), storage.retained_compact_index);
+        // An in-flight storage operation cannot be undone by a tighter grant.
+        try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, conf, cut - 1));
+        storage.release_compaction = true;
+        _ = try drainGroup(&host, id);
+        try t.expectEqual(5, apply.last_snapshot_index);
+        try t.expectEqual(cut, apply.last_compact_index);
+    }
+
+    // The leader grant is volatile. The suffix and the checkpoint survive
+    // independently, so the new leader can revalidate the original cut.
+    var host = runtime.MultiRaft.init(t.allocator, cfg, hooks);
+    defer host.deinit();
+    try addSingleNodeGroup(&host, id, &store, true);
+    const grp = host.group(id).?;
+    try t.expectEqual(cut + 1, grp.raw_node.raft.log.firstIndex());
+    const entries = grp.raw_node.raft.log.entries.items;
+    try t.expectEqual(3, entries.len);
+    try t.expectEqualStrings("missed write", entries[0].data);
+    try t.expectEqual(core.types.EntryType.conf_change_v2, entries[1].entry_type);
+    try t.expectEqualStrings("later write", entries[2].data);
+    try host.campaignGroup(id);
+    _ = try drainGroup(&host, id);
+    const current = grp.status();
+    try t.expect(current.hard.current_term > term);
+    try t.expect(!grp.snapshotTransferAdmitted());
+    try t.expectError(error.NotLeader, grp.admitLearnerSnapshotTransfer(term, current.conf_state, cut));
+    term = current.hard.current_term;
+    try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, current.conf_state, cut - 1));
+    try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, current.conf_state, current.applied_index + 1));
+    try grp.admitLearnerSnapshotTransfer(term, current.conf_state, cut);
+    try host.proposeConfChange(id, .{ .change_type = .remove_node, .node_id = 2 });
+    _ = try drainGroup(&host, id);
+    try host.proposeConfChangeV2(id, .{ .changes = &changes });
+    _ = try drainGroup(&host, id);
+    try t.expectEqualSlices(u64, &.{2}, grp.status().conf_state.learners);
+    try t.expect(!grp.snapshotTransferAdmitted());
+    try grp.admitLearnerSnapshotTransfer(term, grp.status().conf_state, cut);
+    try host.proposeConfChange(id, .{ .change_type = .add_node, .node_id = 2 });
+    _ = try drainGroup(&host, id);
+    try t.expectEqual(0, grp.status().conf_state.learners.len);
+    try t.expect(!grp.snapshotTransferAdmitted());
+    try grp.admitSnapshotTransfer(term, grp.status().conf_state);
+    try t.expect(grp.learnerCompactionLimit() == null);
+}
+
 test "multi raft asynchronous snapshot publication retries startup, fences compaction and keeps durable reads live" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
@@ -3739,6 +4158,7 @@ test "multi raft asynchronous snapshot publication retries startup, fences compa
     try std.testing.expect(host.snapshot_publish != null);
     try std.testing.expectEqual(@as(u64, 1), try store.storage().firstIndex());
     try std.testing.expectEqual(@as(u64, 1), host.group(24).?.raw_node.raft.log.firstIndex());
+    try std.testing.expectEqual(0, apply.published_compactions);
     const reads = apply.applied_read_states;
     try host.readIndex(24, "read-during-snapshot-publication");
     _ = try host.processReady(24);
@@ -3748,9 +4168,77 @@ test "multi raft asynchronous snapshot publication retries startup, fences compa
     _ = try drainGroup(&host, 24);
     try std.testing.expectEqual(@as(u64, 2), try store.storage().firstIndex());
     try std.testing.expectEqual(@as(u64, 2), host.group(24).?.raw_node.raft.log.firstIndex());
+    try std.testing.expectEqual(1, apply.published_compactions);
+    try std.testing.expectEqual(24, apply.last_compacted_group);
+    try std.testing.expectEqual(1, apply.last_compact_index);
+    try std.testing.expectEqual(2, apply.last_snapshot_index);
     try std.testing.expectEqual(@as(usize, 1), host.metricsSnapshot().snapshot_compaction_completions);
     try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
     try std.testing.expect(host.snapshot_publish == null);
+}
+
+test "multi raft pending snapshot keeps its payload through a leader change" {
+    const t = std.testing;
+    const id = 68;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = t.allocator, .async_begin = true, .release_compaction = false };
+    defer storage.deinit();
+    try storage.registerStore(id, &store);
+    var apply = ApplyRecorder{ .alloc = t.allocator };
+    var transport = TransportRecorder{ .alloc = t.allocator };
+    var host = runtime.MultiRaft.init(t.allocator, .{
+        .applied_log_retained_entries = 1,
+        .applied_log_compaction_min_interval_entries = 1,
+        .applied_log_compaction_single_node_only = true,
+    }, .{ .group_storage = storage.iface(), .state_machine = apply.iface(), .transport = transport.iface() });
+    defer host.deinit();
+    try host.addGroup(.{
+        .group_id = id,
+        .local_node_id = 1,
+        .raft_config = .{ .id = 1, .group_id = id, .peers = &.{ 1, 2, 3 }, .pre_vote = false, .async_storage_writes = true },
+        .storage = store.storage(),
+    });
+    try host.campaignGroup(id);
+    _ = try drainGroup(&host, id);
+    try host.step(id, .{ .msg_type = .request_vote_response, .from = 2, .to = 1, .term = 1 });
+    _ = try drainGroup(&host, id);
+    const grp = host.group(id).?;
+    try grp.admitSnapshotTransfer(1, grp.status().conf_state);
+    try host.step(id, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 1, .log_index = 1 });
+    _ = try drainGroup(&host, id);
+    try t.expectEqual(1, grp.status().applied_index);
+    try host.propose(id, "applied-before-election");
+    _ = try drainGroup(&host, id);
+    try host.step(id, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 1, .log_index = 2 });
+    _ = try drainGroup(&host, id);
+    const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (storage.retained_compact_index == null and clock.monotonicNs() < deadline) {
+        _ = try host.drainReady(0);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(@as(?u64, 1), storage.retained_compact_index);
+    try t.expect(grp.snapshotTransferAdmitted());
+
+    // A newer leader invalidates future transfers while the already
+    // submitted operation still owns the old checkpoint's bytes.
+    try host.step(id, .{ .msg_type = .heartbeat, .from = 3, .to = 1, .term = 2, .commit_index = 2 });
+    try t.expect(!grp.snapshotTransferAdmitted());
+    _ = try host.drainReady(0);
+    try t.expect(host.snapshot_publish != null);
+    try t.expectEqual(0, host.metricsSnapshot().snapshot_compaction_stale_drops);
+    try t.expectEqual(0, apply.published_compactions);
+    try t.expectEqual(1, try store.storage().firstIndex());
+
+    storage.release_compaction = true;
+    _ = try drainGroup(&host, id);
+    try t.expect(host.snapshot_publish == null);
+    try t.expectEqual(0, host.pending_persistence.count());
+    try t.expectEqual(1, apply.published_compactions);
+    try t.expectEqual(2, try store.storage().firstIndex());
+    try t.expectEqual(2, grp.raw_node.raft.log.firstIndex());
+    try t.expectEqual(2, grp.status().hard.current_term);
+    try t.expect(!grp.snapshotTransferAdmitted());
 }
 
 test "multi raft completed incoming snapshot still requires apply admission" {
@@ -3793,4 +4281,215 @@ test "multi raft completed incoming snapshot still requires apply admission" {
     try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
     try std.testing.expectEqual(@as(usize, 1), apply.apply_calls);
     try std.testing.expectEqual(@as(u64, 5), store.snapshot_state.metadata.index);
+}
+
+test "multi raft blocked storage head isolates healthy reads writes and ticks for ten seconds" {
+    const Fixture = struct {
+        const Job = struct {
+            blocked: bool,
+            gate: *std.atomic.Value(bool),
+
+            pub fn run(job: *@This()) !void {
+                const start = clock.monotonicNs();
+                while (job.blocked and !job.gate.load(.acquire)) {
+                    if (clock.elapsedSinceNs(start) > 20 * std.time.ns_per_s) return error.TestDeadline;
+                    sleepOneMillisecond();
+                }
+            }
+            pub fn deinit(_: *@This()) void {}
+        };
+        const Pool = runtime.apply_worker.OrderedStorage(Job, 2);
+        pool: Pool,
+        gate: std.atomic.Value(bool) = .init(false),
+        reads: [2]usize = .{ 0, 0 },
+        writes: [2]usize = .{ 0, 0 },
+
+        fn progress(ptr: *anyopaque, group: u64) runtime.storage_iface.ApplyProgress {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.pool.progress(group);
+        }
+        fn retry(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyWorkersBusy;
+        }
+        fn apply(ptr: *anyopaque, group: u64, _: ?core.types.Snapshot, entries: []const core.Entry, reads: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const i = group - 1;
+            if (entries.len > 0) {
+                const last = entries[entries.len - 1];
+                if (last.index > 1) {
+                    if (try self.pool.take(group, last.term, last.index)) |job| {
+                        var completed = job;
+                        completed.deinit();
+                        self.writes[i] += entries.len;
+                    } else {
+                        try self.pool.submit(group, last.term, last.index, .{ .blocked = group == 1, .gate = &self.gate });
+                        return error.ApplyWorkersBusy;
+                    }
+                }
+            }
+            self.reads[i] += reads.len;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var slow = core.MemoryStorage.init(alloc);
+    defer slow.deinit();
+    var healthy = core.MemoryStorage.init(alloc);
+    defer healthy.deinit();
+    var storage = StorageRecorder{ .alloc = alloc };
+    defer storage.deinit();
+    var fixture = Fixture{ .pool = Fixture.Pool.init(alloc) };
+    defer fixture.pool.deinit();
+    var host = runtime.MultiRaft.init(alloc, .{ .max_group_apply_tasks = 2, .max_pending_apply_tasks = 5 }, .{
+        .group_storage = storage.iface(),
+        .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .apply_progress = Fixture.progress, .is_apply_retryable = Fixture.retry } },
+    });
+    defer host.deinit();
+    defer fixture.gate.store(true, .release);
+    for ([_]*core.MemoryStorage{ &slow, &healthy }, 1..) |store, id| {
+        try storage.registerStore(id, store);
+        try addSingleNodeGroup(&host, id, store, true);
+        try host.campaignGroup(id);
+        _ = try drainGroup(&host, id);
+    }
+    try host.propose(1, "blocked");
+    _ = try host.drainReady(8);
+    const stalled = host.groupBacklog(1);
+    try std.testing.expectEqual(.running, stalled.progress);
+    try std.testing.expectEqual(@as(u64, 2), stalled.first_index);
+    try std.testing.expectEqual(@as(u64, 1), stalled.attempts);
+    try std.testing.expectEqualStrings("ApplyWorkersBusy", stalled.retry);
+    try std.testing.expect(host.applyBusy(1));
+    try std.testing.expectError(error.ApplyInFlight, host.removeReplica(1));
+    try std.testing.expect(!host.removeGroup(1));
+    try host.readIndex(1, "must-wait");
+    try host.propose(1, "next");
+    const start = clock.monotonicNs();
+    for (0..10) |second| {
+        try host.tickGroup(2);
+        try host.propose(2, "healthy");
+        try host.readIndex(2, "independent");
+        while (clock.elapsedSinceNs(start) < (second + 1) * std.time.ns_per_s) {
+            _ = try host.drainReady(8);
+            sleepOneMillisecond();
+        }
+        try std.testing.expectEqual(second + 1, fixture.reads[1]);
+        try std.testing.expectEqual(second + 1, fixture.writes[1]);
+        try std.testing.expectEqual(second + 2, host.group(2).?.status().applied_index);
+        try std.testing.expectEqual(@as(u64, 1), host.group(1).?.status().applied_index);
+        try std.testing.expectEqual(@as(usize, 0), fixture.reads[0]);
+        try std.testing.expectEqual(@as(usize, 0), fixture.writes[0]);
+    }
+    fixture.gate.store(true, .release);
+    // No tick or ordinary drain is available after the driver stops. Only
+    // the completed head may be collected, never the next write or read.
+    for (0..2000) |_| {
+        try host.collectCompletedApply();
+        if (!host.applyBusy(1)) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expect(!host.applyBusy(1));
+    try std.testing.expectEqual(@as(u64, 2), host.group(1).?.status().applied_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.reads[0]);
+    try std.testing.expectEqual(@as(usize, 1), fixture.writes[0]);
+    try host.collectCompletedApply();
+    try std.testing.expect(!host.applyBusy(1));
+    for (0..2000) |_| {
+        _ = try host.drainReady(8);
+        if (fixture.reads[0] == 1 and fixture.writes[0] == 2) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.reads[0]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.writes[0]);
+    try std.testing.expectEqual(@as(u64, 3), host.group(1).?.status().applied_index);
+    try std.testing.expectEqual(@as(usize, 0), host.pending_apply.items.len);
+}
+
+test "ordered storage saturation and failed completion do not release a newer head" {
+    const Job = struct {
+        released: *usize,
+        fail: bool,
+        pub fn run(self: *@This()) !void {
+            if (self.fail) return error.SyntheticApplyFailure;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.released.* += 1;
+        }
+    };
+    var releases: usize = 0;
+    const Wake = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        fn notify(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+    var wake = Wake{};
+    var pool = runtime.apply_worker.OrderedStorage(Job, 2).init(std.testing.allocator);
+    defer pool.deinit();
+    pool.completion_wake = .{ .ptr = &wake, .notify = Wake.notify };
+    const job = Job{ .released = &releases, .fail = false };
+    try pool.submit(1, 2, 1, .{ .released = &releases, .fail = true });
+    try pool.submit(2, 3, 1, job);
+    try std.testing.expectError(error.ApplyWorkersBusy, pool.submit(3, 1, 1, job));
+    try std.testing.expectError(error.ApplyAlreadyPending, pool.submit(1, 2, 2, job));
+    try std.testing.expectError(error.ApplyIdentityMismatch, pool.take(1, 3, 1));
+    try std.testing.expectError(error.ApplyIdentityMismatch, pool.take(1, 2, 2));
+    try std.testing.expect(!pool.hasCapacity());
+    for (0..2000) |_| {
+        if (wake.count.load(.acquire) == 2) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expectEqual(@as(usize, 2), wake.count.load(.acquire));
+    try std.testing.expectError(error.SyntheticApplyFailure, pool.take(1, 2, 1));
+    try std.testing.expectEqual(@as(usize, 1), releases);
+    try std.testing.expect(pool.hasCapacity());
+    try std.testing.expect((try pool.take(1, 2, 1)) == null);
+    var completed = (try pool.take(2, 3, 1)).?;
+    completed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), releases);
+    try std.testing.expect(pool.empty());
+}
+
+test "ordered storage collection never waits for a parked completion wake" {
+    const Job = struct {
+        pub fn run(_: *@This()) !void {}
+        pub fn deinit(_: *@This()) void {}
+    };
+    const Gate = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        expired: std.atomic.Value(bool) = .init(false),
+        fn notify(ptr: *anyopaque) void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            gate.entered.store(true, .release);
+            for (0..2000) |_| {
+                if (gate.release.load(.acquire)) return;
+                sleepOneMillisecond();
+            }
+            gate.expired.store(true, .release);
+        }
+    };
+    var gate = Gate{};
+    var pool = runtime.apply_worker.OrderedStorage(Job, 2).init(std.testing.allocator);
+    defer pool.deinit();
+    defer gate.release.store(true, .release);
+    pool.completion_wake = .{ .ptr = &gate, .notify = Gate.notify };
+    try pool.submit(1, 1, 1, .{});
+    for (0..2000) |_| {
+        if (gate.entered.load(.acquire)) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expect(gate.entered.load(.acquire));
+    var first = (try pool.take(1, 1, 1)).?;
+    defer first.deinit();
+    try std.testing.expect(!gate.expired.load(.acquire));
+    pool.completion_wake = null;
+    try pool.submit(2, 1, 1, .{});
+    for (0..2000) |_| {
+        if (pool.progress(2) == .ready) break;
+        sleepOneMillisecond();
+    }
+    var second = (try pool.take(2, 1, 1)).?;
+    defer second.deinit();
+    try std.testing.expect(!gate.expired.load(.acquire));
 }

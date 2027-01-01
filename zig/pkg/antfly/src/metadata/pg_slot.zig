@@ -69,11 +69,7 @@ pub fn bindingAlloc(a: A, names: []const []const u8, projection: Digest) !Bindin
     if (names.len == 0 or names.len > 64) return error.InvalidChangefeed;
     const owned = try a.dupe([]const u8, names);
     errdefer a.free(owned);
-    std.mem.sort([]const u8, owned, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(owned);
     const value: Binding = .{ .publications = owned, .projection = projection };
     try value.validate();
     return value;

@@ -16,6 +16,7 @@
 //! Fixed-memory decoder admission for table requirements nested in catalog,
 //! FK and restore envelopes. Schema/row strings are validated but never copied.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 /// A malformed control envelope cannot safely advertise its feature subset.
 /// Scan once with bounded memory before choosing a historical decoder floor.
@@ -52,12 +53,12 @@ pub fn requiresSqlTruncatePreparation(job_json: []const u8, plan_json: []const u
     defer region.deinit();
     const a = region.allocator();
     const Header = struct { source_kind: []const u8 = "", idempotency_namespace: []const u8 = "" };
-    const header = std.json.parseFromSliceLeaky(Header, a, job_json, .{ .ignore_unknown_fields = true }) catch return true;
+    const header = record_reader.parseFromSliceLeaky(Header, a, job_json, .{ .ignore_unknown_fields = true }) catch return true;
     if (!std.mem.eql(u8, header.source_kind, "empty_generation") or !std.mem.startsWith(u8, header.idempotency_namespace, "sql-truncate:")) return false;
     const TruncatePlanProjection = struct {
         targets: []const struct { replace: ?struct { table: struct { schema_json: []const u8 = "" } } = null },
     };
-    const plan = std.json.parseFromSliceLeaky(TruncatePlanProjection, a, plan_json, .{ .ignore_unknown_fields = true, .max_value_len = 32 * 1024 * 1024 }) catch return true;
+    const plan = record_reader.parseFromSliceLeaky(TruncatePlanProjection, a, plan_json, .{ .ignore_unknown_fields = true, .max_value_len = 32 * 1024 * 1024 }) catch return true;
     for (plan.targets) |target| if (target.replace) |old| {
         if (@import("restore_staging.zig").hasTruncateAttachments(a, old.table.schema_json) catch return true) return true;
     };
@@ -81,7 +82,9 @@ pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     // A signed settlement still needs its own higher apply and replay
     // floor. A malformed or oversized envelope never selects a lower one.
     if (requiresMarker(bytes, "settle_lost_native")) return protocol.lost_native_settlement_version;
-    return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) @import("hybrid_proof.zig").Policy.sql_binding.version() else protocol.sql_relation_persistence_version;
+    // All SQL boot commands require enrollment. Missing signatures must
+    // never let the command select an older decoder.
+    return @import("hybrid_proof.zig").Policy.sql_binding.version();
 }
 
 pub fn requiresHybridIndexDelivery(bytes: []const u8) bool {
@@ -329,6 +332,22 @@ pub fn requiresSqlPreparedPublicationCapture(bytes: []const u8) bool {
     return requiresMarker(bytes, "publication_capture") or requiresMarker(bytes, "publication_capacity") or requiresMarker(bytes, "publication_vote");
 }
 
+/// The catalog must be able to replay both a marked participant roster
+/// and the later operation assigning its common decision time. Match
+/// non-null wire fields, never text embedded in an application value.
+pub fn requiresStatementTransaction(bytes: []const u8) bool {
+    if (requiresMarker(bytes, "prepare_statement")) return true;
+    return requiresMarker(bytes, "statement_timeline") and
+        (requiresMarker(bytes, "admit") or requiresMarker(bytes, "cancel_admission"));
+}
+
+pub fn statementTransactionDecoder(bytes: []const u8) ?u16 {
+    const protocol = @import("topology_protocol.zig");
+    if (!requiresStatementTransaction(bytes)) return null;
+    if (requiresMarker(bytes, "@mixed-statement-kind") or requiresMarker(bytes, "mixed_statement")) return protocol.mixed_statement_version;
+    return protocol.statement_version;
+}
+
 pub fn sqlPreparedPublicationDecoder(bytes: []const u8) ?u16 {
     const protocol = @import("topology_protocol.zig");
     const required = if (requiresSqlPreparedPublicationAbortFence(bytes))
@@ -352,7 +371,7 @@ pub fn requiresReplicatedSubscriptionDecoder(bytes: []const u8) bool {
 
 pub fn requiresSubscriptionCredentialIssuerState(alloc: std.mem.Allocator, bytes: []const u8) !bool {
     const SubscriptionRecord = struct { source_json: []const u8 = "null" };
-    const record = try std.json.parseFromSlice(SubscriptionRecord, alloc, bytes, .{ .ignore_unknown_fields = true });
+    const record = try record_reader.parseFromSlice(SubscriptionRecord, alloc, bytes, .{ .ignore_unknown_fields = true });
     defer record.deinit();
     if (std.mem.eql(u8, record.value.source_json, "null")) return false;
     return requiresMarker(record.value.source_json, "credential_issuer_node");
@@ -822,7 +841,7 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             return .none;
                         }
                         if (comptime std.mem.eql(u8, marker_name, "@catalog-resource-comments")) return if (std.mem.eql(u8, name, "action")) .literal else .none;
-                        if (comptime std.mem.eql(u8, marker_name, "@graph-commit-kind")) return if (std.mem.eql(u8, name, "kind")) .literal else .none;
+                        if (comptime std.mem.eql(u8, marker_name, "@graph-commit-kind") or std.mem.eql(u8, marker_name, "@mixed-statement-kind")) return if (std.mem.eql(u8, name, "kind")) .literal else .none;
                         if (comptime std.mem.eql(u8, marker_name, "@sql-role-defaults")) {
                             if (std.mem.eql(u8, name, "principal_instance") or std.mem.eql(u8, name, "role_defaults_only") or std.mem.eql(u8, name, "database_id")) return .present;
                             if (std.mem.eql(u8, name, "database")) return .empty_database;
@@ -870,7 +889,12 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                 };
                 if (marker == .present) return true;
                 if (marker == .literal and try scanner.peekNextTokenType() == .string) {
-                    const expected = comptime if (std.mem.eql(u8, marker_name, "@graph-commit-kind")) "graph_commit" else "comment";
+                    const expected = comptime if (std.mem.eql(u8, marker_name, "@graph-commit-kind"))
+                        "graph_commit"
+                    else if (std.mem.eql(u8, marker_name, "@mixed-statement-kind"))
+                        "mixed_statement"
+                    else
+                        "comment";
                     const value = try scanner.nextAllocMax(alloc, .alloc_if_needed, 1024);
                     const matches = switch (value) {
                         .string => |text| std.mem.eql(u8, text, expected),
@@ -911,7 +935,7 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                         _ = try scanner.next();
                         continue;
                     }
-                    const requirement = std.json.innerParse(Requirements, alloc, scanner, .{ .allocate = .alloc_if_needed, .max_value_len = 1024 }) catch
+                    const requirement = record_reader.innerParse(Requirements, alloc, scanner, .{ .allocate = .alloc_if_needed, .max_value_len = 1024 }) catch
                         return error.InvalidSchemaReaderRequirements;
                     if (comptime mode == .newer_readers) {
                         if (requirement.semantic_version >= 34 or requirement.encoding_version >= 34) return true;

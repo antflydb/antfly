@@ -29,6 +29,7 @@
 //!   - GeohashGridAgg: geohash-based spatial bucketing
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const typed_dv = @import("../section/typed_doc_values.zig");
 const geo = @import("geo.zig");
@@ -49,9 +50,15 @@ fn DateHistogram(comptime Timestamp: type) type {
             self.buckets.deinit(self.alloc);
         }
         pub fn collect(self: *@This(), timestamp: Timestamp) !void {
-            const entry = try self.buckets.getOrPut(self.alloc, if (Timestamp == i128) try truncateSignedToInterval(timestamp, self.interval) else std.math.cast(u64, try truncateSignedToInterval(timestamp, self.interval)) orelse return error.InvalidAggregation);
+            _ = try self.collectWithKey(timestamp);
+        }
+        pub fn collectWithKey(self: *@This(), timestamp: Timestamp) !Timestamp {
+            const start = try truncateSignedToInterval(timestamp, self.interval);
+            const key = if (Timestamp == i128) start else std.math.cast(u64, start) orelse return error.InvalidAggregation;
+            const entry = try self.buckets.getOrPut(self.alloc, key);
             if (!entry.found_existing) entry.value_ptr.* = 0;
             entry.value_ptr.* += 1;
+            return key;
         }
         pub fn getCount(self: *const @This(), key: Timestamp) u64 {
             return self.buckets.get(key) orelse 0;
@@ -60,7 +67,7 @@ fn DateHistogram(comptime Timestamp: type) type {
             const result = try alloc.alloc(Timestamp, self.buckets.count());
             var it = self.buckets.keyIterator();
             for (result) |*key| key.* = it.next().?.*;
-            std.mem.sort(Timestamp, result, {}, std.sort.asc(Timestamp));
+            stable_sort.sort(Timestamp, result, {}, std.sort.asc(Timestamp));
             return result;
         }
     };
@@ -214,7 +221,7 @@ pub const HistogramAgg = struct {
     /// Return all bucket keys sorted.
     pub fn sortedKeys(self: *const HistogramAgg, alloc: Allocator) ![]i64 {
         const keys = try alloc.dupe(i64, self.buckets.keys());
-        std.mem.sort(i64, keys, {}, struct {
+        stable_sort.sort(i64, keys, {}, struct {
             fn cmp(_: void, a: i64, b: i64) bool {
                 return a < b;
             }
@@ -248,6 +255,7 @@ pub const TermsFacet = struct {
     pub fn collect(self: *TermsFacet, value: []const u8) !void {
         const gop = try self.counts.getOrPut(self.alloc, value);
         if (!gop.found_existing) {
+            errdefer _ = self.counts.remove(value);
             gop.key_ptr.* = try self.alloc.dupe(u8, value);
             gop.value_ptr.* = 0;
         }
@@ -271,7 +279,7 @@ pub const TermsFacet = struct {
             try entries.append(alloc, .{ .term = e.key_ptr.*, .count = e.value_ptr.* });
         }
 
-        std.mem.sort(FacetEntry, entries.items, {}, struct {
+        stable_sort.sort(FacetEntry, entries.items, {}, struct {
             fn cmp(_: void, a: FacetEntry, b: FacetEntry) bool {
                 return a.count > b.count;
             }
@@ -424,6 +432,7 @@ pub const GeohashGridAgg = struct {
         const key = hash[0..self.precision];
         const gop = try self.counts.getOrPut(self.alloc, key);
         if (!gop.found_existing) {
+            errdefer _ = self.counts.remove(key);
             gop.key_ptr.* = try self.alloc.dupe(u8, key);
             gop.value_ptr.* = 0;
         }
@@ -444,7 +453,7 @@ pub const GeohashGridAgg = struct {
             try entries.append(alloc, .{ .geohash = e.key_ptr.*, .count = e.value_ptr.* });
         }
 
-        std.mem.sort(GridEntry, entries.items, {}, struct {
+        stable_sort.sort(GridEntry, entries.items, {}, struct {
             fn cmp(_: void, a: GridEntry, b: GridEntry) bool {
                 return a.count > b.count;
             }

@@ -17,6 +17,7 @@
 //! identities from borrowed vector payloads and retain the original allocation
 //! length after tombstone filtering. Callers retain replay/apply admission.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
@@ -290,7 +291,7 @@ pub fn collectSparseFieldWritesProfiled(
 
     const SortContext = struct {};
     const sort_start_ns = if (profile != null) monotonicTimeNs() else 0;
-    std.mem.sort(PendingDocumentWrite, pending.items, SortContext{}, struct {
+    stable_sort.sort(PendingDocumentWrite, pending.items, SortContext{}, struct {
         fn lessThan(_: SortContext, lhs: PendingDocumentWrite, rhs: PendingDocumentWrite) bool {
             return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
         }

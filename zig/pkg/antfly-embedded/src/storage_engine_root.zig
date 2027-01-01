@@ -14,9 +14,11 @@
 // limitations under the License.
 
 //! Apache physical engine and public C API, compiled once for native consumers.
+pub const antfly_tables = @import("antfly_runtime_tables").native;
 pub const antfly_sources = @import("source_owner_storage.zig");
 pub const runtime_impl = @import("capi_embedded_root.zig");
 comptime {
+    @import("storage/db/operation_trace.zig").provideState();
     _ = @import("capi/db.zig");
     _ = @import("storage/engine_exports.zig");
 }

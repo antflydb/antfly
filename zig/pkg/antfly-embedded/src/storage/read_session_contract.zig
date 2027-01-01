@@ -27,7 +27,8 @@ const ReaderValues = @import("read_reader_values.zig");
 const View = @import("relational_read_view.zig").View;
 const Types = @import("db/types.zig");
 const Proof = @import("range_protection.zig").Proof;
-pub const abi_version: u32 = 8;
+// Version 10 carries physical hydration budgets and per-page end checks.
+pub const abi_version: u32 = 10;
 pub const Kind = enum(u32) { statement = 1, relational = 2, document = 3, reader = 4, document_reader = 5, statement_fence = 6, schema_preparation = 7, _ };
 pub const DocumentMetadata = struct { text_filter_digest: ?[32]u8, required_indexes_digest: ?[32]u8 = null };
 pub const Operations = struct {
@@ -44,7 +45,7 @@ pub const Operations = struct {
     lookup_projected_documents: ?*const fn (Handle, []const []const u8, []const []const u8, usize) Outcome(@import("read_document_values.zig").ProjectedBatch) = null,
     release_page: ?*const fn (Handle) Outcome(void) = null,
     next_page: ?*const fn (Handle, std.mem.Allocator, ?native.IoBorrow, Values.Budget) Outcome(Values.Page) = null,
-    lookup_batch: ?*const fn (Handle, std.mem.Allocator, []const []const u8, *const ReaderValues.TypedLayout, usize) Outcome(ReaderValues.Hydrated) = null,
+    lookup_batch: ?*const fn (Handle, std.mem.Allocator, []const []const u8, *const ReaderValues.TypedLayout, ReaderValues.LookupBudget) Outcome(ReaderValues.Hydrated) = null,
     lookup_one: ?*const fn (Handle, std.mem.Allocator, []const u8, bool, ?*?*const ReaderValues.TypedLayout) Outcome(?Values.Row) = null,
     close: ?*const fn (Handle) Outcome(void) = null,
     checkpoint: ?*const fn (Handle) Outcome(void) = null,

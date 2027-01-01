@@ -72,11 +72,7 @@ pub const Builder = struct {
             std.mem.writeInt(u16, coordinate[4..6], @intCast(ordinal), .big);
             edit.* = .{ .key = try keys.encode(sa, row.keys), .value = coordinate };
         }
-        std.mem.sort(tree.Mutation, edits, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.lessThan(u8, l.key, r.key);
-            }
-        }.less);
+        tree.Mutation.sortByKey(edits);
         var access: directory.Access = undefined;
         access.initPublication(self.store.*, self.store.upload_scope.?.domain, self.token);
         access.reads = self.reads;

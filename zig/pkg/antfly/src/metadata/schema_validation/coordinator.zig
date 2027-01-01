@@ -17,6 +17,7 @@
 //! execution stays local to each data owner; no coordinator-side owner fanout,
 //! retained read transaction, timer thread or second restore system is needed.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const work = @import("work.zig");
 const ledger = @import("ledger.zig");
 const receipts = @import("receipt.zig");
@@ -82,7 +83,7 @@ pub const Coordinator = struct {
         };
         defer a.free(bytes);
         if (bytes.len == 0 or bytes.len > work.max_wire_bytes) return error.InvalidCatalogRecord;
-        var page = try std.json.parseFromSlice(work.Page, a, bytes, .{ .ignore_unknown_fields = false });
+        var page = try record_reader.parseFromSlice(work.Page, a, bytes, .{ .ignore_unknown_fields = false });
         defer page.deinit();
         try page.value.validate(query);
         const actual = (try host.currentAuthority()) orelse return error.NotLeader;
@@ -108,7 +109,7 @@ pub const Coordinator = struct {
         const raw = try host.systemCatalog(a, context, .{ .schema_validation_submit = encoded });
         defer a.free(raw);
         if (raw.len == 0 or raw.len > 32 * 1024) return error.MetadataMutationOutcomeUnknown;
-        var observed = try std.json.parseFromSlice(receipts.Observation, a, raw, .{ .ignore_unknown_fields = false });
+        var observed = try record_reader.parseFromSlice(receipts.Observation, a, raw, .{ .ignore_unknown_fields = false });
         defer observed.deinit();
         if (!try observed.value.isAcknowledged(expected_receipt)) return error.MetadataMutationOutcomeUnknown;
         return true;

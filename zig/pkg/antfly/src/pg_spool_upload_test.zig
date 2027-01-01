@@ -179,9 +179,13 @@ fn runImpl(with_stream: bool) !void {
     }
     try svc.mutate(a, .{ .seal = .{ .cut = @splat(7) } });
     try svc.mutate(a, .{ .slot = .{ .configure = .{ .database = @splat(1), .name = "upload_slot" } } });
-    try svc.mutate(a, .{ .slot = .{ .acquire = .{ .actor = @splat(2), .expected = 0, .now = 100, .expires = 150 } } });
     const session: control.pg_slot.Session = .{ .actor = @splat(2), .fence = 1 };
-    try svc.mutate(a, .{ .slot = .{ .bind = .{ .session = session, .now = 101, .binding = .{ .publications = &.{"rows_pub"}, .projection = @splat(8) } } } });
+    if (with_stream) {
+        try @import("pg_spool_stream_test.zig").bindAfterLostReply(&svc, &registry);
+    } else {
+        try svc.mutate(a, .{ .slot = .{ .acquire = .{ .actor = @splat(2), .expected = 0, .now = 100, .expires = 150 } } });
+        try svc.mutate(a, .{ .slot = .{ .bind = .{ .session = session, .now = 101, .binding = .{ .publications = &.{"rows_pub"}, .projection = @splat(8) } } } });
+    }
     const config: upload.Config = .{ .require_shared = false }; // explicitly local fixture
     try std.testing.expectEqual(.skipped_invisible, (try upload.drive(&svc, &registry, &producer, a, id, session, config, Request{})).status);
     producer.invisible = false;

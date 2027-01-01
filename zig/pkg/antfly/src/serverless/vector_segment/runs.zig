@@ -109,11 +109,7 @@ pub fn append(a: A, scratch: A, store: tree.Store, root: *common.Root, changes: 
     var it = changes.iterator();
     var i: usize = 0;
     while (it.next()) |entry| : (i += 1) sorted[i] = .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* orelse "" };
-    std.mem.sort(tree.Mutation, sorted, {}, struct {
-        fn less(_: void, x: tree.Mutation, y: tree.Mutation) bool {
-            return std.mem.lessThan(u8, x.key, y.key);
-        }
-    }.less);
+    tree.Mutation.sortByKey(sorted);
     var builder = tree.SortedBuilder{ .alloc = a, .store = store, .target_bytes = 128 * 1024 };
     defer builder.deinit();
     for (sorted) |change| try builder.add(change.key, change.value.?);

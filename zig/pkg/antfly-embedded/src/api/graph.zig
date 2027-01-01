@@ -15,6 +15,8 @@
 
 const relationship_filter = @import("../graph/relationship_filter.zig");
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const CancellationToken = @import("antfly_cancellation").CancellationToken;
 pub const db_mod = struct {
     pub const types = @import("../storage/db/types.zig");
@@ -39,6 +41,18 @@ pub const GraphIndexIdentity = struct {
         return self.incarnation != 0 and self.config_hash != 0;
     }
 
+    /// Direct reads and the implicit _hierarchy index can be unbound.
+    /// A catalog binding must carry both parts of the producer identity.
+    pub fn validateOptional(self: @This()) !void {
+        if (!self.eql(.{}) and !self.valid()) return error.InvalidQueryRequest;
+    }
+
+    pub fn fence(self: @This(), index_name: []const u8) !?db_mod.types.IndexAliasFence {
+        try self.validateOptional();
+        if (!self.valid()) return null;
+        return .{ .name = index_name, .incarnation = self.incarnation, .config_hash = self.config_hash };
+    }
+
     pub fn eql(self: @This(), other: @This()) bool {
         return self.incarnation == other.incarnation and self.config_hash == other.config_hash;
     }
@@ -53,6 +67,7 @@ pub fn executionDeadlineFromTimeoutMs(timeout_ms: ?u32) ?u64 {
 pub const GraphExpandRequest = struct {
     name: []u8,
     index_name: []u8,
+    index_identity: GraphIndexIdentity = .{},
     frontier: []GraphFrontierItem,
     exclude_nodes: []GraphNodeIdentity,
     exclude_edges: [][]u8,
@@ -67,10 +82,6 @@ pub const GraphExpandRequest = struct {
     ttl_now_ns: u64 = 0,
     max_scanned_rows: u32 = graph_pattern_mod.default_max_explored_edges,
     work_limits: ?@import("../graph/work_budget.zig").Limits = null,
-    /// Only non-TTL expansion may retry an older worker's wire contract.
-    allow_legacy_wire_fallback: bool = false,
-    /// Parsed from a request that predates physical-scan accounting.
-    legacy_wire_request: bool = false,
     /// Local-only synchronous observer, never serialized on this RPC.
     physical_scan_observation: ?*usize = null,
     identity_read_generation: ?u64 = null,
@@ -197,7 +208,6 @@ pub const GraphHydrateRequest = struct {
     metric_index_name_owned: bool = false,
     metric_index_identity: GraphIndexIdentity = .{},
     metric_reads: []graph_query_mod.GraphMetricRead = &.{},
-    legacy_wire_request: bool = false,
     topology_epoch: u64 = 0,
     identity_read_generation: ?u64 = null,
     filter_query_json: []const u8 = "",
@@ -227,7 +237,7 @@ pub const GraphHydrateRequest = struct {
     pub fn validateRecordedAudience(self: GraphHydrateRequest) !void {
         const audience = self.recorded_context_audience orelse return;
         try audience.validate();
-        if (self.legacy_wire_request or self.metric_reads.len != 0 or self.metric_index_name.len != 0)
+        if (self.metric_reads.len != 0 or self.metric_index_name.len != 0)
             return error.InvalidQueryRequest;
         if (self.incoming_index_name.len == 0) {
             if (!self.include_hits) return error.InvalidQueryRequest;
@@ -271,7 +281,7 @@ pub const GraphHydrateResponse = struct {
     metric_status: []db_mod.types.GraphMetricStatus = &.{},
     incoming_index_identity: GraphIndexIdentity = .{},
 
-    /// Missing fields identify a peer without bounded, pinned incoming reads.
+    /// Incoming probes must prove their pinned clock and physical scan count.
     incoming_ttl_now_ns: ?u64 = null,
     incoming_scanned_rows: ?u32 = null,
 
@@ -311,6 +321,7 @@ pub const GraphEdgesRequest = struct {
     artifact_scope: ?ArtifactScope = null,
     artifact_scope_owned: bool = false,
     index_name: []u8,
+    index_identity: GraphIndexIdentity = .{},
     key: []u8,
     keys: [][]const u8 = &.{},
     resume_cursor: ?graph_mod.EdgeScanCursor = null,
@@ -325,8 +336,6 @@ pub const GraphEdgesRequest = struct {
     max_edges: u32 = graph_pattern_mod.default_max_explored_edges,
     max_owned_bytes: u32 = graph_pattern_mod.default_max_explored_edge_bytes,
     max_scanned_rows: u32 = graph_pattern_mod.default_max_explored_edges,
-    allow_legacy_wire_fallback: bool = false,
-    legacy_wire_request: bool = false,
     // Borrowed request-local transport/decode workspace, never serialized.
     scratch_allocator: ?std.mem.Allocator = null,
     /// Local-only completed scan count, including failed reads. Null means a
@@ -335,6 +344,36 @@ pub const GraphEdgesRequest = struct {
     timeout_ms: ?u32 = null,
     execution_deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
+
+    /// Bind the physical edge program for an in-process request. The storage
+    /// owner checks the same proof for local, routed and continued reads.
+    pub fn init(alloc: std.mem.Allocator, name: []const u8, key: []const u8, direction: graph_mod.EdgeDirection) !GraphEdgesRequest {
+        const owned_name = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned_name);
+        const owned_key = try alloc.dupe(u8, key);
+        errdefer alloc.free(owned_key);
+        const path = algebraic_ir.graphEdgeAccessPath(name);
+        const owner = try alloc.dupe(u8, path.owner);
+        errdefer alloc.free(owner);
+        const fragments = try alloc.dupe(algebraic_ir.TensorFragment, path.fragments);
+        errdefer alloc.free(fragments);
+        const dims = try alloc.dupe(algebraic_ir.Dimension, path.output_dims);
+        errdefer alloc.free(dims);
+        const laws = try alloc.dupe(algebraic_law.Id, path.law_ids);
+        errdefer alloc.free(laws);
+        return .{
+            .index_name = owned_name,
+            .key = owned_key,
+            .direction = direction,
+            .tensor_access_path = .{ .owner = owner, .layout = path.layout, .fragments = fragments, .output_dims = dims, .law_ids = laws },
+            .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, name),
+        };
+    }
+
+    pub fn checkActive(self: *const GraphEdgesRequest) !void {
+        if (self.cancellation) |token| try token.check();
+        if (self.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+    }
 
     pub fn deinit(self: *GraphEdgesRequest, alloc: std.mem.Allocator) void {
         if (self.artifact_scope_owned) self.artifact_scope.?.deinit(alloc);
@@ -393,6 +432,7 @@ pub const GraphExpansion = struct {
 pub const GraphExpandRequestJson = struct {
     name: []const u8,
     index_name: []const u8,
+    index_identity: GraphIndexIdentity = .{},
     frontier: []const GraphFrontierItemJson,
     exclude_nodes: []const GraphNodeIdentityJson = &.{},
     exclude_edges: []const []const u8 = &.{},
@@ -401,8 +441,8 @@ pub const GraphExpandRequestJson = struct {
     include_metric_status: bool = false,
     defer_result_limit: bool = false,
     topology_epoch: u64 = 0,
-    ttl_now_ns: ?u64 = null,
-    max_scanned_rows: ?u32 = null,
+    ttl_now_ns: u64,
+    max_scanned_rows: u32,
     work_limits: ?@import("../graph/work_budget.zig").Limits = null,
     identity_read_generation: ?u64 = null,
     _resolved_doc_filter: ?std.json.Value = null,
@@ -455,7 +495,7 @@ pub const GraphTensorAccessPathJson = struct {
 
 pub const GraphExpandResponseJson = struct {
     expansions: []const GraphExpansionJson,
-    scanned_rows: ?u32 = null,
+    scanned_rows: u32 = 0,
 };
 
 pub const GraphExpansionJson = struct {
@@ -471,10 +511,10 @@ pub const GraphExpansionJson = struct {
 pub const GraphHydrateRequestJson = struct {
     _recorded_context_audience: ?db_mod.types.RecordedContextAudience = null,
     keys: []const []const u8,
-    metric_index_name: ?[]const u8 = null,
-    metric_index_incarnation: ?u64 = null,
-    metric_index_config_hash: ?u64 = null,
-    metric_reads: ?[]const GraphMetricReadJson = null,
+    metric_index_name: []const u8,
+    metric_index_incarnation: u64,
+    metric_index_config_hash: u64,
+    metric_reads: []const GraphMetricReadJson,
     topology_epoch: u64 = 0,
     identity_read_generation: ?u64 = null,
     _filter_query_json: []const u8 = "",
@@ -497,8 +537,8 @@ pub const GraphHydrateResponseJson = struct {
     incoming_scanned_rows: ?u32 = null,
     hits: []const db_mod.types.SearchHit = &.{},
     has_incoming: []const bool = &.{},
-    metric_scores: ?[]const ?f64 = null,
-    metric_status: ?[]const db_mod.types.GraphMetricStatus = null,
+    metric_scores: []const ?f64,
+    metric_status: []const db_mod.types.GraphMetricStatus,
     incoming_index_incarnation: u64 = 0,
     incoming_index_config_hash: u64 = 0,
 };
@@ -506,6 +546,7 @@ pub const GraphHydrateResponseJson = struct {
 pub const GraphEdgesRequestJson = struct {
     _artifact_scope: ?GraphEdgesRequest.ArtifactScope = null,
     index_name: []const u8,
+    index_identity: GraphIndexIdentity = .{},
     key: []const u8,
     keys: ?[]const []const u8 = null,
     resume_cursor: ?graph_mod.EdgeScanCursor = null,
@@ -538,7 +579,7 @@ pub const GraphEdgeJson = struct {
 
 pub const GraphEdgesResponseJson = struct {
     edges: []const GraphEdgeJson,
-    scanned_rows: ?u32 = null,
+    scanned_rows: u32,
     key_offsets: ?[]const u32 = null,
     key_scanned_rows: ?[]const u32 = null,
     partial_key: ?u32 = null,
@@ -551,8 +592,13 @@ pub fn jsonStringifyAlloc(alloc: std.mem.Allocator, value: anytype) ![]u8 {
 }
 
 pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !GraphHydrateRequest {
-    var parsed = try std.json.parseFromSlice(GraphHydrateRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphHydrateRequestJson, alloc, body, .{});
     defer parsed.deinit();
+    const probing = parsed.value.incoming_index_name.len != 0;
+    if (probing and (parsed.value.incoming_ttl_now_ns == null or parsed.value.incoming_max_scanned_rows == null))
+        return error.MissingField;
+    if (!probing and (parsed.value.incoming_ttl_now_ns != null or parsed.value.incoming_max_scanned_rows != null))
+        return error.InvalidQueryRequest;
 
     var parsed_filter: ?db_mod.doc_filter_wire.ParsedResolvedDocFilter = null;
     errdefer if (parsed_filter) |*filter| filter.deinit(alloc);
@@ -580,18 +626,15 @@ pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !Gra
     errdefer if (incoming_index_name.len > 0) alloc.free(incoming_index_name);
     const fields = try dupConstStrings(alloc, parsed.value.fields);
     errdefer freeConstStrings(alloc, fields);
-    const metric_index_name = if (parsed.value.metric_index_name != null and parsed.value.metric_index_name.?.len > 0)
-        try alloc.dupe(u8, parsed.value.metric_index_name.?)
+    const metric_index_name = if (parsed.value.metric_index_name.len > 0)
+        try alloc.dupe(u8, parsed.value.metric_index_name)
     else
         "";
     errdefer if (metric_index_name.len > 0) alloc.free(@constCast(metric_index_name));
-    const metric_reads = try parseGraphMetricReads(alloc, parsed.value.metric_reads orelse &.{});
+    const metric_reads = try parseGraphMetricReads(alloc, parsed.value.metric_reads);
     errdefer freeGraphMetricReads(alloc, metric_reads);
 
-    const audience = if (parsed.value._recorded_context_audience) |scope| blk: {
-        if (parsed.value.metric_reads == null) return error.InvalidQueryRequest;
-        break :blk try cloneRecordedAudience(alloc, scope);
-    } else null;
+    const audience = if (parsed.value._recorded_context_audience) |scope| try cloneRecordedAudience(alloc, scope) else null;
     errdefer if (audience) |scope| freeRecordedAudience(alloc, scope);
     const out = GraphHydrateRequest{
         .recorded_context_audience = audience,
@@ -600,11 +643,10 @@ pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !Gra
         .metric_index_name = metric_index_name,
         .metric_index_name_owned = metric_index_name.len > 0,
         .metric_index_identity = .{
-            .incarnation = parsed.value.metric_index_incarnation orelse 0,
-            .config_hash = parsed.value.metric_index_config_hash orelse 0,
+            .incarnation = parsed.value.metric_index_incarnation,
+            .config_hash = parsed.value.metric_index_config_hash,
         },
         .metric_reads = metric_reads,
-        .legacy_wire_request = parsed.value.metric_index_name == null and parsed.value.metric_index_incarnation == null and parsed.value.metric_index_config_hash == null and parsed.value.metric_reads == null,
         .topology_epoch = parsed.value.topology_epoch,
         .identity_read_generation = identity_read_generation,
         .filter_query_json = filter_query_json,
@@ -633,10 +675,6 @@ pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !Gra
     return out;
 }
 
-pub fn encodeGraphHydrateResponse(alloc: std.mem.Allocator, res: GraphHydrateResponse) ![]u8 {
-    return encodeGraphHydrateResponseForWire(alloc, res, false);
-}
-
 pub fn identityGenerationFromResolvedFilterEnvelope(
     explicit_generation: ?u64,
     parsed_filter: ?*const db_mod.doc_filter_wire.ParsedResolvedDocFilter,
@@ -650,63 +688,68 @@ pub fn identityGenerationFromResolvedFilterEnvelope(
 }
 
 pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !GraphEdgesRequest {
-    var parsed = try std.json.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
     defer parsed.deinit();
-    const requested_keys = parsed.value.keys orelse &.{};
-    if (requested_keys.len > 64 or (requested_keys.len != 0 and !std.mem.eql(u8, parsed.value.key, requested_keys[0]))) return error.InvalidQueryRequest;
+    return graphEdgesRequestFromJson(alloc, parsed.value);
+}
+
+pub fn graphEdgesRequestFromJson(alloc: std.mem.Allocator, input: GraphEdgesRequestJson) !GraphEdgesRequest {
+    try input.index_identity.validateOptional();
+    const requested_keys = input.keys orelse &.{};
+    if (requested_keys.len > 64 or (requested_keys.len != 0 and !std.mem.eql(u8, input.key, requested_keys[0]))) return error.InvalidQueryRequest;
     var key_bytes: usize = 0;
     for (requested_keys) |key| key_bytes = std.math.add(usize, key_bytes, key.len) catch return error.InvalidQueryRequest;
     if (key_bytes > 64 * 1024) return error.InvalidQueryRequest;
-    var tensor_access_path = try parseGraphTensorAccessPathAlloc(alloc, parsed.value.tensor_access_path);
+    var tensor_access_path = try parseGraphTensorAccessPathAlloc(alloc, input.tensor_access_path);
     errdefer tensor_access_path.deinit(alloc);
-    var tensor_program = try parseGraphTensorProgramJsonValueAlloc(alloc, parsed.value.tensor_program);
+    var tensor_program = try parseGraphTensorProgramJsonValueAlloc(alloc, input.tensor_program);
     errdefer tensor_program.deinit(alloc);
     try validateGraphEdgesTensorAccessPathParts(
         alloc,
-        parsed.value.index_name,
+        input.index_name,
         tensor_access_path,
         &tensor_program,
     );
-    const max_scanned_rows = parsed.value.max_scanned_rows orelse @as(u32, graph_pattern_mod.default_max_explored_edges);
-    try validateGraphEdgesReadLimits(parsed.value.max_edges, parsed.value.max_owned_bytes, max_scanned_rows);
-    const index_name = try alloc.dupe(u8, parsed.value.index_name);
+    const max_scanned_rows = input.max_scanned_rows orelse @as(u32, graph_pattern_mod.default_max_explored_edges);
+    try validateGraphEdgesReadLimits(input.max_edges, input.max_owned_bytes, max_scanned_rows);
+    const index_name = try alloc.dupe(u8, input.index_name);
     errdefer alloc.free(index_name);
-    const key = try alloc.dupe(u8, parsed.value.key);
+    const key = try alloc.dupe(u8, input.key);
     errdefer alloc.free(key);
-    const kinds = try dupConstStrings(alloc, parsed.value.edge_types);
+    const kinds = try dupConstStrings(alloc, input.edge_types);
     errdefer freeConstStrings(alloc, kinds);
     const keys = try dupConstStrings(alloc, requested_keys);
     errdefer freeConstStrings(alloc, keys);
     if (keys.len > 64 or (keys.len != 0 and !std.mem.eql(u8, key, keys[0]))) return error.InvalidQueryRequest;
-    if (parsed.value.resume_cursor != null and (keys.len != 1 or !parsed.value.allow_partial_keys)) return error.InvalidQueryRequest;
-    const scope: ?GraphEdgesRequest.ArtifactScope = if (parsed.value._artifact_scope) |scope| blk: {
-        if (parsed.value.ttl_now_ns == null or parsed.value.max_scanned_rows == null) return error.InvalidQueryRequest;
+    if (input.resume_cursor != null and (keys.len != 1 or !input.allow_partial_keys)) return error.InvalidQueryRequest;
+    const scope: ?GraphEdgesRequest.ArtifactScope = if (input._artifact_scope) |scope| blk: {
+        if (input.ttl_now_ns == null or input.max_scanned_rows == null) return error.InvalidQueryRequest;
         break :blk try scope.clone(alloc);
     } else null;
     errdefer if (scope) |owned| owned.deinit(alloc);
-    const continuation = if (parsed.value.resume_cursor) |cursor| try cursor.clone(alloc) else null;
+    const continuation = if (input.resume_cursor) |cursor| try cursor.clone(alloc) else null;
     return .{
         .artifact_scope = scope,
         .artifact_scope_owned = scope != null,
         .index_name = index_name,
+        .index_identity = input.index_identity,
         .key = key,
         .keys = keys,
         .resume_cursor = continuation,
-        .allow_partial_keys = parsed.value.allow_partial_keys,
+        .allow_partial_keys = input.allow_partial_keys,
         .edge_types = kinds,
-        .direction = if (std.mem.eql(u8, parsed.value.direction, "in"))
+        .direction = if (std.mem.eql(u8, input.direction, "in"))
             .in
-        else if (std.mem.eql(u8, parsed.value.direction, "both"))
+        else if (std.mem.eql(u8, input.direction, "both"))
             .both
         else
             .out,
-        .topology_epoch = parsed.value.topology_epoch,
-        .ttl_now_ns = parsed.value.ttl_now_ns orelse 0,
-        .identity_read_generation = parsed.value.identity_read_generation,
-        .max_edges = parsed.value.max_edges,
-        .max_owned_bytes = parsed.value.max_owned_bytes,
+        .topology_epoch = input.topology_epoch,
+        .ttl_now_ns = input.ttl_now_ns orelse 0,
+        .identity_read_generation = input.identity_read_generation,
+        .max_edges = input.max_edges,
+        .max_owned_bytes = input.max_owned_bytes,
         .max_scanned_rows = max_scanned_rows,
-        .legacy_wire_request = parsed.value.ttl_now_ns == null and parsed.value.max_scanned_rows == null,
         .tensor_access_path = tensor_access_path,
         .tensor_program = tensor_program,
     };
@@ -716,14 +759,31 @@ pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !Graph
 // Capacity exhaustion returns a complete prefix and charges the unsuccessful
 // key's scans too; the coordinator can continue with a single-key read.
 pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIndex, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
+    // Context acquisition cannot consume an edge scan budget.
+    if (req.physical_scan_observation) |observed| observed.* = 0;
+    try req.checkActive();
+    var context = if (req.allow_partial_keys and req.keys.len != 0)
+        try index.beginEdgeReadContextWithProof(req.direction)
+    else
+        try index.beginEdgeReadContext(req.direction);
+    defer context.deinit();
+    return readGraphEdgesInContext(alloc, &context, req, now_ns);
+}
+
+/// Scalar, batch and continuation calls consume one already acquired cut.
+pub fn readGraphEdgesInContext(alloc: std.mem.Allocator, read_context: *graph_mod.GraphIndex.EdgeReadContext, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
     var scanned: usize = 0;
     defer if (req.physical_scan_observation) |observed| {
         observed.* = scanned;
     };
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
+    if (read_context.direction != req.direction) return error.InvalidQueryRequest;
     if (req.resume_cursor != null and (req.keys.len != 1 or !req.allow_partial_keys)) return error.InvalidQueryRequest;
     if (req.keys.len == 0) {
-        const result = try index.getEdgesByTypesBoundedWithStatsAtCounted(alloc, req.key, req.edge_types, req.direction, req.max_edges, req.max_owned_bytes, req.max_scanned_rows, now_ns, &scanned);
+        try req.checkActive();
+        const result = try read_context.getBounded(alloc, req.key, req.edge_types, req.max_edges, req.max_owned_bytes, req.max_scanned_rows, now_ns, &scanned);
+        errdefer graph_mod.GraphIndex.freeEdges(alloc, result.edges);
+        try req.checkActive();
         return .{ .edges = result.edges, .scanned_rows = @intCast(result.scanned_rows) };
     }
     if (req.keys.len > 64 or !std.mem.eql(u8, req.key, req.keys[0])) return error.InvalidQueryRequest;
@@ -743,8 +803,6 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
     try scans.ensureTotalCapacity(alloc, req.keys.len);
     offsets.appendAssumeCapacity(0);
     var owned_bytes: usize = 0;
-    var read_context = if (req.allow_partial_keys) try index.beginEdgeReadContextWithProof(req.direction) else try index.beginEdgeReadContext(req.direction);
-    defer read_context.deinit();
     if (req.resume_cursor) |cursor| try read_context.validateContinuation(cursor);
     const partial_supported = req.allow_partial_keys and read_context.read_generation != null;
     var partial_key: ?u32 = null;
@@ -754,8 +812,7 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
     errdefer if (continuation) |*cursor| cursor.deinit(alloc);
     for (req.keys, 0..) |key, key_index| {
         if (scanned >= req.max_scanned_rows or edges.items.len >= req.max_edges or owned_bytes >= req.max_owned_bytes) break;
-        if (req.cancellation) |token| try token.check();
-        if (req.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+        try req.checkActive();
         var attempted: usize = 0;
         // Native readers publish attempted rows even when allocation fails.
         // Commit once on all exits, before publishing the request observation.
@@ -825,6 +882,7 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
         scans.appendAssumeCapacity(@intCast(page.scanned_rows));
         offsets.appendAssumeCapacity(@intCast(edges.items.len));
     }
+    try req.checkActive();
     const owned_edges = try edges.toOwnedSlice(alloc);
     errdefer graph_mod.GraphIndex.freeEdges(alloc, owned_edges);
     const owned_offsets = try offsets.toOwnedSlice(alloc);
@@ -837,10 +895,6 @@ pub fn validateGraphEdgesReadLimits(max_edges: u32, max_owned_bytes: u32, max_sc
         max_owned_bytes == 0 or max_owned_bytes > graph_pattern_mod.default_max_explored_edge_bytes or
         max_scanned_rows == 0 or max_scanned_rows > graph_pattern_mod.default_max_explored_edges)
         return error.InvalidQueryRequest;
-}
-
-pub fn encodeGraphEdgesResponse(alloc: std.mem.Allocator, res: GraphEdgesResponse) ![]u8 {
-    return encodeGraphEdgesResponseForWire(alloc, res, false);
 }
 
 pub fn cloneGraphPath(
@@ -1110,11 +1164,17 @@ pub fn frontierItemToSearchRequest(
         },
     };
 
+    // The query owns index_name. The fence borrows it through execution.
+    const fences: []const db_mod.types.IndexAliasFence = if (try req.index_identity.fence(index_name)) |binding|
+        try alloc.dupe(db_mod.types.IndexAliasFence, &.{binding})
+    else
+        &.{};
     var limits = req.work_limits orelse @import("../graph/work_budget.zig").Limits{};
     limits.max_explored_edges = @min(limits.max_explored_edges, req.max_scanned_rows);
     return .{
         .query = .{ .match_all = {} },
         .graph_queries = graph_queries,
+        .index_alias_fences = fences,
         .graph_ttl_now_ns = req.ttl_now_ns,
         .graph_execution_limits = limits,
         .graph_physical_scan_observation = req.physical_scan_observation,
@@ -1160,6 +1220,7 @@ pub fn parseGraphTensorAccessPathAlloc(
 }
 
 pub fn freeExpandSearchRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) void {
+    if (req.index_alias_fences.len != 0) alloc.free(req.index_alias_fences);
     for (req.graph_queries) |graph_query| {
         alloc.free(@constCast(graph_query.name));
         alloc.free(@constCast(graph_query.query.index_name));
@@ -1273,10 +1334,11 @@ pub fn freeGraphMetricReads(
 }
 
 pub fn parseGraphExpandRequest(alloc: std.mem.Allocator, body: []const u8) !GraphExpandRequest {
-    var parsed = try std.json.parseFromSlice(GraphExpandRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphExpandRequestJson, alloc, body, .{});
     defer parsed.deinit();
+    try parsed.value.index_identity.validateOptional();
     if (parsed.value.work_limits) |limits| try limits.validate();
-    const max_scanned_rows: u32 = parsed.value.max_scanned_rows orelse @intCast(graph_pattern_mod.default_max_explored_edges);
+    const max_scanned_rows = parsed.value.max_scanned_rows;
     if (max_scanned_rows == 0 or max_scanned_rows > graph_pattern_mod.default_max_explored_edges)
         return error.InvalidQueryRequest;
 
@@ -1361,6 +1423,7 @@ pub fn parseGraphExpandRequest(alloc: std.mem.Allocator, body: []const u8) !Grap
     const out = GraphExpandRequest{
         .name = name,
         .index_name = index_name,
+        .index_identity = parsed.value.index_identity,
         .frontier = frontier,
         .exclude_nodes = exclude_nodes,
         .exclude_edges = exclude_edges,
@@ -1369,10 +1432,9 @@ pub fn parseGraphExpandRequest(alloc: std.mem.Allocator, body: []const u8) !Grap
         .include_metric_status = parsed.value.include_metric_status,
         .defer_result_limit = parsed.value.defer_result_limit,
         .topology_epoch = parsed.value.topology_epoch,
-        .ttl_now_ns = parsed.value.ttl_now_ns orelse 0,
+        .ttl_now_ns = parsed.value.ttl_now_ns,
         .max_scanned_rows = max_scanned_rows,
         .work_limits = parsed.value.work_limits,
-        .legacy_wire_request = parsed.value.ttl_now_ns == null and parsed.value.max_scanned_rows == null,
         .identity_read_generation = identity_read_generation,
         .resolved_doc_filter = if (parsed_filter) |filter| filter.resolved_doc_filter else null,
         .resolved_doc_filter_owned = parsed_filter != null,
@@ -1405,10 +1467,6 @@ pub fn parseGraphExpandRequest(alloc: std.mem.Allocator, body: []const u8) !Grap
     };
     parsed_filter = null;
     return out;
-}
-
-pub fn encodeGraphExpandResponse(alloc: std.mem.Allocator, res: GraphExpandResponse) ![]u8 {
-    return encodeGraphExpandResponseForWire(alloc, res, false);
 }
 
 pub fn cloneGraphSearchResult(
@@ -1675,7 +1733,7 @@ pub fn dupKeys(alloc: std.mem.Allocator, keys: []const []const u8) ![][]u8 {
 pub fn dupSortedUniqueKeys(alloc: std.mem.Allocator, keys: []const []const u8) ![][]u8 {
     if (keys.len == 0) return &.{};
     var out = try dupKeys(alloc, keys);
-    std.mem.sort([]u8, out, {}, stringSliceLessThan);
+    stable_sort.sort([]u8, out, {}, stringSliceLessThan);
 
     var write: usize = 0;
     for (out, 0..) |key, read| {
@@ -2282,46 +2340,22 @@ pub fn freeOwnedPathEdge(alloc: std.mem.Allocator, edge: graph_query_mod.PathEdg
     if (edge.metadata.len > 0) alloc.free(edge.metadata);
 }
 
-const LegacyGraphEdgeJson = struct {
-    source: []const u8,
-    target: []const u8,
-    edge_type: []const u8,
-    weight: f64,
-    created_at: u64,
-    updated_at: u64,
-    metadata: []const u8 = "",
-};
-
-pub fn encodeGraphHydrateResponseForWire(alloc: std.mem.Allocator, res: GraphHydrateResponse, legacy: bool) ![]u8 {
+pub fn encodeGraphHydrateResponse(alloc: std.mem.Allocator, res: GraphHydrateResponse) ![]u8 {
     return try jsonStringifyAlloc(alloc, GraphHydrateResponseJson{
         .hits = res.hits,
         .has_incoming = res.has_incoming,
-        .has_physical_incoming = if (legacy or res.incoming_ttl_now_ns == null) null else res.has_physical_incoming,
-        .metric_scores = if (legacy) null else res.metric_scores,
-        .metric_status = if (legacy) null else res.metric_status,
+        .has_physical_incoming = if (res.incoming_ttl_now_ns == null) null else res.has_physical_incoming,
+        .metric_scores = res.metric_scores,
+        .metric_status = res.metric_status,
         .incoming_index_incarnation = res.incoming_index_identity.incarnation,
         .incoming_index_config_hash = res.incoming_index_identity.config_hash,
-        .incoming_ttl_now_ns = if (legacy) null else res.incoming_ttl_now_ns,
-        .incoming_scanned_rows = if (legacy) null else res.incoming_scanned_rows,
+        .incoming_ttl_now_ns = res.incoming_ttl_now_ns,
+        .incoming_scanned_rows = res.incoming_scanned_rows,
     });
 }
 
-pub fn encodeGraphEdgesResponseForWire(alloc: std.mem.Allocator, res: GraphEdgesResponse, legacy: bool) ![]u8 {
+pub fn encodeGraphEdgesResponse(alloc: std.mem.Allocator, res: GraphEdgesResponse) ![]u8 {
     if (res.scanned_rows < res.edges.len) return error.InvalidGraphEdgesResponse;
-    if (legacy) {
-        const edges = try alloc.alloc(LegacyGraphEdgeJson, res.edges.len);
-        defer alloc.free(edges);
-        for (res.edges, 0..) |edge, i| edges[i] = .{
-            .source = edge.source,
-            .target = edge.target,
-            .edge_type = edge.edge_type,
-            .weight = edge.weight,
-            .created_at = edge.created_at,
-            .updated_at = edge.updated_at,
-            .metadata = edge.metadata,
-        };
-        return jsonStringifyAlloc(alloc, .{ .edges = edges });
-    }
     const edges = try alloc.alloc(GraphEdgeJson, res.edges.len);
     defer alloc.free(edges);
     for (res.edges, 0..) |edge, i| {
@@ -2357,7 +2391,7 @@ pub fn encodeGraphEdgesResponseForWire(alloc: std.mem.Allocator, res: GraphEdges
     return try jsonStringifyAlloc(alloc, GraphEdgesResponseJson{ .edges = edges, .scanned_rows = res.scanned_rows, .partial_key = res.partial_key, .partial_edges = if (res.partial_key != null) partial else null, .resume_cursor = res.resume_cursor, .key_offsets = if (res.key_offsets.len == 0) null else res.key_offsets, .key_scanned_rows = if (res.key_offsets.len == 0) null else res.key_scanned_rows });
 }
 
-pub fn encodeGraphExpandResponseForWire(alloc: std.mem.Allocator, res: GraphExpandResponse, legacy: bool) ![]u8 {
+pub fn encodeGraphExpandResponse(alloc: std.mem.Allocator, res: GraphExpandResponse) ![]u8 {
     const expansions = try alloc.alloc(GraphExpansionJson, res.expansions.len);
     defer alloc.free(expansions);
     for (res.expansions, 0..) |expansion, i| {
@@ -2371,7 +2405,7 @@ pub fn encodeGraphExpandResponseForWire(alloc: std.mem.Allocator, res: GraphExpa
             .metric_status = expansion.graph_result.metric_status,
         };
     }
-    return try jsonStringifyAlloc(alloc, GraphExpandResponseJson{ .expansions = expansions, .scanned_rows = if (legacy) null else res.scanned_rows });
+    return try jsonStringifyAlloc(alloc, GraphExpandResponseJson{ .expansions = expansions, .scanned_rows = res.scanned_rows });
 }
 
 pub fn validateGraphMetricReadsForDistributedTransport(metrics: []const graph_query_mod.GraphMetricRead) !void {
@@ -2426,6 +2460,29 @@ test "public graph metric borrowed wire partial batch resumes expired-row scan w
         .allow_partial_keys = true,
         .ttl_now_ns = 100,
     };
+    {
+        var observed: ?usize = null;
+        var scalar = request;
+        scalar.keys = &.{};
+        scalar.physical_scan_observation = &observed;
+        scalar.execution_deadline_ns = 0;
+        try std.testing.expectError(error.Timeout, readGraphEdgesRequest(a, &index, scalar, 100));
+        try std.testing.expectEqual(@as(?usize, 0), observed);
+
+        // DB callers can already have acquired a physical cut when the
+        // request is interrupted. Neither entry point should scan a row.
+        var held = try index.beginEdgeReadContext(.out);
+        defer held.deinit();
+        observed = null;
+        try std.testing.expectError(error.Timeout, readGraphEdgesInContext(a, &held, scalar, 100));
+        try std.testing.expectEqual(@as(?usize, 0), observed);
+        const canceled = std.atomic.Value(bool).init(true);
+        scalar.execution_deadline_ns = null;
+        scalar.cancellation = CancellationToken.fromAtomic(&canceled);
+        observed = null;
+        try std.testing.expectError(error.Canceled, readGraphEdgesInContext(a, &held, scalar, 100));
+        try std.testing.expectEqual(@as(?usize, 0), observed);
+    }
     var partial = try readGraphEdgesRequest(a, &index, request, 100);
     defer partial.deinit(a);
     try std.testing.expectEqual(@as(?u32, 0), partial.partial_key);
@@ -2524,6 +2581,22 @@ test "public graph metric borrowed wire reverse-only contributions fence data cu
     try std.testing.expect(fresh.resume_cursor != null);
     try std.testing.expectEqual(partial.resume_cursor.?.read_generation, fresh.resume_cursor.?.read_generation);
     try std.testing.expect(partial.resume_cursor.?.reverse_generation != fresh.resume_cursor.?.reverse_generation);
+}
+
+test "public graph metric borrowed wire rejected direction reports zero physical scans" {
+    const a = std.testing.allocator;
+    var index = try graph_mod.GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem });
+    defer index.close();
+    var pinned = try index.beginEdgeReadContext(.out);
+    defer pinned.deinit();
+    var observed: ?usize = null;
+    try std.testing.expectError(error.InvalidQueryRequest, readGraphEdgesInContext(a, &pinned, .{
+        .index_name = @constCast("g"),
+        .key = @constCast("root"),
+        .direction = .in,
+        .physical_scan_observation = &observed,
+    }, 1));
+    try std.testing.expectEqual(@as(?usize, 0), observed);
 }
 
 test "public graph metric borrowed wire contributor selection retains pinned snapshot" {

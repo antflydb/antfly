@@ -16,6 +16,7 @@
 //! Bounded process-owned native corpora. Current authorization, source proof
 //! and publication leases belong to each query, never to this payload cache.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const corpus = @import("lake_index_native_text.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -676,7 +677,7 @@ const Entry = struct {
                 ordinal.* = .{ .identity = id, .segment_idx = i, .doc_offset = offset };
                 offset = try std.math.add(u32, offset, segment.reader.doc_count);
             }
-            std.mem.sort(corpus.statistics.IdentityOrdinal, ordinals, {}, corpus.statistics.identityLess);
+            stable_sort.sort(corpus.statistics.IdentityOrdinal, ordinals, {}, corpus.statistics.identityLess);
             self.statistics_ordinals = ordinals;
             const routing = try a.alloc(local.index.IndexSnapshot.TextCandidate, ordinals.len);
             for (routing, ordinals) |*candidate, ordinal| candidate.* = .{ .segment_idx = ordinal.segment_idx, .doc_offset = ordinal.doc_offset };

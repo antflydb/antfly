@@ -15,6 +15,8 @@
 
 //! Manifested postimages and historical tuple births from an immutable SQL cut.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const contract = local.storage_db_relational_population_contract;
 const keys = contract.frozen_key;
@@ -72,7 +74,7 @@ pub const Stream = struct {
         const row_group = for (request.frozen_births.groups.items) |*group| {
             if (std.mem.eql(u8, &group.origin.physical, &entry.physical)) break group;
         } else return &.{};
-        const schema = try std.json.parseFromSliceLeaky(struct { version: u32 = 0 }, a, schema_json, .{ .ignore_unknown_fields = true });
+        const schema = try record_reader.parseFromSliceLeaky(struct { version: u32 = 0 }, a, schema_json, .{ .ignore_unknown_fields = true });
         if (row_group.origin.schema_version != schema.version or !std.mem.eql(u8, &row_group.origin.nonce, &entry.nonce) or !std.mem.eql(u8, &row_group.origin.transaction, &entry.transaction)) return error.CatalogGenerationChanged;
         const rows = row_group.rows.items;
         const writes = try a.alloc(Write, rows.len);
@@ -88,23 +90,19 @@ pub const Stream = struct {
     fn build(a: A, prepared: @import("../../../metadata/relation_create.zig").Prepared, transaction: [16]u8, nonce: [16]u8, writes: []const Write, image: contract.Image) !Built {
         if (writes.len > 4096) return error.TransactionTooLarge;
         const sorted = try a.dupe(Write, writes);
-        std.mem.sort(Write, sorted, {}, struct {
+        stable_sort.sort(Write, sorted, {}, struct {
             fn less(_: void, lhs: Write, rhs: Write) bool {
                 return std.mem.order(u8, lhs.key, rhs.key) == .lt;
             }
         }.less);
         for (sorted) |*write| if (write.json_null_fields.len > 1) {
             const names = try a.dupe([]const u8, write.json_null_fields);
-            std.mem.sort([]const u8, names, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(names);
             write.json_null_fields = names;
         };
         const parts = try a.alloc(contract.RowManifest, prepared.child_ranges.len);
         for (prepared.child_ranges, parts) |range, *part| part.* = .{ .partition = placement.rangeDocIdentityShardId(range), .rows = 0, .content = contract.contentStart() };
-        std.mem.sort(contract.RowManifest, parts, {}, struct {
+        stable_sort.sort(contract.RowManifest, parts, {}, struct {
             fn less(_: void, lhs: contract.RowManifest, rhs: contract.RowManifest) bool {
                 return lhs.partition < rhs.partition;
             }

@@ -19,6 +19,7 @@
 //! progress can resume only under this root's key and exact job/target binding;
 //! it is not a portable publication proof or permission to adopt a generation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const claims = @import("private_claims.zig");
 const generation = @import("validation.zig");
 const jobs = @import("owner_job.zig");
@@ -121,7 +122,7 @@ fn decode(guard: *const Guard, physical_incarnation: u128, binding: jobs.Binding
     if (json_len > max_header or binary_len > generation.max_wire_bytes or @as(u64, json_len) + binary_len + overhead != bytes.len) return error.InvalidRelationalIndexValidation;
     // Authenticate before parsing or allocating a potentially large cursor.
     progress_proof.authenticate(guard.pq_key_id, bytes) catch return error.InvalidRelationalIndexValidation;
-    var parsed = try std.json.parseFromSlice(Header, alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
+    var parsed = try record_reader.parseFromSlice(Header, alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
     defer parsed.deinit();
     const canonical = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
     defer alloc.free(canonical);

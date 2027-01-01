@@ -17,6 +17,7 @@
 //! Compressed labels keep insertion proportional to key length, with at most
 //! two nodes per distinct key. Physical keys contain only fixed-size digests.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const records = @import("resolver_authority.zig");
 const A = std.mem.Allocator;
 pub fn encodedKey(a: A, raw: []const u8, reverse: bool) ![]const u8 {
@@ -39,7 +40,7 @@ pub const Index = struct {
     }
     fn node(self: Index, id: []const u8) !?Node {
         const raw = try self.backend.get(self.backend.ptr, self.a, try self.path("node", id)) orelse return null;
-        const value = try std.json.parseFromSliceLeaky(Node, self.a, raw, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSliceLeaky(Node, self.a, raw, .{ .allocate = .alloc_always });
         if (value.refs == 0) return error.InvalidCatalogRecord;
         return value;
     }
@@ -51,7 +52,7 @@ pub const Index = struct {
     }
     fn edge(self: Index, id: []const u8, byte: u8) !?Edge {
         const raw = try self.backend.get(self.backend.ptr, self.a, try self.edgePath(id, byte)) orelse return null;
-        return try std.json.parseFromSliceLeaky(Edge, self.a, raw, .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSliceLeaky(Edge, self.a, raw, .{ .allocate = .alloc_always });
     }
     fn putEdge(self: Index, parent: []const u8, value: Edge) !void {
         if (value.label.len == 0) return error.InvalidCatalogRecord;
@@ -137,7 +138,7 @@ pub const Index = struct {
             while (true) {
                 const page = try self.backend.scan(self.backend.ptr, self.a, edge_prefix, after, 128);
                 for (page.rows) |row| {
-                    const child = try std.json.parseFromSliceLeaky(Edge, self.a, row.value, .{ .allocate = .alloc_always });
+                    const child = try record_reader.parseFromSliceLeaky(Edge, self.a, row.value, .{ .allocate = .alloc_always });
                     try pending.append(self.a, child.child);
                 }
                 after = page.next;

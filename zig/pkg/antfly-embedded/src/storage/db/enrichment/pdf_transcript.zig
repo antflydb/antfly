@@ -17,6 +17,7 @@
 //! decision journal. The only public attribution is an opaque decision digest.
 //! The native repair record carries the source and publication binding.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const doc = @import("document_extraction.zig");
 const evidence = @import("pdf_evidence.zig");
 const Allocator = std.mem.Allocator;
@@ -91,7 +92,7 @@ pub const Edit = struct {
     pub fn alreadyApplied(e: Edit, a: Allocator, unit: doc.Unit) !bool {
         if (!std.mem.eql(u8, unit.method, "reviewed_transcript") or unit.page_number != e.page or !std.mem.eql(u8, unit.text, e.text) or
             !std.mem.eql(u8, unit.source_sha256 orelse return false, e.pdf_sha256)) return false;
-        const receipt = try std.json.parseFromSlice(struct { correction: struct { event: []const u8, generation: u64, text_sha256: []const u8 } }, a, unit.ocr_output_quality orelse return false, .{});
+        const receipt = try record_reader.parseFromSlice(struct { correction: struct { event: []const u8, generation: u64, text_sha256: []const u8 } }, a, unit.ocr_output_quality orelse return false, .{});
         defer receipt.deinit();
         const c = receipt.value.correction;
         return c.generation == e.generation and std.mem.eql(u8, c.event, e.event) and std.mem.eql(u8, c.text_sha256, e.text_sha256);

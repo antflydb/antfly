@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const filter_predicate = @import("predicate.zig");
 const member_identity = @import("member_identity.zig");
 const Allocator = std.mem.Allocator;
@@ -283,6 +284,9 @@ fn rewriteLocalTotal(result: *types.SearchResult, source: types.SearchResult, or
 
 fn rewriteLocalTotalAfterObservedDrop(result: *types.SearchResult, source: types.SearchResult, original_hits_len: usize, local_total: usize) void {
     if (local_total == original_hits_len) return;
+    // Dropping a selected hit may have hidden a candidate beyond this
+    // page. The original sorter did not prove the shortened window.
+    result.ordered_window_complete = false;
     rewriteLocalTotal(result, source, original_hits_len, local_total);
 }
 
@@ -536,6 +540,9 @@ pub fn reshapeChunkBackedResult(
     const previous = try scratch.alloc(u32, if (with_children) raw.hits.len else 0);
     defer scratch.free(previous);
     const native = if (group_by_unit) shaper.resolve_unit_identities else null;
+    // Native marker reads also bind direct groups to one unit revision.
+    // Legacy direct groups can be entirely unversioned.
+    const check_revisions = defer_unit or native != null;
     const buffer = try scratch.alloc(?ChunkUnitIdentity, if (native != null) @min(raw.hits.len, member_batch_size) else 0);
     defer scratch.free(buffer);
     var start: usize = 0;
@@ -572,11 +579,11 @@ pub fn reshapeChunkBackedResult(
             if (!entry.found_existing) {
                 group.* = .{ .best = index };
                 identity.key = &.{};
-                if (defer_unit) {
+                if (check_revisions) {
                     group.fingerprint = identity.fingerprint;
                     identity.fingerprint = null;
                 }
-            } else if (defer_unit and !std.mem.eql(u8, group.fingerprint.?, identity.fingerprint.?)) {
+            } else if (check_revisions and !std.mem.eql(u8, group.fingerprint orelse "", identity.fingerprint orelse "")) {
                 return error.StorageReadTemporarilyUnavailable;
             }
             if (group.doc_ordinal == null) group.doc_ordinal = hit.doc_ordinal;
@@ -622,7 +629,7 @@ pub fn reshapeChunkBackedResult(
         parent.artifact_ref = if (group_by_unit)
             try artifact_ids.decodeArtifactRefAlloc(alloc, key)
         else if (best.artifact_ref) |ref| try ref.clone(alloc) else null;
-        if (group.fingerprint) |fp| parent.stored_data = try groupedUnitRevisionEnvelopeAlloc(alloc, fp);
+        if (defer_unit) parent.stored_data = try groupedUnitRevisionEnvelopeAlloc(alloc, group.fingerprint.?);
         if (group.count != 0) parent.chunk_hits = try group.takeChildren(alloc, input.hits, previous, move_children, control);
     }
 
@@ -762,7 +769,7 @@ pub fn chunkMarkers(
     return fields;
 }
 
-fn resolveHitUnitIdentity(
+pub fn resolveHitUnitIdentity(
     alloc: Allocator,
     hit: types.SearchHit,
     stored: []const u8,
@@ -861,6 +868,16 @@ fn groupedUnitRevisionEnvelopeAlloc(alloc: Allocator, fingerprint: []const u8) !
     }, .{});
 }
 
+pub fn groupedUnitRevisionEnvelopeFingerprint(alloc: Allocator, stored: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.StorageReadTemporarilyUnavailable;
+    const value = parsed.value.object.get(hierarchy_navigation.grouped_unit_revision_envelope_field) orelse
+        return error.StorageReadTemporarilyUnavailable;
+    if (value != .string or value.string.len == 0) return error.StorageReadTemporarilyUnavailable;
+    return try alloc.dupe(u8, value.string);
+}
+
 /// Skip the text, dense vectors and provenance when only membership
 /// matters. The private key identifies the document, producer and unit.
 pub fn chunkBelongsToUnit(alloc: Allocator, unit: []const u8, payload: []const u8) !bool {
@@ -877,7 +894,7 @@ pub fn chunkBelongsToUnit(alloc: Allocator, unit: []const u8, payload: []const u
     var stack: std.heap.BufferFirstAllocator = .init(&buf, alloc);
     var arena = std.heap.ArenaAllocator.init(stack.allocator());
     defer arena.deinit();
-    const marker = std.json.parseFromSliceLeaky(struct { _parent_unit_key: UnitKey }, arena.allocator(), payload, .{
+    const marker = record_reader.parseFromSliceLeaky(struct { _parent_unit_key: UnitKey }, arena.allocator(), payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_if_needed,
     }) catch |err| switch (err) {
@@ -1421,6 +1438,14 @@ fn hydrateMemberRows(req: types.SearchRequest, alloc: Allocator, stored_alloc: A
                     else
                         try retainLoadedBody(body_alloc, stored_alloc, stored, bytes);
                     if (comptime @TypeOf(hit) == *types.ChunkHit) hit.projected_match = project != null;
+                }
+            }
+            if (full) |bytes| {
+                if (primary == null and hit.unit_metadata_json.len == 0 and
+                    (!req.include_stored or !req.include_all_fields or project != null) and
+                    internal_keys.isChunkArtifactRecordKey(key))
+                {
+                    hit.unit_metadata_json = try hierarchy_navigation.unitMetadataAlloc(alloc, bytes);
                 }
             }
             const payload = full orelse hit.stored_data;
@@ -2676,9 +2701,13 @@ fn externalizeInternalIdentity(alloc: Allocator, hit: anytype) !bool {
     return member;
 }
 
-fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
+pub fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
     if (internal_keys.isInternalUserKey(hit.id)) _ = try externalizeInternalIdentity(alloc, hit);
     for (hit.chunk_hits) |*chunk_hit| {
+        // A source-only lexical match is its own evidence. A literal
+        // document key may spell an unrelated public artifact ID. Keep
+        // its primary identity across every externalization pass.
+        if (hit.artifact_ref == null and chunk_hit.artifact_ref == null and std.mem.eql(u8, hit.id, chunk_hit.id)) continue;
         try externalizeChunkHitIdentity(alloc, chunk_hit);
     }
 }
@@ -4159,6 +4188,7 @@ test "reshapeChunkBackedResult hydrates direct chunk ancestors" {
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expectEqualStrings(chunk_key, result.hits[0].id);
     try std.testing.expect(result.hits[0].stored_data == null);
+    try std.testing.expectEqualStrings("{\"artifact_name\":\"document_units_v1\"}", result.hits[0].unit_metadata_json);
     try std.testing.expectEqualStrings("{\"title\":\"source\"}", result.hits[0].ancestor_source_data.?);
     try std.testing.expectEqualStrings("{\"unit_id\":\"page:000001\",\"text\":\"unit text\"}", result.hits[0].ancestor_unit_data.?);
 }
@@ -4906,6 +4936,22 @@ test "externalizeSearchResultArtifactIds preserves public nested identity and re
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "externalizeSearchResultArtifactIds preserves source-only evidence at a literal public artifact ID" {
+    const a = std.testing.allocator;
+    const literal = "af1:chunk:c291cmNl:cGFydHM:0";
+    var hit = types.SearchHit{ .id = try a.dupe(u8, literal) };
+    defer hit.deinit(a);
+    hit.chunk_hits = try a.alloc(types.ChunkHit, 1);
+    hit.chunk_hits[0] = .{ .id = &.{} };
+    hit.chunk_hits[0].id = try a.dupe(u8, literal);
+    for (0..2) |_| {
+        try externalizeSearchHitIdentity(a, &hit);
+        try std.testing.expect(hit.artifact_ref == null);
+        try std.testing.expect(hit.chunk_hits[0].artifact_ref == null);
+        try std.testing.expectEqualStrings(literal, hit.chunk_hits[0].id);
+    }
 }
 
 test "externalizeSearchResultArtifactIds leaves literal nested source IDs untyped" {

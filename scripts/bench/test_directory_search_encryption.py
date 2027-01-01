@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -116,3 +117,81 @@ def test_paired_comparison_rejects_identical_binaries(tmp_path):
     args.library.write_bytes(args.baseline.read_bytes())
     with pytest.raises(ValueError, match="distinct library builds"):
         bench.compare(tmp_path, args)
+
+
+@pytest.mark.parametrize(
+    ("phase", "artifact"),
+    [
+        ("seed", "baseline"),
+        ("query", "library"),
+        ("rewrap", "binary"),
+        ("recovery", "library"),
+    ],
+)
+def test_replaced_build_stops_before_another_worker(
+    tmp_path, monkeypatch, phase, artifact
+):
+    args = fixture(tmp_path)
+    calls = []
+
+    def step(mode):
+        calls.append(mode)
+        if mode == phase:
+            target = getattr(args, artifact)
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    def launch(argv, **kwargs):
+        step(argv[3])
+        return '{"first_ms": 1}'
+
+    monkeypatch.setattr(bench.subprocess, "check_output", launch)
+    monkeypatch.setattr(bench, "rewrap", lambda *_: step("rewrap"))
+    with pytest.raises(ValueError, match="benchmark binary changed"):
+        bench.compare(tmp_path, args)
+    assert calls[-1] == phase
+    assert calls.count(phase) == 1
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_paired_workers_use_pinned_build_targets(tmp_path, monkeypatch, rotate):
+    args = fixture(tmp_path)
+    pinned = {"baseline": args.baseline, "candidate": args.library}
+    if rotate:
+        pinned["cli"] = args.binary
+    else:
+        args.binary = None
+    links = {}
+    for role, path in pinned.items():
+        link = tmp_path / f"{role}-link"
+        link.symlink_to(path)
+        links[role] = link
+    args.baseline = links["baseline"]
+    args.library = links["candidate"]
+    args.binary = links.get("cli")
+    reads = []
+
+    def launch(argv, *, env, text):
+        reader = Path(env["ANTFLY_LIBRARY"])
+        if argv[3] == "seed":
+            assert reader == pinned["baseline"]
+            for link in links.values():
+                link.unlink()
+                link.symlink_to(pinned["baseline"])
+            return ""
+        reads.append(reader)
+        return '{"first_ms": 1}'
+
+    def rewrap(root, binary):
+        assert binary == pinned["cli"]
+        return 2
+
+    monkeypatch.setattr(bench.subprocess, "check_output", launch)
+    monkeypatch.setattr(bench, "rewrap", rewrap)
+    report = bench.compare(tmp_path, args)
+    assert set(reads) == {pinned["baseline"], pinned["candidate"]}
+    assert report["sha256"] == {
+        role: hashlib.sha256(path.read_bytes()).hexdigest()
+        for role, path in pinned.items()
+    }

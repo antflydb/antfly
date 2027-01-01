@@ -145,19 +145,36 @@ def create_recovery_index(session: requests.Session, api_url: str, table: str) -
     assert response.status_code == 201, (response.url, response.text)
 
 
+def _recovery_search(term: str, limit: int, minimum_revision_token: str | None) -> dict:
+    body = {
+        "full_text_index": RECOVERY_INDEX,
+        "full_text_search": {"field": "title", "match": term},
+        "limit": limit,
+        "execution": {"timeout_ms": 5000},
+    }
+    if minimum_revision_token is not None:
+        body["consistency"] = {
+            "mode": "at_least",
+            "minimum_revision_token": minimum_revision_token,
+        }
+    return body
+
+
 def assert_recovery_index(
     session: requests.Session,
     api_url: str,
     table: str,
     *,
     expected: dict[str, list[str]],
-) -> None:
+    minimum_revision_token: str | None = None,
+) -> str | None:
     index_url = f"{api_url}/tables/{table}/indexes/{RECOVERY_INDEX}"
     query_url = f"{api_url}/tables/{table}/query"
     last = None
+    revision_token = None
 
     def searchable():
-        nonlocal last
+        nonlocal last, revision_token
         try:
             detail = session.get(index_url, timeout=5)
             last = (detail.status_code, detail.text)
@@ -175,11 +192,9 @@ def assert_recovery_index(
             for term, keys in expected.items():
                 query = session.post(
                     query_url,
-                    json={
-                        "full_text_index": RECOVERY_INDEX,
-                        "full_text_search": {"field": "title", "match": term},
-                        "limit": max(10, len(keys) + 1),
-                    },
+                    json=_recovery_search(
+                        term, max(10, len(keys) + 1), minimum_revision_token
+                    ),
                     timeout=5,
                 )
                 last = (term, query.status_code, query.text, index["status"])
@@ -193,12 +208,19 @@ def assert_recovery_index(
                 hits = (result.get("hits") or {}).get("hits", [])
                 if sorted(hit["_id"] for hit in hits) != sorted(keys):
                     return False
+                revision_token = result.get("revision_token")
+                if minimum_revision_token is not None:
+                    assert result["shard_reads"] and all(
+                        shard["consistency"]["mode"] == "at_least"
+                        for shard in result["shard_reads"]
+                    ), last
             return True
         except (requests.ConnectionError, requests.Timeout) as err:
             last = str(err)
             return False
 
     assert wait_until(searchable, timeout_s=60), (index_url, last)
+    return revision_token
 
 
 def assert_generated_coverage(
@@ -303,7 +325,12 @@ def assert_generated_coverage(
 
 
 def assert_strong_document_reads_unavailable(
-    session: requests.Session, api_url: str, table: str, key: str
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    key: str,
+    *,
+    minimum_revision_token: str | None = None,
 ) -> None:
     headers = {"X-Antfly-Timeout-Ms": "5000"}
     lookup = session.get(
@@ -322,12 +349,7 @@ def assert_strong_document_reads_unavailable(
     assert scan.status_code in (503, 504), (scan.url, scan.text)
     search = session.post(
         f"{api_url}/tables/{table}/query",
-        json={
-            "full_text_index": RECOVERY_INDEX,
-            "full_text_search": {"field": "title", "match": "updated"},
-            "limit": 10,
-            "execution": {"timeout_ms": 5000},
-        },
+        json=_recovery_search("updated", 10, minimum_revision_token),
         headers=headers,
         timeout=10,
     )

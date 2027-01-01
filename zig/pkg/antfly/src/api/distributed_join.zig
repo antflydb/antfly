@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const ant_json = @import("antfly-json");
 const join_planning = @import("join_planning.zig");
 const RouteBudget = @import("table_router.zig").RouteBudget;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -94,6 +96,17 @@ test "distributed join ownership and transport failures remain retryable and fai
     try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedJoinOperationalError(error.ResourceBudgetExceeded));
     try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedJoinOperationalError(error.FinalizerAcknowledgementUnavailable));
     try std.testing.expectEqual(error.InternalFailure, normalizeDistributedJoinOperationalError(error.InternalFailure));
+    inline for (.{
+        .{ error.Forbidden, error.RowPolicyAuthenticationRequired },
+        .{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired },
+        .{ error.RowPolicyReadersActive, error.RowPolicyCatalogChanged },
+        .{ error.RowPolicyTopologyUnsupported, error.RowPolicyUnsupported },
+        .{ error.RowPolicyAuthorityUnavailable, error.RowPolicyAuthorityUnavailable },
+    }) |case| {
+        try std.testing.expect(normalizeJoinPolicyError(case[0]).? == case[1]);
+        try std.testing.expect(normalizeDistributedJoinBindingError(case[0]) == case[1]);
+    }
+    try std.testing.expect(normalizeJoinPolicyError(error.UnknownGroup) == null);
 }
 
 /// Production-neutral observation points for durable distributed-join work.
@@ -138,8 +151,6 @@ pub const JoinContext = struct {
     require_authoritative_routing: bool = true,
     fanout_io: ?@import("antfly_runtime_abi").io_abi.Borrow = null,
 
-    response_label: ?[]const u8 = null,
-
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Absolute deadline in monotonicNowNs(), not the native query clock.
@@ -147,19 +158,20 @@ pub const JoinContext = struct {
     cancellation: ?CancellationToken = null,
     lifecycle_hook: ?LifecycleHook = null,
 
+    pub const ReadPolicy = struct {
+        proof: []const u8 = "",
+        database: []const u8 = "",
+    };
+
     pub const QueryExecution = struct {
+        // Request-owned authority, never serialized with a shuffle job.
+        right_policy: ?*const fn (*anyopaque, []const u8, ?u64, u32) anyerror!ReadPolicy = null,
         ptr: *anyopaque,
         plain: @FieldType(VTable, "execute_plain_query"),
         dispatch: @FieldType(VTable, "execute_query_dispatch"),
         build: @FieldType(VTable, "build_owned_search_request"),
         authorize_workers: bool,
     };
-
-    pub fn withResponseLabel(self: @This(), label: ?[]const u8) @This() {
-        var out = self;
-        out.response_label = label;
-        return out;
-    }
 
     pub const VTable = struct {
         acquire_planning: *const fn (*anyopaque, std.mem.Allocator, RouteBudget) anyerror!?*join_planning.Generation,
@@ -249,6 +261,14 @@ pub const JoinContext = struct {
         errdefer if (response) |*value| value.deinit(alloc);
         try self.ensureExecutionDeadline();
         return response;
+    }
+
+    // Worker JSON borrows the reply. Clone once into the caller's accumulator
+    // so a failed clone or a late reply uses its normal cleanup path.
+    fn appendWorkerHits(self: JoinContext, alloc: std.mem.Allocator, out: *std.json.Array, hits: []const std.json.Value) !void {
+        try self.ensureExecutionDeadline();
+        try appendClonedJsonHitsToArray(alloc, out, hits);
+        try self.ensureExecutionDeadline();
     }
 
     /// One retained observation per synchronous join, including all planning,
@@ -540,7 +560,7 @@ fn supportedBoundJoinFromWire(alloc: std.mem.Allocator, wire: BoundJoinClause) !
     if (wire.nested_join.valueOrNull()) |value| {
         const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(BoundJoinClause, alloc, encoded, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(BoundJoinClause, alloc, encoded, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const nested = try alloc.create(SupportedJoinRequest);
         errdefer alloc.destroy(nested);
@@ -551,7 +571,7 @@ fn supportedBoundJoinFromWire(alloc: std.mem.Allocator, wire: BoundJoinClause) !
 }
 
 pub fn parseBoundJoinRequestWithSecrets(alloc: std.mem.Allocator, body: []const u8, secrets: ?*@import("antfly_local_sources").common_secrets.FileStore) !?ParsedSupportedJoinRequest {
-    const parsed = try std.json.parseFromSlice(struct { join: ?BoundJoinClause = null }, alloc, body, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(struct { join: ?BoundJoinClause = null }, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const wire = parsed.value.join orelse return null;
     var bound = try supportedBoundJoinFromWire(alloc, wire);
@@ -614,7 +634,7 @@ pub fn combineFilterQueryWithRowFilterJson(
     existing_filter_query: anytype,
     row_filter_json: []const u8,
 ) !std.json.Value {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, row_filter_json, .{}) catch return error.InvalidQueryRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, row_filter_json, .{}) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     const Optional = @TypeOf(existing_filter_query);
     const Child = @typeInfo(Optional).optional.child;
@@ -623,7 +643,7 @@ pub fn combineFilterQueryWithRowFilterJson(
     }
     if (existing_filter_query) |raw| {
         if (comptime @hasField(Child, "bytes")) {
-            const existing = std.json.parseFromSlice(std.json.Value, alloc, raw.bytes, .{}) catch return error.InvalidQueryRequest;
+            const existing = ant_json.parseFromSlice(ant_json.Value, alloc, raw.bytes, .{}) catch return error.InvalidQueryRequest;
             defer existing.deinit();
             return try combineFilterQueryValues(alloc, existing.value, parsed.value);
         }
@@ -823,7 +843,20 @@ pub const LoadedRightJoinQuery = struct {
     }
 };
 
+/// Pinned requests carry no legacy routing key. A worker which does not
+/// recognize this payload must reject the missing join.right_table before
+/// it can issue an independent read.
+const StatementPartition = struct {
+    table: []const u8,
+    right: []const std.json.Value,
+    left_fields: []const std.json.Value,
+    const max_bytes = 8 * 1024 * 1024;
+    const max_rows = 65_536;
+    const max_partitions = 16;
+};
+
 pub const JoinPartitionRequest = struct {
+    statement: ?StatementPartition = null,
     job_id: ?u64 = null,
     join: SupportedJoinRequest,
     left_hits: []const std.json.Value,
@@ -891,6 +924,7 @@ pub const JoinFinalizeRequest = struct {
 };
 
 pub const EncodedJoinPartitionRequest = struct {
+    statement: ?StatementPartition = null,
     job_id: ?u64 = null,
     join: BoundJoinClause,
     left_hits: []const std.json.Value,
@@ -1055,7 +1089,6 @@ pub const JoinJobStore = struct {
         self.ctx.?.routing_session = null;
         self.ctx.?.execution_deadline_ns = null;
         self.ctx.?.cancellation = null;
-        self.ctx.?.response_label = null;
     }
 
     pub fn hasDurableStore(self: *const JoinJobStore) bool {
@@ -1610,7 +1643,7 @@ pub const JoinJobStore = struct {
         body: []const u8,
     ) !JoinPartitionExecutionResult {
         _ = self;
-        var parsed = try std.json.parseFromSlice(EncodedJoinPartitionResponse, alloc, body, .{
+        var parsed = try record_reader.parseFromSlice(EncodedJoinPartitionResponse, alloc, body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
@@ -1735,7 +1768,7 @@ pub const JoinJobStore = struct {
 pub fn executeSupportedJoinedPublicTableQueryRequest(
     unbound_ctx: JoinContext,
     job_store: *JoinJobStore,
-    alloc: std.mem.Allocator,
+    backing: std.mem.Allocator,
     unbound_source: table_reads.TableReadSource,
     table_name: []const u8,
     body: []const u8,
@@ -1743,9 +1776,52 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     join: SupportedJoinRequest,
     foreign_sources: foreign_mod.PostgresSourceMap,
 ) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled, Forbidden, CatalogGenerationChanged })![]u8 {
+    // Retry only a rejected, unexecuted native admission. Each attempt
+    // destroys its planning scope, routing lease and both sets of readers.
+    // A nested request or a peer fence remains bound to its parent.
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        try unbound_ctx.ensureExecutionDeadline();
+        const response = executeJoinedAttempt(unbound_ctx, job_store, backing, unbound_source, table_name, body, row_filter_json, join, foreign_sources) catch |err| switch (err) {
+            error.JoinAdmissionDisplaced => {
+                if (attempt >= 3 or unbound_ctx.routing_session != null or unbound_source.route_fence != null)
+                    return error.DistributedQueryUnavailable;
+                continue;
+            },
+            else => |other| return other,
+        };
+        // Destroying the binding releases remote snapshots after the last
+        // renewal. Recheck both original scopes after those calls complete.
+        errdefer backing.free(response);
+        if (unbound_source.route_fence) |fence| {
+            const admission = RouteBudget{
+                .clock = .{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io },
+                .cancellation = fence.admission_cancellation,
+            };
+            try admission.check();
+        }
+        try unbound_ctx.ensureExecutionDeadline();
+        return response;
+    }
+}
+
+fn executeJoinedAttempt(
+    unbound_ctx: JoinContext,
+    job_store: *JoinJobStore,
+    backing: std.mem.Allocator,
+    unbound_source: table_reads.TableReadSource,
+    table_name: []const u8,
+    body: []const u8,
+    row_filter_json: ?[]const u8,
+    join: SupportedJoinRequest,
+    foreign_sources: foreign_mod.PostgresSourceMap,
+) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled, Forbidden, CatalogGenerationChanged, JoinAdmissionDisplaced })![]u8 {
     var scope: JoinContext.PlanningScope = .{};
     defer scope.deinit();
-    var binding = JoinReadBinding.init(unbound_ctx, alloc, unbound_source) catch |err| return normalizeDistributedJoinBindingError(err);
+    var binding = JoinReadBinding.init(unbound_ctx, backing, unbound_source) catch |err| {
+        std.log.warn("join routing admission failed err={s}", .{@errorName(err)});
+        return normalizeDistributedJoinBindingError(err);
+    };
     defer binding.deinit();
     var ctx = binding.ctx;
     const source = binding.source;
@@ -1758,25 +1834,65 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     job_store.setContext(ctx);
     try ctx.ensureExecutionDeadline();
     const uses_foreign = joinUsesForeignSource(join, foreign_sources);
-    var contract_request = metadata_server_openapi.server.parseQueryTableBody(alloc, body) catch return error.InvalidQueryRequest;
+    // Reserve both inputs before any owner acquires a reader. The binding
+    // owns the right snapshot through final validation, even on failure.
+    const native = if (!uses_foreign) binding.view else null;
+    // Nothing retaining this stack allocator may outlive the statement.
+    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = backing, .limit = 64 * 1024 * 1024 };
+    var filter_arena = std.heap.ArenaAllocator.init(memory.allocator());
+    defer filter_arena.deinit();
+    var filters: std.ArrayList(StatementFilter) = .empty;
+    var targets: std.ArrayList(table_reads.RelationalSnapshotTarget) = .empty;
+    defer targets.deinit(backing);
+    defer if (native) |view| {
+        view.join_targets = &.{};
+    };
+    if (native) |view| {
+        var node: ?*const SupportedJoinRequest = &join;
+        var depth: usize = 0;
+        while (node) |current| : (node = current.nested_join) {
+            try ctx.ensureExecutionDeadline();
+            if (depth == 256) return error.InvalidQueryRequest;
+            depth += 1;
+            const a = filter_arena.allocator();
+            const filter = StatementFilter.prepare(a, current.right_filters) catch |err| {
+                if (err != error.OutOfMemory) return error.InvalidQueryRequest;
+                if (memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+                return error.OutOfMemory;
+            };
+            filters.append(a, filter) catch {
+                if (memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+                return error.OutOfMemory;
+            };
+            for (targets.items) |*target| {
+                if (!std.mem.eql(u8, target.table, current.right_table)) continue;
+                target.text_index = target.text_index or filter.text.len != 0;
+                break;
+            } else try targets.append(backing, .{ .table = current.right_table, .schema_version = 0, .text_index = filter.text.len != 0 });
+        }
+        view.join_targets = targets.items;
+    }
+    var contract_request = metadata_server_openapi.server.parseQueryTableBody(backing, body) catch return error.InvalidQueryRequest;
     defer contract_request.deinit();
     try ctx.ensureExecutionDeadline();
     const requested_left_field_strings = contract_request.value.fields orelse &.{};
-    const requested_left_fields = alloc.alloc(std.json.Value, requested_left_field_strings.len) catch return error.InternalFailure;
-    defer alloc.free(requested_left_fields);
+    const requested_left_fields = backing.alloc(std.json.Value, requested_left_field_strings.len) catch return error.InternalFailure;
+    defer backing.free(requested_left_fields);
     for (requested_left_field_strings, 0..) |field, i| {
         requested_left_fields[i] = .{ .string = field };
     }
     if (contract_request.value.count == true) return error.InvalidQueryRequest;
-    const rewrite = rewriteJoinedBaseQueryBodyAlloc(alloc, body, join.left_field) catch {
+    const rewrite = rewriteJoinedBaseQueryBodyAlloc(backing, body, join.left_field) catch {
         return error.InternalFailure;
     };
     const appended_left_field = rewrite.appended_left_field;
     const primary_body = rewrite.body;
-    defer alloc.free(primary_body);
+    defer backing.free(primary_body);
     try ctx.ensureExecutionDeadline();
 
-    var primary_result = ctx.executePlainQuery(alloc, source, table_name, primary_body, row_filter_json) catch |err| switch (err) {
+    var primary_source = source;
+    primary_source.joined_statement = native != null;
+    var primary_result = ctx.executePlainQuery(backing, primary_source, table_name, primary_body, row_filter_json) catch |err| switch (err) {
         error.InvalidQueryRequest => return error.InvalidQueryRequest,
         error.TableNotFound => return error.NotFound,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
@@ -1785,34 +1901,46 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         error.Timeout => return error.Timeout,
         error.Cancelled => return error.Cancelled,
         else => {
+            if (normalizeJoinPolicyError(err)) |policy| return policy;
             const normalized = normalizeDistributedJoinOperationalError(err);
+            if (native) |view| {
+                if (normalized == error.DistributedQueryUnavailable and view.admission_topology_changed and view.joined_snapshot == null)
+                    return error.JoinAdmissionDisplaced;
+            }
+            if (native != null) std.log.warn("join statement primary failed err={s}", .{@errorName(err)});
             if (normalized == error.DistributedQueryUnavailable)
                 return error.DistributedQueryUnavailable;
             std.log.err("distributed join primary query failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
             return error.InternalFailure;
         },
     };
-    defer primary_result.deinit(alloc);
+    defer primary_result.deinit(backing);
     try ctx.ensureExecutionDeadline();
 
-    var owned_response = json_helpers.parseOwnedJsonValueAlloc(alloc, primary_result.json) catch return error.InternalFailure;
+    // Charge the scan, repeated projections and final encoding together.
+    const alloc = if (native != null) memory.allocator() else backing;
+    var owned_response = json_helpers.parseOwnedJsonValueAlloc(alloc, primary_result.json) catch |err| {
+        if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+        return error.InternalFailure;
+    };
     defer deinitJsonValue(alloc, &owned_response);
-    if (ctx.response_label) |label| {
-        if (owned_response.object.getPtr("responses")) |responses| for (responses.array.items) |*response| {
-            if (response.object.getPtr("table")) |name| {
-                deinitJsonValue(alloc, name);
-                name.* = .{ .string = try alloc.dupe(u8, label) };
-            }
-        };
-    }
     const hits_ptr = queryHitsArrayPtr(&owned_response) catch return error.InternalFailure;
-    if (hits_ptr.items.len == 0) {
-        const empty_response = std.json.Stringify.valueAlloc(alloc, owned_response, .{}) catch return error.InternalFailure;
-        errdefer alloc.free(empty_response);
+    if (hits_ptr.items.len == 0 and (native == null or join.join_type != .right)) {
+        if (native) |view| {
+            const snapshot = view.joined_snapshot orelse return error.DistributedQueryUnavailable;
+            snapshot.renew(ctx.nativeExecutionDeadline()) catch |err| {
+                std.log.warn("join statement validation failed err={s}", .{@errorName(err)});
+                return normalizeDistributedJoinBindingError(err);
+            };
+        }
+        const empty_response = try encodeJoinedResponse(backing, if (native != null) &memory else null, owned_response);
+        errdefer backing.free(empty_response);
         try ctx.ensureExecutionDeadline();
         return empty_response;
     }
-    const plan = planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
+    // Plan a captured statement after reading both sides. No stats lookup
+    // or lookup worker may reopen a table after snapshot capture.
+    var plan = if (native != null) PlannedJoinExecution{} else planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
         error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
         error.Forbidden => return error.Forbidden,
@@ -1825,7 +1953,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         },
     };
 
-    if (!uses_foreign and plan.strategy == .shuffle and join.nested_join == null) {
+    if (native == null and !uses_foreign and plan.strategy == .shuffle and join.nested_join == null) {
         if (executeSupportedDistributedJoinFinalized(ctx, job_store, alloc, source, join, hits_ptr.items, requested_left_fields, appended_left_field, plan) catch |err| switch (err) {
             error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
             error.TableNotFound => return error.NotFound,
@@ -1835,6 +1963,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             error.Timeout => return error.Timeout,
             error.Cancelled => return error.Cancelled,
             else => {
+                if (normalizeJoinPolicyError(err)) |policy| return policy;
                 const normalized = normalizeDistributedJoinOperationalError(err);
                 if (normalized == error.DistributedQueryUnavailable)
                     return error.DistributedQueryUnavailable;
@@ -1855,46 +1984,527 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         }
     }
 
-    var right_result = executeSupportedRightJoinQuery(ctx, job_store, alloc, source, join, hits_ptr.items, plan, foreign_sources) catch |err| switch (err) {
-        error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
-        error.TableNotFound => return error.NotFound,
-        error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
-        error.Forbidden => return error.Forbidden,
-        error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
-        error.Timeout => return error.Timeout,
-        error.Cancelled => return error.Cancelled,
-        else => {
-            const normalized = normalizeDistributedJoinOperationalError(err);
-            if (normalized == error.DistributedQueryUnavailable) return error.DistributedQueryUnavailable;
-            std.log.err("distributed join right query failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
-            return error.InternalFailure;
-        },
-    };
+    var arena = std.heap.ArenaAllocator.init(memory.allocator());
+    defer arena.deinit();
+    var right_result = if (native) |view|
+        readJoinedSnapshot(ctx, memory.allocator(), arena.allocator(), view, join, hits_ptr.items, filters.items) catch |err| {
+            std.log.warn("join statement scan failed captured={} err={s}", .{ view.joined_snapshot != null, @errorName(err) });
+            if (err == error.InvalidQueryRequest or err == error.UnsupportedQueryRequest) return error.InvalidQueryRequest;
+            if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+            return normalizeDistributedJoinBindingError(err);
+        }
+    else
+        executeSupportedRightJoinQuery(ctx, job_store, alloc, source, join, hits_ptr.items, plan, foreign_sources) catch |err| switch (err) {
+            error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
+            error.TableNotFound => return error.NotFound,
+            error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+            error.Forbidden => return error.Forbidden,
+            error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
+            error.Timeout => return error.Timeout,
+            error.Cancelled => return error.Cancelled,
+            else => {
+                if (normalizeJoinPolicyError(err)) |policy| return policy;
+                const normalized = normalizeDistributedJoinOperationalError(err);
+                if (normalized == error.DistributedQueryUnavailable) return error.DistributedQueryUnavailable;
+                std.log.err("distributed join right query failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
+                return error.InternalFailure;
+            },
+        };
     defer right_result.deinit(alloc);
-    const stats = applyJoinedRightHitsToResponseWithContext(
-        ctx,
-        alloc,
-        &owned_response,
-        hits_ptr.items,
-        join,
-        right_result.hits,
-        requested_left_fields,
-        appended_left_field,
-    ) catch |err| switch (err) {
-        error.InvalidQueryRequest => return error.InvalidQueryRequest,
-        error.Cancelled => return error.Cancelled,
-        error.Timeout => return error.Timeout,
-        else => {
-            std.log.err("distributed join response merge failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
-            return error.InternalFailure;
-        },
-    };
-    try maybeAttachJoinProfile(alloc, &owned_response, stats, plan, right_result.strategy_used, right_result.distributed_execution, right_result.groups_queried);
+    if (native != null) plan = planStatementJoin(join, hits_ptr.items.len, right_result.hits.len, right_result.strategy_used == .index_lookup);
+    if (native != null and plan.strategy == .shuffle) {
+        applyStatementShuffle(ctx, job_store, alloc, memory.allocator(), source, &owned_response, join, hits_ptr.items, right_result.hits, requested_left_fields, appended_left_field, plan) catch |err| {
+            if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+            return normalizeDistributedJoinBindingError(err);
+        };
+    } else {
+        const stats = applyJoinedRightHitsToResponseWithContext(
+            ctx,
+            alloc,
+            &owned_response,
+            hits_ptr.items,
+            join,
+            right_result.hits,
+            requested_left_fields,
+            appended_left_field,
+        ) catch |err| switch (err) {
+            error.InvalidQueryRequest => return error.InvalidQueryRequest,
+            error.Cancelled => return error.Cancelled,
+            error.Timeout => return error.Timeout,
+            else => {
+                if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+                std.log.err("distributed join response merge failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
+                return error.InternalFailure;
+            },
+        };
+        try maybeAttachJoinProfile(alloc, &owned_response, stats, plan, right_result.strategy_used, right_result.distributed_execution, right_result.groups_queried);
+    }
     try ctx.ensureExecutionDeadline();
-    const response_json = stringifyJsonValueAlloc(alloc, owned_response) catch return error.InternalFailure;
-    errdefer alloc.free(response_json);
+    const response_json = try encodeJoinedResponse(backing, if (native != null) &memory else null, owned_response);
+    errdefer backing.free(response_json);
     try ctx.ensureExecutionDeadline();
+    if (native) |view| {
+        const snapshot = view.joined_snapshot orelse return error.DistributedQueryUnavailable;
+        snapshot.renew(ctx.nativeExecutionDeadline()) catch |err| {
+            std.log.warn("join statement validation failed err={s}", .{@errorName(err)});
+            return normalizeDistributedJoinBindingError(err);
+        };
+        try ctx.ensureExecutionDeadline();
+    }
     return response_json;
+}
+
+fn encodeJoinedResponse(backing: std.mem.Allocator, memory: ?*@import("antfly_local_sources").sql_memory_budget, response: std.json.Value) error{ CapacityUnavailable, OutOfMemory, InternalFailure }![]u8 {
+    const budget = memory orelse return stringifyJsonValueAlloc(backing, response) catch return error.InternalFailure;
+    const bytes = stringifyJsonValueAlloc(budget.allocator(), response) catch |err| {
+        if (err == error.OutOfMemory and budget.allocationFailureIsLocal()) return error.CapacityUnavailable;
+        return error.InternalFailure;
+    };
+    defer budget.allocator().free(bytes);
+    return backing.dupe(u8, bytes);
+}
+
+test "distributed join pinned shuffle charges response encoding to the statement budget" {
+    const a = std.testing.allocator;
+    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = a, .limit = 16 };
+    try std.testing.expectError(error.CapacityUnavailable, encodeJoinedResponse(a, &memory, .{ .string = "more than sixteen bytes" }));
+    try std.testing.expectEqual(0, memory.live);
+    memory.limit = 4096;
+    const bytes = try encodeJoinedResponse(a, &memory, .{ .string = "ok" });
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("\"ok\"", bytes);
+    try std.testing.expectEqual(0, memory.live);
+}
+
+/// The native document view preserves numeric lexemes. Match the ordinary
+/// left JSON decoder after policy evaluation without changing borrowed pages.
+fn normalizeJoinedNumbers(value: *std.json.Value, depth: usize) !void {
+    if (depth > 128) return error.InvalidQueryRequest;
+    switch (value.*) {
+        .number_string => |raw| value.* = std.json.Value.parseFromNumberSlice(raw),
+        .array => |array| for (array.items) |*child| try normalizeJoinedNumbers(child, depth + 1),
+        .object => |*object| for (object.values()) |*child| try normalizeJoinedNumbers(child, depth + 1),
+        else => {},
+    }
+}
+
+test "distributed join retained document keys compare like left response JSON" {
+    const a = std.testing.allocator;
+    const body = "[42,12.25,18446744073709551616,{\"id\":-2}]";
+    var retained = try std.json.parseFromSlice(std.json.Value, a, body, .{ .parse_numbers = false });
+    defer retained.deinit();
+    const left = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer left.deinit();
+    try normalizeJoinedNumbers(&retained.value, 0);
+    try std.testing.expect(jsonValuesEqual(left.value, retained.value));
+}
+
+/// Keep analyzer-dependent membership on the pinned text index. Separate
+/// only conjunctions. In particular a stored row grant conjoined with a
+/// user search must still be enforced on the primary and at the coordinator.
+const StatementFilter = struct {
+    stored: []const u8 = "",
+    text: []const u8 = "",
+
+    fn prepare(a: std.mem.Allocator, filters: ?SupportedJoinFilters) !StatementFilter {
+        const query = (filters orelse return .{}).filter_query orelse return .{};
+        const json = try query_contract.normalizePublicStoredFilterQueryAlloc(a, query);
+        if (json.len == 0) return error.InvalidQueryRequest;
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false });
+        var stored = std.json.Array.init(a);
+        var text = std.json.Array.init(a);
+        try separate(root, &stored, &text, 0);
+        if (text.items.len == 0) return .{ .stored = json };
+        const analyzed = if (stored.items.len == 0) json else try encode(a, text.items);
+        if (analyzed.len > 64 * 1024) return error.InvalidQueryRequest;
+        return .{ .stored = try encode(a, stored.items), .text = analyzed };
+    }
+
+    fn separate(node: std.json.Value, stored: *std.json.Array, text: *std.json.Array, depth: u8) anyerror!void {
+        if (node != .object or depth >= 64) return error.InvalidQueryRequest;
+        // Normalization can rewrite a public conjunction as bool.must.
+        // Only mandatory, positive clauses can be evaluated independently.
+        if (node.object.count() == 1) {
+            if (node.object.get("conjuncts")) |items| {
+                return separateAll(items, stored, text, depth);
+            }
+            if (node.object.get("bool")) |clauses| {
+                if (clauses != .object or clauses.object.count() == 0) return error.InvalidQueryRequest;
+                const must = clauses.object.get("must");
+                const filter = clauses.object.get("filter");
+                const required = @as(usize, @intFromBool(must != null)) + @intFromBool(filter != null);
+                if (required == clauses.object.count()) {
+                    if (must) |items| try separateAll(items, stored, text, depth);
+                    if (filter) |items| try separateAll(items, stored, text, depth);
+                    return;
+                }
+            }
+        }
+        if (try @import("antfly_local_sources").storage_db_query_search_exec.patternFilterContainsMatch(node, depth))
+            try text.append(node)
+        else
+            try stored.append(node);
+    }
+
+    fn separateAll(items: std.json.Value, stored: *std.json.Array, text: *std.json.Array, depth: u8) !void {
+        if (items != .array or items.array.items.len == 0) return error.InvalidQueryRequest;
+        for (items.array.items) |item| try separate(item, stored, text, depth + 1);
+    }
+
+    fn encode(a: std.mem.Allocator, nodes: []const std.json.Value) ![]const u8 {
+        if (nodes.len == 0) return "";
+        if (nodes.len == 1) return std.json.Stringify.valueAlloc(a, nodes[0], .{});
+        return std.json.Stringify.valueAlloc(a, .{ .conjuncts = nodes }, .{});
+    }
+};
+
+/// Read the primary document projection on the statement's retained owners.
+/// The input pages are short-lived. Hits borrow only the bounded merge arena,
+/// never the current page or a mutable owner response.
+fn readJoinedSnapshot(
+    ctx: JoinContext,
+    scratch: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    view: *table_reads.JoinReadView,
+    join: SupportedJoinRequest,
+    left: []const std.json.Value,
+    prepared: []const StatementFilter,
+) anyerror!RightJoinQueryResult {
+    try ctx.ensureExecutionDeadline();
+    const snapshot = view.joined_snapshot orelse return error.SqlStatementSnapshotRequired;
+    const target = for (view.join_targets) |item| {
+        if (std.mem.eql(u8, item.table, join.right_table)) break item;
+    } else return error.SqlStatementSnapshotRequired;
+    const version = target.schema_version;
+    const deadline = ctx.nativeExecutionDeadline();
+    const filters = join.right_filters orelse SupportedJoinFilters{};
+    const prefix: []const u8 = filters.filter_prefix orelse "";
+    const limit = filters.limit orelse std.math.maxInt(usize);
+    if (prepared.len == 0) return error.InvalidQueryRequest;
+    const filter_json = prepared[0].stored;
+    const text = prepared[0].text;
+    if (text.len > 0 and !target.text_index) return error.SqlStatementSnapshotRequired;
+    const Pattern = @import("antfly_local_sources").search_pattern_filter.PreparedPatternFilter;
+    var predicate = if (filter_json.len != 0) Pattern.init(scratch, filter_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidQueryRequest,
+    } else null;
+    defer if (predicate) |*filter| filter.deinit();
+    var policy: JoinContext.ReadPolicy = .{};
+    if (ctx.query_execution) |execution| {
+        if (execution.right_policy) |authorize| {
+            policy = try authorize(execution.ptr, join.right_table, target.table_id, version);
+        }
+    }
+    var candidates = try EqualityJoinIndex.init(scratch, left, join.left_field, deadline, ctx.cancellation);
+    defer candidates.deinit(scratch);
+    // Several left rows can refer to one document. Use the same exact
+    // half-open key range as a SQL point read, on the captured snapshot.
+    const point = statementLookupKey(join, &candidates);
+    const cursor = try snapshot.open(scratch, .{
+        .table = join.right_table,
+        .table_id = target.table_id,
+        .from = point orelse "",
+        .to = if (point) |key| try std.mem.concat(arena, u8, &.{ key, &.{0} }) else "",
+        .opts = .{
+            .inclusive_from = point != null,
+            .exclusive_to = point != null,
+            .execution_deadline_ns = deadline,
+            .cancellation = ctx.cancellation,
+            .row_policy_principal_proof = policy.proof,
+            .row_policy_database = policy.database,
+            .include_documents = true,
+            .filter_query_json = filter_json,
+            .relational_query = .{
+                .fields = &.{"_doc"},
+                .schema_version = version,
+                .text_filter = if (text.len != 0) .{ .query = text, .format = .statement_pattern } else null,
+            },
+        },
+    });
+    defer cursor.deinit();
+    var hits = std.json.Array.init(arena);
+    var poller: JoinDeadlinePoller = .{ .deadline_ns = deadline, .cancellation = ctx.cancellation };
+    var pages: usize = 0;
+    while (hits.items.len < limit) {
+        try ctx.ensureExecutionDeadline();
+        if (pages == 4096) return error.ResourceBudgetExceeded;
+        pages += 1;
+        var page = try cursor.next(scratch, unmatched_right_join_group_chunk_limit);
+        defer page.deinit();
+        for (page.rows) |row| {
+            try poller.poll();
+            if (row.schema_version != version or row.stale_frozen_birth) return error.SqlStatementSnapshotRequired;
+            if (!std.mem.startsWith(u8, row.id, prefix)) continue;
+            const root = try (try row.cell("_doc")).demand();
+            if (root.sql_null or root.value != .object) return error.InvalidSqlBackendResponse;
+            if (predicate) |*filter| {
+                if (!try filter.compiled.matchesPreservedNumbers(scratch, row.id, root.value)) continue;
+            }
+            if (join.join_type != .right) {
+                var key: std.json.Value = if (std.mem.eql(u8, join.right_field, "_id"))
+                    .{ .string = row.id }
+                else
+                    extractJsonPathValue(root.value, join.right_field) orelse continue;
+                var temporary = std.heap.ArenaAllocator.init(scratch);
+                defer temporary.deinit();
+                if (key == .array or key == .object) key = try cloneJsonValue(temporary.allocator(), key);
+                try normalizeJoinedNumbers(&key, 0);
+                if (join.operator == .eq and EqualityJoinIndex.supports(key)) {
+                    if (candidates.lookupIndex(key) == null) continue;
+                } else {
+                    // Nonmatching candidates cannot consume the right limit.
+                    for (left) |hit| {
+                        try poller.poll();
+                        const value = extractJoinValueFromHit(hit, join.left_field) orelse continue;
+                        if (jsonValuesCompare(value, key, join.operator)) break;
+                    } else continue;
+                }
+            }
+            if (hits.items.len == 65_536) return error.ResourceBudgetExceeded;
+            var obj = std.json.ObjectMap.empty;
+            try obj.put(arena, "_id", .{ .string = try arena.dupe(u8, row.id) });
+            try obj.put(arena, "_score", .{ .float = 0 });
+            var source = try cloneJsonValue(arena, root.value);
+            try normalizeJoinedNumbers(&source, 0);
+            try obj.put(arena, "_source", source);
+            try hits.append(.{ .object = obj });
+            if (hits.items.len == limit) break;
+        }
+        if (page.after == null) break;
+    }
+    try ctx.ensureExecutionDeadline();
+    if (join.nested_join) |nested| {
+        if (hits.items.len != 0 or nested.join_type == .right) {
+            const next = try readJoinedSnapshot(ctx, scratch, arena, view, nested.*, hits.items, prepared[1..]);
+            // Nested edges use the ordinary join algebra too. Enriching rows
+            // in place would silently turn a filtered inner edge into a left
+            // join and drop unmatched rows of a right edge. The entire shell
+            // belongs to the same bounded statement arena.
+            const merged = try mergeJoinedRightHitsAllocWithContext(ctx, arena, hits.items, nested.*, next.hits, join.right_fields, false);
+            return .{ .hits = merged.hits, .strategy_used = .broadcast, .distributed_execution = true, .groups_queried = cursor.groups_queried };
+        }
+    }
+    return .{ .hits = hits.items, .strategy_used = if (point != null) .index_lookup else .broadcast, .distributed_execution = true, .groups_queried = cursor.groups_queried };
+}
+
+fn statementLookupKey(join: SupportedJoinRequest, candidates: *const EqualityJoinIndex) ?[]const u8 {
+    if (join.operator != .eq or !join_model.joinSupportsIndexLookup(join) or
+        !std.mem.eql(u8, join.strategy_hint orelse "", "index_lookup") or candidates.strings.count() != 1) return null;
+    var keys = candidates.strings.keyIterator();
+    const key = keys.next().?.*;
+    return if (key.len == 0) null else key;
+}
+
+fn statementPartitionRows(
+    ctx: JoinContext,
+    a: std.mem.Allocator,
+    rows: []const std.json.Value,
+    field: []const u8,
+    index: usize,
+    count: usize,
+) ![]const std.json.Value {
+    var part = std.json.Array.init(a);
+    for (rows, 0..) |hit, i| {
+        if (i % 64 == 0) try ctx.ensureExecutionDeadline();
+        // Keep unmatched outer rows once, including those without a key.
+        const bucket = if (extractJoinValueFromHit(hit, field)) |key|
+            if (key == .float and key.float == 0) partitionForJoinValue(.{ .float = 0 }, count) else partitionForJoinValue(key, count)
+        else
+            0;
+        if (bucket == index) try part.append(hit);
+    }
+    return part.items;
+}
+
+fn encodeStatementPartition(
+    a: std.mem.Allocator,
+    join: SupportedJoinRequest,
+    left: []const std.json.Value,
+    right: []const std.json.Value,
+    fields: []const std.json.Value,
+    appended: bool,
+    index: usize,
+    count: usize,
+    timeout: ?u64,
+) ![]u8 {
+    if (left.len > StatementPartition.max_rows or right.len > StatementPartition.max_rows) return error.ResourceBudgetExceeded;
+    const bytes = try std.json.Stringify.valueAlloc(a, .{
+        .statement = StatementPartition{ .table = join.right_table, .right = right, .left_fields = fields },
+        .join = .{
+            .right_label = join.right_label,
+            .join_type = @tagName(join.join_type),
+            .on = .{ .left_field = join.left_field, .right_field = join.right_field, .operator = "eq" },
+            .right_fields = join.right_fields,
+        },
+        .left_hits = left,
+        .appended_left_field = appended,
+        .partition_index = index,
+        .partition_count = count,
+        .remaining_timeout_ms = timeout,
+    }, .{});
+    errdefer a.free(bytes);
+    if (bytes.len > StatementPartition.max_bytes) return error.ResourceBudgetExceeded;
+    return bytes;
+}
+
+// The pinned reader has already enforced the predicates and row policy.
+// Use the actual inputs to the merge, including a filtered or empty RHS.
+fn planStatementJoin(join: SupportedJoinRequest, left_rows: usize, right_rows: usize, point: bool) PlannedJoinExecution {
+    const left: JoinTableStats = .{ .row_count = left_rows, .row_count_known = true };
+    const right: JoinTableStats = .{ .row_count = right_rows, .row_count_known = true };
+    var plan: PlannedJoinExecution = .{ .used_stats = true };
+    if (join_model.resolveJoinStrategyHint(RightJoinQueryResult.StrategyUsed, join, point)) |hint| {
+        plan.strategy = hint.strategy;
+        if (hint.shuffle_requested and join.operator == .eq) {
+            plan.strategy = .shuffle;
+            plan.shuffle_candidate = true;
+        } else {
+            plan.forced_broadcast_fallback = hint.forced_broadcast_fallback;
+        }
+    } else if (join.operator == .eq) {
+        chooseJoinExecutionStrategyWithStats(&plan, join, false, left_rows, 0, left, right);
+    }
+    estimateJoinPlanCosts(&plan, plan.strategy, left_rows, right_rows, right.estimatedSizeBytes());
+    return plan;
+}
+
+/// Workers receive the statement's materialized inputs only. Durable shuffle
+/// caches and independently acquired unmatched-row queries cannot serve a
+/// pinned statement. The coordinator validates the lease before delivery.
+fn applyStatementShuffle(
+    ctx: JoinContext,
+    job_store: *JoinJobStore,
+    alloc: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    source: table_reads.TableReadSource,
+    response: *std.json.Value,
+    join: SupportedJoinRequest,
+    left: []const std.json.Value,
+    right: []const std.json.Value,
+    fields: []const std.json.Value,
+    appended: bool,
+    estimated: PlannedJoinExecution,
+) !void {
+    if (ctx.routing_session == null) return error.SqlStatementSnapshotRequired;
+    var groups = (try DistributedRightJoinGroups.init(ctx, scratch, join.right_table, 1)) orelse return error.TopologyChanged;
+    defer groups.deinit();
+    const count = @min(groups.group_ids.len, StatementPartition.max_partitions);
+    var result = JoinPartitionExecutionResult{ .hits = &.{}, .total_partitions = count, .coordinator_finalized = true };
+    var merged = std.json.Array.init(scratch);
+    defer {
+        for (merged.items) |*hit| deinitJsonValue(scratch, hit);
+        merged.deinit();
+    }
+    const attempts = try scratch.alloc(JoinPartitionExecutionResult.WorkerAttempt, count);
+    defer scratch.free(attempts);
+    for (groups.group_ids[0..count], 0..) |group, index| {
+        try ctx.ensureExecutionDeadline();
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const lhs = try statementPartitionRows(ctx, a, left, join.left_field, index, count);
+        const rhs = try statementPartitionRows(ctx, a, right, join.right_field, index, count);
+        if (lhs.len == 0 and (join.join_type != .right or rhs.len == 0)) continue;
+        const body = try encodeStatementPartition(a, join, lhs, rhs, fields, appended, index, count, try ctx.remainingExecutionBudgetMs());
+        try ctx.ensureExecutionDeadline();
+        var part = (try dispatchJoinPartitionBody(ctx, job_store, a, source, group, join, body)) orelse return error.DistributedQueryUnavailable;
+        defer part.deinit(a);
+        try ctx.ensureExecutionDeadline();
+        if (part.job_id != null or part.execution_mode != .transient or part.imported_cached_result or
+            part.stats.left_rows_scanned != @as(i64, @intCast(lhs.len)) or
+            part.stats.right_rows_scanned != @as(i64, @intCast(rhs.len)) or
+            part.hits.len > lhs.len + rhs.len) return error.InvalidRemoteResponse;
+        attempts[result.groups_queried] = .{ .partition_index = index, .worker_group_id = group, .succeeded = true };
+        result.groups_queried += 1;
+        result.stats.left_rows_scanned += part.stats.left_rows_scanned;
+        result.stats.right_rows_scanned += part.stats.right_rows_scanned;
+        result.stats.rows_matched += part.stats.rows_matched;
+        result.stats.rows_unmatched_left += part.stats.rows_unmatched_left;
+        result.stats.rows_unmatched_right += part.stats.rows_unmatched_right;
+        try appendClonedJsonHitsToArray(scratch, &merged, part.hits);
+    }
+    result.worker_attempts = attempts[0..result.groups_queried];
+    result.completed_partitions = count;
+    result.hits = merged.items;
+    try ctx.ensureExecutionDeadline();
+    try join_model.applyJoinShellToResponse(alloc, response, result);
+    var plan = estimated;
+    plan.shuffle_partitions = count;
+    estimateJoinPlanCosts(&plan, .shuffle, left.len, right.len, 0);
+    try maybeAttachJoinProfile(alloc, response, result.stats, plan, .shuffle, true, result.groups_queried);
+    try maybeAttachJoinWorkerExecution(alloc, response, result);
+}
+
+test "distributed join pinned shuffle splits text membership from a mandatory stored grant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"conjuncts":[{"query":"tier:gold"},{"term":{"path":"tenant","term":"owned"}}]}
+    , .{});
+    const filter = try StatementFilter.prepare(a, .{ .filter_query = value });
+    errdefer std.debug.print("filter stored={s} text={s}\n", .{ filter.stored, filter.text });
+    try std.testing.expect(std.mem.indexOf(u8, filter.stored, "owned") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filter.text, "gold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filter.text, "owned") == null);
+    const mixed = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"disjuncts":[{"match":{"path":"tier","text":"gold"}},{"term":{"path":"tier","term":"silver"}}]}
+    , .{});
+    const either = try StatementFilter.prepare(a, .{ .filter_query = mixed });
+    try std.testing.expect(either.stored.len == 0);
+    try std.testing.expect(std.mem.indexOf(u8, either.text, "silver") != null);
+
+    const excluded = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"bool":{"must":[{"term":{"path":"tenant","term":"owned"}}],"must_not":[{"match":{"path":"tier","text":"silver"}}]}}
+    , .{});
+    const negative = try StatementFilter.prepare(a, .{ .filter_query = excluded });
+    try std.testing.expect(negative.stored.len == 0);
+    try std.testing.expect(std.mem.indexOf(u8, negative.text, "must_not") != null);
+    try std.testing.expect(std.mem.indexOf(u8, negative.text, "owned") != null);
+}
+
+test "distributed join pinned shuffle uses captured cardinalities without reopening a table" {
+    var join: SupportedJoinRequest = .{ .right_table = @constCast("customers"), .left_field = @constCast("customer_id"), .right_field = @constCast("_id") };
+    const large = join_model.join_broadcast_threshold_bytes / join_model.join_estimated_row_bytes + 1;
+    const small = planStatementJoin(join, 3, 2, false);
+    try std.testing.expect(small.used_stats and small.estimated_cost > 0);
+    try std.testing.expectEqual(.broadcast, small.strategy);
+    try std.testing.expectEqual(.broadcast, planStatementJoin(join, large, 0, false).strategy);
+    try std.testing.expectEqual(.shuffle, planStatementJoin(join, large, large, false).strategy);
+    join.strategy_hint = @constCast("broadcast");
+    try std.testing.expectEqual(.broadcast, planStatementJoin(join, large, large, false).strategy);
+    join.strategy_hint = @constCast("shuffle");
+    try std.testing.expectEqual(.shuffle, planStatementJoin(join, 3, 0, false).strategy);
+    join.strategy_hint = @constCast("index_lookup");
+    var keys = EqualityJoinIndex{};
+    defer keys.deinit(std.testing.allocator);
+    try keys.strings.put(std.testing.allocator, "customer", 0);
+    try std.testing.expectEqualStrings("customer", statementLookupKey(join, &keys).?);
+    try std.testing.expectEqual(.index_lookup, planStatementJoin(join, 3, 1, true).strategy);
+    join.join_type = .right;
+    try std.testing.expect(statementLookupKey(join, &keys) == null);
+    join.join_type = .inner;
+    try keys.strings.put(std.testing.allocator, "customer2", 1);
+    try std.testing.expect(statementLookupKey(join, &keys) == null);
+    const fallback = planStatementJoin(join, 3, 2, false);
+    try std.testing.expect(fallback.forced_broadcast_fallback);
+    try std.testing.expectEqual(.broadcast, fallback.strategy);
+}
+
+test "distributed join pinned shuffle carries empty right input without a legacy lookup target" {
+    const a = std.testing.allocator;
+    const join = SupportedJoinRequest{ .right_table = @constCast("customers"), .left_field = @constCast("id"), .right_field = @constCast("_id"), .join_type = .left };
+    var hit = try testJoinHitAlloc(a, "a", 1, "b");
+    defer deinitJsonValue(a, &hit);
+    const body = try encodeStatementPartition(a, join, &.{hit}, &.{}, &.{}, false, 0, 1, 500);
+    defer a.free(body);
+    var parsed = try parseJoinPartitionRequest(a, body);
+    defer parsed.deinit(a);
+    try std.testing.expect(parsed.parsed.value.join.right_table == null);
+    try std.testing.expectEqualStrings("customers", parsed.join.right_table);
+    try std.testing.expectEqual(@as(usize, 0), parsed.statement.?.right.len);
+    try std.testing.expect(parsed.job_id == null and parsed.right_group_ids.len == 0);
 }
 
 /// Authorize the same projection and filters the remote row worker will
@@ -2218,7 +2828,20 @@ const DistributedJoinPartitionDispatch = struct {
     retry_delta: usize = 0,
 };
 
+// Both inputs can return an owner-side policy rejection. Preserve the table
+// query contract before classifying transport failures or retrying admission.
+pub fn normalizeJoinPolicyError(err: anyerror) ?public_table_http.TableApi.ExecuteQueryError {
+    return switch (err) {
+        error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => error.RowPolicyAuthenticationRequired,
+        error.RowPolicyCatalogChanged, error.RowPolicyReadersActive => error.RowPolicyCatalogChanged,
+        error.RowPolicyUnsupported, error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => error.RowPolicyUnsupported,
+        error.RowPolicyAuthorityUnavailable => error.RowPolicyAuthorityUnavailable,
+        else => null,
+    };
+}
+
 fn normalizeDistributedJoinBindingError(err: anyerror) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled }) {
+    if (normalizeJoinPolicyError(err)) |policy| return policy;
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Timeout, error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded => error.Timeout,
@@ -3407,18 +4030,19 @@ pub fn executeJoinRowsLocalTyped(
     if (!try appendGroupLocalJoinHits(worker_ctx, alloc, source, group_id, req.join.right_table, owned_req.req, false, &hits)) return error.UnknownGroup;
     try worker_ctx.ensureExecutionDeadline();
 
-    var partition_hits = std.json.Array.init(alloc);
-    errdefer {
-        for (partition_hits.items) |*item| deinitJsonValue(alloc, item);
-        partition_hits.deinit();
-    }
-    for (hits.items) |hit| {
+    // Keep every row owned by hits until the partition is complete, even
+    // when cancellation interrupts the scan. Only the selected prefix moves.
+    var kept: usize = 0;
+    for (hits.items, 0..) |*hit, i| {
         try worker_ctx.ensureExecutionDeadline();
-        const right_value = extractJoinValueFromHit(hit, req.join.right_field) orelse continue;
+        const right_value = extractJoinValueFromHit(hit.*, req.join.right_field) orelse continue;
         if (partitionForJoinValue(right_value, req.partition_count) != req.partition_index) continue;
-        try partition_hits.append(try cloneJsonValue(alloc, hit));
+        if (i != kept) std.mem.swap(std.json.Value, hit, &hits.items[kept]);
+        kept += 1;
     }
-    return try partition_hits.toOwnedSlice();
+    for (hits.items[kept..]) |*item| deinitJsonValue(alloc, item);
+    hits.items.len = kept;
+    return try hits.toOwnedSlice();
 }
 
 fn executeJoinUnmatchedLocal(
@@ -3567,9 +4191,29 @@ pub fn executeJoinPartitionWorkerLocalTyped(
     req: JoinPartitionRequest,
 ) !JoinPartitionExecutionResult {
     const worker_ctx = try ctx.withRemainingExecutionBudgetMs(req.remaining_timeout_ms);
-    job_store.setContext(worker_ctx);
     try worker_ctx.ensureExecutionDeadline();
     if (!std.mem.eql(u8, req.join.right_table, table_name)) return error.InvalidQueryRequest;
+    if (req.statement) |input| {
+        if (req.job_id != null or req.right_group_ids.len != 0 or req.join.worker_read != null or req.join.operator != .eq or
+            req.join.nested_join != null or req.join.right_filters != null or
+            !std.mem.eql(u8, input.table, table_name)) return error.InvalidQueryRequest;
+        // A single large matching right row can be repeated for every
+        // left row. Bound that expansion independently of the input cap.
+        var largest: usize = 0;
+        for (input.right) |hit| {
+            try worker_ctx.ensureExecutionDeadline();
+            const bytes = try stringifyJsonValueAlloc(alloc, hit);
+            defer alloc.free(bytes);
+            largest = @max(largest, bytes.len);
+        }
+        if (largest *| req.left_hits.len > 4 * StatementPartition.max_bytes) return error.ResourceBudgetExceeded;
+        const merged = try mergeJoinedRightHitsAllocWithContext(worker_ctx, alloc, req.left_hits, req.join, input.right, input.left_fields, req.appended_left_field);
+        var output = joinPartitionExecutionResultFromShell(merged, .{});
+        errdefer output.deinit(alloc);
+        try worker_ctx.ensureExecutionDeadline();
+        return output;
+    }
+    job_store.setContext(worker_ctx);
     try worker_ctx.reachLifecycle(.{
         .phase = .partition_worker_started,
         .job_id = req.job_id orelse 0,
@@ -3653,18 +4297,7 @@ fn collectJoinPartitionRightRows(
             try ctx.remainingExecutionBudgetMs(),
         );
         defer alloc.free(body);
-        if (target_group_id == worker_group_id) {
-            const local_hits = try executeJoinRowsLocal(ctx, alloc, source, target_group_id, req.join.right_table, body);
-            defer {
-                for (local_hits) |*hit| deinitJsonValue(alloc, hit);
-                if (local_hits.len > 0) alloc.free(local_hits);
-            }
-            try ctx.ensureExecutionDeadline();
-            try appendClonedJsonHitsToArray(alloc, &out, local_hits);
-            continue;
-        }
-
-        const response_opt = ctx.checkedWorkerReply(alloc, source.joinRowsGroupLocalWithTimeout(
+        const response_opt = if (target_group_id == worker_group_id) null else ctx.checkedWorkerReply(alloc, source.joinRowsGroupLocalWithTimeout(
             alloc,
             target_group_id,
             req.join.right_table,
@@ -3677,23 +4310,16 @@ fn collectJoinPartitionRightRows(
         if (response_opt) |response_value| {
             var response = response_value;
             defer response.deinit(alloc);
-            const remote_hits = try parseJoinRowsResponse(alloc, response.json);
-            defer {
-                for (remote_hits) |*hit| deinitJsonValue(alloc, hit);
-                if (remote_hits.len > 0) alloc.free(remote_hits);
-            }
+            var parsed = try record_reader.parseFromSlice(EncodedJoinRowsResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try ctx.appendWorkerHits(alloc, &out, parsed.value.hits);
+        } else {
+            const hits = try executeJoinRowsLocal(ctx, alloc, source, target_group_id, req.join.right_table, body);
+            defer alloc.free(hits);
+            errdefer for (hits) |*hit| deinitJsonValue(alloc, hit);
             try ctx.ensureExecutionDeadline();
-            try appendClonedJsonHitsToArray(alloc, &out, remote_hits);
-            continue;
+            try out.appendSlice(hits);
         }
-
-        const local_fallback_hits = try executeJoinRowsLocal(ctx, alloc, source, target_group_id, req.join.right_table, body);
-        defer {
-            for (local_fallback_hits) |*hit| deinitJsonValue(alloc, hit);
-            if (local_fallback_hits.len > 0) alloc.free(local_fallback_hits);
-        }
-        try ctx.ensureExecutionDeadline();
-        try appendClonedJsonHitsToArray(alloc, &out, local_fallback_hits);
     }
 
     return try out.toOwnedSlice();
@@ -3726,7 +4352,18 @@ fn dispatchJoinPartitionToWorker(
         try ctx.remainingExecutionBudgetMs(),
     );
     defer alloc.free(body);
+    return dispatchJoinPartitionBody(ctx, job_store, alloc, source, worker_group_id, join, body);
+}
 
+fn dispatchJoinPartitionBody(
+    ctx: JoinContext,
+    job_store: *JoinJobStore,
+    alloc: std.mem.Allocator,
+    source: table_reads.TableReadSource,
+    worker_group_id: u64,
+    join: SupportedJoinRequest,
+    body: []const u8,
+) !?JoinPartitionExecutionResult {
     const partition_response_opt = ctx.checkedWorkerReply(alloc, source.joinPartitionGroupLocalWithTimeout(
         alloc,
         worker_group_id,
@@ -3868,12 +4505,11 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
     var groups = (try DistributedRightJoinGroups.init(ctx, alloc, join.right_table, 2)) orelse return null;
     defer groups.deinit();
 
-    var appended_hits = std.ArrayListUnmanaged(std.json.Value).empty;
-    var completed = false;
-    defer if (!completed) {
+    var appended_hits = std.json.Array.init(alloc);
+    defer {
         for (appended_hits.items) |*item| deinitJsonValue(alloc, item);
-        appended_hits.deinit(alloc);
-    };
+        appended_hits.deinit();
+    }
 
     var groups_queried: usize = 0;
     var right_rows_scanned: usize = 0;
@@ -3911,23 +4547,15 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
         var response = response_value;
         defer response.deinit(alloc);
         try ctx.ensureExecutionDeadline();
-        var group_result = try parseJoinUnmatchedResponse(alloc, response.json);
-        defer {
-            for (group_result.hits) |*item| deinitJsonValue(alloc, @constCast(item));
-            if (group_result.hits.len > 0) alloc.free(group_result.hits);
-        }
-        try ctx.ensureExecutionDeadline();
-        try appended_hits.appendSlice(alloc, group_result.hits);
-        if (group_result.hits.len > 0) alloc.free(group_result.hits);
-        group_result.hits = &.{};
+        var parsed = try record_reader.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try ctx.appendWorkerHits(alloc, &appended_hits, parsed.value.hits);
         groups_queried += 1;
-        right_rows_scanned += @intCast(group_result.right_rows_scanned);
+        right_rows_scanned += @intCast(parsed.value.right_rows_scanned);
     }
 
-    const owned_hits = try appended_hits.toOwnedSlice(alloc);
-    completed = true;
     return .{
-        .hits = owned_hits,
+        .hits = try appended_hits.toOwnedSlice(),
         .groups_queried = groups_queried,
         .right_rows_scanned = right_rows_scanned,
     };
@@ -4141,7 +4769,7 @@ fn executeRightJoinLookupQuery(
         defer lookup.deinit(alloc);
         try ctx.ensureExecutionDeadline();
 
-        var stored = std.json.parseFromSlice(std.json.Value, alloc, lookup.json, .{}) catch return error.InternalFailure;
+        var stored = ant_json.parseFromSlice(ant_json.Value, alloc, lookup.json, .{}) catch return error.InternalFailure;
         defer stored.deinit();
 
         var hit_obj = std.json.ObjectMap.empty;
@@ -4629,7 +5257,7 @@ fn executeRightJoinQueryParsedAlloc(
     defer alloc.free(right_json);
 
     try ctx.ensureExecutionDeadline();
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
     errdefer parsed.deinit();
     try ctx.ensureExecutionDeadline();
     return parsed;
@@ -4653,8 +5281,12 @@ fn applyNestedJoinToRightHits(
     defer nested_result.deinit(alloc);
     try ctx.ensureExecutionDeadline();
 
-    var equality_index: ?EqualityJoinIndex = if (nested_join.operator == .eq and nested_result.hits.len >= 16)
-        try EqualityJoinIndex.init(alloc, nested_result.hits, nested_join.right_field, ctx.nativeExecutionDeadline(), ctx.cancellation)
+    try mergeNestedRows(ctx, alloc, hit_allocator, right_hits, nested_join, nested_result.hits);
+}
+
+fn mergeNestedRows(ctx: JoinContext, alloc: std.mem.Allocator, hit_allocator: std.mem.Allocator, right_hits: []std.json.Value, nested_join: *SupportedJoinRequest, nested_hits: []const std.json.Value) !void {
+    var equality_index: ?EqualityJoinIndex = if (nested_join.operator == .eq and nested_hits.len >= 16)
+        try EqualityJoinIndex.init(alloc, nested_hits, nested_join.right_field, ctx.nativeExecutionDeadline(), ctx.cancellation)
     else
         null;
     defer if (equality_index) |*index| index.deinit(alloc);
@@ -4664,11 +5296,11 @@ fn applyNestedJoinToRightHits(
         const left_value = extractJoinValueFromHit(hit.*, nested_join.left_field) orelse continue;
         const matched_right = if (equality_index) |*index|
             if (EqualityJoinIndex.supports(left_value))
-                if (index.lookupIndex(left_value)) |match_index| nested_result.hits[match_index] else null
+                if (index.lookupIndex(left_value)) |match_index| nested_hits[match_index] else null
             else
-                try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_result.hits, ctx.nativeExecutionDeadline(), ctx.cancellation)
+                try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_hits, ctx.nativeExecutionDeadline(), ctx.cancellation)
         else
-            try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_result.hits, ctx.nativeExecutionDeadline(), ctx.cancellation);
+            try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_hits, ctx.nativeExecutionDeadline(), ctx.cancellation);
         const effective_matched_right = matched_right orelse continue;
         const source_value = hit.object.getPtr("_source") orelse return error.InvalidQueryRequest;
         if (source_value.* != .object) return error.InvalidQueryRequest;
@@ -4748,7 +5380,7 @@ pub fn parseSupportedJoinClauseObject(
 ) anyerror!SupportedJoinRequest {
     const encoded = try stringifyJsonValueAlloc(alloc, .{ .object = join_value.map });
     defer alloc.free(encoded);
-    var parsed = std.json.parseFromSlice(metadata_openapi.JoinClause, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(metadata_openapi.JoinClause, alloc, encoded, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
@@ -4827,7 +5459,7 @@ fn supportedJoinFiltersFromOpenApi(
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const legacy = if (value.filter_query) |query| try std.json.parseFromSliceLeaky(std.json.Value, a, query.bytes, .{}) else null;
+    const legacy = if (value.filter_query) |query| try ant_json.parseFromSliceLeaky(ant_json.Value, a, query.bytes, .{}) else null;
     const structured = if (value.query) |query| try query_contract.joinMembershipFilter(a, query) else null;
     var filter_query: ?std.json.Value = if (structured) |filter|
         try combineFilterQueryValues(alloc, legacy, filter)
@@ -4854,7 +5486,7 @@ pub fn rewriteJoinedBaseQueryBodyAlloc(
     // intentionally distinguishes those states (notably for graph_queries).
     // Mutate the admitted JSON envelope so every unrelated presence bit is
     // preserved exactly.
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
 
@@ -4968,13 +5600,29 @@ pub fn parseJoinPartitionRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinPartitionRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinPartitionRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinPartitionRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
+    var clause = parsed.value.join;
+    if (parsed.value.statement) |input| {
+        const count = parsed.value.partition_count orelse return error.InvalidQueryRequest;
+        const index = parsed.value.partition_index orelse return error.InvalidQueryRequest;
+        if (clause.right_table != null or clause.worker_read != null or parsed.value.job_id != null or parsed.value.right_group_ids != null or
+            body.len > StatementPartition.max_bytes or parsed.value.left_hits.len > StatementPartition.max_rows or
+            input.right.len > StatementPartition.max_rows or count > StatementPartition.max_partitions or index >= count)
+            return error.InvalidQueryRequest;
+        for ([_][]const std.json.Value{ parsed.value.left_hits, input.right }) |rows| {
+            for (rows) |row| if (row != .object or (row.object.get("_source") orelse return error.InvalidQueryRequest) != .object)
+                return error.InvalidQueryRequest;
+        }
+        for (input.left_fields) |field| if (field != .string) return error.InvalidQueryRequest;
+        clause.right_table = input.table;
+    }
     return .{
+        .statement = parsed.value.statement,
         .job_id = parsed.value.job_id,
-        .join = try workerJoinFromWire(alloc, parsed.value.join),
+        .join = try workerJoinFromWire(alloc, clause),
         .left_hits = parsed.value.left_hits,
         .appended_left_field = parsed.value.appended_left_field orelse false,
         .partition_index = if (parsed.value.partition_index) |value|
@@ -5079,7 +5727,7 @@ pub fn parseJoinRowsRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinRowsRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinRowsRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinRowsRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5106,7 +5754,7 @@ pub fn parseJoinUnmatchedRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinUnmatchedRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinUnmatchedRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5128,7 +5776,7 @@ pub fn parseJoinFinalizeRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinFinalizeRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinFinalizeRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinFinalizeRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5155,7 +5803,7 @@ fn parseJoinJobStateRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !u64 {
-    var parsed = try std.json.parseFromSlice(EncodedJoinJobStateRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinJobStateRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -5192,41 +5840,6 @@ pub fn encodeJoinUnmatchedResponse(
     return try stringifyJsonValueAlloc(alloc, root);
 }
 
-fn parseJoinUnmatchedResponse(
-    alloc: std.mem.Allocator,
-    body: []const u8,
-) !EncodedJoinUnmatchedResponse {
-    var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, body, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    const owned_hits = try alloc.alloc(std.json.Value, parsed.value.hits.len);
-    errdefer alloc.free(owned_hits);
-    for (parsed.value.hits, 0..) |item, i| {
-        owned_hits[i] = try cloneJsonValue(alloc, item);
-    }
-    return .{
-        .hits = owned_hits,
-        .right_rows_scanned = parsed.value.right_rows_scanned,
-    };
-}
-
-fn parseJoinRowsResponse(
-    alloc: std.mem.Allocator,
-    body: []const u8,
-) ![]std.json.Value {
-    var parsed = try std.json.parseFromSlice(EncodedJoinRowsResponse, alloc, body, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    const owned_hits = try alloc.alloc(std.json.Value, parsed.value.hits.len);
-    errdefer alloc.free(owned_hits);
-    for (parsed.value.hits, 0..) |item, i| {
-        owned_hits[i] = try cloneJsonValue(alloc, item);
-    }
-    return owned_hits;
-}
-
 pub fn encodeJoinJobState(alloc: std.mem.Allocator, job_id: u64, state: JoinShuffleJobState) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -5250,7 +5863,7 @@ pub fn encodeJoinJobState(alloc: std.mem.Allocator, job_id: u64, state: JoinShuf
 }
 
 fn parseJoinJobState(alloc: std.mem.Allocator, body: []const u8) !JoinShuffleJobState {
-    var parsed = try std.json.parseFromSlice(EncodedJoinJobState, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinJobState, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -6060,7 +6673,7 @@ fn buildSupportedJoinClauseValue(
         try read.validate(join.right_table);
         const encoded = try std.json.Stringify.valueAlloc(alloc, read, .{});
         defer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, encoded, .{});
         defer parsed.deinit();
         try putOwnedJsonField(alloc, &join_obj, "worker_read", try cloneJsonValue(alloc, parsed.value));
     } else {
@@ -6736,7 +7349,7 @@ fn readGroupJson(ctx: JoinContext, alloc: std.mem.Allocator, source: table_reads
     var response = (try ctx.checkedWorkerReply(alloc, source.queryGroupLocal(alloc, group_id, table, req.*, .read_index))) orelse return null;
     defer response.deinit(alloc);
     if (req.identity_read_generation == null) req.identity_read_generation = response.identity_read_generation;
-    return std.json.parseFromSlice(std.json.Value, alloc, response.json, .{}) catch error.InternalFailure;
+    return ant_json.parseFromSlice(ant_json.Value, alloc, response.json, .{}) catch error.InternalFailure;
 }
 
 fn appendGroupLocalJoinHits(
@@ -9819,6 +10432,148 @@ test "distributed join finalizer refuses to replace an admitted split topology" 
     try std.testing.expectEqual(@as(usize, 1), fixture.released);
 }
 
+test "distributed join retries only rejected admission after releasing the entire binding" {
+    const Fixture = struct {
+        generation: *table_catalog.RoutingGeneration,
+        session: table_catalog.RoutingSession = undefined,
+        view: table_reads.JoinReadView = undefined,
+        acquired: usize = 0,
+        released: usize = 0,
+        calls: usize = 0,
+        displacements: usize,
+        deadline: u64,
+
+        fn source(self: *@This()) table_reads.TableReadSource {
+            return .{ .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .acquire_join_view = acquire } };
+        }
+        fn acquire(ptr: *anyopaque, a: std.mem.Allocator, budget: RouteBudget) !*table_reads.JoinReadView {
+            try budget.check();
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.acquired, self.released);
+            self.acquired += 1;
+            self.generation.retain();
+            self.session = self.generation.session(a, undefined, true);
+            self.view = .{ .source = self.source(), .destroy = destroy, .routing_session = @ptrCast(&self.session) };
+            return &self.view;
+        }
+        fn destroy(view: *table_reads.JoinReadView) void {
+            const self: *@This() = @fieldParentPtr("view", view);
+            std.debug.assert(view.join_targets.len == 0);
+            self.session.deinit();
+            self.released += 1;
+        }
+        fn plain(ptr: *anyopaque, _: std.mem.Allocator, input: table_reads.TableReadSource, _: []const u8, _: []const u8, _: ?[]const u8, deadline: ?u64, _: ?CancellationToken) !query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.deadline, deadline.?);
+            try std.testing.expect(input.joined_statement and self.view.join_targets.len == 1);
+            try std.testing.expect(!self.view.admission_topology_changed);
+            self.calls += 1;
+            if (self.calls <= self.displacements) self.view.admission_topology_changed = true;
+            // An identical public error after admission must never retry.
+            return error.DistributedQueryUnavailable;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const generation = try table_catalog.RoutingGeneration.create(alloc, .{ .metadata_group_id = 91, .metadata_incarnation = null, .catalog_revision = 1, .tables = &.{}, .ranges = &.{} }, .{});
+    defer generation.release();
+    const join = SupportedJoinRequest{ .right_table = @constCast("customers"), .left_field = @constCast("id"), .right_field = @constCast("_id"), .join_type = .left };
+    for ([_]usize{ 0, 1, 8 }, [_]usize{ 1, 2, 4 }) |displacements, expected| {
+        var fixture = Fixture{ .generation = generation, .displacements = displacements, .deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s };
+        var jobs = JoinJobStore.init(alloc, .{});
+        defer jobs.deinit();
+        const ctx = JoinContext{ .ptr = &fixture, .execution_deadline_ns = fixture.deadline, .vtable = &.{
+            .acquire_planning = undefined,
+            .execute_plain_query = Fixture.plain,
+            .execute_query_dispatch = undefined,
+            .build_owned_search_request = undefined,
+            .ensure_foreign_registry = undefined,
+        } };
+        try std.testing.expectError(error.DistributedQueryUnavailable, executeSupportedJoinedPublicTableQueryRequest(ctx, &jobs, alloc, fixture.source(), "orders", "{}", null, join, .{}));
+        try std.testing.expectEqual(expected, fixture.calls);
+        try std.testing.expectEqual(expected, fixture.acquired);
+        try std.testing.expectEqual(expected, fixture.released);
+    }
+}
+
+test "distributed join rejects delivery when the request ends during retained snapshot release" {
+    const End = enum { live, cancel, expire };
+    const Fixture = struct {
+        generation: *table_catalog.RoutingGeneration,
+        session: table_catalog.RoutingSession = undefined,
+        view: table_reads.JoinReadView = undefined,
+        signal: std.atomic.Value(bool) = .init(false),
+        now_ns: u64 = 0,
+        renewals: usize = 0,
+        releases: usize = 0,
+        end: End,
+
+        const deadline = 30 * std.time.ns_per_s;
+        fn now(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.now_ns;
+        }
+        fn source(self: *@This()) table_reads.TableReadSource {
+            return .{ .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .acquire_join_view = acquire } };
+        }
+        fn acquire(ptr: *anyopaque, a: std.mem.Allocator, budget: RouteBudget) !*table_reads.JoinReadView {
+            try budget.check();
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.generation.retain();
+            self.session = self.generation.session(a, undefined, true);
+            self.view = .{ .source = self.source(), .destroy = destroy, .routing_session = @ptrCast(&self.session) };
+            return &self.view;
+        }
+        fn destroy(view: *table_reads.JoinReadView) void {
+            const self: *@This() = @fieldParentPtr("view", view);
+            if (view.joined_snapshot) |snapshot| snapshot.deinit();
+            self.session.deinit();
+        }
+        fn plain(ptr: *anyopaque, a: std.mem.Allocator, _: table_reads.TableReadSource, _: []const u8, _: []const u8, _: ?[]const u8, _: ?u64, _: ?CancellationToken) !query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.view.joined_snapshot = .{ .ptr = self, .vtable = &.{ .renew = renew, .open = undefined, .close = close } };
+            return .{ .json = try a.dupe(u8, "{\"responses\":[{\"hits\":{\"hits\":[]}}]}") };
+        }
+        fn renew(ptr: *anyopaque, _: ?u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.renewals += 1;
+        }
+        fn close(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.releases += 1;
+            switch (self.end) {
+                .live => {},
+                .cancel => self.signal.store(true, .release),
+                .expire => self.now_ns = deadline,
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    const generation = try table_catalog.RoutingGeneration.create(a, .{ .metadata_group_id = 91, .metadata_incarnation = null, .catalog_revision = 1, .tables = &.{}, .ranges = &.{} }, .{});
+    defer generation.release();
+    const join = SupportedJoinRequest{ .right_table = @constCast("customers"), .left_field = @constCast("id"), .right_field = @constCast("_id"), .join_type = .left };
+    for ([_]End{ .live, .cancel, .expire }) |end| {
+        var fixture = Fixture{ .generation = generation, .end = end };
+        var jobs = JoinJobStore.init(a, .{});
+        defer jobs.deinit();
+        const ctx = JoinContext{ .ptr = &fixture, .execution_deadline_ns = Fixture.deadline, .cancellation = .fromAtomic(&fixture.signal), .vtable = &.{
+            .acquire_planning = undefined,
+            .monotonic_now_ns = Fixture.now,
+            .execute_plain_query = Fixture.plain,
+            .execute_query_dispatch = undefined,
+            .build_owned_search_request = undefined,
+            .ensure_foreign_registry = undefined,
+        } };
+        const result = executeSupportedJoinedPublicTableQueryRequest(ctx, &jobs, a, fixture.source(), "orders", "{}", null, join, .{});
+        switch (end) {
+            .live => a.free(try result),
+            .cancel => try std.testing.expectError(error.Cancelled, result),
+            .expire => try std.testing.expectError(error.Timeout, result),
+        }
+        try std.testing.expectEqual(1, fixture.renewals);
+        try std.testing.expectEqual(1, fixture.releases);
+    }
+}
+
 test "distributed join binding preserves deadline and cancellation scopes" {
     var state: u8 = 0;
     const now = platform_time.monotonicNs();
@@ -10070,9 +10825,11 @@ test "distributed join rejects a delayed partition and finalizer before recordin
     const Fixture = struct {
         cancel: std.atomic.Value(bool) = .init(false),
         calls: usize = 0,
-        fn reply(raw: *anyopaque, alloc: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: ?u32) !?query_api.QueryResponse {
+        accept_group: ?u64 = null,
+        fn reply(raw: *anyopaque, alloc: std.mem.Allocator, group_id: u64, _: []const u8, _: []const u8, _: ?u32) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
+            if (self.accept_group == group_id) return .{ .json = try alloc.dupe(u8, "{\"hits\":[{\"name\":\"Ada\"}]}") };
             self.cancel.store(true, .release);
             return .{ .json = try alloc.dupe(u8, "{}") };
         }
@@ -10104,8 +10861,33 @@ test "distributed join rejects a delayed partition and finalizer before recordin
     try std.testing.expectError(error.Cancelled, engine.tryRemoteFinalizerAlloc(&coordinator, 1, &.{1}, &.{}));
     try std.testing.expectEqual(@as(usize, 0), coordinator.finalizer_attempts.items.len);
     fixture.cancel.store(false, .release);
-    try std.testing.expectError(error.Cancelled, collectJoinPartitionRightRows(engine.ctx, &store, a, engine.source, 1, .{ .join = engine.join, .left_hits = &.{}, .right_group_ids = &.{2}, .parsed = undefined }));
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    fixture.accept_group = 2;
+    // Group 2 succeeds first. A late reply from group 3 must also release
+    // all rows already transferred into the accumulator.
+    try std.testing.expectError(error.Cancelled, collectJoinPartitionRightRows(engine.ctx, &store, a, engine.source, 1, .{ .join = engine.join, .left_hits = &.{}, .right_group_ids = &.{ 2, 3 }, .parsed = undefined }));
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+    fixture.cancel.store(false, .release);
+    const rows = try collectJoinPartitionRightRows(engine.ctx, &store, a, engine.source, 1, .{ .join = engine.join, .left_hits = &.{}, .right_group_ids = &.{2}, .parsed = undefined });
+    defer {
+        for (rows) |*row| deinitJsonValue(a, row);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("Ada", rows[0].object.get("name").?.string);
+
+    const Clone = struct {
+        fn run(alloc: std.mem.Allocator, ctx: JoinContext, borrowed: []const std.json.Value) !void {
+            var out = std.json.Array.init(alloc);
+            defer {
+                for (out.items) |*item| deinitJsonValue(alloc, item);
+                out.deinit();
+            }
+            try ctx.appendWorkerHits(alloc, &out, borrowed);
+            try ctx.appendWorkerHits(alloc, &out, borrowed);
+            try std.testing.expectEqual(2 * borrowed.len, out.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Clone.run, .{ engine.ctx, @as([]const std.json.Value, rows) });
 }
 
 test "artifact graph expansion shuffle admission travels through finalizer partition rows and unmatched workers" {
@@ -10136,6 +10918,16 @@ test "artifact graph expansion shuffle admission travels through finalizer parti
     defer a.free(part);
     var partition = try parseJoinPartitionRequest(a, part);
     defer partition.deinit(a);
+    // A materialized statement cannot also authorize an independent read.
+    const mixed = try std.json.Stringify.valueAlloc(a, .{
+        .statement = StatementPartition{ .table = read.table, .right = &.{}, .left_fields = &.{} },
+        .join = .{ .worker_read = read, .on = partition.parsed.value.join.on },
+        .left_hits = partition.left_hits,
+        .partition_index = 0,
+        .partition_count = 1,
+    }, .{});
+    defer a.free(mixed);
+    try std.testing.expectError(error.InvalidQueryRequest, parseJoinPartitionRequest(a, mixed));
     const body = try encodeJoinRowsRequest(a, id, partition.join, 0, 2, null);
     defer a.free(body);
     var rows = try parseJoinRowsRequest(a, body);

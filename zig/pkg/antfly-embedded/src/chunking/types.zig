@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const build_options = @import("build_options");
 
 const lib = if (build_options.bench_minimal_deps) struct {} else @import("antfly_chunking");
@@ -231,7 +232,7 @@ pub fn parseConfigFromValue(alloc: Allocator, value: std.json.Value) !Config {
     }
 
     if (value.object.get("embedding")) |target| {
-        var parsed = try std.json.parseFromValue(EmbeddingTarget, alloc, target, .{});
+        var parsed = try record_reader.parseFromValue(EmbeddingTarget, alloc, target, .{});
         defer parsed.deinit();
         var owned = parsed.value;
         owned.model = try alloc.dupe(u8, owned.model);
@@ -242,7 +243,7 @@ pub fn parseConfigFromValue(alloc: Allocator, value: std.json.Value) !Config {
         cfg.embedding = owned;
     }
     if (value.object.get("policy")) |policy| {
-        var parsed = try std.json.parseFromValue(MediaPolicy, alloc, policy, .{});
+        var parsed = try record_reader.parseFromValue(MediaPolicy, alloc, policy, .{});
         defer parsed.deinit();
         cfg.policy = parsed.value;
     }

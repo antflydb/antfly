@@ -134,7 +134,7 @@ func ExtractAttachmentText(ctx context.Context, name, mime string, data []byte) 
 	case strings.HasPrefix(mime, "image/"):
 		text, err = attachmentCommand(ctx, data, "tesseract", "stdin", "stdout")
 	default:
-		return nil, fmt.Errorf("%w: attachment %q (%s) requires a configured extractor", ErrInvalidInput, name, mime)
+		return nil, fmt.Errorf("%w: attachment %q (%s) requires a configured extractor", ErrExtractorRequired, name, mime)
 	}
 	if err != nil {
 		return nil, err
@@ -321,6 +321,9 @@ func attachmentCommand(ctx context.Context, data []byte, executable string, args
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, fmt.Errorf("%w: attachment extraction requires %s or an injected extractor", ErrExtractorRequired, executable)
 		}
 		return nil, fmt.Errorf("%s attachment extraction failed: %w", executable, err)
 	}

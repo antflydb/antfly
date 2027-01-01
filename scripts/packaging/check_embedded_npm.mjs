@@ -104,7 +104,7 @@ async function qualify(directory, version) {
     copyFileSync(entry, join(cwd, "verify.mjs"));
     copyFileSync(resolve(deps, "../test/protected-issuer.ts"), join(cwd, "issuer.mts"));
     copyFileSync(
-      resolve(dirname(entry), "../../go/pkg/embedded/testdata/field-v0.3.10.afb"),
+      resolve(dirname(entry), "../../go/pkg/embedded/testdata/field-v0.3.12.afb"),
       join(cwd, "released.afb"),
     );
     const env = { ...process.env };
@@ -152,7 +152,7 @@ function ring(path) {
 async function managedRecovery(af, phase) {
   const { issuer } = await import("./issuer.mts");
   const source = resolve("released.afb");
-  const pin = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954";
+  const pin = "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718";
   const archive = "managed.afe";
   const transfer = "managed-transfer.json";
   const schema = {

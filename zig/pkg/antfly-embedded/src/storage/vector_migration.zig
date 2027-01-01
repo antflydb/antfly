@@ -18,6 +18,7 @@
 //! mutation capture maintains one latest reference per artifact in that same
 //! transaction, so replay cannot lag or retain a second unbounded payload log.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const contract = @import("../common/vector_migration.zig");
 const payload = @import("artifact_payload.zig");
 const docstore = @import("docstore.zig");
@@ -39,7 +40,7 @@ pub fn load(alloc: Allocator, primary: *docstore.DocStore) !?std.json.Parsed(con
         else => return err,
     };
     defer alloc.free(raw);
-    var parsed = try std.json.parseFromSlice(contract.Job, alloc, raw, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(contract.Job, alloc, raw, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

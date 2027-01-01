@@ -18,6 +18,8 @@
 //! apply fence; generated mutations join the source row's existing atomic
 //! backend batch, including transaction resolution and replicated writes.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const groups = @import("group_sources.zig");
 const index = @import("group_source_index.zig");
 const graph = @import("query/graph_exec.zig");
@@ -34,6 +36,36 @@ pub const Plan = struct {
         horizons: []const u16 = &.{},
         filter: graph.CompiledPatternFilter,
     };
+    /// An ordered group control carries no row effects. Its only dependencies
+    /// are the group definitions and the asset chains declaring prior context.
+    /// Compile them through the normal projection planner without installing
+    /// a historical catalog or opening its indexes on the serving owner.
+    pub fn fromOrderedEnrichments(a: A, raw: []const u8) !Plan {
+        const catalog = @import("catalog/enrichment_catalog.zig");
+        const Template = struct {
+            artifact_name: []const u8,
+            upstream_artifact_name: []const u8,
+            group_source_json: []const u8,
+            prior_context_json: []const u8,
+        };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        var templates: std.ArrayList(Template) = .empty;
+        if (raw.len != 0) {
+            const configs = try record_reader.parseFromSliceLeaky([]catalog.EnrichmentConfig, tmp, raw, .{});
+            for (configs) |cfg| {
+                if (cfg.kind != .asset) continue;
+                try templates.append(tmp, .{
+                    .artifact_name = cfg.name,
+                    .upstream_artifact_name = cfg.source_artifact_name,
+                    .group_source_json = cfg.group_source_json,
+                    .prior_context_json = cfg.prior_context_json,
+                });
+            }
+        }
+        return init(a, templates.items);
+    }
     pub fn init(a: A, templates: anytype) !Plan {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
@@ -42,7 +74,7 @@ pub const Plan = struct {
         for (templates) |template| {
             if (template.group_source_json.len == 0) continue;
             if (entries.items.len == 32) return error.GroupedSourceLimitExceeded;
-            const source = try std.json.parseFromSliceLeaky(groups.Config, owned, template.group_source_json, .{ .allocate = .alloc_always });
+            const source = try record_reader.parseFromSliceLeaky(groups.Config, owned, template.group_source_json, .{ .allocate = .alloc_always });
             try source.validate();
             const name = try owned.dupe(u8, template.artifact_name);
             var horizon: u16 = 0;
@@ -53,7 +85,7 @@ pub const Plan = struct {
                 var depth: usize = 0;
                 while (upstream.len > 0 and depth < templates.len) : (depth += 1) {
                     if (std.mem.eql(u8, upstream, name)) {
-                        const prior = try std.json.parseFromSliceLeaky(groups.PriorContext, owned, consumer.prior_context_json, .{});
+                        const prior = try record_reader.parseFromSliceLeaky(groups.PriorContext, owned, consumer.prior_context_json, .{});
                         horizon = @max(horizon, prior.horizon_segments);
                         if (std.mem.indexOfScalar(u16, horizons.items, prior.horizon_segments) == null) try horizons.append(owned, prior.horizon_segments);
                         break;
@@ -66,6 +98,10 @@ pub const Plan = struct {
                     upstream = next;
                 }
             }
+            // Generated templates use execution order, whereas the ordered
+            // inventory uses declaration order. Persist the policy set in one
+            // order so independently projected replicas write the same bytes.
+            stable_sort.sort(u16, horizons.items, {}, std.sort.asc(u16));
             try entries.append(owned, .{ .horizon = horizon, .horizons = try horizons.toOwnedSlice(owned), .name = name, .source = source, .configuration = groups.definitionDigest(name, source), .filter = if (source.filter == .null) .match_all else try graph.compilePatternFilter(owned, try groups.normalizedFilter(owned, source.filter)) });
         }
         return .{ .arena = arena, .entries = try entries.toOwnedSlice(owned) };
@@ -202,21 +238,61 @@ pub fn isVirtual(document: []const u8) bool {
 }
 
 pub const table_identity_key = "\x00\x00__group_source_v1:table-identity";
+
+/// Resolve the identity from the same read cut as the grouped baseline and
+/// debt. Only a mutating owner may persist a missing root identity.
+pub fn tableIdentityAtCut(txn: anytype, table_id: u64, root_incarnation: u128) !u128 {
+    return resolveTableIdentity(txn, table_id, root_incarnation, false);
+}
+
 pub fn tableIdentity(overlay: *Overlay, table_id: u64, root_incarnation: u128) !u128 {
+    return resolveTableIdentity(overlay, table_id, root_incarnation, true);
+}
+
+fn resolveTableIdentity(txn: anytype, table_id: u64, root_incarnation: u128, comptime persist: bool) !u128 {
     if (table_id != 0) return table_id;
-    if (overlay.get(table_identity_key)) |raw| {
+    if (txn.get(table_identity_key)) |raw| {
         if (raw.len != 48 or !std.mem.eql(u8, raw[16..], &groups.digest(raw[0..16]))) return error.GroupedSourceCorrupt;
         const value = std.mem.readInt(u128, raw[0..16], .big);
         if (value == 0) return error.GroupedSourceCorrupt;
         return value;
     } else |err| if (err != error.NotFound) return err;
     if (root_incarnation == 0) return error.DurableRootIncarnationUnavailable;
-    var raw: [48]u8 = undefined;
-    std.mem.writeInt(u128, raw[0..16], root_incarnation, .big);
-    @memcpy(raw[16..], &groups.digest(raw[0..16]));
-    try overlay.put(table_identity_key, &raw);
+    if (persist) {
+        var raw: [48]u8 = undefined;
+        std.mem.writeInt(u128, raw[0..16], root_incarnation, .big);
+        @memcpy(raw[16..], &groups.digest(raw[0..16]));
+        try txn.put(table_identity_key, &raw);
+    }
     return root_incarnation;
 }
+
+test "grouped sources production reads the table identity without a writer" {
+    const Read = struct {
+        raw: ?[]const u8 = null,
+        fn get(self: *const @This(), key: []const u8) ![]const u8 {
+            try std.testing.expectEqualStrings(table_identity_key, key);
+            return self.raw orelse error.NotFound;
+        }
+    };
+    var read: Read = .{};
+    try std.testing.expectEqual(@as(u128, 11), try tableIdentityAtCut(&read, 0, 11));
+    try std.testing.expectError(error.DurableRootIncarnationUnavailable, tableIdentityAtCut(&read, 0, 0));
+    var raw: [48]u8 = undefined;
+    std.mem.writeInt(u128, raw[0..16], 23, .big);
+    @memcpy(raw[16..], &groups.digest(raw[0..16]));
+    read.raw = &raw;
+    try std.testing.expectEqual(@as(u128, 23), try tableIdentityAtCut(&read, 0, 11));
+    raw[16] ^= 1;
+    try std.testing.expectError(error.GroupedSourceCorrupt, tableIdentityAtCut(&read, 0, 11));
+    try std.testing.expectEqual(@as(u128, 7), try tableIdentityAtCut(&read, 7, 0));
+    std.mem.writeInt(u128, raw[0..16], 0, .big);
+    @memcpy(raw[16..], &groups.digest(raw[0..16]));
+    try std.testing.expectError(error.GroupedSourceCorrupt, tableIdentityAtCut(&read, 0, 11));
+    read.raw = raw[0..47];
+    try std.testing.expectError(error.GroupedSourceCorrupt, tableIdentityAtCut(&read, 0, 11));
+}
+
 pub fn stagePrepared(overlay: *Overlay, plan: *const Plan, table: u128, document: []const u8, revision: u64, changes: []const Plan.Change) !void {
     for (changes) |change| {
         if (change.entry >= plan.entries.len) return error.InvalidGroupedSourceMutation;

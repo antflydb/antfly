@@ -16,6 +16,7 @@
 //! Bounded owner-local request to order an already-installed producer catalog.
 //! Queue admission is never a publication proof; receivers use Raft receipts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const inventory = @import("artifact_inventory.zig");
 const prefix = "ACAT1";
 pub const max_bytes = 6 * 1024 * 1024;
@@ -32,7 +33,7 @@ pub fn encode(alloc: std.mem.Allocator, command: inventory.Command) ![]u8 {
 }
 pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(inventory.Command) {
     if (!isProposal(bytes) or bytes.len > max_bytes) return error.InvalidArtifactCatalogCommand;
-    var parsed = try std.json.parseFromSlice(inventory.Command, alloc, bytes[prefix.len..], .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(inventory.Command, alloc, bytes[prefix.len..], .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate();
     if (!parsed.value.binding.supportsProducerWitnesses()) return error.InvalidArtifactCatalogCommand;

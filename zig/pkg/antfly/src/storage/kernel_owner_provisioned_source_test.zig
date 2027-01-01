@@ -376,11 +376,11 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             check_lease_order: bool = true,
             calls: usize = 0,
             fn wait(_: *anyopaque, _: u64, _: []const u8) !void {}
-            fn capture(_: *anyopaque, group: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+            fn capture(_: *anyopaque, group: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
                 try std.testing.expectEqual(@as(u64, 7501), group);
                 return .{ .incarnation = 91, .term = 2, .applied_index = 2 };
             }
-            fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
+            fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: read_gate.ReadSafetyBarrier.Position, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 try std.testing.expectEqual(@as(u64, 7501), group);
                 try std.testing.expectEqual(@as(u64, 2), term);
@@ -408,7 +408,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
         var bootstrap_barrier: BootstrapBarrier = .{ .source = &source, .expected_users = expected_users };
         const original_barrier = source.read_safety_barrier;
         defer source.read_safety_barrier = original_barrier;
-        source.read_safety_barrier = .{ .ptr = &bootstrap_barrier, .vtable = &.{ .wait_read_safe = BootstrapBarrier.wait, .capture_frozen = BootstrapBarrier.capture, .certify_completed_prefix = BootstrapBarrier.certify } };
+        source.read_safety_barrier = .{ .ptr = &bootstrap_barrier, .vtable = &.{ .wait_read_safe = BootstrapBarrier.wait, .try_capture_frozen = BootstrapBarrier.capture, .certify_completed_prefix = BootstrapBarrier.certify } };
         const certified = try source.attestSchemaBootstrapAtRoot(7501, "items", bootstrap_descriptor, inputs, bootstrap_scope, bootstrap_root, .{});
         try certified.verify(bootstrap_scope);
         try std.testing.expect(certified.preparation.value.position == null);
@@ -657,7 +657,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 certifications: usize = 0,
                 expected_minimum: u64 = 2,
                 fn wait(_: *anyopaque, _: u64, _: []const u8) !void {}
-                fn capture(ptr: *anyopaque, group: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+                fn capture(ptr: *anyopaque, group: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(@as(u64, 7501), group);
                     self.captures += 1;
@@ -671,7 +671,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     if (self.fail) return error.NotLeader;
                     if (self.reject_frozen) return error.ReadUnavailable;
                 }
-                fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
+                fn certify(ptr: *anyopaque, group: u64, term: u64, minimum: u64, _: read_gate.ReadSafetyBarrier.Position, _: ?u64, _: local.api_operation.CancellationToken) !read_gate.ReadSafetyBarrier.FrozenProof {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(@as(u64, 7501), group);
                     try std.testing.expectEqual(@as(u64, 2), term);
@@ -684,7 +684,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             var barrier: Barrier = .{};
             const previous = source.read_safety_barrier;
             defer source.read_safety_barrier = previous;
-            source.read_safety_barrier = .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait, .capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate } };
+            source.read_safety_barrier = .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait, .try_capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate } };
             const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
             const root_key: local.storage_db_root_signing_identity.State = .{ .seed = @splat(9), .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
             const scope: attestation.RaftScope = .{
@@ -793,7 +793,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 source.schema_snapshot_retention = .{ .ptr = &retainer, .retain = Retainer.retain };
                 defer source.schema_snapshot_retention = null;
                 try std.testing.expectError(error.ReadSafetyBarrierUnavailable, control.attestSnapshotParent(alloc, request, scope, root_key));
-                source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate, .certify_completed_prefix = Barrier.certify };
+                source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .try_capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate, .certify_completed_prefix = Barrier.certify };
                 // The query freeze must still reject a later quorum boundary;
                 // immutable-image authorization certifies actual completion 3.
                 barrier.reject_frozen = true;
@@ -917,7 +917,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 try std.testing.expectEqual(pins + 1, retainer.calls); // Recovery never repins CURRENT.
             }
             try std.testing.expectError(error.NotLeader, control.attest(scope, root_key));
-            source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .capture_frozen = Barrier.capture };
+            source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .try_capture_frozen = Barrier.capture };
             try std.testing.expectError(error.ReadSafetyBarrierUnavailable, control.attest(scope, root_key));
         }
         control.releaseForApply();
@@ -1304,7 +1304,7 @@ test "native index owner adapter executes fresh permission stages and recovers r
         completed: bool = false,
         completion_writes: usize = 0,
         lose_completion_reply: bool = true,
-        cleanup_ack: ?publication.Ack = null,
+        cleanup_proof: ?publication.StoredProof = null,
         cleanup_acks: usize = 0,
         release_acks: usize = 0,
         cancellation_status_reads: usize = 0,
@@ -1341,9 +1341,9 @@ test "native index owner adapter executes fresh permission stages and recovers r
                     self.value.owner = update.owner;
                     self.value.owner.attestations[@backingInt(ack.signed.receipt.action)] = try ack.signed.commitment();
                     if (ack.signed.receipt.action == .canceled) {
-                        self.cleanup_ack = ack;
+                        self.cleanup_proof = try ack.storedProof();
                         self.cleanup_acks += @intFromBool(update.changed);
-                        self.value.cancellation_release = .{ .canceled = ack.cancellation.?.record, .cleanup_proof = ack.signed.proof, .decision_digest = try publication.cancellationReleaseDecisionDigest(self.value.metadata_group_id, self.value.metadata_incarnation, self.value.head) };
+                        self.value.cancellation_release = .{ .canceled = ack.cancellation.?.record, .cleanup_proof = ack.signed.proof, .predecessor_pq = ack.signed.mldsa87, .decision_digest = try publication.cancellationReleaseDecisionDigest(self.value.metadata_group_id, self.value.metadata_incarnation, self.value.head) };
                         if (self.lose_cleanup_ack_reply) {
                             self.lose_cleanup_ack_reply = false;
                             return error.MetadataMutationOutcomeUnknown;
@@ -1424,7 +1424,12 @@ test "native index owner adapter executes fresh permission stages and recovers r
             self.calls += 1;
             var result = try execution.step(a, self.owners, self.metadata, table, value, context);
             errdefer result.deinit();
-            if (result.needsSigning()) try result.signNative(self.signing_root, 2, 3, 4);
+            if (result.needsSigning()) {
+                if (result == .canceling) {
+                    const pq = try @import("../metadata/consensus_proof_fixture.zig").signer(self.signing_root);
+                    try result.signNativeHybrid(value, self.signing_root, 2, 3, 4, &pq);
+                } else try result.signNative(self.signing_root, 2, 3, 4);
+            }
             if (result == .canceling) {
                 const encoded = try std.json.Stringify.valueAlloc(a, try result.response(), .{});
                 defer a.free(encoded);
@@ -1916,6 +1921,8 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expectEqualSlices(u8, &metadata.value.dispatch.?.native_inputs_digest, &completed.outcome.value.record.?.binding.inputs_digest);
         try std.testing.expectEqual(metadata.value.dispatch.?.native_claim_allocation, completed.outcome.value.record.?.cleanup.claim_allocation);
         try std.testing.expect(!std.mem.eql(u8, &metadata.value.dispatch.?.native_schema_digest, &metadata.value.dispatch.?.table_guard.owner.schema_digest));
+        const cleanup_signer = try @import("../metadata/consensus_proof_fixture.zig").signer(signing_root);
+        metadata.value.native_signing.?.ack_pq_key_id = cleanup_signer.key_id;
         var checkpoint_request = request;
         checkpoint_request.operation = .cancel_complete;
         var signing_completion = try execution.step(alloc, &owners, &metadata, plan.before.name, checkpoint_request, .{});
@@ -1925,22 +1932,22 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expect(value.needsSigning());
         try std.testing.expectEqual(@as(?publication.Ack, null), try value.ack());
         value.root_generation += 1;
-        try std.testing.expectError(error.IndexOwnerReceiptChanged, signing_completion.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, signing_completion.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer));
         value.root_generation -= 1;
         const retained_receipt = value.outcome.value.receipt;
         value.outcome.value.replication_pending = true;
         value.outcome.value.error_name = "ReplicationOutboxPending";
         value.outcome.value.receipt = null;
         try std.testing.expect(!value.needsSigning());
-        try std.testing.expectError(error.NativeIndexSigningUnavailable, signing_completion.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.NativeIndexSigningUnavailable, signing_completion.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer));
         value.outcome.value.replication_pending = false;
         value.outcome.value.error_name = null;
         value.outcome.value.receipt = retained_receipt;
-        try signing_completion.signNative(signing_root, 2, 3, 4);
+        try signing_completion.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer);
         const cleanup_ack = (try value.ack()).?;
         try cleanup_ack.validate();
         try std.testing.expectEqualDeep(completed.outcome.value.record.?, cleanup_ack.cancellation.?.record);
-        const retained_proof = try publication.StoredProof.encode(cleanup_ack.signed, null, null, cleanup_ack.cancellation, null);
+        const retained_proof = try cleanup_ack.storedProof();
         try std.testing.expectEqualDeep(cleanup_ack.cancellation, (try publication.StoredProof.decode(alloc, retained_proof.slice())).cancellation);
         var signing_failure = try execution.cancelCompletionStep(alloc, &owners, &metadata, plan.before.name, cancel_request, .{});
         defer signing_failure.deinit();
@@ -1998,13 +2005,13 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expect(terminal.needsSigning());
         try std.testing.expectEqual(@as(?publication.Ack, null), try terminal.ack());
         terminal.pinned_root_generation += 1;
-        try std.testing.expectError(error.IndexOwnerReceiptChanged, receiving_release.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, receiving_release.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer));
         terminal.pinned_root_generation -= 1;
-        try receiving_release.signNative(signing_root, 2, 3, 4);
+        try receiving_release.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer);
         const release_ack = (try terminal.ack()).?;
         try release_ack.validate();
         try std.testing.expect(release_ack.cancellation == null);
-        try publication.requireCancellationReleaseReceipt(metadata.value.metadata_group_id, metadata.value.metadata_incarnation, metadata.value.head, metadata.value.owner, try publication.StoredProof.decode(alloc, retained_proof.slice()), release_ack.signed, null);
+        try publication.requireCancellationReleaseReceipt(metadata.value.metadata_group_id, metadata.value.metadata_incarnation, metadata.value.head, metadata.value.owner, try publication.StoredProof.decode(alloc, metadata.cleanup_proof.?.slice()), release_ack.signed, null);
         for (0..100) |_| {
             const before = transport.calls;
             _ = try cancellation_scheduler.step(std.testing.io, alloc, null, &metadata, &local_transport, cancellation_now);
@@ -2053,7 +2060,7 @@ test "ordered history routed pages retain real images and discard failed final f
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.waits += 1;
         }
-        fn capture(_: *anyopaque, _: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+        fn capture(_: *anyopaque, _: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
             return .{ .incarnation = 1, .term = 1, .applied_index = 2 };
         }
         fn validate(ptr: *anyopaque, _: u64, _: read_gate.ReadSafetyBarrier.FrozenProof, _: ?u64, _: @import("antfly_cancellation").CancellationToken) !void {
@@ -2071,7 +2078,7 @@ test "ordered history routed pages retain real images and discard failed final f
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
-    var owners = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, fixture.catalog(), .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } });
+    var owners = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, fixture.catalog(), .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .try_capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } });
     defer owners.deinit();
     const descriptor: @import("kernel_owner_descriptor.zig").Descriptor = .{ .lsm_root_generation = 0, .identity = .{ .table_id = 1, .shard_id = 7, .range_id = 7 }, .schema_json = "{}", .indexes_json = "{}" };
     const history = @import("antfly_local_sources").api_local_table_writes.table_write_source;
@@ -4348,4 +4355,644 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     try std.testing.expectEqual(abi.Status.ok, abi.antfly_storage_owner_open(&open_request, &reopened));
     try std.testing.expect(reopened != null);
     abi.antfly_storage_owner_close(reopened);
+}
+
+// Direct owner calls bypass the Raft dispatcher. Mirror its transient
+// writer admission retry, preserving the entry identity even on replay.
+fn applyTimelineFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, fence: []const u8, stamp: [128]u8, rows: []const u8, term: u64, index: u64) !?[16]u8 {
+    const clock = @import("antfly_platform").time;
+    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
+    while (true) {
+        return owner.statementAtRaftEntryWithAdmission("docs", fence, stamp, rows, term, index, .{}) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                if (clock.monotonicNs() >= deadline) return err;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+}
+
+fn readFixtureParent(owner: @import("kernel_owner_client.zig").Owner.Timeline, lineage: [16]u8, bounds: [32]u8) !@import("antfly_local_sources").storage_db_apply_receipts.visibility.Progress {
+    for (0..1000) |_| {
+        return owner.drainedParent(lineage, bounds) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return error.ParentAdmissionTimeout;
+}
+
+fn fixtureSuccessor(comptime op: enum { check, verify }, held: @import("kernel_owner_client.zig").Owner.Timeline, install: anytype, bounds: [32]u8, parents: []const @import("antfly_local_sources").storage_db_apply_receipts.visibility.Progress, receiver: @import("antfly_local_sources").storage_db_apply_receipts.visibility.Receiver) !(if (op == .check) void else @import("antfly_local_sources").storage_db_apply_receipts.visibility.InstalledBaseline) {
+    for (0..1000) |_| {
+        const attempt = if (op == .check) held.checkOrderedTimelineSuccessor(install, bounds, parents, receiver) else held.verifyOrderedTimelineSuccessor(install, bounds, parents, receiver);
+        return attempt catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return error.SuccessorAdmissionTimeout;
+}
+
+test "compiled timeline owner metadata adapter distinguishes absent decisions from stale deliveries" {
+    const a = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/split-controls-cabi", .{directory.sub_path});
+    defer a.free(root);
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    var store = try @import("metadata_raft_apply_client.zig").RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var after: u64 = 0;
+    var cover: [1]@import("../metadata/storage/statement_activation.zig").Base.Range = undefined;
+    try std.testing.expect(try store.statementSplitBase(group, 9, &.{303}, &cover, .{}) == null);
+    try std.testing.expect(try store.pendingStatementFreeze(a, group, 9, .{}) == null);
+    try std.testing.expect(try store.nextDecidedStatementSplit(group, &after, .{}) == null);
+    try std.testing.expect(try store.decidedStatementSplit(a, group, 9, .{}) == null);
+    try std.testing.expectError(error.InvalidTableTransitionFence, store.statementSplitDelivery(a, group, 9, 303, @splat(1), .{}));
+    try std.testing.expect(!try store.statementSplitPublished(group, 9, @splat(1), .{}));
+    try std.testing.expect(!try store.statementSplitMatches(group, .{ .table = 9, .transition = 1, .activation = @splat(1), .generation = 3, .active = true, .record = @splat(9) }, .{}));
+}
+
+// The real driver can defer any ordered entry, including an idle
+// close on a freshly mounted owner. Reuse the decoded command, position
+// and route across admission attempts, just like the ordered apply job.
+// Only writer contention is retryable here. Rejections must be observed.
+fn driveFixtureStatement(
+    source: *kernel_owner_source.ProvisionedKernelOwnerSource,
+    group: u64,
+    target: @import("../data/statement_entry.zig").Target,
+    position: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt,
+    bytes: []const u8,
+    expected: enum { control, participant, activation_job },
+) !void {
+    const a = std.testing.allocator;
+    const clock = @import("antfly_platform").time;
+    const terminal = struct {
+        fn check(_: anyerror, _: db_mod.types.BatchRequest) bool {
+            return false;
+        }
+    }.check;
+    var decoded = try @import("../data/statement_entry.zig").decode(a, target, bytes);
+    defer decoded.deinit(a);
+    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
+    var worker = false;
+    while (true) {
+        source.applyDecodedStatementAtRaftEntry(a, group, target, position, &decoded, terminal, worker) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                if (clock.monotonicNs() >= deadline) return err;
+                worker = true;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        if (decoded.control_rejection) |err| return err;
+        try std.testing.expectEqual(expected == .participant, decoded.participant_body != null);
+        try std.testing.expectEqual(expected == .activation_job, decoded.rows != null);
+        if (decoded.rows) |rows| {
+            const command = rows.req.dag_source_fence orelse return error.MissingDagSourceFence;
+            try std.testing.expect(command.action == .activation_job);
+            try std.testing.expect(decoded.applied_row_commit == null);
+        }
+        return;
+    }
+}
+
+test "compiled timeline owner applies and replays activation before the DAG index exists" {
+    const a = std.testing.allocator;
+    const client = @import("kernel_owner_client.zig");
+    const imports = @import("antfly_local_sources");
+    const ordered = @import("../data/statement_entry.zig");
+    const T = @FieldType(imports.storage_db_apply_receipts.visibility.Progress, "closed");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "group-21/table-db");
+    const path = try std.fs.path.join(a, &.{ root, "group-21", "table-db" });
+    defer a.free(path);
+    const realm: [32]u8 = @splat('a');
+    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 2);
+    const fence: imports.metadata_catalog_route_contract.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 8,
+        .table_id = 7,
+        .topology_epoch = 5,
+        .statement_timeline = timeline,
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    const open: abi.OpenRequest = .{ .path = .fromSlice(path), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
+    const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "");
+    {
+        var native = try client.Owner.open(open);
+        defer native.deinit();
+        const held = try native.timelineOwner("docs", 21);
+        _ = try held.applyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = timeline.lineage, .incarnation = held.binding.domain().? },
+            .term = 1,
+            .index = 1,
+            .predecessor = 0,
+        }, T.tick(4), bounds);
+    }
+    // A committed catalog can name the DAG while its stateful activation
+    // still needs to stage the very first job on the authority shard.
+    const target: ordered.Target = .{
+        .table = "docs",
+        .fence = &fence,
+        .descriptor = .{
+            .lsm_root_generation = 1,
+            .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+            .indexes_json =
+            \\{"taxonomy":{"type":"graph","edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}}
+            ,
+        },
+    };
+    const ns = imports.storage_db_online_source_contract.namespaceBytes(.{ .table_id = 7, .shard_id = 21, .range_id = 21 });
+    const plan =
+        \\{"domains":[{"roots":[{"index_name":"taxonomy","generation":41}]}]}
+    ;
+    const request = try std.json.Stringify.valueAlloc(a, .{
+        .mode = @as(enum { dag_activation_job_plan }, .dag_activation_job_plan),
+        .dag_job = .{ .namespace = ns, .attempt = @as([32]u8, @splat(2)) },
+    }, .{ .emit_strings_as_arrays = true });
+    defer a.free(request);
+    const inspect = try table_reads.encodeStorageKernelLookupRequest(a, "", .{ .relational_topology_json = request });
+    defer a.free(inspect);
+    const bytes = try ordered.encode(a, target, .{ .rows = .{ .lineage = timeline.lineage, .physical = 6 } }, .{
+        .dag_source_fence = .{
+            .namespace = ns,
+            .action = .activation_job,
+            .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+            .activation_job = .{
+                .next = .{
+                    .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+                    .catalog_digest = @splat(4),
+                    .catalog_epoch = 8,
+                    .owner_epoch = 5,
+                },
+                .plan_json = plan,
+            },
+        },
+    });
+    defer a.free(bytes);
+    for (0..2) |_| {
+        {
+            var source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+            defer source.deinit();
+            try source.startApplyControl(std.testing.io);
+            try driveFixtureStatement(&source, 21, target, .{ .term = 1, .index = 2 }, bytes, .activation_job);
+        }
+        var mounted = try client.Owner.open(open);
+        defer mounted.deinit();
+        const point = try readFixtureParent(try mounted.timelineOwner("docs", 21), timeline.lineage, bounds);
+        try std.testing.expectEqual(@as(u64, 2), point.position.index);
+        try std.testing.expectEqual(T.tick(4), point.last);
+        try std.testing.expectEqual(T.tick(4), point.closed);
+        var result = try mounted.lookupJson("docs", inspect);
+        defer result.deinit();
+        const stored = try std.json.parseFromSlice([]const u8, a, result.bytes(), .{});
+        defer stored.deinit();
+        try std.testing.expectEqualStrings(plan, stored.value);
+    }
+}
+
+test "compiled timeline owner survives remount and rejects obsolete apply" {
+    const a = std.testing.allocator;
+    const client = @import("kernel_owner_client.zig");
+    const imports = @import("antfly_local_sources");
+    // Maintenance can briefly hold apply admission after open. Only
+    // retry an absent sample. A storage error must propagate immediately.
+    const observe = struct {
+        fn run(lease: client.Owner.Timeline, lineage: [16]u8) !?imports.storage_db_apply_receipts.visibility.TimelineProbe {
+            for (0..1000) |_| {
+                if (try lease.probeTimeline(lineage)) |result| return result;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.TimelineProbeTimeout;
+        }
+    }.run;
+    const sampleRows = struct {
+        fn run(lease: client.Owner.Timeline, lineage: [16]u8) !u128 {
+            for (0..1000) |_| {
+                return lease.committedRowTime(lineage) catch |err| switch (err) {
+                    error.StorageBusy => {
+                        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+            }
+            return error.TimelineProbeTimeout;
+        }
+    }.run;
+    const Stamp = @import("../data/statement_close.zig").Stamp;
+    const T = @FieldType(imports.storage_db_apply_receipts.visibility.Progress, "closed");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "group-21/table-db");
+    const path = try std.fs.path.join(a, &.{ root, "group-21", "table-db" });
+    defer a.free(path);
+    const realm: [32]u8 = @splat('a');
+    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 2);
+    const fence: imports.metadata_catalog_route_contract.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 8,
+        .table_id = 7,
+        .topology_epoch = 5,
+        .statement_timeline = timeline,
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    const route = try std.json.Stringify.valueAlloc(a, fence, .{});
+    defer a.free(route);
+    // Isolate the committed successor from the rollback and unresolved
+    // PREPARE cases below. Reopen after each transition, including replay.
+    for ([_]bool{ false, true }) |shrink| {
+        const vis = imports.storage_db_apply_receipts.visibility;
+        const ordered = @import("../data/statement_entry.zig");
+        const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "");
+        const target: ordered.Target = .{ .table = "docs", .fence = &fence, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } };
+        var change = ordered.SealCommand{ .action = .freeze, .prior_cut = @splat(8), .predecessor = .{ .term = 1, .index = 1 }, .seal = .{ .plan = @splat(9), .bounds = bounds } };
+        const cut: @FieldType(vis.Receiver, "split_destination") = .{ .marker = .{ .transition_id = 10, .attempt_epoch = 3, .source_group_id = 21, .destination_group_id = 22, .bootstrap_complete = true }, .sequence = 17 };
+        const digest = imports.storage_statement_read_fence.RankedRead.rangeDigest;
+        const next = if (shrink) digest("", "m") else bounds;
+        const receiver: vis.Receiver = if (shrink) .{ .split_source = .{ .cut = cut, .key = "m", .end = "" } } else .{ .retained = 0 };
+        if (shrink) {
+            change.seal.copy = try vis.SourceSeal.splitCopy(digest("m", ""), cut);
+            change.split = .{ .transition_id = 10, .attempt_epoch = 3, .destination_group_id = 22, .delta_sequence = 17, .destination_bounds = digest("m", "") };
+        }
+        const encoded = try change.encode(a, target);
+        defer a.free(encoded);
+        var decoded = try ordered.decode(a, target, encoded);
+        defer decoded.deinit(a);
+        try tmp.dir.createDirPath(std.testing.io, if (shrink) "left" else "successor");
+        const other = try std.fs.path.join(a, &.{ root, if (shrink) "left" else "successor" });
+        defer a.free(other);
+        const mount: abi.OpenRequest = .{ .path = .fromSlice(other), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
+        var parent: vis.Progress = undefined;
+        for (0..3) |phase| {
+            var replica = try client.Owner.open(mount);
+            defer replica.deinit();
+            const held = try replica.timelineOwner("docs", 21);
+            const identity: vis.Owner = .{ .lineage = timeline.lineage, .incarnation = held.binding.domain().? };
+            if (phase == 0) {
+                _ = try held.applyOrderedTimelineBaseline(.{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, T.tick(4), bounds);
+                try std.testing.expect(try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 2) == null);
+                continue;
+            }
+            if (phase == 1) parent = try readFixtureParent(held, timeline.lineage, bounds);
+            const install: vis.Entry = .{ .owner = identity, .term = 3, .index = 3, .predecessor = 2 };
+            try fixtureSuccessor(.check, held, install, next, &.{parent}, receiver);
+            if (shrink) {
+                try std.testing.expectError(error.InvalidTimelineOwner, fixtureSuccessor(.check, held, install, bounds, &.{parent}, .{ .retained = 0 }));
+                var wrong = receiver;
+                wrong.split_source.cut.sequence += 1;
+                try std.testing.expectError(error.InvalidTimelineBaseline, fixtureSuccessor(.check, held, install, next, &.{parent}, wrong));
+            }
+            if (phase == 1) {
+                // Ready replay validates all three commitments, including
+                // on a reopened owner with unchanged progress counters.
+                try std.testing.expectEqualDeep(parent, (try held.replayHead(timeline.lineage, bounds)).?);
+                try std.testing.expectEqualDeep(parent, try readFixtureParent(held, timeline.lineage, bounds));
+                try std.testing.expectError(if (shrink) error.InvalidTimelineOwner else error.InvalidTimelineBaseline, fixtureSuccessor(.verify, held, install, next, &.{parent}, receiver));
+            }
+            const result = try held.applyOrderedTimelineSuccessor(install, next, &.{parent}, receiver);
+            try std.testing.expectEqual(T.tick(4), result.progress.closed);
+            try std.testing.expectEqualDeep(result, try fixtureSuccessor(.verify, held, install, next, &.{parent}, receiver));
+            var stale = parent;
+            stale.seal.?.plan[0] ^= 1;
+            try std.testing.expectError(error.InvalidTimelineBaseline, held.applyOrderedTimelineSuccessor(install, next, &.{stale}, receiver));
+            try std.testing.expectError(error.InvalidTimelineBaseline, fixtureSuccessor(.verify, held, install, next, &.{stale}, receiver));
+        }
+    }
+    const open: abi.OpenRequest = .{ .path = .fromSlice(path), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
+    const close = try Stamp.encode(&fence, .{ .close = T.tick(11) });
+    {
+        var native = try client.Owner.open(open);
+        defer native.deinit();
+        var output: abi.StatementProgressResult = .{};
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_progress(null, &.{ .version = abi.abi_version - 1 }, &output));
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_at_raft_entry(null, &.{ .entry = .{ .version = abi.abi_version - 1 } }));
+        try std.testing.expectError(error.InvalidArgument, native.timelineOwner("docs", 22));
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_successor(null, &.{ .header = .{ .version = abi.abi_version - 1 } }, &output));
+        const held = try native.timelineOwner("docs", 21);
+        const probe_prior = struct {
+            fn run(owner: client.Owner.Timeline) !u64 {
+                for (0..1000) |_| {
+                    return owner.predecessor() catch |err| switch (err) {
+                        error.StorageBusy => {
+                            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                }
+                return error.TimelineProbeTimeout;
+            }
+        }.run;
+        try std.testing.expectEqual(@as(u64, 0), try probe_prior(held));
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_owner_statement_progress(native.handle, &.{
+            .operation = .predecessor,
+            .group_id = 21,
+            .table_name = .fromSlice("docs"),
+        }, &output));
+        try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
+        const domain = held.binding.domain() orelse return error.InvalidTimelineOwner;
+        var entry = imports.storage_db_apply_receipts.visibility.Entry{ .owner = .{ .lineage = timeline.lineage, .incarnation = domain }, .term = 1, .index = 1, .predecessor = 0 };
+        const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "");
+        entry.owner.incarnation[0] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds));
+        entry.owner.incarnation = domain;
+        try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4), imports.storage_statement_read_fence.RankedRead.rangeDigest("", "m")));
+        try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
+        const migration = @import("../metadata/storage/statement_activation.zig");
+        var signer = migration.StatementSigner{
+            .root = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root),
+            .pq = try imports.storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, root),
+        };
+        defer signer.deinit();
+        const range: migration.Range = .{
+            .group = 21,
+            .shard = 21,
+            .range = 21,
+            .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", ""),
+            .primary_root = held.binding.root,
+            .placement = .{ .node = 1, .store = 2, .replica = 21, .version = 1, .root = signer.root.root_incarnation },
+        };
+        const intent: migration.Intent = .{ .metadata_group = 1, .table = 7, .incarnation = realm, .generation = 1, .definition = @splat(7), .baseline = 4, .ranges = &.{range} };
+        const control = @import("../data/statement_route.zig");
+        const command = try control.encodeInstall(a, intent, try intent.digest(a), .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        }, 0);
+        defer a.free(command);
+        // A newly provisioned owner has no replacement generation yet.
+        // Zero is a real descriptor value, not a wildcard on later opens.
+        {
+            const current_generation = @import("antfly_local_sources").api_local_query_contract.backend_current_root_generation;
+            const initial = try control.encodeInstall(a, intent, try intent.digest(a), .{
+                .table = "docs",
+                .fence = &fence,
+                .descriptor = .{ .lsm_root_generation = current_generation, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+            }, 0);
+            defer a.free(initial);
+            const opened = try control.decodeInstall(a, 21, .{ .term = 1, .index = 1 }, initial);
+            defer opened.deinit();
+            try std.testing.expectEqual(current_generation, opened.record.descriptor.lsm_root_generation);
+            try std.testing.expect(!std.mem.eql(u8, command, initial));
+        }
+        const parsed = try control.decodeInstall(a, 21, .{ .term = 1, .index = 1 }, command);
+        defer parsed.deinit();
+        var stale = range.placement;
+        stale.version += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, parsed.applyReplica(a, stale, held));
+        try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
+        _ = try parsed.applyReplica(a, range.placement, held);
+        try std.testing.expectError(error.IncompatibleTimeline, probe_prior(held));
+        // A different replica replays the same command without the
+        // leader's physical root or a live metadata lookup.
+        {
+            var replica = std.testing.tmpDir(.{});
+            defer replica.cleanup();
+            const local_root = try replica.dir.realPathFileAlloc(std.testing.io, ".", a);
+            defer a.free(local_root);
+            try replica.dir.createDirPath(std.testing.io, "group-21/table-db");
+            const secondary = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, local_root);
+            const placement: @TypeOf(range.placement) = .{ .node = 2, .store = 3, .replica = 22, .version = 1, .root = secondary.root_incarnation };
+            {
+                var follower = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, local_root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+                defer follower.deinit();
+                try std.testing.expectError(error.InvalidTimelineOwner, follower.installStatementAtRaftEntry(a, &parsed, range.placement));
+                try follower.installStatementAtRaftEntry(a, &parsed, placement);
+                try follower.installStatementAtRaftEntry(a, &parsed, placement);
+            }
+            const local_path = try std.fs.path.join(a, &.{ local_root, "group-21", "table-db" });
+            defer a.free(local_path);
+            var replica_open = open;
+            replica_open.path = .fromSlice(local_path);
+            var remount = try client.Owner.open(replica_open);
+            defer remount.deinit();
+            const secondary_view = try remount.timelineOwner("docs", 21);
+            const progress = try observe(secondary_view, timeline.lineage) orelse return error.ExpectedTimeline;
+            try std.testing.expect(progress.binding.root != held.binding.root);
+            try std.testing.expectEqual(T.tick(4), progress.progress.closed);
+            try std.testing.expectEqual(1, progress.progress.position.index);
+        }
+        const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, &signer);
+        try ack.verify(try intent.digest(a), range, signer.pin());
+        const stored = try parsed.record.encode(a, 21);
+        defer a.free(stored);
+        const retained = try control.decode(a, 21, stored);
+        defer retained.deinit();
+        const accepted = try intent.digest(a);
+        const replacement_ack = try migration.Ack.recover(a, intent, accepted, &retained.value, range.placement, held, &signer);
+        try replacement_ack.verify(accepted, range, signer.pin());
+        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.recover(a, intent, accepted, &retained.value, stale, held, &signer));
+        var changed_cut = intent;
+        changed_cut.definition = @splat(8);
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Ack.recover(a, changed_cut, try changed_cut.digest(a), &retained.value, range.placement, held, &signer));
+        const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds);
+        try std.testing.expectError(error.IncompatibleTimeline, observe(held, @splat(6)));
+        try std.testing.expectEqualDeep(installed, try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds));
+        var batch: db_mod.types.BatchRequest = .{ .timestamp_ns = 17, .writes = &.{.{ .key = "item", .value = "{}" }} };
+        if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) batch.source_producer = .ordinary;
+        const rows = try imports.api_internal_batch.encodeBatchRequest(a, batch);
+        defer a.free(rows);
+        const stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 6, .dependency = T.tick(8) } });
+        // The dependency, not the producer's physical clock, sets this
+        // timestamp. A duplicate must not announce the head again.
+        const local_assignment = (try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2)) orelse return error.ExpectedTimeline;
+        try std.testing.expect(try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2) == null);
+        const after = (try observe(held, timeline.lineage)) orelse return error.ExpectedTimeline;
+        try std.testing.expectEqual(try T.tick(8).next(), after.progress.last);
+        try std.testing.expectEqual(@backingInt(after.progress.last), std.mem.readInt(u128, &local_assignment, .big));
+        // Host cursor lost after INSTALL + rows reached the mounted store.
+        try parsed.replayReplica(a, stale, held);
+        try std.testing.expectEqualDeep(after, (try observe(held, timeline.lineage)).?);
+        var alien = stale;
+        alien.store += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, parsed.replayReplica(a, alien, held));
+        try std.testing.expectError(error.InvalidTimelineBaseline, @import("committed_entry_fixture.zig").verifyTimelineBaseline(held, entry, T.tick(4), bounds));
+        // A committed row closes through its own assignment. The idle
+        // close below advances the floor without assigning another row.
+        try std.testing.expectEqual(after.progress.last, after.progress.closed);
+        var obsolete = fence;
+        obsolete.route.group_id = 22;
+        const wrong = try std.json.Stringify.valueAlloc(a, obsolete, .{});
+        defer a.free(wrong);
+        try std.testing.expectError(error.InvalidArgument, applyTimelineFixtureEntry(&native, wrong, close, "", 1, 3));
+        // Even a duplicate receipt cannot certify a foreign timeline.
+        obsolete = fence;
+        obsolete.statement_timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3);
+        const foreign = try std.json.Stringify.valueAlloc(a, obsolete, .{});
+        defer a.free(foreign);
+        const wrong_row = try Stamp.encode(&obsolete, .{ .rows = .{ .lineage = obsolete.statement_timeline.?.lineage, .physical = 6 } });
+        try std.testing.expectError(error.IncompatibleTimeline, applyTimelineFixtureEntry(&native, foreign, wrong_row, rows, 1, 2));
+        const wrong_close = try Stamp.encode(&obsolete, .{ .close = T.tick(11) });
+        try std.testing.expectError(error.IncompatibleTimeline, applyTimelineFixtureEntry(&native, foreign, wrong_close, "", 1, 2));
+        try std.testing.expectEqualDeep(after, (try observe(held, timeline.lineage)).?);
+    }
+    {
+        const ordered = @import("../data/statement_entry.zig");
+        const target: ordered.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        var source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+        defer source.deinit();
+        const bytes = try ordered.encode(a, target, .{ .close = T.tick(11) }, null);
+        defer a.free(bytes);
+        try std.testing.expectError(error.InvalidTimelinePosition, driveFixtureStatement(&source, 22, target, .{ .term = 1, .index = 3 }, bytes, .control));
+        try driveFixtureStatement(&source, 21, target, .{ .term = 1, .index = 3 }, bytes, .control);
+        // Exercise a surviving range on a table-wide topology change.
+        // Neither a freeze nor a release assigns a new document timestamp.
+        var change = ordered.SealCommand{
+            .action = .freeze,
+            .prior_cut = @splat(8),
+            .predecessor = .{ .term = 1, .index = 3 },
+            .seal = .{ .plan = @splat(9), .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", ""), .copy = @splat(0) },
+        };
+        for (4..6) |index| {
+            const encoded = try change.encode(a, target);
+            defer a.free(encoded);
+            for (0..2) |_| try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, encoded, .control);
+            // Cold verification after losing the host's catalog and owner cache.
+            source.deinit();
+            source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+            var mounted = try client.Owner.open(open);
+            defer mounted.deinit();
+            const verifier = try mounted.timelineOwner("docs", 21);
+            const point = try readFixtureParent(verifier, timeline.lineage, change.seal.bounds);
+            try std.testing.expectEqual(index, point.position.index);
+            if (index == 4) {
+                try std.testing.expectEqualDeep(change.seal, point.seal orelse return error.MissingTimelineSeal);
+                try std.testing.expectError(error.StorageBusy, verifier.committedRowTime(timeline.lineage));
+            } else try std.testing.expect(point.seal == null);
+            change.action = .release;
+            change.predecessor = .{ .term = 2, .index = index };
+        }
+        // A close-only historical mount has no prepared graph catalog.
+        // Drive the production control worker through the transition.
+        try source.startApplyControl(std.testing.io);
+        // Use the compiled owner boundary, not a direct DB call. The
+        // reservation advances assignment but never closes the range.
+        const begin = try ordered.encodeParticipant(a, target, .{
+            .id = @splat(81),
+            .groups = &.{ 21, 34 },
+            .operation = .{ .begin = .{ .timestamp = 100, .created = 100 } },
+        });
+        defer a.free(begin);
+        const prepare = try ordered.encodeParticipant(a, target, .{
+            .id = @splat(81),
+            .groups = &.{ 21, 34 },
+            .operation = .{ .prepare = .{
+                .physical = 12,
+                .dependency = @bitCast(std.mem.nativeToBig(u128, @backingInt(T.tick(11)))),
+                .proposed = @bitCast(std.mem.nativeToBig(u128, @backingInt(T.tick(13)))),
+                .writes = &.{.{ .key = "prepared", .value = "{}" }},
+                .deletes = &.{},
+            } },
+        });
+        defer a.free(prepare);
+        for ([_][]const u8{ begin, prepare }, 6..) |command, index| {
+            for (0..2) |_| {
+                try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, command, .participant);
+            }
+        }
+    }
+    {
+        // Recover the prefix after the later PREPARE reached native
+        // storage but before the host recorded its apply watermark.
+        const ordered = @import("../data/statement_entry.zig");
+        const target: ordered.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        var replica = try client.Owner.open(open);
+        defer replica.deinit();
+        const change = ordered.SealCommand{
+            .action = .freeze,
+            .prior_cut = @splat(8),
+            .predecessor = .{ .term = 1, .index = 3 },
+            .seal = .{ .plan = @splat(9), .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "") },
+        };
+        const encoded = try change.encode(a, target);
+        defer a.free(encoded);
+        var decoded = try ordered.decode(a, target, encoded);
+        defer decoded.deinit(a);
+        try std.testing.expect(try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 4) == null);
+    }
+    const committed = @backingInt(try T.tick(8).next());
+    {
+        var reopened = try client.Owner.open(open);
+        defer reopened.deinit();
+        const recovered = try reopened.timelineOwner("docs", 21);
+        try std.testing.expectError(error.StorageBusy, readFixtureParent(recovered, timeline.lineage, imports.storage_statement_read_fence.RankedRead.rangeDigest("", "")));
+        const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
+        try std.testing.expectEqual(7, probe.progress.position.index);
+        try std.testing.expect((try recovered.participant(timeline.lineage, @splat(82))).phase == .absent);
+        const recovered_vote = try recovered.participant(timeline.lineage, @splat(81));
+        try std.testing.expect(recovered_vote.phase == .prepared and recovered_vote.certified == 0);
+        try std.testing.expectEqual(0, recovered_vote.ordinal);
+        try std.testing.expectEqualSlices(u64, &.{ 21, 34 }, recovered_vote.groups[0..recovered_vote.count]);
+        try std.testing.expectEqual(@backingInt(T.tick(13)), std.mem.readInt(u128, &recovered_vote.logical, .big));
+        try std.testing.expectEqual(T.tick(11), probe.progress.closed);
+        try std.testing.expectEqual(T.tick(13), probe.progress.last);
+        var collision: db_mod.types.BatchRequest = .{ .timestamp_ns = 19, .writes = &.{.{ .key = "prepared", .value = "{}" }} };
+        if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) collision.source_producer = .ordinary;
+        const rejected = try imports.api_internal_batch.encodeBatchRequest(a, collision);
+        defer a.free(rejected);
+        const conflict_stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 19, .dependency = T.tick(13) } });
+        for (0..2) |_| try std.testing.expectError(error.IntentConflict, applyTimelineFixtureEntry(&reopened, route, conflict_stamp, rejected, 2, 8));
+        const conflict = try observe(recovered, timeline.lineage) orelse return error.ExpectedTimeline;
+        try std.testing.expectEqual(8, conflict.progress.position.index);
+        try std.testing.expectEqual(probe.progress.last, conflict.progress.last);
+        try std.testing.expectEqual(probe.progress.closed, conflict.progress.closed);
+        try std.testing.expectEqualDeep(recovered_vote, try recovered.participant(timeline.lineage, @splat(81)));
+        try std.testing.expectEqual(committed, try sampleRows(recovered, timeline.lineage));
+        try std.testing.expectError(error.IncompatibleTimeline, sampleRows(recovered, @splat(6)));
+        // The later reservation must not turn into a row clock during
+        // abort or restore. Repeat delivery after a lost acknowledgement.
+        const ordered = @import("../data/statement_entry.zig");
+        const target: ordered.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        // A coordinator can abort its recovered reservation without a peer.
+        const NoPeers = struct {
+            pub fn read(_: @This(), _: u64, _: [16]u8) !ordered.ParticipantProbe {
+                return error.UnexpectedParticipantRead;
+            }
+        };
+        const abort_plan = try ordered.DecisionPlan.collect(@splat(81), false, 100, recovered_vote, NoPeers{});
+        const abort_entry = try abort_plan.encode(a, target, &recovered_vote);
+        defer a.free(abort_entry);
+        var decoded = try ordered.decode(a, target, abort_entry);
+        defer decoded.deinit(a);
+        for (0..2) |_| try std.testing.expect(try applyTimelineFixtureEntry(&reopened, route, decoded.stamp, decoded.participant_body.?, 3, 9) == null);
+    }
+    var restored = try client.Owner.open(open);
+    defer restored.deinit();
+    const after_abort = try restored.timelineOwner("docs", 21);
+    const durable = (try observe(after_abort, timeline.lineage)) orelse return error.ExpectedTimeline;
+    try std.testing.expectEqual(9, durable.progress.position.index);
+    try std.testing.expectEqual(T.tick(13), durable.progress.last);
+    try std.testing.expectEqual(T.tick(11), durable.progress.closed);
+    try std.testing.expectEqual(.aborted, (try after_abort.participant(timeline.lineage, @splat(81))).phase);
+    try std.testing.expectEqual(committed, try sampleRows(after_abort, timeline.lineage));
 }

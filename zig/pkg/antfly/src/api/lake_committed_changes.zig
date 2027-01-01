@@ -15,6 +15,7 @@
 
 //! Resolve logical images for a catalog-committed Iceberg WAL group.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const ingestion = @import("../serverless/lake_ingestion.zig");
 const lookup = @import("lake_sql_cursor.zig").lookupSnapshotRow;
@@ -229,7 +230,7 @@ fn decodeVector(a: A, scope: [32]u8, text: []const u8) ![]const TablePosition {
     const len = codec.calcSizeForSlice(text) catch return error.ChangefeedResynchronizationRequired;
     const bytes = try a.alloc(u8, len);
     codec.decode(bytes, text) catch return error.ChangefeedResynchronizationRequired;
-    const vector = std.json.parseFromSliceLeaky(StreamVector, a, bytes, .{}) catch |err| switch (err) {
+    const vector = record_reader.parseFromSliceLeaky(StreamVector, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ChangefeedResynchronizationRequired,
     };

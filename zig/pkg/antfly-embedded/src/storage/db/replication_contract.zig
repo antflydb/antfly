@@ -63,6 +63,7 @@ pub const BorrowedCapture = struct {
 pub const CommitRequirements = struct {
     synchronous: bool = false,
     durable_outbox: bool = false,
+    acknowledgement: ?outbox.Acknowledgement = null,
     preflight: bool = false,
 };
 
@@ -81,6 +82,26 @@ pub const AsyncEffectMirror = struct {
             std.meta.eql(self.requirements, other.requirements) and self.publisher.vtable.equal_capture(self, other);
     }
 
+    pub fn recoveryBinding(self: AsyncEffectMirror) outbox.RecoveryBinding {
+        return .{ .authority = self.publisher.identity(), .acknowledgement = self.requirements.acknowledgement };
+    }
+
+    /// Check while holding the transition fence. A stronger synchronous
+    /// policy is admissible only on the original publisher and stores.
+    pub fn requireRecoveryBinding(self: AsyncEffectMirror, expected: outbox.RecoveryBinding) !void {
+        try expected.authority.validate();
+        if (!std.meta.eql(expected.authority, self.publisher.identity())) return error.PrimaryFenced;
+        if (expected.acknowledgement) |minimum| {
+            if (minimum.required == 0) return error.InvalidHAOutbox;
+            if (!self.requirements.durable_outbox or !self.requirements.synchronous or
+                !minimum.satisfiedBy(self.requirements.acknowledgement)) return error.SyncPolicyUnsatisfied;
+        }
+    }
+
+    pub fn pending(self: AsyncEffectMirror, alloc: std.mem.Allocator, from_lsn: u64, payload: []const u8) !outbox.Encoded {
+        return outbox.encodeBoundPending(alloc, from_lsn, payload, self.recoveryBinding());
+    }
+
     pub fn notePublished(self: AsyncEffectMirror, lsn: u64) void {
         self.publisher.vtable.note_published(self, lsn);
     }
@@ -89,8 +110,8 @@ pub const AsyncEffectMirror = struct {
     }
 };
 
-/// Standalone compiled owners publish ordinary batches via the host. Only
-/// generated context assets need a local transactional publisher and outbox.
+/// Compiled owners use the same role gate and publisher for locally
+/// committed batches and generated assets. The database owns the outbox.
 /// Validate the native layouts before copying either borrowed callback view.
 pub const ContextAssetReplication = struct {
     mirror: ?AsyncEffectMirror = null,
@@ -102,6 +123,8 @@ pub const ContextAssetReplication = struct {
         var layout = native.TypeContract.of(ContextAssetReplication);
         layout.layout_id ^= std.math.rotl(u64, native.shallowLayoutId(AsyncEffectMirror), 7) ^
             std.math.rotl(u64, native.shallowLayoutId(Publisher.VTable), 17) ^
+            std.math.rotl(u64, native.shallowLayoutId(Publisher.Identity), 21) ^
+            std.math.rotl(u64, native.shallowLayoutId(outbox.DurableReplicationOutbox), 23) ^
             std.math.rotl(u64, native.shallowLayoutId(PublishedWriteState.VTable), 29) ^
             std.math.rotl(u64, native.shallowLayoutId(SharedWriteGate), 41);
         break :blk layout;
@@ -138,7 +161,7 @@ pub const Publisher = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
-    pub const Identity = struct { table_id: u64, shard_id: u64, timeline_id: u64, epoch: u64 };
+    pub const Identity = outbox.Authority;
     pub const RecordAdmission = struct {
         kind: outbox.Kind,
         codec: @import("replication_record.zig").PayloadCodec,

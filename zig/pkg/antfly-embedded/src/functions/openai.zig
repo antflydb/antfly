@@ -16,6 +16,7 @@
 //! Translate the shared decision contract using types generated from OpenAI's
 //! published OpenAPI schema. Allocations belong to a request arena.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const api = @import("openai_api");
 const d = @import("decisions.zig");
 
@@ -62,7 +63,7 @@ fn addProbability(a: std.mem.Allocator, distribution: *d.Json, key: []const u8, 
 }
 
 pub fn response(a: std.mem.Allocator, questions: d.Json, source: d.Json) !d.Json {
-    const parsed = std.json.parseFromValueLeaky(api.DecisionResponse, a, source, .{ .ignore_unknown_fields = true }) catch |err| {
+    const parsed = record_reader.parseFromValueLeaky(api.DecisionResponse, a, source, .{ .ignore_unknown_fields = true }) catch |err| {
         return if (err == error.OutOfMemory) err else error.InvalidDecisionOutput;
     };
     if (parsed.answers.len != questions.object.count()) return error.InvalidDecisionOutput;

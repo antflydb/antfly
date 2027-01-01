@@ -16,6 +16,7 @@
 //! First TEMP namespace admission pins its actual metadata backend. Neither a
 //! connection token nor an API process epoch is a backend registration.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const namespaces = @import("temporary_namespace_index.zig");
@@ -96,7 +97,7 @@ pub fn read(a: A, reader: anytype, group: u64, namespace: u64) !?Binding {
     var buffer: [256]u8 = undefined;
     const bytes = (try optional(reader, try namespaceKey(&buffer, group, namespace))) orelse return null;
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidSqlTemporaryNamespace;
-    var parsed = std.json.parseFromSlice(Binding, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlTemporaryNamespace;
+    var parsed = record_reader.parseFromSlice(Binding, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlTemporaryNamespace;
     defer parsed.deinit();
     const value = parsed.value;
     try value.validate();

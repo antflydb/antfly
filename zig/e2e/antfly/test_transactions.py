@@ -638,7 +638,9 @@ def test_quepaxa_remote_occ_retries_unavailable_owner_probe(
     api = replicated_api
     tables = _create_replicated_occ_tables(cluster, api.s)
 
-    probes = []
+    # Each table has its own owner qualification. Their responses can
+    # interleave when both transaction participants are remote.
+    probes = {}
     observe = owner_link_fault.observe_response
 
     def lose_first_owner_reply(index, body, response):
@@ -647,8 +649,9 @@ def test_quepaxa_remote_occ_retries_unavailable_owner_probe(
         if not path.endswith("/history/owner-v1"):
             return
         with owner_link_fault.lock:
-            probes.append((path, index))
-            if len(probes) == 1:
+            attempts = probes.setdefault(path, [])
+            attempts.append(index)
+            if len(attempts) == 1:
                 raise requests.ConnectionError(
                     "drop the first owner qualification reply"
                 )
@@ -660,8 +663,9 @@ def test_quepaxa_remote_occ_retries_unavailable_owner_probe(
             frontend, *tables, sync_level="write", seed_api=api
         )
 
-    assert len(probes) >= 2, probes
-    assert probes[0][0] == probes[1][0] and probes[0][1] != probes[1][1], probes
+    assert len(probes) == len(tables), probes
+    for attempts in probes.values():
+        assert len(attempts) >= 2 and attempts[0] != attempts[1], probes
 
 
 @both_replication_backends

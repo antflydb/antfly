@@ -69,9 +69,13 @@ pub const Scratch = struct {
     }
 
     pub inline fn identityKey(self: *Scratch, document: []const u8) ![]const u8 {
+        return self.ordinalKey(document, false);
+    }
+
+    pub inline fn ordinalKey(self: *Scratch, document: []const u8, comptime live: bool) ![]const u8 {
         const output = try self.buffer(try std.math.add(usize, keys.encodedComponentLen(document), 2), 1);
         output[0] = keys.identity_namespace;
-        output[1] = keys.identity_doc_to_ordinal_kind;
+        output[1] = if (live) keys.identity_live_doc_to_ordinal_kind else keys.identity_doc_to_ordinal_kind;
         _ = keys.encodeComponent(output[2..], document);
         return output;
     }

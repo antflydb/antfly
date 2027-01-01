@@ -29,8 +29,8 @@ pub const RaftLog = struct {
     applied: types.Index = 0,
 
     pub fn init(alloc: std.mem.Allocator, storage: storage_mod.Storage) !RaftLog {
-        var snapshot = try storage.snapshot(alloc);
-        defer snapshot.deinit(alloc);
+        var metadata = try storage.snapshotMetadata(alloc);
+        defer metadata.deinit(alloc);
 
         const first_index = try storage.firstIndex();
         const last_index = try storage.lastIndex();
@@ -57,9 +57,9 @@ pub const RaftLog = struct {
             .entries = loaded_entries,
             .stable_index = last_index,
             .persisting_index = last_index,
-            .committed = snapshot.metadata.index,
-            .applying = snapshot.metadata.index,
-            .applied = snapshot.metadata.index,
+            .committed = metadata.index,
+            .applying = metadata.index,
+            .applied = metadata.index,
         };
     }
 

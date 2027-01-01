@@ -18,6 +18,7 @@
 //! Inheriting prior producers' transitive proofs would defeat that bound and
 //! eventually make every new segment depend on the entire conversation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const groups = @import("../group_sources.zig");
 const state = @import("../group_source_state.zig");
 const identity = @import("../group_source_identity.zig");
@@ -68,7 +69,7 @@ pub fn capture(a: A, store: *Store, request: requests.GeneratedEnrichmentRequest
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const owned = arena.allocator();
-    const config = try std.json.parseFromSliceLeaky(groups.PriorContext, owned, request.prior_context_json, .{});
+    const config = try record_reader.parseFromSliceLeaky(groups.PriorContext, owned, request.prior_context_json, .{});
     try config.validate();
     const source = try std.json.parseFromSliceLeaky(std.json.Value, owned, raw, .{});
     if (source != .object) return error.GroupedSourceCorrupt;

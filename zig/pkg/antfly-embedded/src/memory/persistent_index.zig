@@ -18,6 +18,7 @@
 //! are record references, never source text. The caller atomically publishes a
 //! root with its authority revision; staging nodes alone conveys no authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const Root = ?[]const u8;
 pub const Store = struct {
@@ -66,7 +67,7 @@ pub const Index = struct {
         if (self.nodes.get(root)) |node| return node;
         const raw = (try self.store.get(self.store.ptr, self.a, try std.mem.concat(self.a, u8, &.{ self.prefix, root }))) orelse return error.MemoryCorruptState;
         if (raw.len > 16384 or !std.mem.eql(u8, root, try digest(self.a, raw))) return error.MemoryCorruptState;
-        const node = try std.json.parseFromSliceLeaky(Node, self.a, raw, .{ .allocate = .alloc_always });
+        const node = try record_reader.parseFromSliceLeaky(Node, self.a, raw, .{ .allocate = .alloc_always });
         if (node.version != 1 or node.height == 0 or node.height > max_height or node.size == 0 or node.key.len == 0 or node.key.len > 1024 or node.value.len > 4096) return error.MemoryCorruptState;
         if (node.left) |child| if (!validRoot(child)) return error.MemoryCorruptState;
         if (node.right) |child| if (!validRoot(child)) return error.MemoryCorruptState;

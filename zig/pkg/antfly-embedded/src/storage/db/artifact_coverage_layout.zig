@@ -49,19 +49,38 @@ pub const Layout = struct {
         self.arena.deinit();
     }
 
-    /// Deleting a primary must also withdraw outcomes with no physical
-    /// artifact (skips and terminal failures). Only touch this epoch's keys.
+    const Reason = enum { publication, primary_delete, retained_delete };
+
+    /// A range shrink already removed retained documents from the counters.
+    /// Scrubbing their physical rows still withdraws this epoch's markers.
+    pub fn retirePrimary(self: *const Layout, alloc: std.mem.Allocator, txn: anytype, document: []const u8) !void {
+        if (self.entries.len == 0) return;
+        const ranges = @import("range_state.zig");
+        const raw = txn.get(ranges.range_key) catch |err| switch (err) {
+            error.NotFound => return self.retire(alloc, txn, document),
+            else => return err,
+        };
+        if ((try ranges.decodeRangeBorrowed(raw)).contains(document)) return self.retire(alloc, txn, document);
+        return self.removeMarkers(alloc, txn, document, .retained_delete);
+    }
+
+    /// Guarded rollback has its own proof that these outcomes were counted.
     pub fn retire(self: *const Layout, alloc: std.mem.Allocator, txn: anytype, document: []const u8) !void {
+        return self.removeMarkers(alloc, txn, document, .primary_delete);
+    }
+
+    /// Withdraw outcomes even without a physical artifact (skips and failures).
+    fn removeMarkers(self: *const Layout, alloc: std.mem.Allocator, txn: anytype, document: []const u8, comptime reason: Reason) !void {
         for (self.entries) |entry| {
             const marker = try alloc.alloc(u8, entry.prefix.len + keys.encodedComponentLen(document));
             defer alloc.free(marker);
             @memcpy(marker[0..entry.prefix.len], entry.prefix);
             _ = keys.encodeComponent(marker[entry.prefix.len..], document);
-            try transition(txn, marker, entry.counters, null, .primary_delete);
+            try transition(txn, marker, entry.counters, null, reason);
         }
     }
 
-    pub fn transition(txn: anytype, marker: []const u8, counters: [3][]const u8, target: ?usize, comptime reason: enum { publication, primary_delete }) !void {
+    pub fn transition(txn: anytype, marker: []const u8, counters: [3][]const u8, target: ?usize, comptime reason: Reason) !void {
         const previous_raw = txn.get(marker) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
@@ -69,7 +88,7 @@ pub const Layout = struct {
         const previous: ?usize = if (previous_raw) |raw| for (outcomes, 0..) |name, index| {
             if (std.mem.eql(u8, name, raw)) break index;
         } else return error.InvalidDerivedCoverageOutcome else null;
-        if (reason == .primary_delete and previous == null) return;
+        if (reason != .publication and previous == null) return;
         var counts: [3]u64 = undefined;
         for (counters, 0..) |counter, index| {
             const raw = txn.get(counter) catch |err| switch (err) {
@@ -81,6 +100,7 @@ pub const Layout = struct {
         // Even an unchanged marker needs a complete accounting baseline.
         // Otherwise an old marker can certify a new publication while its
         // generation is still missing the counters required for drain/seal.
+        if (reason == .retained_delete) return txn.delete(marker);
         if (previous == target) return;
         for (counts, 0..) |old_count, index| {
             if (previous != index and target != index) continue;

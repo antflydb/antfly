@@ -147,7 +147,7 @@ def test_native_sql_validation_preserves_uuid_rows_through_failure_and_restart()
         server.stop(test_failed=failed)
 
 
-@_replication_backends(enroll_store_roots=True)
+@_replication_backends()
 def test_distributed_sql_validation_receipts_survive_cold_majorities(
     three_by_three_backup_cluster,
 ):

@@ -19,7 +19,12 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .quepaxa import require_generation_selector
+from .quepaxa import (
+    CATALOG_BINDING_FIELDS,
+    CATALOG_GROUP,
+    require_catalog_binding,
+    require_generation_selector,
+)
 from .standby_seed import SEEDS
 from .replica_directories import (
     ISSUER_JOBS,
@@ -41,6 +46,8 @@ RAFT_SNAPSHOT_OWNER = re.compile(
 )
 ARCHIVE_CIPHERS = ("aes256-gcm",)
 NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
+NATIVE_RETURN_BUNDLE_FORMAT = "native_return_bundle"
+RAFT_TRANSFER_FORMAT = "raft_snapshot_transfer"
 TENANT_SNAPSHOT = "tenant_snapshot"
 BACKUP_FORMATS = frozenset(
     {"afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "native_repository"}
@@ -132,6 +139,22 @@ PRIMARY_CIPHERS = {
 MANAGED_CIPHERS = tuple(
     field for fields in PRIMARY_CIPHERS.values() for field in fields.values()
 )
+
+
+def require_no_checkpoint_pins(row, fmt):
+    """A directory receipt describes the current envelope only.
+
+    An in-flight checkpoint may still own its predecessor after rewrap.
+    Wait for all pins to drain and collect fresh evidence. The native writer
+    omits an empty set, and an explicit empty array is also unambiguous.
+    """
+    if "pinned_checkpoints" not in row:
+        return
+    pins = row["pinned_checkpoints"]
+    if fmt != "directory_key" or not isinstance(pins, list):
+        raise ValueError("invalid pinned checkpoint inventory")
+    if pins:
+        raise ValueError("directory still has pinned checkpoints")
 
 
 def managed_suites(row, role, check_ciphers, *, flat=False):
@@ -370,11 +393,18 @@ def snapshot_identity(copy):
     validate_wal_owner(
         copy["owner"], group=cut_number(copy, "group") if "group" in copy else None
     )
+    return _snapshot_file_identity(
+        copy["owner"], cut_number(copy, "index"), cut_number(copy, "term")
+    )
+
+
+def _snapshot_file_identity(owner, index, term):
+    """Mirror the shared file-key binding after verifying the family's owner."""
     digest = hashlib.sha256(
         b"antfly/raft/snapshot/replica-cut/v1\x00"
-        + cut_number(copy, "index").to_bytes(8, "little")
-        + cut_number(copy, "term").to_bytes(8, "little")
-        + copy["owner"].encode()
+        + index.to_bytes(8, "little")
+        + term.to_bytes(8, "little")
+        + owner.encode()
     )
     return "antfly/raft/snapshot/file-key/v1", digest.hexdigest()
 
@@ -447,6 +477,7 @@ class EnvelopeDependency:
     @staticmethod
     def check_replica_policy(row, path, *, owner=None):
         """Match enrollment to an independently constructed replica directory."""
+        require_no_checkpoint_pins(row, "directory_key")
         if (
             row.get("index_format") not in ("primary", "graph")
             or row.get("required_wal_cipher") != "aes256-gcm"
@@ -493,6 +524,7 @@ class EnvelopeDependency:
     def retained_directory_policy(cls, row, *, path="", owner=None, required=False):
         """An older key-only audit may omit both settings, never just one."""
         if not required and not any(field in row for field in DIRECTORY_POLICY_FIELDS):
+            require_no_checkpoint_pins(row, "directory_key")
             return None
         return cls.check_directory_policy(row, path=path, owner=owner)
 
@@ -995,6 +1027,8 @@ def valid_transfer_scope(scope):
     )
 
 
+# Bound only the immutable import. The post-cut Raft journal can grow independently.
+MAX_NATIVE_RETURN_RECEIPTS = 4096
 RAFT_TRANSFER_FIELDS = (
     "transfer_scope",
     "payload_key_id",
@@ -1007,11 +1041,23 @@ RAFT_TRANSFER_FIELDS = (
 _RAFT_SNAPSHOT_FIELDS = frozenset(
     (
         *RAFT_TRANSFER_FIELDS,
+        "native_return",
         "transfer_dependencies",
         "transfer_materialization",
         "transfer_ciphers",
     )
 )
+# The transfer inside a checksummed Raft container authenticates no WAL owner.
+RAFT_TRANSFER_CUT = frozenset({"group", "index", "term", "digest", "transfer_scope"})
+RAFT_TRANSFER_REPORT_FIELDS = (_RAFT_SNAPSHOT_FIELDS - {"native_return"}) | {
+    *RAFT_TRANSFER_CUT,
+    "format",
+    "outer_protected",
+    "size_bytes",
+    "sha256",
+}
+
+
 _DIRECTORY_RECOVERY_FIELDS = frozenset(
     (
         "managed_checkpoint_verification",
@@ -1020,22 +1066,120 @@ _DIRECTORY_RECOVERY_FIELDS = frozenset(
         "quepaxa_history",
         "quepaxa_package_sha256",
         "quepaxa_transfer",
+        "quepaxa_catalog_snapshot",
     )
 )
 
 
 def check_nested_dependencies(fmt, row):
     """Reject nested key claims that the selected artifact decoder would skip."""
+    require_no_checkpoint_pins(row, fmt)
     if fmt != "directory_key" and not _DIRECTORY_RECOVERY_FIELDS.isdisjoint(row):
         raise ValueError("unexpected directory recovery evidence")
-    if fmt != "raft_snapshot" and not _RAFT_SNAPSHOT_FIELDS.isdisjoint(row):
+    if fmt != NATIVE_RETURN_BUNDLE_FORMAT and "transfer" in row:
+        raise ValueError("unexpected native return transfer evidence")
+    if fmt != RAFT_TRANSFER_FORMAT and "outer_protected" in row:
+        raise ValueError("unexpected Raft transfer container claim")
+    snapshot_fields = _RAFT_SNAPSHOT_FIELDS
+    if fmt == RAFT_TRANSFER_FORMAT:
+        if (
+            row.get("outer_protected") is not False
+            or {
+                "owner",
+                "key_dependency",
+                "wrapping_key_id",
+                "envelope_cipher",
+                "cipher",
+                "ciphertext_digest",
+            }
+            & row.keys()
+        ):
+            raise ValueError("unexpected Raft transfer envelope")
+        snapshot_fields = {"native_return"}
+    if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+        if {
+            "key_dependency",
+            "wrapping_key_id",
+            "wrappers",
+            "envelope_cipher",
+        } & row.keys():
+            raise ValueError("unexpected outer native return envelope")
+        snapshot_fields = snapshot_fields - {"transfer_scope"}
+    if fmt != "raft_snapshot" and not snapshot_fields.isdisjoint(row):
         raise ValueError("unexpected Raft snapshot transfer evidence")
+
+
+# These claims are meaningful only at the level that decodes them. In
+# particular, a report projection must not silently discard an additional
+# application key or a second set of managed table descriptors.
+SINGLE_KEY_FIELDS = frozenset({"wrapping_key_id", "key_dependency"})
+TABLE_KEY_FIELDS = frozenset(
+    {"file_wrapping_key_id", "field_wrapping_key_id", "key_dependencies"}
+)
+COMPONENT_FIELDS = (
+    SINGLE_KEY_FIELDS
+    | TABLE_KEY_FIELDS
+    | {
+        "data_key_id",
+        "wrappers",
+        "native_primaries",
+        "tables",
+        "managed_tables",
+        "ordinary_tables",
+    }
+)
+
+
+def check_component_fields(row, allowed):
+    if not (COMPONENT_FIELDS - allowed).isdisjoint(row):
+        raise ValueError("unexpected key claim outside its retained component")
+
+
+def check_nested_key_claims(row, allowed=frozenset()):
+    """Never ignore a dependency the enclosing receipt cannot account for."""
+    check_nested_dependencies(None, row)
+    check_component_fields(row, allowed)
+
+
+def raft_return_binding(snapshot):
+    """Protected Raft imports retain the approved request-ordered receipt digest."""
+    binding = snapshot.get("native_return")
+    if binding is None:
+        return None
+    if (
+        not isinstance(binding, dict)
+        or binding.keys()
+        != {"plan_sha256", "cut", "receipt_set_sha256", "receipt_count"}
+        or any(
+            not isinstance(binding[field], str)
+            or not re.fullmatch("[0-9a-f]{64}", binding[field])
+            for field in ("plan_sha256", "receipt_set_sha256")
+        )
+        or type(snapshot.get("index")) is not int
+        or type(binding["cut"]) is not int
+        or not 2 <= binding["cut"] <= snapshot["index"] < 2**64
+        or type(binding["receipt_count"]) is not int
+        or not 0 <= binding["receipt_count"] < binding["cut"]
+        or binding["receipt_count"] > MAX_NATIVE_RETURN_RECEIPTS
+        or not valid_transfer_scope(snapshot.get("transfer_scope"))
+    ):
+        raise ValueError("invalid native Raft return binding")
+    return binding
 
 
 def raft_transfer_roles(receipt):
     """Check the role of every transfer key before deduplicating dependencies."""
+    if raft_return_binding(receipt) is not None and (
+        any(field not in receipt for field in RAFT_TRANSFER_FIELDS)
+        or receipt["payload_key_id"] is None
+        or receipt["primary_key_id"] is None
+        or receipt["witness_key_id"] is None
+    ):
+        raise ValueError("incomplete returned Raft transfer evidence")
     if not any(field in receipt for field in RAFT_TRANSFER_FIELDS):
         return ()
+    if not all(field in receipt for field in RAFT_TRANSFER_FIELDS):
+        raise ValueError("incomplete Raft snapshot transfer evidence")
     if not valid_transfer_scope(receipt.get("transfer_scope")):
         raise ValueError("invalid Raft snapshot transfer scope")
     # Explicit nulls distinguish absent native stores from incomplete evidence.
@@ -1044,6 +1188,10 @@ def raft_transfer_roles(receipt):
     witness = receipt["witness_key_id"]
     if primary is None and (frozen is not None or witness is not None):
         raise ValueError("Raft snapshot native evidence lacks a primary")
+    # Projection-only transfers have no native stores. A protected directory
+    # always binds its primary to an authenticated materialization witness.
+    if primary is not None and witness is None:
+        raise ValueError("Raft directory transfer evidence lacks a witness")
     roles = [("payload", receipt["payload_key_id"])]
     roles.extend(
         (name, key)
@@ -1116,7 +1264,11 @@ def transfer_descriptors(copy, *, required=False):
     """Bind the nested envelopes to the authenticated transfer, independent of WAL rewrap."""
     roles = raft_transfer_roles(copy)
     if not ({"transfer_dependencies", "transfer_materialization"} & copy.keys()):
-        if roles and (required or "key_dependency" in copy):
+        if roles and (
+            required
+            or "key_dependency" in copy
+            or copy.get("native_return") is not None
+        ):
             raise ValueError("missing required transfer descriptors")
         return {}
     owner = validate_wal_owner(
@@ -1154,6 +1306,7 @@ def quepaxa_generation(copy):
             or not isinstance(pin["snapshot_hash"], str)
             or not re.fullmatch("[0-9a-f]{64}", pin["snapshot_hash"])
             or not valid_transfer_scope(pin["transfer_scope"])
+            or pin["group"] == CATALOG_GROUP
             or any(
                 type(pin[k]) is not int or not 0 < pin[k] < 2**64
                 for k in ("snapshot_index", "group")
@@ -1162,20 +1315,22 @@ def quepaxa_generation(copy):
             raise ValueError("invalid QuePaxa successor pin")
         return pin
     digests = {"id": 32, "selector_sha256": 64, "snapshot_hash": 64, "cut_hash": 64}
-    if isinstance(pin, dict) and "install_tag" in pin:
+    catalog = isinstance(pin, dict) and "catalog_owner" in pin
+    binding = CATALOG_BINDING_FIELDS if catalog else {"transfer_scope"}
+    if not catalog and isinstance(pin, dict) and "install_tag" in pin:
         digests["install_tag"] = 64
     if (
         "quepaxa_history" in copy
         or not isinstance(pin, dict)
-        or pin.keys()
-        != {*digests, "snapshot_index", "cut_index", "transfer_scope", "group"}
+        or pin.keys() != {*digests, "snapshot_index", "cut_index", *binding, "group"}
         or any(
             not isinstance(pin[field], str)
             or not re.fullmatch(f"[0-9a-f]{{{width}}}", pin[field])
             for field, width in digests.items()
         )
         or not valid_nonempty_pin(pin["selector_sha256"])
-        or not valid_transfer_scope(pin["transfer_scope"])
+        or catalog != (pin["group"] == CATALOG_GROUP)
+        or (not catalog and not valid_transfer_scope(pin["transfer_scope"]))
         or any(
             type(pin[field]) is not int or not 0 < pin[field] < 2**64
             for field in ("snapshot_index", "cut_index", "group")
@@ -1187,8 +1342,40 @@ def quepaxa_generation(copy):
         )
     ):
         raise ValueError("invalid QuePaxa generation pin")
+    if catalog:
+        require_catalog_binding(pin)
     require_generation_selector(pin)
     return pin
+
+
+CATALOG_RESTART_FIELDS = CATALOG_BINDING_FIELDS | {
+    "group",
+    "selector_sha256",
+    "snapshot_index",
+    "snapshot_hash",
+    "cut_index",
+    "cut_hash",
+}
+
+
+def catalog_restart_pin(use):
+    """Recover the audited selector from a catalog key use, including both cuts."""
+    if (
+        use.get("backend") != "quepaxa"
+        or use.get("group") != CATALOG_GROUP
+        or use.get("transfer_role") != "catalog_snapshot"
+        or use.get("generation_id") is None
+        or not CATALOG_RESTART_FIELDS <= use.keys()
+        or "transfer_scope" in use
+        or "install_tag" in use
+    ):
+        raise ValueError("invalid QuePaxa catalog restart binding")
+    pin = {name: use[name] for name in CATALOG_RESTART_FIELDS}
+    pin["id"] = use["generation_id"]
+    try:
+        return quepaxa_generation({"quepaxa_generation": pin})
+    except ValueError as exc:
+        raise ValueError("invalid QuePaxa catalog restart selector") from exc
 
 
 def quepaxa_package_digest(copy):
@@ -1204,10 +1391,64 @@ def quepaxa_package_digest(copy):
     return digest
 
 
+def catalog_snapshot_dependency(receipt, pin, digest):
+    """Catalog snapshots use the shared protected file envelope, never data transfer roles."""
+    if (
+        not isinstance(receipt, dict)
+        or receipt.keys()
+        != {
+            "format",
+            "owner",
+            "index",
+            "term",
+            "size_bytes",
+            "sha256",
+            "digest",
+            "ciphertext_digest",
+            "cipher",
+            "changed",
+            "key_dependency",
+            "wrapping_key_id",
+            "envelope_cipher",
+        }
+        or receipt["format"] != "quepaxa_catalog_snapshot"
+        or receipt["owner"] != pin["catalog_owner"]
+        or cut_number(receipt, "index") != pin["snapshot_index"]
+        or cut_number(receipt, "term") != 1
+        or cut_number(receipt, "size_bytes") <= 12
+        or receipt["sha256"] != digest
+        or not valid_nonempty_pin(receipt["digest"])
+        or not valid_nonempty_pin(receipt["ciphertext_digest"])
+        or receipt["cipher"] not in ARCHIVE_CIPHERS
+        or receipt["changed"] is not False
+    ):
+        raise ValueError("invalid QuePaxa catalog snapshot receipt")
+    scope, member = _snapshot_file_identity(
+        pin["catalog_owner"], pin["snapshot_index"], 1
+    )
+    return EnvelopeDependency.read(
+        receipt,
+        "raft_snapshot",
+        binding=(scope, "raft_snapshot", member),
+        required=True,
+    )
+
+
 def quepaxa_transfer(copy):
     """Require native transfer evidence for every pinned snapshot package."""
     package = quepaxa_package_digest(copy)
     history = copy.get("quepaxa_history")
+    generation = copy.get("quepaxa_generation", {})
+    if "catalog_owner" in generation:
+        if "quepaxa_transfer" in copy:
+            raise ValueError("data transfer supplied for a catalog snapshot")
+        receipt = copy.get("quepaxa_catalog_snapshot")
+        dependency = catalog_snapshot_dependency(receipt, generation, package)
+        return {"catalog_snapshot": dependency}, {
+            "catalog_snapshot": {receipt["cipher"], dependency.cipher}
+        }
+    if "quepaxa_catalog_snapshot" in copy:
+        raise ValueError("unexpected QuePaxa catalog snapshot")
     if package is None and not (history and history["compacted"]):
         if "quepaxa_transfer" in copy:
             raise ValueError("unexpected QuePaxa transfer evidence")
@@ -1218,7 +1459,71 @@ def quepaxa_transfer(copy):
         cut = cut_number(history["ready"]["cut"], "index")
     else:
         group, cut = pin["group"], pin["cut_index"] or pin["snapshot_index"]
-    transfer = copy.get("quepaxa_transfer")
+    index = cut_number(pin, "snapshot_index")
+    if index > cut:
+        raise ValueError("invalid QuePaxa checkpoint transfer")
+    return _quepaxa_transfer_components(
+        copy.get("quepaxa_transfer"), group, index, pin["transfer_scope"]
+    )
+
+
+def validate_raft_transfer_cut(row):
+    if (
+        not RAFT_TRANSFER_CUT <= row.keys()
+        or not valid_transfer_scope(row["transfer_scope"])
+        or not valid_nonempty_pin(row["digest"])
+    ):
+        raise ValueError("invalid Raft transfer cut")
+    for field in ("group", "index", "term"):
+        cut_number(row, field)
+
+
+def raft_transfer_dependencies(row):
+    """Verify every directory transfer role independently of WAL encryption."""
+    validate_raft_transfer_cut(row)
+    if (
+        row.get("format") != RAFT_TRANSFER_FORMAT
+        or row.get("outer_protected") is not False
+        or row.get("witness_key_id") is None
+        or row.get("primary_key_id") is None
+        or "size_bytes" not in row
+    ):
+        raise ValueError("invalid standalone Raft transfer")
+    cut_number(row, "size_bytes")
+    roles = raft_transfer_roles(row)
+    return _transfer_descriptors(
+        row, roles, row["group"], "raft"
+    ), raft_transfer_ciphers(row, roles, True)
+
+
+def validate_return_pin(row):
+    """A protected return carries the state immediately before its seal."""
+    cut_number(row, "group")
+    if (
+        cut_number(row, "index") >= 2**64 - 2
+        or cut_number(row, "source_epoch") == 2**64 - 1
+        or not valid_transfer_scope(row.get("transfer_scope"))
+        or not all(
+            valid_nonempty_pin(row.get(key))
+            for key in ("image_sha256", "plan_sha256", "receipts_sha256")
+        )
+    ):
+        raise ValueError("invalid native return identity")
+
+
+def native_return_dependencies(row):
+    """A standalone return has transfer keys and no outer WAL envelope."""
+    validate_return_pin(row)
+    if "source_seals_sha256" in row and (
+        row["source_epoch"] != 2 or not valid_nonempty_pin(row["source_seals_sha256"])
+    ):
+        raise ValueError("invalid native return source seal binding")
+    return _quepaxa_transfer_components(
+        row.get("transfer"), row["group"], row["index"], row["transfer_scope"]
+    )
+
+
+def _quepaxa_transfer_components(transfer, group, index, scope):
     if (
         not isinstance(transfer, dict)
         or transfer.keys()
@@ -1229,9 +1534,8 @@ def quepaxa_transfer(copy):
             "transfer_dependencies",
             "transfer_materialization",
         }
-        or transfer["transfer_scope"] != pin["transfer_scope"]
-        or cut_number(transfer, "index") != cut_number(pin, "snapshot_index")
-        or transfer["index"] > cut
+        or transfer["transfer_scope"] != scope
+        or cut_number(transfer, "index") != index
         or transfer["witness_key_id"] is None
         or transfer["primary_key_id"] is None
     ):
@@ -1301,7 +1605,13 @@ SINGLE_ENVELOPES = frozenset(
 RETAINED_FORMATS = SINGLE_ENVELOPES.union(
     RAFT_COHORT_COMPONENTS,
     RAFT_DIRECTORY_FORMATS,
-    {MANAGED_PRIMARY_FORMAT, NATIVE_PRIMARY_AFE_FORMAT, "native_repository"},
+    {
+        MANAGED_PRIMARY_FORMAT,
+        NATIVE_PRIMARY_AFE_FORMAT,
+        NATIVE_RETURN_BUNDLE_FORMAT,
+        RAFT_TRANSFER_FORMAT,
+        "native_repository",
+    },
 )
 
 
@@ -1346,6 +1656,7 @@ def managed_descriptors(tables, *, required=False):
     rows = evidence_rows(tables)
     # Older inventories may have physical identities without descriptors.
     for row in rows:
+        check_nested_key_claims(row, TABLE_KEY_FIELDS)
         for field in ("file_id", "policy_id"):
             if field in row and (
                 not isinstance(row[field], str)
@@ -1537,6 +1848,10 @@ def require_descriptors(copy):
         repository_descriptors(copy, required=True)
     elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
         native_archive_descriptors(copy, required=True)
+    elif fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+        native_return_dependencies(copy)
+    elif fmt == RAFT_TRANSFER_FORMAT:
+        raft_transfer_dependencies(copy)
     elif fmt in SINGLE_ENVELOPES:
         EnvelopeDependency.read(copy, fmt, required=True)
         if fmt == "managed_afe":

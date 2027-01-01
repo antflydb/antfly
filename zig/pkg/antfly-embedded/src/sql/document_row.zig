@@ -18,6 +18,7 @@
 //! to the supplied request/page arena; a backend must retain its native read
 //! transaction across pages and must not use this decoder to manufacture one.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const catalog = @import("catalog.zig");
 const ast = @import("ast.zig");
 const typed_json = @import("../storage/typed_json.zig");
@@ -143,7 +144,7 @@ pub fn deriveColumns(alloc: std.mem.Allocator, schema: anytype) ![]const catalog
         column.document_path = try @import("document_path.zig").clone(alloc, entry.column.document_path);
         initialized += 1;
     }
-    std.mem.sort(catalog.Column, columns, {}, struct {
+    stable_sort.sort(catalog.Column, columns, {}, struct {
         fn lessThan(_: void, a: catalog.Column, b: catalog.Column) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }

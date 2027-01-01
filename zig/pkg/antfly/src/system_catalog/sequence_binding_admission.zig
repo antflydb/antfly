@@ -17,6 +17,7 @@
 //! These checks grant neither catalog access nor permission to construct that
 //! definition. The accepting writer derives counters and replacement overlays.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const sequence = local.system_catalog_sequences;
 const attributes = local.system_catalog_column_identities;
@@ -41,7 +42,7 @@ pub const Overlay = struct {
     /// The caller owns this bounded region throughout table preparation/apply.
     pub fn init(owned: []Counter) !Overlay {
         if (owned.len > 1024) return error.SqlProgramLimitExceeded;
-        std.mem.sort(Counter, owned, {}, struct {
+        stable_sort.sort(Counter, owned, {}, struct {
             fn less(_: void, left: Counter, right: Counter) bool {
                 return left.id < right.id;
             }

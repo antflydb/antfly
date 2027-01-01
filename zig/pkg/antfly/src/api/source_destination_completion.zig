@@ -192,6 +192,10 @@ pub fn recover(
             .sequence = current.accepted.sequence,
             .receipt_digest = current.accepted.receipt_digest,
             .reference = reference,
+            .applied_at_ms = if (source.lastChange(current.outstanding) != null)
+                @max(1, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms)
+            else
+                null,
         } }, context);
     }
     if (record.phase == .accepted) {
@@ -389,6 +393,7 @@ pub fn replanRetained(
         .checkpoint = pending.checkpoint,
         .expected_checkpoint = pending.expected_checkpoint,
         .payload_digest = pending.payload_digest,
+        .source_commit_at_ms = pending.source_commit_at_ms,
         .accepted_at_ns = pending.accepted_at_ns,
     }, requests[0..count], snapshot, table_bindings, context);
 }
@@ -599,6 +604,7 @@ fn stageBound(
         .sequence = sequence,
         .batch_id = input.batch_id,
         .checkpoint = input.checkpoint,
+        .source_commit_at_ms = input.source_commit_at_ms,
         .expected_checkpoint = previous,
         .accepted_at_ns = accepted_at,
         .payload_digest = input.payload_digest,

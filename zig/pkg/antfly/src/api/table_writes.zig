@@ -19,6 +19,7 @@ const server_query_visibility = @import("../storage/server_query_visibility.zig"
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");
+const CommitTelemetry = @import("antfly_local_sources").api_query_contract.operation_trace;
 const local_write_contract = @import("antfly_local_sources").api_local_write_contract;
 const physical_local_write = @import("antfly_local_sources").api_local_table_writes.physical_local_write;
 
@@ -27,6 +28,8 @@ const builtin = @import("builtin");
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const storage_descriptor_errors = @import("storage_descriptor_errors.zig");
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const storage_source_options = @import("storage_source_options");
 const control_only_storage_sources = @import("antfly_local_sources").api_local_table_writes.control_only_storage_sources;
 
@@ -464,7 +467,7 @@ fn parseGraphMetricGroupActionStatusAlloc(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !db_mod.types.GraphMetricStatus {
-    var parsed = try std.json.parseFromSlice(db_mod.types.GraphMetricStatus, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(db_mod.types.GraphMetricStatus, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return try query_api.cloneGraphMetricStatus(alloc, parsed.value);
 }
@@ -1271,7 +1274,7 @@ fn cloneArtifactRepairIssueAlloc(alloc: std.mem.Allocator, issue: db_mod.types.A
 }
 
 pub fn parseStorageKernelArtifactRepairListResult(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.ArtifactRepairListResult {
-    var parsed = try std.json.parseFromSlice(db_mod.types.ArtifactRepairListResult, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(db_mod.types.ArtifactRepairListResult, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var issues = try alloc.alloc(db_mod.types.ArtifactRepairIssue, parsed.value.issues.len);
@@ -1296,7 +1299,7 @@ pub fn parseStorageKernelArtifactRepairListResult(alloc: std.mem.Allocator, body
 }
 
 pub fn parseStorageKernelArtifactRepairResult(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.ArtifactRepairResult {
-    var parsed = try std.json.parseFromSlice(db_mod.types.ArtifactRepairResult, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(db_mod.types.ArtifactRepairResult, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     const terminal_error = if (parsed.value.terminal_error) |value| try alloc.dupe(u8, value) else null;
@@ -1357,7 +1360,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         shard_cursors: []const RemoteShardCursor = &.{},
     };
 
-    var parsed = try std.json.parseFromSlice(RemoteResult, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(RemoteResult, alloc, body, .{});
     defer parsed.deinit();
 
     return cloneArtifactReprocessPage(alloc, parsed.value);
@@ -1506,13 +1509,13 @@ pub fn encodeStorageKernelArtifactPlacementRequest(
 pub const encodeStorageKernelArtifactChildRangeBatchRequest = local_write_contract.encodeStorageKernelArtifactChildRangeBatchRequest;
 
 pub fn parseStorageKernelHandledResponse(alloc: std.mem.Allocator, body: []const u8) !bool {
-    var parsed = try std.json.parseFromSlice(StorageKernelHandledResponse, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(StorageKernelHandledResponse, alloc, body, .{});
     defer parsed.deinit();
     return parsed.value.handled;
 }
 
 pub fn parseStorageKernelSequenceResponse(alloc: std.mem.Allocator, body: []const u8) !u64 {
-    var parsed = try std.json.parseFromSlice(StorageKernelSequenceResponse, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(StorageKernelSequenceResponse, alloc, body, .{});
     defer parsed.deinit();
     return parsed.value.sequence;
 }
@@ -3227,6 +3230,9 @@ pub const ProvisionedTableWriteCache = struct {
     /// Publish worker stop flags without joining. The caller must own a paused
     /// borrowed scheduler, drain it, and only then call `deinit`.
     pub fn beginTeardown(self: *ProvisionedTableWriteCache) void {
+        // A control cache owns names and schemas only. Its entries have
+        // no DB workers. The linked owner drains them in its own context.
+        if (comptime control_only_storage_sources) return;
         for (self.entries.items) |entry| entry.db.beginTeardown();
         for (self.retired_entries.items) |entry| entry.db.beginTeardown();
         for (self.closing_entries.items) |entry| entry.db.beginTeardown();
@@ -5384,7 +5390,7 @@ pub fn hostedManagedDbCacheDiagnosticsForRoot(replica_root_dir: []const u8) Host
 }
 
 fn parseJsonBodyIgnoreUnknown(comptime T: type, alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(T) {
-    return try std.json.parseFromSlice(T, alloc, body, .{ .ignore_unknown_fields = true });
+    return try record_reader.parseFromSlice(T, alloc, body, .{ .ignore_unknown_fields = true });
 }
 
 fn jsonValueContainsText(value: std.json.Value, needle: []const u8) bool {
@@ -6332,7 +6338,7 @@ pub const ReplicatedBatcher = struct {
             []const u8,
             db_mod.types.BatchRequest,
             db_mod.types.CancellationToken,
-            u128,
+            *db_mod.types.mutation_admission.Submission,
         ) anyerror!void = null,
         /// Deliver ordered transaction evidence to a participant, including
         /// across disjoint voter sets. Unknown outcomes return to the caller
@@ -6380,6 +6386,22 @@ pub const ReplicatedBatcher = struct {
         return BoundaryAbi.call("batch_group_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, cancellation });
     }
 
+    // A local projection can reuse an applied commit, never a preflight
+    // decision hint. Carry only eligibility through normal routed admission.
+    fn deliveredProjectionMatches(
+        delivered: *const metadata_api.CatalogRouteFence,
+        fence: metadata_api.CatalogRouteFence,
+        req: db_mod.types.BatchRequest,
+    ) bool {
+        const transaction = req.transaction orelse return false;
+        return transaction == .resolve and transaction.resolve.status == .committed and
+            transaction.resolve.external_decision_owner == null and
+            (req.sync_level == .full_index or req.sync_level == .full_text or req.sync_level == .enrichments) and
+            fence.statement_timeline != null and fence.route.execution == .replicated and
+            delivered.catalog_revision <= fence.catalog_revision and
+            table_catalog.routeMatchesFence(fence, delivered.*);
+    }
+
     pub fn batchGroupRoutedWithCancellation(
         self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
@@ -6403,18 +6425,40 @@ pub const ReplicatedBatcher = struct {
         cancellation: db_mod.types.CancellationToken,
         identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !void {
+        const claim = try self.orderGroup(alloc, fence, table_name, req, cancellation, identity, .rows);
+        if (claim != .ordinary_applied) return error.TopologyChanged;
+    }
+
+    pub fn orderGroup(
+        self: ReplicatedBatcher,
+        alloc: std.mem.Allocator,
+        fence: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+        identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !db_mod.types.mutation_admission.Claim {
         try fence.validate();
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
+        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        if (req.commit_requires == .direct_enrichments and
+            (fence.statement_timeline == null or identity.windowed_incarnation != null or intent != .rows))
+            return error.IdentifiedBatchUnsupported;
         if (identity.windowed_incarnation) |incarnation| {
+            if (intent != .rows) return error.IdentifiedBatchUnsupported;
             const fn_ptr = self.vtable.batch_group_windowed orelse return error.IdentifiedBatchUnsupported;
-            return BoundaryAbi.call("batch_group_windowed", self.boundary_dispatch, fn_ptr, .{
+            try BoundaryAbi.call("batch_group_windowed", self.boundary_dispatch, fn_ptr, .{
                 self.ptr, alloc, fence, table_name, req, cancellation, identity.id, incarnation,
             });
+            return .ordinary_applied;
         }
         const fn_ptr = self.vtable.batch_group_identified orelse return error.IdentifiedBatchUnsupported;
-        return BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
-            self.ptr, alloc, fence, table_name, req, cancellation, identity.id,
+        var submission: db_mod.types.mutation_admission.Submission = .{ .id = identity.id, .intent = intent };
+        try BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
+            self.ptr, alloc, fence, table_name, req, cancellation, &submission,
         });
+        return submission.completed();
     }
 
     pub fn batchGroupParticipant(
@@ -6546,6 +6590,50 @@ const DocumentChildRangeDispatchContext = struct {
 
 pub const BoundTableWriteSource = @import("antfly_local_sources").api_local_table_writes.BoundTableWriteSource;
 
+/// Session recovery can run on a gateway that hosts no coordinator replica.
+/// Follow the same participant route as commit and preserve a failed reply so
+/// the session cannot retire its acknowledgement before the coordinator does.
+fn coordinatorParticipantId(alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, lineage: ?[16]u8) ![]u8 {
+    if (lineage) |id| {
+        const Member = @import("antfly_local_sources").api_local_transaction_contract.StatementMember;
+        return (Member{ .group_id = group_id, .lineage = id }).allocId(alloc);
+    }
+    return distributed_txn.participantIdForGroup(alloc, table_name, group_id);
+}
+
+test "durable transaction sessions retain terminal commit coordinator handoff with an explicit statement roster" {
+    const a = std.testing.allocator;
+    const contract = @import("antfly_local_sources").api_local_transaction_contract;
+    const ordinary = try coordinatorParticipantId(a, 7001, "docs", null);
+    defer a.free(ordinary);
+    try std.testing.expectEqualStrings("table2:00000004:docs:7001", ordinary);
+    const typed = try coordinatorParticipantId(a, 7001, "docs", @splat(7));
+    defer a.free(typed);
+    try std.testing.expectEqualDeep(contract.StatementMember{ .group_id = 7001, .lineage = @splat(7) }, contract.StatementMember.parse(typed).?);
+    try std.testing.expectError(error.InvalidTimelineOwner, coordinatorParticipantId(a, 7001, "docs", @splat(0)));
+}
+
+fn acknowledgeHostedCoordinator(
+    worker: distributed_txn.ParticipantWorker,
+    alloc: std.mem.Allocator,
+    txn_id: db_mod.types.TxnId,
+    group_id: u64,
+    table_name: []const u8,
+    lineage: ?[16]u8,
+) !?void {
+    const participant = try coordinatorParticipantId(alloc, group_id, table_name, lineage);
+    defer alloc.free(participant);
+    if (lineage != null) {
+        try worker.acknowledgeManyGroup(alloc, group_id, table_name, .{ .txn_id = txn_id, .participants = &.{participant} });
+        return {};
+    }
+    try worker.acknowledgeGroup(alloc, group_id, table_name, .{
+        .txn_id = txn_id,
+        .participant = participant,
+    });
+    return {};
+}
+
 pub const ProvisionedTableWriteSource = struct {
     pub const DroppedTableRecoveryStatus = struct {
         pending_epochs: u64,
@@ -6655,6 +6743,9 @@ pub const ProvisionedTableWriteSource = struct {
         /// admitted eventually, but observing an existing group cannot replace
         /// its exact wake generation, retry deadline, or owner backoff.
         observe_debt,
+        /// A new repair has been persisted. Protect it from the previous
+        /// owner's final audit, but do not reenter the DB from this hook.
+        enqueue_intent,
         /// The caller has released every structural and DB lease that could
         /// conflict with repair, so the runtime may admit the queued work
         /// immediately instead of waiting for its control-loop poll.
@@ -7030,6 +7121,8 @@ pub const ProvisionedTableWriteSource = struct {
     const StructuralReconcileGroup = struct {
         range: metadata_table_manager.RangeRecord,
         identity_namespace: doc_identity.Namespace,
+        // Local Raft placement can change without a range or node change.
+        replica_id: ?u64 = null,
 
         fn clone(alloc: std.mem.Allocator, table_id: u64, range: metadata_table_manager.RangeRecord) !@This() {
             var owned_range = try metadata_table_manager.cloneRange(alloc, range);
@@ -7060,10 +7153,10 @@ pub const ProvisionedTableWriteSource = struct {
         indexes_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8,
         schema_json: []u8,
         topology: metadata_api.CatalogTableTopology,
-        // Every catalog group at capture time. The topology digest proves this
-        // set is still current; retaining the ids lets the worker separately
-        // prove that the live router-owned subset has not changed.
-        catalog_group_ids: []u64,
+        // Only these groups publish into this transition. The topology
+        // digest above still covers every range, including remote placements.
+        handoff_group_ids: []u64,
+        transition: ?runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken = null,
         groups: []StructuralReconcileGroup,
         pending_group_indexes: std.ArrayListUnmanaged(usize),
         cursor: usize = 0,
@@ -7071,7 +7164,7 @@ pub const ProvisionedTableWriteSource = struct {
         pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             for (self.groups) |*group| group.deinit(alloc);
             alloc.free(self.groups);
-            alloc.free(self.catalog_group_ids);
+            alloc.free(self.handoff_group_ids);
             alloc.free(self.indexes_json);
             alloc.free(self.schema_json);
             self.pending_group_indexes.deinit(alloc);
@@ -7206,6 +7299,7 @@ pub const ProvisionedTableWriteSource = struct {
         };
     }
 
+    capture_queue: ?*@import("search_cohort.zig").CaptureQueue = null,
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     local_db_mutex: SourceStateMutex = .{},
@@ -7236,6 +7330,8 @@ pub const ProvisionedTableWriteSource = struct {
     backup_local_node_id: ?u64 = null,
     routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
+    decision_handoff: ?distributed_txn.DecisionHandoff = null,
+    statement_retirement: ?distributed_txn.StatementRetirement.Port = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
     dropped_table_cleanup_outer_mutex: ?*Io.Mutex = null,
@@ -8569,15 +8665,15 @@ pub const ProvisionedTableWriteSource = struct {
         return self.local_write_source orelse self.localWriteOwnerSource();
     }
 
-    fn localStructuralGroups(self: *const ProvisionedTableWriteSource, alloc: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) !?std.AutoHashMapUnmanaged(u64, void) {
+    fn localStructuralGroups(self: *const ProvisionedTableWriteSource, alloc: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) !?std.AutoHashMapUnmanaged(u64, u64) {
         const node_id = self.structural_reconcile_node_id orelse return null;
         if (table.sql_persistence) |descriptor|
             return if (descriptor.owner_node_id == node_id) null else .empty;
-        var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var groups: std.AutoHashMapUnmanaged(u64, u64) = .empty;
         errdefer groups.deinit(alloc);
         for (snapshot.placement_intents) |intent| {
             if (intent.record.local_node_id == node_id and intent.serving_state != .retiring)
-                try groups.put(alloc, intent.record.group_id, {});
+                try groups.put(alloc, intent.record.group_id, intent.record.replica_id);
         }
         return groups;
     }
@@ -8590,6 +8686,17 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?void {
         const local_source = self.groupLocalWriteSource() orelse
             return error.StorageKernelOwnerUnavailable;
+        var placement = if (self.structural_reconcile_node_id != null) try self.catalog.adminSnapshot() else null;
+        defer if (placement) |*snapshot| self.catalog.freeAdminSnapshot(snapshot);
+        // CREATE installs structure before a marked table can serve.
+        // An empty or pre-activation placement is work for the durable
+        // structural queue. Waiting for a serving route here makes the
+        // installer depend on its own completion.
+        if (placement) |*snapshot| {
+            const table = tables_api.findTableByName(snapshot, table_name) orelse
+                return error.StorageKernelReconcilePending;
+            if (table.awaitingStatementTimeline()) return error.StorageKernelReconcilePending;
+        }
         const group_ids = try resolveCatalogGroupsEventually(
             alloc,
             self.catalog,
@@ -8601,8 +8708,6 @@ pub const ProvisionedTableWriteSource = struct {
         );
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
-        var placement = if (self.structural_reconcile_node_id != null) try self.catalog.adminSnapshot() else null;
-        defer if (placement) |*snapshot| self.catalog.freeAdminSnapshot(snapshot);
         var local_groups = if (placement) |*snapshot|
             try self.localStructuralGroups(alloc, snapshot, tables_api.findTableByName(snapshot, table_name) orelse return error.StorageKernelReconcilePending)
         else
@@ -9510,7 +9615,7 @@ pub const ProvisionedTableWriteSource = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(PersistedReplicaRetirementIntent, intents, {}, replicaRetirementIntentLessThan);
+        stable_sort.sort(PersistedReplicaRetirementIntent, intents, {}, replicaRetirementIntentLessThan);
         for (intents[1..], intents[0 .. intents.len - 1]) |intent, previous| {
             if (intent.group_id == previous.group_id)
                 return error.DuplicateReplicaRetirementTarget;
@@ -9637,6 +9742,21 @@ pub const ProvisionedTableWriteSource = struct {
             };
         }
         if (recovery_required and self.backend_runtime != null) self.scheduleDroppedTableRecovery();
+    }
+
+    /// The catalog proposal may still commit. Leave its durable intent in
+    /// place, but release this holder so recovery and retries can make progress.
+    /// The ownership callback must return .retiring while the outcome is open.
+    pub fn deferPreparedReplicaRetirements(
+        self: *ProvisionedTableWriteSource,
+        prepared: *const PreparedReplicaRetirements,
+    ) void {
+        const path = prepared.batch_path orelse return; // Empty batch.
+        const journal_lock = self.replicaRetirementJournalLock(path);
+        lockAtomic(journal_lock);
+        const any_active = self.releaseActiveReplicaRetirementIntents(prepared.intents);
+        journal_lock.unlock();
+        if (!any_active) self.scheduleDroppedTableRecovery();
     }
 
     pub fn completePreparedReplicaRetirements(
@@ -10374,6 +10494,12 @@ pub const ProvisionedTableWriteSource = struct {
         return null;
     }
 
+    const BoundIndexTarget = struct {
+        name: []const u8,
+        transition: runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken,
+        expectation: runtime_status.TableRuntimeSnapshotCache.TargetedIndexExpectation,
+    };
+
     fn bindTargetedStructuralExpectation(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -10381,16 +10507,17 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
         indexes_json: []const u8,
         expected_group_ids: ?[]const u64,
-    ) !void {
-        const snapshot_cache = self.runtime_status_cache orelse return;
+    ) !?BoundIndexTarget {
+        const snapshot_cache = self.runtime_status_cache orelse return null;
         const expectation = try targetedIndexExpectationFromCatalog(alloc, indexes_json, index_name);
-        try self.bindOrRenewTargetedStructuralExpectation(
+        const transition = try self.bindOrRenewTargetedStructuralExpectation(
             table_name,
             index_name,
             expectation,
             expected_group_ids,
             snapshot_cache,
         );
+        return .{ .name = index_name, .transition = transition, .expectation = expectation };
     }
 
     fn bindTargetedStructuralAbsence(
@@ -10399,13 +10526,14 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
     ) !void {
         const snapshot_cache = self.runtime_status_cache orelse return;
-        try self.bindOrRenewTargetedStructuralExpectation(table_name, index_name, .absent, null, snapshot_cache);
+        _ = try self.bindOrRenewTargetedStructuralExpectation(table_name, index_name, .absent, null, snapshot_cache);
     }
 
     fn renewTargetedStructuralFence(
         self: *ProvisionedTableWriteSource,
         table_name: []const u8,
         index_name: []const u8,
+        previous: runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken,
     ) !void {
         const snapshot_cache = self.runtime_status_cache orelse return;
         const io = self.tableActivityIo();
@@ -10416,6 +10544,8 @@ pub const ProvisionedTableWriteSource = struct {
         const entry = &self.active_table_activities.items[activity_index];
         for (entry.targeted_structural_reconcile_indexes.items) |*target| {
             if (!std.mem.eql(u8, target.index_name, index_name)) continue;
+            // A superseded plan must never invalidate its successor.
+            if (!std.meta.eql(target.authority_token orelse return, previous)) return;
             // A fresh token supersedes the old one atomically inside the
             // status cache and clears provisional group acknowledgements from
             // the catalog plan which just failed its post-RPC fence.
@@ -10435,7 +10565,7 @@ pub const ProvisionedTableWriteSource = struct {
         expectation: runtime_status.TableRuntimeSnapshotCache.TargetedIndexExpectation,
         expected_group_ids: ?[]const u64,
         snapshot_cache: *runtime_status.TableRuntimeSnapshotCache,
-    ) !void {
+    ) !runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
@@ -10459,7 +10589,7 @@ pub const ProvisionedTableWriteSource = struct {
                             group_ids,
                         )) return error.RuntimeStatusPublicationFenced;
                     }
-                    return;
+                    return token;
                 }
             }
 
@@ -10486,7 +10616,7 @@ pub const ProvisionedTableWriteSource = struct {
                     group_ids,
                 )) return error.RuntimeStatusPublicationFenced;
             }
-            return;
+            return renewed;
         }
         return error.RuntimeStatusPublicationFenced;
     }
@@ -11562,6 +11692,21 @@ pub const ProvisionedTableWriteSource = struct {
         self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null, operation_name) catch unreachable;
     }
 
+    fn checkPreDecisionWait(ptr: *const anyopaque) anyerror!void {
+        const context: *const distributed_txn.PreDecisionContext = @ptrCast(@alignCast(ptr));
+        try ensurePreDecisionContextActive(context.*);
+    }
+
+    // Admission is synchronous. Preserve the calling clock and the typed
+    // pre-proposal deadline while a conflicting owner holds the group.
+    fn beginPreDecisionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, context: *const distributed_txn.PreDecisionContext) !void {
+        const cancellation: db_mod.types.CancellationToken = if (context.deadline_ns != null)
+            .{ .ptr = context, .check_fn = checkPreDecisionWait }
+        else
+            context.cancellation;
+        try self.beginBatchGroupOperation(table_name, group_id, cancellation, .exclusive, null);
+    }
+
     fn beginDecisionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken) !void {
         return self.beginBatchGroupOperation(table_name, group_id, cancellation, .exclusive, null);
     }
@@ -11629,6 +11774,10 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
+        return self.tryBeginDocumentBatchLocked(table_name, group_id);
+    }
+
+    fn tryBeginDocumentBatchLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
         if (self.tryJoinDocumentBatchLocked(table_name, group_id)) return true;
         if (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)) return false;
         self.activityEntryLocked(table_name, group_id).document_batch_users = 1;
@@ -11641,6 +11790,15 @@ pub const ProvisionedTableWriteSource = struct {
         group_id: u64,
         advance_index_repairs: bool,
     ) bool {
+        return self.tryBeginStartupGroup(table_name, group_id, if (advance_index_repairs) .repair else .publish);
+    }
+
+    fn tryBeginStartupGroup(
+        self: *ProvisionedTableWriteSource,
+        table_name: []const u8,
+        group_id: u64,
+        mode: enum { repair, publish, inspect },
+    ) bool {
         // Repair mutates an unpublished candidate while reads continue against
         // immutable published generations. Treating the setup phase as a
         // generic write lets frequent status polling starve the edge-triggered
@@ -11649,11 +11807,12 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        const admitted = if (advance_index_repairs)
-            self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)
-        else
-            self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name);
-        if (!advance_index_repairs) {
+        const admitted = switch (mode) {
+            .repair => self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name),
+            .publish => self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name),
+            .inspect => self.tryBeginDocumentBatchLocked(table_name, group_id),
+        };
+        if (mode != .repair) {
             // Registration and admission share one lock, so the conflicting
             // owner's release cannot race between a failed try and the keyed
             // wake becoming visible.
@@ -12013,6 +12172,7 @@ pub const ProvisionedTableWriteSource = struct {
         source: *ProvisionedTableWriteSource,
         table_name: []const u8,
         decision_group: ?u64 = null,
+        decision_revision: u64 = 0,
 
         pub fn deinit(self: *@This()) void {
             if (self.decision_group) |group| self.source.endGroupOperation(self.table_name, group);
@@ -12029,8 +12189,33 @@ pub const ProvisionedTableWriteSource = struct {
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
     ) !RoutedWriteAdmission {
-        return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, false);
+        return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, .ordinary);
     }
+
+    pub const ProposalPhase = enum {
+        ordinary,
+        begin,
+        decision,
+        delivery,
+
+        pub fn classify(req: db_mod.types.BatchRequest, ordered: bool) ProposalPhase {
+            const txn = req.transaction orelse return .ordinary;
+            return switch (txn) {
+                .begin => .begin,
+                .resolve => |resolve| blk: {
+                    // Only the first retained coordinator COMMIT carries
+                    // votes. Without them, resolveRetainedStatement requires
+                    // an existing coordinator decision or a frozen follower.
+                    // A move must drain these deliveries before it can seal.
+                    if (ordered and txn.retainedOwner() != null and resolve.status == .committed and
+                        resolve.statement_time != null and resolve.completion_votes.len == 0)
+                        break :blk .delivery;
+                    break :blk .decision;
+                },
+                else => .ordinary,
+            };
+        }
+    };
 
     pub fn acquireProposalAdmission(
         self: *ProvisionedTableWriteSource,
@@ -12039,9 +12224,9 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        decision: bool,
+        phase: ProposalPhase,
     ) !RoutedWriteAdmission {
-        return self.acquireProposalWithRouting(alloc, table_name, fence, deadline_ns, cancellation, decision, null);
+        return self.acquireProposalWithRouting(alloc, table_name, fence, deadline_ns, cancellation, phase, null);
     }
 
     /// When requested, return the authoritative cut under the same structural
@@ -12053,10 +12238,29 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        decision: bool,
+        phase: ProposalPhase,
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
+        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase, routing_out) catch |err|
+            return table_catalog.catalogAdmissionFailure(phase == .begin, err);
+    }
+
+    fn admitProposal(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        fence: metadata_api.CatalogRouteFence,
+        deadline_ns: u64,
+        cancellation: db_mod.types.CancellationToken,
+        phase: ProposalPhase,
+        routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
+    ) !RoutedWriteAdmission {
+        // Both paths keep the local group guard. Only a new decision
+        // requires a transition-free catalog. Delivery still validates
+        // the current route, table incarnation and participant admission.
+        const decision = phase == .decision or phase == .delivery;
         try fence.validate();
+        try fence.requireStatementReady();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
             @min(deadline_ns, fence_deadline)
         else
@@ -12075,17 +12279,16 @@ pub const ProvisionedTableWriteSource = struct {
         errdefer admission.deinit();
         try cancellation.check();
         try fence.admission_cancellation.check();
-        if (decision) {
+        if (phase == .decision) {
             // A transition can freeze an owner without changing its range list.
             // Validate transition state and the route on one cut while holding
             // the group and table gates through Raft index assignment.
             var budget = self.catalog.budget(admission_deadline_ns);
-            const pair: @import("antfly_local_sources").api_routing_budget.AdmissionCancellation = .{
-                .request = cancellation,
-                .admission = fence.admission_cancellation,
-            };
+            const pair = table_catalog.AdmissionCancellation{ .request = cancellation, .admission = fence.admission_cancellation };
             budget.cancellation = pair.token();
-            table_catalog.validateRaftDecision(self.catalog, table_name, fence, budget) catch |err| switch (err) {
+            const timer = CommitTelemetry.IoTimer.begin();
+            defer timer.end(.decision_validate_ns);
+            admission.decision_revision = table_catalog.admitRaftDecision(self.catalog, table_name, fence, budget) catch |err| switch (err) {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,
             };
@@ -12099,10 +12302,12 @@ pub const ProvisionedTableWriteSource = struct {
         try cancellation.check();
         try fence.admission_cancellation.check();
         if (routing_out) |out| {
-            const budget = self.catalog.budget(admission_deadline_ns);
+            var budget = self.catalog.budget(admission_deadline_ns);
+            const pair = table_catalog.AdmissionCancellation{ .request = cancellation, .admission = fence.admission_cancellation };
+            budget.cancellation = pair.token();
             var routing = (try table_catalog.captureTableRouting(alloc, self.catalog, table_name, budget, true)) orelse return error.TopologyChanged;
             errdefer routing.deinit(alloc);
-            if (!decision) try routing.validateGroupFence(fence, budget);
+            try routing.validateGroupFence(fence, budget);
             try cancellation.check();
             try fence.admission_cancellation.check();
             out.* = routing;
@@ -13861,12 +14066,15 @@ pub const ProvisionedTableWriteSource = struct {
                 }
                 const targeted_repair = self.fenceRuntimeStatusForRepairEdgeBestEffort(table_name, event.repair);
                 if (!targeted_repair) self.markRepairHandoffPendingBestEffort(table_name, group_id);
-                // Preserve every exact debt edge even while structural
-                // reconciliation owns the table status fence. This level
-                // observation only updates the deduplicated exact-debt queue;
-                // the structural owner emits a runnable signal after it has
-                // transferred status authority and released admission.
-                self.notifyLocalIndexRepairDebt(table_name, group_id, .observe_debt);
+                // Artifact baseline adoption can create repair work without
+                // a subsequent structural handoff. A previous audit must not
+                // consume this new intent. Keep progress and observer replay
+                // level-triggered, including replay of revision one.
+                const action: LocalIndexRepairDebtAction = if (event.repairDebt() == .created)
+                    .enqueue_intent
+                else
+                    .observe_debt;
+                self.notifyLocalIndexRepairDebt(table_name, group_id, action);
                 self.notifyLocalChange(table_name, .data);
                 return;
             },
@@ -14901,6 +15109,13 @@ pub const ProvisionedTableWriteSource = struct {
             self.held = false;
         }
 
+        fn tryInspect(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!self.held and !self.repair);
+            self.held = self.source.tryBeginStartupGroup(self.table, self.group, .inspect);
+            return self.held;
+        }
+
         fn tryBegin(ptr: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             std.debug.assert(!self.held);
@@ -14908,6 +15123,17 @@ pub const ProvisionedTableWriteSource = struct {
             return self.held;
         }
     };
+
+    // Descriptor acquisition shares the repair scheduler's slice. If that
+    // slice expires during routing, retain the exact queue key as for a
+    // yield before lookup. A timeout inside an unexpired slice still fails.
+    fn repairAdmissionFailure(err: anyerror, budget: table_catalog.RoutingBudget, cancelled: bool) !StartupCatchUpResult {
+        if (err != error.CatalogRoutingSnapshotTimeout) return err;
+        if (cancelled) return error.Canceled;
+        const deadline = budget.deadline_ns orelse return err;
+        if (budget.nowNs() < deadline) return err;
+        return .{ .had_debt = true, .busy = true, .index_repair_pending = true };
+    }
 
     fn catchUpKernelOwnerGroup(
         self: *ProvisionedTableWriteSource,
@@ -14936,13 +15162,13 @@ pub const ProvisionedTableWriteSource = struct {
         // candidate, but this outer group slot still excludes writers.
         // Honor both scheduling fences at durable repair page boundaries.
         var options = metadata.index_repair_options;
-        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .abandon = StartupPublication.abandon, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
+        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .try_inspect = StartupPublication.tryInspect, .abandon = StartupPublication.abandon, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
         var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
         // Ordinary startup inspection also checks this fence before loading
         // the descriptor and before opening the owner. A batch can arrive
         // after group admission but before either expensive operation.
         options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupCatchUpYield.requested };
-        var observation = (try local_source.reconcileTableGroupLocalObserved(
+        var observation = (local_source.reconcileTableGroupLocalObserved(
             alloc,
             group_id,
             table_name,
@@ -14950,7 +15176,10 @@ pub const ProvisionedTableWriteSource = struct {
             metadata.advance_index_repairs,
             options,
             false,
-        )) orelse return error.StorageKernelOwnerUnavailable;
+        ) catch |err| {
+            if (!metadata.advance_index_repairs) return err;
+            return repairAdmissionFailure(err, self.catalog.budget(options.admission_deadline_ns), options.cancelled());
+        }) orelse return error.StorageKernelOwnerUnavailable;
         defer observation.deinit(alloc);
         if (observation.result.state == .busy) {
             // The compiled owner has a separate admission fence. Keep the
@@ -18266,8 +18495,8 @@ pub const ProvisionedTableWriteSource = struct {
 
             if (!raft_apply_marker_reset) {
                 // A restored generation contains document state, not the
-                // destination replica's Raft history. Reset the group-local
-                // replay fence before this isolated generation is sealed.
+                // destination replica's Raft history. A resumed candidate
+                // must pass the same timeline drain check before sealing.
                 try db.clearOrderedApplyReceipt();
                 raft_apply_marker_reset = true;
             }
@@ -19479,14 +19708,139 @@ pub const ProvisionedTableWriteSource = struct {
         request.prepared = false;
     }
 
+    fn structuralOwnershipCurrent(self: *ProvisionedTableWriteSource, request: StructuralReconcileRequest) bool {
+        return !self.restore_repair_shutdown.load(.acquire) and
+            self.exactActivationOwnershipCurrent(request) and self.committedActivationOwnershipCurrent(request);
+    }
+
+    fn invalidateStructuralPlan(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        request: *StructuralReconcileRequest,
+    ) !void {
+        const plan = request.plan orelse return;
+        defer self.resetStructuralReconcilePlan(request, alloc);
+        // A new placement can reuse a group ID. An ACK from a discarded
+        // plan must never count for a recaptured replica with that ID.
+        if (plan.transition) |transition| {
+            if (self.structuralOwnershipCurrent(request.*))
+                try self.renewTargetedStructuralFence(request.table_name, request.index_name.?, transition);
+        }
+    }
+
+    fn revalidateStructuralPlan(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        request: *StructuralReconcileRequest,
+    ) !?StructuralReconcileOutcome {
+        const current = try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?);
+        // The catalog read can itself overlap leadership or request replacement.
+        if (!self.structuralOwnershipCurrent(request.*)) return .discarded;
+        if (current) return null;
+        try self.invalidateStructuralPlan(alloc, request);
+        return .blocked;
+    }
+
+    // Dispatch exactly one group per quantum. An ACK and a terminal error
+    // both become public synchronously inside the cache, so neither may be
+    // recorded until the post-RPC catalog and ownership checks have succeeded.
+    fn reconcileRemoteStructuralGroup(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        request: *StructuralReconcileRequest,
+        bound: ?BoundIndexTarget,
+        dispatcher: metadata_mod.ShardDbAdapter,
+    ) !StructuralReconcileOutcome {
+        const index_name = request.index_name orelse return error.InvalidIndexActivationTarget;
+        const plan = &request.plan.?;
+        const group = plan.currentGroup() orelse return .complete;
+        const group_id = group.range.group_id;
+        const incarnation = plan.metadata_incarnation orelse return error.CatalogPublicationFenceUnavailable;
+        const progress = dispatch: {
+            if (!self.tryAcquireStructuralDispatchGroup(group_id)) {
+                plan.markCurrentBusy();
+                return .accepted_waiting;
+            }
+            defer self.releaseStructuralDispatchGroup(group_id);
+            break :dispatch dispatcher.activateIndex(alloc, .{
+                .metadata_group_id = plan.metadata_group_id,
+                .metadata_incarnation = incarnation,
+                .metadata_epoch = plan.metadata_epoch,
+                .table_id = plan.table_id,
+                .group_id = group_id,
+                .identity_namespace = group.identity_namespace,
+                .table_name = request.table_name,
+                .index_name = index_name,
+                .indexes_json = plan.indexes_json,
+                .indexes_digest = plan.indexes_digest,
+            }) catch |err| switch (err) {
+                error.GroupLeaderUnavailable,
+                error.GroupLeaderNotFound,
+                error.GroupRouteUnavailable,
+                error.ConnectionRefused,
+                error.ConnectionResetByPeer,
+                error.TimedOut,
+                error.TopologyChanged,
+                => {
+                    plan.markCurrentBusy();
+                    return .accepted_waiting;
+                },
+                else => return err,
+            };
+        };
+
+        if (try self.revalidateStructuralPlan(alloc, request)) |outcome| return outcome;
+        switch (progress.state) {
+            .observed => {
+                const cache = self.runtime_status_cache orelse return error.RuntimeStatusPublicationFenced;
+                const target = bound orelse return error.RuntimeStatusPublicationFenced;
+                if (!cache.acknowledgeTargetedIndexGroup(
+                    request.table_name,
+                    target.name,
+                    target.transition,
+                    target.expectation,
+                    group_id,
+                    progress.serviceable,
+                )) return error.RuntimeStatusPublicationFenced;
+                plan.markCurrentComplete();
+                return if (plan.pending_group_indexes.items.len == 0) .complete else .yielded;
+            },
+            .accepted => {
+                // Queue admission is not an ACK. Poll using the same
+                // idempotent operation, rotating to avoid blocking peers.
+                plan.markCurrentBusy();
+                return .accepted_waiting;
+            },
+            .stale => {
+                try self.invalidateStructuralPlan(alloc, request);
+                return error.IndexActivationTargetNotObserved;
+            },
+            .action_required => {
+                const cache = self.runtime_status_cache orelse return error.RuntimeStatusPublicationFenced;
+                const target = bound orelse return error.RuntimeStatusPublicationFenced;
+                return switch (cache.recordTargetedIndexTerminalFailure(
+                    request.table_name,
+                    target.name,
+                    target.transition,
+                    target.expectation,
+                    group_id,
+                    runtimeActivationFailureCode(progress.error_code),
+                )) {
+                    .recorded => structuralActivationProgressError(progress.error_code),
+                    .superseded => .discarded,
+                    // Keep the job until public status records this outcome.
+                    .storage_failure => error.OutOfMemory,
+                };
+            },
+        }
+    }
+
     fn reconcileTableStructureStep(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
         request: *StructuralReconcileRequest,
     ) !StructuralReconcileOutcome {
-        if (self.restore_repair_shutdown.load(.acquire)) return .discarded;
-        if (!self.exactActivationOwnershipCurrent(request.*)) return .discarded;
-        if (!self.committedActivationOwnershipCurrent(request.*)) return .discarded;
+        if (!self.structuralOwnershipCurrent(request.*)) return .discarded;
         if (request.plan == null) {
             request.plan = (try self.captureStructuralReconcilePlanForRequest(alloc, request)) orelse return .discarded;
             if (request.plan.?.groups.len == 0) {
@@ -19498,160 +19852,26 @@ pub const ProvisionedTableWriteSource = struct {
         // One whole-table ReadIndex fence admits each bounded quantum. Runtime
         // observations remain owned and invisible until a second whole-table
         // fence accepts every mutation completed by this quantum.
-        if (!try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?)) {
-            self.resetStructuralReconcilePlan(request, alloc);
-            return .blocked;
+        if (try self.revalidateStructuralPlan(alloc, request)) |outcome| return outcome;
+        const target = if (request.index_name) |index_name| try self.bindTargetedStructuralExpectation(
+            alloc,
+            request.table_name,
+            index_name,
+            request.plan.?.indexes_json,
+            request.plan.?.handoff_group_ids,
+        ) else null;
+        if (target) |bound| {
+            if (request.plan.?.transition) |previous| {
+                // The new token contains no evidence for completed groups.
+                if (!std.meta.eql(previous, bound.transition)) {
+                    self.resetStructuralReconcilePlan(request, alloc);
+                    return .blocked;
+                }
+            }
+            request.plan.?.transition = bound.transition;
         }
-        if (request.index_name) |index_name| {
-            var requested_group_ids: [1]u64 = undefined;
-            const expected_group_ids: []const u64 = if (request.plan.?.requested_group_id) |group_id| blk: {
-                requested_group_ids[0] = group_id;
-                break :blk requested_group_ids[0..];
-            } else request.plan.?.catalog_group_ids;
-            try self.bindTargetedStructuralExpectation(
-                alloc,
-                request.table_name,
-                index_name,
-                request.plan.?.indexes_json,
-                expected_group_ids,
-            );
-        }
-
         if (self.structural_reconcile_dispatcher) |dispatcher| {
-            const index_name = request.index_name orelse return error.InvalidIndexActivationTarget;
-            const expectation = try targetedIndexExpectationFromCatalog(
-                alloc,
-                request.plan.?.indexes_json,
-                index_name,
-            );
-            var attempted: usize = 0;
-            var made_progress = false;
-            var waiting_for_acknowledgement = false;
-            // One bounded routing RPC per control-plane quantum prevents a
-            // black-holed peer from convoying other tables. The outer queue's
-            // not-before ordering supplies round-robin fairness and backoff.
-            const dispatch_budget: usize = @min(1, request.plan.?.pending_group_indexes.items.len);
-            while (attempted < dispatch_budget) : (attempted += 1) {
-                const plan = &request.plan.?;
-                const group = plan.currentGroup() orelse break;
-                const incarnation = plan.metadata_incarnation orelse return error.CatalogPublicationFenceUnavailable;
-                if (!self.tryAcquireStructuralDispatchGroup(group.range.group_id)) {
-                    plan.markCurrentBusy();
-                    waiting_for_acknowledgement = true;
-                    continue;
-                }
-                const progress = dispatcher.activateIndex(alloc, .{
-                    .metadata_group_id = plan.metadata_group_id,
-                    .metadata_incarnation = incarnation,
-                    .metadata_epoch = plan.metadata_epoch,
-                    .table_id = plan.table_id,
-                    .group_id = group.range.group_id,
-                    .identity_namespace = group.identity_namespace,
-                    .table_name = request.table_name,
-                    .index_name = index_name,
-                    .indexes_json = plan.indexes_json,
-                    .indexes_digest = plan.indexes_digest,
-                }) catch |err| {
-                    self.releaseStructuralDispatchGroup(group.range.group_id);
-                    switch (err) {
-                        error.GroupLeaderUnavailable,
-                        error.GroupLeaderNotFound,
-                        error.GroupRouteUnavailable,
-                        error.ConnectionRefused,
-                        error.ConnectionResetByPeer,
-                        error.TimedOut,
-                        error.TopologyChanged,
-                        => {
-                            plan.markCurrentBusy();
-                            waiting_for_acknowledgement = true;
-                            continue;
-                        },
-                        else => return err,
-                    }
-                };
-                self.releaseStructuralDispatchGroup(group.range.group_id);
-                switch (progress.state) {
-                    .observed => {
-                        const snapshot_cache = self.runtime_status_cache orelse
-                            return error.RuntimeStatusPublicationFenced;
-                        const transition_token = self.targetedStructuralTransitionToken(
-                            request.table_name,
-                            index_name,
-                        ) orelse return error.RuntimeStatusPublicationFenced;
-                        if (!snapshot_cache.acknowledgeTargetedIndexGroup(
-                            request.table_name,
-                            index_name,
-                            transition_token,
-                            expectation,
-                            group.range.group_id,
-                            progress.serviceable,
-                        )) return error.RuntimeStatusPublicationFenced;
-                        plan.markCurrentComplete();
-                        made_progress = true;
-                    },
-                    .accepted => {
-                        // The same idempotent RPC is an ensure-and-observe
-                        // operation. Revisit it on the bounded poll schedule;
-                        // leadership changes naturally route the key to the
-                        // new owner without classifying healthy work as a
-                        // failure or exponentially backing off failures.
-                        plan.markCurrentBusy();
-                        waiting_for_acknowledgement = true;
-                    },
-                    .stale => {
-                        self.resetStructuralReconcilePlan(request, alloc);
-                        // A resident can reject a catalog identity while its
-                        // local visibility catches up. This is retryable, but
-                        // never a productive yield: use the ordinary bounded
-                        // failure backoff rather than a zero-delay recapture
-                        // and RPC loop.
-                        return error.IndexActivationTargetNotObserved;
-                    },
-                    .action_required => {
-                        const snapshot_cache = self.runtime_status_cache orelse
-                            return error.RuntimeStatusPublicationFenced;
-                        const transition_token = self.targetedStructuralTransitionToken(
-                            request.table_name,
-                            index_name,
-                        ) orelse return error.RuntimeStatusPublicationFenced;
-                        switch (snapshot_cache.recordTargetedIndexTerminalFailure(
-                            request.table_name,
-                            index_name,
-                            transition_token,
-                            expectation,
-                            group.range.group_id,
-                            runtimeActivationFailureCode(progress.error_code),
-                        )) {
-                            .recorded => {},
-                            // A newer exact target owns public authority. Drop
-                            // this obsolete coordinator job without projecting
-                            // its terminal result onto the successor.
-                            .superseded => return .discarded,
-                            // Allocation failure must retain scheduler
-                            // ownership and retry. Returning the resident's
-                            // terminal result here would lose its public
-                            // diagnostic while releasing the only exact job.
-                            .storage_failure => return error.OutOfMemory,
-                        }
-                        return structuralActivationProgressError(progress.error_code);
-                    },
-                }
-            }
-            // Routing and resident admission happen outside the catalog
-            // snapshot. Revalidate after the RPC quantum before any all-group
-            // completion can hand off authority. Superseding the status token
-            // retracts acknowledgements collected under the obsolete group
-            // set (including a replacement which reused the numeric group).
-            if (attempted != 0 and
-                !try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?))
-            {
-                try self.renewTargetedStructuralFence(request.table_name, index_name);
-                self.resetStructuralReconcilePlan(request, alloc);
-                return .blocked;
-            }
-            if (request.plan.?.pending_group_indexes.items.len == 0) return .complete;
-            if (!made_progress and waiting_for_acknowledgement) return .accepted_waiting;
-            return if (made_progress) .yielded else .blocked;
+            return self.reconcileRemoteStructuralGroup(alloc, request, target, dispatcher);
         }
 
         const publication_fence = if (self.runtime_status_cache) |status_cache|
@@ -19695,7 +19915,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .identity_namespace = group.identity_namespace,
                 .target_index_name = request.index_name,
             }, &observations) catch |err| {
-                self.resetStructuralReconcilePlan(request, alloc);
+                try self.invalidateStructuralPlan(alloc, request);
                 return err;
             };
             switch (outcome) {
@@ -19734,32 +19954,22 @@ pub const ProvisionedTableWriteSource = struct {
             // DB admission and publication are separate boundaries. A Raft
             // transfer between them must not let the predecessor publish an
             // authoritative acknowledgement for the new serving owner.
-            if (!self.exactActivationOwnershipCurrent(request.*)) return .discarded;
-            const plan = &request.plan.?;
-            const plan_current = self.structuralReconcilePlanStillCurrent(alloc, request.table_name, plan) catch |err| {
-                self.resetStructuralReconcilePlan(request, alloc);
+            const invalid = self.revalidateStructuralPlan(alloc, request) catch |err| {
+                try self.invalidateStructuralPlan(alloc, request);
                 return err;
             };
-            if (!plan_current) {
-                self.resetStructuralReconcilePlan(request, alloc);
-                return .blocked;
-            }
+            if (invalid) |outcome| return outcome;
             publishStructuralRuntimeObservations(
                 self,
                 request.table_name,
-                request.index_name,
+                target,
                 publication_fence,
                 observations.items,
                 lifecycle_transition,
-            ) catch |err| switch (err) {
-                error.RuntimeStatusPublicationFenced => {
-                    self.resetStructuralReconcilePlan(request, alloc);
-                    return .blocked;
-                },
-                else => {
-                    self.resetStructuralReconcilePlan(request, alloc);
-                    return err;
-                },
+            ) catch |err| {
+                try self.invalidateStructuralPlan(alloc, request);
+                if (err == error.RuntimeStatusPublicationFenced) return .blocked;
+                return err;
             };
         }
         if (request.plan.?.pending_group_indexes.items.len == 0) return .complete;
@@ -19865,8 +20075,6 @@ pub const ProvisionedTableWriteSource = struct {
             for (owned_groups.items) |*group| group.deinit(alloc);
             owned_groups.deinit(alloc);
         }
-        var catalog_group_ids = std.ArrayListUnmanaged(u64).empty;
-        errdefer catalog_group_ids.deinit(alloc);
         var local_groups = if (requested_group_id == null and self.structural_reconcile_dispatcher == null)
             try self.localStructuralGroups(alloc, &snapshot, table)
         else
@@ -19874,30 +20082,31 @@ pub const ProvisionedTableWriteSource = struct {
         defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
-            try catalog_group_ids.append(alloc, range.group_id);
             if (requested_group_id != null and requested_group_id.? != range.group_id) continue;
             if (activation_target) |target| {
                 if (range.group_id != target.group_id) continue;
                 if (!std.meta.eql(tableIdentityNamespaceForRangeId(table.table_id, range), target.identity_namespace))
                     return error.StaleIndexActivationTarget;
             }
-            if (local_groups) |groups| if (!groups.contains(range.group_id)) continue;
+            const replica_id = if (local_groups) |groups| groups.get(range.group_id) orelse continue else null;
             // Reserve before cloning so allocation failure cannot leak the
             // owned range record between the two operations.
             try owned_groups.ensureUnusedCapacity(alloc, 1);
-            owned_groups.appendAssumeCapacity(try StructuralReconcileGroup.clone(alloc, table.table_id, range));
+            var group = try StructuralReconcileGroup.clone(alloc, table.table_id, range);
+            group.replica_id = replica_id;
+            owned_groups.appendAssumeCapacity(group);
         }
         const groups = try owned_groups.toOwnedSlice(alloc);
         errdefer alloc.free(groups);
         errdefer for (groups) |*group| group.deinit(alloc);
-        std.mem.sort(StructuralReconcileGroup, groups, {}, struct {
+        stable_sort.sort(StructuralReconcileGroup, groups, {}, struct {
             fn lessThan(_: void, lhs: StructuralReconcileGroup, rhs: StructuralReconcileGroup) bool {
                 return lhs.range.group_id < rhs.range.group_id;
             }
         }.lessThan);
-        const all_group_ids = try catalog_group_ids.toOwnedSlice(alloc);
-        errdefer alloc.free(all_group_ids);
-        std.mem.sort(u64, all_group_ids, {}, std.sort.asc(u64));
+        const handoff_group_ids = try alloc.alloc(u64, groups.len);
+        errdefer alloc.free(handoff_group_ids);
+        for (groups, handoff_group_ids) |group, *id| id.* = group.range.group_id;
 
         var pending_group_indexes = std.ArrayListUnmanaged(usize).empty;
         errdefer pending_group_indexes.deinit(alloc);
@@ -19914,7 +20123,7 @@ pub const ProvisionedTableWriteSource = struct {
             .indexes_digest = indexes_digest,
             .schema_json = schema_json,
             .topology = metadata_api.catalogTableTopology(table.table_id, snapshot.ranges),
-            .catalog_group_ids = all_group_ids,
+            .handoff_group_ids = handoff_group_ids,
             .groups = groups,
             .pending_group_indexes = pending_group_indexes,
         };
@@ -19940,7 +20149,7 @@ pub const ProvisionedTableWriteSource = struct {
             try owned_group_ids.append(alloc, range.group_id);
         }
         const group_ids = try owned_group_ids.toOwnedSlice(alloc);
-        std.mem.sort(u64, group_ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, group_ids, {}, std.sort.asc(u64));
         return group_ids;
     }
 
@@ -19997,7 +20206,9 @@ pub const ProvisionedTableWriteSource = struct {
             if (range.table_id != plan.table_id) continue;
             const selected = structuralReconcilePlanGroup(plan, range.group_id);
             if (local_groups) |groups| {
-                if (groups.contains(range.group_id) != (selected != null)) return false;
+                const replica = groups.get(range.group_id);
+                if ((replica != null) != (selected != null)) return false;
+                if (selected) |group| if (group.replica_id != replica) return false;
             }
             const group = selected orelse continue;
             matching_groups += 1;
@@ -21144,6 +21355,7 @@ pub const ProvisionedTableWriteSource = struct {
         return .{
             .ptr = self,
             .prepares_rows_atomically = if (self.groupLocalWriteSource()) |local| local.prepares_rows_atomically else !control_only_storage_sources and self.write_cache != null,
+            .validates_identified_at_owner = self.replicated_batcher != null,
             .supports_transaction_producers = true,
             .supports_sql_range_guards = if (self.replicated_batcher) |batcher|
                 batcher.vtable.batch_group_routed_with_cancellation != null
@@ -21173,7 +21385,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .commit_transaction_with_context = commitTransactionWithContext,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
-                .commit_identified_batch = commitIdentifiedBatch,
+                .order_identified = orderIdentified,
                 .commit_batch_with_context = commitBatchWithContext,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
@@ -21935,7 +22147,7 @@ pub const ProvisionedTableWriteSource = struct {
         const desired_indexes_json = (try loadTableIndexesJson(alloc, self.catalog, table_name)) orelse
             return error.TableNotFound;
         defer alloc.free(desired_indexes_json);
-        try self.bindTargetedStructuralExpectation(alloc, table_name, index_name, desired_indexes_json, null);
+        _ = try self.bindTargetedStructuralExpectation(alloc, table_name, index_name, desired_indexes_json, null);
         var repair_group_ids = std.ArrayListUnmanaged(u64).empty;
         defer repair_group_ids.deinit(alloc);
         if (self.local_index_repair_debt_hook != null) {
@@ -23516,9 +23728,15 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, coordinator_group_id);
+        if (self.hosted_transaction_worker) |hosted| {
+            try enforceReplicationWriteGateOptional(self.replication_write_gate);
+            var worker = hosted;
+            return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
+        }
+        const participant = try coordinatorParticipantId(alloc, coordinator_group_id, coordinator_table_name, coordinator_lineage);
         defer alloc.free(participant);
         return try self.source().txnAcknowledgeGroupLocal(
             alloc,
@@ -23594,7 +23812,7 @@ pub const ProvisionedTableWriteSource = struct {
         // local write owner for those groups until the live catalog publishes
         // them. Completion admission resolves tables in the live catalog, so it
         // likewise applies only there.
-        const live_catalog = catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable;
+        const live_catalog = catalog.sameSource(self.catalog);
         var hosted_worker = if (live_catalog) self.hosted_transaction_worker else null;
         var worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
         worker.owned_prepare = owned_prepare;
@@ -23619,11 +23837,16 @@ pub const ProvisionedTableWriteSource = struct {
                     null,
                 .completion = completion,
                 .completion_context = context,
+                .decision_handoff = if (live_catalog and attempt == .ephemeral and owned_prepare == null and tables.len == 1) self.decision_handoff else null,
+                .statement_retirement = if (live_catalog and attempt == .ephemeral) self.statement_retirement else null,
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,
-                .fanout_io = self.tableActivityIo(),
-                .post_commit_cancellation = context.deadlineCancellation(),
+                // Foreground participants share API capacity with routed
+                // work. Leave the runtime's control lane available for
+                // supervision, recovery and status, even during overload.
+                .fanout_io = if (self.backend_runtime) |runtime| runtime.apiIo() else self.tableActivityIo(),
+                .post_commit_cancellation = distributed_txn.terminalCancellation(&context),
             },
         );
     }
@@ -23656,7 +23879,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        if (context.batch_identity != null) return try self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, context);
+        if (context.batch_identity != null) return error.IdentifiedBatchUnsupported;
         return commitStatelessBatchWithRetries(self, commitProvisionedBatchOnce, alloc, tables, sync_level, context);
     }
 
@@ -23672,6 +23895,15 @@ pub const ProvisionedTableWriteSource = struct {
         const atomic_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, context)) |outcome| return outcome;
         if (try self.commitSingleGroupBatch(alloc, tables, sync_level, context)) |outcome| return outcome;
+        // A cache refresh can split readers and writers across different
+        // projections. Share only the local scheduler, never routing proof.
+        if (self.capture_queue) |queue| {
+            var budget = self.catalog.budget(null);
+            budget.cancellation = context.deadlineCancellation();
+            for (tables) |table| {
+                if (try queue.yieldToHead(table.table_name, budget)) break;
+            }
+        }
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
         return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context, null) catch |err| {
@@ -23686,19 +23918,7 @@ pub const ProvisionedTableWriteSource = struct {
         if ((try batchGroupLocalRouted(ptr, alloc, scoped.route.group_id, table, request, scoped)) == null) return error.TableNotFound;
     }
 
-    fn requiresCoordinatedBatch(req: distributed_txn.TableCommitRequest) bool {
-        return req.sql_persistence != null or req.bound_catalog_incarnation != null or
-            req.document_revision_handoffs.len != 0 or req.source_admission != null or
-            req.dag_owners.len != 0 or req.range_guards.len != 0 or req.trigger_receipts.len != 0 or
-            req.graph_preparation != null or req.normalized_graph_rows or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
-            req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or
-            req.relational_retirement != null or req.relational_index_maintenance != null or
-            req.relational_schema_version != null or req.schema_version != null or
-            req.trigger_minter != null or req.relation_owner_minter != null or
-            req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or req.row_policy_admitted_at_seconds != 0 or
-            req.relational_integrity_generation_set != null or req.restore_staging_scope != null or
-            req.restore_staging_plan_id != null or req.relational_repair;
-    }
+    const requiresCoordinatedBatch = @import("antfly_local_sources").api_local_table_writes.requiresCoordinatedBatch;
 
     /// A transaction with one participant is already atomic at the shard DB
     /// boundary. Avoid materializing a durable begin/prepare/resolve protocol
@@ -23779,6 +23999,15 @@ pub const ProvisionedTableWriteSource = struct {
         };
         if (group_id_opt == null) return if (table_req.commit_requires == .direct_enrichments) null else .{ .committed = .{ .participant_count = 0 } };
 
+        // Keep the same table activity lease through owner selection and
+        // delivery. A mismatched key must never migrate to a different shard.
+        if (context.batch_identity) |identity| {
+            try enforceReplicationWriteGateOptional(self.replication_write_gate);
+            if (identity.group != group_id_opt.?) return error.TopologyChanged;
+            const writer = self.groupLocalWriteSource() orelse return error.IdentifiedBatchUnsupported;
+            return try (try writer.orderIdentified(alloc, tables, context, .rows)).rows();
+        }
+
         // The outer table request prevents a topology publication between the
         // one-participant proof above and the ordinary atomic batch admission.
         // `batch` retains the established schema, cache, coalescing, HA, and
@@ -23815,31 +24044,29 @@ pub const ProvisionedTableWriteSource = struct {
         return .{ .committed = .{ .participant_count = 1 } };
     }
 
-    fn commitIdentifiedBatch(
+    fn orderIdentified(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
-        sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
-        identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
-    ) !distributed_txn.CommitOutcome {
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !TableWriteSource.IdentifiedOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        return self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, .{ .cancellation = cancellation, .batch_identity = identity });
-    }
-
-    fn commitIdentifiedBatchWithContext(
-        self: *ProvisionedTableWriteSource,
-        alloc: std.mem.Allocator,
-        tables: []const distributed_txn.TableCommitRequest,
-        sync_level: db_mod.types.SyncLevel,
-        context: @import("antfly_local_sources").api_operation.RequestContext,
-    ) !distributed_txn.CommitOutcome {
-        if (sync_level != .write or tables.len != 1 or
-            (tables[0].writes.len == 0 and tables[0].deletes.len == 0 and tables[0].transforms.len == 0))
-            return error.IdentifiedBatchUnsupported;
-        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, context)) orelse
-            error.IdentifiedBatchUnsupported;
+        const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
+        if (self.replicated_batcher == null) {
+            if (intent != .rows) return error.IdentifiedBatchUnsupported;
+            // Retain the table lease from route selection through local apply.
+            _ = try @import("antfly_local_sources").api_local_table_writes.identifiedDocument(tables, .write);
+            const result = try self.commitSingleGroupBatch(alloc, tables, .write, context) orelse return error.IdentifiedBatchUnsupported;
+            return .{ .complete = result };
+        }
+        if (identity.receipt_only) return error.IdentifiedReceiptAbsent;
+        const result = try self.dispatchRoutedSingleGroup(alloc, tables, .write, context, intent) orelse return error.IdentifiedBatchUnsupported;
+        return switch (result.claim) {
+            .ordinary_applied => TableWriteSource.IdentifiedOutcome.committed(),
+            .graph_reserved => .{ .reserved = result.table_id },
+        };
     }
 
     fn commitRoutedSingleGroupBatch(
@@ -23849,11 +24076,32 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         context: @import("antfly_local_sources").api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
-        const identity = context.batch_identity;
         if (tables.len == 0) return .{ .committed = .{ .participant_count = 0 } };
-        if (tables.len != 1) return null;
+        const applied = (self.dispatchRoutedSingleGroup(alloc, tables, sync_level, context, .rows) catch |err| switch (err) {
+            error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(tables[0], err) },
+            else => return err,
+        }) orelse return null;
+        if (applied.claim != .ordinary_applied) return error.TopologyChanged;
+        return .{ .committed = .{ .participant_count = @intFromBool(applied.table_id != 0) } };
+    }
+
+    fn dispatchRoutedSingleGroup(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !?db_mod.types.mutation_admission.Applied {
+        const identity = context.batch_identity;
+        const req = if (identity != null)
+            try @import("antfly_local_sources").api_local_table_writes.identifiedDocument(tables, sync_level)
+        else blk: {
+            if (intent != .rows) return error.InvalidRequestIdentity;
+            if (tables.len != 1 or requiresCoordinatedBatch(tables[0]) or tables[0].predicates.len != 0) return null;
+            break :blk routedDocumentBatch(tables[0], sync_level);
+        };
         const table_req = tables[0];
-        if (requiresCoordinatedBatch(table_req) or table_req.predicates.len != 0) return null;
 
         var budget = self.catalog.budget(null);
         const deadline = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
@@ -23896,23 +24144,21 @@ pub const ProvisionedTableWriteSource = struct {
         const route = selected_route orelse if (table_req.commit_requires == .direct_enrichments)
             routing.resolveRouteForKey("") orelse return error.NotFound
         else
-            return .{ .committed = .{ .participant_count = 0 } };
+            return .{ .claim = .ordinary_applied, .table_id = 0 };
 
         const batcher = self.replicated_batcher orelse return null;
-        const req = routedDocumentBatch(table_req, sync_level);
         context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
         var fence = routing.fenceForRoute(route);
         fence.admission_deadline_ns = context.deadline_ns;
         fence.admission_deadline_io = context.deadline_io;
-        const result = if (identity) |identified|
-            batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, context.cancellation, identified)
-        else
-            batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, context.cancellation);
-        result catch |err| switch (err) {
-            error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
-            else => return err,
+        fence.admission_cancellation = context.cancellation;
+        const claim = if (identity) |identified|
+            try batcher.orderGroup(alloc, fence, table_req.table_name, req, context.cancellation, identified, intent)
+        else blk: {
+            try batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, context.cancellation);
+            break :blk db_mod.types.mutation_admission.Claim.ordinary_applied;
         };
-        return .{ .committed = .{ .participant_count = 1 } };
+        return .{ .claim = claim, .table_id = fence.table_id };
     }
 
     fn batchGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {
@@ -24473,8 +24719,11 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
-        if (!std.mem.eql(u8, state.byte_range.start, catalog_contract.range.start_key) or
-            !std.mem.eql(u8, state.byte_range.end, catalog_contract.range.end_key orelse ""))
+        // A split's raw route can already be narrowed. Only restore the
+        // document span still owned by this catalog generation.
+        const documents = try state.documentRange(group_id);
+        if (!std.mem.eql(u8, documents.start, catalog_contract.range.start_key) or
+            !std.mem.eql(u8, documents.end, catalog_contract.range.end_key orelse ""))
         {
             return error.SnapshotRangeMismatch;
         }
@@ -24534,9 +24783,9 @@ pub const ProvisionedTableWriteSource = struct {
                 if (chunk_len == 0) break;
                 const writes = writes_buffer[0..chunk_len];
                 if (parsed_schema) |schema| try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
-                try staged_db.appendStagedSnapshotDocuments(&staged, state.byte_range, writes);
+                try staged_db.appendStagedSnapshotDocuments(&staged, documents, writes);
             }
-            try staged_db.finishStagedSnapshotRange(&staged, state.byte_range);
+            try staged_db.finishStagedSnapshotRange(&staged, documents);
             try staged_db.sync(true);
             try staged_db.syncIndexes(true);
         }
@@ -24627,9 +24876,12 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
+        // A split's raw route can already be narrowed. Only restore the
+        // document span still owned by this catalog generation.
         const expected_range: shard_state_store.AppliedDataRange = .{ .start = catalog_contract.range.start_key, .end = catalog_contract.range.end_key orelse "" };
         const repaired = if (plaintext) |state| repaired: {
-            if (std.mem.eql(u8, state.byte_range.start, expected_range.start) and std.mem.eql(u8, state.byte_range.end, expected_range.end)) break :repaired null;
+            const documents = try state.documentRange(group_id);
+            if (std.mem.eql(u8, documents.start, expected_range.start) and std.mem.eql(u8, documents.end, expected_range.end)) break :repaired null;
             if (recipient != .quepaxa or import_origin != null) return error.SnapshotRangeMismatch;
             // Preserve the staged package and its durable claim. The compiled
             // installer independently checks these bounds against the native
@@ -24905,13 +25157,13 @@ pub const ProvisionedTableWriteSource = struct {
         if (context.route_fence) |fence| {
             if (context.restore_staging_scope != null or fence.route.group_id != group_id or fence.topology_epoch != topology_epoch) return error.TopologyChanged;
             const deadline = self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse self.catalog.budget(null).nowNs() +| std.time.ns_per_s * 5;
-            guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
+            guarded_admission = self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation) catch |err| return table_catalog.catalogAdmissionFailure(true, err);
         }
         // Keep the epoch check and durable begin in the same transition
         // admission window. Otherwise a split can publish after validation
         // but before this transaction becomes visible to the pending-txn
         // transition fence.
-        self.beginGroupOperation(table_name, group_id, @src().fn_name);
+        try self.beginPreDecisionOperation(table_name, group_id, &context);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (context.restore_staging_scope) |scope| {
@@ -24925,7 +25177,7 @@ pub const ProvisionedTableWriteSource = struct {
         // The exact route lease already validates this table's epoch. Avoid
         // waiting for an unrelated full administrative projection to catch up.
         if (context.route_fence == null)
-            try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
+            table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(true, err);
         try ensurePreDecisionContextActive(context);
         if (context.route_fence) |fence| if (fence.route.execution == .native_local) {
             if (context.external_decision_owner == null) return error.InvalidExternalDecisionOwner;
@@ -25046,7 +25298,11 @@ pub const ProvisionedTableWriteSource = struct {
         if (req.source_admission != null) return error.UnsupportedOperation;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try ensurePreDecisionContextActive(context);
-        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), context.deadline_ns);
+        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), .{
+            .deadline_ns = context.deadline_ns,
+            .io = context.deadline_io,
+            .cancellation = context.cancellation,
+        });
         if ((req.range_guards.len != 0 or req.dag_domains.len != 0) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         var guarded_admission: ?RoutedWriteAdmission = null;
         defer if (guarded_admission) |*admission| admission.deinit();
@@ -25059,7 +25315,7 @@ pub const ProvisionedTableWriteSource = struct {
                 guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        self.beginGroupOperation(table_name, group_id, @src().fn_name);
+        try self.beginPreDecisionOperation(table_name, group_id, &context);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (req.restore_staging_scope != null) {
@@ -25165,7 +25421,7 @@ pub const ProvisionedTableWriteSource = struct {
             defer self.endGroupOperation(table_name, group_id);
             if (topology_epoch != 0)
                 try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
-            if (request.external_decision_owner == null) return error.InvalidExternalDecisionOwner;
+            if (request.external_decision_owner == null or request.statement_time != null) return error.InvalidExternalDecisionOwner;
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnResolveGroupLocalWithRequest(alloc, group_id, table_name, request, cancellation);
         };
@@ -25182,19 +25438,52 @@ pub const ProvisionedTableWriteSource = struct {
                     .status = status,
                     .commit_version = commit_version,
                     .external_decision_owner = request.external_decision_owner,
+                    .statement_time = request.statement_time,
                 } },
+            };
+            if (request.route_fence) |captured| if (captured.statement_timeline != null and request.external_decision_owner != null) {
+                // The owner recorded by the registry and the range captured
+                // during enlistment must reach the same leader. The routed
+                // proposal path validates current placement under its gate.
+                const owner = request.external_decision_owner.?;
+                try owner.validate();
+                if (captured.route.execution != .replicated or captured.route.group_id != group_id or
+                    !std.meta.eql(captured.metadata_incarnation orelse return error.TopologyChanged, owner.metadata_incarnation) or
+                    (topology_epoch != 0 and topology_epoch != captured.topology_epoch)) return error.TopologyChanged;
+                if (status == .pending or commit_version == 0 or (status == .committed) != (request.statement_time != null))
+                    return error.InvalidBatchRequest;
+                var fence = captured;
+                // A registry decision cannot supply an ordinary coordinator
+                // receipt or reuse another participant's projection evidence.
+                fence.admission_decision = null;
+                fence.admission_delivered_projection = false;
+                try batcher.batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
+                return {};
             };
             if (topology_epoch != 0) {
                 var budget = self.catalog.budget(null);
                 budget.deadline_ns = budget.nowNs() +| @as(u64, metadata_api.catalog_route_default_deadline_ms) * std.time.ns_per_ms;
+                // Translate the recovery clock before handing off to Raft.
+                // Routing and peer observations must share the retry budget.
+                if (budget.deadlineFrom(.{ .deadline_ns = request.admission_deadline_ns })) |limit|
+                    budget.deadline_ns = @min(budget.deadline_ns.?, limit);
                 budget.cancellation = cancellation;
-                var fence = table_catalog.raftDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, budget) catch |err| switch (err) {
-                    error.TopologyChanged, error.TableNotFound => return error.DecisionNotProposed,
-                    else => return err,
+                var fence = route: {
+                    const timer = CommitTelemetry.IoTimer.begin();
+                    defer timer.end(.decision_route_ns);
+                    break :route table_catalog.raftDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, budget) catch |err| switch (err) {
+                        error.TopologyChanged, error.TableNotFound => return error.DecisionNotProposed,
+                        else => return err,
+                    };
                 };
                 fence.admission_deadline_ns = budget.deadline_ns;
                 fence.admission_deadline_io = budget.io;
+                fence.admission_decision = request.decision_receipt;
                 fence.admission_cancellation = cancellation;
+                fence.admission_delivered_projection = if (request.delivered_route) |delivered|
+                    ReplicatedBatcher.deliveredProjectionMatches(delivered, fence, req)
+                else
+                    false;
                 try batcher.batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
             } else {
                 try self.beginDecisionOperation(table_name, group_id, cancellation);
@@ -25245,7 +25534,7 @@ pub const ProvisionedTableWriteSource = struct {
             defer cached.deinit(alloc);
             try applyReplicatedTransactionMutationWithCancellation(alloc, cached.db, table_name, group_id, .{
                 .sync_level = sync_level,
-                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner } },
+                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner, .statement_time = request.statement_time } },
             }, cancellation);
             // Transaction resolution already honors the requested sync level.
             // In particular, `.write` must not become coupled to an external
@@ -25260,7 +25549,7 @@ pub const ProvisionedTableWriteSource = struct {
             try validateProvisionedDbIdentityNamespace(alloc, self.catalog, table_name, group_id, &db);
             try applyReplicatedTransactionMutationWithCancellation(alloc, &db, table_name, group_id, .{
                 .sync_level = sync_level,
-                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner } },
+                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner, .statement_time = request.statement_time } },
             }, cancellation);
             if (status == .committed) try drainManagedDbBeforeClose(&db);
             if (status == .committed) self.finishTransientManagedDbWriteBeforeClose(table_name, group_id, &db);
@@ -25282,7 +25571,34 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
-        return txnStatusGroupLocalOrdinary(ptr, alloc, group_id, table_name, txn_id);
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
+        defer self.endGroupOperation(table_name, group_id);
+        return self.txnStatusGroupLocalOrdinary(alloc, group_id, table_name, txn_id, null);
+    }
+
+    // The caller has already established read safety. Going through this
+    // source's replicated batcher here would re-enter that same barrier.
+    pub fn txnStatusGroupLocalUntil(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        txn_id: db_mod.types.TxnId,
+        deadline_ns: u64,
+    ) anyerror!?db_mod.types.TxnStatus {
+        const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
+        const status = admitted: {
+            self.beginDecisionOperation(table_name, group_id, context.deadlineCancellation()) catch |err| return switch (err) {
+                error.DeadlineExceeded => error.Timeout,
+                else => err,
+            };
+            defer self.endGroupOperation(table_name, group_id);
+            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+            break :admitted self.txnStatusGroupLocalOrdinary(alloc, group_id, table_name, txn_id, deadline_ns);
+        };
+        if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+        return status;
     }
 
     fn txnStatusGroupLocalWithRequest(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: distributed_txn.TxnStatusRequest, context: @import("antfly_local_sources").api_operation.RequestContext) !?db_mod.types.TxnStatus {
@@ -25292,22 +25608,24 @@ pub const ProvisionedTableWriteSource = struct {
     }
 
     fn txnStatusGroupLocalOrdinary(
-        ptr: *anyopaque,
+        self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
         txn_id: db_mod.types.TxnId,
+        deadline_ns: ?u64,
     ) !?db_mod.types.TxnStatus {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        self.beginGroupOperation(table_name, group_id, @src().fn_name);
-        defer self.endGroupOperation(table_name, group_id);
-        if (comptime control_only_storage_sources) {
-            const owner = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
-            return try owner.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
+        if (self.local_write_source) |owner| {
+            if (deadline_ns) |deadline|
+                return owner.txnStatusGroupAuthoritativeLocalUntil(alloc, group_id, table_name, txn_id, deadline);
+            return owner.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
         }
-        if (self.groupLocalWriteSource()) |owner|
-            return try owner.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
+        if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
+        if (self.local_write_owner) |owner| {
+            if (deadline_ns) |deadline|
+                return owner.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline);
+            return owner.source().txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
+        }
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
         if (self.write_cache) |cache| {
@@ -25345,11 +25663,8 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.replicated_batcher orelse {
-            const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-            return status;
-        };
+        const batcher = self.replicated_batcher orelse
+            return self.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline_ns);
         return try batcher.txnStatusGroupUntil(alloc, group_id, table_name, txn_id, deadline_ns);
     }
 
@@ -25376,11 +25691,8 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.replicated_batcher orelse {
-            const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-            return status;
-        };
+        const batcher = self.replicated_batcher orelse
+            return self.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline_ns);
         return try batcher.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline_ns);
     }
 
@@ -26665,6 +26977,13 @@ fn forwardedTableBackupRequestAlloc(
     }, .{})});
 }
 
+fn allowsHostedBackupFanout(control: backups_api.BackupOperationControl) bool {
+    // A check-only parent must stay on the request owner. The serial loop
+    // runs its fallible checkpoint at every range and before each dispatch.
+    const parent = control.cancellation;
+    return parent.ptr == null or parent.check_fn == null or parent.is_cancelled_fn != null;
+}
+
 fn selectHostedBackupFanoutError(result_slots: anytype, workers: anytype, await_err: ?anyerror) ?anyerror {
     // A may-have-committed sibling must dominate a deterministic pre-send
     // failure, otherwise the coordinator could delete an attempt whose remote
@@ -27569,7 +27888,7 @@ pub const HostedProvisionedTableWriteSource = struct {
             .remote => |remote| remote: {
                 var client = self.httpClient(alloc);
                 client.relation_owner_route = fence;
-                var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").api_sql_maintenance_contract.Request, alloc, body, .{});
+                var parsed = try record_reader.parseFromSlice(@import("antfly_local_sources").api_sql_maintenance_contract.Request, alloc, body, .{});
                 defer parsed.deinit();
                 try parsed.value.validate();
                 client.relation_owner_purpose = if (parsed.value.operation == .statistics) .read else .write;
@@ -28345,17 +28664,12 @@ pub const HostedProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, coordinator_group_id);
-        defer alloc.free(participant);
         var worker = distributed_txn.HostedParticipantWorker.init(self.catalog, self.router, self.source(), self.executor);
         _ = worker.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
-        try worker.worker().acknowledgeGroup(alloc, coordinator_group_id, coordinator_table_name, .{
-            .txn_id = txn_id,
-            .participant = participant,
-        });
-        return {};
+        return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
     }
 
     fn commitHostedTransaction(
@@ -28390,7 +28704,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,
                 .fanout_io = if (self.backend_runtime) |runtime| runtime.apiIo() else null,
-                .post_commit_cancellation = context.deadlineCancellation(),
+                .post_commit_cancellation = distributed_txn.terminalCancellation(&context),
             },
         );
     }
@@ -28479,7 +28793,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 var client = self.httpClient(alloc);
                 var response = try client.fetchBackupShardFenced(remote.base_uri, group_id, table_name, body, fence, control);
                 defer response.deinit(alloc);
-                var parsed = try std.json.parseFromSlice(
+                var parsed = try record_reader.parseFromSlice(
                     struct { shards: []backups_api.ShardSnapshot },
                     alloc,
                     response.body,
@@ -28587,7 +28901,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         defer table_router.freeGroupRoutes(alloc, routes);
 
         const io_impl = if (self.backend_runtime) |runtime| runtime.apiIoImpl() else null;
-        if (io_impl == null or ranges.len <= 1) {
+        if (io_impl == null or ranges.len <= 1 or !allowsHostedBackupFanout(control)) {
             for (ranges, routes, 0..) |range, route, i| {
                 shards[i] = try self.fetchHostedBackupRangeFromRoute(alloc, route, range, table_name, body, fence, control);
                 initialized += 1;
@@ -28607,8 +28921,9 @@ pub const HostedProvisionedTableWriteSource = struct {
 
                 fn isCancelled(raw: *const anyopaque) bool {
                     const queue: *const @This() = @ptrCast(@alignCast(raw));
+                    const parent = queue.parent_control.cancellation;
                     return queue.stopped.load(.acquire) or
-                        queue.parent_control.cancellation.isCancelled();
+                        (parent.is_cancelled_fn != null and parent.isCancelled());
                 }
 
                 fn childControl(queue: *@This()) backups_api.BackupOperationControl {
@@ -28710,7 +29025,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 initialized += 1;
             }
         }
-        std.mem.sort(backups_api.ShardSnapshot, shards, {}, struct {
+        stable_sort.sort(backups_api.ShardSnapshot, shards, {}, struct {
             fn lessThan(_: void, lhs: backups_api.ShardSnapshot, rhs: backups_api.ShardSnapshot) bool {
                 const order = std.mem.order(u8, lhs.start_key, rhs.start_key);
                 return order == .lt or (order == .eq and lhs.group_id < rhs.group_id);
@@ -28776,6 +29091,7 @@ pub const HostedProvisionedTableWriteSource = struct {
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try ensurePreDecisionContextActive(context);
+        const is_begin = if (req.transaction) |mutation| mutation == .begin else false;
         if (comptime control_only_storage_sources) {
             if (context.route_fence != null or req.range_guards.len != 0) return error.CatalogRouteFenceUnsupported;
             const local_source = self.groupLocalWriteSource() orelse
@@ -28787,7 +29103,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 const decision = transaction.resolve;
                 return local_source.txnResolveGroupLocalWithCancellation(alloc, group_id, table_name, decision.txn_id, decision.status, decision.commit_version, topology_epoch, req.sync_level, context.cancellation);
             };
-            if (topology_epoch != 0) try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
+            if (topology_epoch != 0) table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
             return try local_source.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, context.cancellation);
         }
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
@@ -28803,12 +29119,12 @@ pub const HostedProvisionedTableWriteSource = struct {
         if ((req.range_guards.len != 0 or dag_prepare) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         if (context.route_fence) |fence| {
             if (fence.route.group_id != group_id or fence.topology_epoch != topology_epoch) return error.TopologyChanged;
-            try table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
+            table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io })) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
         }
         if (topology_epoch != 0 and context.route_fence == null) {
             if (req.transaction != null and req.transaction.? == .resolve) {
                 _ = try table_catalog.localDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, context.cancellation);
-            } else try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
+            } else table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
         }
         if (!try batchUsesDurableTransactionContract(alloc, cached.db, req))
             try validateTableBatchAgainstSchemaJson(alloc, cached.db, cached.schema_json, req.writes, req.deletes, req.transforms);
@@ -28936,6 +29252,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .status = status,
                 .commit_version = commit_version,
                 .external_decision_owner = request.external_decision_owner,
+                .statement_time = request.statement_time,
             } },
         }, topology_epoch, cancellation);
     }
@@ -29134,7 +29451,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                     var client = self.httpClient(alloc);
                     var response = try client.fetchGroupDocumentArtifactReprocess(remote.base_uri, group_id, table_name, doc_key, artifact_name);
                     defer response.deinit(alloc);
-                    const parsed = try std.json.parseFromSlice(struct { accepted_sequence: ?u64 = null }, alloc, response.body, .{ .ignore_unknown_fields = true });
+                    const parsed = try record_reader.parseFromSlice(struct { accepted_sequence: ?u64 = null }, alloc, response.body, .{ .ignore_unknown_fields = true });
                     defer parsed.deinit();
                     break :blk .{ .handled = true, .accepted_sequence = parsed.value.accepted_sequence };
                 },
@@ -29471,7 +29788,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                         else => return err,
                     };
                     defer response.deinit(alloc);
-                    var parsed = std.json.parseFromSlice(struct { sequence: u64 = 0 }, alloc, response.body, .{}) catch break :blk null;
+                    var parsed = record_reader.parseFromSlice(struct { sequence: u64 = 0 }, alloc, response.body, .{}) catch break :blk null;
                     defer parsed.deinit();
                     break :blk parsed.value.sequence;
                 },
@@ -29785,12 +30102,168 @@ fn ensureGroupBatch(
     return &grouped.items[grouped.items.len - 1];
 }
 
+test "retained read client search cohort repair slice retains exact debt only on local deadline" {
+    const classify = ProvisionedTableWriteSource.repairAdmissionFailure;
+    const expired = table_catalog.RoutingBudget.init(0);
+    const timeout = error.CatalogRoutingSnapshotTimeout;
+    const deferred = try classify(timeout, expired, false);
+    try std.testing.expect(deferred.busy and deferred.had_debt and deferred.index_repair_pending);
+    try std.testing.expect(!deferred.made_progress and !deferred.index_repair_attempted);
+    try std.testing.expectError(error.Canceled, classify(timeout, expired, true));
+    try std.testing.expectError(timeout, classify(timeout, .init(null), false));
+    try std.testing.expectError(timeout, classify(timeout, .init(std.math.maxInt(u64)), false));
+    try std.testing.expectError(error.StorageFailure, classify(error.StorageFailure, expired, false));
+}
+
+test "distributed txn stale voter forwards registry resolution with the durable statement fence" {
+    const a = std.testing.allocator;
+    const Ops = @import("internal_group_operations.zig");
+    const Context = @import("antfly_local_sources").api_operation.RequestContext;
+    const Hop = @import("internal_batch_forwarding.zig").Context;
+    const Probe = struct {
+        route: metadata_api.CatalogRouteFence,
+        owner: transactions_mod.ExternalDecisionOwner,
+        deadline: u64,
+        calls: usize = 0,
+
+        fn bare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.BatchRequest) !void {
+            return error.UnfencedRegistryResolution;
+        }
+
+        fn validate(_: *anyopaque, _: Context, _: []const u8, writes: []const db_mod.types.BatchWrite) !void {
+            try std.testing.expectEqual(0, writes.len);
+        }
+
+        fn forward(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table: []const u8, input: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try cancellation.check();
+            try std.testing.expectEqual(self.deadline, fence.admission_deadline_ns.?);
+            try std.testing.expect(fence.admission_decision == null and !fence.admission_delivered_projection);
+            // Recreate a follower's routed hop. The new leader must see
+            // the original time, participant and requested visibility.
+            const leader: Ops.Operations = .{
+                .reads = null,
+                .shard_db_adapter = null,
+                .batch_validator = .{ .ptr = ptr, .validate_fn = validate },
+                .routed_raft_batch_writer = .{ .ptr = ptr, .write_fn = accept },
+            };
+            const wire = try batch_api.encodeRoutedBatchRequest(alloc, input);
+            defer alloc.free(wire);
+            var parsed = try batch_api.parseInternalBatchRequest(alloc, wire);
+            defer parsed.deinit(alloc);
+            const route_json = try std.json.Stringify.valueAlloc(alloc, fence, .{});
+            defer alloc.free(route_json);
+            const hop: Hop = .{ .remaining_ms = 500, .forwards_remaining = 0, .campaign_allowed = false };
+            if (input.transaction.?.resolve.statement_time != null)
+                try std.testing.expectError(error.InvalidArgument, leader.routedBatch(alloc, .{}, fence.route.group_id, table, parsed.req, hop));
+            _ = try leader.routedBatch(alloc, .{ .catalog_route_fence_json = route_json }, fence.route.group_id, table, parsed.req, hop);
+        }
+
+        fn accept(ptr: *anyopaque, _: std.mem.Allocator, auth: Ops.RoutedBatchAuthority, group: u64, table: []const u8, input: db_mod.types.BatchRequest, _: Hop, _: Context) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(self.route.route.group_id, group);
+            try std.testing.expect(auth == .catalog);
+            try std.testing.expectEqualDeep(self.route, auth.catalog);
+            const decision = input.transaction.?.resolve;
+            try std.testing.expectEqual(@as([16]u8, @splat(9)), decision.txn_id);
+            try std.testing.expectEqual(@as(u64, 11), decision.commit_version);
+            try std.testing.expect(self.owner.eql(decision.external_decision_owner.?));
+            if (self.calls < 2) {
+                try std.testing.expect(decision.status == .committed);
+                try std.testing.expectEqual(@as([16]u8, @splat(7)), decision.statement_time.?);
+                try std.testing.expectEqual(if (self.calls == 0) db_mod.types.SyncLevel.write else .full_index, input.sync_level);
+            } else {
+                try std.testing.expect(decision.status == .aborted and decision.statement_time == null);
+                try std.testing.expect(input.sync_level == .write);
+            }
+            self.calls += 1;
+            return {};
+        }
+    };
+    var probe: Probe = .{
+        .deadline = platform.time.monotonicNs() +| 5 * std.time.ns_per_s,
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
+        .route = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = @splat('1'),
+            .catalog_revision = 2,
+            .table_id = 7,
+            .topology_epoch = 3,
+            .requires_statement_timeline = true,
+            .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
+            .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
+        },
+    };
+    var voter = ProvisionedTableWriteSource.init("unused-registry-forwarding", table_catalog.emptyCatalogSource());
+    defer voter.deinit();
+    _ = voter.withReplicatedBatcher(.{ .ptr = &probe, .vtable = &.{
+        .batch_group = Probe.bare,
+        .batch_group_local = Probe.bare,
+        .batch_group_routed_with_cancellation = Probe.forward,
+    } });
+    var request: distributed_txn.TxnResolveRequest = .{
+        .txn_id = @splat(9),
+        .status = .committed,
+        .commit_version = 11,
+        .statement_time = @splat(7),
+        .external_decision_owner = probe.owner,
+        .route_fence = probe.route,
+        .sync_level = .write,
+    };
+    for ([_]db_mod.types.SyncLevel{ .write, .full_index, .write }, 0..) |level, i| {
+        request.sync_level = level;
+        if (i == 2) {
+            request.status = .aborted;
+            request.statement_time = null;
+        }
+        const wire = try distributed_txn.encodeTxnResolveRequest(a, request);
+        defer a.free(wire);
+        var received = try distributed_txn.parseTxnResolveRequest(a, wire);
+        received.admission_deadline_ns = probe.deadline;
+        _ = (try distributed_txn.resolveGroupLocalWithRequest(voter.source(), a, 9, "docs", received, .none)) orelse return error.UnknownGroup;
+    }
+    try std.testing.expectError(error.TopologyChanged, distributed_txn.resolveGroupLocalWithRequest(voter.source(), a, 8, "docs", request, .none));
+    request.external_decision_owner.?.metadata_incarnation = @splat('2');
+    try std.testing.expectError(error.TopologyChanged, distributed_txn.resolveGroupLocalWithRequest(voter.source(), a, 9, "docs", request, .none));
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
+}
+
+test "retained read client search cohort raw fanout requires a timeline decision before submission" {
+    const alloc = std.testing.allocator;
+    var grouped = std.ArrayListUnmanaged(GroupBatch).empty;
+    defer {
+        for (grouped.items) |*group| group.deinit(alloc);
+        grouped.deinit(alloc);
+    }
+    var fence: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .catalog_revision = 2,
+        .table_id = 7,
+        .topology_epoch = 3,
+        .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
+        .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
+    };
+    fence.requires_statement_timeline = true;
+    var pending = fence;
+    pending.statement_timeline = null;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ensureRoutedGroupBatch(alloc, &grouped, pending));
+    try std.testing.expectEqual(@as(usize, 0), grouped.items.len);
+    _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
+    _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
+    fence.route = .{ .group_id = 11, .range_id = 12, .identity_namespace = .{ .table_id = 7, .shard_id = 11, .range_id = 12 } };
+    try std.testing.expectError(error.TimelineDecisionRequired, ensureRoutedGroupBatch(alloc, &grouped, fence));
+    try std.testing.expectEqual(@as(usize, 1), grouped.items.len);
+}
+
 fn ensureRoutedGroupBatch(
     alloc: std.mem.Allocator,
     grouped: *std.ArrayListUnmanaged(GroupBatch),
     fence: metadata_api.CatalogRouteFence,
 ) !*GroupBatch {
     try fence.validate();
+    try fence.requireStatementReady();
     const route = fence.route;
     const identity_namespace = docIdentityNamespaceFromCatalog(route.identity_namespace);
     for (grouped.items) |*group| {
@@ -29803,6 +30276,9 @@ fn ensureRoutedGroupBatch(
         }
         return group;
     }
+    // Hosted and provisioned raw batches submit groups independently. An
+    // activated multi-group write must first go through the decision owner.
+    if (grouped.items.len != 0 and fence.statement_timeline != null) return error.TimelineDecisionRequired;
     try grouped.append(alloc, .{
         .group_id = route.group_id,
         .identity_namespace = identity_namespace,
@@ -30352,7 +30828,7 @@ fn parseArtifactEnrichmentConfig(
     artifact_name: []const u8,
     enrichment_json: []const u8,
 ) !std.json.Parsed(db_mod.types.EnrichmentConfig) {
-    var parsed = try std.json.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
+    var parsed = try record_reader.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -31823,7 +32299,7 @@ fn markLatestStructuralIndexPublicationPending(
 fn publishStructuralRuntimeObservations(
     source: *ProvisionedTableWriteSource,
     table_name: []const u8,
-    target_index_name: ?[]const u8,
+    target: ?ProvisionedTableWriteSource.BoundIndexTarget,
     publication_fence: ?runtime_status.TableRuntimeSnapshotCache.PublicationToken,
     observations: []const ProvisionedTableWriteSource.StructuralRuntimeObservation,
     lifecycle_transition: bool,
@@ -31857,11 +32333,11 @@ fn publishStructuralRuntimeObservations(
     // the target-aware merge so the exact target changes authority without
     // discarding sibling continuity fences. Whole-table transitions alone
     // replace every group and clear those fences.
-    const result = if (lifecycle_transition and target_index_name == null)
+    const result = if (lifecycle_transition and target == null)
         try snapshot_cache.publishLifecycleTransition(completed, table_name, statuses[0..observations.len])
-    else if (target_index_name) |index_name| blk: {
-        const transition = source.targetedStructuralTransitionToken(table_name, index_name) orelse
-            return error.RuntimeStatusPublicationFenced;
+    else if (target) |bound| blk: {
+        const index_name = bound.name;
+        const transition = bound.transition;
         const targeted_result = try snapshot_cache.publishTargetedGroupsForTransition(
             completed,
             transition,
@@ -31878,7 +32354,7 @@ fn publishStructuralRuntimeObservations(
         );
         break :blk targeted_result;
     } else try snapshot_cache.publishGroups(completed, table_name, statuses[0..observations.len]);
-    if (target_index_name == null) try acceptRuntimeStatusPublication(result);
+    if (target == null) try acceptRuntimeStatusPublication(result);
 }
 
 fn publishRuntimeStatusSnapshotConsistentIfAvailable(
@@ -34293,7 +34769,7 @@ fn resolveFencedBackupRangesAlloc(
         index += 1;
     }
     if (index != ranges.len) return error.CatalogChanged;
-    std.mem.sort(FencedBackupRange, ranges, {}, struct {
+    stable_sort.sort(FencedBackupRange, ranges, {}, struct {
         fn lessThan(_: void, lhs: FencedBackupRange, rhs: FencedBackupRange) bool {
             const order = std.mem.order(u8, lhs.start_key, rhs.start_key);
             return order == .lt or (order == .eq and lhs.group_id < rhs.group_id);
@@ -34910,8 +35386,10 @@ const StructuralReconcileTestCatalog = struct {
     const Mode = enum { vanish, fail_once, transient_then_stable, stable, expand_after_capture, empty_ranges };
 
     mode: Mode,
+    placements: []raft_reconciler.PlacementIntent = &.{},
     calls: std.atomic.Value(u32) = .init(0),
     validation_calls: std.atomic.Value(u32) = .init(0),
+    fail_validation_at: ?u32 = null,
     expand_now: std.atomic.Value(bool) = .init(false),
     tables: [1]metadata_table_manager.TableRecord = .{.{
         .table_id = 7,
@@ -34948,7 +35426,8 @@ const StructuralReconcileTestCatalog = struct {
 
     fn validateTablePublication(ptr: *anyopaque, contract: metadata_api.CatalogTablePublicationContract) !bool {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        _ = self.validation_calls.fetchAdd(1, .monotonic);
+        const validation = self.validation_calls.fetchAdd(1, .monotonic);
+        if (self.fail_validation_at == validation) return error.TransientCatalogFailure;
         var snapshot = switch (self.mode) {
             .expand_after_capture => expandedSnapshot(),
             .empty_ranges => emptyRangesSnapshot(),
@@ -34973,6 +35452,7 @@ const StructuralReconcileTestCatalog = struct {
             .empty_ranges => emptyRangesSnapshot(),
         };
         if (snapshot.tables.len != 0) snapshot.tables = self.tables[0..];
+        snapshot.placement_intents = self.placements;
         return snapshot;
     }
 
@@ -35092,6 +35572,7 @@ const HostedStructuralReconcileTestExecutor = struct {
 const HostedStructuralActivationCapture = struct {
     calls: std.atomic.Value(u32) = .init(0),
     fail_first: bool = false,
+    terminal_first: bool = false,
     accept_before_observed: bool = false,
     stale_before_observed: u32 = 0,
     expand_catalog: ?*StructuralReconcileTestCatalog = null,
@@ -35122,6 +35603,7 @@ const HostedStructuralActivationCapture = struct {
         try std.testing.expectEqualStrings("semantic_idx", target.index_name);
         const call = self.calls.fetchAdd(1, .acq_rel);
         if (self.fail_first and call == 0) return error.GroupLeaderUnavailable;
+        if (self.terminal_first and call == 0) return .{ .state = .action_required, .error_code = .publication_failed };
         if (call < self.stale_before_observed) return .{ .state = .stale };
         if (self.expand_catalog) |catalog| catalog.expand_now.store(true, .release);
         if (self.accept_before_observed and call == @intFromBool(self.fail_first))
@@ -35395,6 +35877,15 @@ test "cold serving document batch acknowledges during startup preparation" {
             var checks: usize = 0;
             try f.source.applyProvisionedGroupBatch(a, table, foreground, admitted, .{ .ptr = &checks, .check_fn = detectBlocked });
             try std.testing.expect(f.acknowledged);
+            {
+                try std.testing.expect(f.source.tryBeginDocumentBatch(table, group));
+                defer f.source.endGroupOperation(table, group);
+                try std.testing.expect(publication.try_inspect.?(publication.ptr));
+                defer publication.abandon.?(publication.ptr);
+                try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
+                try std.testing.expect(f.source.tryBeginDocumentBatch(table, group));
+                f.source.endGroupOperation(table, group);
+            }
             try std.testing.expect(publication.try_begin(publication.ptr));
             try std.testing.expect(!f.source.tryBeginDocumentBatch(table, group));
             return .{ .result = .{ .state = .complete } };
@@ -35496,6 +35987,149 @@ test "cold serving write admission with a pinned reader and queued transition" {
     probe.calls = 0;
     try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null));
     try std.testing.expectEqual(@as(usize, 0), source.testingGroupOperationWaiterCount("docs", 7001));
+}
+
+test "retained read client search cohort ordinary status keeps one deadline through admission and owner readback" {
+    const Fixture = struct {
+        calls: usize = 0,
+        deadline: u64 = 0,
+        late: bool = false,
+
+        fn read(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, id: db_mod.types.TxnId, deadline: u64) anyerror!?db_mod.types.TxnStatus {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(7, group);
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(@as(db_mod.types.TxnId, @splat(3)), id);
+            self.calls += 1;
+            self.deadline = deadline;
+            if (self.late) platform_time.sleepNs((deadline -| platform_time.monotonicNs()) + std.time.ns_per_ms);
+            return .committed;
+        }
+    };
+    const a = std.testing.allocator;
+    const id: db_mod.types.TxnId = @splat(3);
+    var owner: Fixture = .{};
+    var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    _ = source.withLocalWriteSource(.{ .ptr = &owner, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.read } });
+    try std.testing.expectError(error.Timeout, source.txnStatusGroupLocalUntil(a, 7, "docs", id, 0));
+    {
+        source.testingMarkGroupOperationActive("docs", 7);
+        defer source.endGroupOperation("docs", 7);
+        try std.testing.expectError(error.Timeout, source.txnStatusGroupLocalUntil(a, 7, "docs", id, platform_time.monotonicNs() + std.time.ns_per_ms));
+        try std.testing.expectEqual(0, source.testingGroupOperationWaiterCount("docs", 7));
+    }
+    try std.testing.expectEqual(0, owner.calls);
+    // A durable status that arrives after the read budget is not a receipt.
+    owner.late = true;
+    const end = platform_time.monotonicNs() + 50 * std.time.ns_per_ms;
+    try std.testing.expectError(error.Timeout, source.txnStatusGroupLocalUntil(a, 7, "docs", id, end));
+    try std.testing.expectEqual(end, owner.deadline);
+    owner.late = false;
+    const next = platform_time.monotonicNs() + std.time.ns_per_s;
+    try std.testing.expectEqual(db_mod.types.TxnStatus.committed, (try source.source().txnStatusGroupAuthoritativeLocalUntil(a, 7, "docs", id, next)).?);
+    try std.testing.expectEqual(next, owner.deadline);
+    try std.testing.expectEqual(2, owner.calls);
+}
+
+test "distributed txn acknowledgement windows restrict local projection waits to matching deliveries" {
+    const delivered: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .catalog_revision = 2,
+        .table_id = 7,
+        .topology_epoch = 3,
+        .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
+        .requires_statement_timeline = true,
+        .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
+    };
+    const req: db_mod.types.BatchRequest = .{
+        .sync_level = .full_index,
+        .transaction = .{ .resolve = .{ .txn_id = @splat(2), .status = .committed, .commit_version = 99 } },
+    };
+    var route = delivered;
+    route.catalog_revision += 1;
+    try std.testing.expect(ReplicatedBatcher.deliveredProjectionMatches(&delivered, route, req));
+    for (0..7) |case| {
+        var moved = route;
+        var changed = req;
+        switch (case) {
+            0 => moved.topology_epoch += 1,
+            1 => moved.route.identity_namespace.shard_id += 1,
+            2 => moved.catalog_revision = 1,
+            3 => moved.statement_timeline = null,
+            4 => moved.statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 2),
+            5 => changed.sync_level = .write,
+            6 => changed.transaction.?.resolve.status = .aborted,
+            else => unreachable,
+        }
+        try std.testing.expect(!ReplicatedBatcher.deliveredProjectionMatches(&delivered, moved, changed));
+    }
+}
+
+test "statement proposal admission distinguishes retained delivery from a first commit" {
+    const Phase = ProvisionedTableWriteSource.ProposalPhase;
+    var req: db_mod.types.BatchRequest = .{
+        .sync_level = .write,
+        .transaction = .{ .resolve = .{
+            .txn_id = @splat(2),
+            .status = .committed,
+            .commit_version = 99,
+            .statement_time = @splat(3),
+        } },
+    };
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    const resolve = &req.transaction.?.resolve;
+    resolve.completion_owner = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .namespace = @splat(1),
+        .table_binding = @splat(2),
+        .root_generation = 0,
+        .group_id = 9,
+        .topology_epoch = 5,
+    };
+    try std.testing.expectEqual(Phase.delivery, Phase.classify(req, true));
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, false));
+    resolve.completion_votes = &.{@splat(3)};
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.completion_votes = &.{};
+    resolve.statement_time = null;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.status = .aborted;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+}
+
+test "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" {
+    var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    source.testingMarkGroupOperationActive("docs", 7);
+    defer source.endGroupOperation("docs", 7);
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+    defer clock.deinit();
+    const Probe = struct {
+        source: *ProvisionedTableWriteSource,
+        clock: *@import("vopr").vopr_io.VoprIo,
+        expire: bool,
+
+        fn check(ptr: *const anyopaque) anyerror!void {
+            const probe: *const @This() = @ptrCast(@alignCast(ptr));
+            if (probe.source.testingGroupOperationWaiterCount("docs", 7) == 0) return;
+            if (!probe.expire) return error.Canceled;
+            probe.clock.monotonic_ns = 100;
+        }
+    };
+    for ([_]bool{ false, true }) |expire| {
+        const probe = Probe{ .source = &source, .clock = &clock, .expire = expire };
+        const context = distributed_txn.PreDecisionContext{
+            .deadline_ns = if (expire) 100 else null,
+            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&clock.io()),
+            .cancellation = .{ .ptr = &probe, .check_fn = Probe.check },
+        };
+        const expected: anyerror = if (expire) error.PreDecisionDeadlineExceeded else error.Canceled;
+        try std.testing.expectError(expected, source.beginPreDecisionOperation("docs", 7, &context));
+        try std.testing.expectEqual(@as(usize, 0), source.testingGroupOperationWaiterCount("docs", 7));
+    }
 }
 
 pub const consumer_tests = consumerTests();
@@ -35611,6 +36245,40 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), cleared.len);
         }
 
+        test "compiled structural reconciliation publishes remote results only after the final fence" {
+            if (comptime !control_only_storage_sources) return error.SkipZigTest;
+            const alloc = std.testing.allocator;
+            for ([_]bool{ false, true }) |terminal| {
+                var cache = runtime_status.TableRuntimeSnapshotCache.init(alloc);
+                defer cache.deinit();
+                var catalog = StructuralReconcileTestCatalog{ .mode = .stable, .fail_validation_at = 1 };
+                catalog.tables[0].indexes_json = structural_reconcile_test_indexes_json;
+                var dispatcher = HostedStructuralActivationCapture{ .terminal_first = terminal };
+                var source = ProvisionedTableWriteSource.init("/tmp/unused-index-activation-fence", catalog.fencedIface());
+                defer source.deinit();
+                source.runtime_status_cache = &cache;
+                _ = source.withStructuralReconcileDispatcher(dispatcher.iface());
+                // This fixture invokes a worker quantum directly. Reserve the
+                // in-flight slot normally provisioned by queue admission.
+                try source.structural_reconcile_inflight_groups.ensureTotalCapacity(std.heap.page_allocator, 1);
+                source.reserveTargetedStructuralReconcileStatus("docs", "semantic_idx");
+                defer source.releaseTargetedStructuralReconcileStatus("docs", "semantic_idx");
+                var request = ProvisionedTableWriteSource.StructuralReconcileRequest{
+                    .table_name = try alloc.dupe(u8, "docs"),
+                    .index_name = try alloc.dupe(u8, "semantic_idx"),
+                };
+                defer request.deinit(alloc);
+
+                const expected = try targetedIndexExpectationFromCatalog(alloc, structural_reconcile_test_indexes_json, "semantic_idx");
+                try std.testing.expectError(error.TransientCatalogFailure, source.reconcileTableStructureStep(alloc, &request));
+                try std.testing.expectEqual(1, dispatcher.calls.load(.acquire));
+                try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "semantic_idx", expected, 7001));
+                try std.testing.expectEqual(.complete, try source.reconcileTableStructureStep(alloc, &request));
+                try std.testing.expectEqual(2, dispatcher.calls.load(.acquire));
+                try std.testing.expect(cache.targetedIndexGroupAcknowledged("docs", "semantic_idx", expected, 7001));
+            }
+        }
+
         test "compiled structural reconciliation publishes its owner observation and defers absent proof" {
             if (comptime !control_only_storage_sources) return error.SkipZigTest;
             const alloc = std.testing.allocator;
@@ -35665,11 +36333,17 @@ fn consumerTests() type {
             var fake = Fake{};
             var cache = runtime_status.TableRuntimeSnapshotCache.init(alloc);
             defer cache.deinit();
-            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            var placements = [_]raft_reconciler.PlacementIntent{
+                .{ .record = .{ .group_id = 7001, .replica_id = 1, .local_node_id = 4 } },
+                .{ .record = .{ .group_id = 7002, .replica_id = 2, .local_node_id = 8 } },
+            };
+            var catalog = StructuralReconcileTestCatalog{ .mode = .expand_after_capture, .placements = &placements };
+            catalog.expand_now.store(true, .release);
             catalog.tables[0].indexes_json = Fake.indexes_json;
             var source = ProvisionedTableWriteSource.init("/tmp/unused-owner-structural-observation", catalog.fencedIface());
             defer source.deinit();
             source.runtime_status_cache = &cache;
+            source.structural_reconcile_node_id = 4;
             source.local_write_source = .{ .ptr = &fake, .vtable = &.{
                 .batch = Fake.batch,
                 .reconcile_table_group_local = Fake.reconcile,
@@ -35688,13 +36362,13 @@ fn consumerTests() type {
             fake.busy = true;
             source.reserveTargetedStructuralReconcileStatus("docs", "vec");
             defer source.releaseTargetedStructuralReconcileStatus("docs", "vec");
-            try source.bindTargetedStructuralExpectation(alloc, "docs", "vec", Fake.indexes_json, &.{7001});
+            const target = (try source.bindTargetedStructuralExpectation(alloc, "docs", "vec", Fake.indexes_json, &.{7001})).?;
             const token = try cache.capturePublicationToken("docs");
-            try std.testing.expectError(error.EmptyTargetedIndexObservation, publishStructuralRuntimeObservations(&source, "docs", "vec", token, observations.items, false));
+            try std.testing.expectError(error.EmptyTargetedIndexObservation, publishStructuralRuntimeObservations(&source, "docs", target, token, observations.items, false));
             try std.testing.expectEqual(.busy, try source.reconcileTableGroupStructureWithRuntime(alloc, 7001, "docs", metadata, &observations));
             try std.testing.expectEqual(@as(usize, 1), observations.items.len);
             try std.testing.expectEqual(@as(u64, 123), observations.items[0].status.metadata.target_observation_revision);
-            try publishStructuralRuntimeObservations(&source, "docs", "vec", token, observations.items, false);
+            try publishStructuralRuntimeObservations(&source, "docs", target, token, observations.items, false);
             var published = (try cache.snapshot(alloc, "docs")).?;
             defer published.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), published.items.len);
@@ -35709,17 +36383,61 @@ fn consumerTests() type {
                 .index_name = try alloc.dupe(u8, "vec"),
             };
             defer request.deinit(alloc);
+            // The first publication above bound just one group explicitly.
+            // The scheduler must derive that same local scope on its own.
+            try source.renewTargetedStructuralFence("docs", "vec", target.transition);
+            const transition = source.targetedStructuralTransitionToken("docs", "vec").?;
             const calls_before = fake.calls;
             try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
             try std.testing.expectEqual(calls_before + 1, fake.calls);
             try std.testing.expectEqual(@as(usize, 1), request.plan.?.pending_group_indexes.items.len);
+            try std.testing.expectEqual(2, request.plan.?.topology.range_count);
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", transition));
             var pending = (try cache.snapshot(alloc, "docs")).?;
             defer pending.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), pending.items[0].stats.indexes.len);
             try std.testing.expect(pending.items[0].stats.indexes[0].backfill_active);
             try std.testing.expect(pending.items[0].stats.indexes[0].replay_catch_up_required);
+            try std.testing.expect(!pending.items[0].stats.indexes[0].runtime_observation_stale);
+
+            // Ownership can move without changing the range digest. An ACK
+            // for the previous placement must not carry over into the new plan.
+            std.mem.swap(u64, &placements[0].record.local_node_id, &placements[1].record.local_node_id);
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expect(request.plan == null);
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", transition));
+            const replacement = source.targetedStructuralTransitionToken("docs", "vec").?;
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expectEqual(7002, request.plan.?.groups[0].range.group_id);
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
+            var moved = (try cache.snapshot(alloc, "docs")).?;
+            defer moved.deinit(alloc);
+            try std.testing.expectEqual(2, moved.items.len);
+            for (moved.items) |status| {
+                try std.testing.expectEqual(status.group_id == 7001, status.stats.indexes[0].runtime_observation_stale);
+            }
+
+            // A replica can also be replaced in situ, with the same group,
+            // range and node. The predecessor's ACK cannot survive that swap.
+            placements[1].record.replica_id += 1;
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expect(request.plan == null);
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
             fake.busy = false;
-            try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7001, "docs", metadata, &observations));
+            try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7002, "docs", metadata, &observations));
+
+            // A dispatcher can contact every placement. An explicit resident
+            // command owns just its named group. Both retain the table fence.
+            var dispatcher: HostedStructuralActivationCapture = .{};
+            _ = source.withStructuralReconcileDispatcher(dispatcher.iface());
+            var full = (try source.captureStructuralReconcilePlan(alloc, "docs")).?;
+            defer full.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &.{ 7001, 7002 }, full.handoff_group_ids);
+            var one = (try source.captureStructuralReconcilePlanTarget(alloc, "docs", 7001, null)).?;
+            defer one.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &.{7001}, one.handoff_group_ids);
+            try std.testing.expectEqualDeep(full.topology, one.topology);
         }
 
         test "graph metric group action envelope is typed and versioned" {
@@ -36051,6 +36769,40 @@ fn consumerTests() type {
             catalog.metadata_incarnation = "0123456789abcdef0123456789abcdef".*;
             catalog.table_id = 8;
             try std.testing.expectError(error.CatalogChanged, resolveFencedBackupGroup(catalog.iface(), "docs", fence, null));
+        }
+
+        test "hosted backup fanout keeps check-only range admission on the owner" {
+            const Owner = struct {
+                checks: usize = 0,
+                stopped: bool = false,
+
+                fn renew(raw: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                    self.checks += 1;
+                    if (self.checks > 1) return error.Forbidden;
+                }
+
+                fn probe(raw: *const anyopaque) bool {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    return self.stopped;
+                }
+            };
+            const t = std.testing;
+            var owner = Owner{};
+            var control = backups_api.BackupOperationControl{ .deadline_ns = std.math.maxInt(u64) };
+            try t.expect(allowsHostedBackupFanout(control));
+            control.cancellation = .{ .ptr = &owner, .check_fn = Owner.renew };
+            try t.expect(!allowsHostedBackupFanout(control));
+            try t.expectEqual(@as(usize, 0), owner.checks);
+            try control.ensureActive();
+            try t.expectError(error.Forbidden, control.ensureActive());
+
+            control.cancellation.is_cancelled_fn = Owner.probe;
+            try t.expect(allowsHostedBackupFanout(control));
+            try t.expect(!control.token().isCancelled());
+            owner.stopped = true;
+            try t.expect(control.token().isCancelled());
+            try t.expectEqual(@as(usize, 2), owner.checks);
         }
 
         test "hosted backup fanout makes ambiguous publication dominate ordered failures" {
@@ -36536,6 +37288,8 @@ fn consumerTests() type {
             }, .references = &.{} };
             for ([_]distributed_txn.TableCommitRequest{
                 .{ .table_name = "docs", .bound_catalog_incarnation = @splat(1) },
+                .{ .table_name = "docs", .source_producer = .legacy_cdc },
+                .{ .table_name = "docs", .source_producer = .scoped_source },
                 .{ .table_name = "docs", .document_revision_handoffs = &.{handoff} },
                 .{ .table_name = "docs", .row_policy_principal_proof = "retained-proof" },
                 protected,
@@ -40152,7 +40906,7 @@ fn consumerTests() type {
                 .indexes_digest = undefined,
                 .schema_json = undefined,
                 .topology = undefined,
-                .catalog_group_ids = &.{},
+                .handoff_group_ids = &.{},
                 .groups = &groups,
                 .pending_group_indexes = pending,
             };
@@ -41026,12 +41780,13 @@ fn consumerTests() type {
             defer source.releaseTargetedStructuralReconcileStatus("docs", "thumbnail");
             const transition = source.targetedStructuralTransitionToken("docs", "thumbnail").?;
             try std.testing.expect(cache.armTargetedIndexPublications("docs", "thumbnail", transition));
-            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, .{ .exact = .{
+            const expectation: runtime_status.TableRuntimeSnapshotCache.TargetedIndexExpectation = .{ .exact = .{
                 .index_name = "thumbnail",
                 .kind = .dense_vector,
                 .incarnation = 43,
                 .config_hash = 77,
-            } }));
+            } };
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, expectation));
 
             var repairing_indexes = [_]db_mod.types.DBIndexStats{
                 .{ .name = "title_body", .kind = .dense_vector },
@@ -41058,7 +41813,7 @@ fn consumerTests() type {
                 },
                 .opened_root_generation = table_reads.backend_current_root_generation,
             }};
-            try publishStructuralRuntimeObservations(&source, "docs", "thumbnail", structural_fence, &observations, true);
+            try publishStructuralRuntimeObservations(&source, "docs", .{ .name = "thumbnail", .transition = transition, .expectation = expectation }, structural_fence, &observations, true);
 
             var statuses = (try cache.snapshot(alloc, "docs")).?;
             defer statuses.deinit(alloc);
@@ -42023,8 +42778,17 @@ fn consumerTests() type {
             try std.Io.Dir.cwd().access(io_impl.io(), raft_path, .{});
             try std.Io.Dir.cwd().access(io_impl.io(), prepared.batch_path.?, .{});
 
+            // An unknown reply must neither discard the intent nor leave an
+            // active holder suppressing every subsequent recovery pass.
             ownership.state = .retiring;
-            try source.completePreparedReplicaRetirements(&prepared);
+            source.deferPreparedReplicaRetirements(&prepared);
+            try std.testing.expect(try source.recoverReplicaRetirementIntents(alloc));
+            try std.Io.Dir.cwd().access(io_impl.io(), db_path, .{});
+            try std.Io.Dir.cwd().access(io_impl.io(), prepared.batch_path.?, .{});
+            var retry = try source.prepareReplicaRetirements(alloc, &.{.{ .group_id = 7001, .table_name = "docs" }});
+            defer retry.deinit();
+            try std.testing.expect(!retry.batch_created);
+            try source.completePreparedReplicaRetirements(&retry);
             var committed_intent = try loadReplicaRetirementBatch(alloc, io_impl.io(), prepared.batch_path.?);
             defer committed_intent.deinit(alloc);
             try std.testing.expectEqual(ReplicaRetirementIntentPhase.committed, committed_intent.phase);
@@ -42588,9 +43352,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), generations.reservations);
         }
 
-        test "hosted remote batch prefers routed Raft protocol with safe legacy fallback" {
-            const alloc = std.testing.allocator;
-
+        const RemoteCoordinatorFixture = struct {
             const Catalog = struct {
                 fn iface() table_catalog.CatalogSource {
                     return .{
@@ -42665,7 +43427,82 @@ fn consumerTests() type {
                     return try allocator.dupe(u8, "http://data-node");
                 }
             };
+        };
 
+        test "provisioned recovery routes the final acknowledgement to an unmounted coordinator" {
+            const alloc = std.testing.allocator;
+            const Catalog = RemoteCoordinatorFixture.Catalog;
+            const Router = RemoteCoordinatorFixture.Router;
+            const Executor = struct {
+                requests: usize = 0,
+                lineage: ?[16]u8 = null,
+
+                fn rejectLocal(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.BatchRequest) !void {
+                    return error.CoordinatorNotMounted;
+                }
+
+                fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://data-node/"));
+                    const txn_id = try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff");
+                    if (self.lineage) |lineage| {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge-many"));
+                        var ack = try distributed_txn.parseTxnAcknowledgeManyRequest(allocator, req.body);
+                        defer distributed_txn.freeTxnAcknowledgeManyRequest(allocator, &ack);
+                        try std.testing.expectEqual(txn_id, ack.txn_id);
+                        try std.testing.expectEqual(@as(usize, 1), ack.participants.len);
+                        const Member = @import("antfly_local_sources").api_local_transaction_contract.StatementMember;
+                        const expected = try (Member{ .group_id = 7001, .lineage = lineage }).allocId(allocator);
+                        defer allocator.free(expected);
+                        try std.testing.expectEqualStrings(expected, ack.participants[0]);
+                    } else {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge"));
+                        var ack = try distributed_txn.parseTxnAcknowledgeRequest(allocator, req.body);
+                        defer distributed_txn.freeTxnAcknowledgeRequest(allocator, &ack);
+                        try std.testing.expectEqual(txn_id, ack.txn_id);
+                        const participant = try distributed_txn.participantIdForGroup(allocator, "docs", 7001);
+                        defer allocator.free(participant);
+                        try std.testing.expectEqualStrings(participant, ack.participant);
+                    }
+                    self.requests += 1;
+                    return .{ .status = if (self.requests == 1) 404 else 200, .body = try allocator.dupe(u8, "{}") };
+                }
+            };
+            var executor: Executor = .{};
+            var source = ProvisionedTableWriteSource.init("unused", Catalog.iface());
+            defer source.deinit();
+            source.replicated_batcher = .{ .ptr = &executor, .vtable = &.{
+                .batch_group = Executor.rejectLocal,
+                .batch_group_local = Executor.rejectLocal,
+            } };
+            source.hosted_transaction_worker = distributed_txn.HostedParticipantWorker.init(source.catalog, Router.iface(), source.source(), .{
+                .ptr = &executor,
+                .vtable = &.{ .execute = Executor.execute },
+            });
+
+            const txn_id = try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff");
+            // A lost route must leave the terminal receipt pending. The next
+            // maintenance pass retries the same participant and transaction.
+            try std.testing.expectError(error.UnknownGroup, source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs"));
+            _ = (try source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs")) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 2), executor.requests);
+
+            // A retained cross-table decision needs the original member
+            // even when we replay the acknowledgement from a new gateway.
+            executor = .{ .lineage = @splat(7) };
+            // A grouped route's 404 means its capability is unavailable. Do
+            // not downgrade to the single-ACK route or report success.
+            try std.testing.expectError(error.UnsupportedOperation, source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage));
+            try std.testing.expectEqual(@as(usize, 1), executor.requests);
+            _ = (try source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 2), executor.requests);
+        }
+
+        test "hosted remote batch prefers routed Raft protocol with safe legacy fallback" {
+            const alloc = std.testing.allocator;
+
+            const Catalog = RemoteCoordinatorFixture.Catalog;
+            const Router = RemoteCoordinatorFixture.Router;
             const Executor = struct {
                 reject_routed: bool = false,
                 requests: usize = 0,
@@ -42974,6 +43811,45 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        fn fixtureEmbeddingProvider(provider: anytype) managed_embedder.AntflyProvider {
+            const Fake = @TypeOf(provider.*);
+            const Adapter = struct {
+                const Work = @import("antfly_inference_work");
+
+                fn capabilities(_: *anyopaque, _: std.mem.Allocator, _: []const u8, task: Work.Task) anyerror!Work.InferenceCapabilities {
+                    return .{
+                        .task = task,
+                        .input_modalities = .{ .text = true },
+                        .accepted_mime_types = .{ .text_plain = true },
+                        .input_granularity = .item,
+                        .output = .embedding,
+                    };
+                }
+
+                fn controlledCapabilities(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, task: Work.Task, context: managed_embedder.RequestContext) anyerror!Work.InferenceCapabilities {
+                    try context.check();
+                    return capabilities(ptr, alloc, model, task);
+                }
+
+                fn controlledDense(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, texts: []const []const u8, context: managed_embedder.EmbeddingRequestContext) anyerror![][]f32 {
+                    try context.check();
+                    return Fake.dense(ptr, alloc, model, texts);
+                }
+
+                fn sparse(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) anyerror![]db_embedder.SparseEmbedding {
+                    return alloc.alloc(db_embedder.SparseEmbedding, 0);
+                }
+            };
+            return .{
+                .ptr = provider,
+                .embed_dense_texts = Fake.dense,
+                .embed_dense_texts_with_context = Adapter.controlledDense,
+                .embed_sparse_texts = Adapter.sparse,
+                .model_capabilities = Adapter.capabilities,
+                .model_capabilities_with_context = Adapter.controlledCapabilities,
+            };
+        }
+
         test "history page wire owns binary images through every allocation failure" {
             try @import("antfly_local_sources").api_local_table_writes.table_write_source.history_page_wire.test_support.allocationFailures();
         }
@@ -44004,7 +44880,7 @@ fn implementationTests() type {
                     return 0;
                 }
                 fn identity(_: *anyopaque) contract.Publisher.Identity {
-                    return .{ .table_id = 0, .shard_id = 0, .timeline_id = 0, .epoch = 0 };
+                    return .{ .cluster_id = 1, .table_id = 0, .shard_id = 0, .timeline_id = 0, .epoch = 0 };
                 }
                 fn publish(_: contract.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: Namespace) !u64 {
                     return error.UnexpectedPublication;
@@ -44167,9 +45043,15 @@ fn implementationTests() type {
             try std.testing.expect(try owner.db.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
             _ = try owner.db.finishRestoreStaging(alloc, scope.digest(), .validated);
             _ = try owner.db.finishRestoreStaging(alloc, scope.digest(), .published);
-            var result = try owner.db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "keyword" } }, .limit = 1 });
-            defer result.deinit();
-            try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+            // The first admission publishes the cut. Reuse must preserve
+            // coverage even when the executor checkpoint is still behind.
+            for (0..2) |_| {
+                var result = try owner.db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "keyword" } }, .limit = 1 });
+                defer result.deinit();
+                try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+                try std.testing.expectEqual(@as(?u64, owner.db.core.nextDerivedSequence()), result.read_revision);
+                try std.testing.expectEqual(result.read_revision, result.target_revision);
+            }
         }
 
         test "restore staging private provisioning rebuilds both migration read mappings after restart" {
@@ -44924,7 +45806,7 @@ fn implementationTests() type {
                 fn onDebt(ptr: *anyopaque, _: []const u8, group_id: u64, action: ProvisionedTableWriteSource.LocalIndexRepairDebtAction) void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     switch (action) {
-                        .observe_debt => {
+                        .observe_debt, .enqueue_intent => {
                             self.notification_count += 1;
                             self.observation_count += 1;
                             if (group_id == 7003) self.unrelated_observation_count += 1;
@@ -46581,6 +47463,51 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("{\"name\":\"alpha\"}", result.json);
         }
 
+        test "provisioned Raft snapshot install retains the right side during an active split" {
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const replica_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/split-replica", .{tmp.sub_path});
+            defer alloc.free(replica_root);
+            const raw_path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/split-raw", .{tmp.sub_path}, 0);
+            defer alloc.free(raw_path);
+            const raw = @import("antfly_local_sources").storage_docstore;
+            var projected = try raw.DocStore.open(alloc, raw_path.ptr, .{});
+            defer projected.close();
+            const row = "{\"name\":\"right\"}";
+            try shard_state_store.replaceGroupSnapshot(&projected, alloc, 7001, .{ .start = "", .end = "" }, &.{.{ .key = "doc:z", .value = row }});
+            var writes: std.ArrayListUnmanaged(raw.OwnedKVPair) = .empty;
+            defer shard_state_store.freeOwnedWrites(alloc, &writes);
+            var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (deletes.items) |key| alloc.free(key);
+                deletes.deinit(alloc);
+            }
+            try shard_state_store.appendOperationEffects(&projected, alloc, 7001, &.{
+                .{ .prepare_split = .{ .transition_id = 1, .attempt_epoch = 1, .new_shard_id = 7002, .split_key = @constCast("doc:m") } },
+                .{ .start_split = .{ .transition_id = 1, .attempt_epoch = 1, .new_shard_id = 7002, .split_key = @constCast("doc:m") } },
+            }, &writes, &deletes);
+            try shard_state_store.putOwnedBatch(&projected, alloc, writes.items, deletes.items);
+            const encoded = try shard_state_store.buildSnapshot(&projected, alloc, 7001);
+            defer alloc.free(encoded);
+            const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
+            try std.testing.expectEqualStrings("doc:m", snapshot.byte_range.end);
+
+            var catalog = RaftSnapshotInstallTestCatalog{};
+            var generations = RaftSnapshotInstallGenerationTracker{};
+            var source = ProvisionedTableWriteSource.init(replica_root, catalog.iface());
+            defer source.deinit();
+            _ = source.withGroupVisibleRootGeneration(generations.iface());
+            try source.installRaftSnapshotGroupLocal(alloc, 7001, encoded);
+            const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, replica_root, 7001);
+            defer alloc.free(path);
+            var db = try openManagedDbForTableGroupWithRuntime(alloc, path, catalog.iface(), "docs", 7001, null);
+            defer db.close();
+            var result = (try db.lookup(alloc, "doc:z", .{})) orelse return error.MissingSplitDocument;
+            defer result.deinit(alloc);
+            try std.testing.expectEqualStrings(row, result.json);
+        }
+
         test "provisioned single-group commit batch uses atomic shard fast path" {
             const alloc = std.testing.allocator;
             var path_tmp = try TestDirectory.init("antfly-api-provisioned-single-group-commit-fast-path");
@@ -46889,23 +47816,6 @@ fn implementationTests() type {
                     _ = self.rate_limited_count.fetchAdd(1, .monotonic);
                     return error.ResourceTemporarilyUnavailable;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
 
             const indexes_json =
@@ -46922,7 +47832,7 @@ fn implementationTests() type {
                 null,
                 .default,
                 null,
-                provider.interface(),
+                fixtureEmbeddingProvider(&provider),
                 null,
                 null,
             );
@@ -47454,6 +48364,36 @@ fn implementationTests() type {
 
             _ = (try source.source().acknowledgeTransactionCommit(alloc, txn_id, 0, "docs")) orelse return error.TestUnexpectedResult;
             try std.testing.expect(!try db.hasTopologySensitiveTransactions());
+        }
+
+        test "bound source admission only certifies stale catalog rejection before BEGIN" {
+            const Refusal = struct {
+                fn capture(raw: *anyopaque) anyerror!metadata_api.AdminSnapshot {
+                    const failure: *const anyerror = @ptrCast(@alignCast(raw));
+                    return failure.*;
+                }
+                fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {
+                    unreachable;
+                }
+            };
+            var failure: anyerror = error.TopologyChanged;
+            var source = ProvisionedTableWriteSource.init("unused-begin-admission", .{
+                .ptr = &failure,
+                .vtable = &.{ .admin_snapshot = Refusal.capture, .free_admin_snapshot = Refusal.release },
+            });
+            defer source.deinit();
+            const writes = source.source();
+            const alloc = std.testing.allocator;
+            for ([_]anyerror{ error.TopologyChanged, error.CatalogRoutingSnapshotTimeout }) |err| {
+                failure = err;
+                try std.testing.expectError(error.GroupLeaderUnavailable, writes.txnBeginGroupLocalWithPreDecisionContext(alloc, 7, "docs", @splat(1), 1, 2, false, &.{"participant"}, .{ .source_producer = .ordinary }));
+                try std.testing.expectError(err, writes.txnPrepareGroupLocal(alloc, 7, "docs", @splat(1), 2, .{
+                    .writes = &.{.{ .key = "k", .value = "{}" }},
+                }));
+                try std.testing.expectEqual(err, table_catalog.catalogAdmissionFailure(false, err));
+            }
+            for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Canceled, error.Timeout, error.DeadlineExceeded }) |err|
+                try std.testing.expectEqual(err, table_catalog.catalogAdmissionFailure(true, err));
         }
 
         test "bound source admission survives receipt eviction and restart without repeating transforms" {
@@ -55757,23 +56697,6 @@ fn implementationTests() type {
                     }
                     return vectors;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
 
             var provider = Provider{};
@@ -55790,7 +56713,7 @@ fn implementationTests() type {
                 null,
                 .default,
                 null,
-                provider.interface(),
+                fixtureEmbeddingProvider(&provider),
                 null,
                 null,
             );
@@ -56113,7 +57036,7 @@ fn implementationTests() type {
                         .cancel => self.cancel_count += 1,
                         .clear_cancel => self.clear_cancel_count += 1,
                         .signal_runnable => self.runnable_count += 1,
-                        .observe_debt, .remove => {},
+                        .observe_debt, .enqueue_intent, .remove => {},
                     }
                 }
             };
@@ -57667,7 +58590,7 @@ fn implementationTests() type {
                     std.debug.assert(std.mem.eql(u8, table_name, "docs"));
                     std.debug.assert(group_id == 7001);
                     switch (action) {
-                        .observe_debt => self.notification_count += 1,
+                        .observe_debt, .enqueue_intent => self.notification_count += 1,
                         .signal_runnable => {
                             self.notification_count += 1;
                             self.runnable_signal_count += 1;
@@ -58417,6 +59340,23 @@ fn implementationTests() type {
             try std.testing.expectEqual(changes_before_progress, hooks.changes);
 
             source.retireCachesAfterIndexRepairCompletion("docs", .{ .cleared_debt = true }, false);
+            try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
+
+            var pending: db_mod.QueryVisibilityEvent = .{
+                .change = .index_repair_pending,
+                .repair = .{
+                    .index_name = "semantic_idx",
+                    .revision = 1,
+                    .created = true,
+                    .previous_admission = .serviceable,
+                    .admission = .serviceable,
+                },
+            };
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.enqueue_intent, hooks.debt.?);
+            pending.repair.?.created = false;
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.observe_debt, hooks.debt.?);
             try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
         }
 
@@ -61116,23 +62056,6 @@ fn implementationTests() type {
                     }
                     return vectors;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
             var provider = Provider{};
 
@@ -61147,7 +62070,7 @@ fn implementationTests() type {
                     null,
                     .default,
                     null,
-                    provider.interface(),
+                    fixtureEmbeddingProvider(&provider),
                     null,
                     null,
                     identity_namespace,
@@ -61170,7 +62093,7 @@ fn implementationTests() type {
             defer source.deinit();
             source.bindWriteCaches(&write_cache, &startup_cache);
             source.runtime_status_cache = &snapshot_cache;
-            _ = source.withAntflyProvider(provider.interface());
+            _ = source.withAntflyProvider(fixtureEmbeddingProvider(&provider));
 
             const result = try source.catchUpTableGroupBestEffortWithMetadata(alloc, 7001, "docs", .{
                 .indexes_json = indexes_json,
@@ -64260,23 +65183,6 @@ fn implementationTests() type {
                         }
                         return vectors;
                     }
-
-                    fn sparse(
-                        _: *anyopaque,
-                        allocator: std.mem.Allocator,
-                        _: []const u8,
-                        _: []const []const u8,
-                    ) anyerror![]db_embedder.SparseEmbedding {
-                        return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                    }
-
-                    fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                        return .{
-                            .ptr = self,
-                            .embed_dense_texts = dense,
-                            .embed_sparse_texts = sparse,
-                        };
-                    }
                 };
 
                 const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/create-managed-runtime-race/{t}", .{ tmp.sub_path, open_mode });
@@ -64350,7 +65256,7 @@ fn implementationTests() type {
                 var source = ProvisionedTableWriteSource.init(replica_root_dir, Catalog.iface());
                 defer source.deinit();
                 source.write_cache = &write_cache;
-                _ = source.withAntflyProvider(provider.interface());
+                _ = source.withAntflyProvider(fixtureEmbeddingProvider(&provider));
 
                 {
                     var stale_owner = try write_cache.getOrOpenLockedMode(
@@ -64416,6 +65322,14 @@ fn implementationTests() type {
                 defer artifact_result.deinit();
                 try std.testing.expectEqual(@as(usize, 1), artifact_result.hits.len);
                 try std.testing.expectEqualStrings("doc:a", artifact_result.hits[0].id);
+                // An empty replacement is still a publication. The two
+                // previous results stay alive until the end of this scope.
+                _ = try source.source().batch(alloc, "docs", .{ .deletes = &.{"doc:a"}, .sync_level = .full_index });
+                for ([_][]const u8{ "title_body", "artifact_vectors" }) |name| {
+                    var empty = try entry.db.search(alloc, .{ .index_name = name, .dense = .{ .vector = query_vec[0..], .k = 1 }, .limit = 1 });
+                    defer empty.deinit();
+                    try std.testing.expectEqual(@as(usize, 0), empty.hits.len);
+                }
             }
         }
 

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
@@ -272,7 +273,7 @@ pub const TableCommitRequest = struct {
         _ = try native.validateCommandAdmission(combined[0..count]);
         const bytes = try std.json.Stringify.valueAlloc(alloc, ConflictGuards{ .generation_set = incoming.generation_set, .commands = combined[0..count] }, .{});
         defer alloc.free(bytes);
-        const owned = try std.json.parseFromSlice(ConflictGuards, alloc, bytes, .{ .allocate = .alloc_always });
+        const owned = try record_reader.parseFromSlice(ConflictGuards, alloc, bytes, .{ .allocate = .alloc_always });
         if (self.conflict_guards) |*guards| guards.deinit();
         self.conflict_guards = owned;
     }
@@ -628,7 +629,7 @@ pub fn parseExecutionPlan(alloc: std.mem.Allocator, bytes: []const u8) !Executio
         const parsed = try parseCatalogExecutionPlan(alloc, bytes);
         return .{ .arena = parsed.arena, .value = parsed.value.tables };
     }
-    const parsed = try std.json.parseFromSlice([]const distributed_txn.TableCommitRequest, alloc, bytes, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice([]const distributed_txn.TableCommitRequest, alloc, bytes, .{ .allocate = .alloc_always });
     return .{ .arena = parsed.arena, .value = parsed.value };
 }
 
@@ -638,7 +639,7 @@ fn executionPlanIsCatalog(bytes: []const u8) bool {
 }
 
 pub fn parseCatalogExecutionPlan(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(CatalogExecutionPlan) {
-    return std.json.parseFromSlice(CatalogExecutionPlan, alloc, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSlice(CatalogExecutionPlan, alloc, bytes, .{ .allocate = .alloc_always });
 }
 
 pub fn encodeCatalogExecutionPlan(alloc: std.mem.Allocator, plan: CatalogExecutionPlan) ![]u8 {
@@ -824,7 +825,7 @@ fn decodeSettingEntries(alloc: std.mem.Allocator, value: std.json.Value) !Settin
     var result: SettingEntries = .empty;
     errdefer deinitSettingEntries(alloc, &result);
     for (array.items) |item| {
-        var parsed = std.json.parseFromValue(setting_catalog.OverlayEntry, alloc, item, .{}) catch |err| switch (err) {
+        var parsed = record_reader.parseFromValue(setting_catalog.OverlayEntry, alloc, item, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTransactionSessionRecord,
         };
@@ -940,6 +941,7 @@ pub const TerminalCommit = struct {
     repair_required: bool = false,
     coordinator_group_id: ?u64 = null,
     coordinator_table_name: ?[]u8 = null,
+    coordinator_lineage: ?[16]u8 = null,
     coordinator_acknowledged: bool = false,
     /// Exact decision version when supplied by a durable commit receipt.
     /// Omitted for existing records and producers that do not provide it.
@@ -955,6 +957,7 @@ pub const TerminalCommit = struct {
             .status = self.status,
             .repair_required = self.repair_required,
             .coordinator_group_id = self.coordinator_group_id,
+            .coordinator_lineage = self.coordinator_lineage,
             .coordinator_table_name = if (self.coordinator_table_name) |table_name| try alloc.dupe(u8, table_name) else null,
             .coordinator_acknowledged = self.coordinator_acknowledged,
             .commit_version = self.commit_version,
@@ -962,11 +965,25 @@ pub const TerminalCommit = struct {
     }
 };
 
+fn validateCoordinatorLineage(group: ?u64, lineage: ?[16]u8) !void {
+    if (lineage) |value| if ((group orelse 0) == 0 or std.mem.allEqual(u8, &value, 0))
+        return error.InvalidTransactionSessionRecord;
+}
+
+fn decodeCoordinatorLineage(group: ?u64, encoded: ?[]const u8) !?[16]u8 {
+    const text = encoded orelse return null;
+    if (text.len != 32) return error.InvalidTransactionSessionRecord;
+    var lineage: [16]u8 = undefined;
+    _ = std.fmt.hexToBytes(&lineage, text) catch return error.InvalidTransactionSessionRecord;
+    try validateCoordinatorLineage(group, lineage);
+    return lineage;
+}
+
 pub const PendingTerminalAcknowledgement = struct {
-    txn_id: db_mod.types.TxnId,
-    owner_node_id: u64,
+    guard: Mutation,
     coordinator_group_id: u64,
     coordinator_table_name: []u8,
+    coordinator_lineage: ?[16]u8 = null,
 
     pub fn deinit(self: *PendingTerminalAcknowledgement, alloc: std.mem.Allocator) void {
         alloc.free(self.coordinator_table_name);
@@ -1062,7 +1079,7 @@ pub const ExternalPreparationSeal = struct {
 pub const PendingSessionRecovery = union(enum) {
     external_preparation: struct { txn_id: db_mod.types.TxnId, seal: []u8, prepared: bool, aborted: bool, committed: bool, volatile_payload_available: bool = true },
     commit: struct {
-        txn_id: db_mod.types.TxnId,
+        guard: Mutation,
         begin_timestamp: u64,
         sync_level: db_mod.types.SyncLevel,
         /// A prior visibility attempt reached durable repair debt. Recovery
@@ -1765,7 +1782,7 @@ pub const DurableSessionStore = struct {
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidTransactionSessionRecord;
             if (parsed.value.object.get("volatile_payload")) |value| {
-                const decoded = try std.json.parseFromValue(volatile_capsules.Reference, self.alloc, value, .{});
+                const decoded = try record_reader.parseFromValue(volatile_capsules.Reference, self.alloc, value, .{});
                 defer decoded.deinit();
                 try decoded.value.validate();
                 reference = decoded.value;
@@ -2159,24 +2176,63 @@ pub const DurableSessionStore = struct {
                 break :blk changed;
             },
             .runtime => |store| blk: {
-                const opening = session.connection_id != null and expected == null and require_expired and !session.graph_receipt;
+                const opening = expected == null and require_expired and !session.graph_receipt;
+                const sql_begin = opening and session.sql != null and session.volatile_payload == null and !sessionContainsNativePayload(session);
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try context.ensureActive();
                     var txn = try self.beginRoutingWrite(store, context);
-                    const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, tenure);
+                    var proposed_tenure: ?u128 = null;
+                    const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, if (sql_begin) &proposed_tenure else tenure);
                     context.ensureActive() catch |err| {
                         txn.abort();
                         return err;
                     };
                     // Only a staged write can have failed its commit compare.
                     // Never retry an ownership error from building the change set.
-                    const changed = try finishSessionWriteAttempt(&txn, result, session.graph_receipt and expected == null, if (opening) attempt else null) orelse continue;
+                    const changed = (finishSessionWriteAttempt(&txn, result, session.graph_receipt and expected == null, if (opening and session.connection_id != null) attempt else null) catch |err| observed: {
+                        if (err != error.SessionWriteOutcomeUnknown or !sql_begin) return err;
+                        const stamp = proposed_tenure orelse return err;
+                        if (!@import("sql/session/connections.zig").observeWireReceipt(context, observeSqlBegin, .{ self, store, session, stamp, context })) return err;
+                        break :observed true;
+                    }) orelse continue;
+                    if (changed and sql_begin) {
+                        if (tenure) |out| out.* = proposed_tenure;
+                    }
                     if (changed) self.publishVolatileSession(session);
                     break :blk changed;
                 }
             },
         };
+    }
+
+    /// Rejoin only a new SQL transaction whose BEGIN reply was lost.
+    /// The exact initial record and the live lease with the original
+    /// reader generation must coexist at one cut. A later adoption or a
+    /// missing record cannot authorize execution or a second compare.
+    fn observeSqlBegin(self: *DurableSessionStore, store: *backend_erased.Store, session: Session, stamp: u128, context: RoutingContext) !bool {
+        const a = self.alloc;
+        const key = try makeSessionKey(a, session.txn_id);
+        defer a.free(key);
+        const lease = try makeSessionLeaseKey(a, session.txn_id);
+        defer a.free(lease);
+        const generation = try readerGenerationKey(a, session.txn_id);
+        defer a.free(generation);
+        var read = if (session.connection_id) |id|
+            try self.beginRoutingReadForKeys(store, context, &.{ key, lease, generation, &(try sql_connection_record.key(&id)) })
+        else
+            try self.beginRoutingReadForKeys(store, context, &.{ key, lease, generation });
+        defer read.abort();
+        const current = read.get(key) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        const expected = try encodeSessionRecord(a, session);
+        defer a.free(expected);
+        if (!std.mem.eql(u8, current, expected)) return false;
+        if (try readLeaseTenure(a, &read, session.txn_id, session.owner_node_id) != stamp) return false;
+        try self.requireBeginningConnection(&read, session);
+        return true;
     }
 
     // The replicated adapter distinguishes a rejected compare and a failed
@@ -2292,7 +2348,7 @@ pub const DurableSessionStore = struct {
         var epoch: u64 = 1;
         var expires = now_ms +| ttl_ms;
         if (lease_raw) |raw| {
-            const parsed = try std.json.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{ .allocate = .alloc_always });
+            const parsed = try record_reader.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             const live = parsed.value.expires_at_ms > now_ms;
             const same_owner = std.mem.eql(u8, parsed.value.owner_id, owner_id);
@@ -2305,10 +2361,10 @@ pub const DurableSessionStore = struct {
 
         // Certify every foreground lease on creation. A legacy owner can replace the lease
         // with an uncertified epoch during a rolling upgrade.
-        if (expected == null or epoch < certified_lease_epoch) {
-            try issueReaderGeneration(self.alloc, txn, session.txn_id);
+        const issued = if (expected == null or epoch < certified_lease_epoch) generation: {
             epoch = certified_lease_epoch;
-        }
+            break :generation try issueReaderGeneration(self.alloc, txn, session.txn_id);
+        } else null;
 
         const session_value = try self.encodeDurableSession(session, @min(max_record_bytes orelse std.math.maxInt(usize), self.graphRecordLimit()) -| session.graph_admission_growth);
         defer self.alloc.free(session_value);
@@ -2344,7 +2400,10 @@ pub const DurableSessionStore = struct {
         }
         if (self.fail_lease_transition_after_session_write_for_test) return error.InjectedLeaseTransitionFailure;
         try txn.put(lease_key, lease_value);
-        if (tenure) |out| out.* = try leaseStamp(self.alloc, txn, session.txn_id, epoch);
+        if (tenure) |out| out.* = if (issued) |generation|
+            try certifiedLeaseStamp(generation, epoch)
+        else
+            try leaseStamp(self.alloc, txn, session.txn_id, epoch);
         return true;
     }
 
@@ -2867,7 +2926,7 @@ pub const DurableSessionStore = struct {
             error.NotFound => return,
             else => return err,
         };
-        var refs = try std.json.parseFromSlice([][16]u8, self.alloc, bytes, .{});
+        var refs = try record_reader.parseFromSlice([][16]u8, self.alloc, bytes, .{});
         defer refs.deinit();
         for (refs.value) |reference| {
             const key = try completionReferenceKey(self.alloc, session.txn_id, reference);
@@ -3454,7 +3513,7 @@ pub const DurableSessionStore = struct {
             error.NotFound => "[]",
             else => return err,
         };
-        var parsed = std.json.parseFromSlice([][16]u8, self.alloc, bytes, .{}) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice([][16]u8, self.alloc, bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTransactionSessionRecord,
         };
@@ -4036,7 +4095,7 @@ pub const DurableSessionStore = struct {
             const lease_key = try makeSessionLeaseKey(self.alloc, session.txn_id);
             defer self.alloc.free(lease_key);
             const raw = txn.get(lease_key) catch |err| if (err == error.NotFound) return error.SessionLeaseLost else return err;
-            const parsed = try std.json.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{});
+            const parsed = try record_reader.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{});
             defer parsed.deinit();
             try requireReaderLease(parsed.value, session.owner_node_id);
             if (options.guard) |admitted| {
@@ -4933,11 +4992,11 @@ pub const SessionLeaseStore = struct {
         const lease_key = try makeSessionLeaseKey(a, id);
         defer a.free(lease_key);
         const raw = txn.get(lease_key) catch |err| if (err == error.NotFound) return error.SessionLeaseLost else return err;
-        const lease = try std.json.parseFromSlice(lease_mod.LeaseRecord, a, raw, .{});
+        const lease = try record_reader.parseFromSlice(lease_mod.LeaseRecord, a, raw, .{});
         defer lease.deinit();
         try requireReaderLease(lease.value, owner);
         if (lease.value.epoch >= certified_lease_epoch) return false;
-        try issueReaderGeneration(a, txn, id);
+        _ = try issueReaderGeneration(a, txn, id);
         var promoted = lease.value;
         promoted.epoch = certified_lease_epoch;
         const value = try std.json.Stringify.valueAlloc(a, promoted, .{});
@@ -5231,6 +5290,37 @@ pub const SessionRegistry = struct {
         connection_id: ?[32]u8,
         txn_id: db_mod.types.TxnId,
     ) !SessionInfo {
+        return self.beginControlled(alloc, req, owner_node_id, principal, overlay, connection_id, txn_id, .{});
+    }
+
+    pub fn beginControlled(
+        self: *SessionRegistry,
+        alloc: std.mem.Allocator,
+        req: BeginRequest,
+        owner_node_id: u64,
+        principal: ?[]const u8,
+        overlay: []const setting_catalog.OverlayEntry,
+        connection_id: ?[32]u8,
+        txn_id: db_mod.types.TxnId,
+        context: RoutingContext,
+    ) !SessionInfo {
+        return (try self.beginAdmittedControlled(alloc, req, owner_node_id, principal, overlay, connection_id, txn_id, context)).info;
+    }
+
+    /// Retain the incarnation issued by BEGIN. Reading the lease after the
+    /// connection bind could adopt a replacement lease on the same node.
+    pub fn beginAdmittedControlled(
+        self: *SessionRegistry,
+        alloc: std.mem.Allocator,
+        req: BeginRequest,
+        owner_node_id: u64,
+        principal: ?[]const u8,
+        overlay: []const setting_catalog.OverlayEntry,
+        connection_id: ?[32]u8,
+        txn_id: db_mod.types.TxnId,
+        context: RoutingContext,
+    ) !struct { info: SessionInfo, guard: Mutation } {
+        try context.ensureActive();
         const now = nextTxnTimestamp();
         var session: Session = .{
             .owner_alloc = alloc,
@@ -5250,8 +5340,8 @@ pub const SessionRegistry = struct {
             session.setting_active = try cloneSettingEntries(alloc, overlay);
             session.setting_committed = try cloneSettingEntries(alloc, overlay);
         }
-        _ = try self.insertNewSession(alloc, &session);
-        return session.info();
+        const guard = try self.insertNewSession(alloc, &session, context);
+        return .{ .info = session.info(), .guard = guard };
     }
 
     /// Publish the receipt, immutable replay input, recovery index and lease
@@ -5281,7 +5371,7 @@ pub const SessionRegistry = struct {
         session.graph_admission_growth = 256 +| (6 *| max_name);
         var plan = try parseExecutionPlan(alloc, session.execution_plan.?);
         errdefer plan.deinit();
-        const guard = try self.insertNewSession(alloc, &session);
+        const guard = try self.insertNewSession(alloc, &session, .{});
         plan.publication = .{ .guard = guard, .version = DurableSessionStore.Version.of(session) };
         return .{ .begin_timestamp = now, .plan = plan };
     }
@@ -5289,8 +5379,13 @@ pub const SessionRegistry = struct {
     /// Duplicate checks only need key presence. A retry can refer to an
     /// arbitrarily large sealed plan, including one owned by another node.
     pub fn hasSession(self: *SessionRegistry, alloc: std.mem.Allocator, id: db_mod.types.TxnId) !bool {
+        return self.hasSessionControlled(alloc, id, null);
+    }
+
+    fn hasSessionControlled(self: *SessionRegistry, alloc: std.mem.Allocator, id: db_mod.types.TxnId, context: ?RoutingContext) !bool {
+        if (context) |control| try control.ensureActive();
         if (!self.durableMissIsAuthoritative()) {
-            self.mutex.lock();
+            if (context) |control| try self.mutex.lockControlled(control) else self.mutex.lock();
             const cached = self.sessions.contains(id);
             self.mutex.unlock();
             if (cached) return true;
@@ -5305,6 +5400,14 @@ pub const SessionRegistry = struct {
                 return txn.contains(key);
             },
             .runtime => |store| {
+                // A fresh SQL transaction has a server-generated ID. Its
+                // absence probe can use a single deadline-bound quorum read.
+                // The later conditional write checks the key again.
+                if (context) |control| if (durable.routing_access) |access| {
+                    const bytes = (try access.getOwned(alloc, control, key)) orelse return false;
+                    alloc.free(bytes);
+                    return true;
+                };
                 var txn = try store.beginProbe();
                 defer txn.abort();
                 return txn.contains(key);
@@ -5312,17 +5415,17 @@ pub const SessionRegistry = struct {
         }
     }
 
-    fn insertNewSession(self: *SessionRegistry, alloc: std.mem.Allocator, session: *Session) !Mutation {
+    fn insertNewSession(self: *SessionRegistry, alloc: std.mem.Allocator, session: *Session, context: RoutingContext) !Mutation {
         const txn_id = session.txn_id;
         const owner_node_id = session.owner_node_id;
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
         if (session.connection_id != null and self.durable == null) return error.SqlConnectionUnavailable;
-        if (try self.hasSession(alloc, txn_id)) return error.CypherWriteRequestAlreadyUsed;
+        if (try self.hasSessionControlled(alloc, txn_id, if (session.sql != null) context else null)) return error.CypherWriteRequestAlreadyUsed;
         if (session.graph_receipt and self.durable != null and self.lease_store != null and
             (!self.hasColocatedLease() or self.owner_lease_ttl_ns == null)) return error.SessionLeaseLost;
-        self.mutex.lock();
+        try self.mutex.lockControlled(context);
         self.ensureSessionCapacityLocked() catch |err| {
             self.mutex.unlock();
             return err;
@@ -5340,14 +5443,17 @@ pub const SessionRegistry = struct {
             self.mutex.unlock();
         };
         var guard: Mutation = .{ .id = txn_id, .owner = owner_node_id, .tenure = null };
+        try context.ensureActive();
         if (self.durable != null and self.lease_store != null and self.owner_lease_ttl_ns != null) {
             const ttl_ms = @max(@as(u64, 1), self.owner_lease_ttl_ns.? / std.time.ns_per_ms);
-            if (!(try self.durable.?.saveWithLease(session.*, null, session.begin_timestamp / std.time.ns_per_ms, ttl_ms, true, self.max_record_bytes, self.max_sessions, if (session.graph_receipt) &guard.tenure else null))) return error.SessionLeaseLost;
+            if (!(try self.durable.?.saveWithLeaseControlled(session.*, null, session.begin_timestamp / std.time.ns_per_ms, ttl_ms, true, self.max_record_bytes, self.max_sessions, if (session.graph_receipt or session.sql != null) &guard.tenure else null, context))) return error.SessionLeaseLost;
         } else {
-            if (self.durable) |durable| try durable.saveRecord(session.*, self.max_record_bytes, .{ .creating = true, .capacity = self.max_sessions });
+            if (self.durable) |durable| try durable.saveRecord(session.*, self.max_record_bytes, .{ .creating = true, .capacity = self.max_sessions, .context = context });
             try self.renewLeaseLocked(txn_id, owner_node_id);
-            if (session.graph_receipt and self.lease_store != null) guard = try self.mutation(alloc, txn_id, owner_node_id);
+            if ((session.graph_receipt or session.sql != null) and self.lease_store != null) guard = try self.mutation(alloc, txn_id, owner_node_id);
         }
+        // Once the durable write succeeds, publish it even if the caller's
+        // budget expires while reacquiring the registry lock.
         self.mutex.lock();
         // A shared-store peer may have expired an older cached incarnation.
         var old = self.sessions.fetchPutAssumeCapacity(txn_id, session.*);
@@ -5420,7 +5526,7 @@ pub const SessionRegistry = struct {
         return self.readInfoControlled(txn_id, .{});
     }
 
-    fn readInfoControlled(self: *SessionRegistry, txn_id: db_mod.types.TxnId, context: RoutingContext) !?SessionInfo {
+    pub fn readInfoControlled(self: *SessionRegistry, txn_id: db_mod.types.TxnId, context: RoutingContext) !?SessionInfo {
         const stripe = self.sessionLock(txn_id);
         try stripe.lockControlled(context);
         defer stripe.unlock();
@@ -6572,11 +6678,15 @@ pub const SessionRegistry = struct {
         extra_req: ?*const OwnedTransactionCommitRequest,
         sql_sync_level: ?db_mod.types.SyncLevel,
     ) !?OwnedTransactionCommitRequest {
-        return self.cloneSqlCommitRequestInternal(alloc, txn_id, extra_req, sql_sync_level, null);
+        const info = (try self.readInfo(txn_id)) orelse return null;
+        return self.cloneSqlCommitRequestWithOwner(alloc, try self.mutation(alloc, txn_id, info.version.owner), extra_req, sql_sync_level, null, null, .{});
     }
 
-    pub fn cloneScopedSqlCommitRequest(self: *SessionRegistry, a: std.mem.Allocator, txn_id: db_mod.types.TxnId, sync_level: ?db_mod.types.SyncLevel, fence: *const @import("antfly_local_sources").storage_pessimistic_lock_authority.CommandFence) !?OwnedTransactionCommitRequest {
-        return self.cloneSqlCommitRequestInternal(a, txn_id, null, sync_level, fence);
+    /// The same command owns session inspection, publication and the final
+    /// seal. Do not reacquire a newer tenure after a connection handoff.
+    pub fn cloneScopedSqlCommitRequest(self: *SessionRegistry, a: std.mem.Allocator, guard: Mutation, sync_level: ?db_mod.types.SyncLevel, context: RoutingContext) !?OwnedTransactionCommitRequest {
+        const fence = context.sql_command_fence orelse return error.InvalidLockScope;
+        return self.cloneSqlCommitRequestWithOwner(a, guard, null, sync_level, fence, null, context);
     }
 
     pub fn cloneOwnedCommitRequest(
@@ -6584,13 +6694,9 @@ pub const SessionRegistry = struct {
         alloc: std.mem.Allocator,
         guard: Mutation,
         extra_req: ?*const OwnedTransactionCommitRequest,
+        context: RoutingContext,
     ) !?OwnedTransactionCommitRequest {
-        return self.cloneSqlCommitRequestWithOwner(alloc, guard, extra_req, null, null, null, .{});
-    }
-
-    fn cloneSqlCommitRequestInternal(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, extra_req: ?*const OwnedTransactionCommitRequest, sql_sync_level: ?db_mod.types.SyncLevel, catalog_scope: ?*const @import("antfly_local_sources").storage_pessimistic_lock_authority.CommandFence) !?OwnedTransactionCommitRequest {
-        const info = (try self.readInfo(txn_id)) orelse return null;
-        return self.cloneSqlCommitRequestWithOwner(alloc, try self.mutation(alloc, txn_id, info.version.owner), extra_req, sql_sync_level, catalog_scope, null, .{});
+        return self.cloneSqlCommitRequestWithOwner(alloc, guard, extra_req, null, null, null, context);
     }
 
     pub fn inspectTerminalHttpCommit(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, extra_req: ?*const OwnedTransactionCommitRequest, terminal: *?TerminalCommit, context: RoutingContext, admission: *@import("antfly_local_sources").common_request_admission.RequestAdmission) !?OwnedTransactionCommitRequest {
@@ -6811,15 +6917,23 @@ pub const SessionRegistry = struct {
         coordinator_group_id: ?u64,
         coordinator_table_name: ?[]const u8,
     ) !?void {
-        return self.recordTerminalCommitBound(alloc, txn_id, status, repair_required, coordinator_group_id, coordinator_table_name, null);
+        return self.recordTerminalCommitBound(alloc, txn_id, status, repair_required, coordinator_group_id, coordinator_table_name, null, null);
     }
 
     pub fn recordTerminalCommitForMutation(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, status: TerminalCommitStatus, repair_required: bool, coordinator_group_id: ?u64, coordinator_table_name: ?[]const u8) !?void {
-        return self.recordTerminalCommitBound(alloc, guard.id, status, repair_required, coordinator_group_id, coordinator_table_name, guard);
+        return self.recordTerminalCommitBound(alloc, guard.id, status, repair_required, coordinator_group_id, coordinator_table_name, null, guard);
     }
 
-    fn recordTerminalCommitBound(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, status: TerminalCommitStatus, repair_required: bool, coordinator_group_id: ?u64, coordinator_table_name: ?[]const u8, guard: ?Mutation) !?void {
+    pub fn recordTerminalResult(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, status: TerminalCommitStatus, repair_required: bool, result: distributed_txn.ExecuteResult, guard: ?Mutation) !?void {
+        if (guard) |bound| if (!std.meta.eql(bound.id, txn_id)) return error.InvalidTransactionSessionRecord;
+        if (result.coordinator_lineage != null and (result.participant_count < 2 or result.participant_count > 64))
+            return error.InvalidTransactionSessionRecord;
+        return self.recordTerminalCommitBound(alloc, txn_id, status, repair_required, result.coordinator_group_id, result.coordinator_table_name, result.coordinator_lineage, guard);
+    }
+
+    fn recordTerminalCommitBound(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, status: TerminalCommitStatus, repair_required: bool, coordinator_group_id: ?u64, coordinator_table_name: ?[]const u8, coordinator_lineage: ?[16]u8, guard: ?Mutation) !?void {
         if ((coordinator_group_id == null) != (coordinator_table_name == null)) return error.InvalidTransactionSessionRecord;
+        try validateCoordinatorLineage(coordinator_group_id, coordinator_lineage);
         const session_lock = self.sessionLock(txn_id);
         session_lock.lock();
         defer session_lock.unlock();
@@ -6838,6 +6952,7 @@ pub const SessionRegistry = struct {
                 coordinator_group_id != null;
             if (!fills_provisional_repair_handoff and
                 (terminal.coordinator_group_id != coordinator_group_id or
+                    !std.meta.eql(terminal.coordinator_lineage, coordinator_lineage) or
                     !optionalStringsEqual(terminal.coordinator_table_name, coordinator_table_name)))
             {
                 return error.TransactionCoordinatorMismatch;
@@ -6853,6 +6968,7 @@ pub const SessionRegistry = struct {
             .repair_required = repair_required,
             .coordinator_group_id = coordinator_group_id,
             .coordinator_table_name = owned_coordinator_table_name,
+            .coordinator_lineage = coordinator_lineage,
             .coordinator_acknowledged = coordinator_acknowledged,
             .commit_version = commit_version,
         };
@@ -6880,9 +6996,9 @@ pub const SessionRegistry = struct {
         return abort.version;
     }
 
-    pub fn recordSqlAttemptAbort(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, publication: ?ExecutionPlan.Publication, cause: SqlAbortAcknowledgement) !?DurableSessionStore.Version {
-        const abort = (try self.persistAttemptAbort(alloc, txn_id, publication, null, cause, null)) orelse return null;
-        return abort.version;
+    pub fn recordSqlAttemptAbort(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, publication: ?ExecutionPlan.Publication, cause: SqlAbortAcknowledgement, reason: ?CommitConflictReason) !?void {
+        _ = (try self.persistAttemptAbort(alloc, guard.id, publication, guard, cause, reason)) orelse return null;
+        return {};
     }
 
     pub fn recordTerminalAbortWithReason(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, reason: ?CommitConflictReason) !?void {
@@ -6975,9 +7091,9 @@ pub const SessionRegistry = struct {
         return try parseExecutionPlan(alloc, bytes);
     }
 
-    pub fn externalPreparationSeal(self: *SessionRegistry, a: std.mem.Allocator, txn_id: db_mod.types.TxnId) !?[]u8 {
+    pub fn externalPreparationSeal(self: *SessionRegistry, a: std.mem.Allocator, txn_id: db_mod.types.TxnId, context: RoutingContext) !?[]u8 {
         const lock = self.sessionLock(txn_id);
-        lock.lock();
+        try lock.lockControlled(context);
         defer lock.unlock();
         self.mutex.lock();
         if (self.sessions.getPtr(txn_id)) |cached| {
@@ -6988,7 +7104,7 @@ pub const SessionRegistry = struct {
             return if (cached.external_preparation) |bytes| try a.dupe(u8, bytes) else null;
         }
         self.mutex.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(a, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(a, txn_id, context)) orelse return null;
         defer candidate.deinit(a);
         if (candidate.external_preparation_prepared or candidate.terminal_abort or candidate.terminal_commit != null or candidate.external_receipt_acknowledged) return error.TransactionCommitSealed;
         return if (candidate.external_preparation) |bytes| try a.dupe(u8, bytes) else null;
@@ -7004,23 +7120,23 @@ pub const SessionRegistry = struct {
     }
 
     pub fn sealExternalEncodedExecutionPlan(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8) !?ExecutionPlan {
-        return self.sealExternalPlanWithGuard(alloc, txn_id, seal, encoded_plan, null);
+        return self.sealExternalPlanWithGuard(alloc, txn_id, seal, encoded_plan, null, .{});
     }
 
     /// A foreground COMMIT or ROLLBACK must publish its initial seal
     /// under the same transaction tenure admitted by the SQL adapter.
-    pub fn sealExternalPlanWithGuard(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8, guard: ?Mutation) !?ExecutionPlan {
+    pub fn sealExternalPlanWithGuard(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8, guard: ?Mutation, context: RoutingContext) !?ExecutionPlan {
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = if (guard) |owner| try owner.version(candidate) else DurableSessionStore.Version.of(candidate);
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
         if (candidate.external_preparation) |bytes| {
             var region = std.heap.ArenaAllocator.init(alloc);
             defer region.deinit();
-            const existing = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), bytes, .{});
+            const existing = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), bytes, .{});
             if (!(try existing.identity.owner(alloc)).eql(try seal.identity.owner(alloc))) return error.ExternalTransactionDecisionChanged;
             var plan = try parseExecutionPlan(alloc, candidate.execution_plan orelse return error.InvalidTransactionSessionRecord);
             errdefer plan.deinit();
@@ -7048,16 +7164,18 @@ pub const SessionRegistry = struct {
         plan_owned = false;
         seal_owned = false;
         // Candidate now owns both allocations, including failed persistence.
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, guard);
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, guard, context);
         return result;
     }
 
-    fn persistExternalCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation) !void {
+    fn persistExternalCandidateControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation, context: RoutingContext) !void {
+        try context.ensureActive();
         touchSession(candidate);
         if (self.durable) |durable| try durable.saveRecord(candidate.*, self.max_record_bytes, .{
             .expected = expected,
             .ttl_ns = if (self.lease_store != null) self.owner_lease_ttl_ns else null,
             .external_progress = true,
+            .context = context,
             .guard = guard,
         });
         self.mutex.lock();
@@ -7098,16 +7216,20 @@ pub const SessionRegistry = struct {
     }
 
     pub fn recordExternalPreparationReceipt(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt) !?void {
+        return self.recordExternalPreparationReceiptControlled(alloc, txn_id, receipt, .{});
+    }
+
+    pub fn recordExternalPreparationReceiptControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt, context: RoutingContext) !?void {
         defer self.snapshot_retirement.drain();
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
         var region = std.heap.ArenaAllocator.init(alloc);
         defer region.deinit();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
         if (receipt.kind != .named or seal.identity.kind != .named) return error.ExternalTransactionDecisionChanged;
         receipt.validate() catch return error.ExternalTransactionDecisionChanged;
         try seal.validate(region.allocator(), candidate, candidate.execution_plan);
@@ -7124,7 +7246,7 @@ pub const SessionRegistry = struct {
         candidate.external_preparation_prepared = receipt.status == .prepared;
         candidate.terminal_abort = receipt.status == .aborted;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
         return {};
     }
 
@@ -7135,17 +7257,21 @@ pub const SessionRegistry = struct {
     }
 
     pub fn recordExternalCommitReceiptWithReason(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt, reason: ?CommitConflictReason) !?void {
+        return self.recordExternalCommitReceiptControlled(alloc, txn_id, receipt, reason, .{});
+    }
+
+    pub fn recordExternalCommitReceiptControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt, reason: ?CommitConflictReason, context: RoutingContext) !?void {
         defer self.snapshot_retirement.drain();
         const lock = self.sessionLock(txn_id);
-        lock.lock();
+        try lock.lockControlled(context);
         defer lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, a, candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, a, candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
         try seal.validate(a, candidate, candidate.execution_plan);
         receipt.validate() catch return error.ExternalTransactionDecisionChanged;
         if (receipt.kind != .session_commit or seal.identity.kind != .session_commit or receipt.status == .pending or receipt.status == .prepared or
@@ -7196,7 +7322,7 @@ pub const SessionRegistry = struct {
         }
         releaseExternalExecutionInputs(&candidate, alloc);
         try seal.validate(a, candidate, null);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
         return {};
     }
 
@@ -7204,40 +7330,58 @@ pub const SessionRegistry = struct {
     /// admission and observed no job/receipt in one metadata read cut. No
     /// native BEGIN was authorized, so there is no native recovery handoff.
     pub fn recordExternalAdmissionRejection(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, owner: @import("../system_catalog/prepared_transactions.zig").Owner) !?void {
+        return self.recordExternalAdmissionRejectionControlled(alloc, txn_id, owner, .{});
+    }
+
+    pub fn recordExternalAdmissionRejectionControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, owner: @import("../system_catalog/prepared_transactions.zig").Owner, context: RoutingContext) !?void {
         defer self.snapshot_retirement.drain();
         const lock = self.sessionLock(txn_id);
-        lock.lock();
+        try lock.lockControlled(context);
         defer lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
         var region = std.heap.ArenaAllocator.init(alloc);
         defer region.deinit();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
         if (candidate.external_preparation_prepared or candidate.external_decision != null or candidate.terminal_commit != null or !(try seal.identity.owner(alloc)).eql(owner)) return error.ExternalTransactionDecisionChanged;
         candidate.terminal_abort = true;
         candidate.external_receipt_acknowledged = true;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
         return {};
     }
 
-    pub fn markExternalPreparationReceiptAcknowledged(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !?void {
+    /// Return the exact terminal decision covered by the durable ACK. This
+    /// avoids depending on another remote read after the final CAS succeeded.
+    /// Prepared transactions still require a separate decision.
+    pub fn markExternalPreparationReceiptAcknowledged(
+        self: *SessionRegistry,
+        alloc: std.mem.Allocator,
+        txn_id: db_mod.types.TxnId,
+        expected_seal: []const u8,
+        context: RoutingContext,
+    ) !?@import("../sql/session_completion.zig").SealedObservation {
+        const Observation = @import("../sql/session_completion.zig").SealedObservation;
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
-        if (candidate.external_preparation == null or (!candidate.external_preparation_prepared and !candidate.terminal_abort and candidate.terminal_commit == null)) return error.InvalidTransactionSessionRecord;
+        const retained = candidate.external_preparation orelse return error.InvalidTransactionSessionRecord;
+        if (!std.mem.eql(u8, retained, expected_seal)) return error.ExternalTransactionDecisionChanged;
+        if (!candidate.external_preparation_prepared and !candidate.terminal_abort and candidate.terminal_commit == null) return error.InvalidTransactionSessionRecord;
         if (candidate.terminal_commit) |terminal| if (terminal.status != .committed) return error.InvalidTransactionSessionRecord;
         if (candidate.external_receipt_acknowledged) {
-            candidate.deinit(alloc);
-            return {};
+            defer candidate.deinit(alloc);
+            // Only a fresh durable read can substitute for the write below.
+            return if (self.durableMissIsAuthoritative()) Observation.fromSession(candidate, expected_seal) else .{};
         }
         candidate.external_receipt_acknowledged = true;
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
-        return {};
+        const observation = Observation.fromSession(candidate, expected_seal);
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
+        return if (self.durable != null) observation else .{};
     }
 
     /// First successful lease-fenced publisher chooses the immutable plan.
@@ -7531,6 +7675,9 @@ pub const SessionRegistry = struct {
         }
 
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
+        // Bind completion to the lease held when the recovery work was claimed.
+        // Reloading a session after RPCs must not borrow its successor's tenure.
+        const guard = try self.mutation(alloc, txn_id, owner_node_id);
 
         if (candidate.terminal_commit) |terminal| {
             // A pending terminal response is not the API/storage handoff. Keep
@@ -7548,7 +7695,7 @@ pub const SessionRegistry = struct {
                 const cloned_request = if (cloned_plan == null) try (candidate.staged orelse return error.InvalidTransactionSessionRecord).clone(alloc) else null;
                 return .{
                     .commit = .{
-                        .txn_id = txn_id,
+                        .guard = guard,
                         .begin_timestamp = candidate.begin_timestamp,
                         // Repair debt for one participant does not weaken another
                         // participant's still-live visibility contract. Exact
@@ -7570,17 +7717,17 @@ pub const SessionRegistry = struct {
             const group_id = terminal.coordinator_group_id orelse return null;
             const table_name = terminal.coordinator_table_name orelse return error.InvalidTransactionSessionRecord;
             return .{ .acknowledge = .{
-                .txn_id = txn_id,
-                .owner_node_id = owner_node_id,
+                .guard = guard,
                 .coordinator_group_id = group_id,
                 .coordinator_table_name = try alloc.dupe(u8, table_name),
+                .coordinator_lineage = terminal.coordinator_lineage,
             } };
         }
         if (candidate.commit_body_digest == null or !candidate.commit_execution_started) return null;
         const cloned_plan = try takeRecoveryPlan(&candidate, alloc);
         const cloned_request = if (cloned_plan == null) try (candidate.staged orelse return error.InvalidTransactionSessionRecord).clone(alloc) else null;
         return .{ .commit = .{
-            .txn_id = txn_id,
+            .guard = guard,
             .begin_timestamp = candidate.begin_timestamp,
             .sync_level = candidate.sync_level,
             .repair_required = false,
@@ -7933,7 +8080,7 @@ pub const SessionRegistry = struct {
             error.NotFound => return null,
             else => return err,
         };
-        var parsed = try std.json.parseFromSlice(AuthorizationProjection, alloc, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(AuthorizationProjection, alloc, bytes, .{});
         defer parsed.deinit();
         if (!std.mem.eql(u8, &parsed.value.status.txn_id, &id)) return error.InvalidTransactionSessionRecord;
         if (!principalsEqual(parsed.value.principal, principal)) return null;
@@ -8923,7 +9070,7 @@ pub const SessionRegistry = struct {
         }
         self.mutex.unlock();
         const durable = self.durable orelse return null;
-        var loaded = (try durable.loadInto(alloc, txn_id)) orelse return null;
+        var loaded = (try durable.loadIntoControlled(alloc, txn_id, context)) orelse return null;
         var loaded_owned = true;
         errdefer if (loaded_owned) loaded.deinit(alloc);
         self.mutex.lock();
@@ -9958,7 +10105,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
     if (value.object.get("frozen_births")) |births| request.frozen_births = try @import("sql/copy/frozen_births.zig").Ledger.parse(alloc, births);
     if (value.object.get("constraint_timing")) |timing| {
         if (timing != .array or timing.array.items.len > 4096) return error.InvalidTransactionSessionRecord;
-        var parsed = try std.json.parseFromValue([]const @import("antfly_local_sources").storage_relational_index.ConstraintTiming, alloc, timing, .{});
+        var parsed = try record_reader.parseFromValue([]const @import("antfly_local_sources").storage_relational_index.ConstraintTiming, alloc, timing, .{});
         defer parsed.deinit();
         for (parsed.value) |mode| try request.setConstraintTiming(alloc, mode);
     }
@@ -9971,7 +10118,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
             const table = for (request.tables) |*table| {
                 if (std.mem.eql(u8, table.table_name, entry.key_ptr.*)) break table;
             } else return error.InvalidTransactionSessionRecord;
-            var parsed = try std.json.parseFromValue(batch_api.DomainHandoff.Wire, alloc, entry.value_ptr.*, .{});
+            var parsed = try record_reader.parseFromValue(batch_api.DomainHandoff.Wire, alloc, entry.value_ptr.*, .{});
             defer parsed.deinit();
             table.batch.prepared_domain_rows = try batch_api.DomainHandoff.attach(alloc, table.batch.writes, parsed.value);
         }
@@ -9989,7 +10136,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
                 const write = for (table.batch.writes) |*write| {
                     if (std.mem.eql(u8, write.key, row.key_ptr.*)) break write;
                 } else return error.InvalidTransactionSessionRecord;
-                var parsed = try std.json.parseFromValue([]const []const u8, alloc, row.value_ptr.*, .{});
+                var parsed = try record_reader.parseFromValue([]const []const u8, alloc, row.value_ptr.*, .{});
                 defer parsed.deinit();
                 if (parsed.value.len > 256) return error.InvalidTransactionSessionRecord;
                 write.json_null_fields = try cloneJsonNullFields(alloc, parsed.value);
@@ -10012,7 +10159,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
             if (logical.len == 0 or physical.len == 0) return error.InvalidTransactionSessionRecord;
             var persistence: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null;
             if (binding.object.get("sql_persistence")) |raw| {
-                const decoded = try std.json.parseFromValue(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, raw, .{});
+                const decoded = try record_reader.parseFromValue(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, raw, .{});
                 defer decoded.deinit();
                 try decoded.value.validate();
                 persistence = decoded.value;
@@ -10027,7 +10174,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
             const table = for (request.tables) |*table| {
                 if (std.mem.eql(u8, table.table_name, entry.key_ptr.*)) break table;
             } else return error.InvalidTransactionSessionRecord;
-            var parsed = try std.json.parseFromValue(TableCommitRequest.SqlAuthorization, alloc, entry.value_ptr.*, .{});
+            var parsed = try record_reader.parseFromValue(TableCommitRequest.SqlAuthorization, alloc, entry.value_ptr.*, .{});
             defer parsed.deinit();
             try parsed.value.validate();
             table.sql_authorization = parsed.value;
@@ -10070,7 +10217,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
             const table = for (request.tables) |*table| {
                 if (std.mem.eql(u8, table.table_name, entry.key_ptr.*)) break table;
             } else return error.InvalidTransactionSessionRecord;
-            var parsed = try std.json.parseFromValue([]const @import("sql/execution/document_revision_custody.zig").Handoff, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromValue([]const @import("sql/execution/document_revision_custody.zig").Handoff, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             try table.mergeDocumentRevisions(alloc, parsed.value);
         }
@@ -10082,7 +10229,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
             const table = for (request.tables) |*table| {
                 if (std.mem.eql(u8, table.table_name, entry.key_ptr.*)) break table;
             } else return error.InvalidTransactionSessionRecord;
-            var parsed = try std.json.parseFromValue([]const @import("antfly_local_sources").sql_catalog.trigger_handoff.Receipt, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromValue([]const @import("antfly_local_sources").sql_catalog.trigger_handoff.Receipt, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             try table.mergeTriggerReceipts(alloc, parsed.value);
         }
@@ -10094,7 +10241,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
             const table = for (request.tables) |*table| {
                 if (std.mem.eql(u8, table.table_name, entry.key_ptr.*)) break table;
             } else return error.InvalidTransactionSessionRecord;
-            var parsed = try std.json.parseFromValue(TableCommitRequest.ConflictGuards, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromValue(TableCommitRequest.ConflictGuards, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             try table.mergeConflictGuards(alloc, parsed.value);
         }
@@ -10106,7 +10253,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
             const table = for (request.tables) |*table| {
                 if (std.mem.eql(u8, table.table_name, entry.key_ptr.*)) break table;
             } else return error.InvalidTransactionSessionRecord;
-            var parsed = try std.json.parseFromValue([]const @import("antfly_local_sources").api_range_read_guards.OwnerRangeProof, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromValue([]const @import("antfly_local_sources").api_range_read_guards.OwnerRangeProof, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             try table.mergeRangeGuards(alloc, parsed.value);
         }
@@ -10119,7 +10266,7 @@ fn parseStoredCommitValue(alloc: std.mem.Allocator, encoded: std.json.Value) !Ow
                 if (std.mem.eql(u8, table.table_name, entry.key_ptr.*)) break table;
             } else return error.InvalidTransactionSessionRecord;
             const Stored = struct { key: []const u8, version: []const u8, digest: ?[32]u8, mutation_revision: ?[]const u8 = null, unique_absence: bool = false, row_policy_requirement: @import("../usermgr/mod.zig").row_policy_authority.MutationRequirement = .native };
-            var parsed = try std.json.parseFromValue([]const Stored, alloc, entry.value_ptr.*, .{});
+            var parsed = try record_reader.parseFromValue([]const Stored, alloc, entry.value_ptr.*, .{});
             defer parsed.deinit();
             const predicates = try alloc.alloc(db_mod.types.TransactionVersionPredicate, parsed.value.len);
             defer alloc.free(predicates);
@@ -11417,7 +11564,7 @@ fn typedAbortRecovery() !void {
 fn decodeSearchPath(a: std.mem.Allocator, input: ?std.json.Value) !?@import("../pgwire/search_path.zig").Path {
     const value = input orelse return null;
     if (value == .null) return null;
-    var parsed = std.json.parseFromValue(@import("../pgwire/search_path.zig").Path, a, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidTransactionSessionRecord;
+    var parsed = record_reader.parseFromValue(@import("../pgwire/search_path.zig").Path, a, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidTransactionSessionRecord;
     defer parsed.deinit();
     return parsed.value;
 }
@@ -11443,12 +11590,7 @@ fn nativePayloadGenerations(session: Session, alloc: std.mem.Allocator) ![32]u8 
     while (points.next()) |point| for (point.snapshot.catalog_bindings.items) |binding| {
         if (binding.sql_persistence) |descriptor| try fingerprints.append(alloc, try descriptor.fingerprint());
     };
-    const Order = struct {
-        fn less(_: void, left: [32]u8, right: [32]u8) bool {
-            return std.mem.order(u8, &left, &right) == .lt;
-        }
-    };
-    std.mem.sort([32]u8, fingerprints.items, {}, Order.less);
+    @import("sort_strings.zig").sortDigests(fingerprints.items);
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("antfly/native-session-generations/v1\x00");
     hash.update(&session.txn_id);
@@ -11635,7 +11777,7 @@ fn readerClockKey(buf: []u8, id: db_mod.types.TxnId) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__api_txn_reader_clock__:{d}", .{bucket});
 }
 
-fn issueReaderGeneration(a: std.mem.Allocator, txn: anytype, id: db_mod.types.TxnId) !void {
+fn issueReaderGeneration(a: std.mem.Allocator, txn: anytype, id: db_mod.types.TxnId) !u64 {
     var counter_buf: [64]u8 = undefined;
     const counter = try readerClockKey(&counter_buf, id);
     const key = try readerGenerationKey(a, id);
@@ -11646,6 +11788,7 @@ fn issueReaderGeneration(a: std.mem.Allocator, txn: anytype, id: db_mod.types.Tx
     std.mem.writeInt(u64, &bytes, generation, .little);
     try txn.put(counter, &bytes);
     try txn.put(key, &bytes);
+    return generation;
 }
 
 fn readLeaseTenure(alloc: std.mem.Allocator, read: anytype, id: db_mod.types.TxnId, owner: u64) !u128 {
@@ -11655,7 +11798,7 @@ fn readLeaseTenure(alloc: std.mem.Allocator, read: anytype, id: db_mod.types.Txn
         error.NotFound => return error.SessionLeaseLost,
         else => return err,
     };
-    const lease = try std.json.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
+    const lease = try record_reader.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
     defer lease.deinit();
     try requireReaderLease(lease.value, owner);
     return leaseStamp(alloc, read, id, lease.value.epoch);
@@ -11665,8 +11808,16 @@ fn leaseStamp(alloc: std.mem.Allocator, read: anytype, id: db_mod.types.TxnId, e
     if (epoch < certified_lease_epoch) return error.LegacyReaderLease;
     const key = try readerGenerationKey(alloc, id);
     defer alloc.free(key);
-    const generation = try readerGeneration(read, key);
+    return certifiedLeaseStamp(try readerGeneration(read, key), epoch);
+}
+
+fn certifiedLeaseStamp(generation: u64, epoch: u64) !u128 {
+    if (epoch < certified_lease_epoch) return error.LegacyReaderLease;
     if (generation == 0) return error.InvalidTransactionSessionRecord;
+    return readerTenure(generation, epoch);
+}
+
+fn readerTenure(generation: u64, epoch: u64) u128 {
     return (@as(u128, generation) << 64) | epoch;
 }
 
@@ -11705,7 +11856,7 @@ fn sessionPrincipalCandidate(scope: *backend_erased.ReadScope, alloc: std.mem.Al
         error.NotFound => return false,
         else => return err,
     };
-    const parsed = std.json.parseFromSlice(struct { principal: ?[]const u8 = null }, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(struct { principal: ?[]const u8 = null }, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -11811,7 +11962,7 @@ fn matchingLeaseExpiry(txn: anytype, alloc: std.mem.Allocator, id: db_mod.types.
         error.NotFound => return 0,
         else => return err,
     };
-    const lease = try std.json.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
+    const lease = try record_reader.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
     defer lease.deinit();
     return if (leaseRecordOwnerNodeId(lease.value.owner_id) == owner_node_id) leaseExpiryNs(lease.value.expires_at_ms) else 0;
 }
@@ -12038,6 +12189,11 @@ fn encodeSessionRecordWithListingLimit(alloc: std.mem.Allocator, session: Sessio
         } else {
             try out.appendSlice(alloc, "null");
         }
+        if (terminal.coordinator_lineage) |lineage| {
+            try validateCoordinatorLineage(terminal.coordinator_group_id, lineage);
+            try out.appendSlice(alloc, ",\"coordinator_lineage\":");
+            try appendJsonString(alloc, &out, &std.fmt.bytesToHex(lineage, .lower));
+        }
         try out.appendSlice(alloc, ",\"coordinator_acknowledged\":");
         try out.appendSlice(alloc, if (terminal.coordinator_acknowledged) "true" else "false");
         try out.appendSlice(alloc, ",\"repair_required\":");
@@ -12160,11 +12316,12 @@ fn decodeOwnedSealedRecovery(alloc: std.mem.Allocator, id: db_mod.types.TxnId, b
             status: TerminalCommitStatus,
             coordinator_group_id: ?u64,
             coordinator_table_name: ?[]const u8,
+            coordinator_lineage: ?[]const u8 = null,
             coordinator_acknowledged: bool = false,
             repair_required: bool = false,
         } = null,
     };
-    const decoded = std.json.parseFromSlice(Header, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const decoded = record_reader.parseFromSlice(Header, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -12197,6 +12354,7 @@ fn decodeOwnedSealedRecovery(alloc: std.mem.Allocator, id: db_mod.types.TxnId, b
         session.terminal_commit = .{
             .status = terminal.status,
             .coordinator_group_id = terminal.coordinator_group_id,
+            .coordinator_lineage = try decodeCoordinatorLineage(terminal.coordinator_group_id, terminal.coordinator_lineage),
             .coordinator_table_name = if (terminal.coordinator_table_name) |name| try alloc.dupe(u8, name) else null,
             .coordinator_acknowledged = terminal.coordinator_acknowledged,
             .repair_required = terminal.repair_required,
@@ -12261,7 +12419,7 @@ fn decodeSessionForListing(alloc: std.mem.Allocator, id: db_mod.types.TxnId, raw
             error.OutOfMemory => return err,
             else => break :decode_summary,
         };
-        summary.* = std.json.parseFromSlice(SessionListingSummary, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        summary.* = record_reader.parseFromSlice(SessionListingSummary, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,
         };
@@ -12289,7 +12447,7 @@ fn decodeSessionForListing(alloc: std.mem.Allocator, id: db_mod.types.TxnId, raw
                 .allocate = .alloc_if_needed,
                 .max_value_len = raw.len,
             });
-            summary.* = std.json.parseFromValue(SessionListingSummary, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            summary.* = record_reader.parseFromValue(SessionListingSummary, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => null,
             };
@@ -12372,7 +12530,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
     };
     errdefer session.deinit(alloc);
     if (obj.get("volatile_payload")) |raw| {
-        const reference = try std.json.parseFromValue(volatile_capsules.Reference, alloc, raw, .{});
+        const reference = try record_reader.parseFromValue(volatile_capsules.Reference, alloc, raw, .{});
         defer reference.deinit();
         try reference.value.validate();
         session.volatile_payload = reference.value;
@@ -12393,7 +12551,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
         null;
     if (obj.get("sql")) |metadata| {
         if (metadata != .null) {
-            const decoded = std.json.parseFromValue(SqlMetadata, alloc, metadata, .{}) catch return error.InvalidTransactionSessionRecord;
+            const decoded = record_reader.parseFromValue(SqlMetadata, alloc, metadata, .{}) catch return error.InvalidTransactionSessionRecord;
             defer decoded.deinit();
             for (decoded.value.catalog_generations.entries.items) |entry| {
                 if (!std.mem.eql(u8, &entry.transaction, &session.txn_id)) return error.InvalidTransactionSessionRecord;
@@ -12459,7 +12617,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
     }
     if (obj.get("graph_abort_tables")) |value| {
         if (!session.graph_receipt or !session.terminal_abort) return error.InvalidTransactionSessionRecord;
-        var tables = try std.json.parseFromValue([]SessionTableDetail, alloc, value, .{});
+        var tables = try record_reader.parseFromValue([]SessionTableDetail, alloc, value, .{});
         defer tables.deinit();
         session.graph_abort_tables = try cloneTableDetails(alloc, tables.value);
     }
@@ -12531,12 +12689,17 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
                 .bool => |required| required,
                 else => return error.InvalidTransactionSessionRecord,
             } else false;
+            const lineage = try decodeCoordinatorLineage(coordinator_group_id, if (terminal_obj.get("coordinator_lineage")) |value| switch (value) {
+                .string => |text| text,
+                else => return error.InvalidTransactionSessionRecord,
+            } else null);
             const coordinator_table_name = if (coordinator_table_name_text) |value| try alloc.dupe(u8, value) else null;
             session.terminal_commit = .{
                 .status = status,
                 .repair_required = repair_required,
                 .coordinator_group_id = coordinator_group_id,
                 .coordinator_table_name = coordinator_table_name,
+                .coordinator_lineage = lineage,
                 .coordinator_acknowledged = coordinator_acknowledged,
                 .commit_version = if (terminal_obj.get("commit_version")) |value| switch (value) {
                     .null => null,
@@ -12549,7 +12712,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
         }
     }
     if (obj.get("external_decision")) |value| if (value != .null) {
-        var parsed_decision = std.json.parseFromValue(@import("../system_catalog/prepared_transactions.zig").Decision, alloc, value, .{}) catch |err| switch (err) {
+        var parsed_decision = record_reader.parseFromValue(@import("../system_catalog/prepared_transactions.zig").Decision, alloc, value, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTransactionSessionRecord,
         };
@@ -12575,7 +12738,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
     if (obj.get("sequence_state")) |value| {
         const bytes = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(bytes);
-        var decoded = try std.json.parseFromSlice(@import("antfly_local_sources").sql_sequence_session.Snapshot, alloc, bytes, .{});
+        var decoded = try record_reader.parseFromSlice(@import("antfly_local_sources").sql_sequence_session.Snapshot, alloc, bytes, .{});
         defer decoded.deinit();
         session.sequence_state = try decoded.value.clone(alloc);
     }
@@ -12659,7 +12822,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
     if (session.external_preparation) |bytes| {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, scratch.allocator(), bytes, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, scratch.allocator(), bytes, .{});
         try seal.validate(scratch.allocator(), session, session.execution_plan);
     }
     const generation_entries = if (session.sql) |metadata| metadata.catalog_generations.entries.items else &.{};
@@ -12716,7 +12879,7 @@ fn requireFrozenBirths(backing: std.mem.Allocator, request: OwnedTransactionComm
             if (std.mem.eql(u8, &entry.nonce, &group.origin.nonce) and std.mem.eql(u8, &entry.physical, &group.origin.physical)) break entry;
         } else return error.CatalogGenerationChanged;
         const prepared = try entry.prepared(a);
-        const header = try std.json.parseFromSliceLeaky(struct { version: u32 = 0 }, a, prepared.child.schema_json, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSliceLeaky(struct { version: u32 = 0 }, a, prepared.child.schema_json, .{ .ignore_unknown_fields = true });
         if (header.version != group.origin.schema_version) return error.CatalogGenerationChanged;
         const binding = for (request.catalog_bindings.items) |binding| {
             if (std.mem.eql(u8, binding.physical, prepared.child.name)) break binding;
@@ -13163,6 +13326,10 @@ test "transaction commit execution yields through caller io and preserves owners
 }
 
 test "durable transaction sessions retain terminal commit coordinator handoff" {
+    try std.testing.expect((try decodeCoordinatorLineage(7001, null)) == null);
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, decodeCoordinatorLineage(null, "07070707070707070707070707070707"));
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, decodeCoordinatorLineage(7001, "00000000000000000000000000000000"));
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, decodeCoordinatorLineage(7001, "ab"));
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/txn-session-terminal", .{tmp.sub_path});
@@ -13180,13 +13347,13 @@ test "durable transaction sessions retain terminal commit coordinator handoff" {
         defer writer.deinit(std.testing.allocator);
         const session = try writer.begin(std.testing.allocator, .{ .sync_level = .write }, 7);
         txn_id = session.txn_id;
-        try std.testing.expect((try writer.recordTerminalCommitWithRepair(
+        try std.testing.expect((try writer.recordTerminalResult(
             std.testing.allocator,
             txn_id,
             .committed_visibility_pending,
             true,
-            7001,
-            "docs",
+            .{ .participant_count = 2, .coordinator_group_id = 7001, .coordinator_table_name = "docs", .coordinator_lineage = @splat(7) },
+            null,
         )) != null);
     }
 
@@ -13199,6 +13366,24 @@ test "durable transaction sessions retain terminal commit coordinator handoff" {
     try std.testing.expectEqual(@as(?u64, 7001), terminal.coordinator_group_id);
     try std.testing.expectEqualStrings("docs", terminal.coordinator_table_name.?);
     try std.testing.expect(!terminal.coordinator_acknowledged);
+    try std.testing.expectEqualDeep(@as([16]u8, @splat(7)), terminal.coordinator_lineage.?);
+    // Neither a one-table ACK nor an ACK for the same group on a new
+    // lineage can substitute for the decision kept across a cold reopen.
+    try std.testing.expectError(error.TransactionCoordinatorMismatch, reader.recordTerminalCommit(
+        std.testing.allocator,
+        txn_id,
+        .committed,
+        7001,
+        "docs",
+    ));
+    try std.testing.expectError(error.TransactionCoordinatorMismatch, reader.recordTerminalResult(
+        std.testing.allocator,
+        txn_id,
+        .committed,
+        false,
+        .{ .participant_count = 2, .coordinator_group_id = 7001, .coordinator_table_name = "docs", .coordinator_lineage = @splat(8) },
+        null,
+    ));
     try std.testing.expectError(error.TransactionCoordinatorMismatch, reader.recordTerminalCommit(
         std.testing.allocator,
         txn_id,
@@ -13765,13 +13950,13 @@ test "distributed txn renewed same owner rejects stale seals and retirement" {
     try std.testing.expect(original != null and original == guard.tenure);
     var request = try parseCommitRequest(a, "{\"read_set\":[],\"tables\":{\"docs\":{\"inserts\":{\"a\":{}}}}}");
     defer request.deinit(a);
-    var staged = (try registry.cloneOwnedCommitRequest(a, guard, &request)).?;
+    var staged = (try registry.cloneOwnedCommitRequest(a, guard, &request, .{})).?;
     defer staged.deinit(a);
     const version = staged.session_version.?;
     _ = try registry.renewOwnedLeases(std.testing.allocator, 9, nextTxnTimestamp() + 2 * std.time.ns_per_s);
     const current = try registry.mutation(a, info.txn_id, 9);
     try std.testing.expect(current.tenure != guard.tenure);
-    try std.testing.expectError(error.SessionLeaseLost, registry.cloneOwnedCommitRequest(a, guard, &request));
+    try std.testing.expectError(error.SessionLeaseLost, registry.cloneOwnedCommitRequest(a, guard, &request, .{}));
     try std.testing.expectError(error.SessionLeaseLost, registry.sealExecutionPlan(a, guard, &.{.{ .table_name = "docs" }}));
     for ([_]bool{ true, false }) |commit_settings| {
         try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(a, guard, version, commit_settings));
@@ -14387,8 +14572,11 @@ test "SQL session metadata mutation requires the admitted owner and exact tenure
     var next = SessionRegistry.initWithLeaseTtl(&durable, leases, 60 * std.time.ns_per_s);
     defer next.deinit(a);
     next.durable_scope = .cluster_shared;
-    const begun = try former.beginForPrincipal(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 1, "alice");
-    const guard = try former.mutation(a, begun.txn_id, 1);
+    const opened = try former.beginAdmittedControlled(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 1, "alice", &.{}, null, newSessionTxnId(1), .{});
+    const begun = opened.info;
+    const guard = opened.guard;
+    try std.testing.expect(guard.tenure != null);
+    try std.testing.expectEqualDeep(guard, try former.mutation(a, begun.txn_id, 1));
     var cold = try next.admitSql(a, begun.txn_id, "alice", 1, null, null);
     defer cold.state.deinit(a);
     try std.testing.expectEqualDeep(guard, cold.guard);
@@ -14544,6 +14732,7 @@ test "background recovery adopts an expired shared-store owner lease" {
     defer owner.deinit(alloc);
     owner.durable_scope = .cluster_shared;
     const session = try owner.begin(alloc, .{ .sync_level = .write }, 7);
+    const first_guard = try owner.mutation(alloc, session.txn_id, 7);
     var request = try parseCommitRequest(alloc,
         \\{"read_set":[],"tables":{"docs":{"inserts":{"doc:a":{"value":1}}}}}
     );
@@ -14568,6 +14757,31 @@ test "background recovery adopts an expired shared-store owner lease" {
     try std.testing.expect(claimed == .commit);
     const status = (try adopter.getStatus(alloc, session.txn_id)).?;
     try std.testing.expectEqual(@as(u64, 12), status.owner_node_id);
+
+    // The old owner's late result must not revert the new owner's final
+    // receipt, even when both responses name the very same coordinator.
+    const guard = claimed.commit.guard;
+    try std.testing.expectEqual(@as(u64, 12), guard.owner);
+    var result: distributed_txn.ExecuteResult = .{ .participant_count = 1, .coordinator_group_id = 42, .coordinator_table_name = "docs", .coordinator_lineage = @splat(9) };
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, adopter.recordTerminalResult(alloc, guard.id, .committed, false, result, guard));
+    result.participant_count = 2;
+    _ = (try adopter.recordTerminalResult(alloc, guard.id, .committed, false, result, guard)).?;
+    try std.testing.expectError(error.SessionLeaseLost, owner.markTerminalCoordinatorAcknowledgedForMutation(alloc, first_guard));
+    // A lost reply between durable handoff and the final ACK must not
+    // downgrade the member to a table name or substitute a fresh lineage.
+    var replay = (try adopter.claimPendingRecovery(alloc, session.txn_id, 12, lease.expires_at_ms * std.time.ns_per_ms + 2)) orelse return error.TestExpectedEqual;
+    defer replay.deinit(alloc);
+    try std.testing.expect(replay == .acknowledge);
+    try std.testing.expectEqualDeep(result.coordinator_lineage, replay.acknowledge.coordinator_lineage);
+    try std.testing.expectEqualDeep(guard.id, replay.acknowledge.guard.id);
+    try std.testing.expectEqual(@as(u64, 42), replay.acknowledge.coordinator_group_id);
+    _ = (try adopter.markTerminalCoordinatorAcknowledgedForMutation(alloc, replay.acknowledge.guard)).?;
+    try std.testing.expectError(error.SessionLeaseLost, owner.recordTerminalResult(alloc, first_guard.id, .committed_recovery_pending, false, result, first_guard));
+    var settled = (try durable.load(session.txn_id)).?;
+    defer settled.deinit(durable.alloc);
+    try std.testing.expect(settled.terminal_commit.?.status == .committed);
+    try std.testing.expect(settled.terminal_commit.?.coordinator_acknowledged);
+    try std.testing.expect(!sessionNeedsRecovery(settled));
 }
 
 test "transaction session registry only adopts durable sessions after lease expiry" {
@@ -15779,6 +15993,20 @@ test "SQL domain session handoffs survive clone recovery and raw overwrite witho
     try std.testing.expect(contract.eql(restored.tables[0].batch.writes[0].prepared_domain.?.*));
 }
 
+// An isolated test store has a single writer. Let the candidate load and
+// validate, then cancel at saveRecord's checkpoint under the mutation gate.
+// This exercises propagation through persistence without a timing race.
+fn interruptExternalSaveForTest(durable: *DurableSessionStore) RoutingContext {
+    const Stop = struct {
+        fn check(raw: *const anyopaque) anyerror!void {
+            const gate: *std.atomic.Mutex = @ptrCast(@alignCast(@constCast(raw)));
+            if (!gate.tryLock()) return error.Canceled;
+            gate.unlock();
+        }
+    };
+    return .{ .cancellation = .{ .ptr = durable.mutationMutex(), .check_fn = Stop.check } };
+}
+
 test "distributed txn external session purpose and delivery receipts survive cold recovery without ordinary commit" {
     const a = std.testing.allocator;
     var backend = mem_backend.Backend.init(a, .{});
@@ -15795,19 +16023,28 @@ test "distributed txn external session purpose and delivery receipts survive col
     {
         var writer = SessionRegistry.init(&durable);
         defer writer.deinit(a);
-        const session = try writer.begin(a, .{ .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7);
-        txn_id = session.txn_id;
+        const request: BeginRequest = .{ .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } };
+        txn_id = newSessionTxnId(7);
+        // The no-lease BEGIN path must carry the same command budget to
+        // publication. A canceled reservation can retry with the exact ID.
+        try std.testing.expectError(error.Canceled, writer.beginAdmittedControlled(a, request, 7, null, &.{}, null, txn_id, interruptExternalSaveForTest(&durable)));
+        try std.testing.expect(!try writer.hasSession(a, txn_id));
+        const session = try writer.beginControlled(a, request, 7, null, &.{}, null, txn_id, .{});
         const identity: types.Identity = .{ .session = .{ .owner_node_id = 7 }, .gid = "session-cut", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = 100, .plan_digest = try types.planDigest(encoded), .manifest_digest = try types.manifestDigest(a, &.{}, @splat('1')) };
         const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = 1, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = &.{} };
         durable.fail_writes_for_test = true;
         try std.testing.expectError(error.InjectedSessionStoreFailure, writer.sealExternalExecutionPlan(a, txn_id, seal, &tables));
-        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id)) == null);
+        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id, .{})) == null);
         try std.testing.expect((try writer.getExecutionPlan(a, try writer.mutation(a, txn_id, 7))) == null);
         durable.fail_writes_for_test = false;
         var stale = try writer.mutation(a, txn_id, 7);
         stale.tenure = 42;
-        try std.testing.expectError(error.SessionLeaseLost, writer.sealExternalPlanWithGuard(a, txn_id, seal, encoded, stale));
-        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id)) == null);
+        try std.testing.expectError(error.SessionLeaseLost, writer.sealExternalPlanWithGuard(a, txn_id, seal, encoded, stale, .{}));
+        const current = try writer.mutation(a, txn_id, 7);
+        const expired: RoutingContext = .{ .deadline_ns = 1 };
+        try std.testing.expectError(error.DeadlineExceeded, writer.externalPreparationSeal(a, txn_id, expired));
+        try std.testing.expectError(error.DeadlineExceeded, writer.sealExternalPlanWithGuard(a, txn_id, seal, encoded, current, expired));
+        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id, .{})) == null);
         var plan = (try writer.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
         defer plan.deinit();
         try std.testing.expectEqualStrings("exact-policy", plan.value[0].row_policy_principal_proof);
@@ -15839,6 +16076,7 @@ test "distributed txn external session purpose and delivery receipts survive col
         var wrong = receipt;
         wrong.owner.operation_id = @splat(9);
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, recovered.recordExternalPreparationReceipt(a, txn_id, wrong));
+        try std.testing.expectError(error.Canceled, recovered.recordExternalPreparationReceiptControlled(a, txn_id, receipt, interruptExternalSaveForTest(&durable)));
         _ = (try recovered.recordExternalPreparationReceipt(a, txn_id, receipt)).?;
         var state = (try recovered.getSqlState(a, txn_id)).?;
         defer state.deinit(a);
@@ -15860,7 +16098,9 @@ test "distributed txn external session purpose and delivery receipts survive col
         var wrong = receipt;
         wrong.status = .aborted;
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, recovered.recordExternalPreparationReceipt(a, txn_id, wrong));
-        _ = (try recovered.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+        try std.testing.expectError(error.Canceled, recovered.markExternalPreparationReceiptAcknowledged(a, txn_id, work.external_preparation.seal, interruptExternalSaveForTest(&durable)));
+        const prepared_ack = (try recovered.markExternalPreparationReceiptAcknowledged(a, txn_id, work.external_preparation.seal, .{})).?;
+        try std.testing.expect(!prepared_ack.acknowledged and prepared_ack.outcome == .unknown);
         try std.testing.expect((try recovered.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())) == null);
         try std.testing.expectEqual(@as(usize, 1), try recovered.cleanupExpired(a, std.math.maxInt(u64)));
         try std.testing.expect(try durable.load(txn_id) == null);
@@ -16018,14 +16258,14 @@ test "distributed txn named delivery validates authority and survives every loca
                 durable.fail_writes_for_test = true;
                 _ = (try sessions.recordExternalPreparationReceipt(a, txn_id, receipt)).?;
                 if (phase == 2) {
-                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, persisted.external_preparation.?, .{}));
                     durable.fail_writes_for_test = false;
                     var debt = (try sessions.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())).?;
                     defer debt.deinit(a);
                     try std.testing.expect(debt == .external_preparation);
                     try std.testing.expectEqual(aborted, debt.external_preparation.aborted);
                     try std.testing.expectEqual(!aborted, debt.external_preparation.prepared);
-                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, persisted.external_preparation.?, .{})).?;
                 } else {
                     durable.fail_writes_for_test = false;
                     try std.testing.expect(persisted.external_receipt_acknowledged);
@@ -16118,13 +16358,82 @@ fn beginPrivateCommitFixture(registry: *SessionRegistry, alloc: std.mem.Allocato
     return session;
 }
 
+test "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery" {
+    const t = std.testing;
+    const a = t.allocator;
+    const P = @import("../system_catalog/prepared_transactions.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/private-rejection", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var id: db_mod.types.TxnId = undefined;
+    var owner: P.Owner = undefined;
+    for (0..3) |phase| {
+        var store = try docstore_mod.DocStore.open(a, path, .{});
+        defer store.close();
+        var durable = DurableSessionStore.init(a, &store);
+        var sessions = SessionRegistry.init(&durable);
+        defer sessions.deinit(a);
+        if (phase == 0) {
+            const session = try beginPrivateCommitFixture(&sessions, a, .write);
+            id = session.txn_id;
+            const encoded = try encodeExecutionPlan(a, &.{});
+            defer a.free(encoded);
+            const identity: P.Identity = .{
+                .kind = .session_commit,
+                .session = .{ .owner_node_id = 7, .connection_id = @splat('a') },
+                .lock_scope = .{ .backend = .{ .incarnation = @splat(0x11), .id = @splat(8), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(7), .executor = @splat(6) } },
+                .gid = "",
+                .database_id = 1,
+                .principal = .bootstrap,
+                .txn_id = id,
+                .operation_id = @splat(3),
+                .metadata_incarnation = @splat('1'),
+                .begin_timestamp = session.begin_timestamp,
+                .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s,
+                .plan_digest = try P.planDigest(encoded),
+                .manifest_digest = try P.manifestDigest(a, &.{}, @splat('1')),
+            };
+            owner = try identity.owner(a);
+            const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = &.{} };
+            var plan = (try sessions.sealExternalExecutionPlan(a, id, seal, &.{})).?;
+            defer plan.deinit();
+            try t.expectError(error.DeadlineExceeded, sessions.recordExternalAdmissionRejectionControlled(a, id, owner, .{ .deadline_ns = 0 }));
+            try t.expectError(error.Canceled, sessions.recordExternalAdmissionRejectionControlled(a, id, owner, interruptExternalSaveForTest(&durable)));
+        } else {
+            var state = (try durable.loadInto(a, id)).?;
+            defer state.deinit(a);
+            try t.expect(state.external_preparation != null and state.external_decision == null and state.terminal_commit == null);
+            try t.expectEqual(phase == 2, state.terminal_abort);
+            try t.expectEqual(phase == 2, state.external_receipt_acknowledged);
+            try t.expectEqual(phase == 1, state.execution_plan != null);
+            if (phase == 1) {
+                var stale = owner;
+                stale.operation_id[0] ^= 1;
+                try t.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalAdmissionRejectionControlled(a, id, stale, .{}));
+                _ = (try sessions.recordExternalAdmissionRejectionControlled(a, id, owner, .{})).?;
+            }
+        }
+    }
+}
+
 test "distributed txn private COMMIT delivery retains exact cold decisions through failed adoption and ACK replay" {
+    try exercisePrivateDelivery(false);
+    try exercisePrivateDelivery(true);
+}
+
+fn exercisePrivateDelivery(mixed: bool) !void {
     const a = std.testing.allocator;
     const P = @import("../system_catalog/prepared_transactions.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const tables = [_]distributed_txn.TableCommitRequest{.{ .table_name = "docs", .writes = &.{} }};
-    const encoded = try encodeExecutionPlan(a, &tables);
+    const cohort = try P.mixedParticipantsForTest(@splat('1'));
+    const manifest: []const P.Participant = if (mixed) &cohort else &.{};
+    const tables: []const distributed_txn.TableCommitRequest = if (mixed)
+        &.{ .{ .table_name = cohort[0].table_name }, .{ .table_name = cohort[1].table_name } }
+    else
+        &.{.{ .table_name = "docs" }};
+    const encoded = try encodeExecutionPlan(a, tables);
     defer a.free(encoded);
     for ([_]bool{ false, true }, 0..) |aborted, number| {
         const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/private-delivery-{d}", .{ tmp.sub_path, number }, 0);
@@ -16140,14 +16449,18 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
             var sessions = SessionRegistry.init(&durable);
             defer sessions.deinit(a);
             if (phase == 0) {
-                const session = try beginPrivateCommitFixture(&sessions, a, if (aborted) .propose else .write);
+                const sync_level: db_mod.types.SyncLevel = if (aborted) .propose else .write;
+                const session = if (mixed) try sessions.begin(a, .{
+                    .sync_level = sync_level,
+                    .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write },
+                }, 7) else try beginPrivateCommitFixture(&sessions, a, sync_level);
                 txn_id = session.txn_id;
                 _ = (try sessions.createNamedSavepoint(a, try sessions.mutation(a, txn_id, ((try sessions.readInfo(txn_id)).?).version.owner), "before_commit")).?;
-                const identity: P.Identity = .{ .kind = .session_commit, .session = .{ .owner_node_id = 7, .connection_id = @splat('a') }, .gid = "", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s, .plan_digest = try P.planDigest(encoded), .manifest_digest = try P.manifestDigest(a, &.{}, @splat('1')) };
-                const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = &.{} };
-                var plan = (try sessions.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
+                const identity: P.Identity = .{ .kind = .session_commit, .session = .{ .owner_node_id = 7, .connection_id = if (mixed) null else @splat('a'), .mixed_statement = mixed }, .gid = "", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s, .plan_digest = try P.planDigest(encoded), .manifest_digest = try P.manifestDigest(a, manifest, @splat('1')) };
+                const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = manifest };
+                var plan = (try sessions.sealExternalExecutionPlan(a, txn_id, seal, tables)).?;
                 defer plan.deinit();
-                expected_seal = (try sessions.externalPreparationSeal(a, txn_id)).?;
+                expected_seal = (try sessions.externalPreparationSeal(a, txn_id, .{})).?;
                 var pending = (try durable.loadInto(a, txn_id)).?;
                 defer pending.deinit(a);
                 try std.testing.expectEqual(@import("../sql/session_completion.zig").SealedOutcome.unknown, @import("../sql/session_completion.zig").sealedTerminalOutcome(pending, expected_seal.?));
@@ -16172,6 +16485,12 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                         10 => wrong.decision.?.sync_level = .propose,
                         11 => wrong.decision.?.status = if (aborted) .committed else .aborted,
                         12 => {
+                            // A valid connection-scoped receipt must never
+                            // complete a mixed tenant session.
+                            if (mixed) {
+                                wrong.session.mixed_statement = false;
+                                wrong.session.connection_id = @splat('b');
+                            }
                             var incarnation: [16]u8 = undefined;
                             _ = try std.fmt.hexToBytes(&incarnation, &receipt.owner.metadata_incarnation);
                             wrong.lock_scope = .{ .backend = .{ .incarnation = incarnation, .id = @splat(8), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(7), .executor = @splat(6) } };
@@ -16190,6 +16509,7 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                 durable.fail_writes_for_test = true;
                 const reason: ?CommitConflictReason = if (aborted) .foreign_key_referenced else null;
                 if (!aborted) try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, .foreign_key_referenced));
+                try std.testing.expectError(error.Canceled, sessions.recordExternalCommitReceiptControlled(a, txn_id, receipt, reason, interruptExternalSaveForTest(&durable)));
                 try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, reason));
                 durable.fail_writes_for_test = false;
                 var before = (try durable.load(txn_id)).?;
@@ -16206,7 +16526,7 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                 // journal and exact seal survive cold reopen and ACK replay.
                 // The admission-only getter must remain sealed, while the
                 // recovery observer accepts the same real terminal Session.
-                try std.testing.expectError(error.TransactionCommitSealed, sessions.externalPreparationSeal(a, txn_id));
+                try std.testing.expectError(error.TransactionCommitSealed, sessions.externalPreparationSeal(a, txn_id, .{}));
                 var terminal_cut = (try durable.loadInto(a, txn_id)).?;
                 defer terminal_cut.deinit(a);
                 const completion = @import("../sql/session_completion.zig");
@@ -16226,7 +16546,8 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                 changed.decision.?.version -= 1;
                 try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceipt(a, txn_id, changed));
                 if (phase == 2) {
-                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                    try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, "different-purpose", .{}));
+                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, expected_seal.?, .{}));
                     durable.fail_writes_for_test = false;
                     var debt = (try sessions.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())).?;
                     defer debt.deinit(a);
@@ -16234,10 +16555,13 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                     try std.testing.expectEqual(!aborted, debt.external_preparation.committed);
                     try std.testing.expectEqual(aborted, debt.external_preparation.aborted);
                     try std.testing.expect(!debt.external_preparation.prepared);
-                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                    const acknowledged = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, expected_seal.?, .{})).?;
+                    try std.testing.expect(acknowledged.acknowledged);
+                    try std.testing.expectEqual(if (aborted) completion.SealedOutcome.aborted else completion.SealedOutcome.committed, acknowledged.outcome);
                 } else {
                     try std.testing.expect(persisted.external_receipt_acknowledged);
-                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                    try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, "different-purpose", .{}));
+                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, expected_seal.?, .{})).?;
                     durable.fail_writes_for_test = false;
                     try std.testing.expect((try sessions.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())) == null);
                 }
@@ -16602,7 +16926,7 @@ test "distributed txn private COMMIT visibility adoption is monotone across cold
                 var state = (try sessions.getSqlState(a, txn_id)).?;
                 defer state.deinit(a);
                 try std.testing.expectEqual(.committed_recovery_pending, state.terminal.?);
-                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, plan.external_seal, .{}));
             } else if (phase == 1) {
                 receipt.progress = .indexing;
                 _ = (try sessions.recordExternalCommitReceipt(a, txn_id, receipt)).?;
@@ -16613,7 +16937,9 @@ test "distributed txn private COMMIT visibility adoption is monotone across cold
                 defer state.deinit(a);
                 try std.testing.expectEqual(.committed_visibility_pending, state.terminal.?);
                 try std.testing.expect(!state.terminal_repair_required);
-                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                var pending = (try durable.load(txn_id)).?;
+                defer pending.deinit(a);
+                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, pending.external_preparation.?, .{}));
             } else if (phase == 2) {
                 receipt.progress = if (repair) .repair_required else .ready;
                 _ = (try sessions.recordExternalCommitReceipt(a, txn_id, receipt)).?;
@@ -16623,7 +16949,11 @@ test "distributed txn private COMMIT visibility adoption is monotone across cold
                 var changed = receipt;
                 changed.progress = if (repair) .ready else .repair_required;
                 try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceipt(a, txn_id, changed));
-                _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                var ready = (try durable.load(txn_id)).?;
+                defer ready.deinit(a);
+                const ack = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, ready.external_preparation.?, .{})).?;
+                try std.testing.expect(ack.acknowledged);
+                try std.testing.expect(ack.outcome == if (repair) @as(@TypeOf(ack.outcome), .committed_repair_required) else .committed);
             } else {
                 var state = (try sessions.getSqlState(a, txn_id)).?;
                 defer state.deinit(a);
@@ -17947,8 +18277,13 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         _ = (try registry.stageSql(a, guard, &ordinary)).?;
         var wrong_scope = entry.birth;
         wrong_scope.backend.fence += 1;
-        try std.testing.expectError(error.CatalogGenerationChanged, registry.cloneScopedSqlCommitRequest(a, transaction, .write, &wrong_scope));
-        var public = (try registry.cloneScopedSqlCommitRequest(a, transaction, .write, &entry.birth)).?;
+        try std.testing.expectError(error.CatalogGenerationChanged, registry.cloneScopedSqlCommitRequest(a, guard, .write, .{ .sql_command_fence = &wrong_scope }));
+        var canceled: std.atomic.Value(bool) = .init(true);
+        const commit_context: RoutingContext = .{ .sql_command_fence = &entry.birth, .cancellation = .fromAtomic(&canceled) };
+        try std.testing.expectError(error.Canceled, registry.cloneScopedSqlCommitRequest(a, guard, .write, commit_context));
+        try std.testing.expectError(error.DeadlineExceeded, registry.cloneScopedSqlCommitRequest(a, guard, .write, .{ .sql_command_fence = &entry.birth, .deadline_ns = 1 }));
+        canceled.store(false, .release);
+        var public = (try registry.cloneScopedSqlCommitRequest(a, guard, .write, commit_context)).?;
         defer public.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), public.tables.len);
         try std.testing.expectEqualStrings("ordinary", public.tables[0].table_name);

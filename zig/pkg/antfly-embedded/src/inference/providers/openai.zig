@@ -19,6 +19,7 @@
 // Uses the generated client from the official OpenAI 3.1 spec.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const openai_api = @import("openai_api");
 const inference = @import("antfly_inference_types");
@@ -160,7 +161,7 @@ pub const Provider = struct {
                 embedding: []const f32,
             },
         };
-        var parsed = try std.json.parseFromSlice(EmbeddingResponse, alloc, body, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(EmbeddingResponse, alloc, body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
 
         const data = parsed.value.data;
@@ -285,7 +286,7 @@ pub const Provider = struct {
         defer resp.deinit();
         if (!resp.ok()) return inference.remoteGenerationStatusError(resp.status.code);
         const body = resp.body orelse return error.EmptyResponse;
-        var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
 
         const choices = parsed.value.choices;

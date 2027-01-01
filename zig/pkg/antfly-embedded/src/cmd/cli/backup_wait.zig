@@ -14,6 +14,7 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const cli = @import("io.zig");
 pub const antfly_client = @import("antfly-client");
 pub const platform_time = @import("antfly_platform").time;
 
@@ -41,7 +42,25 @@ pub const WaitBudget = struct {
         return self.timeout_ns - elapsed_ns;
     }
 
-    pub fn fetch(self: WaitBudget, client: *antfly_client.AntflyClient, job_id: []const u8) !RestoreResponse {
+    fn pause(self: WaitBudget, io: std.Io) !void {
+        const poll_ns = restore_poll_interval_ms * std.time.ns_per_ms;
+        const delay_ns = @min(poll_ns, try self.remainingNsAt(platform_time.monotonicNs()));
+        io.sleep(std.Io.Duration.fromNanoseconds(@intCast(delay_ns)), .awake) catch return error.RestoreWaitInterrupted;
+    }
+
+    /// The first detached GET can reach a lagging follower too. A valid
+    /// observation or a permanent error ends this consecutive retry window.
+    pub fn lookup(self: WaitBudget, client: *antfly_client.AntflyClient, io: std.Io, job_id: []const u8) !RestoreResponse {
+        var poll_state = RestorePollState{};
+        while (true) {
+            var response = try self.fetch(client, job_id);
+            if (poll_state.observe(response.status_code, response.data != null) != .retry) return response;
+            response.deinit();
+            try self.pause(io);
+        }
+    }
+
+    fn fetch(self: WaitBudget, client: *antfly_client.AntflyClient, job_id: []const u8) !RestoreResponse {
         const left_ns = try self.remainingNsAt(platform_time.monotonicNs());
         // httpx uses zero to disable its timeout. Round up, then enforce
         // the precise deadline again after receiving and decoding the body.
@@ -87,60 +106,56 @@ pub const RestorePollState = struct {
     }
 };
 
-pub fn waitForRestoreJob(
-    client: *antfly_client.AntflyClient,
-    io: std.Io,
-    job_id: []const u8,
-    timeout_ms: u64,
-) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
-    return pollRestore(client, io, job_id, null, WaitBudget.start(timeout_ms));
-}
-
-pub fn waitForAcceptedRestore(
+fn waitForAcceptedRestore(
     client: *antfly_client.AntflyClient,
     io: std.Io,
     initial: antfly_client.types.RestoreJob,
     budget: WaitBudget,
-) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
-    return pollRestore(client, io, initial.job_id, initial, budget);
-}
-
-fn pollRestore(
-    client: *antfly_client.AntflyClient,
-    io: std.Io,
-    job_id: []const u8,
-    initial: ?antfly_client.types.RestoreJob,
-    budget: WaitBudget,
-) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
-    var poll_state = RestorePollState{};
+) !RestoreResponse {
     while (true) {
-        var response = try budget.fetch(client, job_id);
-        const disposition = poll_state.observe(response.status_code, response.data != null);
-        if (response.data) |*data| {
-            std.debug.assert(disposition == .use_data);
-            // The client validates job_id even for detached waits. When the
-            // admission is available, also check each intermediate response.
-            errdefer response.deinit();
-            if (initial) |accepted| try antfly_client.AntflyClient.verifyRestoreProgress(accepted, data.value);
-            if (isTerminalRestorePhase(data.value.phase)) return response;
-        } else if (disposition == .invalid) {
-            return response;
-        } else {
-            // Followers can lag the replicated catalog, and load balancers or
-            // upstreams can fail transiently while the restore remains live.
-        }
+        var response = try budget.lookup(client, io, initial.job_id);
+        const job = if (response.data) |*data| data.value else return response;
+        antfly_client.AntflyClient.verifyRestoreProgress(initial, job) catch |err| {
+            response.deinit();
+            return err;
+        };
+        if (isTerminalRestorePhase(job.phase)) return response;
         response.deinit();
-        const poll_ns = restore_poll_interval_ms * std.time.ns_per_ms;
-        const delay_ns = @min(poll_ns, try budget.remainingNsAt(platform_time.monotonicNs()));
-        io.sleep(std.Io.Duration.fromNanoseconds(@intCast(delay_ns)), .awake) catch return error.RestoreWaitInterrupted;
+        try budget.pause(io);
     }
 }
 
-pub fn isTerminalRestorePhase(phase: []const u8) bool {
+pub fn writeRestoreResponse(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    client: *antfly_client.AntflyClient,
+    accepted: *RestoreResponse,
+    budget: ?WaitBudget,
+) !void {
+    cli.expectHttpSuccess(accepted.*);
+    const initial = if (accepted.data) |*data| data.value else return error.InvalidRestoreResponse;
+    if (budget == null or isTerminalRestorePhase(initial.phase)) {
+        try cli.writeJson(allocator, io, initial);
+        return restorePhaseResult(initial.phase);
+    }
+
+    var terminal = waitForAcceptedRestore(client, io, initial, budget.?) catch |err| {
+        try cli.writeJson(allocator, io, initial);
+        return err;
+    };
+    defer terminal.deinit();
+    if (terminal.data == null) try cli.writeJson(allocator, io, initial);
+    cli.expectHttpSuccess(terminal);
+    const job = if (terminal.data) |*data| data.value else return error.InvalidRestoreResponse;
+    try cli.writeJson(allocator, io, job);
+    return restorePhaseResult(job.phase);
+}
+
+fn isTerminalRestorePhase(phase: []const u8) bool {
     return std.mem.eql(u8, phase, "succeeded") or std.mem.eql(u8, phase, "failed") or std.mem.eql(u8, phase, "cancelled");
 }
 
-pub fn restorePhaseResult(phase: []const u8) !void {
+fn restorePhaseResult(phase: []const u8) !void {
     if (std.mem.eql(u8, phase, "failed")) return error.RestoreJobFailed;
     if (std.mem.eql(u8, phase, "cancelled")) return error.RestoreJobCancelled;
 }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const records = @import("../metadata/table_manager.zig");
 const reconciler = @import("../metadata/reconciler.zig");
 const RouteBudget = @import("table_router.zig").RouteBudget;
@@ -145,7 +146,7 @@ pub const Generation = struct {
         tables = self.tables.valueIterator();
         while (tables.next()) |table| {
             try budget.check();
-            std.mem.sort(records.RangeRecord, table.ranges, {}, struct {
+            stable_sort.sort(records.RangeRecord, table.ranges, {}, struct {
                 fn less(_: void, a: records.RangeRecord, b: records.RangeRecord) bool {
                     return std.mem.order(u8, a.start_key, b.start_key) == .lt;
                 }

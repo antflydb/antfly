@@ -15,6 +15,7 @@
 
 //! Owned-control-job handoff; acceptance is scheduling, never completion.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const completion = @import("transaction_completion.zig");
 pub const max_bytes = 8192;
 pub const Request = struct {
@@ -45,7 +46,7 @@ pub const Request = struct {
 };
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidTxnRecord;
-    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidTxnRecord;
+    var parsed = record_reader.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidTxnRecord;
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

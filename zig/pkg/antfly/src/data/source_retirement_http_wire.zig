@@ -15,6 +15,7 @@
 
 //! Intent-only submission and owned, exact read-only retirement recovery.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const control = local.storage_source_scope_retirement;
 pub const ordered = local.storage_source_scope_retirement_ordered;
@@ -102,7 +103,7 @@ pub fn encodeRequest(a: A, request: Request) ![]u8 {
 }
 pub fn decodeRequest(a: A, bytes: []const u8) !std.json.Parsed(Request) {
     if (bytes.len == 0 or bytes.len > max_request_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;
@@ -117,7 +118,7 @@ pub fn encodeReply(a: A, request: Request, reply: Reply) ![]u8 {
 pub fn decodeReply(a: A, request: Request, bytes: []const u8) !OwnedReply {
     try request.validate();
     if (bytes.len == 0 or bytes.len > max_reply_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     errdefer parsed.deinit();
     try parsed.value.validate(a, request);
     return parsed;

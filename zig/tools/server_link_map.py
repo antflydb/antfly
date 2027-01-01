@@ -18,6 +18,7 @@
 
 import hashlib
 import re
+import shutil
 
 
 def macho_functions(lines):
@@ -54,7 +55,7 @@ def elf_functions(lines):
             yield int(address, 16), int(size, 16), name[:-1]
 
 
-def save_map(binary, raw_map, output, functions):
+def save_map(binary, raw_map, output, functions, analysis=None):
     digest = hashlib.sha256()
     with open(binary, "rb") as image:
         for block in iter(lambda: image.read(1024 * 1024), b""):
@@ -66,6 +67,10 @@ def save_map(binary, raw_map, output, functions):
             count += 1
         # A partial write must never look like a complete map.
         print("# sha256", digest.hexdigest(), "functions", count, file=out)
+    if analysis:
+        with open(raw_map, "rb") as src, open(analysis, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+            dst.write(f"\n# binary-sha256 {digest.hexdigest()}\n".encode())
 
 
 def lookup(lines, pc):

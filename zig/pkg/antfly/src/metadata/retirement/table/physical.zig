@@ -17,6 +17,7 @@
 //! This reuses the FK generation owner protocol. No receipt is inferred from
 //! a source snapshot, a metadata reservation, or another owner's ACK.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const fk = @import("../../fk_generation_publication.zig");
 const manifests = @import("manifest.zig");
@@ -191,7 +192,7 @@ pub fn prepare(a: A, scratch: A, plan: fk.Plan) !Prepared {
         }
     }
     if (list.items.len > manifests.max_ranges) return error.InvalidGenerationPublication;
-    std.mem.sort(Owner, list.items, {}, struct {
+    stable_sort.sort(Owner, list.items, {}, struct {
         fn less(_: void, left: Owner, right: Owner) bool {
             return left.group < right.group;
         }
