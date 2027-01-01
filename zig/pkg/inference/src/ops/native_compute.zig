@@ -27469,7 +27469,10 @@ fn Q4Q5KRawFormat(comptime high_bit: bool) type {
             @setEvalBranchQuota(20_000);
             var sm: [n][2]ScaleMins = undefined;
             inline for (0..n) |p| sm[p] = .{ scaleMins(pbs[p][4..16]), scaleMins(pbs[p][20..32]) };
-            var sumi: [n][2]i32 = @splat(.{ 0, 0 });
+            // Scaled sub-block dots stay in lanes (column c in lanes 0-1,
+            // c+1 in 2-3) and reduce once per block: integer sums, so the
+            // same values as `fold`'s.
+            var scaled: [n]I32x4 = @splat(@splat(0));
             var summ: [n][2]i32 = @splat(.{ 0, 0 });
             inline for (0..8) |s| {
                 var dot: [n]I32x4 = @splat(@splat(0));
@@ -27484,12 +27487,13 @@ fn Q4Q5KRawFormat(comptime high_bit: bool) type {
                 }
                 const bs = bsum32(x, s);
                 inline for (0..n) |p| {
-                    sumi[p][0] += sm[p][0].sc[s] * (dot[p][0] + dot[p][1]);
-                    sumi[p][1] += sm[p][1].sc[s] * (dot[p][2] + dot[p][3]);
+                    scaled[p] += dot[p] * I32x4{ sm[p][0].sc[s], sm[p][0].sc[s], sm[p][1].sc[s], sm[p][1].sc[s] };
                     summ[p][0] += sm[p][0].m[s] * bs;
                     summ[p][1] += sm[p][1].m[s] * bs;
                 }
             }
+            var sumi: [n][2]i32 = undefined;
+            inline for (0..n) |p| sumi[p] = .{ scaled[p][0] + scaled[p][1], scaled[p][2] + scaled[p][3] };
             const dx = readF32Le(x[0..4]);
             inline for (0..n) |p| inline for (0..2) |c| {
                 const d = decodeFp16Le(pbs[p][16 * c], pbs[p][16 * c + 1]);
@@ -27629,7 +27633,7 @@ const Q6KRawFormat = struct {
     /// `fold` for both columns of `n` pair blocks at one activation block.
     inline fn foldRep(comptime n: usize, acc: *[n][2]f32, pbs: [n]*const [pair_bytes]u8, x: *const [292]u8) void {
         @setEvalBranchQuota(20_000);
-        var sumi: [n][2]i32 = @splat(.{ 0, 0 });
+        var scaled: [n]I32x4 = @splat(@splat(0));
         inline for (0..16) |j| {
             const xv: U8x16 = x[4 + j * 16 ..][0..16].*;
             const xl = kDupHalf(false, xv);
@@ -27637,10 +27641,13 @@ const Q6KRawFormat = struct {
             inline for (0..n) |p| {
                 var dot: I32x4 = kRawDot16(@splat(0), xl, repValues(pbs[p], j, false));
                 dot = kRawDot16(dot, xh, repValues(pbs[p], j, true));
-                sumi[p][0] += repScale(pbs[p], 0, j) * (dot[0] + dot[1]);
-                sumi[p][1] += repScale(pbs[p], 1, j) * (dot[2] + dot[3]);
+                const s0 = repScale(pbs[p], 0, j);
+                const s1 = repScale(pbs[p], 1, j);
+                scaled[p] += dot * I32x4{ s0, s0, s1, s1 };
             }
         }
+        var sumi: [n][2]i32 = undefined;
+        inline for (0..n) |p| sumi[p] = .{ scaled[p][0] + scaled[p][1], scaled[p][2] + scaled[p][3] };
         const dx = readF32Le(x[0..4]);
         inline for (0..n) |p| inline for (0..2) |c| {
             acc[p][c] = @mulAdd(f32, dx * decodeFp16Le(pbs[p][416 + 2 * c], pbs[p][417 + 2 * c]), @floatFromInt(sumi[p][c]), acc[p][c]);
