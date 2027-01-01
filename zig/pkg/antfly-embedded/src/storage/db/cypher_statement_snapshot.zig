@@ -253,7 +253,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             var request = parsed.req;
             if (request.dense != null or request.dense_queries.len != 0 or request.query == .dense_knn) return null;
             request.privacy_policy_version = self.input.privacy_policy_version;
-            const stats = self.db.cypherSearchStats(a, request, authorization.proof, authorization.database) catch |err| {
+            const stats = self.db.cypherSearchStats(a, request, authorization.proof, authorization.database, input.without) catch |err| {
                 // The database types behind this callback have different error sets.
                 const name = @errorName(err);
                 if (std.mem.eql(u8, name, "UnsupportedQueryRequest") or std.mem.eql(u8, name, "CypherSnapshotRequired")) return null;

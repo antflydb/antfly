@@ -179,8 +179,8 @@ fn cypherPinnedTermKeys(self: *DB, alloc: Allocator, cut: *DB.CypherPinnedSnapsh
 fn getCypherDocuments(self: *DB, alloc: Allocator, keys: []const []const u8, opts: types.ScanOptions, now: u64) engine.Outcome([]?types.LookupResult) {
     return .{ .value = self.getCypherDocuments(alloc, keys, opts, now) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
-fn cypherSearchStats(self: *DB, alloc: Allocator, req: types.SearchRequest, proof: []const u8, database: []const u8) engine.Outcome([]const @import("../search/distributed_stats.zig").TextFieldStats) {
-    return .{ .value = self.cypherSearchStats(alloc, req, proof, database) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn cypherSearchStats(self: *DB, alloc: Allocator, req: types.SearchRequest, proof: []const u8, database: []const u8, without: []const []const u8) engine.Outcome([]const @import("../search/distributed_stats.zig").TextFieldStats) {
+    return .{ .value = self.cypherSearchStats(alloc, req, proof, database, without) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn cypherDocumentsPresent(self: *DB, alloc: Allocator, keys: []const []const u8, opts: types.ScanOptions, now: u64) engine.Outcome([]bool) {
     return .{ .value = self.cypherDocumentsPresent(alloc, keys, opts, now) catch |err| return .{ .failure = .init(@errorName(err)) } };

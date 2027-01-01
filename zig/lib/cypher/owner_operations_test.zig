@@ -141,7 +141,10 @@ test "owner COUNT preserves predicates NULL parameters and budgets without row R
         try std.testing.expectEqual(@as(usize, 33), result.stats.scanned_anchors);
         try std.testing.expectEqual(@as(usize, 0), fixture.rpc_scans);
         try std.testing.expectEqual(@as(usize, 1), fixture.counts);
-        try std.testing.expectError(error.CypherStateBudgetExceeded, root.runtime.execute(a, client.backend(), definition, &compiled, parameters, .{ .intermediate_states = 10 }));
+        // Evaluating the predicate over the rows the owner examined is paid
+        // for by examining them; it is not intermediate state.
+        var frugal = try root.runtime.execute(a, client.backend(), definition, &compiled, parameters, .{ .intermediate_states = 10 });
+        frugal.deinit();
         try std.testing.expectError(error.CypherAnchorBudgetExceeded, root.runtime.execute(a, client.backend(), definition, &compiled, parameters, .{ .scanned_anchors = 2 }));
         try std.testing.expect(fixture.work == null);
     }

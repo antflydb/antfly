@@ -133,10 +133,14 @@ const Fixture = struct {
         for (self.nodes) |node| count += @intFromBool(std.mem.eql(u8, node.identity.table, table));
         return count;
     }
-    fn searchStats(ptr: *anyopaque, a: A, table: []const u8, _: b.SearchInput) !?[]const u8 {
+    fn searchStats(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !?[]const u8 {
         const self = cast(ptr);
         if (!self.reports) return null;
-        return try std.fmt.allocPrint(a, "[{{\"field\":\"name\",\"global_doc_count\":{d},\"global_total_field_len\":{d},\"term_doc_freqs\":[{{\"term\":\"x\",\"doc_freq\":1}}]}}]", .{ self.population(table), self.population(table) });
+        var count = self.population(table);
+        for (input.without) |key| for (self.nodes) |node| {
+            if (std.mem.eql(u8, node.identity.table, table) and std.mem.eql(u8, node.identity.key, key)) count -= 1;
+        };
+        return try std.fmt.allocPrint(a, "[{{\"field\":\"name\",\"global_doc_count\":{d},\"global_total_field_len\":{d},\"term_doc_freqs\":[{{\"term\":\"x\",\"doc_freq\":1}}]}}]", .{ count, count });
     }
     /// Every document of the table, scored with the document count the
     /// owner ranks with: the shared one when given, else its own.
@@ -147,8 +151,10 @@ const Fixture = struct {
             const fields = try std.json.parseFromSliceLeaky([]const root.text_stats.Field, a, input.statistics, .{});
             count = @floatFromInt(fields[0].global_doc_count);
         }
+        // A vector index scores each document by itself: here, by its key.
+        const semantic = b.searchMode(input.parameters) == .semantic;
         var seeds: std.ArrayList(b.Seed) = .empty;
-        for (self.nodes) |*node| if (std.mem.eql(u8, node.identity.table, table)) try seeds.append(a, .{ .node = node, .score = count });
+        for (self.nodes) |*node| if (std.mem.eql(u8, node.identity.table, table)) try seeds.append(a, .{ .node = node, .score = if (semantic) @floatFromInt(node.identity.key[0]) else count });
         return .{ .seeds = seeds.items, .examined = seeds.items.len };
     }
     fn rowFiltered(ptr: *anyopaque, _: A, table: []const u8) !bool {
@@ -619,8 +625,12 @@ test "a count with a scalar predicate needs no interpreter work per row" {
         .{ .text = "MATCH (n:Node {name:'a'}) WHERE 5 < n.line AND n.line <= 7 RETURN count(n)", .expected = true, .native = true },
         .{ .text = "MATCH (n:Node) WHERE n.name<>'a' RETURN count(n)", .expected = false, .native = true },
         .{ .text = "MATCH (n:Node) WHERE n.missing=1 RETURN count(n)", .expected = false, .native = true },
-        // Mixed numeric types, string order and other operators stay interpreted.
-        .{ .text = "MATCH (n:Node) WHERE n.ratio<1 RETURN count(n)", .expected = true, .native = false },
+        // Numbers order across integers and floats.
+        .{ .text = "MATCH (n:Node) WHERE n.ratio<1 RETURN count(n)", .expected = true, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.line > 6.5 AND n.line <= 7.0 AND 0.25 < n.ratio RETURN count(n)", .expected = true, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.line >= 7.5 RETURN count(n)", .expected = false, .native = true },
+        // Their equality, string order and other operators stay interpreted.
+        .{ .text = "MATCH (n:Node) WHERE n.line = 7.0 RETURN count(n)", .expected = true, .native = false },
         .{ .text = "MATCH (n:Node) WHERE n.name > 'Z' RETURN count(n)", .expected = true, .native = false },
         .{ .text = "MATCH (n:Node) WHERE n.name='a' OR n.line=1 RETURN count(n)", .expected = true, .native = true },
         .{ .text = "MATCH (n:Node) WHERE n.name STARTS WITH 'a' AND NOT n.name ENDS WITH 'b' RETURN count(n)", .expected = true, .native = true },
@@ -629,8 +639,8 @@ test "a count with a scalar predicate needs no interpreter work per row" {
         .{ .text = "MATCH (n:Node) WHERE NOT n.missing = 1 RETURN count(n)", .expected = false, .native = true },
         .{ .text = "MATCH (n:Node) WHERE n.missing IS NULL AND (n.line < 0 OR n.line = 7) RETURN count(n)", .expected = true, .native = true },
         // A false side decides AND even when the other side is interpreted.
-        .{ .text = "MATCH (n:Node) WHERE n.line = 8 AND n.ratio < 1 RETURN count(n)", .expected = false, .native = true },
-        .{ .text = "MATCH (n:Node) WHERE n.line = 7 AND n.ratio < 1 RETURN count(n)", .expected = true, .native = false },
+        .{ .text = "MATCH (n:Node) WHERE n.line = 8 AND n.ratio = 0.5 RETURN count(n)", .expected = false, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.line = 7 AND n.name < 'b' RETURN count(n)", .expected = true, .native = false },
         .{ .text = "MATCH (n:Node) WHERE toUpper(n.name) = 'A' RETURN count(n)", .expected = true, .native = false },
     }) |case| {
         var diagnostic: root.compiler.Diagnostic = .{};
@@ -641,9 +651,11 @@ test "a count with a scalar predicate needs no interpreter work per row" {
         const input: b.CountInput = .{ .node = match.paths[0].nodes[0], .predicate = match.predicate, .source = compiled.query.source };
         const evaluator = try root.runtime.OwnerCountEvaluator.create(a, std.testing.allocator, fixture.backend(), graph, input, meter.work());
         defer evaluator.deinit();
-        const before = meter.units;
         for (0..10) |_| try std.testing.expectEqual(case.expected, try evaluator.matches(a, &fixture.nodes[0]));
-        try std.testing.expectEqual(case.native, meter.units == before);
+        // Interpreted rows spend the credit their scan paid for; neither
+        // kind is charged to the statement as intermediate state.
+        try std.testing.expectEqual(case.native, evaluator.engine.credit_used == 0);
+        try std.testing.expectEqual(@as(usize, 0), meter.units);
     }
 }
 
@@ -668,9 +680,78 @@ test "search ranks every layer with the statistics of all of them" {
         for (page.seeds) |seed| {
             try std.testing.expectEqualStrings("base", seed.node.identity.table);
             const own: f64 = if (std.mem.eql(u8, seed.node.identity.key, "b") or std.mem.eql(u8, seed.node.identity.key, "c")) 3 else 2;
-            try std.testing.expectEqual(if (reports) @as(f64, 5) else own, seed.score);
+            // The shared count leaves out the replaced version of `a`.
+            try std.testing.expectEqual(if (reports) @as(f64, 4) else own, seed.score);
         }
         const report = try backend.vtable.search_stats.?(backend.ptr, a, "base", .{ .parameters = .{ .map = &.{} } });
         try std.testing.expectEqual(reports, report != null);
     }
+}
+
+test "rows read pay for their own evaluation and nothing else" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const graph = try root.catalog.parseDefinition(a, "code", 1, 1, "{\"labels\":[{\"name\":\"Node\",\"table\":\"base\"}]}");
+    var nodes: std.ArrayList(v.Node) = .empty;
+    for (0..200) |index| try nodes.append(a, try doc(a, "base", try std.fmt.allocPrint(a, "k{d:0>3}", .{index}), if (index % 2 == 0) "even" else "odd"));
+    var fixture: Fixture = .{ .graph = graph, .nodes = nodes.items, .edges = &.{} };
+    const Case = struct { text: []const u8, fits: bool };
+    for ([_]Case{
+        // Linear in the rows read: a predicate, a projection, a grouped count.
+        .{ .text = "MATCH (n:Node) WHERE toUpper(n.name) = 'EVEN' RETURN count(n)", .fits = true },
+        .{ .text = "MATCH (n:Node) WHERE n.name IN ['even','none'] RETURN n.name, count(n)", .fits = true },
+        // Not paid for by any row: generated rows, and rows multiplied past
+        // their allowance.
+        .{ .text = "UNWIND range(1, 2000) AS x RETURN x", .fits = false },
+        .{ .text = "MATCH (n:Node) UNWIND range(1, 100) AS x RETURN n.name, x", .fits = false },
+    }) |case| {
+        var diagnostic: root.compiler.Diagnostic = .{};
+        var compiled = try root.compiler.compile(a, case.text, .{}, &diagnostic);
+        defer compiled.deinit();
+        if (root.runtime.execute(a, fixture.backend(), graph, &compiled, &.{}, .{ .intermediate_states = 100 })) |result| {
+            var owned = result;
+            defer owned.deinit();
+            try std.testing.expect(case.fits);
+            try std.testing.expect(owned.stats.intermediate_states <= 100);
+        } else |err| {
+            try std.testing.expectEqual(error.CypherStateBudgetExceeded, err);
+            try std.testing.expect(!case.fits);
+        }
+    }
+}
+
+test "a fused search ranks each list over the layers before fusing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{
+        .graph = try root.catalog.parseDefinition(a, "code", 1, 1, definition),
+        .nodes = &.{ try doc(a, "base", "a", "a"), try doc(a, "base", "b", "b"), try doc(a, "base", "c", "c"), try doc(a, "branch", "a", "a2"), try doc(a, "branch", "e", "e") },
+        .edges = &.{},
+        .searchable = true,
+    };
+    var merged: root.layers.Layers = .{ .base = fixture.backend(), .graph = fixture.graph };
+    const backend = merged.backend();
+    const hybrid: v.Value = .{ .map = &.{ .{ .name = "mode", .value = .{ .string = "hybrid" } }, .{ .name = "indexes", .value = .{ .list = &.{.{ .string = "vectors" }} } }, .{ .name = "limit", .value = .{ .integer = 3 } } } };
+    const page = try backend.vtable.search.?(backend.ptr, a, "base", .{ .parameters = hybrid });
+    // Each list holds the best three visible documents: text ties rank
+    // a, b, c by key, and the vector list ranks e, c, b.
+    try std.testing.expect(!page.approximate);
+    try std.testing.expectEqual(@as(usize, 3), page.seeds.len);
+    const both = 1.0 / 62.0 + 1.0 / 63.0;
+    for (page.seeds, [_][]const u8{ "b", "c", "a" }, [_]f64{ both, both, 1.0 / 61.0 }) |seed, key, score| {
+        try std.testing.expectEqualStrings(key, seed.node.identity.key);
+        try std.testing.expectApproxEqAbs(score, seed.score, 1e-12);
+    }
+    // One vector index is one list: similarities merge as they are.
+    const semantic: v.Value = .{ .map = &.{ .{ .name = "mode", .value = .{ .string = "semantic" } }, .{ .name = "indexes", .value = .{ .list = &.{.{ .string = "vectors" }} } }, .{ .name = "limit", .value = .{ .integer = 2 } } } };
+    const nearest = try backend.vtable.search.?(backend.ptr, a, "base", .{ .parameters = semantic });
+    try std.testing.expect(!nearest.approximate);
+    try std.testing.expectEqual(@as(usize, 2), nearest.seeds.len);
+    try std.testing.expectEqualStrings("e", nearest.seeds[0].node.identity.key);
+    try std.testing.expectEqualStrings("c", nearest.seeds[1].node.identity.key);
+    // A custom fusion is not reproduced here; the result says so.
+    const custom: v.Value = .{ .map = &.{ .{ .name = "mode", .value = .{ .string = "hybrid" } }, .{ .name = "indexes", .value = .{ .list = &.{.{ .string = "vectors" }} } }, .{ .name = "merge_config", .value = .{ .map = &.{} } } } };
+    try std.testing.expect((try backend.vtable.search.?(backend.ptr, a, "base", .{ .parameters = custom })).approximate);
 }

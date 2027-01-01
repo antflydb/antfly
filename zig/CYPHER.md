@@ -62,18 +62,44 @@ pages each layer in turn and drops a lower version by presence of the key
 above it, never by the pushed filter, because the replacing version may no
 longer match. Outgoing edges are read from the layer that holds the source;
 incoming edges are read from every layer and dropped when a higher layer holds
-their source. `antfly.search` queries each layer, drops replaced and
-tombstoned hits and orders the rest by score. Before that it asks every layer
-for its text statistics (`search_stats`: document count, total field length
-and the document frequency of each query term), sums them (`text_stats.zig`)
-and sends the sums with each layer's search (`SearchInput.statistics`). The
-owner puts them in the prepared request's `_distributed_text_stats` field, the
-one shards of a table already share statistics through, so every layer ranks
-with the same weights.
-The sums count the versions an overlay replaces or hides, so they differ from
-one table of the visible documents by at most the overlay's size. When a layer
-cannot report statistics (vector and hybrid modes, or a filtered request the
-collector declines) each layer ranks alone and the page is marked approximate.
+their source.
+
+`antfly.search` over a layered label ranks as one table of the visible
+documents would (`layers.zig`, `search`):
+
+- A ranked list is every layer's hits without those a higher layer replaces or
+  hides, ordered by score and cut to `limit`. A layer that loses hits this way
+  is asked again with a larger limit, up to 1024, so the list holds the best
+  `limit` visible documents.
+- Text scores depend on corpus statistics, so the merge first asks every layer
+  for them (`search_stats`: document count, total field length, and each query
+  term's document frequency), sums them (`text_stats.zig`) and sends the sums
+  with each layer's search (`SearchInput.statistics`). The owner puts them in
+  the prepared request's `_distributed_text_stats` field. Each layer's report
+  leaves out the documents a higher layer holds and its own deleted ones
+  (`SearchInput.without`; the owner loads those documents and subtracts their
+  tokens and terms), so the sums describe the visible documents. The overlays
+  are read whole for this: past 2048 overlay documents the sums are left
+  uncorrected and the page is marked approximate. The subtraction analyzes
+  fields as the engine's filtered statistics do, with the default analyzer.
+- One vector index scores each document by itself, so its lists merge as they
+  are.
+- A fused search (hybrid, or several vector indexes) ranks by position, and a
+  position inside one layer means nothing across layers. The merge takes it
+  apart into its lists (`mode:'text'`, and `mode:'semantic'` with one index
+  each), merges each over the layers and fuses them by reciprocal rank with
+  the engine's default constant 60. A search with its own `merge_config`,
+  `pruner` or `reranker`, or without an explicit `indexes` list, is not taken
+  apart: each layer fuses alone and the page is marked approximate.
+
+The read set does the first two steps for the shards of one table
+(`distributed.zig`, `search`): several owners rank text with their summed
+statistics, and the result is marked approximate only when their scores are
+not on one scale (`backend.searchComparable`). A hybrid search over a sharded
+table that is not layered is still fused per shard and marked approximate.
+Statistics do not apply row policies, as for any search of a protected table:
+a policy-aware document count and field length would evaluate the policy over
+every document of the table for each search.
 Estimates and population bounds are sums over the layers.
 
 A scan in index order merges the layers' ordered scans: each layer is probed
@@ -122,24 +148,17 @@ the fence. Key lookups and unfiltered scans keep the primary-only admission.
 
 What overlay graphs do not do:
 
-- Exact statistics after replacement. Shared search statistics and estimates
-  count replaced and hidden versions (see above).
 - Writes below the top overlay. Folding an overlay into its base is a table
   copy done by the caller, not a statement.
-- Vector and hybrid ranking across layers with one scale. Each layer ranks
-  alone and the result is marked approximate.
+- Corrected statistics for overlays past 2048 documents, and fusion other than
+  the default (see above). Both are marked approximate.
 
 An owner count (`RETURN count(...)` over one node pattern) decides a condition
 made only of comparisons between stored properties and constants without the
 interpreter: `=` and `<>` on strings, booleans and integers, `<`, `<=`, `>`,
-`>=` on integers, `STARTS WITH`, `ENDS WITH` and `CONTAINS` on strings,
+`>=` on integers and floats in any combination, `STARTS WITH`, `ENDS WITH` and `CONTAINS` on strings,
 `IS NULL` and `IS NOT NULL`, combined with `AND`, `OR` and `NOT` under
-three-valued logic, up to 16 nodes. The scan already pays one unit for each
-row it examines; the interpreter's per-row work is what used to exhaust
-`intermediate_states` at about eleven thousand rows. Conditions with function
-calls, lists, arithmetic or chained comparisons, and rows whose stored value
-has another type than the constant (a float against an integer), are still
-interpreted and charged, so those counts keep the old ceiling.
+three-valued logic, up to 16 nodes. Other conditions are interpreted.
 
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees
@@ -315,7 +334,20 @@ immutable owner-ranking provider. Embedded graph execution reports
 remain available separately.
 
 Cypher uses the operator's graph memory, anchor, edge, and intermediate-state
-ceilings, including statement-overlay capture work. Responses are bounded at
+ceilings, including statement-overlay capture work. Reading a row or an edge
+pays for `runtime.row_work` (32) units of evaluation: a bounded expression
+evaluated over each row read is linear in the rows read, which the anchor and
+edge ceilings already bound, so it is not charged as intermediate state, in
+the statement or in an owner's count fold. Only work beyond that allowance is
+charged and reported as `intermediate_states`. An owner's count fold charges
+nothing for the rows it examines, and a regular expression match is charged
+only for steps beyond eight for each pattern byte and text byte, so
+backtracking is still bounded. The state ceiling therefore
+bounds what grows faster than the input, such as generated rows and path
+multiplicity. Before this rule a predicate, projection or
+grouped aggregate over more than about eleven thousand rows exhausted the
+default ceiling of 100,000 states although the statement could read a million
+rows. Responses are bounded at
 32 MiB of escaped JSON. Execution counts the output before a durable write
 decision, so an oversized RETURN rolls back instead of committing an undeliverable
 result. Final read delivery rechecks graph/table authority after encoding.
@@ -2352,7 +2384,8 @@ a packet certifies
 argument evaluation for rejected and LIMIT 0 groups as well as selected groups.
 A failed argument probe disables reuse and resumes ordinary row/error order; it
 never hides an error behind eviction. Every COUNT-window transition is charged
-and may contribute at most `floor(maxInt(i64) / intermediate_states_limit)`
+and may contribute at most `floor(maxInt(i64) / work_ceiling)`, where the work
+ceiling is the state limit plus the row allowance of the anchor and edge limits,
 non-NULL values. UNWIND compression checks the product of incoming multiplicity
 and domain size without narrowing or overflowing; replay packets validate each
 COUNT state against the same bound. A larger or failed domain retries an unpublished read-only
@@ -2369,7 +2402,7 @@ Unpublished read-only folds with no downstream observer also admit key-ranked
 MIN/MAX, SUM and AVG windows. Every selected or rejected argument is evaluated.
 MIN/MAX certify primitive successful values; numeric reducers certify numeric
 types and finite bounds. Integer SUM bounds each weighted contribution by
-`floor(maxInt(i64) / intermediate_states_limit)` so forgotten groups cannot hide
+`floor(maxInt(i64) / work_ceiling)` so forgotten groups cannot hide
 prefix overflow. Floating SUM reserves finite headroom across all charged
 transitions, and AVG bounds its intermediate mean updates. DISTINCT memberships
 belong only to retained group arenas. Failed certificates retry ordinary deferred

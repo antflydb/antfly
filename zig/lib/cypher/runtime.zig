@@ -28,6 +28,16 @@ const path_summaries = @import("path_summaries.zig");
 const reduction_plan = @import("reduction.zig");
 pub const Row = []const v.Entry;
 pub const max_response_bytes: usize = 32 << 20;
+/// Work units that reading one row or edge pays for. Evaluating a bounded
+/// expression over each row read is linear in the rows read, which
+/// `scanned_anchors` and `explored_edges` already bound; `intermediate_states`
+/// is left to bound what grows faster than the input: products of patterns,
+/// path multiplicity, sorts and collected values. A row's evaluation beyond
+/// this allowance is charged as intermediate state.
+pub const row_work: usize = 32;
+/// Matcher steps allowed for each pattern byte and text byte before a regular
+/// expression match is charged as work.
+const regex_step_work: usize = 8;
 pub const Limits = struct { memory_bytes: usize = 64 << 20, scanned_anchors: usize = 1_000_000, explored_edges: usize = 1_000_000, intermediate_states: usize = 1_000_000, path_depth: usize = 1024, recursion_depth: usize = 64 };
 /// A presence consumer is insensitive to duplicates of an identical source row.
 /// It receives unit contributions, including when exact path counts overflow.
@@ -1972,6 +1982,7 @@ pub const OwnerCountEvaluator = struct {
             .literal => |literal| switch (literal) {
                 .boolean => |flag| .{ .boolean = flag },
                 .integer => |number| .{ .integer = number },
+                .number => |number| .{ .number = number },
                 .string => |text| .{ .string = text },
                 else => return null,
             },
@@ -1980,6 +1991,7 @@ pub const OwnerCountEvaluator = struct {
         };
         return switch (value) {
             .boolean, .integer => value,
+            .number => |number| if (std.math.isFinite(number)) value else null,
             .string => |text| if (text.len <= 256) value else null,
             else => null,
         };
@@ -2093,10 +2105,14 @@ pub const OwnerCountEvaluator = struct {
                     .contains => return if (actual == .string) truth(std.mem.indexOf(u8, actual.string, item.constant.string) != null) else .unknown,
                     else => {},
                 }
-                // Only values of the constant's own type are decided here;
-                // mixed numeric types and ordered strings are interpreted.
+                // Numbers are ordered across integers and floats as the
+                // interpreter orders them. Equality is decided only between
+                // values of the constant's own type; ordered strings and
+                // equality of an integer with a float are interpreted.
+                const ordering = item.op != .eq and item.op != .neq;
                 const order: std.math.Order = switch (item.constant) {
-                    .integer => |right| if (actual == .integer) std.math.order(actual.integer, right) else return .unknown,
+                    .integer => |right| if (actual == .integer) std.math.order(actual.integer, right) else if (ordering and actual == .number and std.math.isFinite(actual.number)) v.Value.compare(actual, item.constant) orelse return .unknown else return .unknown,
+                    .number => if (ordering and (actual == .integer or (actual == .number and std.math.isFinite(actual.number)))) v.Value.compare(actual, item.constant) orelse return .unknown else return .unknown,
                     .string => |right| if (actual == .string and (item.op == .eq or item.op == .neq)) (if (std.mem.eql(u8, actual.string, right)) .eq else .lt) else return .unknown,
                     .boolean => |right| if (actual == .boolean and (item.op == .eq or item.op == .neq)) (if (actual.boolean == right) .eq else .lt) else return .unknown,
                     else => return .unknown,
@@ -2135,6 +2151,8 @@ pub const OwnerCountEvaluator = struct {
     }
     pub fn matches(self: *OwnerCountEvaluator, a: A, node: *const v.Node) !bool {
         if (self.input.node.properties.len == 0 and self.input.predicate == null) return true;
+        // The fold's scan examined this row.
+        self.engine.credited_rows += 1;
         // Only TRUE admits a row.
         if (self.tests) |tests| switch (decide(tests, node)) {
             .true => return true,
@@ -2257,6 +2275,9 @@ const Engine = struct {
     interior: ?*const Interior = null,
     cache_reads: bool = false,
     parent_work: ?backend_mod.Work = null,
+    /// Rows an owner fold examined for this engine; see `row_work`.
+    credited_rows: usize = 0,
+    credit_used: usize = 0,
     read_only: bool = false,
     join: ?*const Join = null,
     lookups: []Lookup = &.{},
@@ -2297,16 +2318,37 @@ const Engine = struct {
         try self.values.output(value);
         try self.values.traversal(value);
     }
+    /// The most work units a statement can account, and so the most
+    /// contributions any fold can receive.
+    fn workCeiling(self: *const Engine) usize {
+        return self.limits.intermediate_states +| ((self.limits.scanned_anchors +| self.limits.explored_edges) *| row_work);
+    }
+    /// Work not yet spent that the rows and edges read so far have paid for.
+    fn rowCredit(self: *const Engine) usize {
+        return ((self.stats.scanned_anchors +| self.stats.explored_edges +| self.credited_rows) *| row_work) -| self.credit_used;
+    }
     fn remainingWork(ptr: *anyopaque) usize {
         const self: *Engine = @ptrCast(@alignCast(ptr));
-        return self.limits.intermediate_states -| self.stats.intermediate_states;
+        return (self.limits.intermediate_states -| self.stats.intermediate_states) +| self.rowCredit();
     }
+    /// Row credit is spent first; only the rest counts as intermediate
+    /// state, here and in every enclosing budget.
     fn chargeWork(ptr: *anyopaque, amount: usize) !void {
         const self: *Engine = @ptrCast(@alignCast(ptr));
         try self.checkpoint();
-        if (amount > self.limits.intermediate_states -| self.stats.intermediate_states) return error.CypherStateBudgetExceeded;
-        if (self.parent_work) |work| try work.charge(work.ptr, amount);
-        self.stats.intermediate_states += amount;
+        const covered = @min(amount, self.rowCredit());
+        const rest = amount - covered;
+        if (rest > self.limits.intermediate_states -| self.stats.intermediate_states) return error.CypherStateBudgetExceeded;
+        self.credit_used += covered;
+        if (rest == 0) return;
+        if (self.parent_work) |work| try work.charge(work.ptr, rest);
+        self.stats.intermediate_states += rest;
+    }
+    /// Accounts work a callee already bounded by `remainingWork`.
+    fn absorbWork(self: *Engine, amount: usize) void {
+        const covered = @min(amount, self.rowCredit());
+        self.credit_used += covered;
+        self.stats.intermediate_states += amount - covered;
     }
     const AggregateOverrides = struct {
         index: *const std.AutoHashMapUnmanaged(*const ast.Expr, usize),
@@ -2324,10 +2366,7 @@ const Engine = struct {
         try self.checkpoint();
     }
     fn state(self: *Engine) !void {
-        try self.checkpoint();
-        if (self.parent_work) |work| try work.charge(work.ptr, 1);
-        self.stats.intermediate_states += 1;
-        if (self.stats.intermediate_states > self.limits.intermediate_states) return error.CypherStateBudgetExceeded;
+        return chargeWork(self, 1);
     }
     fn bind(self: *Engine, row: Row, name: ?[]const u8, value: v.Value) !?Row {
         const alias = name orelse return row;
@@ -3627,7 +3666,7 @@ const Engine = struct {
             const count_bound = if (ordered_source) engine.node_order.?.group_count_bound else std.math.maxInt(i64);
             var complete_output = projection.predicate != null;
             var outputs_total = true;
-            if (!scalar or @as(u64, engine.limits.intermediate_states) > std.math.maxInt(i64) or (projection.predicate != null and !ordered_source) or projection.order.len == 0 or (!engine.boundedGroupWindow(projection) and !ordered_unbounded)) return null;
+            if (!scalar or @as(u64, engine.workCeiling()) > std.math.maxInt(i64) or (projection.predicate != null and !ordered_source) or projection.order.len == 0 or (!engine.boundedGroupWindow(projection) and !ordered_unbounded)) return null;
             if (ordered_unbounded) if (projection.skip) |expression| {
                 const skip = engine.constant(expression, &.{}) orelse return null;
                 if (skip != .integer or skip.integer < 0 or std.math.cast(usize, skip.integer) == null) return null;
@@ -3713,10 +3752,10 @@ const Engine = struct {
             const copies = weight.exact() orelse return error.CypherGroupWindowDeclined;
             if (value == .integer) {
                 if (copies != 0 and @abs(@as(i128, value.integer)) > contributionLimit(engine) / copies) return error.CypherGroupWindowDeclined;
-            } else if (@as(f128, @abs(number)) * @as(f128, @floatFromInt(copies)) > @as(f128, std.math.floatMax(f64)) / (4 * @as(f128, @floatFromInt(@max(1, engine.limits.intermediate_states))))) return error.CypherGroupWindowDeclined;
+            } else if (@as(f128, @abs(number)) * @as(f128, @floatFromInt(copies)) > @as(f128, std.math.floatMax(f64)) / (4 * @as(f128, @floatFromInt(@max(1, engine.workCeiling()))))) return error.CypherGroupWindowDeclined;
         }
         fn contributionLimit(engine: *Engine) u64 {
-            return @as(u64, std.math.maxInt(i64)) / @max(1, engine.limits.intermediate_states);
+            return @as(u64, std.math.maxInt(i64)) / @max(1, engine.workCeiling());
         }
         fn permitsWeight(engine: *Engine, weight: Count) bool {
             return (weight.exact() orelse return false) <= contributionLimit(engine);
@@ -5502,7 +5541,7 @@ const Engine = struct {
                 if (integer == 0 and number == 0) continue;
                 const copies = count_value.exact() orelse return error.CypherGroupWindowDeclined;
                 if (copies != 0 and integer > GroupWindow.contributionLimit(engine) / copies) return error.CypherGroupWindowDeclined;
-                if (number * @as(f128, @floatFromInt(copies)) > @as(f128, std.math.floatMax(f64)) / (4 * @as(f128, @floatFromInt(@max(1, engine.limits.intermediate_states))))) return error.CypherGroupWindowDeclined;
+                if (number * @as(f128, @floatFromInt(copies)) > @as(f128, std.math.floatMax(f64)) / (4 * @as(f128, @floatFromInt(@max(1, engine.workCeiling()))))) return error.CypherGroupWindowDeclined;
             }
         }
         fn ranges(self: *@This(), engine: *Engine, calls: []const *const ast.Expr, observers: []const ?RangeObserver) !void {
@@ -17524,9 +17563,13 @@ const Engine = struct {
         }
         if (op == .regex) {
             if (left != .string or right != .string) return .null;
-            const remaining = self.limits.intermediate_states -| self.stats.intermediate_states;
+            // Matching that stays linear in the pattern and the text is paid
+            // for by whatever produced those strings; only the excess, such
+            // as backtracking, is charged.
+            const linear = (left.string.len +| 1) *| (right.string.len +| 1) *| regex_step_work;
+            const remaining = remainingWork(self) +| linear;
             var work: @import("regex.zig").Work = .{ .remaining = remaining, .limit_error = error.CypherStateBudgetExceeded, .ptr = self, .checkpoint = regexCheckpoint, .checkpoint_interval = 128 };
-            defer self.stats.intermediate_states += remaining - work.remaining;
+            defer self.absorbWork((remaining - work.remaining) -| linear);
             return .{ .boolean = try self.regex.matches(left.string, right.string, &work) };
         }
         if (op == .add and (left == .string or right == .string) and left != .list and right != .list) {

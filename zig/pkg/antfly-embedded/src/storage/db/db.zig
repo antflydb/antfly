@@ -62880,14 +62880,30 @@ pub const DB = struct {
     }
     /// The text statistics `searchCypherCut` would rank this request with,
     /// for a coordinator to sum over the owners and layers of a label.
-    pub fn cypherSearchStats(self: *DB, alloc: Allocator, req: types.SearchRequest, proof: []const u8, database: []const u8) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
-        if (comptime storage_engine.enabled) return storage_engine.call("cypherSearchStats", .{ self, alloc, req, proof, database });
+    ///
+    /// `without` names documents the caller ranks elsewhere or not at all,
+    /// such as versions an overlay table replaces: the statistics leave out
+    /// those this owner stores.
+    pub fn cypherSearchStats(self: *DB, alloc: Allocator, req: types.SearchRequest, proof: []const u8, database: []const u8, without: []const []const u8) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
+        if (comptime storage_engine.enabled) return storage_engine.call("cypherSearchStats", .{ self, alloc, req, proof, database, without });
         if (!self.hasRetainedQueryCut()) return error.CypherSnapshotRequired;
         var lease = try self.acquireCypherReadAuthority(alloc, proof, database);
         defer lease.release();
         try self.enforcePortableRuntimeGate();
         const scoped = try self.searchRequestAtCurrentIdentityGeneration(req);
-        return db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback });
+        const values = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback });
+        errdefer @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, values);
+        if (without.len != 0 and values.len != 0) {
+            try self.lockApplySharedForPortableRuntime();
+            defer self.core.unlockApplyShared();
+            const stored = try loadStoredSearchDocumentsMany(self, alloc, without, null);
+            defer {
+                for (stored) |maybe| if (maybe) |bytes| alloc.free(bytes);
+                alloc.free(stored);
+            }
+            try db_query_search.subtractStoredFromTextStats(alloc, @constCast(values), stored);
+        }
+        return values;
     }
 
     pub fn searchWithExecutionContext(

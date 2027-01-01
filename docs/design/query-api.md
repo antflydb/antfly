@@ -478,8 +478,9 @@ document whose `tombstone` property is true hides the key. Statements name only 
 overlaid label. Cypher, SQL `GRAPH_TABLE` and embedded Lite all read the merged view;
 writes go to the top overlay (a delete of a document held below leaves a tombstone, a
 change copies the document up with its relationships), `ORDER BY ... LIMIT` uses an
-index order when every layer has it, row policies apply to each layer, and text search
-ranks all layers with shared statistics. Dropping the graph and the overlay table discards the branch; writing
+index order when every layer has it, row policies apply to each layer, and
+`antfly.search` (text, one vector index, or the default hybrid fusion) ranks as one table
+of the visible documents would. Dropping the graph and the overlay table discards the branch; writing
 the overlay's documents and deletions to the base table merges it.
 
 On several shards a derivation lives with its source document: the coordinator routes

@@ -1541,7 +1541,7 @@ pub const ReadSet = struct {
             start += count;
         }
         try checkpoint(self);
-        return .{ .seeds = try merge.finish(), .examined = examined, .approximate = approximate or matching.items.len > 1 };
+        return .{ .seeds = try merge.finish(), .examined = examined, .approximate = approximate or (matching.items.len > 1 and !b.searchComparable(input)) };
     }
     fn search(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !b.SearchPage {
         const self = cast(ptr);
@@ -1552,12 +1552,23 @@ pub const ReadSet = struct {
         const limit: usize = if (requested == .null) 10 else if (requested == .integer and requested.integer > 0 and requested.integer <= 1024) @intCast(requested.integer) else return error.CypherInvalidSearchLimit;
         var merge: SearchMerge = .{ .read = self, .a = a, .limit = limit };
         defer merge.deinit();
+        // Several owners of one table rank text with their summed statistics.
+        var owners: usize = 0;
+        for (self.targets) |target| owners += @intFromBool(std.mem.eql(u8, target.table, table));
+        var shared = input;
+        if (owners > 1 and input.statistics.len == 0 and b.searchMode(parameters) == .text) {
+            if (try searchStats(ptr, a, table, input)) |statistics| shared.statistics = statistics;
+        }
+        return self.searchShared(a, table, shared, &merge);
+    }
+    fn searchShared(self: *ReadSet, a: A, table: []const u8, input: b.SearchInput, merge: *SearchMerge) !b.SearchPage {
+        const ptr: *anyopaque = self;
         if (self.source.fanout_io != null and self.source.fanout_width > 1 and (self.work == null or self.work.?.remaining != null)) {
             var movable: usize = 0;
             for (self.targets) |target| if (target.parallel and std.mem.eql(u8, target.table, table)) {
                 movable += 1;
             };
-            if (movable > 1) return self.searchConcurrent(a, table, input, &merge);
+            if (movable > 1) return self.searchConcurrent(a, table, input, merge);
         }
         var found = false;
         var examined: usize = 0;
@@ -1575,7 +1586,7 @@ pub const ReadSet = struct {
             demand.max_examined = input.max_examined -| examined;
             var usage: b.SearchUsage = .{};
             demand.usage = &usage;
-            const page = self.searchOne(a, snapshot.backend, table, demand, &merge) catch |err| {
+            const page = self.searchOne(a, snapshot.backend, table, demand, merge) catch |err| {
                 examined += @min(demand.max_examined, usage.examined orelse demand.max_examined);
                 return err;
             };
@@ -1585,9 +1596,8 @@ pub const ReadSet = struct {
         }
         if (!found) return error.UndefinedGraphTable;
         try checkpoint(ptr);
-        // Text and hybrid scores currently use owner-local corpus statistics.
-        // Report this explicitly until a global-statistics scorer is available.
-        return .{ .seeds = try merge.finish(), .examined = examined, .approximate = approximate or searched_owners > 1 };
+        // Owners' scores merge exactly only when they share one scale.
+        return .{ .seeds = try merge.finish(), .examined = examined, .approximate = approximate or (searched_owners > 1 and !b.searchComparable(input)) };
     }
     fn less(_: void, left: b.Seed, right: b.Seed) bool {
         if (left.score != right.score) return left.score > right.score;

@@ -19517,6 +19517,32 @@ pub fn collectSearchRequestTextStats(
     return collectRequestStats(alloc, req, executor, null);
 }
 
+/// Removes stored documents from statistics that counted them: one document
+/// each, their tokens in every reported field and their share of each term's
+/// document frequency. Fields are analyzed as the filtered collector does.
+pub fn subtractStoredFromTextStats(alloc: Allocator, stats: []distributed_stats_mod.TextFieldStats, stored: []const ?[]u8) !void {
+    for (stored) |maybe| {
+        const bytes = maybe orelse continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch continue;
+        defer parsed.deinit();
+        for (stats) |*item| {
+            item.global_doc_count -|= 1;
+            const value = extractJsonValueAtPath(parsed.value, item.field) orelse continue;
+            item.global_total_field_len -|= try countAnalyzedTokensInJsonValue(alloc, value);
+            var seen_terms = std.StringHashMap(void).init(alloc);
+            defer {
+                var it = seen_terms.keyIterator();
+                while (it.next()) |key| alloc.free(key.*);
+                seen_terms.deinit();
+            }
+            try collectSignificantTermsFromJsonValue(alloc, value, &seen_terms);
+            for (@constCast(item.term_doc_freqs)) |*term| {
+                if (seen_terms.contains(term.term)) term.doc_freq -|= 1;
+            }
+        }
+    }
+}
+
 fn collectRequestStats(
     alloc: Allocator,
     req: types.SearchRequest,

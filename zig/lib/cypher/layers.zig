@@ -282,59 +282,201 @@ pub const Layers = struct {
         for (try self.overlays(a, table)) |layer| total +|= try call(self.base.ptr, a, layer.table) orelse return null;
         return total;
     }
-    /// The ranking statistics of every layer of the table, as one report.
+    /// Statistics corrections read overlays whole, so a large one goes
+    /// uncorrected and its searches are marked approximate.
+    const max_corrected_overlay = 2048;
+    /// For each layer, top first and the table below last, the keys whose
+    /// documents its statistics must leave out: those a higher layer holds,
+    /// and its own deleted ones. Null when the overlays are too large.
+    fn uncounted(self: *Layers, a: A, stack: []const catalog.Label) !?[]const []const []const u8 {
+        var marks: std.ArrayList([]const u8) = .empty;
+        for (stack) |layer| if (layer.tombstone.len != 0) try marks.append(a, layer.tombstone);
+        const narrow = if (marks.items.len != 0) self.base.vtable.set_read_fields else null;
+        if (narrow) |call| call(self.base.ptr, marks.items);
+        defer if (narrow) |call| call(self.base.ptr, null);
+        const lists = try a.alloc([]const []const u8, stack.len + 1);
+        var held: std.ArrayList([]const u8) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var examined: usize = 0;
+        for (stack, 0..) |layer, index| {
+            var without: std.ArrayList([]const u8) = .empty;
+            try without.appendSlice(a, held.items);
+            var after: ?[]const u8 = null;
+            while (true) {
+                const page = try self.base.vtable.scan(self.base.ptr, a, layer.table, after, 256);
+                examined += @max(page.examined orelse 0, page.items.len);
+                if (examined > max_corrected_overlay) return null;
+                for (page.items) |node| {
+                    const entry = try seen.getOrPut(a, node.identity.key);
+                    if (entry.found_existing) continue;
+                    try held.append(a, node.identity.key);
+                    if (dead(node, layer)) try without.append(a, node.identity.key);
+                }
+                after = page.next orelse break;
+                try self.base.vtable.checkpoint(self.base.ptr);
+            }
+            lists[index] = without.items;
+        }
+        lists[stack.len] = held.items;
+        return lists;
+    }
+    const Statistics = struct { report: []const u8, exact: bool };
+    /// The text statistics of the documents the label shows: every layer's,
+    /// without the versions a higher layer replaces or hides.
+    fn statistics(self: *Layers, a: A, table: []const u8, stack: []const catalog.Label, input: b.SearchInput) !?Statistics {
+        const report = self.base.vtable.search_stats orelse return null;
+        const without = try self.uncounted(a, stack);
+        var parts: std.ArrayList([]const u8) = .empty;
+        for (0..stack.len + 1) |step| {
+            var demand = input;
+            demand.usage = null;
+            if (without) |lists| demand.without = lists[step];
+            try parts.append(a, try report(self.base.ptr, a, if (step < stack.len) stack[step].table else table, demand) orelse return null);
+        }
+        return .{ .report = try @import("text_stats.zig").merge(a, parts.items) orelse return null, .exact = without != null };
+    }
     fn searchStats(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !?[]const u8 {
         const self = cast(ptr);
-        const report = self.base.vtable.search_stats.?;
         const stack = try self.overlays(a, table);
-        if (stack.len == 0) return report(self.base.ptr, a, table, input);
-        var parts: std.ArrayList([]const u8) = .empty;
-        for (stack) |layer| try parts.append(a, try report(self.base.ptr, a, layer.table, input) orelse return null);
-        try parts.append(a, try report(self.base.ptr, a, table, input) orelse return null);
-        return @import("text_stats.zig").merge(a, parts.items);
+        if (stack.len == 0) return self.base.vtable.search_stats.?(self.base.ptr, a, table, input);
+        return if (try self.statistics(a, table, stack, input)) |found| found.report else null;
     }
-    /// Every layer scores with the summed statistics of all of them, so one
-    /// ranking covers the label. The sums still count the versions an
-    /// overlay replaces or hides; they differ from a single table of the
-    /// visible documents by at most the overlay's size. Without statistics
-    /// each layer ranks alone and the page is marked approximate.
-    fn search(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !b.SearchPage {
-        const self = cast(ptr);
+    fn searchLimit(parameters: v.Value) !usize {
+        if (parameters != .map) return error.CypherTypeMismatch;
+        const requested = parameters.property("limit");
+        return if (requested == .null) 10 else if (requested == .integer and requested.integer > 0 and requested.integer <= 1024) @intCast(requested.integer) else error.CypherInvalidSearchLimit;
+    }
+    /// The search parameters with some entries replaced; a null value drops
+    /// the entry.
+    fn revised(a: A, parameters: v.Value, changes: []const struct { name: []const u8, value: ?v.Value }) !v.Value {
+        var entries: std.ArrayList(v.Entry) = .empty;
+        outer: for (parameters.map) |entry| {
+            for (changes) |change| if (std.mem.eql(u8, change.name, entry.name)) continue :outer;
+            try entries.append(a, entry);
+        }
+        for (changes) |change| if (change.value) |value| try entries.append(a, .{ .name = change.name, .value = value });
+        return .{ .map = entries.items };
+    }
+    fn ranked(_: void, left: b.Seed, right: b.Seed) bool {
+        if (left.score != right.score) return left.score > right.score;
+        return std.mem.order(u8, left.node.identity.key, right.node.identity.key) == .lt;
+    }
+    /// One ranked list over the label: every layer's hits without those a
+    /// higher layer replaces or hides, by score. A layer that loses hits
+    /// this way is asked for more, so the list holds the best `limit`
+    /// visible documents. Text ranks with the statistics of the visible
+    /// documents; the page is approximate when the layers' scores are not
+    /// on one scale or the statistics could not be corrected.
+    fn rankedList(self: *Layers, a: A, table: []const u8, stack: []const catalog.Label, input: b.SearchInput, limit: usize) !b.SearchPage {
         const call = self.base.vtable.search.?;
-        const stack = try self.overlays(a, table);
-        if (stack.len == 0) return call(self.base.ptr, a, table, input);
         var shared = input;
-        var ranked_together = false;
-        if (self.base.vtable.search_stats != null and input.statistics.len == 0) {
-            if (try searchStats(ptr, a, table, input)) |statistics| {
-                shared.statistics = statistics;
-                ranked_together = true;
-            }
-        } else ranked_together = input.statistics.len != 0;
-        var seeds: std.ArrayList(b.Seed) = .empty;
-        var examined: usize = 0;
-        var approximate = !ranked_together;
-        for (0..stack.len + 1) |step| {
-            const overlay: ?catalog.Label = if (step < stack.len) stack[step] else null;
-            const page = try call(self.base.ptr, a, if (overlay) |layer| layer.table else table, shared);
-            examined += page.examined;
-            approximate = approximate or page.approximate;
-            const keys = try a.alloc([]const u8, page.seeds.len);
-            for (page.seeds, keys) |seed, *key| key.* = seed.node.identity.key;
-            const hidden = try self.shadowed(a, stack[0..step], keys);
-            for (page.seeds, hidden) |seed, shadow| {
-                if (shadow) continue;
-                if (overlay) |layer| {
-                    if (!dead(seed.node, layer)) try seeds.append(a, .{ .node = try self.surface(a, seed.node, table), .score = seed.score });
-                } else try seeds.append(a, seed);
+        shared.usage = null;
+        var exact = b.searchComparable(input);
+        if (input.statistics.len == 0 and b.searchMode(input.parameters) == .text) {
+            if (try self.statistics(a, table, stack, input)) |found| {
+                shared.statistics = found.report;
+                exact = found.exact;
             }
         }
-        std.mem.sort(b.Seed, seeds.items, {}, struct {
-            fn before(_: void, left: b.Seed, right: b.Seed) bool {
-                return left.score > right.score;
+        var seeds: std.ArrayList(b.Seed) = .empty;
+        var examined: usize = 0;
+        var approximate = !exact;
+        for (0..stack.len + 1) |step| {
+            const overlay: ?catalog.Label = if (step < stack.len) stack[step] else null;
+            var want = limit;
+            while (true) {
+                var demand = shared;
+                demand.max_examined = input.max_examined -| examined;
+                if (want != limit) demand.parameters = try revised(a, shared.parameters, &.{.{ .name = "limit", .value = .{ .integer = @intCast(want) } }});
+                const page = try call(self.base.ptr, a, if (overlay) |layer| layer.table else table, demand);
+                examined += page.examined;
+                if (examined > input.max_examined) return error.CypherAnchorBudgetExceeded;
+                const keys = try a.alloc([]const u8, page.seeds.len);
+                for (page.seeds, keys) |seed, *key| key.* = seed.node.identity.key;
+                const hidden = try self.shadowed(a, stack[0..step], keys);
+                var kept: std.ArrayList(b.Seed) = .empty;
+                for (page.seeds, hidden) |seed, shadow| {
+                    if (shadow) continue;
+                    if (overlay) |layer| {
+                        if (!dead(seed.node, layer)) try kept.append(a, .{ .node = try self.surface(a, seed.node, table), .score = seed.score });
+                    } else try kept.append(a, seed);
+                }
+                // Enough visible hits, or the layer has no more to give.
+                if (kept.items.len >= limit or page.seeds.len < want or want == 1024) {
+                    approximate = approximate or page.approximate or (kept.items.len < limit and page.seeds.len == want);
+                    try seeds.appendSlice(a, kept.items);
+                    break;
+                }
+                want = @min(1024, want + (page.seeds.len - kept.items.len));
+                try self.base.vtable.checkpoint(self.base.ptr);
             }
-        }.before);
-        return .{ .seeds = try seeds.toOwnedSlice(a), .examined = examined, .approximate = approximate };
+        }
+        std.mem.sort(b.Seed, seeds.items, {}, ranked);
+        if (seeds.items.len > limit) seeds.shrinkRetainingCapacity(limit);
+        return .{ .seeds = seeds.items, .examined = examined, .approximate = approximate };
+    }
+    /// The ranked lists a fused search combines: the text list of a hybrid
+    /// search and one list for each vector index. Null when the search is
+    /// one list already, or when its fusion is not the default this
+    /// library reproduces.
+    fn components(a: A, parameters: v.Value) !?[]const v.Value {
+        const mode = b.searchMode(parameters) orelse return null;
+        if (mode == .text) return null;
+        for ([_][]const u8{ "merge_config", "pruner", "reranker" }) |name| if (parameters.property(name) != .null) return null;
+        const indexes = parameters.property("indexes");
+        if (indexes != .list or indexes.list.len == 0) return null;
+        for (indexes.list) |name| if (name != .string) return null;
+        if (mode == .semantic and indexes.list.len == 1) return null;
+        var lists: std.ArrayList(v.Value) = .empty;
+        if (mode == .hybrid) try lists.append(a, try revised(a, parameters, &.{ .{ .name = "mode", .value = .{ .string = "text" } }, .{ .name = "indexes", .value = null } }));
+        for (indexes.list) |name| try lists.append(a, try revised(a, parameters, &.{ .{ .name = "mode", .value = .{ .string = "semantic" } }, .{ .name = "indexes", .value = .{ .list = try a.dupe(v.Value, &.{name}) } } }));
+        return lists.items;
+    }
+    /// Reciprocal rank fusion's default constant, as owners fuse.
+    const rank_constant: f64 = 60;
+    /// A search over a layered label ranks as one table of the visible
+    /// documents would. Ranks inside one layer mean nothing across layers,
+    /// so a fused search (hybrid, or several vector indexes) is taken apart
+    /// into its ranked lists, each merged over the layers by score, and
+    /// fused here by reciprocal rank.
+    fn search(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !b.SearchPage {
+        const self = cast(ptr);
+        const stack = try self.overlays(a, table);
+        if (stack.len == 0) return self.base.vtable.search.?(self.base.ptr, a, table, input);
+        const limit = try searchLimit(input.parameters);
+        var examined: usize = 0;
+        defer if (input.usage) |usage| {
+            usage.examined = examined;
+        };
+        const lists = try components(a, input.parameters) orelse {
+            const page = try self.rankedList(a, table, stack, input, limit);
+            examined = page.examined;
+            return page;
+        };
+        var fused: std.ArrayList(b.Seed) = .empty;
+        var slots: std.StringHashMapUnmanaged(usize) = .empty;
+        var approximate = false;
+        for (lists) |parameters| {
+            var demand = input;
+            demand.parameters = parameters;
+            demand.max_examined = input.max_examined -| examined;
+            const page = try self.rankedList(a, table, stack, demand, limit);
+            examined += page.examined;
+            approximate = approximate or page.approximate;
+            for (page.seeds, 1..) |seed, rank| {
+                const share = 1.0 / (rank_constant + @as(f64, @floatFromInt(rank)));
+                const entry = try slots.getOrPut(a, seed.node.identity.key);
+                if (entry.found_existing) {
+                    fused.items[entry.value_ptr.*].score += share;
+                } else {
+                    entry.value_ptr.* = fused.items.len;
+                    try fused.append(a, .{ .node = seed.node, .score = share });
+                }
+            }
+        }
+        std.mem.sort(b.Seed, fused.items, {}, ranked);
+        if (fused.items.len > limit) fused.shrinkRetainingCapacity(limit);
+        return .{ .seeds = fused.items, .examined = examined, .approximate = approximate };
     }
 
     /// A continuation names the layer or phase and that owner's own cursor.

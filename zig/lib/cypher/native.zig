@@ -504,8 +504,9 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                 fn account(fold: *@This(), examined: usize) !void {
                     try checkpoint(fold.adapter);
                     if (examined > fold.input.max_examined -| fold.examined) return error.CypherAnchorBudgetExceeded;
+                    // Rows examined are bounded by the anchor ceiling, which
+                    // also pays for counting them; see `runtime.row_work`.
                     fold.examined += examined;
-                    try charge(fold, examined);
                 }
                 fn progress(ptr: ?*anyopaque, examined: usize) !void {
                     const fold: *@This() = @ptrCast(@alignCast(ptr.?));
@@ -542,7 +543,6 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                     var membership = fold.adapter.valueWork(scratch);
                     if (!try @import("owner_count.zig").admits(fold.graph, fold.input, counted_node, &membership)) return;
                     if (!try fold.evaluator.?.matches(scratch, counted_node)) return;
-                    try charge(fold, fold.projection.arguments.len);
                     fold.count += 1;
                     for (fold.projection.arguments, fold.counts) |argument_value, *count| {
                         const present = switch (argument_value) {

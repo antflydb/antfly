@@ -465,7 +465,7 @@ pub fn Database(comptime DB: type) type {
         pub fn searchCypherCut(_: *@This(), _: A, _: types.SearchRequest, _: []const u8, _: []const u8) !types.SearchResult {
             return error.CypherSnapshotRequired;
         }
-        pub fn cypherSearchStats(_: *@This(), _: A, _: types.SearchRequest, _: []const u8, _: []const u8) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
+        pub fn cypherSearchStats(_: *@This(), _: A, _: types.SearchRequest, _: []const u8, _: []const u8, _: []const []const u8) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
             return error.CypherSnapshotRequired;
         }
         pub fn listIndexes(self: *@This(), a: A) @TypeOf(self.source.listIndexes(a)) {

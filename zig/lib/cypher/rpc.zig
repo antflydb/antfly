@@ -114,6 +114,8 @@ pub const Request = struct {
     prepared_search_json: []const u8 = "",
     /// Merged ranking statistics the owner scores the search with.
     search_statistics: []const u8 = "",
+    /// With statistics: keys of documents the report must not count.
+    statistics_without: []const []const u8 = &.{},
     max_examined: usize = 1_000_000,
     max_work: usize = 1_000_000,
     read_fields: ?[]const []const u8 = null,
@@ -528,7 +530,7 @@ pub const Client = struct {
         const temporary = scratch.allocator();
         if (input.parameters != .map) return error.CypherTypeMismatch;
         const encoded = try std.json.parseFromSliceLeaky(std.json.Value, temporary, try std.json.Stringify.valueAlloc(temporary, wire.Value{ .value = input.parameters }, .{}), .{});
-        const reply = try self.invoke(temporary, .{ .operation = .search, .statistics = true, .graph_incarnation = self.incarnation, .graph_revision = self.revision, .table = table, .search = encoded, .prepared_search_json = input.prepared_json, .max_examined = input.max_examined });
+        const reply = try self.invoke(temporary, .{ .operation = .search, .statistics = true, .graph_incarnation = self.incarnation, .graph_revision = self.revision, .table = table, .search = encoded, .prepared_search_json = input.prepared_json, .statistics_without = input.without, .max_examined = input.max_examined });
         if (reply.values.len != 0 or reply.scores.len != 0 or reply.next != null) return error.CypherInvalidBackendPage;
         return if (reply.statistics) |text| try a.dupe(u8, text) else null;
     }
@@ -776,7 +778,7 @@ pub const Owner = struct {
                 if (parameters != .map) return error.CypherTypeMismatch;
                 if (request.statistics) {
                     const report = self.backend.vtable.search_stats orelse return .{ .work = meter.units };
-                    const statistics = try report(self.backend.ptr, scratch, request.table, .{ .parameters = parameters, .prepared_json = request.prepared_search_json, .max_examined = request.max_examined });
+                    const statistics = try report(self.backend.ptr, scratch, request.table, .{ .parameters = parameters, .prepared_json = request.prepared_search_json, .without = request.statistics_without, .max_examined = request.max_examined });
                     try self.backend.vtable.checkpoint(self.backend.ptr);
                     return .{ .work = meter.units, .statistics = statistics };
                 }

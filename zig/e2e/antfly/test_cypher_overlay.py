@@ -17,6 +17,8 @@
 
 import uuid
 
+import pytest
+
 
 def test_overlay_label_merges_layers_for_reads_writes_and_row_policies(monkeypatch):
     import os
@@ -312,6 +314,29 @@ def test_overlay_label_merges_layers_for_reads_writes_and_row_policies(monkeypat
             == []
         )
         assert call("/sql", {"statement": statement})["rows"] == [["e"]]
+        # The hidden version stays hidden when the statement reads through
+        # writes staged in a SQL transaction.
+        everyone = (
+            f"SELECT g.id, g.title FROM GRAPH_TABLE({graph} MATCH (x IS Document) "
+            "COLUMNS (x.id AS id, x.title AS title)) g ORDER BY g.id"
+        )
+        staged = call("/sql", {"statement": "BEGIN"})["session_id"]
+        try:
+            call(
+                "/sql",
+                {
+                    "statement": f"UPDATE {main} SET title='Delta2' WHERE id='d'",
+                    "session_id": staged,
+                },
+            )
+            assert call("/sql", {"statement": everyone, "session_id": staged})[
+                "rows"
+            ] == [["b", "Beta2"], ["e", "Epsilon"]]
+            assert call("/sql", {"statement": statement, "session_id": staged})[
+                "rows"
+            ] == [["e"]]
+        finally:
+            call("/sql", {"statement": "ROLLBACK", "session_id": staged})
     finally:
         session.close()
         server.stop()
@@ -408,9 +433,167 @@ def test_overlay_search_ranks_layers_with_shared_statistics_and_counts_filters(
             )
             == count // 2 + 1
         )
+        # Evaluating an expression over each row read is paid for by reading
+        # the row, whatever the expression: these fit the default work
+        # ceiling of 100,000 states over 12,001 rows.
+        assert (
+            counted("MATCH (n:Document) WHERE toUpper(n.kind) = 'TYPE' RETURN count(n)")
+            == count // 2
+        )
+        assert (
+            counted(
+                "MATCH (n:Document) WHERE n.kind IN ['type','none'] AND n.line % 4 = 0 RETURN count(n)"
+            )
+            == count // 4
+        )
+        assert (
+            counted("MATCH (n:Document) WHERE n.line > 5999.5 RETURN count(n)")
+            == count // 2
+        )
+        assert (
+            counted("MATCH (n:Document) WHERE n.kind =~ 'ty.*e' RETURN count(n)")
+            == count // 2
+        )
+        grouped = query("MATCH (n:Document) RETURN n.kind, count(n) ORDER BY n.kind")
+        assert [[cell["value"] for cell in row] for row in grouped["rows"]] == [
+            ["function", str(count // 2 + 1)],
+            ["type", str(count // 2)],
+        ], grouped
+        assert grouped["stats"]["intermediate_states"] <= 100_000, grouped["stats"]
+        # Work that no row read pays for still meets the ceiling.
+        refused = backup_api.s.post(
+            f"{backup_api.url}/graphs/{graph}/query",
+            json={"query": "UNWIND range(1, 200000) AS x RETURN x"},
+            timeout=60,
+        )
+        assert refused.status_code == 429, refused.text
+        assert refused.json()["code"] == "CypherStateBudgetExceeded", refused.text
     finally:
         if graph in created:
             backup_api.delete(f"/graphs/{graph}")
         for table in created:
             if table != graph:
                 backup_api.delete_table(table)
+
+
+@pytest.mark.parametrize("num_shards", [1, 2])
+def test_overlay_search_ranks_like_one_table_of_the_visible_documents(
+    backup_api, openai_embedder, num_shards
+):
+    """Text, vector and hybrid search over layers equal a single merged table."""
+    base = "overlay_same_" + uuid.uuid4().hex
+    branch = base + "_branch"
+    single = base + "_single"
+    layered = base + "_layered"
+    plain = base + "_plain"
+    tables, graphs = [], []
+    index = {
+        "name": "vectors",
+        "type": "embeddings",
+        "field": "body",
+        "dimension": 3,
+        "embedder": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": openai_embedder,
+        },
+    }
+    # The fixture embeds by keyword, so each document's similarity to the
+    # query "retrieval" is known: p 1.0, q 0.97, r 0.24, the rest 0.
+    visible = {
+        "p": "retrieval notes",
+        "q": "alpha retrieval retrieval extra words here",
+        "r": "beta thing",
+        "s": "other thing",
+        "t": "plain words",
+    }
+    # The table below also holds an older q and a document the branch
+    # deletes. Alone, those two are its best hits for the query.
+    below = {
+        **{key: visible[key] for key in "prst"},
+        "q": "retrieval retrieval retrieval",
+        "x": "retrieval semantic retrieval",
+    }
+    try:
+        for table, shards in ((base, num_shards), (branch, num_shards), (single, 1)):
+            backup_api.create_table(table, num_shards=shards)
+            tables.append(table)
+            backup_api.create_index(table, "vectors", index)
+
+        def docs(bodies):
+            return {key: {"id": key, "body": body} for key, body in bodies.items()}
+
+        backup_api.batch_write(base, inserts=docs(below), sync_level="full_index")
+        backup_api.batch_write(
+            branch,
+            inserts={
+                **docs({"q": visible["q"]}),
+                "x": {"id": "x", "deleted": True},
+            },
+            sync_level="full_index",
+        )
+        backup_api.batch_write(single, inserts=docs(visible), sync_level="full_index")
+        for table in tables:
+            backup_api.wait_index_ready(
+                table, "vectors", timeout_s=60, until="complete"
+            )
+        backup_api.post(
+            f"/graphs/{layered}",
+            {
+                "labels": [
+                    {"name": "Document", "table": base},
+                    {
+                        "name": "Branch",
+                        "table": branch,
+                        "overlay_of": "Document",
+                        "tombstone": "deleted",
+                    },
+                ],
+                "relationships": [],
+            },
+        )
+        graphs.append(layered)
+        backup_api.post(
+            f"/graphs/{plain}",
+            {"labels": [{"name": "Document", "table": single}], "relationships": []},
+        )
+        graphs.append(plain)
+
+        def ranked(graph, table, options):
+            result = backup_api.post(
+                f"/graphs/{graph}/query",
+                {
+                    "query": f"CALL antfly.search('{table}', {{{options},limit:3}}) "
+                    "YIELD node,score RETURN node.id,score",
+                    "parameters": {"q": "retrieval"},
+                },
+            )
+            rows = [(row[0]["value"], float(row[1]["value"])) for row in result["rows"]]
+            return rows, result["stats"]["search_approximate"]
+
+        for options in (
+            "query:'body:retrieval',mode:'text'",
+            "query:$q,mode:'semantic',indexes:['vectors']",
+            "query:$q,mode:'hybrid',indexes:['vectors']",
+        ):
+            expected, inexact = ranked(plain, single, options)
+            found, approximate = ranked(layered, base, options)
+            assert len(expected) >= 2, (options, expected)
+            assert [key for key, _ in found] == [key for key, _ in expected], (
+                options,
+                found,
+                expected,
+            )
+            for (_, score), (_, wanted) in zip(found, expected):
+                assert score == pytest.approx(wanted, rel=1e-5), (
+                    options,
+                    found,
+                    expected,
+                )
+            # Layers and shards add no inexactness of their own.
+            assert approximate == inexact, (options, approximate, inexact)
+    finally:
+        for graph in graphs:
+            backup_api.delete(f"/graphs/{graph}")
+        for table in tables:
+            backup_api.delete_table(table)

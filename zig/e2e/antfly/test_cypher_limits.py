@@ -69,7 +69,16 @@ def test_graph_operator_ceilings_cover_sql_and_staged_graphs(monkeypatch, ceilin
         assert response.status_code in (200, 201, 202, 204), response.text
         return response.json()
 
-    statement = "SELECT id FROM GRAPH_TABLE(g MATCH (a IS Document)-[r IS LINK]->(b IS Document) COLUMNS (a.id AS id)) x"
+    # Reading a row pays for a bounded evaluation over it, so the state
+    # ceiling is met by a condition far larger than that allowance.
+    def either(low, high):
+        if high - low == 1:
+            return f"a.id='{low}'"
+        middle = (low + high) // 2
+        return f"({either(low, middle)} OR {either(middle, high)})"
+
+    condition = either(0, 512)
+    statement = f"SELECT id FROM GRAPH_TABLE(g MATCH (a IS Document)-[r IS LINK]->(b IS Document) WHERE {condition} OR a.id IS NOT NULL COLUMNS (a.id AS id)) x"
     try:
         accepted(sql("CREATE TABLE docs (id TEXT, ref TEXT)"))
         accepted(
@@ -109,7 +118,9 @@ def test_graph_operator_ceilings_cover_sql_and_staged_graphs(monkeypatch, ceilin
         ]
         direct = client.post(
             base + "/graphs/g/query",
-            json={"query": "MATCH (a:Document)-[:LINK]->(b:Document) RETURN a.id"},
+            json={
+                "query": f"MATCH (a:Document)-[:LINK]->(b:Document) WHERE {condition} OR a.id IS NOT NULL RETURN a.id"
+            },
             timeout=30,
         )
         assert direct.status_code == 429, direct.text

@@ -141,8 +141,31 @@ pub const PropertyOrder = struct {
 pub const Seed = struct { node: *const v.Node, score: f64 };
 pub const SearchUsage = struct { examined: ?usize = null };
 /// `statistics` is a merged `text_stats` report the owner must rank with in
-/// place of its own; empty means the owner ranks alone.
-pub const SearchInput = struct { usage: ?*SearchUsage = null, parameters: v.Value, prepared_json: []const u8 = "", statistics: []const u8 = "", max_examined: usize = 1_000_000 };
+/// place of its own; empty means the owner ranks alone. `without` applies to
+/// `search_stats` only: keys of documents the report must not count.
+pub const SearchInput = struct { usage: ?*SearchUsage = null, parameters: v.Value, prepared_json: []const u8 = "", statistics: []const u8 = "", without: []const []const u8 = &.{}, max_examined: usize = 1_000_000 };
+pub const SearchMode = enum { text, semantic, hybrid };
+/// The ranking a search asks for; null for a mode this library does not know.
+pub fn searchMode(parameters: v.Value) ?SearchMode {
+    const mode = parameters.property("mode");
+    if (mode == .null) return .text;
+    if (mode != .string) return null;
+    return std.meta.stringToEnum(SearchMode, mode.string);
+}
+/// Whether every owner and layer of a table scores this search on one scale,
+/// so that their hits merge by score into the ranking one table would give.
+/// Text scores are comparable under shared statistics, and one vector
+/// index's similarities always are. Fused scores are ranks within one owner.
+pub fn searchComparable(input: SearchInput) bool {
+    return switch (searchMode(input.parameters) orelse return false) {
+        .text => input.statistics.len != 0,
+        .semantic => comparable: {
+            const indexes = input.parameters.property("indexes");
+            break :comparable indexes == .list and indexes.list.len == 1;
+        },
+        .hybrid => false,
+    };
+}
 pub const SearchPage = struct { seeds: []const Seed, examined: usize = 0, approximate: bool = false };
 pub const StartupWork = struct { scanned_anchors: usize = 0, explored_edges: usize = 0, intermediate_states: usize = 0 };
 /// Statement-owned execution accounting. Adapters may retain this capability
