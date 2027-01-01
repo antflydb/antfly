@@ -3715,11 +3715,17 @@ pub fn expectPlannedTrainingStepMatchesDirect(a: std.mem.Allocator, eager: ops.C
     const into = eager.vtable.trainingAdamWIntoManyF32 != null and eager.vtable.trainingAccumulateIntoManyF32 != null and eager.vtable.trainingFreshF32 != null;
     const zero: [count]f32 = @splat(0);
     const initial = [_][count]f32{ Step.values(1), Step.values(2), Step.values(3), Step.values(4), Step.values(5), Step.values(6), zero, zero, zero };
-    var results: [2][Step.names.len][]f32 = undefined;
-    var sums: [2]f32 = undefined;
-    var made: [2]usize = .{ 0, 0 };
-    defer for (0..2) |arm| for (results[arm][0..made[arm]]) |values| a.free(values);
-    for (0..2) |arm| {
+    // Arms: direct, a plan without frames, and a plan with the backend's
+    // own options (`optionsFor`: Metal command frames, CUDA segments). Each
+    // runs two steps over the same state; the second step of a framed plan
+    // runs its segments in frames.
+    const arms = 3;
+    const steps = 2;
+    var results: [arms][Step.names.len][]f32 = undefined;
+    var sums: [arms]f32 = undefined;
+    var made: [arms]usize = @splat(0);
+    defer for (0..arms) |arm| for (results[arm][0..made[arm]]) |values| a.free(values);
+    for (0..arms) |arm| {
         var raw: [Step.names.len]ops.CT = undefined;
         var live: usize = 0;
         defer for (raw[0..live]) |tensor| eager.free(tensor);
@@ -3739,12 +3745,12 @@ pub fn expectPlannedTrainingStepMatchesDirect(a: std.mem.Allocator, eager: ops.C
             live += 1;
         }
         if (arm == 0) {
-            sums[arm] = try Step.run(&eager, &raw, into);
+            for (0..steps) |_| sums[arm] = try Step.run(&eager, &raw, into);
         } else {
-            const plan = try PlanCompute.create(a, eager, .{});
+            const options: Options = if (arm == 1) .{} else optionsFor(&eager);
+            const plan = try PlanCompute.create(a, eager, options);
             defer plan.destroy();
             const cb = plan.backend();
-            plan.begin(key("training-step", &.{count}));
             var wrapped: [Step.names.len]ops.CT = undefined;
             var adopted: usize = 0;
             defer for (wrapped[0..adopted]) |tensor| cb.free(tensor);
@@ -3752,10 +3758,17 @@ pub fn expectPlannedTrainingStepMatchesDirect(a: std.mem.Allocator, eager: ops.C
                 out.* = try plan.adopt(tensor);
                 adopted += 1;
             }
-            sums[arm] = try Step.run(&cb, &wrapped, into);
-            try plan.end();
+            for (0..steps) |_| {
+                plan.begin(key("training-step", &.{count}));
+                sums[arm] = try Step.run(&cb, &wrapped, into);
+                try plan.end();
+            }
             // The writes were recorded as segment nodes, not run eagerly.
             try std.testing.expect(plan.stats.nodes >= @as(u64, if (into) 5 else 3));
+            if (arm == 2) {
+                try std.testing.expectEqual(@as(u64, 0), plan.stats.declined_frames);
+                std.debug.print("framed training plan on {s}: frames {d}, relaunched {d}, declined {d}\n", .{ @tagName(eager.kind()), plan.stats.frames, plan.stats.relaunched, plan.stats.declined_frames });
+            }
         }
         try eager.synchronize();
         for (raw, 0..) |tensor, i| {
@@ -3764,15 +3777,17 @@ pub fn expectPlannedTrainingStepMatchesDirect(a: std.mem.Allocator, eager: ops.C
         }
     }
     const last = if (into) Step.names.len else 9;
-    for (0..last) |i| {
-        for (results[0][i], results[1][i]) |direct, planned| {
-            if (@as(u32, @bitCast(direct)) != @as(u32, @bitCast(planned))) {
-                std.debug.print("{s}: planned training step differs from direct: {d} vs {d}\n", .{ Step.names[i], planned, direct });
-                return error.TestExpectedEqual;
+    for (1..arms) |arm| {
+        for (0..last) |i| {
+            for (results[0][i], results[arm][i]) |direct, planned| {
+                if (@as(u32, @bitCast(direct)) != @as(u32, @bitCast(planned))) {
+                    std.debug.print("{s}: planned training step (arm {d}) differs from direct: {d} vs {d}\n", .{ Step.names[i], arm, planned, direct });
+                    return error.TestExpectedEqual;
+                }
             }
         }
+        try std.testing.expectEqual(@as(u32, @bitCast(sums[0])), @as(u32, @bitCast(sums[arm])));
     }
-    try std.testing.expectEqual(@as(u32, @bitCast(sums[0])), @as(u32, @bitCast(sums[1])));
     // The step moved the weights.
     try std.testing.expect(@as(u32, @bitCast(results[0][0][0])) != @as(u32, @bitCast(initial[0][0])));
     std.debug.print("planned training step matches direct on {s} (out-of-place forms: {})\n", .{ @tagName(eager.kind()), into });
