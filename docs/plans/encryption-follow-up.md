@@ -39,6 +39,8 @@ below predates those changes.
 | Same CLI, v0.3.12 writer `d9c0ce1e605d` | Both Lite upgrades passed in 7.28 s on encrypted APFS. The source export `8064f0368b13` and the updated file `b8d80a849ce8` survived two separate remounts. | Report `f08e936102bb` |
 | Additional offline coverage | 4,991 checks and 345 subtests in 109.86 s across recovery providers, retirement evidence, benchmarks, SDKs and local Kubernetes fixtures. | Log `3f8b82eba25b` |
 | Release and query guards | 403 verifier tests in 13.33 s and 379 offline CI cases in 26.59 s. The denial cases reject stale `Location` and `Retry-After` headers on 401 and 403 responses. | Logs `48490cad3ec4` and `30f34668288b` |
+| Architecture, lifecycle and recovery | All 9,542 cases passed in 842.99 s. This run used CLI `83bf18629f8b` and the current release inventory. | Log `04f6e4dfc3c4` |
+| SQL owners on CLI `83bf18629f8b` | All 33 passed together on encrypted APFS in 1,479.31 s. This includes 28 boot and foreign-key cases and five restore-successor cases. | Report `6c66c72cba10` |
 | Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
 
 On CLI `712570ccae2d`, 32 of 33 SQL owner cases passed. The remaining
@@ -47,6 +49,19 @@ after a QuePaxa owner restart (log `f126aaf48ffa`). Positive readiness
 polls now bound each read by the remaining deadline. The check for a
 fenced owner requires a live response identifying the replacement in
 the recovering phase. A failed read cannot establish that fence.
+
+The three new QuePaxa cases ran on CLI `83bf18629f8b`. The full-text
+index and document row policy passed. Setup for the relational policy
+case could not confirm a store-root enrollment on any of six gateways
+within 30 seconds (log `28b4ca9388bc`). The original request was never
+resubmitted. A fresh cluster passed the relational case in 132.05 s
+(report `17748828394b`). This leaves the combined 86-case run open.
+
+The public enrollment fixture now rejects redirects and incomplete
+receipts. Its diagnostics group repeated statuses by route and known
+error name, keeping proof bytes, credentials and response bodies out of
+the log. All 403 offline CI cases passed in 22.39 s (log `849bb8bae082`),
+including lost replies, stale identities and status deadlines.
 
 ### Released inputs for #2341
 

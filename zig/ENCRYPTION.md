@@ -1193,7 +1193,7 @@ document after restarting all three data voters. A separate native test
 recovered an encrypted snapshot spool into a store with a different local
 wrapping key and rejected plaintext, damaged, truncated, and wrong-scope input.
 Encrypted Raft replica rotation also passed on the same CLI.
-[Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Native snapshot test](pkg/antfly/src/data/storage/raft_apply_store.zig)
+[Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Native snapshot test](pkg/antfly/src/data/storage/apply_store.zig)
 
 For a released plaintext deployment, follow the original backend's
 [Raft upgrade](#protecting-a-released-raft-table) or
@@ -5626,7 +5626,7 @@ The metadata integration test replayed the pin through standby WAL,
 imported it from a standby seed, and rejected a Raft snapshot that omitted
 it. After physical-root replacement, the same store needed to enroll the
 new verifier before metadata offered it for restore signing.
-[Metadata recovery test](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+[Metadata recovery test](pkg/antfly/src/metadata/storage/apply_store.zig)
 
 Once all voters are enrolled, a cluster administrator can request
 activation for a managed data group. Use the target metadata incarnation,
@@ -11137,7 +11137,7 @@ changes can also force a fresh statement. Use the route's
 `administrative_grant_revision` for the administrative compare-and-swap
 when present. Earlier protocols use `publication.grant_revision` for
 both purposes. The effective revision is computed during routing and
-does not rewrite persisted tables. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+does not rewrite persisted tables. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. The relational point coordinator resolves a
@@ -18476,7 +18476,7 @@ are present. Other plaintext groups on the same node stay independent.
 A logical snapshot install stages a fresh encrypted candidate. A group can continue
 serving after its keyring goes offline and needs the keyring on cold reopen.
 The basic managed apply regression passed on macOS and Linux ARM64, and all
-31 macOS apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
+31 macOS apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/apply_store.zig)
 
 A controlled replica reserves `snapshot-spool/group-<group>-<nonce>.sealed-partial`
 for unpublished encrypted snapshot output. On writable reopen it checks
