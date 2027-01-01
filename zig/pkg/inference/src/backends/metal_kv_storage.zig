@@ -39,6 +39,7 @@
 //!   accepts; gather-driven paths download from the slot buffer instead.
 
 const std = @import("std");
+const attention_match = @import("../ops/metal/attention_match.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const block = @import("../runtime/kv/block.zig");
@@ -184,6 +185,12 @@ pub const MetalKvStorage = struct {
     cold_bank: ?*ColdKvBank = null,
     prefill_backing_capacity: usize = 0,
     capacity_owners: [metal_runtime.attention_span_slot_capacity][2]?*storage_runtime.device_capacity.BackingOwner = @splat(@splat(null)),
+    /// A restored fitted (attention matched) cache this owner serves its one
+    /// sequence from (`ops/metal/attention_match.zig`). While it is bound the
+    /// paged routes refuse, so nothing reads or writes pages it owns.
+    attention_match: ?*attention_match.Binding = null,
+    /// Advances at every change to the fitted cache's logical rows.
+    attention_match_revision: u64 = 0,
 
     /// Allocate a MetalKvStorage keyed to `runtime`. The storage does not own
     /// the runtime — callers are responsible for its lifetime. `dtype` must
@@ -517,6 +524,13 @@ pub const MetalKvStorage = struct {
         return self.format.rowLayout(num_kv_heads, head_dim);
     }
 
+    /// The Metal KV owner behind `storage`, or null for another owner.
+    pub fn fromStorage(storage: *const storage_runtime.KvStorageRuntime) ?*MetalKvStorage {
+        const hook = storage.device_write_hook orelse return null;
+        if (hook.vtable != &hook_vtable) return null;
+        return @ptrCast(@alignCast(hook.ctx));
+    }
+
     pub fn deviceWriteHook(self: *MetalKvStorage) storage_runtime.DeviceWriteHook {
         return .{
             .ctx = @ptrCast(self),
@@ -528,7 +542,7 @@ pub const MetalKvStorage = struct {
         const hook = storage.device_write_hook orelse return null;
         if (hook.vtable != &hook_vtable) return null;
         const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
-        if (self.runtime != runtime) return null;
+        if (self.runtime != runtime or self.attention_match != null) return null;
         const bank = self.cold_bank orelse return null;
         if (!bank.adopted or !bank.published or bank.store != self or bank.adopted_storage_ptr != storage.storage.ptr or bank.adopted_storage_vtable != @as(*const anyopaque, @ptrCast(storage.storage.vtable))) return null;
         return self;
@@ -607,7 +621,7 @@ pub const MetalKvStorage = struct {
         const hook = storage.device_write_hook orelse return false;
         if (hook.vtable != &hook_vtable) return false;
         const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
-        if (self.runtime != runtime or self.format != .f16 or self.page_size_tokens == 0) return false;
+        if (self.runtime != runtime or self.format != .f16 or self.page_size_tokens == 0 or self.attention_match != null) return false;
         const layer = std.math.cast(u32, attention.layer_index) orelse return false;
         const slot = self.global_layer_slots.get(layer) orelse return false;
         const kv_heads = std.math.cast(u32, heads) orelse return false;
@@ -718,6 +732,7 @@ pub const MetalKvStorage = struct {
         v: storage_runtime.DeviceKvRef,
     ) anyerror!void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         return self.writeLayerKvSuffixImpl(write, k, v, null);
     }
 
@@ -927,6 +942,7 @@ pub const MetalKvStorage = struct {
         reserve: storage_runtime.DeviceKvLayerReserve,
     ) anyerror!void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         try self.requirePreparedLayout(reserve.layer_index, reserve.num_kv_heads, reserve.head_dim);
         if (reserve.token_capacity == 0) return;
         const layout = self.rowLayout(reserve.num_kv_heads, reserve.head_dim);
@@ -1026,6 +1042,7 @@ pub const MetalKvStorage = struct {
         commit: storage_runtime.DeviceKvLayerWriteCommit,
     ) anyerror!void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         const binding = self.slot_map.getPtr(.{
             .sequence_id = commit.sequence_id,
             .layer_index = @intCast(commit.layer_index),
@@ -1037,6 +1054,7 @@ pub const MetalKvStorage = struct {
     fn copySharedBlockPrefixes(ctx: *anyopaque, implementation: *const anyopaque, request: storage_runtime.block_copy.Request) !void {
         if (implementation != @as(*const anyopaque, @ptrCast(&hook_vtable))) return error.SharedKvWriteUnsupported;
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.SharedKvWriteUnsupported;
         try request.validate();
         if (request.page_size != self.page_size_tokens or self.global_layer_slots.count() != request.layers) return error.SharedKvCopyLayoutChanged;
         if (metal_runtime.antfly_metal_decode_runtime_has_active_frame(self.runtime) != 0 or metal_runtime.antfly_metal_decode_runtime_has_submitted_frame(self.runtime) != 0) return error.SharedKvCopyDuringFrame;
@@ -1066,6 +1084,7 @@ pub const MetalKvStorage = struct {
     fn planCapacity(ctx: *anyopaque, implementation: *const anyopaque, minimum_tokens: usize, page: u16, layers: []const storage_runtime.device_capacity.LayerGeometry, out: *storage_runtime.device_capacity.Plan) !void {
         if (implementation != @as(*const anyopaque, @ptrCast(&hook_vtable))) return error.DeviceKvCapacityUnsupported;
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.DeviceKvCapacityUnsupported;
         if (minimum_tokens == 0 or page != self.page_size_tokens or layers.len == 0 or layers.len > 256 or self.global_layer_slots.count() != layers.len) return error.DeviceKvCapacityUnsupported;
         if (metal_runtime.hasActiveFrame(self.runtime) or metal_runtime.hasSubmittedFrame(self.runtime)) return error.SharedKvCopyDuringFrame;
         var plan = storage_runtime.device_capacity.Plan{ .backend = .metal, .owner = @intFromPtr(self), .implementation = @intFromPtr(&hook_vtable), .epoch = self.capacity_epoch, .minimum_tokens = minimum_tokens, .page_size = page };
@@ -1184,6 +1203,7 @@ pub const MetalKvStorage = struct {
         repack: storage_runtime.SelectedGlobalKvRepack,
     ) anyerror!storage_runtime.DevicePagedKvLayer {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         if (repack.key_positions.len == 0 or repack.key_positions.len != repack.source_token_offsets.len)
             return error.InvalidKvShape;
         if (repack.num_kv_heads != self.num_kv_heads or repack.head_dim != self.head_dim)
@@ -1272,6 +1292,7 @@ pub const MetalKvStorage = struct {
 
     fn scoreSelectedAttention(ctx: *anyopaque, request: storage_runtime.SelectedAttentionScore) anyerror!void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         const binding = self.slot_map.get(.{ .sequence_id = request.sequence_id, .layer_index = @intCast(request.layer_index) }) orelse return error.DeviceReadFallback;
         if (request.key_positions.len == 0 or request.scores_out.len != request.key_positions.len) return error.InvalidKvShape;
         if (request.query_positions.len == 0 or request.queries.len != request.query_positions.len * request.num_heads * request.head_dim) return error.InvalidKvShape;
@@ -1336,6 +1357,10 @@ pub const MetalKvStorage = struct {
     fn hookDeinitWithBoundary(ctx: *anyopaque, _: std.mem.Allocator, cleanup: ?*const @import("../execution/retirement_sink.zig").Epoch) void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
         const allocator = self.allocator;
+        if (self.attention_match) |binding| {
+            self.attention_match = null;
+            binding.destroy(allocator);
+        }
         const cold_owner = self.cold_bank;
         defer if (cold_owner) |bank| {
             bank.store = null;
@@ -1374,6 +1399,11 @@ pub const MetalKvStorage = struct {
 
     fn releaseSequenceOp(ctx: *anyopaque, sequence_id: storage_runtime.SequenceId) void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match) |binding| if (binding.sequence == sequence_id) {
+            self.attention_match = null;
+            self.attention_match_revision +%= 1;
+            binding.destroy(self.allocator);
+        };
         self.releaseSequenceSlots(sequence_id);
     }
 
@@ -1391,6 +1421,13 @@ pub const MetalKvStorage = struct {
         retained_token_count: usize,
     ) void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match) |binding| if (binding.sequence == sequence_id and retained_token_count < binding.device.logical_length) {
+            const removed = binding.device.logical_length - retained_token_count;
+            if (binding.device.truncate(retained_token_count)) {
+                binding.rollback_tokens += @intCast(removed);
+            } else |_| binding.invalid = true;
+            self.attention_match_revision +%= 1;
+        };
         var it = self.slot_map.iterator();
         while (it.next()) |entry| {
             if (entry.key_ptr.sequence_id != sequence_id) continue;
@@ -1405,6 +1442,7 @@ pub const MetalKvStorage = struct {
         v_out: []f32,
     ) anyerror!void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         const num_kv_heads = gather.num_kv_heads;
         const head_dim = gather.head_dim;
         const token_width: usize = @as(usize, num_kv_heads) * @as(usize, head_dim);
@@ -1497,6 +1535,7 @@ pub const MetalKvStorage = struct {
         k_out: []f32,
     ) anyerror!void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         const token_width: usize = @as(usize, gather.num_kv_heads) * @as(usize, gather.head_dim);
         if (k_out.len < gather.token_count * token_width) return error.InvalidKvShape;
         const binding = self.slot_map.get(.{
@@ -1541,6 +1580,7 @@ pub const MetalKvStorage = struct {
         gather: storage_runtime.DeviceKvLayerGather,
     ) anyerror!storage_runtime.DeviceKvLayer {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         if (self.format != .raw_f32) return error.DeviceReadFallback;
         const token_width: usize = @as(usize, gather.num_kv_heads) * @as(usize, gather.head_dim);
         const byte_len = gather.token_count * token_width * @sizeOf(f32);
@@ -1590,6 +1630,7 @@ pub const MetalKvStorage = struct {
         gather: storage_runtime.DeviceKvLayerGather,
     ) anyerror!storage_runtime.DevicePagedKvLayer {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
         const num_kv_heads = gather.num_kv_heads;
         const head_dim = gather.head_dim;
         const token_width: usize = @as(usize, num_kv_heads) * @as(usize, head_dim);

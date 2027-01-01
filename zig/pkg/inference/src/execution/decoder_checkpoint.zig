@@ -28,6 +28,8 @@ const execution_control = @import("../execution_control.zig");
 const NativeDecodeState = @import("decode_state_runtime.zig").NativeDecodeState;
 const native_kv_checkpoint = runtime.kv.attention_match_checkpoint;
 const cuda_compute = if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig") else struct {};
+const metal_compute = if (build_options.enable_metal) @import("../ops/metal_compute.zig") else struct {};
+const metal_attention_match = if (build_options.enable_metal) @import("../ops/metal/attention_match.zig") else struct {};
 const decoder_storage = @import("decoder_storage.zig");
 const decoder_forward = @import("decoder_forward.zig");
 const mtpProfileTimestamp = decoder_forward.profileTimestamp;
@@ -86,15 +88,86 @@ fn hasForeignRoute(context: Context) bool {
     return context.routes.graph_runtime or context.routes.compiled_partition or context.routes.draft or context.routes.prompt_cache;
 }
 
-fn supportsPhysicalRoute(context: Context) bool {
-    if (comptime !build_options.enable_cuda) return false;
-    return cuda_compute.CudaCompute.attentionMatchReceiver(context.backend) != null and context.kv_dtype == .f16 and context.model.family == .gemma and
+pub const AttentionMatchActivity = struct { attention_calls: usize, donor_appends: usize, invalid: bool };
+
+/// The physical owner of a restored fitted cache: what checkpoint
+/// admission, restore and its checks need from a backend. CUDA also
+/// prepares (fits and exports) checkpoints; Metal restores them.
+const Receiver = union(enum) {
+    cuda: if (build_options.enable_cuda) *cuda_compute.CudaCompute else noreturn,
+    metal: if (build_options.enable_metal) *metal_compute.MetalCompute else noreturn,
+
+    fn of(cb: *const ops.ComputeBackend) ?Receiver {
+        if (comptime build_options.enable_cuda) {
+            if (cuda_compute.CudaCompute.attentionMatchReceiver(cb)) |compute| return .{ .cuda = compute };
+        }
+        if (comptime build_options.enable_metal) {
+            if (metal_compute.MetalCompute.attentionMatchReceiver(cb)) |compute| return .{ .metal = compute };
+        }
+        return null;
+    }
+
+    /// Whether the backend fits and exports checkpoints, not only restores them.
+    fn prepares(self: Receiver) bool {
+        return self == .cuda;
+    }
+
+    fn revision(self: Receiver, storage: *runtime.kv.storage_runtime.KvStorageRuntime) !u64 {
+        return switch (self) {
+            .cuda => |compute| if (comptime build_options.enable_cuda) cuda_compute.attentionMatchRevision(compute, storage) else unreachable,
+            .metal => if (comptime build_options.enable_metal) metal_attention_match.revision(storage) else unreachable,
+        };
+    }
+
+    fn activity(self: Receiver, storage: *runtime.kv.storage_runtime.KvStorageRuntime, sequence: runtime.kv.storage_runtime.SequenceId) !?AttentionMatchActivity {
+        return switch (self) {
+            .cuda => |compute| if (comptime !build_options.enable_cuda) unreachable else if (try cuda_compute.installedAttentionMatchActivity(compute, storage, sequence)) |value|
+                .{ .attention_calls = value.attention_calls, .donor_appends = value.donor_appends, .invalid = value.invalid }
+            else
+                null,
+            .metal => if (comptime !build_options.enable_metal) unreachable else if (try metal_attention_match.activity(storage, sequence)) |value|
+                .{ .attention_calls = value.attention_calls, .donor_appends = value.donor_appends, .invalid = value.invalid }
+            else
+                null,
+        };
+    }
+
+    /// Upload `saved` and install it on the fresh owner of `sequence`.
+    /// `append_tokens` bounds the request's appends (prompt suffix and
+    /// generated tokens), which sizes a backend with fixed capacity.
+    fn restore(self: Receiver, allocator: std.mem.Allocator, storage: *runtime.kv.storage_runtime.KvStorageRuntime, sequence: runtime.kv.storage_runtime.SequenceId, saved: native_kv_checkpoint.State, append_tokens: usize, expected_revision: u64, control: runtime.kv.attention_match.Control, diagnostic_only: bool) !void {
+        const limits: native_kv_checkpoint.Limits = native_kv_checkpoint.serving_limits;
+        switch (self) {
+            .cuda => |compute| {
+                if (comptime !build_options.enable_cuda) unreachable;
+                const device_storage = @import("../ops/cuda/attention_match_storage.zig");
+                const backend: device_storage.Backend = .{ .allocator = allocator, .context = &compute.ctx, .precision = .f16, .limits = limits };
+                const bound = @min(compute.ctx.device_allocations.snapshot().limit, 18 * 1024 * 1024 * 1024);
+                var uploaded: ?device_storage.DeviceState = try backend.upload(saved, bound, control);
+                defer if (uploaded) |*device| device.deinit();
+                try cuda_compute.restoreAttentionMatch(compute, storage, sequence, &uploaded, saved.tokens.len, expected_revision, bound, control, .{ .diagnostic_only = diagnostic_only });
+            },
+            .metal => |compute| {
+                if (comptime !build_options.enable_metal) unreachable;
+                const raw = compute.provider_impl.raw_decode_runtime orelse return error.UnsupportedAttentionMatchRoute;
+                var uploaded: ?metal_attention_match.DeviceState = try metal_attention_match.DeviceState.upload(allocator, raw, saved, .f16, limits, append_tokens, control);
+                defer if (uploaded) |*device| device.deinit();
+                try metal_attention_match.restore(storage, sequence, &uploaded, saved.tokens.len, expected_revision, control, diagnostic_only);
+            },
+        }
+    }
+};
+
+fn supportsPhysicalRoute(context: Context, prepare: bool) bool {
+    const receiver = Receiver.of(context.backend) orelse return false;
+    if (prepare and !receiver.prepares()) return false;
+    return context.kv_dtype == .f16 and context.model.family == .gemma and
         context.model.usesGemma4Channels() and !context.model.gemma4_mtp_assistant and !hasForeignRoute(context);
 }
 
 /// Validate the loaded route before tokenization, allocation or KV mutation.
 pub fn validateAdmission(context: Context, request: AdmissionRequest) !void {
-    if (!supportsPhysicalRoute(context) or context.identity == null or
+    if (!supportsPhysicalRoute(context, request.prepare) or context.identity == null or
         request.prepare == request.restoring or request.scheduled or request.has_media or !request.exact_hybrid or
         request.compaction or request.prompt_cache_requested or request.speculation)
         return error.UnsupportedAttentionMatchRoute;
@@ -306,7 +379,7 @@ pub const Shadow = struct {
     pub fn initEmpty(self: *@This(), runner: *Runtime) !void {
         if (self.manager != null or self.storage != null or self.state != null) return error.InvalidCompactionProbe;
         const dtype = runner.context.kv_dtype orelse return error.UnsupportedCompactionQueryDType;
-        if (runner.context.backend.kind() != .cuda or dtype != .f16) return error.UnsupportedCompactionQueryRoute;
+        if (Receiver.of(runner.context.backend) == null or dtype != .f16) return error.UnsupportedCompactionQueryRoute;
         var execution_scope = try runner.context.execution.acquireScope();
         defer if (execution_scope) |*scope| scope.deinit();
         try self.initUnderExecution(runner, dtype);
@@ -318,7 +391,12 @@ pub const Shadow = struct {
         std.debug.assert(self.manager == null and self.storage == null and self.state == null);
         self.manager = runtime.kv.manager.KvManager.init(runner.context.allocator);
         errdefer self.deinit();
-        const config = decoder_storage.checkpointPool(dtype, runner.context.model.*);
+        const backend: runtime.kv.pool.BackendKind = switch (runner.context.backend.kind()) {
+            .cuda => .cuda,
+            .metal => .metal,
+            else => return error.UnsupportedCompactionQueryRoute,
+        };
+        const config = decoder_storage.checkpointPool(backend, dtype, runner.context.model.*);
         const pool = try self.manager.?.addPool(config);
         self.storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(runner.context.allocator, config);
         try runner.context.backend.provisionKvDeviceWriteHook(&self.storage.?);
@@ -456,37 +534,31 @@ pub const Runtime = struct {
         var mapping: [256]u32 = undefined;
         const count = try resolveDonorGeometry(self.context.model, &donors, &mapping);
         _ = try resume_contract.validateWithControl(saved, .{ .identity = identity, .vocab_size = self.context.model.vocab_size, .max_logical_tokens = native_kv_checkpoint.max_context_tokens, .max_appended_tokens = 8192, .layer_donors = mapping[0..self.context.model.num_hidden_layers], .donors = donors[0..count] }, full_prompt, limits, control);
-        _ = try @import("../ops/cuda/attention_match_storage.zig").allocationBytesWithControl(saved, .f16, limits, control);
+        _ = try runtime.kv.attention_match_device_bytes.allocationBytesWithControl(saved, .f16, limits, control);
     }
 
     pub fn restoreAttentionMatchState(self: *Runtime, saved: runtime.kv.attention_match_checkpoint.State, full_prompt: []const u32, max_new_tokens: usize, diagnostic_only: bool, destination: *NativeDecodeState) ![]f32 {
-        if (comptime !build_options.enable_cuda) return error.UnsupportedAttentionMatchRoute;
-        const checkpoint = runtime.kv.attention_match_checkpoint;
-        const device_storage = @import("../ops/cuda/attention_match_storage.zig");
-        if (!supportsPhysicalRoute(self.context) or !destination.isPaged() or destination.isKvCompacted() or destination.total_tokens != 0 or destination.sequence_id != null or
+        if (!supportsPhysicalRoute(self.context, false) or !destination.isPaged() or destination.isKvCompacted() or destination.total_tokens != 0 or destination.sequence_id != null or
             self.context.model.num_hidden_layers == 0 or self.context.model.num_hidden_layers > 256)
             return error.UnsupportedAttentionMatchRoute;
         try self.validateAttentionMatchResume(saved, full_prompt, max_new_tokens);
-        const limits: checkpoint.Limits = native_kv_checkpoint.serving_limits;
         const control = self.context.work_control;
         const logits = try self.context.allocator.dupe(f32, saved.logits);
         errdefer self.context.allocator.free(logits);
         var execution_scope = try self.context.execution.acquireScope();
         defer if (execution_scope) |*scope| scope.deinit();
-        const compute = cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) orelse return error.UnsupportedAttentionMatchRoute;
+        const receiver = Receiver.of(self.context.backend) orelse return error.UnsupportedAttentionMatchRoute;
         const storage = destination.kv_storage orelse return error.UnsupportedAttentionMatchRoute;
         if (storage.sequences.items.len != 0 or storage.storage.config.store_cpu_bytes) return error.UnsupportedAttentionMatchRoute;
-        const revision = try cuda_compute.attentionMatchRevision(compute, storage);
+        const revision = try receiver.revision(storage);
         try control.check();
         // This request owner is disposable on any failure. Metadata establishes
         // the original logical positions without forwarding or replaying tokens.
         destination.allow_swa_ring = false;
         try destination.notePrefill(saved.tokens.len);
-        const backend: device_storage.Backend = .{ .allocator = self.context.allocator, .context = &compute.ctx, .precision = .f16, .limits = limits };
-        const bound = @min(compute.ctx.device_allocations.snapshot().limit, 18 * 1024 * 1024 * 1024);
-        var uploaded: ?device_storage.DeviceState = try backend.upload(saved, bound, control);
-        defer if (uploaded) |*device| device.deinit();
-        try cuda_compute.restoreAttentionMatch(compute, storage, destination.sequence_id orelse return error.InvalidCompactionProbe, &uploaded, saved.tokens.len, revision, bound, control, .{ .diagnostic_only = diagnostic_only });
+        const append_tokens = full_prompt.len - saved.tokens.len + max_new_tokens;
+        try receiver.restore(self.context.allocator, storage, destination.sequence_id orelse return error.InvalidCompactionProbe, saved, append_tokens, revision, control, diagnostic_only);
+        if (!diagnostic_only) std.log.info("attention_match_resume backend={s} restored_tokens={d} prompt_tokens={d} max_new_tokens={d} replayed_tokens=0", .{ @tagName(receiver), saved.tokens.len, full_prompt.len, max_new_tokens });
         return logits;
     }
 
@@ -495,13 +567,12 @@ pub const Runtime = struct {
     /// prefix or mutating the live request. This checks restore parity, not the
     /// lossy fit's quality against original full KV (qualified separately).
     pub fn verifyRestoredAttentionMatch(self: *Runtime, tokens: []const i64, logits: []const f32, source: *const NativeDecodeState) !void {
-        if (comptime !build_options.enable_cuda) return error.UnsupportedAttentionMatchRoute;
         if (tokens.len >= native_kv_checkpoint.max_context_tokens or tokens.len != source.total_tokens) return error.InvalidCompactionProbe;
         const answer_limit = @min(@as(usize, 16), native_kv_checkpoint.max_context_tokens - tokens.len);
         const checkpoint = runtime.kv.attention_match_checkpoint;
-        const compute = cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) orelse return error.UnsupportedAttentionMatchRoute;
+        const receiver = Receiver.of(self.context.backend) orelse return error.UnsupportedAttentionMatchRoute;
         const source_storage = source.kv_storage orelse return error.UnsupportedAttentionMatchRoute;
-        const source_revision = try cuda_compute.attentionMatchRevision(compute, source_storage);
+        const source_revision = try receiver.revision(source_storage);
         const source_sequence = source.sequence_id orelse return error.UnsupportedAttentionMatchRoute;
         const identity = self.context.identity orelse return error.UnsupportedKvIdentity;
         const limits: checkpoint.Limits = native_kv_checkpoint.serving_limits;
@@ -512,7 +583,7 @@ pub const Runtime = struct {
         var saved = blk: {
             var execution_scope = try self.context.execution.acquireScope();
             defer if (execution_scope) |*scope| scope.deinit();
-            if ((try cuda_compute.installedAttentionMatchActivity(compute, source_storage, source_sequence)) == null) return error.UnsupportedAttentionMatchRoute;
+            if ((try receiver.activity(source_storage, source_sequence)) == null) return error.UnsupportedAttentionMatchRoute;
             break :blk try self.snapshotAttentionMatchState(ids, logits, source, identity, limits, 2 * 1024 * 1024 * 1024);
         };
         defer saved.deinit();
@@ -558,8 +629,8 @@ pub const Runtime = struct {
         }
         if (!std.mem.eql(u8, std.mem.sliceAsBytes(clone_logits), std.mem.sliceAsBytes(fresh_logits))) return error.KvCheckpointResumeMismatch;
         if (source.total_tokens != tokens.len or source.sequence_id != source_sequence or
-            try cuda_compute.attentionMatchRevision(compute, source_storage) != source_revision) return error.CompactionSourceChanged;
-        const activity = (try cuda_compute.installedAttentionMatchActivity(compute, &fresh.storage.?, fresh.state.?.sequence_id.?)) orelse return error.InvalidCompactionProbe;
+            try receiver.revision(source_storage) != source_revision) return error.CompactionSourceChanged;
+        const activity = (try receiver.activity(&fresh.storage.?, fresh.state.?.sequence_id.?)) orelse return error.InvalidCompactionProbe;
         if (activity.invalid or fresh.state.?.total_tokens != tokens.len + appended or clone.state.?.total_tokens != fresh.state.?.total_tokens or
             (appended > 0 and (activity.attention_calls == 0 or activity.donor_appends == 0))) return error.KvCheckpointResumeMismatch;
         std.log.info("attention_match_restore wire_version={d} source_tokens={d} logical_tokens={d} greedy_comparisons={d} appended_tokens={d} attention_calls={d} donor_appends={d} checkpoint_roundtrip=1 fresh_owner=1 replayed_tokens=0 bitwise_logits=1 source_unchanged=1 invalid=0", .{ encoding.wireVersion(), tokens.len, fresh.state.?.total_tokens, comparisons, appended, activity.attention_calls, activity.donor_appends });
