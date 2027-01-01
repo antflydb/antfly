@@ -166,7 +166,9 @@ def preview(tmp_path_factory):
                     json={"query": "MATCH (a)-[r]->(b) RETURN count(r) AS edges"},
                     timeout=30,
                 )
-                if direct.status_code == 200 and direct.json()["rows"][0][0]["value"] in (6, "6"):
+                if direct.status_code == 200 and direct.json()["rows"][0][0][
+                    "value"
+                ] in (7, "7"):
                     break
                 assert time.monotonic() < deadline, direct.text
                 time.sleep(0.1)
@@ -219,7 +221,9 @@ def test_predicate_properties_change_how_stored_edges_are_read(preview):
         ("fay", "gus"),
     }
     assert _facts(
-        preview(":- transitive('REPORTS_TO').\nboss(P, B) :- 'REPORTS_TO'(P, B).", "boss")
+        preview(
+            ":- transitive('REPORTS_TO').\nboss(P, B) :- 'REPORTS_TO'(P, B).", "boss"
+        )
     ) == {("dana", "fay"), ("fay", "gus"), ("dana", "gus")}
     assert _facts(preview(":- inverse('PART_OF', has_part).", "has_part")) == {
         ("payments", "billing"),
@@ -284,4 +288,6 @@ def test_recursion_written_as_rules_is_reported_not_run(preview):
     assert body["evaluation"] == "fixpoint_required"
     assert "transitive" in body["reason"]
     assert "result" not in body and "cypher" not in body
-    assert {entry["name"]: entry["recursion"] for entry in body["predicates"]}["chain"] == "linear"
+    assert {entry["name"]: entry["recursion"] for entry in body["predicates"]}[
+        "chain"
+    ] == "linear"
