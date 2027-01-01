@@ -296,19 +296,13 @@ var metal_a4b_resident_default_state = std.atomic.Value(u8).init(0);
 
 /// The process's default placement for Metal A4B requests that name none,
 /// decided at the first call and kept: the load plan, the loader and each
-/// request resolve the envelope separately and must agree. Kill switch:
-/// `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident default
-/// whatever the host reports.
+/// request resolve the envelope separately and must agree. The live
+/// admission check alone decides; there is no override.
 pub fn metalA4bResidentDefault(system_memory_bytes: u64) bool {
     if (system_memory_bytes < metal_resident_a4b_min_system_bytes) return false;
     const decided = metal_a4b_resident_default_state.load(.acquire);
     if (decided != 0) return decided == 1;
-    const env = @import("antfly_platform").env;
-    const fallback_enabled = if (env.getenv("ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK")) |value|
-        !std.mem.eql(u8, value, "0")
-    else
-        true;
-    const info = if (fallback_enabled) runtime.tier.memory.currentSystemMemoryInfo() else null;
+    const info = runtime.tier.memory.currentSystemMemoryInfo();
     const fits = metalA4bResidentFitsLive(info);
     const wanted: u8 = if (fits) 1 else 2;
     if (metal_a4b_resident_default_state.cmpxchgStrong(0, wanted, .acq_rel, .acquire)) |previous| return previous == 1;

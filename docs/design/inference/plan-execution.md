@@ -1301,8 +1301,8 @@ names the shortfall. The load plan, the loader and each request resolve
 the envelope separately, which is why the answer is kept rather than
 sampled again. A request that asks for resident placement or a budget is
 not a default and is still refused when it does not fit; the reserve is
-unchanged. `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident
-default whatever the host reports.
+unchanged. There is no override (the former
+`ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK` is deleted).
 The model's own runtime is marked as having its routed experts resident when
 its provider is created (`antfly_metal_decode_runtime_set_resident_experts`,
 `gpt.Config.resident_experts`), and the kernel properties that pay only with
