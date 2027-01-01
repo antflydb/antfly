@@ -2754,6 +2754,35 @@ It also reports the intersection of the possible covered intervals. Client
 batches can precede worker execution, so this is a sequence alignment,
 not an elapsed-time trace of client blocking.
 
+Use `python3 scripts/bench/passage_checkpoint_windows.py "$TRIAL" --limit-rewrites`
+to check the entire chain using only `server.log`. It reports every
+published full WAL checkpoint at eight deltas with broad rewriting off,
+including builds during catch-up that have no writes after publication.
+The denominator covers all published full worker builds. Compare
+`phase_ns` with `pause_ns` for the same phase. Subtraction excludes explicit
+foreground yields but still includes CPU, storage waits and other stalls.
+Check the plan counters on each publication before crediting a planner.
+
+Two fresh Linux v0.3.x builds at 6,000 read IOPS used four-bit HBC,
+ordinary replay, centroid read-ahead, compact references, vector hash
+prefixes and compact metadata reads. The second added construction slabs.
+Each build reached the limit twice. The worker and pause columns below
+are seconds. The last three columns exclude explicit pauses.
+
+| Build and rewrite | Worker | Pauses | Overlay | Topology | Scans |
+|---|---:|---:|---:|---:|---:|
+| `6839f2b2c8` first | 130.73 | 25.16 | 5.25 | 27.89 | 62.93 |
+| `6839f2b2c8` second | 144.35 | 26.49 | 11.34 | 30.65 | 64.29 |
+| `8af03016a4` first | 151.72 | 27.80 | 25.45 | 44.98 | 43.70 |
+| `8af03016a4` second | 146.23 | 11.90 | 13.04 | 18.41 | 83.67 |
+
+The two rewrites accounted for 297.95 of 330.03 seconds of published full
+builds on the second tree. None of the four rewrites deferred patches or
+issued topology, scan or directory plan calls. The second rewrite overlapped
+the final catch-up on that tree and finished before the dense pass. Hold the
+depth limit fixed when comparing planned full rewrites. The separate trees
+and different revisions confound any attribution to the allocator alone.
+
 Use `ANTFLY_BENCH_FLATTEN_OVERLAY=1 ANTFLY_BENCH_SYNTHETIC_DIMS=1536`
 with `scripts/bench/run_hbc_flatten.sh` for the independent 300-IOPS
 checkpoint fixture. Each of two reversed passes compares the baseline,
@@ -4242,3 +4271,28 @@ raised first-pass p95 from 388 to 687 ms in frozen order and from 406
 to 1,296 ms in reverse order. All 3,264 timed results reproduced the
 archived reference. These measurements favor protecting hot filter
 blocks. They leave the production cache policy and allocator unchanged.
+
+#### Ordinal cursor at fixed filter order
+
+The paired test on the same retained 3.9M-row tree selected 74 common
+query vectors. With 512 MiB for the LSM cache, the three-copy filter
+averaged fewer than one streamed mapping per request. The two-copy filter
+averaged over 11,300. A regular one-in-three pattern exceeds the default
+span of two positions per requested ID. Enabling
+`ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED=1` raised the three-copy average
+to 9,522. The ordinary cursor ran twice in each order and the wider cursor
+once in each. All 1,776 requests including repeats matched the reference.
+
+The original 408-request schedule used a separate verified control with
+the same tree, worker and settings except for the cursor. Both passes
+matched the reference. Device reads include the entire worker cgroup.
+
+| Cursor | First p95 / p99 ms | Above 795 ms | First reads | Repeat p95 ms |
+|---|---:|---:|---:|---:|
+| Ordinary | 388 / 813 | 5 | 497,156 | 225 |
+| Wider | 402 / 605 | 1 | 496,841 | 211 |
+
+All six slow requests across the two first passes used three-copy filters.
+Three-copy p95 fell from 438 to 402 ms while two-copy p95 increased from
+364 to 408 ms. One pass per setting cannot establish a sustained change.
+Keep this setting experimental and report both cohorts independently.

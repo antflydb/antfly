@@ -18,7 +18,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from passage_checkpoint_windows import full_checkpoint, windows
+from passage_checkpoint_windows import full_checkpoint, limit_rewrites, windows
 
 
 class CheckpointWindowsTest(unittest.TestCase):
@@ -67,6 +67,74 @@ class CheckpointWindowsTest(unittest.TestCase):
         ):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 full_checkpoint([e.replace(target, bad) for e in self.events])
+
+    def limit_events(self):
+        start, worker, _, publication = self.events[:4]
+        stage = (
+            "dense posting checkpoint staging sequence=6 bytes=500 "
+            "overlay_ns=10 topology_ns=15 scans_ns=50 directory_ns=10 sync_ns=5 "
+            "total_ns=90 deferred_patches=6 generation=2 kind=full attempt=123_1 "
+            "overlay_pause_ns=1 topology_pause_ns=0 scans_pause_ns=25 "
+            "directory_pause_ns=0 sync_pause_ns=0"
+        )
+        return [
+            start,
+            stage,
+            worker,
+            publication
+            + " wal_prefix_bytes=42 chain_deltas=0 page_plan_calls=4 directory_plan_calls=2",
+        ]
+
+    def test_limit_rewrites_accounts_for_both_attempts_and_only_published_work(self):
+        first = self.limit_events()
+        second = [
+            e.replace("123_1", "567_1").replace("bytes=500", "bytes=600") for e in first
+        ]
+        second[-1] += " scan_plan_calls=5"
+        other = [
+            e.replace("123_1", "234_1").replace(
+                "broad_rewrite=false", "broad_rewrite=true"
+            )
+            for e in first
+        ]
+        unused = [e.replace("123_1", "456_1") for e in first[:-1]]
+        result = limit_rewrites(
+            first
+            + other
+            + unused
+            + ["dense posting checkpoint staging sequence=6 bytes=500"]
+            + second
+        )
+        self.assertEqual(result["published_full"], 3)
+        self.assertEqual(result["full_build_ns"], 300)
+        self.assertEqual(result["limit_build_ns"], 200)
+        a, b = result["rewrites"]
+        self.assertEqual([a["output_bytes"], b["output_bytes"]], [500, 600])
+        self.assertEqual(a["phase_ns"]["scans"], 50)
+        self.assertEqual(a["pause_ns"]["scans"], 25)
+        self.assertEqual(a["scan_plan_calls"], 0)
+        self.assertEqual(b["scan_plan_calls"], 5)
+        self.assertNotIn("attempt", str(result))
+
+    def test_limit_rewrites_rejects_misjoined_or_impossible_stage_receipts(self):
+        clean = self.limit_events()
+        for index, before, after in (
+            (1, "attempt=123_1", "attempt=124_1"),
+            (1, "bytes=500", "bytes=400"),
+            (1, "scans_pause_ns=25", "scans_pause_ns=51"),
+            (1, "total_ns=90", "total_ns=85"),
+            (1, "total_ns=90", "total_ns=110"),
+            (2, "build_pause_ns=50", "build_pause_ns=20"),
+            (2, "success=true", "success=false"),
+            (3, "wal_prefix_bytes=42", "wal_prefix_bytes=40"),
+            (3, "chain_deltas=0", "chain_deltas=1"),
+        ):
+            events = clean.copy()
+            events[index] = events[index].replace(before, after)
+            with self.subTest(change=after), self.assertRaises((ValueError, KeyError)):
+                limit_rewrites(events)
+        with self.assertRaises(ValueError):
+            limit_rewrites(clean + [clean[1]])
 
     def test_missing_calls_resets_failed_reads_and_unusable_alignment(self):
         cp = full_checkpoint(self.events)
