@@ -1441,7 +1441,7 @@ pub const MetalKvStorage = struct {
             const planes = try source.exactPlaneLayout(original, request.tokens, donor.heads, donor.dim);
             const width = @as(usize, donor.heads) * donor.dim;
             const binding = try destination.acquireBinding(.{ .sequence_id = request.destination_sequence, .layer_index = donor.layer }, 0, true, false);
-            try destination.reserveSlotCapacity(binding.slot, request.capacity, request.page_size, 0, planes.key_row_bytes, width);
+            try destination.reserveSlotCapacity(binding.slot, request.capacity, request.page_size, 0, planes.key_row_bytes, width, true);
             const target = try destination.slotInfo(binding.slot);
             const bytes = try std.math.mul(usize, request.tokens, planes.key_row_bytes);
             if (target.encoded_key_handle == null or target.v_handle == null or bytes > target.encoded_key_capacity or bytes > target.v_capacity) return error.DeviceKvCloneUnsupported;
