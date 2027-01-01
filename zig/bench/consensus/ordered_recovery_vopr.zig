@@ -65,7 +65,7 @@ fn OrderedRecovery(comptime members: anytype) type {
 
         pub const World = struct {
             nodes: *[members.len]Node, // the logs borrow stable addresses of their WALs
-            rng: std.Random.DefaultPrng = .init(172),
+            entropy: vopr.vopr_io.VoprIo,
             restarted: bool = false,
             lost_reply: [members.len]bool = @splat(false),
             healed: bool = false,
@@ -120,7 +120,7 @@ fn OrderedRecovery(comptime members: anytype) type {
                 const sender = &self.nodes[step.sender];
                 const proposer = &sender.proposals[step.position].?;
                 const receiver = &self.nodes[step.recipient].log.?;
-                const req = try proposer.p.request(step.recipient, self.rng.random());
+                const req = try proposer.p.request(step.recipient, self.entropy.randomSource());
                 const reply = receiver.record(req) catch |err| switch (err) {
                     error.MissingPayload => blk: {
                         try self.fetch(a, step.recipient, req.proposal.value);
@@ -151,7 +151,14 @@ fn OrderedRecovery(comptime members: anytype) type {
         };
 
         pub fn init(a: std.mem.Allocator) !World {
-            var w = World{ .nodes = try a.create([members.len]Node) };
+            return initWithSeed(a, 172);
+        }
+
+        pub fn initWithSeed(a: std.mem.Allocator, seed: u64) !World {
+            var w = World{
+                .entropy = try .init(.{ .required = .of(&.{.deterministic_entropy}), .seed = seed }),
+                .nodes = try a.create([members.len]Node),
+            };
             w.nodes.* = @splat(.{ .wal = .{ .allocator = a } });
             errdefer deinit(&w, a);
             for (0..members.len) |i| try w.open(a, i, true);
@@ -163,7 +170,7 @@ fn OrderedRecovery(comptime members: anytype) type {
                 for (0..quorum) |peer| {
                     const log = &w.nodes[peer].log.?;
                     try log.retain(value, request(i), command(i));
-                    _ = try leader.receive(&p, members[peer], try log.record(try p.request(peer, w.rng.random())));
+                    _ = try leader.receive(&p, members[peer], try log.record(try p.request(peer, w.entropy.randomSource())));
                 }
                 if (p.decided != value) return error.MissingClientReceipt;
             }
@@ -178,6 +185,7 @@ fn OrderedRecovery(comptime members: anytype) type {
                 w.nodes[i].wal.deinit();
             }
             a.destroy(w.nodes);
+            w.entropy.deinit();
         }
 
         fn offer(list: *vopr.transition.List, a: std.mem.Allocator, step: Step) !void {
@@ -308,7 +316,7 @@ fn exercise(comptime Scenario: type) !void {
     const single = @import("consensus_vopr_options").seed;
     for (0..if (single != null) @as(usize, 1) else 32) |offset| {
         const seed = single orelse @as(u64, offset);
-        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d}\n", .{ Scenario.name, seed });
+        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d} -Dstrip=true -Dlocal-inference=false\n", .{ Scenario.name, seed });
         var trace = try vopr.replay.checkedSeed(Scenario, a, .{ .seed = seed, .transition_budget = 1024 });
         defer trace.deinit();
         try std.testing.expect(trace.summary.?.transitions < 1024);

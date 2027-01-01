@@ -227,7 +227,7 @@ test "logical checkpoint resumes a mutated suffix with exact property history" {
 test "checked seed replays property violations and interrupted executions before reporting them" {
     const Probe = struct {
         starts: u8 = 0,
-        mode: enum { violation, interrupted, changed_prefix, changed_error, unexpected_success },
+        mode: enum { violation, interrupted, changed_prefix, changed_payload, changed_event, changed_error, unexpected_success },
     };
     const Case = struct {
         pub const name: []const u8 = "checked-seed-failure";
@@ -244,11 +244,14 @@ test "checked seed replays property violations and interrupted executions before
             return .{ .probe = probe };
         }
         pub fn deinit(_: *World, _: std.mem.Allocator) void {}
-        pub fn enumerate(_: *World, list: *transition.List, a: std.mem.Allocator) !void {
-            try list.append(a, .{ .id = FailingScenario.fault_id, .name = "toy.injected_fault", .kind = .fault });
+        pub fn enumerate(w: *World, list: *transition.List, a: std.mem.Allocator) !void {
+            const drift = w.step == 1 and w.probe.mode == .changed_payload and w.probe.starts == 2;
+            try list.append(a, .{ .id = FailingScenario.fault_id, .name = "toy.injected_fault", .kind = .fault, .parameter = @intFromBool(drift) });
         }
-        pub fn execute(w: *World, _: transition.Transition, _: *event.Sink, _: std.mem.Allocator) !outcome.TransitionOutcome {
+        pub fn execute(w: *World, _: transition.Transition, events: *event.Sink, a: std.mem.Allocator) !outcome.TransitionOutcome {
             w.step += 1;
+            const drift = w.step == 2 and w.probe.mode == .changed_event and w.probe.starts == 2;
+            try events.emitNamed(a, .domain, "toy.submit", @intFromBool(drift));
             if (w.step == 2 and w.probe.mode != .violation) {
                 if (w.probe.starts == 2 and w.probe.mode == .unexpected_success) return .applied();
                 if (w.probe.starts == 2 and w.probe.mode == .changed_error) return error.DifferentFailure;

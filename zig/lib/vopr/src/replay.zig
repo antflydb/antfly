@@ -24,6 +24,22 @@ const trace = @import("trace.zig");
 /// An execution error must recur with the same recorded prefix. A successful
 /// retry or different failure makes the original failure non-reproducible.
 pub fn checkedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config: runner.Config) !trace.Trace {
+    var recorded = try replayedSeed(Scenario, allocator, config);
+    errdefer recorded.deinit();
+    if (recorded.failures.items.len != 0 or recorded.summary.?.property_failures != 0) {
+        for (recorded.failures.items) |failure| {
+            std.debug.print("replayed failure {s} seed={d} step={d} {s} fingerprint={x}\n", .{
+                Scenario.name, config.seed.?, failure.index, failure.identity, failure.fingerprint,
+            });
+        }
+        return error.ReplayedScenarioFailure;
+    }
+    return recorded;
+}
+
+/// Return an exactly reproduced failure trace to callers that persist and
+/// reduce it. Interrupted executions must also reproduce before returning.
+pub fn replayedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config: runner.Config) !trace.Trace {
     const seed = config.seed orelse return error.MissingReplaySeed;
     var seeded = choice.Seeded.init(seed);
     var interrupted: ?trace.Trace = null;
@@ -33,6 +49,7 @@ pub fn checkedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config
         var source: choice.Replay = .{
             .records = if (prefix) |p| p.choices.items else &.{},
             .expected_transitions = if (prefix) |p| p.transitions.items else &.{},
+            .diagnostics = false,
         };
         var second: ?trace.Trace = null;
         defer if (second) |*partial| partial.deinit();
@@ -53,14 +70,6 @@ pub fn checkedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config
     errdefer recorded.deinit();
     var repeated = try exactWithContext(Scenario, allocator, &recorded, config.scenario_context);
     defer repeated.deinit();
-    if (recorded.failures.items.len != 0 or recorded.summary.?.property_failures != 0) {
-        for (recorded.failures.items) |failure| {
-            std.debug.print("replayed failure {s} seed={d} step={d} {s} fingerprint={x}\n", .{
-                Scenario.name, seed, failure.index, failure.identity, failure.fingerprint,
-            });
-        }
-        return error.ReplayedScenarioFailure;
-    }
     return recorded;
 }
 

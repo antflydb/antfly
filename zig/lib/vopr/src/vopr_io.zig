@@ -445,6 +445,16 @@ pub const VoprIo = struct {
         self.first_violation = null;
     }
 
+    /// Borrow this world's deterministic entropy for APIs taking std.Random.
+    /// The returned interface has the same lifetime as io().
+    pub fn randomSource(self: *VoprIo) std.Random {
+        return std.Random.init(self, struct {
+            fn fill(world: *VoprIo, bytes: []u8) void {
+                world.io().random(bytes);
+            }
+        }.fill);
+    }
+
     pub fn entropyCallCount(self: *const VoprIo) u64 {
         return self.random_calls;
     }
