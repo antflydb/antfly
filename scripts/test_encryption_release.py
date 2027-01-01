@@ -294,6 +294,17 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
 
 
 def test_release_requires_replica_retry_evidence_from_each_owner():
+    # The default Zig runner collapses successful shard tests into one
+    # aggregate. Both HTTP targets must publish individual outcomes.
+    benches = (
+        Path(__file__).resolve().parents[1] / "zig/pkg/antfly/build/benches.zig"
+    ).read_text()
+    http = benches.split("const http_tests = b.addTest(", 1)[1].split("});", 1)[0]
+    assert '.filters = &.{"QuePaxa HTTP"}' in http
+    assert (
+        '.test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }'
+        in http
+    )
     ladder = (
         Path(__file__).resolve().parents[1] / "scripts/ci/zig-statement-ladder.sh"
     ).read_text()

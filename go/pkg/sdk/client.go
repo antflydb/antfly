@@ -466,18 +466,7 @@ func queryRetryAfterSeconds(header http.Header) int {
 }
 
 func isQueryTemporarilyUnavailableCode(code string) bool {
-	switch code {
-	case "doc_identity_unavailable",
-		"read_requires_primary",
-		"standby_read_unavailable",
-		"distributed_query_unavailable",
-		"storage_read_temporarily_unavailable",
-		"index_rebuilding",
-		"query_embedding_temporarily_unavailable":
-		return true
-	default:
-		return false
-	}
+	return oapi.QueryTemporarilyUnavailableErrorCode(code).Valid()
 }
 
 func isIndexMutationTemporarilyUnavailableCode(code string) bool {
