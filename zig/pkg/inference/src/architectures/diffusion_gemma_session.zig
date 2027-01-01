@@ -465,6 +465,9 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
                 self.projector.?.max_image_tokens = try imageTokenBudget(a, path, backend_kind);
+                // The shared Gemma 4 tower keeps its weights resident as
+                // projector constants and replays its recorded forward.
+                if (comptime backend_kind == .cuda) self.device.gemma4.projector_residency = true;
             }
             errdefer if (self.projector) |source| source.close();
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));

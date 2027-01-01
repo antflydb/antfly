@@ -200,6 +200,11 @@ pub const State = struct {
     chunked_upload: bool = false,
     temp_lru: bool = false,
     projector_cache_enabled: bool = false,
+    /// A model outside the Gemma 4 profile that runs the Gemma 4 vision
+    /// tower (DiffusionGemma) and keeps its projector for its lifetime:
+    /// the tower's weights stay resident as projector constants, so each
+    /// request borrows them and the planned tower replays.
+    projector_residency: bool = false,
     projector_lossless_f16: bool = false,
     projector_precision: enum { standard, qualified, range_safe } = .standard,
     projector_residual_terms: usize = 3,
@@ -1853,7 +1858,7 @@ pub fn residentA4bHd72VisionDefaults(self: *const CudaCompute) bool {
 /// token). `ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY=0` turns it off for
 /// models without a native plan; models with one keep it regardless.
 pub fn projectorResidencyRequested(self: *const CudaCompute) bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY", self.capability_profile == .gemma4);
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY", self.capability_profile == .gemma4 or self.gemma4.projector_residency);
 }
 
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {

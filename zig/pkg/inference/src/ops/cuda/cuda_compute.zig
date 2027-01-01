@@ -15816,7 +15816,7 @@ pub fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?C
     const policy = @import("../../models/embedding_gemma2_weight_cache.zig");
     const embedding_key = self.capability_profile == .embedding_gemma2 and std.mem.startsWith(u8, key, "audio_tower.prepared.");
     const lighton_key = self.capability_profile == .lightonocr3 and self.lighton.norm_weight_cache_enabled and std.mem.startsWith(u8, key, "lighton.norm_weight.");
-    const projector_key = self.capability_profile == .gemma4 and
+    const projector_key = (self.capability_profile == .gemma4 or self.gemma4.projector_residency) and
         (self.gemma4.native_plan != null or gemma4_family.projectorResidencyRequested(self)) and
         std.mem.startsWith(u8, key, "projector.weight.");
     if (key.len > 256 or (!embedding_key and !lighton_key and !projector_key)) return null;
