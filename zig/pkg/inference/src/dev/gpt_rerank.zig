@@ -98,6 +98,10 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     // this one process; plans cannot be turned back on once off.
     const arms: []const Arm = if (compare) &.{ .planned, .eager } else if (eager) &.{.eager} else &.{.planned};
     for (arms) |arm| {
+        if (arm == .eager and model.session.backend() == .native) {
+            std.debug.print("arm=eager skipped: native text rerankers score only through their plan\n", .{});
+            continue;
+        }
         if (arm == .eager) session_factory.disableSessionPlans(model.session);
         for (inputs.items) |path| {
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
