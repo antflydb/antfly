@@ -62365,9 +62365,22 @@ const RemoteMetadataSource = struct {
     }
 
     fn fetchPoint(self: *RemoteMetadataSource, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
+        // A point read after a shard quorum must still prove the current
+        // catalog route. Try every voter promptly, then allow a slow
+        // quorum to use the remaining time. Never fall back to applied
+        // state or refresh the caller's deadline.
+        const remaining = budget.deadline_ns.? -| budget.nowNs();
+        var mode: PointMode = if (!linearizable)
+            .applied
+        else if (self.base_uris.len > 1 and remaining / self.base_uris.len > point_probe_ns)
+            .probe
+        else
+            .authoritative;
         while (true) {
-            return self.readTableRoutingPass(table_name, budget, linearizable, null) catch |err| {
-                if (!retryRoutingRead(err)) return err;
+            return self.readTableRoutingPass(table_name, budget, mode, null) catch |err| {
+                const short_timeout = mode == .probe and err == error.CatalogRoutingSnapshotTimeout;
+                if (!short_timeout and !retryRoutingRead(err)) return err;
+                if (mode == .probe) mode = .authoritative;
                 try waitForRoutingRead(budget);
                 continue;
             };
@@ -62383,7 +62396,7 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         // Admission already tried a point read. Give each peer one chance
         // under the remaining budget without a read-index or admin fallback.
-        return self.readTableRoutingPass(table_name, self.routingRetryBudget(budget), false, minimum);
+        return self.readTableRoutingPass(table_name, self.routingRetryBudget(budget), .applied, minimum);
     }
 
     fn routingRetryBudget(self: *RemoteMetadataSource, input: antfly.public_api.table_catalog.RoutingBudget) antfly.public_api.table_catalog.RoutingBudget {
@@ -62414,13 +62427,17 @@ const RemoteMetadataSource = struct {
         try budget.sleepNs(@min(budget.deadline_ns.? -| budget.nowNs(), 10 * std.time.ns_per_ms));
     }
 
+    const PointMode = enum { applied, probe, authoritative };
+    const point_probe_ns: u64 = catalog_delivery.initial_read_probe_ms * std.time.ns_per_ms;
+
     fn readTableRoutingPass(
         self: *RemoteMetadataSource,
         table_name: []const u8,
         budget: antfly.public_api.table_catalog.RoutingBudget,
-        linearizable: bool,
+        mode: PointMode,
         minimum: ?antfly.metadata_api.CatalogRoutingChangeToken,
     ) !antfly.metadata_api.CatalogRoutingSnapshot {
+        const linearizable = mode != .applied;
         try budget.checkpoint();
         const deadline = budget.deadline_ns.?;
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
@@ -62440,18 +62457,27 @@ const RemoteMetadataSource = struct {
             try budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             const index = endpoints.index(attempt);
+            const now = self.awakeNs();
+            const share = catalogRoutingAttemptDeadline(now, deadline, self.base_uris.len - attempt + legacy_endpoints.items.len);
             const attempt_budget: antfly.metadata_http_client.RequestBudget = .{
-                .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt + legacy_endpoints.items.len),
+                .deadline_ns = if (mode == .probe) @min(share, now +| point_probe_ns) else share,
                 .io = self.io,
                 .cancellation = &cancellation,
             };
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var metadata_client = self.metadataClient(arena.allocator());
+            var trace = @import("../replication/read_admission.zig").AdmissionTrace.start(switch (mode) {
+                .applied => "catalog_point_applied",
+                .probe => "catalog_point_probe",
+                .authoritative => "catalog_point_authoritative",
+            });
+            defer trace.finish();
             var parsed = (if (linearizable)
                 metadata_client.fetchLinearizableTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)
             else
                 metadata_client.fetchTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)) catch |err| {
+                if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                 if (permissionFailure(err)) return err;
                 if (err == error.UnsupportedOperation) {
                     if (minimum != null) {
@@ -62465,6 +62491,7 @@ const RemoteMetadataSource = struct {
                 continue;
             };
             defer parsed.deinit();
+            trace.enter("catalog_point_copy");
             if (minimum) |required| {
                 const token = antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(parsed.value);
                 if (!token.authorityEql(required) or token.revision < required.revision) {
@@ -71411,6 +71438,99 @@ fn consumerTests() type {
                     .canceled => try std.testing.expectError(error.RestoreJobFenced, result),
                 }
                 try std.testing.expectEqual(@as(usize, if (mode == .forbidden) 1 else 2), fake.calls);
+            }
+        }
+
+        test "remote table routing bounds slow authority probes and preserves the original deadline" {
+            const Http = antfly.common.http;
+            const Scenario = enum { healthy_second, slow_roster, short, single, applied, canceled, denied, expired };
+            const Probe = struct {
+                scenario: Scenario,
+                ns: u64 = 0,
+                calls: u8 = 0,
+                stopped: std.atomic.Value(bool) = .init(false),
+
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.ns };
+                }
+
+                fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    self.ns += @intCast(timeout.duration.raw.nanoseconds);
+                }
+
+                fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: Http.HttpRequest) !Http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const path = if (self.scenario == .applied) "/table-routing-snapshot" else "/linearizable-table-routing-snapshot";
+                    try std.testing.expect(std.mem.endsWith(u8, request.uri, path));
+                    self.calls += 1;
+                    const ms = request.timeout_ms.?;
+                    try std.testing.expectEqual(ms, try std.fmt.parseInt(u32, request.header("X-Antfly-Routing-Remaining-Ms").?, 10));
+                    const expected: u32 = switch (self.scenario) {
+                        .single => 4800,
+                        .applied => 1600,
+                        .short => 200,
+                        // Three capped contacts plus the ordinary 10 ms
+                        // delay leave 3290 ms to share across the roster.
+                        .slow_roster => if (self.calls == 4) 1097 else 500,
+                        else => 500,
+                    };
+                    try std.testing.expectEqual(expected, ms);
+                    if (self.scenario == .denied) return .{ .status = 403 };
+                    if (self.scenario == .canceled) self.stopped.store(true, .release);
+                    if (self.scenario == .expired) self.ns += 4800 * std.time.ns_per_ms;
+                    if (self.scenario == .canceled or self.scenario == .expired or
+                        (self.scenario == .slow_roster and self.calls <= 3) or
+                        (self.scenario == .healthy_second and self.calls == 1))
+                    {
+                        self.ns += @as(u64, ms) * std.time.ns_per_ms;
+                        return .{ .status = 504 };
+                    }
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, antfly.metadata_api.CatalogRoutingSnapshot{
+                        .metadata_group_id = 9,
+                        .metadata_incarnation = @splat('1'),
+                        .catalog_revision = 17,
+                        .tables = &.{},
+                        .ranges = &.{},
+                    }, .{}) };
+                }
+            };
+
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Probe.now;
+            vtable.sleep = Probe.sleep;
+            const peers = [_][]const u8{ "http://one.test", "http://two.test", "http://three.test" };
+            for (std.enums.values(Scenario)) |scenario| {
+                var probe: Probe = .{ .scenario = scenario };
+                const io: std.Io = .{ .userdata = &probe, .vtable = &vtable };
+                const roster: []const []const u8 = if (scenario == .single) peers[0..1] else &peers;
+                var source = try RemoteMetadataSource.initWithRequestExecutors(
+                    std.testing.allocator,
+                    roster,
+                    &.{.{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } }},
+                    io,
+                );
+                defer source.deinit();
+                var budget = source.catalogSource().budget(if (scenario == .short) 600 * std.time.ns_per_ms else 4800 * std.time.ns_per_ms);
+                budget.cancellation = .fromAtomic(&probe.stopped);
+                const read = RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, scenario != .applied);
+                switch (scenario) {
+                    .canceled => try std.testing.expectError(error.Canceled, read),
+                    .expired => try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, read),
+                    .denied => try std.testing.expectError(error.Forbidden, read),
+                    else => {
+                        var snapshot = try read;
+                        defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &snapshot);
+                        try std.testing.expectEqual(17, snapshot.catalog_revision);
+                    },
+                }
+                const calls: u8 = switch (scenario) {
+                    .healthy_second => 2,
+                    .slow_roster => 4,
+                    else => 1,
+                };
+                try std.testing.expectEqual(calls, probe.calls);
             }
         }
 

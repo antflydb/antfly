@@ -328,6 +328,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "system catalog native owner endpoints use only compact exact-store peers and inherited budgets",
         "system catalog read peer ",
         "system catalog remote reads survive elections without skipping peers or extending budgets",
+        "remote table routing bounds slow authority probes",
         "remote table routing retries executor saturation within its original budget",
         "remote diagnostic snapshot refresh shares the cache and retries executor saturation",
         "system catalog remote reads spend one caller budget across bounded RPC attempts",
