@@ -58,11 +58,21 @@ pidfile=$D/$name.pid
 if [ "$cmd" = stop ]; then
   if [ -f "$pidfile" ]; then
     p=$(cat "$pidfile")
-    kill "$p" 2>/dev/null
-    for i in $(seq 30); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
-    kill -9 "$p" 2>/dev/null
-    # vLLM's engine is a child in the server's own session (setsid above).
-    kill -9 -- "-$p" 2>/dev/null
+    # The server's session (setsid above) also holds our worker or vLLM's
+    # engine core. List its members by pid before signalling any of them,
+    # and signal only those pids: never a process group or session, which
+    # on a shared host can reach processes that are not ours.
+    members=$p
+    [ -n "$SETSID" ] && [ -n "$p" ] && members=$(ps -o pid= --sid "$p" 2>/dev/null | tr -s ' \n' ' ')
+    [ -n "$members" ] || members=$p
+    kill $members 2>/dev/null
+    for i in $(seq 30); do
+      alive=
+      for m in $members; do kill -0 "$m" 2>/dev/null && alive=1; done
+      [ -z "$alive" ] && break
+      sleep 1
+    done
+    kill -9 $members 2>/dev/null
     : > "$pidfile"
   fi
   exit 0
