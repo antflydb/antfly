@@ -28193,7 +28193,8 @@ Neither is done.
 
 ### Tests and checks
 
-- `zig build check -Dstrip=true`, with and without `-Dcuda=true` (laptop).
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true` (stinkbug,
+  3951b6b3ad, the merged head).
 - Filtered Metal Debug tests (stinkbug, `-Dtest-architectures=gpt`, run from
   `zig/pkg/inference`): 165 selected, 149 passed, 16 skipped. Filters: "a
   device write from a sole sequence", "Metal compressed cyclic append",
