@@ -433,6 +433,19 @@ static void antfly_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange rang
 // F16 values for each of the eight SIMD groups.
 #define ANTFLY_METAL_GQA_KV_GROUP_STAGE_BYTES(head_dim) \
     (8u * (uint32_t)(head_dim) * 2u + (2u * 8u * 32u + 8u * 32u + 64u + 8u + 8u) * 4u + 8u * 64u * 2u)
+// The key-group stage serves eight query heads a key head from 512 keys and
+// runs at least this many threadgroups (key heads times splits) where the
+// history has the keys: one key head takes 64 splits, two take 32. Its merge
+// takes up to 128 splits.
+#define ANTFLY_METAL_GQA_KV_GROUP_MIN_KEYS 512u
+#define ANTFLY_METAL_GQA_KV_GROUP_MIN_THREADGROUPS 64u
+#define ANTFLY_METAL_GQA_KV_GROUP_MAX_SPLITS 128u
+// Four SIMD groups a pair of query heads of one key head and split, each
+// group reading a row once for both heads, from 2,048 keys (four heads a key
+// head): maxima and masses for four groups a head, and the value sums of the
+// three groups that do not write the partials.
+#define ANTFLY_METAL_GQA_SHARED_ROWS_MIN_KEYS 2048u
+#define ANTFLY_METAL_GQA_SHARED_ROWS_WIDE_STAGE_BYTES ((2u * 4u + 3u * 512u) * 4u * 2u)
 #define ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_THREADS 256u
 #define ANTFLY_METAL_DECODE_GQA_SPLIT_REDUCE_THREADS 256u
 #define ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(head_dim) \
@@ -1973,11 +1986,14 @@ typedef struct antfly_metal_decode_runtime {
     // Split-K f16 paged GQA candidate. Stage 1 shares each KV head across
     // Gemma4's four query heads; stage 2 stably merges up to 32 context splits.
     id<MTLComputePipelineState> attention_decode_gqa_split_stage_pipeline;
-    // The SWA HD256 head-split stage (a SIMD group a query head and split).
-    id<MTLComputePipelineState> attention_decode_gqa_head_split_hd256_pipeline;
-    // Every query head of a key head in one threadgroup, HD512: eight heads,
-    // then four.
-    id<MTLComputePipelineState> attention_decode_gqa_kv_group_pipelines[2];
+    // The head-split stage (a SIMD group a query head and split), indexed by
+    // head width: 256, then 512.
+    id<MTLComputePipelineState> attention_decode_gqa_head_split_pipelines[2];
+    // Four SIMD groups a pair of query heads of one key head and split.
+    id<MTLComputePipelineState> attention_decode_gqa_shared_rows_wide_pipeline;
+    // Eight query heads of a key head in one threadgroup, HD512.
+    id<MTLComputePipelineState> attention_decode_gqa_kv_group_pipeline;
+    id<MTLComputePipelineState> attention_decode_gqa_kv_group_reduce_pipeline;
     uint64_t paged_gqa_kv_group_calls;
     id<MTLComputePipelineState> attention_decode_gqa_split_reduce_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_batch_stage_pipeline;
@@ -1988,8 +2004,8 @@ typedef struct antfly_metal_decode_runtime {
     // One sequence's one-query rows in one dispatch per stage (a speculative
     // verify): the row form of each split stage, then of the reduce
     // (`antfly_metal_split_rows_pipeline`). Made on first use.
-    id<MTLComputePipelineState> split_rows_pipelines[5];
-    bool split_rows_pipelines_tried[5];
+    id<MTLComputePipelineState> split_rows_pipelines[7];
+    bool split_rows_pipelines_tried[7];
     uint64_t split_rows_batch_calls, split_rows_batch_rows;
     id<MTLComputePipelineState> lightonocr3_gqa_split_stage_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_reduce_pipeline;
@@ -26676,6 +26692,125 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "}\n"
            "\n"
+           "// A long history's stage for R query heads that share a key head: four SIMD\n"
+           "// groups take one head group and split, each walking every fourth block of\n"
+           "// the split's keys, and merge their sums in threadgroup memory. A SIMD group\n"
+           "// loads a key or value row once and uses it for each of its R heads, so a\n"
+           "// block is read once for every R heads instead of once a head. Group 0 keeps\n"
+           "// its sums in registers through the merge; threadgroup memory holds the\n"
+           "// other three groups'. The partials keep the split-innermost layout.\n"
+           "template<uint HD, uint R> inline void paged_gqa_f16_shared_rows_wide_stage(\n"
+           "    device const float *query, device const uchar *key_bytes, device const uchar *value_bytes,\n"
+           "    device const uint *pages, device float4 *partials, constant antfly_metal_paged_attention_params &p,\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule, threadgroup char *scratch,\n"
+           "    ushort lane, ushort simd, uint qi, uint head_group, uint split) {\n"
+           "    constexpr uint E4 = HD / 128;\n"
+           "    constexpr uint G = 4;\n"
+           "    const uint split_count = schedule.split_count;\n"
+           "    if (p.head_dim != HD || qi >= p.q_len || split >= split_count || p.num_kv_heads == 0) return;\n"
+           "    const uint ratio = p.num_heads / p.num_kv_heads;\n"
+           "    const uint head = head_group * R;\n"
+           "    if (ratio % R != 0 || head + R > p.num_heads) return;\n"
+           "    const uint kv_head = head / ratio;\n"
+           "    const ulong row_halfs = p.num_kv_heads * HD;\n"
+           "    const uint column = uint(lane) * (HD / 32);\n"
+           "    const float scale = rsqrt(float(HD));\n"
+           "    const uint qh = qi * p.num_heads + head;\n"
+           "    const device half *keys = (const device half *)key_bytes + kv_head * HD + column;\n"
+           "    const device half *values = (const device half *)value_bytes + kv_head * HD + column;\n"
+           "    float4 qv[R][E4], accum[R][E4];\n"
+           "    float maximum[R], mass[R];\n"
+           "    for (uint r = 0; r < R; ++r) {\n"
+           "        const device packed_float4 *q4 = (const device packed_float4 *)(query + (qh + r) * HD + column);\n"
+           "        for (uint i = 0; i < E4; ++i) { qv[r][i] = float4(half4(float4(q4[i]) * scale)); accum[r][i] = 0; }\n"
+           "        maximum[r] = -3.402823466e+38f;\n"
+           "        mass[r] = 0;\n"
+           "    }\n"
+           "    const uint query_pos = p.query_position_offset + qi;\n"
+           "    for (uint first = (split + uint(simd) * split_count) * 32; first < p.kv_tokens; first += split_count * G * 32) {\n"
+           "        const uint key = first + uint(lane);\n"
+           "        uint physical = key < p.kv_tokens ? antfly_attention_page_token(pages, p, key) : ~0u;\n"
+           "        if (physical != ~0u) {\n"
+           "            const uint key_pos = p.kv_position_offset + key;\n"
+           "            if (key_pos > query_pos || (p.sliding_window != 0 && query_pos - key_pos >= p.sliding_window)) physical = ~0u;\n"
+           "        }\n"
+           "        float score[R], weight[R];\n"
+           "        for (uint r = 0; r < R; ++r) score[r] = -3.402823466e+38f;\n"
+           "        for (ushort t = 0; t < 32; ++t) {\n"
+           "            const uint row = simd_broadcast(physical, t);\n"
+           "            if (row == ~0u) continue;\n"
+           "            const device packed_half4 *k = (const device packed_half4 *)(keys + ulong(row) * row_halfs);\n"
+           "            float4 kk[E4];\n"
+           "            for (uint i = 0; i < E4; ++i) kk[i] = float4(half4(k[i]));\n"
+           "            for (uint r = 0; r < R; ++r) {\n"
+           "                float sum = 0;\n"
+           "                for (uint i = 0; i < E4; ++i) sum += dot(kk[i], qv[r][i]);\n"
+           "                sum = simd_sum(sum);\n"
+           "                if (lane == t && isfinite(sum)) score[r] = sum;\n"
+           "            }\n"
+           "        }\n"
+           "        for (uint r = 0; r < R; ++r) {\n"
+           "            const float next = max(maximum[r], simd_max(score[r]));\n"
+           "            float correction = 1;\n"
+           "            weight[r] = 0;\n"
+           "            if (next > -3.0e+38f) {\n"
+           "                correction = maximum[r] > -3.0e+38f ? exp(maximum[r] - next) : 0;\n"
+           "                weight[r] = score[r] > -3.0e+38f ? exp(score[r] - next) : 0;\n"
+           "            }\n"
+           "            mass[r] = mass[r] * correction + simd_sum(weight[r]);\n"
+           "            maximum[r] = next;\n"
+           "            for (uint i = 0; i < E4; ++i) accum[r][i] *= correction;\n"
+           "        }\n"
+           "        for (ushort t = 0; t < 32; ++t) {\n"
+           "            float w[R];\n"
+           "            bool live = false;\n"
+           "            for (uint r = 0; r < R; ++r) { w[r] = simd_broadcast(weight[r], t); live = live || w[r] != 0; }\n"
+           "            if (!live) continue;\n"
+           "            const device packed_half4 *v = (const device packed_half4 *)(values + ulong(simd_broadcast(physical, t)) * row_halfs);\n"
+           "            float4 vv[E4];\n"
+           "            for (uint i = 0; i < E4; ++i) vv[i] = float4(half4(v[i]));\n"
+           "            for (uint r = 0; r < R; ++r) {\n"
+           "                if (w[r] == 0) continue;\n"
+           "                for (uint i = 0; i < E4; ++i) accum[r][i] += vv[i] * w[r];\n"
+           "            }\n"
+           "        }\n"
+           "    }\n"
+           "    constexpr uint hd4 = HD / 4;\n"
+           "    threadgroup float *stats = (threadgroup float *)scratch;\n"
+           "    threadgroup float4 *sums = (threadgroup float4 *)(stats + 2 * G * R);\n"
+           "    if (lane == 0) for (uint r = 0; r < R; ++r) {\n"
+           "        stats[r * 2 * G + simd] = maximum[r];\n"
+           "        stats[r * 2 * G + G + simd] = mass[r];\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float merged[R];\n"
+           "    for (uint r = 0; r < R; ++r) {\n"
+           "        merged[r] = stats[r * 2 * G];\n"
+           "        for (uint g = 1; g < G; ++g) merged[r] = max(merged[r], stats[r * 2 * G + g]);\n"
+           "        const float share = maximum[r] > -3.0e+38f ? exp(maximum[r] - merged[r]) : 0.0f;\n"
+           "        for (uint i = 0; i < E4; ++i) {\n"
+           "            accum[r][i] = accum[r][i] * share;\n"
+           "            if (simd != 0) sums[((uint(simd) - 1) * R + r) * hd4 + uint(lane) * E4 + i] = accum[r][i];\n"
+           "        }\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (simd != 0) return;\n"
+           "    for (uint r = 0; r < R; ++r) {\n"
+           "        for (uint i = 0; i < E4; ++i) {\n"
+           "            float4 total = accum[r][i];\n"
+           "            for (uint g = 1; g < G; ++g) total += sums[((g - 1) * R + r) * hd4 + uint(lane) * E4 + i];\n"
+           "            partials[((qh + r) * hd4 + uint(lane) * E4 + i) * split_count + split] = total;\n"
+           "        }\n"
+           "        if (lane == 0) {\n"
+           "            float total = 0;\n"
+           "            for (uint g = 0; g < G; ++g) total += stats[r * 2 * G + g] > -3.0e+38f ? stats[r * 2 * G + G + g] * exp(stats[r * 2 * G + g] - merged[r]) : 0.0f;\n"
+           "            device float *out = (device float *)(partials + p.q_len * p.num_heads * hd4 * split_count);\n"
+           "            out[(qh + r) * (2 * split_count) + split] = total;\n"
+           "            out[(qh + r) * (2 * split_count) + split_count + split] = merged[r];\n"
+           "        }\n"
+           "    }\n"
+           "}\n"
+           "\n"
            "// One threadgroup serves every query head of a key head (R of them, 4 or 8)\n"
            "// over one split of the keys, so each key and value row is read once for all\n"
            "// R heads. Eight SIMD groups: for each block of 32 keys, group (t, h) scores\n"
@@ -26809,14 +26944,63 @@ static NSString *antfly_metal_shader_source(void) {
            "        stats[(head0 + tid) * (2 * split_count) + split_count + split] = sm[tid];\n"
            "    }\n"
            "}\n"
+           "\n"
+           "// The merge for the key-group stage, which may run up to 128 splits: lane l\n"
+           "// folds splits l, l + 32, l + 64 and l + 96 in that order before the\n"
+           "// SIMD-group sums. With 32 splits or fewer only the first term exists, and\n"
+           "// every sum is the generic merge's, in its order.\n"
+           "template<uint HD> inline void paged_gqa_kv_group_reduce(\n"
+           "    device const float4 *partials, device float4 *output, constant antfly_metal_paged_attention_params &p,\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule, ushort lane, ushort simd, uint qi, uint h) {\n"
+           "    constexpr uint F = 4;\n"
+           "    const uint split_count = schedule.split_count;\n"
+           "    if (qi >= p.q_len || h >= p.num_heads || p.head_dim != HD || split_count == 0 || split_count > 32 * F ||\n"
+           "        schedule.reduce_simdgroups == 0) return;\n"
+           "    constexpr uint hd4 = HD / 4;\n"
+           "    const uint qh = qi * p.num_heads + h;\n"
+           "    const device float *stats = (const device float *)(partials + p.q_len * p.num_heads * hd4 * split_count);\n"
+           "    float mass[F], maxima[F], weight[F];\n"
+           "    float local = -3.402823466e+38f;\n"
+           "    for (uint k = 0; k < F; ++k) {\n"
+           "        const uint s = uint(lane) + 32u * k;\n"
+           "        mass[k] = s < split_count ? stats[qh * (2 * split_count) + s] : 0.0f;\n"
+           "        maxima[k] = s < split_count ? stats[qh * (2 * split_count) + split_count + s] : -3.402823466e+38f;\n"
+           "        local = max(local, maxima[k]);\n"
+           "    }\n"
+           "    const float merged = simd_max(local);\n"
+           "    float folded = 0.0f;\n"
+           "    for (uint k = 0; k < F; ++k) {\n"
+           "        const uint s = uint(lane) + 32u * k;\n"
+           "        weight[k] = s < split_count && mass[k] > 0.0f ? exp(maxima[k] - merged) : 0.0f;\n"
+           "        if (k == 0) folded = mass[0] * weight[0];\n"
+           "        else if (s < split_count) folded += mass[k] * weight[k];\n"
+           "    }\n"
+           "    const float denom = simd_sum(folded);\n"
+           "    const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;\n"
+           "    for (uint d4 = simd; d4 < hd4; d4 += schedule.reduce_simdgroups) {\n"
+           "        float4 value = uint(lane) < split_count ? partials[(qh * hd4 + d4) * split_count + lane] * weight[0] : float4(0.0f);\n"
+           "        for (uint k = 1; k < F; ++k) {\n"
+           "            const uint s = uint(lane) + 32u * k;\n"
+           "            if (s < split_count) value += partials[(qh * hd4 + d4) * split_count + s] * weight[k];\n"
+           "        }\n"
+           "        const float4 sum = simd_sum(value);\n"
+           "        if (lane == 0) output[qh * hd4 + d4] = sum * inv;\n"
+           "    }\n"
+           "}\n"
            ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_head_split_hd256_sg1)
            "    paged_gqa_f16_head_split_stage<256u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, tg.x, tg.y, tg.z);\n"
            "}\n"
            ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_kv_group_hd512_r8_sg8)
            "    paged_gqa_f16_kv_group_stage<512u, 8u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, tg.x, tg.y, tg.z);\n"
            "}\n"
-           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_kv_group_hd512_r4_sg8)
-           "    paged_gqa_f16_kv_group_stage<512u, 4u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, tg.x, tg.y, tg.z);\n"
+           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_head_split_hd512_sg1)
+           "    paged_gqa_f16_head_split_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, tg.x, tg.y, tg.z);\n"
+           "}\n"
+           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_shared_rows_wide_hd512_r2_sg4)
+           "    paged_gqa_f16_shared_rows_wide_stage<512u, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, tg.x, tg.y, tg.z);\n"
+           "}\n"
+           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_paged_gqa_f16_kv_group_reduce_hd512)
+           "    paged_gqa_kv_group_reduce<512u>(partial_o, output, p, schedule, lane, sgitg, tg.x, tg.y);\n"
            "}\n"
            ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_attention_kv_decode_gqa_split_stage)
            "    const uint qi = tg.x; const uint kv_h = tg.y; const uint split = tg.z; const uint hd = p.head_dim; const uint split_count = schedule.split_count;\n"
@@ -27032,14 +27216,27 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (tg.z >= schedule.split_count) return;\n"
            "    paged_gqa_f16_kv_group_stage<512u, 8u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, tg.z);\n"
            "}\n"
-           "kernel void antfly_paged_gqa_rows_kv_group_hd512_r4_sg8(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "kernel void antfly_paged_gqa_rows_head_split_hd512_sg1(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
            "    constant antfly_metal_paged_attention_params &p = row.params;\n"
            "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
            "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
            "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
            "    if (tg.z >= schedule.split_count) return;\n"
-           "    paged_gqa_f16_kv_group_stage<512u, 4u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, tg.z);\n"
+           "    paged_gqa_f16_head_split_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, 0u, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_shared_rows_wide_hd512_r2_sg4(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    paged_gqa_f16_shared_rows_wide_stage<512u, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_kv_group_reduce_hd512(constant antfly_lighton_batch_row *rows [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    paged_gqa_kv_group_reduce<512u>(row.partial_o, row.output, row.params, row.schedule, lane, sgitg, 0u, tg.y);\n"
            "}\n"
            "kernel void antfly_paged_gqa_rows_split_stage(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
@@ -38518,30 +38715,45 @@ typedef struct antfly_metal_decode_gqa_split_launch {
     bool lightonocr3;
     // One SIMD group a query head and split; no threadgroup scratch.
     bool head_split;
+    // Query heads of one key head a SIMD group of the four-group stage serves
+    // from one read of each row: 0 or 2.
+    uint8_t shared_heads;
     // Query heads of one key head that one eight-group threadgroup serves
-    // from one read of each row (the key-group stage): 0, 4 or 8.
+    // from one read of each row (the key-group stage): 0 or 8.
     uint8_t kv_group_heads;
 } antfly_metal_decode_gqa_split_launch;
 
 static uint32_t antfly_metal_split_stage_memory_bytes(const antfly_metal_decode_gqa_split_launch *launch, uint32_t head_dim) {
     if (launch->kv_group_heads != 0u) return ANTFLY_METAL_GQA_KV_GROUP_STAGE_BYTES(head_dim);
+    if (launch->shared_heads != 0u) return ANTFLY_METAL_GQA_SHARED_ROWS_WIDE_STAGE_BYTES;
     if (launch->head_split) return 16u;
     return ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(head_dim);
 }
 
 // Threadgroups along y: one a key head for the key-group and tiled stages,
-// one a query head for the head-split stage.
+// one a pair of query heads for the shared-row stage, one a query head for
+// the head-split stage.
 static uint32_t antfly_metal_split_stage_grid_y(const antfly_metal_decode_gqa_split_launch *launch, uint32_t num_heads, uint32_t num_kv_heads) {
     if (launch->kv_group_heads != 0u) return num_kv_heads;
+    if (launch->shared_heads != 0u) return num_heads / launch->shared_heads;
     return launch->head_split ? num_heads : num_kv_heads;
 }
 
 static id<MTLComputePipelineState> antfly_metal_split_stage_pipeline(
     antfly_metal_decode_runtime *runtime, const antfly_metal_decode_gqa_split_launch *launch
 ) {
-    if (launch->kv_group_heads != 0u) return runtime->attention_decode_gqa_kv_group_pipelines[launch->kv_group_heads == 4u ? 1 : 0];
-    if (launch->head_split) return runtime->attention_decode_gqa_head_split_hd256_pipeline;
+    if (launch->kv_group_heads != 0u) return runtime->attention_decode_gqa_kv_group_pipeline;
+    if (launch->shared_heads != 0u) return runtime->attention_decode_gqa_shared_rows_wide_pipeline;
+    if (launch->head_split) return runtime->attention_decode_gqa_head_split_pipelines[launch->shape == ANTFLY_METAL_DECODE_GQA_SPLIT_SHAPE_GLOBAL_HD512 ? 1 : 0];
     return launch->lightonocr3 ? runtime->lightonocr3_gqa_split_stage_pipeline : runtime->attention_decode_gqa_split_stage_pipeline;
+}
+
+static id<MTLComputePipelineState> antfly_metal_split_reduce_pipeline(
+    antfly_metal_decode_runtime *runtime, const antfly_metal_decode_gqa_split_launch *launch
+) {
+    if (launch->lightonocr3) return runtime->lightonocr3_gqa_split_reduce_pipeline;
+    if (launch->kv_group_heads != 0u) return runtime->attention_decode_gqa_kv_group_reduce_pipeline;
+    return runtime->attention_decode_gqa_split_reduce_pipeline;
 }
 
 // Bounded decode-only collector. Each page keeps its own parameters and
@@ -38662,19 +38874,22 @@ static id<MTLBuffer> antfly_metal_frame_page_table(
 // `launch`, or of the reduce (`reduce`). Nil where the row form is not built.
 static id<MTLComputePipelineState> antfly_metal_split_rows_pipeline(
     antfly_metal_decode_runtime *runtime, const antfly_metal_decode_gqa_split_launch *launch, bool reduce) {
-  static NSString *const names[5] = {
+  static NSString *const names[7] = {
       @"antfly_paged_gqa_rows_head_split_hd256_sg1",
+      @"antfly_paged_gqa_rows_head_split_hd512_sg1",
+      @"antfly_paged_gqa_rows_shared_rows_wide_hd512_r2_sg4",
       @"antfly_paged_gqa_rows_kv_group_hd512_r8_sg8",
-      @"antfly_paged_gqa_rows_kv_group_hd512_r4_sg8",
       @"antfly_paged_gqa_rows_split_stage",
       @"antfly_paged_gqa_rows_split_reduce",
+      @"antfly_paged_gqa_rows_kv_group_reduce_hd512",
   };
   if (launch->lightonocr3) return nil;
   size_t index;
-  if (reduce) index = 4;
-  else if (launch->kv_group_heads != 0u) index = launch->kv_group_heads == 4u ? 2 : 1;
-  else if (launch->head_split) index = 0;
-  else index = 3;
+  if (reduce) index = launch->kv_group_heads != 0u ? 6 : 5;
+  else if (launch->kv_group_heads != 0u) index = 3;
+  else if (launch->shared_heads != 0u) index = 2;
+  else if (launch->head_split) index = launch->shape == ANTFLY_METAL_DECODE_GQA_SPLIT_SHAPE_GLOBAL_HD512 ? 1 : 0;
+  else index = 4;
   if (!runtime->split_rows_pipelines_tried[index]) {
     runtime->split_rows_pipelines_tried[index] = true;
     if (runtime->precise_library != nil) {
@@ -38704,7 +38919,8 @@ static int antfly_metal_split_rows_encode_batch_kernel(
     const antfly_metal_lighton_attention_record *r = &batch->rows[i];
     if (r->owner != first->owner || r->launch.lightonocr3 ||
         antfly_metal_split_stage_pipeline(r->owner, &r->launch) != antfly_metal_split_stage_pipeline(first->owner, launch) ||
-        r->launch.kv_group_heads != launch->kv_group_heads || r->launch.head_split != launch->head_split ||
+        r->launch.kv_group_heads != launch->kv_group_heads || r->launch.shared_heads != launch->shared_heads ||
+        r->launch.head_split != launch->head_split ||
         r->launch.schedule.stage_threads != launch->schedule.stage_threads ||
         r->launch.schedule.reduce_threads != launch->schedule.reduce_threads ||
         r->params.num_heads != first->params.num_heads || r->params.num_kv_heads != first->params.num_kv_heads ||
@@ -38971,7 +39187,7 @@ int antfly_metal_decode_runtime_lighton_attention_batch_end(
   [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
   for (size_t i = 0; i < batch->count; ++i) {
     antfly_metal_lighton_attention_record *r = &batch->rows[i];
-    antfly_metal_set_compute_pipeline(encoder, (r->launch.lightonocr3 ? r->owner->lightonocr3_gqa_split_reduce_pipeline : r->owner->attention_decode_gqa_split_reduce_pipeline));
+    antfly_metal_set_compute_pipeline(encoder, antfly_metal_split_reduce_pipeline(r->owner, &r->launch));
     [encoder setBuffer:batch->scratch offset:r->scratch_offset atIndex:0];
     [encoder setBuffer:r->output offset:r->output_offset atIndex:1];
     [encoder setBytes:&r->params length:sizeof(r->params) atIndex:2];
@@ -39369,23 +39585,42 @@ static bool antfly_metal_decode_gqa_split_eligible(
         if (!lightonocr3_geometry) runtime->decode_gqa_split_schedule_fallback_calls += 1;
         return false;
     }
-    // Four or eight query heads a key head over an F16 global HD512 history:
-    // one threadgroup of eight SIMD groups reads each key and value row once
-    // for all of them. The SWA HD256 layers keep a SIMD group a query head.
+    // Global HD512 F16 histories. Eight query heads a key head from 512
+    // keys: one threadgroup of eight SIMD groups reads each key and value row
+    // once for all of them. Four a key head from 2,048 keys: four SIMD groups
+    // a pair of heads and split, each reading a row once for both. Shorter
+    // histories, and the SWA HD256 layers, keep a SIMD group a query head.
     if (!lightonocr3_geometry && launch.shape == ANTFLY_METAL_DECODE_GQA_SPLIT_SHAPE_GLOBAL_HD512 &&
         num_kv_heads != 0u && num_heads % num_kv_heads == 0u) {
         const size_t ratio = num_heads / num_kv_heads;
-        if ((ratio == 8u || ratio == 4u) && runtime->attention_decode_gqa_kv_group_pipelines[ratio == 4u ? 1 : 0] != nil) {
-            launch.kv_group_heads = (uint8_t)ratio;
+        if (ratio == 8u && kv_tokens >= ANTFLY_METAL_GQA_KV_GROUP_MIN_KEYS &&
+            runtime->attention_decode_gqa_kv_group_pipeline != nil &&
+            runtime->attention_decode_gqa_kv_group_reduce_pipeline != nil) {
+            launch.kv_group_heads = 8u;
             launch.schedule.stage_threads = 256u;
+            // Too few key heads for the device at 32 splits: more splits,
+            // each still a whole number of 32-key blocks.
+            size_t splits = (ANTFLY_METAL_GQA_KV_GROUP_MIN_THREADGROUPS + num_kv_heads - 1u) / num_kv_heads;
+            if (splits < launch.params.max_splits) splits = launch.params.max_splits;
+            if (splits > ANTFLY_METAL_GQA_KV_GROUP_MAX_SPLITS) splits = ANTFLY_METAL_GQA_KV_GROUP_MAX_SPLITS;
+            const size_t blocks = (kv_tokens + launch.schedule.key_chunk - 1u) / launch.schedule.key_chunk;
+            launch.params.max_splits = (uint32_t)splits;
+            launch.params.split_count = (uint32_t)(blocks < splits ? blocks : splits);
+            size_t bytes = 0;
+            if (!antfly_metal_size_mul3(q_len, num_heads, launch.params.split_count, &bytes) ||
+                !antfly_metal_size_mul(bytes, head_dim + 2u, &bytes) ||
+                !antfly_metal_size_mul(bytes, sizeof(float), &launch.scratch_bytes)) return false;
+        } else if (ratio % 2u == 0u && kv_tokens >= ANTFLY_METAL_GQA_SHARED_ROWS_MIN_KEYS &&
+                   launch.params.split_count == 32u && runtime->attention_decode_gqa_shared_rows_wide_pipeline != nil) {
+            launch.shared_heads = 2u;
+            launch.schedule.stage_threads = 128u;
         }
     }
-    launch.head_split = !lightonocr3_geometry && launch.kv_group_heads == 0u &&
-        launch.shape == ANTFLY_METAL_DECODE_GQA_SPLIT_SHAPE_SWA_HD256 &&
-        runtime->attention_decode_gqa_head_split_hd256_pipeline != nil;
+    launch.head_split = !lightonocr3_geometry && launch.kv_group_heads == 0u && launch.shared_heads == 0u &&
+        runtime->attention_decode_gqa_head_split_pipelines[launch.shape == ANTFLY_METAL_DECODE_GQA_SPLIT_SHAPE_GLOBAL_HD512 ? 1 : 0] != nil;
     if (launch.head_split) launch.schedule.stage_threads = 32u;
     id<MTLComputePipelineState> stage = antfly_metal_split_stage_pipeline(runtime, &launch);
-    id<MTLComputePipelineState> reduce = lightonocr3_geometry ? runtime->lightonocr3_gqa_split_reduce_pipeline : runtime->attention_decode_gqa_split_reduce_pipeline;
+    id<MTLComputePipelineState> reduce = antfly_metal_split_reduce_pipeline(runtime, &launch);
     size_t expected_key_row_bytes = 0;
     size_t expected_v_row_stride = 0;
     id<MTLBuffer> scratch_buffer =
@@ -39466,7 +39701,7 @@ static int antfly_metal_encode_decode_gqa_split_dispatch(
             2,
             failure_code) != 0) return failure_code;
     if (needs_explicit_split_barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    antfly_metal_set_compute_pipeline(encoder, (launch->lightonocr3 ? runtime->lightonocr3_gqa_split_reduce_pipeline : runtime->attention_decode_gqa_split_reduce_pipeline));
+    antfly_metal_set_compute_pipeline(encoder, antfly_metal_split_reduce_pipeline(runtime, launch));
     antfly_metal_bind_two_buffers(encoder, scratch_buffer, 0, output_buffer, output_offset, params, sizeof(*params));
     [encoder setBytes:&launch->params length:sizeof(launch->params) atIndex:3];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params->q_len, params->num_heads, 1), MTLSizeMake(launch->schedule.reduce_threads, 1, 1));
@@ -43345,14 +43580,20 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         if (runtime->decode_gqa_split_enabled) {
             if (precise_library_safe && runtime->apple_simdgroup_device) {
                 id<MTLComputePipelineState> hd256 = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_head_split_hd256_sg1");
-                if (hd256.threadExecutionWidth == 32u) runtime->attention_decode_gqa_head_split_hd256_pipeline = hd256;
-                for (uint32_t index = 0; index < 2u; ++index) {
-                    id<MTLComputePipelineState> group = antfly_metal_make_pipeline(device, precise_library, index == 0u
-                        ? @"antfly_paged_gqa_f16_kv_group_hd512_r8_sg8" : @"antfly_paged_gqa_f16_kv_group_hd512_r4_sg8");
-                    if (group.threadExecutionWidth == 32u && group.maxTotalThreadsPerThreadgroup >= 256u &&
-                        group.staticThreadgroupMemoryLength + ANTFLY_METAL_GQA_KV_GROUP_STAGE_BYTES(512u) <= device.maxThreadgroupMemoryLength)
-                        runtime->attention_decode_gqa_kv_group_pipelines[index] = group;
-                }
+                id<MTLComputePipelineState> hd512 = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_head_split_hd512_sg1");
+                if (hd256.threadExecutionWidth == 32u) runtime->attention_decode_gqa_head_split_pipelines[0] = hd256;
+                if (hd512.threadExecutionWidth == 32u) runtime->attention_decode_gqa_head_split_pipelines[1] = hd512;
+                id<MTLComputePipelineState> shared = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_shared_rows_wide_hd512_r2_sg4");
+                if (shared.threadExecutionWidth == 32u && shared.maxTotalThreadsPerThreadgroup >= 128u &&
+                    shared.staticThreadgroupMemoryLength + ANTFLY_METAL_GQA_SHARED_ROWS_WIDE_STAGE_BYTES <= device.maxThreadgroupMemoryLength)
+                    runtime->attention_decode_gqa_shared_rows_wide_pipeline = shared;
+                id<MTLComputePipelineState> group = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_kv_group_hd512_r8_sg8");
+                if (group.threadExecutionWidth == 32u && group.maxTotalThreadsPerThreadgroup >= 256u &&
+                    group.staticThreadgroupMemoryLength + ANTFLY_METAL_GQA_KV_GROUP_STAGE_BYTES(512u) <= device.maxThreadgroupMemoryLength)
+                    runtime->attention_decode_gqa_kv_group_pipeline = group;
+                id<MTLComputePipelineState> group_reduce = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_kv_group_reduce_hd512");
+                if (group_reduce.threadExecutionWidth == 32u && group_reduce.maxTotalThreadsPerThreadgroup >= ANTFLY_METAL_DECODE_GQA_SPLIT_REDUCE_THREADS)
+                    runtime->attention_decode_gqa_kv_group_reduce_pipeline = group_reduce;
             }
             runtime->attention_decode_gqa_split_stage_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_kv_decode_gqa_split_stage");
             runtime->attention_decode_gqa_split_reduce_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_kv_decode_gqa_split_reduce");
@@ -43911,9 +44152,11 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->ordered_rms_triple_pipeline = nil;
     runtime->attention_flash_hd512_generated_pipeline = nil;
     runtime->attention_flash_hd512_paired_heads_pipeline = nil;
-    runtime->attention_decode_gqa_head_split_hd256_pipeline = nil;
-    runtime->attention_decode_gqa_kv_group_pipelines[0] = nil;
-    runtime->attention_decode_gqa_kv_group_pipelines[1] = nil;
+    runtime->attention_decode_gqa_head_split_pipelines[0] = nil;
+    runtime->attention_decode_gqa_head_split_pipelines[1] = nil;
+    runtime->attention_decode_gqa_shared_rows_wide_pipeline = nil;
+    runtime->attention_decode_gqa_kv_group_pipeline = nil;
+    runtime->attention_decode_gqa_kv_group_reduce_pipeline = nil;
     runtime->attention_decode_gqa_split_stage_pipeline = nil;
     runtime->attention_decode_gqa_split_reduce_pipeline = nil;
     runtime->lightonocr3_gqa_batch_stage_pipeline = nil;

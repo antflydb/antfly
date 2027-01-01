@@ -44671,10 +44671,10 @@ fn expectWideDecodeAttentionMatchesNative(case: WideDecodeCase) !void {
         const metal_data = try metal_cb.toFloat32(metal_out, allocator);
         defer allocator.free(metal_data);
         const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
-        // A global HD512 layer with four or eight query heads a key head
-        // takes the key-group stage at every split length.
+        // A global HD512 layer with eight query heads a key head takes the
+        // key-group stage from 512 keys.
         const ratio = case.num_heads / case.num_kv_heads;
-        const kv_group = case.split and case.head_dim == 512 and case.sliding_window == 0 and (ratio == 4 or ratio == 8);
+        const kv_group = case.split and case.head_dim == 512 and case.sliding_window == 0 and ratio == 8 and case.total_tokens >= 512;
         try std.testing.expectEqual(@as(u64, @intFromBool(kv_group)), metal_runtime_mod.antfly_metal_decode_runtime_gqa_kv_group_calls(runtime) - kv_group_before);
         try std.testing.expectEqual(@as(u64, @intFromBool(wide and !case.split)), after.attention_decode_wide_calls - before.attention_decode_wide_calls);
         try std.testing.expectEqual(@as(u64, @intFromBool(case.split)), after.decode_gqa_split_calls - before.decode_gqa_split_calls);
@@ -44713,7 +44713,9 @@ test "metal_compute: split decode attention matches native over F16 paged KV" {
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
 
     // Eight query heads over one and two key heads. The global HD512 layers
-    // take the key-group stage (eight and four heads a key head): a part block of keys, several splits, more
+    // take the key-group stage (eight heads a key head, from 512 keys), the
+    // shared-row stage (four heads a key head, from 2,048 keys) or a SIMD
+    // group a head (shorter histories): a part block of keys, several splits, more
     // blocks than splits so a split walks two, pages out of order, a history
     // that ends on a part block past 8,192 keys. The SWA HD256 layers keep a
     // SIMD group a head, with a window that drops the oldest keys.
@@ -44722,7 +44724,9 @@ test "metal_compute: split decode attention matches native over F16 paged KV" {
         .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 1300, .split = true, .split_pages = true },
         .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 200, .split = true },
         .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8191, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 2100, .split = true, .split_pages = true },
         .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 9001, .split = true, .split_pages = true },
+        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 600, .split = true },
         .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 256, .total_tokens = 1050, .sliding_window = 512, .split = true },
         .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 256, .total_tokens = 300, .sliding_window = 512, .split = true, .split_pages = true },
     };

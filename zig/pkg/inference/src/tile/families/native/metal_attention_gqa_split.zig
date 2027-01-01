@@ -36,11 +36,27 @@ pub const source_0 =
             \\}
             \\
         ),
-        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_kv_group_hd512_r4_sg8)
+        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_head_split_hd512_sg1)
         \\
         ,
         program.metal(
-            \\    paged_gqa_f16_kv_group_stage<512u, 4u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, tg.x, tg.y, tg.z);
+            \\    paged_gqa_f16_head_split_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, tg.x, tg.y, tg.z);
+            \\}
+            \\
+        ),
+        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_shared_rows_wide_hd512_r2_sg4)
+        \\
+        ,
+        program.metal(
+            \\    paged_gqa_f16_shared_rows_wide_stage<512u, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, tg.x, tg.y, tg.z);
+            \\}
+            \\
+        ),
+        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_paged_gqa_f16_kv_group_reduce_hd512)
+        \\
+        ,
+        program.metal(
+            \\    paged_gqa_kv_group_reduce<512u>(partial_o, output, p, schedule, lane, sgitg, tg.x, tg.y);
             \\}
             \\
         ),
@@ -241,7 +257,14 @@ fn splitRowsStage(comptime name: []const u8, comptime call: []const u8) []const 
 const split_rows_kernels =
     splitRowsStage("antfly_paged_gqa_rows_head_split_hd256_sg1", "paged_gqa_f16_head_split_stage<256u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, 0u, tg.y, tg.z);") ++
     splitRowsStage("antfly_paged_gqa_rows_kv_group_hd512_r8_sg8", "paged_gqa_f16_kv_group_stage<512u, 8u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, tg.z);") ++
-    splitRowsStage("antfly_paged_gqa_rows_kv_group_hd512_r4_sg8", "paged_gqa_f16_kv_group_stage<512u, 4u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_head_split_hd512_sg1", "paged_gqa_f16_head_split_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, 0u, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_shared_rows_wide_hd512_r2_sg4", "paged_gqa_f16_shared_rows_wide_stage<512u, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);") ++
+    \\kernel void antfly_paged_gqa_rows_kv_group_reduce_hd512(constant antfly_lighton_batch_row *rows [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    \\    constant antfly_lighton_batch_row &row = rows[tg.x];
+    \\    paged_gqa_kv_group_reduce<512u>(row.partial_o, row.output, row.params, row.schedule, lane, sgitg, 0u, tg.y);
+    \\}
+    \\
+    ++
     \\kernel void antfly_paged_gqa_rows_split_stage(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
     \\
     ++ split_rows_row ++
