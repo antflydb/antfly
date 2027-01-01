@@ -132,11 +132,13 @@ pub fn idleChunkCeilingForPrompt(
 
 /// Whether a model's greedy steps screen its Q6_K head through a Q4_0 copy
 /// by default on Metal (`MetalPolicy.greedy_head_screen`): E4B's geometry,
-/// where the exhaustive head put its short request 1.1% behind llama.cpp's
-/// and the 360 MB copy puts it 2.2% ahead, and E2B's, where the 216 MB copy
-/// takes 7 to 15 ms off a request. Not the MTP assistant.
+/// where the exhaustive head costs 0.59 ms a token (served, 190 tokens,
+/// 11.16 against 11.75 ms, llama.cpp 11.62) for the 330 MB copy. Not E2B:
+/// there the copy is 202 MB of a 886 MB process and the exhaustive head costs
+/// 0.11 ms a token (6.67 against 6.78 ms, llama.cpp 7.12), with the same
+/// tokens. Not the MTP assistant.
 pub fn metalGreedyHeadScreenByDefault(config: gpt_arch.Config) bool {
-    return gemma4E4bGeometry(config) or gemma4E2bGeometry(config);
+    return gemma4E4bGeometry(config);
 }
 
 /// Whether a request goes without that copy (`MetalCompute.holdGreedyHeadScreen`):
@@ -3390,10 +3392,9 @@ test "the greedy head's Q4_0 screen is E2B's and E4B's default and long prompts 
         .sliding_window = 512,
         .ple_hidden_size = 256,
     };
-    try std.testing.expect(metalGreedyHeadScreenByDefault(e2b));
-    var e2b_assistant = e2b;
-    e2b_assistant.gemma4_mtp_assistant = true;
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b_assistant));
+    // E2B scores its head exhaustively: the copy costs more memory than
+    // the 0.11 ms a token it saves.
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b));
     // Another Gemma width keeps the exhaustive head.
     var other = e2b;
     other.hidden_size = 2816;
