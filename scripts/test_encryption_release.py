@@ -1731,6 +1731,15 @@ def test_directory_sync_stop_never_announces_uncertain_progress(
 @pytest.mark.parametrize(
     "extra",
     [
+        ["--enrollment-driver", "archive"],
+        [
+            "--checkpoint-dir",
+            "private",
+            "--max-age-seconds",
+            "5",
+            "--enrollment-driver",
+            "archive",
+        ],
         ["--resume-sha256", "a" * 64],
         ["--checkpoint-dir", "private"],
         ["--checkpoint-dir", "private", "--max-age-seconds", "0"],
@@ -1853,6 +1862,43 @@ def test_audit_accepts_an_archived_non_executable_candidate(release, monkeypatch
     assert gate.audit(archived, log, path, digest, 3600)["status"] == "consistent"
 
 
+def _audit_args(binary, log, path, digest):
+    return [
+        "encryption_release",
+        "--binary",
+        str(binary),
+        "--component-log",
+        str(log),
+        "--audit-report",
+        str(path),
+        "--report-sha256",
+        digest,
+        "--max-age-seconds",
+        "3600",
+    ]
+
+
+def test_audit_uses_the_archived_driver_only_as_data(release, monkeypatch, capsys):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    archived = gate.rolling.DRIVER.rename(path.with_name("archived-driver"))
+    archived.chmod(0o400)
+    # A newer checkout has a different driver. Only the archived copy
+    # matches the report and its nested rolling enrollment receipt.
+    gate.rolling.DRIVER.write_bytes(b"updated driver")
+    with pytest.raises(ValueError, match="inconsistent release inputs"):
+        gate.audit(binary, log, path, digest, 3600)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _audit_args(binary, log, path, digest) + ["--enrollment-driver", str(archived)],
+    )
+    gate.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "consistent"
+    assert result["sha256"] == report["sha256"]
+
+
 def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
     release, monkeypatch, capsys
 ):
@@ -1876,23 +1922,7 @@ def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
         "activation_scale": report["activation_scale"],
     }
     assert gate.audit(binary, log, path, digest, 3600) == expected
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "encryption_release",
-            "--binary",
-            str(binary),
-            "--component-log",
-            str(log),
-            "--audit-report",
-            str(path),
-            "--report-sha256",
-            digest,
-            "--max-age-seconds",
-            "3600",
-        ],
-    )
+    monkeypatch.setattr(sys, "argv", _audit_args(binary, log, path, digest))
     gate.main()
     assert json.loads(capsys.readouterr().out) == expected
     invalid = [sys.argv[:-1] + [age] for age in ("0", "-1")]
@@ -1907,11 +1937,14 @@ def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
         assert "audit requires" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("artifact", ["binary", "components", "driver", "report"])
+@pytest.mark.parametrize(
+    "artifact", ["binary", "components", "driver", "archive", "report"]
+)
 def test_release_audit_requires_matching_independent_pins(release, artifact):
     binary, log, path, report = release
     digest = _save_report(path, report)
     error = "inconsistent release inputs"
+    options = {}
     if artifact == "report":
         path.write_bytes(path.read_bytes() + b"\n")
         error = "approved digest"
@@ -1919,6 +1952,10 @@ def test_release_audit_requires_matching_independent_pins(release, artifact):
         binary.write_bytes(b"other candidate")
     elif artifact == "driver":
         gate.rolling.DRIVER.write_bytes(b"other enrollment driver")
+    elif artifact == "archive":
+        archived = path.with_name("archived-driver")
+        archived.write_bytes(b"other enrollment driver")
+        options["enrollment_driver"] = archived
     else:
         # Same engine outcome, different physical log.
         log.write_text(log.read_text().replace("shutting down", "terminating"))
@@ -1926,10 +1963,12 @@ def test_release_audit_requires_matching_independent_pins(release, artifact):
             name: report[name] for name in ("engine_checks", "activation_scale")
         }
     with pytest.raises(ValueError, match=error):
-        gate.audit(binary, log, path, digest, 3600)
+        gate.audit(binary, log, path, digest, 3600, **options)
 
 
-@pytest.mark.parametrize("artifact", ["binary", "components", "driver", "report"])
+@pytest.mark.parametrize(
+    "artifact", ["binary", "components", "driver", "archive", "report"]
+)
 def test_release_audit_rechecks_identical_byte_replacements(
     release, monkeypatch, artifact
 ):
@@ -1939,8 +1978,13 @@ def test_release_audit_rechecks_identical_byte_replacements(
         "binary": binary,
         "components": log,
         "driver": gate.rolling.DRIVER,
+        "archive": path.with_name("archived-driver"),
         "report": path,
     }[artifact]
+    options = {}
+    if artifact == "archive":
+        target.write_bytes(gate.rolling.DRIVER.read_bytes())
+        options["enrollment_driver"] = target
     review = gate._review
 
     def replaced(*args):
@@ -1952,7 +1996,27 @@ def test_release_audit_rechecks_identical_byte_replacements(
 
     monkeypatch.setattr(gate, "_review", replaced)
     with pytest.raises(ValueError, match="inputs changed during verification"):
-        gate.audit(binary, log, path, digest, 3600)
+        gate.audit(binary, log, path, digest, 3600, **options)
+
+
+def test_release_audit_rechecks_the_archived_driver_mount(release, monkeypatch):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    archive = path.with_name("mounted-driver")
+    archive.symlink_to(gate.rolling.DRIVER)
+    replacement = path.with_name("other-driver")
+    replacement.write_bytes(gate.rolling.DRIVER.read_bytes())
+    review = gate._review
+
+    def redirected(*args):
+        result = review(*args)
+        archive.unlink()
+        archive.symlink_to(replacement)
+        return result
+
+    monkeypatch.setattr(gate, "_review", redirected)
+    with pytest.raises(ValueError, match="inputs changed during verification"):
+        gate.audit(binary, log, path, digest, 3600, enrollment_driver=archive)
 
 
 @pytest.mark.parametrize(

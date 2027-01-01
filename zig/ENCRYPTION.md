@@ -219,8 +219,9 @@ complete report can pass the release audit.
 
 ### Recheck an existing local release report
 
-Keep the CLI, component log, recovery driver and complete
-`encryption-release.json` from the run. Record the report's SHA-256
+Keep the CLI, component log, original `zig/bench/consensus/hosted_catalog_recovery.py`
+and complete `encryption-release.json` from the run. Store the driver as
+`$REPORTS/hosted_catalog_recovery.py`. Record the report's SHA-256
 in the trusted build record. To audit it on a matching host without
 starting any clusters, run this from the worktree root. Set
 `REPORT_SHA256` from that independent record and choose the maximum
@@ -229,9 +230,16 @@ acceptable age in seconds. This example uses one day.
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_release \
   --binary zig/zig-out/bin/antfly --component-log "$REPORTS/component.log" \
+  --enrollment-driver "$REPORTS/hosted_catalog_recovery.py" \
   --audit-report "$REPORTS/encryption-release.json" \
   --report-sha256 "$REPORT_SHA256" --max-age-seconds 86400
 ```
+
+The auditor hashes the archived driver without importing or running it.
+Its bytes must match the report and the rolling enrollment receipt. Omit
+`--enrollment-driver` to check the driver in the current checkout. The
+option is available only for audit. Live runs and retries always use the
+checked-out driver.
 
 The auditor checks the original input digests, reparses the component
 log, and verifies ten drills in order. The first five cover migration,

@@ -421,11 +421,13 @@ def _component_lines(stream, candidate_sha256):
         raise ValueError("missing release candidate binding")
 
 
-def _components(resolved_binary, component_log):
+def _components(resolved_binary, component_log, driver):
     inputs = {
         "antfly": resolved_binary,
         "components": component_log.resolve(strict=True),
-        "hosted_catalog_recovery": rolling.DRIVER.resolve(strict=True),
+        # fingerprint hashes the resolved file. Keep observing the supplied
+        # path too, in case a mount switches to a different generation.
+        "hosted_catalog_recovery": driver.absolute(),
     }
     pins = {key: local.fingerprint(path) for key, path in inputs.items()}
     log = inputs["components"], pins["components"][0]
@@ -509,7 +511,7 @@ def qualify(
     # Enrollment runs third. Check its dispatch requirement before creating
     # the first disposable volume or publishing any progress.
     candidate = rolling.packaged_executable(binary)
-    inputs, pins, engine = _components(candidate, component_log)
+    inputs, pins, engine = _components(candidate, component_log, rolling.DRIVER)
     # Stop before starting clusters if the archived public proof files are
     # missing or different. An offline audit uses the pinned receipt instead.
     local.released_proof_inputs()
@@ -629,13 +631,20 @@ def _qualify(
     return result
 
 
-def audit(binary, component_log, path, sha256, max_age_seconds):
+def audit(
+    binary, component_log, path, sha256, max_age_seconds, *, enrollment_driver=None
+):
     """Reconcile an independently pinned report without running any tools."""
     source = PinnedInventory.load(path)
     if source.sha256 != sha256:
         raise ValueError("release report differs from approved digest")
     report = source.document
-    inputs, pins, engine = _components(binary.resolve(strict=True), component_log)
+    # An archived driver is evidence only. Only qualify() can run drills,
+    # and it always selects the driver in this checkout.
+    driver = rolling.DRIVER if enrollment_driver is None else enrollment_driver
+    inputs, pins, engine = _components(
+        binary.resolve(strict=True), component_log, driver
+    )
     expected = {key: pin[1] for key, pin in pins.items()}
     if (
         not isinstance(report, dict)
@@ -685,6 +694,11 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--component-log", type=Path, required=True)
     parser.add_argument("--audit-report", type=Path)
+    parser.add_argument(
+        "--enrollment-driver",
+        type=Path,
+        help="original enrollment driver to hash during offline audit only",
+    )
     parser.add_argument("--report-sha256")
     parser.add_argument("--max-age-seconds", type=int)
     parser.add_argument(
@@ -698,6 +712,8 @@ def main():
     )
     args = parser.parse_args()
     verification = (args.audit_report, args.report_sha256, args.max_age_seconds)
+    if args.enrollment_driver is not None and args.audit_report is None:
+        parser.error("--enrollment-driver requires --audit-report")
     if args.checkpoint_dir is not None:
         if args.audit_report is not None or args.report_sha256 is not None:
             parser.error("a release audit cannot run or resume drills")
@@ -719,7 +735,12 @@ def main():
             "audit requires a report, an approved SHA-256 and a positive maximum age"
         )
     else:
-        result = audit(args.binary, args.component_log, *verification)
+        result = audit(
+            args.binary,
+            args.component_log,
+            *verification,
+            enrollment_driver=args.enrollment_driver,
+        )
     print(json.dumps(result, sort_keys=True, indent=2))
 
 
