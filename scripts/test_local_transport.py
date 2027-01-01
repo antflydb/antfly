@@ -1660,6 +1660,34 @@ def collected_cases(module, *selectors):
     ]
 
 
+def test_server_and_focused_selectors_match_pytest_collection(monkeypatch):
+    # Collect the union once. Shared test functions may be selected in full
+    # by one scope and by individual parameter ID in another.
+    monkeypatch.delenv("ANTFLY_QUALIFY_MIXED_FORWARDING", raising=False)
+    matrices = {"server": local.SERVER}
+    for focus, matrix in local.FOCUSED.items():
+        # These have separate whole-module or backend-filtered checks.
+        if (
+            focus not in local.DERIVED_BACKENDS
+            and focus != local.EMBEDDED_UPGRADE_FOCUS
+        ):
+            matrices[focus] = matrix
+    selectors = {
+        scope: {
+            f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
+        }
+        for scope, matrix in matrices.items()
+    }
+    cases = collected_ids("--rootdir=.", *sorted(set.union(*selectors.values())))
+    for scope, selected in selectors.items():
+        observed = [
+            case
+            for case in cases
+            if case in selected or case.partition("[")[0] in selected
+        ]
+        assert observed == sorted(local.expected_cases(matrices[scope])), scope
+
+
 def test_owner_inventory_matches_pytest_collection():
     module = "test_sql_boot_enrollment.py"
     cases = collected_ids(
