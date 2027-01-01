@@ -659,8 +659,8 @@ fn quantizedDequantSgemmEnabled() bool {
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM") orelse return false;
-    return !std.mem.eql(u8, std.mem.span(value), "0");
+    const value = platform.env.getenv("ANTFLY_QUANT_DEQUANT_SGEMM") orelse return false;
+    return !std.mem.eql(u8, value, "0");
 }
 
 fn quantDequantDenseCacheEnabled() bool {
@@ -673,8 +673,8 @@ fn quantDequantSgemmScratchEnabled() bool {
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
-    return !std.mem.eql(u8, std.mem.span(value), "0");
+    const value = platform.env.getenv("ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
+    return !std.mem.eql(u8, value, "0");
 }
 
 fn quantDequantDenseCacheMaxBytes() usize {
@@ -925,7 +925,7 @@ pub const WeightStore = struct {
     discard_file_cache_under_pressure: std.atomic.Value(bool) = .init(false),
     /// Bound cgroup probing to one caller per interval. Tensor handles are
     /// released far more frequently than pressure state needs to be sampled.
-    last_file_cache_pressure_probe_ns: std.atomic.Value(u64) = .init(0),
+    last_file_cache_pressure_probe_ns: platform.atomic.Value(u64) = .init(0),
     allow_direct_quant: bool = true,
     prefer_tiled_paged_prefill: bool = false,
     gliner_head_dense_cache: std.StringHashMapUnmanaged(DenseDequantCacheEntry) = .{},

@@ -441,6 +441,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     inference_wasm_build_options.addOption(bool, "link_libc", false);
     inference_wasm_build_options.addOption(bool, "skip_openapi", false);
     inference_wasm_build_options.addOption([]const u8, "wasm_memory_model", "wasm32");
+    inference_wasm_build_options.addOption(bool, "enable_native_quant_dispatch_stats", false);
     const inference_wasm_build_options_mod = inference_wasm_build_options.createModule();
 
     const wasm_inference_jinja_mod = b.createModule(.{

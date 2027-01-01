@@ -270,7 +270,6 @@ pub fn build(b: *std.Build) void {
         .runtime_test_filter = b.option(bool, "runtime-test-filter", "Build unit tests with a simple runtime-filtering test runner") orelse false,
     };
     const build_options_mod = runtime_graph.build_options_mod;
-    const jinja_mod = runtime_graph.jinja_mod;
     const protobuf_mod = runtime_graph.protobuf_mod;
     const ml_mod = runtime_graph.ml_mod;
     const sentencepiece_proto_mod = runtime_graph.sentencepiece_proto_mod;
@@ -287,7 +286,6 @@ pub fn build(b: *std.Build) void {
     b.step("worker-rpc-test", "Run inference worker RPC framing and admission tests")
         .dependOn(&b.addRunArtifact(worker_rpc_tests).step);
     const antfly_scraping_mod = runtime_graph.scraping_mod;
-    const antfly_jsonschema_mod = runtime_graph.jsonschema_mod;
     const antfly_image_mod = runtime_graph.image_mod;
     const host_work_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/host/work.zig"),
@@ -299,16 +297,12 @@ pub fn build(b: *std.Build) void {
     const host_work_tests = b.addTest(.{ .root_module = host_work_tests_mod });
     b.step("host-work-test", "Run inference host work and resource admission tests")
         .dependOn(&b.addRunArtifact(host_work_tests).step);
-    const prometheus_mod = runtime_graph.prometheus_mod;
-    const structlog_mod = runtime_graph.structlog_mod;
-    const inference_api_mod = runtime_graph.inference_api_mod;
     const inference_tokenizer_mod = runtime_graph.inference_tokenizer_mod;
     const inference_hf_tokenizer_mod = runtime_graph.inference_hf_tokenizer_mod;
     const inference_linalg_mod = runtime_graph.inference_linalg_mod;
     const inference_fixed_tokenizer_data_mod = runtime_graph.inference_fixed_tokenizer_data_mod;
     const inference_audio_mod = runtime_graph.inference_audio_mod;
     const inference_chunker_mod = runtime_graph.inference_chunker_mod;
-    const reader_config_mod = runtime_graph.reader_config_mod;
     const client_mod = runtime_graph.inference_client_mod;
     const inference_internal_mod = runtime_graph.inference_internal_mod;
 
@@ -1982,44 +1976,13 @@ pub fn build(b: *std.Build) void {
     const dequant_cli_step = b.step("dequant-cli", "Build the GGUF dequant helper used by the WebGPU shader tests");
     dequant_cli_step.dependOn(&install_dequant_cli.step);
 
+    // The focused projector tests share the main suite's module: its import
+    // table, build options and platform links are the runtime under test.
     const web_projector_tests = b.addTest(.{
         .name = "web-projector-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/inference.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = suite.tests.root_module,
         .filters = &.{"projector"},
     });
-    web_projector_tests.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-    web_projector_tests.root_module.addImport("httpx", httpx_mod);
-    web_projector_tests.root_module.addImport("inference_api", inference_api_mod);
-    web_projector_tests.root_module.addImport("inference_audio", inference_audio_mod);
-    web_projector_tests.root_module.addImport("inference_chunker", inference_chunker_mod);
-    web_projector_tests.root_module.addImport("jinja", jinja_mod);
-    web_projector_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
-    web_projector_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
-    web_projector_tests.root_module.addImport("inference_linalg", inference_linalg_mod);
-    web_projector_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
-    web_projector_tests.root_module.addImport("inference_fixed_tokenizer_data", inference_fixed_tokenizer_data_mod);
-    web_projector_tests.root_module.addImport("antfly_jsonschema", antfly_jsonschema_mod);
-    web_projector_tests.root_module.addImport("antfly_scraping", antfly_scraping_mod);
-    web_projector_tests.root_module.addImport("antfly_image", antfly_image_mod);
-    web_projector_tests.root_module.addImport("ml", ml_mod);
-    web_projector_tests.root_module.addImport("onnx_graph", onnx.graph);
-    web_projector_tests.root_module.addImport("onnx_data", onnx.data);
-    web_projector_tests.root_module.addImport("pjrt", runtime_graph.qualification_pjrt_mod);
-    web_projector_tests.root_module.addImport("prometheus", prometheus_mod);
-    web_projector_tests.root_module.addImport("structlog", structlog_mod);
-    web_projector_tests.root_module.addImport("antfly_reader_config", reader_config_mod);
-    if (client_mod) |mod| {
-        web_projector_tests.root_module.addImport("inference_client", mod);
-    }
-    if (enable_system_blas) {
-        configureSystemBlas(b, web_projector_tests.root_module, target, blas_root);
-    }
-    configureMetal(b, web_projector_tests.root_module, target, enable_metal);
-    web_projector_tests.root_module.link_libc = true;
     const run_web_projector_tests = b.addRunArtifact(web_projector_tests);
     const test_web_projector_step = b.step("test-web-projector", "Run focused web projector/runtime tests");
     test_web_projector_step.dependOn(&run_web_projector_tests.step);
