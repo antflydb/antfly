@@ -6929,12 +6929,12 @@ pub const ApiHttpServer = struct {
         const response = self.source.systemCatalog(alloc, trusted, .{ .fk_initial_create_begin = plan }) catch |err| switch (err) {
             error.MetadataAdmissionMemoryUnavailable => return error.OutOfMemory,
             error.GenerationPublicationChanged => return error.CatalogGenerationChanged,
-            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest),
+            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, self.hotStandbyMutationPolicy(), trusted, result, expected_digest),
             else => return err,
         };
         defer alloc.free(response);
         if (!catalog_create.matchesInitialAdmission(alloc, response, result, expected_digest))
-            return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest);
+            return catalog_create.observeInitialAdmission(self.source, alloc, self.hotStandbyMutationPolicy(), trusted, result, expected_digest);
         return result;
     }
 
@@ -18438,6 +18438,7 @@ pub const ApiHttpServer = struct {
             error.Corrupted => return error.Corrupted,
             error.IncompletePublishedSnapshot => return error.IncompletePublishedSnapshot,
             else => {
+                if (queryCatalogReadError(err)) |catalog| return catalog;
                 std.log.err("public table query execution failed table={s} err={}", .{ table_name, err });
                 return error.InternalFailure;
             },
@@ -26494,7 +26495,11 @@ pub const ApiHttpServer = struct {
         var cluster_cleanup_safe = true;
         var table_outcome_ambiguous = false;
         errdefer if (zig017_return_error) |err| if (!cluster_committed) {
+            // A lost cohort reply already spent its observation budget.
+            // Let the exact-attempt worker reconcile it instead of making
+            // another full catalog read before returning the ambiguity.
             if (cluster_cleanup_safe and
+                err != error.BackupOutcomeAmbiguous and
                 err != error.Canceled and
                 err != error.Cancelled and
                 err != error.DeadlineExceeded and
@@ -31257,7 +31262,7 @@ pub const ApiHttpServer = struct {
             error.MetadataMutationOutcomeUnknown => {
                 // Provision the control row only after a fresh catalog read
                 // identifies the service-owned binding for this attempt.
-                if (!catalog_create.observeCreatedBinding(self.source, alloc, context, target, physical, .memory)) return err;
+                if (!catalog_create.observeCreatedBinding(self.source, alloc, self.hotStandbyMutationPolicy(), context, target, physical, .memory)) return err;
                 return;
             },
             else => return err,
@@ -32232,8 +32237,9 @@ pub const ApiHttpServer = struct {
         self: *ApiHttpServer,
         table_name: []const u8,
         body: []const u8,
-        err: anyerror,
+        failure: anyerror,
     ) !contextual_operations.OwnedResponse {
+        const err = queryCatalogReadError(failure) orelse failure;
         return switch (err) {
             error.ForeignConnectionFailed => try contextualForeignSourceFailureResponse(self.alloc, table_name, .connection),
             error.ForeignQueryFailed => try contextualForeignSourceFailureResponse(self.alloc, table_name, .execution),
@@ -40532,10 +40538,28 @@ fn applyAuthenticatedIdentityToJoinRequest(
     }
 }
 
+/// A catalog miss while acquiring or revalidating a read is an operational
+/// failure. Only translate errors that identify the catalog dependency.
+/// A retained read or an authorization check may have already run, so
+/// the caller gets the failure without executing the statement again.
+fn queryCatalogReadError(err: anyerror) ?error{ Timeout, DistributedQueryUnavailable } {
+    return switch (err) {
+        error.CatalogRoutingSnapshotTimeout => error.Timeout,
+        error.MetadataSnapshotHeadMismatch,
+        error.MetadataSnapshotUnavailable,
+        error.MetadataLinearizableReadTimeout,
+        error.CatalogRoutingUnavailable,
+        error.CatalogProjectionRefreshRequired,
+        => error.DistributedQueryUnavailable,
+        else => null,
+    };
+}
+
 /// Multiple dependencies and the client connection share transport errors.
 /// Only accept dependency errors classified by the operation that failed.
 pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
+    if (queryCatalogReadError(err)) |catalog| return catalog;
     return switch (err) {
         error.Forbidden,
         error.RowPolicyCatalogChanged,
@@ -40570,6 +40594,7 @@ fn normalizePublicQueryParseError(err: anyerror) anyerror {
         return err;
     }
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
+    if (queryCatalogReadError(err)) |catalog| return catalog;
     return internal_query_operations.queryEmbeddingOperationalError(err) orelse error.InvalidQueryRequest;
 }
 
@@ -58478,6 +58503,7 @@ test "api http server preserves public query availability errors" {
 
     const FakeReads = struct {
         query_error: anyerror,
+        query_count: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
@@ -58524,6 +58550,7 @@ test "api http server preserves public query availability errors" {
         ) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
+            self.query_count += 1;
             return self.query_error;
         }
 
@@ -58544,6 +58571,7 @@ test "api http server preserves public query availability errors" {
         body: []const u8,
         json: bool = false,
         retry_after: bool = false,
+        single_attempt: bool = false,
         unavailable_code: ?[]const u8 = null,
         unavailable_message: []const u8 = "",
     }{
@@ -58558,6 +58586,12 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.NotLeader, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.UnknownGroup, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.ReadIndexTimeout, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.MetadataSnapshotHeadMismatch, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.MetadataSnapshotUnavailable, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.MetadataLinearizableReadTimeout, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.CatalogRoutingUnavailable, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.CatalogProjectionRefreshRequired, .single_attempt = true, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
+        .{ .query_error = error.CatalogRoutingSnapshotTimeout, .single_attempt = true, .status = 504, .body = "", .json = true, .unavailable_code = "query_timeout", .unavailable_message = "query timed out" },
         .{ .query_error = error.ReadRequiresPrimary, .status = 503, .body = "", .json = true, .unavailable_code = "read_requires_primary", .unavailable_message = "read requires primary" },
         .{ .query_error = error.Forbidden, .status = 403, .body = "{\"error\":\"forbidden\"}", .json = true },
         .{ .query_error = error.RowPolicyCatalogChanged, .status = 409, .body = "{\"error\":\"row policy publication changed\"}", .json = true },
@@ -58611,6 +58645,7 @@ test "api http server preserves public query availability errors" {
         defer resp.deinit(alloc);
 
         try std.testing.expectEqual(case.status, resp.status);
+        if (case.single_attempt) try std.testing.expectEqual(1, reads.query_count);
         if (case.unavailable_code) |code| {
             const expected = try std.json.Stringify.valueAlloc(alloc, .{
                 .code = code,
@@ -58633,6 +58668,7 @@ test "api http server preserves public query availability errors" {
         , null);
         defer multi_resp.deinit(alloc);
         try std.testing.expectEqual(case.status, multi_resp.status);
+        if (case.single_attempt) try std.testing.expectEqual(2, reads.query_count);
         if (case.unavailable_code) |code| {
             const expected = try std.json.Stringify.valueAlloc(alloc, .{
                 .code = code,

@@ -199,6 +199,50 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert row["matched_by_role"] == {"metadata": jobs, "data": reads}
 
 
+def test_checkpoint_coverage_preserves_managed_enrollment_profile(
+    monkeypatch, tmp_path
+):
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"build")
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    monkeypatch.setattr(
+        requests.Session,
+        "send",
+        lambda *args, **kwargs: SimpleNamespace(history=[], status_code=200),
+    )
+    test = (
+        "test_managed_enrollment.py::"
+        "test_managed_enrollment_publishes_after_pgwire_client_disconnect"
+    )
+
+    def run(profile, metadata, data, host="gateway"):
+        nodeid = f"{test}[{profile}]"
+        cluster = SimpleNamespace(
+            metadata_command_prefix=(binary,),
+            data_command_prefix=(binary,),
+            cli_binary=binary,
+            backend=metadata,
+            data_backend=data,
+            metadata_admin_urls=["http://catalog"],
+            data_urls=["http://gateway"],
+        )
+        with recorder.observe_cluster(SimpleNamespace(nodeid=nodeid), cluster):
+            requests.get(f"http://{host}/db/v1/tables/docs/documents/a")
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=nodeid, when="teardown", passed=True)
+        )
+
+    case = "relational-strict-pq-compacted-catchup"
+    run(case, "raft", "raft")
+    run(case + "-quepaxa", "quepaxa", "raft")
+    run("relational-aes-strict-pq-compacted-catchup-quepaxa-host", "quepaxa", "quepaxa")
+    run(case + "-quepaxa-host", "quepaxa", "quepaxa", host="catalog")
+    assert recorder.coverage.report()["matched"] == 0
+    run(case + "-quepaxa-host", "quepaxa", "quepaxa")
+    row = recorder.coverage.report()["routes"][f"GET {DOCUMENT}"]
+    assert row["matched_by_role"] == {"data": [f"{test}[{case}]"], "metadata": []}
+
+
 def _add_catalog_dispatch(routes, matrix):
     for role, operations in matrix.CATALOG_ROLES.items():
         for operation in operations:
@@ -361,7 +405,17 @@ def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():
     pending.json = lambda: {"code": "graph_cycle", "retryable": True}
     with pytest.raises(AssertionError):
         assert_catalog_outcome(pending, "graph_cycle")
-    assert record == [pending.text, "unknown-v1", "transaction_outcome_unknown"]
+    pending.json = lambda: {"code": "backup_outcome_ambiguous", "retryable": True}
+    with pytest.raises(AssertionError):
+        assert_catalog_outcome(pending, "backup_outcome_ambiguous")
+    pending.json = lambda: {"code": "backup_outcome_ambiguous", "retryable": False}
+    assert_catalog_outcome(pending, "backup_outcome_ambiguous")
+    assert record == [
+        pending.text,
+        "unknown-v1",
+        "transaction_outcome_unknown",
+        "backup_outcome_ambiguous",
+    ]
 
 
 def _catalog_contract():

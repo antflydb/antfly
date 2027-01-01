@@ -27,6 +27,7 @@ const reads = @import("antfly_local_sources").api_table_read_source;
 const writes = @import("antfly_local_sources").api_table_write_source;
 const router_api = @import("table_router.zig");
 const catalog_api = @import("table_catalog.zig");
+const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
 const topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
 const identity = @import("antfly_local_sources").storage_db_doc_identity;
 const seal = @import("antfly_local_sources").storage_db_native_backup_seal;
@@ -145,7 +146,7 @@ pub fn Session(comptime Source: type) type {
         /// Wait only on the exact predecessor (absence for a new job).
         /// An interrupted observation cannot turn a lost reply into a
         /// definite rejection, even if the worker is no longer assigned.
-        fn observe(source: Source, alloc: std.mem.Allocator, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64, prior: ?*const Self, write_error: ?anyerror) !Self {
+        fn observe(source: Source, alloc: std.mem.Allocator, read: reads.TableReadSource, write: writes.TableWriteSource, original: operation.RequestContext, id: u64, prior: ?*const Self, write_error: ?anyerror) !Self {
             const failure = write_error orelse error.MetadataMutationOutcomeUnknown;
             // Distinguish a missing checkpoint after an acknowledged write
             // from a lost reply. These diagnostics never authorize resubmission.
@@ -155,6 +156,11 @@ pub fn Session(comptime Source: type) type {
                     if (write_error) |err| @errorName(err) else "Acknowledged", last_read,
                 });
             };
+            // Each remote read already retries across the roster. Give the
+            // whole observation one catalog lookup budget, even if the enclosing
+            // backup allows an hour for copying data.
+            const budget = LookupBudget.start(LookupBudget.catalog_timeout_ms);
+            const request = budget.bind(original) catch return failure;
             for ([_]u32{ 0, 10, 25, 50, 100, 200, 250 }) |delay_ms| {
                 if (delay_ms > 0) {
                     if (failure != error.MetadataMutationOutcomeUnknown) return failure;
@@ -184,6 +190,8 @@ pub fn Session(comptime Source: type) type {
                         continue;
                     }
                 }
+                // Only the receipt lookup borrows the shorter deadline.
+                current.request = original;
                 return current;
             }
             return failure;
@@ -983,6 +991,8 @@ test "backup cohort ambiguous publication requires exact durable state without r
     const Fake = struct {
         writes_count: usize = 0,
         reads_count: usize = 0,
+        first_read_deadline: ?u64 = null,
+        last_read_deadline: ?u64 = null,
         observed: ?cohort.Job = null,
         delayed: ?cohort.Job = null,
         revoke_read: ?*std.atomic.Value(bool) = null,
@@ -996,7 +1006,9 @@ test "backup cohort ambiguous publication requires exact durable state without r
             if (self.failure) |err| return err;
         }
 
-        fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
+        fn getBackupCohort(self: *@This(), alloc: A, id: u64, context: operation.RequestContext) !?[]u8 {
+            if (self.reads_count == 0) self.first_read_deadline = context.deadline_ns;
+            self.last_read_deadline = context.deadline_ns;
             self.reads_count += 1;
             try std.testing.expectEqual(@as(u64, 1), id);
             if (self.read_failure) |err| {
@@ -1078,6 +1090,15 @@ test "backup cohort ambiguous publication requires exact durable state without r
     stopped.store(false, .release);
     try std.testing.expectError(error.Canceled, Session(*Fake).load(a, &rotated, undefined, undefined, owner, initial.id));
     try std.testing.expectEqual(@as(usize, 2), rotated.reads_count);
+
+    const deadline = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s;
+    var shorter: Fake = .{ .expected_revision = 0, .observed = initial };
+    var recovered = try Session(*Fake).submitAdmission(a, &shorter, undefined, undefined, .{ .deadline_ns = deadline }, initial);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(?u64, deadline), shorter.first_read_deadline);
+    try std.testing.expectEqual(shorter.first_read_deadline, recovered.request.deadline_ns);
+    try std.testing.expectEqual(@as(usize, 1), shorter.writes_count);
+
     for ([_]?anyerror{ null, error.MetadataMutationOutcomeUnknown }) |reply| {
         var cold: Fake = .{
             .failure = reply,
@@ -1088,6 +1109,12 @@ test "backup cohort ambiguous publication requires exact durable state without r
         var admitted = try Session(*Fake).submitAdmission(a, &cold, undefined, undefined, .{}, initial);
         defer admitted.deinit();
         try std.testing.expectEqualStrings(initial.attempt_id, admitted.parsed.value.attempt_id);
+        // Losing the first read must not buy a second catalog budget. A
+        // confirmed backup keeps the original deadline for later phases.
+        const cutoff = cold.first_read_deadline orelse return error.MissingObservationDeadline;
+        try std.testing.expectEqual(cold.first_read_deadline, cold.last_read_deadline);
+        try std.testing.expect(cutoff <= LookupBudget.start(LookupBudget.catalog_timeout_ms).cutoff.?);
+        try std.testing.expectEqual(@as(?u64, null), admitted.request.deadline_ns);
         try std.testing.expectEqual(@as(usize, 1), cold.writes_count);
         try std.testing.expectEqual(@as(usize, 2), cold.reads_count);
 

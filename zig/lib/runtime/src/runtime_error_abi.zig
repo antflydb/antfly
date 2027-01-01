@@ -1548,6 +1548,7 @@ pub const Detail = enum(c_int) {
     no_space_left = 1407,
     disk_quota = 1408,
     timeline_unique_constraint_violation = 1409,
+    managed_write_superseded = 1410,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2729,6 +2730,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.ManagedWriteOutcomeUnknown => status(.unavailable, .managed_write_outcome_unknown),
+        error.ManagedWriteSuperseded => status(.retryable, .managed_write_superseded),
         error.ManagedOperationIdConflict => status(.conflict, .managed_operation_id_conflict),
         error.ManagedOperationIdExpired => status(.conflict, .managed_operation_id_expired),
         error.MetadataUnavailable => status(.retryable, .metadata_unavailable),
@@ -4316,6 +4318,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_capacity_exceeded => "BodyCapacityExceeded",
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
         .managed_write_outcome_unknown => "ManagedWriteOutcomeUnknown",
+        .managed_write_superseded => "ManagedWriteSuperseded",
         .managed_operation_id_conflict => "ManagedOperationIdConflict",
         .managed_operation_id_expired => "ManagedOperationIdExpired",
         .metadata_unavailable => "MetadataUnavailable",
@@ -5018,6 +5021,7 @@ test "managed point errors preserve conflicts and ambiguous outcomes across call
         .{ error.VersionConflict, Code.conflict },
         .{ error.UniqueConstraintViolation, Code.conflict },
         .{ error.ManagedWriteOutcomeUnknown, Code.unavailable },
+        .{ error.ManagedWriteSuperseded, Code.retryable },
         .{ error.ManagedOperationIdConflict, Code.conflict },
         .{ error.ManagedOperationIdExpired, Code.conflict },
         .{ error.MetadataUnavailable, Code.retryable },

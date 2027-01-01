@@ -5,13 +5,16 @@ import errno
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
+from unittest.mock import call as expected_call
 
 from hosted_catalog_recovery import (
     CatalogFaultCut,
@@ -19,6 +22,7 @@ from hosted_catalog_recovery import (
     ContendedCounter,
     CrashRead,
     PlacedTableReadiness,
+    SqlCatalogFixture,
     UnconfirmedIncrement,
     assert_data_capacity_failure,
     assert_mixed_document,
@@ -39,6 +43,7 @@ from hosted_catalog_recovery import (
     read_mixed_document,
     recovery_snapshot,
     restart_catalog_majority,
+    stop_catalog_writer,
     request,
     submit_relocation_transaction,
     verify_relocated_transactions,
@@ -90,6 +95,175 @@ class VoterCountTests(unittest.TestCase):
 
 
 class CatalogSurvivorTests(unittest.TestCase):
+    @staticmethod
+    def outcomes(*values):
+        headers = HTTPMessage()
+        for value in values:
+            headers.add_header("X-Antfly-Raft-Mutation-Outcome", value)
+        return headers
+
+    def test_create_requires_a_committed_success_receipt(self):
+        committed = self.outcomes("committed-v1")
+        success = b'{"success":{"revision":1}}'
+        catalog = SqlCatalogFixture(Mock())
+        self.assertEqual(
+            catalog.created((200, success, committed)), {"success": {"revision": 1}}
+        )
+        for response in (
+            (200, b'{"rejected":"CatalogOccupancyNotReady"}', committed),
+            (200, b'{"rejected":"CatalogGenerationChanged"}', committed),
+            (200, b"null", committed),
+            (200, success, self.outcomes("unknown-v1")),
+            (200, success, self.outcomes("committed-v1", "unknown-v1")),
+            (503, success, committed),
+        ):
+            with self.subTest(response=response), self.assertRaises(AssertionError):
+                catalog.created(response)
+
+    def test_create_retry_requires_one_unambiguous_refusal(self):
+        command = {"mutation": {"table_id": 7}}
+        success = (200, b'{"success":{}}', self.outcomes("committed-v1"))
+        for outcomes, retry in (
+            (("not-proposed-v1",), True),
+            (("not-applied-v1",), True),
+            ((), False),
+            (("unknown-v1",), False),
+            (("committed-v1",), False),
+            (("not-applied-v1", "unknown-v1"), False),
+            (("not-proposed-v1", "not-proposed-v1"), False),
+        ):
+            with self.subTest(outcomes=outcomes):
+                refused = (503, b"DeadlineExceeded", self.outcomes(*outcomes))
+                catalog = SqlCatalogFixture(Mock())
+                catalog.sql_catalog = Mock(side_effect=[refused, success])
+                with patch("hosted_catalog_recovery.time.sleep"):
+                    result = catalog.submit(1, command)
+                self.assertEqual(result, success if retry else refused)
+                self.assertEqual(
+                    catalog.sql_catalog.call_args_list,
+                    [expected_call(1, {"sql_catalog_mutate": command})] * (1 + retry),
+                )
+
+    def test_decoder_timeout_repeats_preparation_with_the_original_nonce(self):
+        catalog = SqlCatalogFixture(Mock())
+        ambiguous = (
+            503,
+            b"MetadataMutationOutcomeUnknown",
+            self.outcomes("unknown-v1"),
+        )
+        catalog.sql_catalog = Mock(
+            side_effect=[ambiguous, (200, b'{"prepared":true}', self.outcomes())]
+        )
+        with patch("hosted_catalog_recovery.time.sleep"):
+            self.assertEqual(catalog.prepare(1, "rows", "test"), {"prepared": True})
+        first, second = catalog.sql_catalog.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[1].keys(), {"sql_catalog_prepare"})
+        catalog.sql_catalog = Mock(return_value=ambiguous)
+        self.assertEqual(catalog.submit(1, {"mutation": {}}), ambiguous)
+        catalog.sql_catalog.assert_called_once()
+
+    def test_decoder_rejoin_requires_a_proven_refusal_and_two_empty_receipts(self):
+        command = {"mutation": {"table_id": 7}}
+        reason = b"TableTopologyProtocolUpgradeRequired"
+        rejected = (426, reason, self.outcomes("not-proposed-v1"))
+        for reply, receipts in (
+            ((426, reason, self.outcomes()), []),
+            ((426, reason, self.outcomes("unknown-v1")), []),
+            ((426, b"unexpected error", rejected[2]), []),
+            ((503, reason, rejected[2]), []),
+            (rejected, [{"success": {}}]),
+            (rejected, [None, {"success": {}}]),
+        ):
+            with self.subTest(reply=reply, receipts=receipts):
+                catalog = SqlCatalogFixture(Mock())
+                catalog.submit = Mock(return_value=reply)
+                catalog.observe = Mock(side_effect=receipts)
+                with self.assertRaises(AssertionError):
+                    catalog.rejoin_create_decoder(command, 2, 1, (2, 3))
+                catalog.submit.assert_called_once_with(2, command)
+                catalog.cluster.start.assert_not_called()
+
+    def test_decoder_rejoin_checks_both_survivors_before_electing_a_writer(self):
+        command = {"mutation": {"table_id": 7}}
+        catalog = SqlCatalogFixture(Mock())
+        catalog.submit = Mock(
+            return_value=(
+                426,
+                b"TableTopologyProtocolUpgradeRequired",
+                self.outcomes("not-proposed-v1"),
+            )
+        )
+        catalog.observe = Mock(return_value=None)
+        with (
+            patch("hosted_catalog_recovery.await_ready") as ready,
+            patch("hosted_catalog_recovery.await_raft_metadata_leader", return_value=3),
+        ):
+            result = catalog.rejoin_create_decoder(command, 2, 1, (2, 3))
+        ready.assert_called_once_with(catalog.cluster, (1, 2, 3))
+        self.assertEqual(result, 3)
+        self.assertEqual(
+            catalog.observe.call_args_list,
+            [expected_call(2, command), expected_call(3, command)],
+        )
+        catalog.submit.assert_called_once_with(2, command)
+
+    def test_baseline_stops_only_the_writer(self):
+        cluster = Mock(processes={i: Mock() for i in (1, 2, 3)})
+        with patch("hosted_catalog_recovery.time.sleep") as wait:
+            stop_catalog_writer(cluster, 2, 0)
+        cluster.stop.assert_called_once_with(2)
+        wait.assert_not_called()
+        for process in cluster.processes.values():
+            process.send_signal.assert_not_called()
+
+    def test_metadata_pause_brackets_writer_loss_and_records_the_survivors(self):
+        trace = Mock()
+        trace.first.poll.return_value = trace.third.poll.return_value = None
+        cluster = Mock(
+            processes={1: trace.first, 2: Mock(), 3: trace.third}, stop=trace.stop
+        )
+        with (
+            patch("hosted_catalog_recovery.time.sleep", trace.wait),
+            patch("sys.stdout", new_callable=io.StringIO) as report,
+        ):
+            stop_catalog_writer(cluster, 2, 5350)
+        self.assertEqual(
+            trace.mock_calls,
+            [
+                expected_call.first.poll(),
+                expected_call.first.send_signal(signal.SIGSTOP),
+                expected_call.third.poll(),
+                expected_call.third.send_signal(signal.SIGSTOP),
+                expected_call.stop(2),
+                expected_call.wait(5.35),
+                expected_call.third.send_signal(signal.SIGCONT),
+                expected_call.first.send_signal(signal.SIGCONT),
+            ],
+        )
+        event = json.loads(report.getvalue())
+        self.assertEqual(event["survivors"], [1, 3])
+        self.assertEqual(event["requested_ms"], 5350)
+        cluster.processes[2].send_signal.assert_not_called()
+
+    def test_pause_failure_resumes_every_process_already_stopped(self):
+        for failure in ("pause", "stop", "wait"):
+            with (
+                self.subTest(failure=failure),
+                patch("hosted_catalog_recovery.time.sleep") as wait,
+            ):
+                first, last = Mock(), Mock()
+                first.poll.return_value = last.poll.return_value = None
+                cluster = Mock(processes={1: first, 2: Mock(), 3: last})
+                fault = {"pause": last.send_signal, "stop": cluster.stop, "wait": wait}
+                fault[failure].side_effect = RuntimeError(failure)
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    stop_catalog_writer(cluster, 2, 3000)
+                resumed = [expected_call(signal.SIGSTOP), expected_call(signal.SIGCONT)]
+                self.assertEqual(first.send_signal.call_args_list, resumed)
+                if failure != "pause":
+                    self.assertEqual(last.send_signal.call_args_list, resumed)
+
     def test_crash_on_other_survivor_is_reported_before_cold_restart(self):
         cluster = Mock(processes={2: Mock(), 3: Mock()})
         cluster.processes[2].poll.return_value = None
@@ -561,17 +735,27 @@ class ComparisonTests(unittest.TestCase):
                 "warning: data raft batch outcome missing group_id=6 index=42",
                 "warning: public table batch outcome unknown table=placed err=DeadlineExceeded",
             ]
+            raft_apply = [
+                "warning: data apply backlog group_id=6 capacity=true durable_index=260",
+                "warning: data raft local apply group_id=6 target=261 budget_ms=0 elapsed_ms=0",
+                "warning: data raft apply wait timed out group_id=6 target=261 applied=260",
+            ]
             path.write_text(
-                "\n".join(errors)
+                "\n".join(errors + raft_apply)
                 + "\n"
                 + "warning: data raft pre-admission failed phase=metadata_refresh\n"
                 * 60
+                + "warning: QuePaxa write wait interrupted group_id=5 slot=3 err=Canceled\n"
+                * 32
                 + "warning: data read-index wait failed error=ReadIndexTimeout\n" * 40
                 + "info: antfly_stall_lookup phase=lookup_unavailable err=StorageBusy\n"
                 + "warning: data raft document apply deferred\n" * 100
             )
             report = write_failure_evidence(path)
             self.assertEqual(report["unconfirmed"], errors)
+            self.assertEqual(report["raft_apply"], raft_apply)
+            self.assertEqual(len(report["interrupted_waits"]), 8)
+            self.assertIn("slot=3 err=Canceled", report["interrupted_waits"][-1])
             self.assertEqual(len(report["refusals"]), 8)
             self.assertEqual(len(report["reads"]), 12)
             self.assertIn("StorageBusy", report["reads"][-1])
@@ -609,6 +793,21 @@ class ComparisonTests(unittest.TestCase):
         reader.close()
         second.close.assert_called_once()
         self.assertEqual(first.close.call_count, 2)
+
+    def test_read_timeout_reports_budget_without_issuing_another_read(self):
+        failure = TimeoutError("timed out")
+        permit = Mock()
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[1, 1, 1.5]),
+            patch("hosted_catalog_recovery.json_response", side_effect=failure) as get,
+            self.assertRaises(TimeoutError) as caught,
+        ):
+            read_mixed_document("peer", "row", 1, False, admission=permit, timeout=2)
+        self.assertIs(caught.exception, failure)
+        self.assertIn("key=row count=1 reader=peer", failure.__notes__[0])
+        self.assertIn("attempt_budget_s=1.500", failure.__notes__[0])
+        permit.release.assert_called_once()
+        get.assert_called_once()
 
     def test_cold_document_backoff_releases_admission_and_shares_deadline(self):
         busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
@@ -729,6 +928,14 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(second["port_retries"], 1)
         self.assertEqual(second["attempted"], {"writer_0": 1, "writer_1": 1})
         self.assertEqual(second["observed"], {"writer_0": 1, "writer_1": 0})
+        for observation in (first, second):
+            self.assertEqual(
+                observation["write_failures"],
+                {
+                    "writer_0": {"status": 409, "body": "write outcome unknown"},
+                    "writer_1": {"error": "ConnectionResetError"},
+                },
+            )
 
     def test_independent_unknown_increments_read_each_key_without_replay(self):
         both = Barrier(2, timeout=5)
@@ -768,6 +975,10 @@ class ComparisonTests(unittest.TestCase):
         )
         for d in diagnostics:
             self.assertEqual(d["attempted"], {"count": 1})
+            self.assertEqual(
+                d["write_failures"],
+                {"count": {"status": 409, "body": "write outcome unknown"}},
+            )
 
     def test_failed_read_before_cut_keeps_original_error(self):
         process = Mock()
@@ -1376,6 +1587,31 @@ class ComparisonTests(unittest.TestCase):
             post_crash_new_catalog_commits=31,
         )
         verify([measured, data, catalog], "quepaxa", fault)
+        pause = {
+            "phase": "metadata_survivor_pause",
+            "writer": 2,
+            "survivors": [3, 1],
+            "requested_ms": 1000,
+            "elapsed_ms": 1001.25,
+        }
+        with patch.dict(measured, crashed_metadata_voter=2):
+            rows = [pause, measured, data, catalog]
+            with self.assertRaisesRegex(ValueError, "survivor pause"):
+                verify(rows, "quepaxa", fault)
+            verify(rows, "quepaxa", fault, metadata_pause_ms=1000)
+            for events in (rows[1:], [pause] + rows):
+                with self.assertRaises(ValueError):
+                    verify(events, "quepaxa", fault, metadata_pause_ms=1000)
+            for field, invalid in (
+                ("writer", 3),
+                ("survivors", [3, 2]),
+                ("survivors", [3, 1, 1]),
+                ("requested_ms", 500),
+                ("elapsed_ms", 999.999),
+                ("elapsed_ms", float("nan")),
+            ):
+                with patch.dict(pause, {field: invalid}), self.assertRaises(ValueError):
+                    verify(rows, "quepaxa", fault, metadata_pause_ms=1000)
         for outstanding, after in ((0, 34), (4, 30), (3, 30)):
             with (
                 patch.dict(

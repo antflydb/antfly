@@ -691,6 +691,12 @@ commit the second ticket at a later log position. The engine
 label covers metadata and the ordinary data host. Managed file cohorts
 retain their own Raft protocol in both runs. The report counts public HTTP
 requests in the scenario, while the test checks pgwire behavior directly.
+
+For managed enrollment and checkpoint recovery, the transport runner uses
+unsuffixed Raft case IDs. The report pairs each one with the corresponding
+`-quepaxa-host` case, keeping the cipher, transport and recovery settings
+identical. The `-quepaxa` cases run a QuePaxa catalog with a Raft data host
+and appear separately.
 Only public contract paths qualify on either endpoint. From
 `zig/e2e/antfly`, use the dedicated executable variables above with absolute
 paths, or set `ANTFLY_BIN` to a combined server executable.

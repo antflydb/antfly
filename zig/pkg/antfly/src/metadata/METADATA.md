@@ -272,13 +272,29 @@ submission and receipt deadlines. Routing and preconditions share one
 three-second admission window. A delayed quorum can use up to three more
 seconds to report the original term and index. Both deadlines honor the
 caller's tighter limit and cancellation. A timeout after possible delivery
-leaves the outcome unknown. Only proof that a voter did not propose the
-write permits a different voter to be tried. A managed document batch with
-an uncertain result returns HTTP 409, code `managed_batch_outcome_unknown`
+leaves the outcome unknown. The gateway may try another voter within the
+original admission window if the write was never submitted. For a write
+without an operation ID, a voter can also prove that a different entry
+replaced its proposal. The same mounted range must have durably committed
+and applied a higher-term entry at the exact proposed index. The gateway
+requires both `not-applied-v1` and `ManagedWriteSuperseded` on that 503
+response. A new leader, a missing receipt or a projection conflict alone
+cannot authorize replay. An identified write still needs its original
+receipt because an earlier attempt may have committed at another index.
+
+A managed document batch with an uncertain result returns HTTP 409, code
+`managed_batch_outcome_unknown`
 and `retryable: false`. It also carries the shared `unknown-v1` outcome header.
-The cold recovery test uses unique keys and checks both public and decrypted
-values of every uncertain row after restart. This proof is specific to the
-fixture, which has no concurrent writer for those keys.
+The [managed enrollment fixture](../../../../e2e/antfly/test_managed_enrollment.py)
+closes a voter connection after a successful write and before the gateway
+receives the receipt. It requires exactly one committed response at the
+voters, no subsequent submission, and an explicit unknown outcome at the
+gateway. The checkpoint workload also tracks the first write after election
+and the 64 writes following transfer. It checks the public and decrypted
+values at the same version after cold restart for all 65 keys and for every
+unconfirmed write during compaction. These observations can reconcile fresh
+keys with a single writer. A general client cannot infer which operation
+produced a document from a later read.
 
 For an identified relational write, the SQL client keeps the original
 `MANAGED WRITE PREPARE` ticket and bound parameters through `EXECUTE`

@@ -6303,6 +6303,7 @@ pub const AntflyApiHandler = struct {
             const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, control) catch |err| {
                 const outcome = switch (err) {
                     error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired, error.ManagedPrivateValueTooLarge => wire.raft_mutation_outcome_committed,
+                    error.ManagedWriteSuperseded => wire.raft_mutation_outcome_not_applied,
                     error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => wire.raft_mutation_outcome_unknown,
                     else => wire.raft_mutation_outcome_not_proposed,
                 };
@@ -6376,6 +6377,7 @@ pub const AntflyApiHandler = struct {
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
             error.RetainedReadRestartRequired => 409,
             error.NativePrimaryRetired, error.RestoreJobFenced, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
+            error.ManagedWriteSuperseded => 503,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => 504,
             else => return err,
         };
@@ -34994,6 +34996,7 @@ test "managed point read requires a service credential and forwards the scoped g
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             const row = rows[0];
             try std.testing.expectEqualStrings("\xff", row.key);
+            if (std.mem.eql(u8, input.grant, "superseded")) return error.ManagedWriteSuperseded;
             if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
             if (std.mem.eql(u8, input.grant, "boundary")) return error.RuntimeBoundaryFailure;
             if (std.mem.eql(u8, input.grant, "oversized")) return error.ManagedPrivateValueTooLarge;
@@ -35080,6 +35083,7 @@ test "managed point read requires a service credential and forwards the scoped g
     const cases = [_]struct { grant: []const u8, status: u16, outcome: ?[]const u8 }{
         .{ .grant = "writer", .status = 401, .outcome = null },
         .{ .grant = "reader", .status = 403, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .grant = "superseded", .status = 503, .outcome = wire.raft_mutation_outcome_not_applied },
         .{ .grant = "unknown", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
         .{ .grant = "boundary", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
         .{ .grant = "oversized", .status = 413, .outcome = wire.raft_mutation_outcome_committed },

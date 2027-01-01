@@ -2761,6 +2761,78 @@ test "retained read client search cohort reuses local admission only before pinn
     }
 }
 
+test "retained read client search cohort refreshes a stalled local prefix once without losing other pins" {
+    const Scenario = enum { recover, unavailable, busy };
+    const Test = struct {
+        fn admit(raw: *anyopaque) !void {
+            const owner = Fixture.Owner.get(raw);
+            if (owner.state.admitted == 2) {
+                // A vote arrived between the first quorum read and capture.
+                // Only another admission can drive the prefix forward.
+                try std.testing.expectEqual(@as(usize, if (owner.state.fault == .none) 3 else 2), owner.probed);
+                owner.state.displaced += 1;
+            }
+            try Fixture.Owner.admit(raw);
+        }
+
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            const owner = Fixture.Owner.get(raw);
+            const state = owner.state;
+            try std.testing.expectEqual(1, state.pinned);
+            try std.testing.expectEqual(0, state.held);
+            owner.probed += 1;
+            // Interleave a busy capture between two prefix misses.
+            // It consumes a retry without advancing or resetting the prefix.
+            if (state.fault == .busy or (state.fault == .none and owner.probed == 2)) return null;
+            if (state.admitted == 2 or state.fault == .lost) return error.ReadUnavailable;
+            return Fixture.Owner.capture(raw, a);
+        }
+    };
+
+    for ([_]Scenario{ .recover, .unavailable, .busy }) |scenario| {
+        const T = visibility_clock.Time;
+        var state = Fixture{ .independent = true, .windows = .{
+            visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+            visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
+        } };
+        state.fault = switch (scenario) {
+            .recover => .none,
+            .unavailable => .lost,
+            .busy => .busy,
+        };
+        var first = Fixture.Owner{ .state = &state, .id = 10 };
+        var second = Fixture.Owner{ .state = &state, .id = 4 };
+        var parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
+        parts[1].recapturable = true;
+        parts[1].admit = Test.admit;
+        parts[1].capture = Test.capture;
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.replay_budget = .init(null);
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        if (scenario == .recover) {
+            var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+            defer cohort.deinit();
+            try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+            try std.testing.expectEqual(2, state.validated);
+            try std.testing.expectEqual(2, state.total_pins);
+            try std.testing.expectEqual(3, turn.window_retries);
+            try std.testing.expectEqual(3, turn.fence_misses);
+            try std.testing.expectEqual(2, turn.prefix_misses);
+        } else {
+            const expected = if (scenario == .busy) error.Backpressured else error.ReadUnavailable;
+            try std.testing.expectError(expected, acquire(Fixture.Pin, std.testing.allocator, &parts, opts));
+            try std.testing.expectEqual(1, state.total_pins);
+            try std.testing.expectEqual(11, turn.window_retries);
+            try std.testing.expectEqual(@as(usize, if (scenario == .busy) 0 else 12), turn.prefix_misses);
+        }
+        try std.testing.expectEqual(@as(usize, if (scenario == .busy) 2 else 3), state.admitted);
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(0, state.pinned);
+    }
+}
+
 test "retained read client search cohort only rewards progress of limiting windows" {
     const T = visibility_clock.Time;
     const W = visibility_clock.Window;

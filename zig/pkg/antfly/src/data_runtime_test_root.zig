@@ -7227,7 +7227,53 @@ const QuePaxaWorkHandoff = struct {
             };
             try voters[1].expectRow(io, "{\"count\":5}");
             {
-                // A real prepared intent rejects the first write at ordered
+                // Only doc is locked. A rejected combined increment must not
+                // make either caller ambiguous or double-apply its neighbor.
+                const seed: app.db.types.BatchRequest = .{
+                    .writes = &.{.{ .key = "neighbor", .value = "{\"count\":0}" }},
+                    .source_producer = .ordinary,
+                    .sync_level = .write,
+                };
+                try writer.batchGroupRoutedWithCancellation(a, request.fence, binding.table, seed, .none);
+                const neighbor: app.db.types.BatchRequest = .{
+                    .transforms = &.{.{ .key = "neighbor", .operations = identified.transforms[0].operations }},
+                    .source_producer = .ordinary,
+                    .sync_level = .write,
+                };
+                // Transforms discover the intent while preparing their
+                // postimages. Blind writes only discover it at ordered apply.
+                const replacement: app.db.types.BatchRequest = .{
+                    .writes = &.{.{ .key = "neighbor", .value = "{\"count\":2}" }},
+                    .source_producer = .ordinary,
+                    .sync_level = .write,
+                };
+                var rejected_write: [1]app.db.types.BatchWrite = undefined;
+                for ([_]bool{ false, true }) |blind| {
+                    const blocked = if (blind) batch("{\"count\":7}", &rejected_write) else identified;
+                    const other = if (blind) replacement else neighbor;
+                    const before = try voters[1].replica.appliedIndex();
+                    var hold = try mounted.TableHost.HeldStatementQueue.hold(successor, group);
+                    defer hold.release();
+                    const submit = @TypeOf(writer).batchGroupRoutedWithCancellation;
+                    var locked = try io.concurrent(submit, .{ writer, a, request.fence, binding.table, blocked, .none });
+                    defer locked.cancel(io) catch {};
+                    var adjacent = try io.concurrent(submit, .{ writer, a, request.fence, binding.table, other, .none });
+                    defer adjacent.cancel(io) catch {};
+                    try hold.waitForPair();
+                    hold.release();
+                    try std.testing.expectError(error.IntentConflict, locked.await(io));
+                    try adjacent.await(io);
+                    // A rejected combined blind write and both individual
+                    // decisions must consume three slots. Preparation failures
+                    // leave just the successful increment in the log.
+                    const slots: u64 = if (blind) 3 else 1;
+                    try std.testing.expectEqual(before + slots, try voters[1].replica.appliedIndex());
+                    try voters[1].expectRow(io, "{\"count\":5}");
+                    try voters[1].expectRowInGroup(io, group, "neighbor", if (blind) "{\"count\":2}" else "{\"count\":1}");
+                }
+            }
+            {
+                // A real prepared intent rejects the identified write at ordered
                 // apply. Its public receipt survives a change in graph policy.
                 const key = local.api_operation.ShardWriteIdentity{ .group = group, .id = 4554 };
                 var conflicting_row: [1]app.db.types.BatchWrite = undefined;
@@ -7463,6 +7509,16 @@ const QuePaxaWorkHandoff = struct {
                     cursor.statement.?.prefix.hash[0] ^= 1;
                     try std.testing.expectError(error.PrefixChanged, successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed));
                     cursor.statement = first.statement;
+                    // The unrelated write survived the ownership change and
+                    // belongs to the same certified split cut as the commit.
+                    var second = try successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed);
+                    defer second.deinit(a);
+                    try std.testing.expectEqual(first.index, second.index);
+                    try std.testing.expectEqualDeep(first.statement, second.statement);
+                    try std.testing.expectEqual(1, second.rows.entries.len);
+                    try std.testing.expectEqualStrings("neighbor", second.rows.entries[0].key);
+                    try std.testing.expectEqualStrings("{\"count\":2}", second.rows.entries[0].value);
+                    cursor.after_key = second.rows.entries[0].key;
                     var last = try successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed);
                     defer last.deinit(a);
                     try std.testing.expectEqual(0, last.rows.entries.len);

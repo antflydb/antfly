@@ -73134,7 +73134,11 @@ pub const DB = struct {
             if (req.return_mode != .parent and req.return_mode != .member and
                 !(fence != null and @import("query/control_contract.zig").pinnedVectorUnits(req))) return error.UnsupportedQueryRequest;
             shape.dense_queries = &.{};
-            // Fusion runs entirely on the two pinned components.
+            // Named vectors and their global bounds use the same pinned
+            // readers. The executor applies the bounds before fusion.
+            shape.distance_under = null;
+            shape.distance_over = null;
+            // Fusion runs entirely on the pinned components.
             shape.merge_config = null;
         }
         // These are parse caches only. The resolver validates their source
@@ -74210,6 +74214,12 @@ pub const DB = struct {
         if (membershipPredicateMayBePresent(req)) return "membership_predicate";
         // Default-deny future request fields.
         var remaining = req;
+        // Direct dense reads pass both limits through the pinned search
+        // executor. Leave non-vector requests subject to the default check.
+        if (req.dense != null or req.query == .dense_knn) {
+            remaining.distance_under = null;
+            remaining.distance_over = null;
+        }
         // Shard and HTTP decode attach parse-once views of these same
         // predicates. Only normalize the comparison copy. Filters must be resolved
         // under apply or through the matching pinned primary transaction.
@@ -201012,6 +201022,12 @@ test "query snapshot eligibility declines residual projection without a forkable
 test "query snapshot eligibility declines residual and future request features" {
     const req: types.SearchRequest = .{ .dense = .{ .vector = &.{ 1, 2 }, .k = 1 }, .include_stored = false };
     try std.testing.expect(DB.snapshotDenseRequestBlocker(req) == null);
+    var bounded = req;
+    bounded.distance_over = 0;
+    bounded.distance_under = 1;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(bounded) == null);
+    bounded.dense = null;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(bounded) != null);
     var empty_fields = [_][]const u8{"unused"};
     var empty_prefix = [_]u8{'x'};
     var decoded = req;
@@ -215586,6 +215602,29 @@ test "storage.db snapshot admission pins named embedding values and rechecks the
     unpinned.recorded_context_audience = .{ .artifacts = &.{"other"}, .allowed_source_ids = &.{"t:2"} };
     unpinned.fields = &.{"_embeddings.other"};
     try t.expectError(error.UnsupportedQueryRequest, Fixture.capture(&db, unpinned));
+
+    // The two candidates have cosine distances 0 and 1. Each bound
+    // must affect the pinned reader, including the lower bound that
+    // excludes the nearest document. Do not rely on the top-k cutoff.
+    for ([_]struct { under: ?f32 = null, over: ?f32 = null, id: ?[]const u8 }{
+        .{ .under = 0.5, .id = "a" },
+        .{ .over = 0.5, .id = "b" },
+        .{ .under = 1, .over = 0, .id = null },
+    }) |case| {
+        var bounded = req;
+        bounded.dense_queries = &.{.{ .name = "nearest", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 2 } }};
+        bounded.limit = 2;
+        bounded.distance_under = case.under;
+        bounded.distance_over = case.over;
+        var pin = try Fixture.capture(&db, bounded);
+        defer pin.deinit();
+        var page = try pin.searchShard(a, &.{});
+        defer page.result.deinit();
+        if (case.id) |id| {
+            try t.expectEqual(1, page.result.hits.len);
+            try t.expectEqualStrings(id, page.result.hits[0].id);
+        } else try t.expectEqual(0, page.result.hits.len);
+    }
 
     var retained = try Fixture.capture(&db, req);
     defer retained.deinit();

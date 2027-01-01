@@ -1687,7 +1687,10 @@ pub fn Peer(comptime Log: type) type {
             var remaining = max_entries;
             while (true) switch (try self.advanceApplication(sink, index, &remaining)) {
                 .ready => return,
-                .advanced => continue,
+                // The final cursor was checked under cancellation protection.
+                // Do not reacquire the lock merely to learn that it reached
+                // the requested slot. A later slot still needs its own turn.
+                .advanced => |applied| if (applied == index) return,
                 .missing => return error.MissingCommittedPrefix,
                 .limit => return error.ApplyBudgetExhausted,
             };
@@ -2527,7 +2530,13 @@ pub fn Peer(comptime Log: type) type {
             }
         }
 
-        const ApplyProgress = union(enum) { ready: u64, advanced, missing: Log.SlotId, limit };
+        const ApplyProgress = union(enum) {
+            ready: u64,
+            // A resumed storage completion has no newly verified index here.
+            advanced: ?u64,
+            missing: Log.SlotId,
+            limit,
+        };
 
         // Yield the replica lock between entries. Both write acknowledgments
         // and read barriers require a sink which durably advances its cursor.
@@ -2541,7 +2550,7 @@ pub fn Peer(comptime Log: type) type {
             _ = try self.log.readUpperBound();
             if (remaining.* != 0 and try self.resumeApplicationCompletion(sink)) {
                 remaining.* -= 1;
-                return .advanced;
+                return .{ .advanced = null };
             }
             const group = self.log.config.group;
             const cursor = try sink.appliedIndex(group);
@@ -2557,7 +2566,7 @@ pub fn Peer(comptime Log: type) type {
             if (!try self.applyProjectionLocked(sink, retained)) return error.MissingReadyEntry;
             if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
             remaining.* -= 1;
-            return .advanced;
+            return .{ .advanced = next.index };
         }
 
         fn resumeApplicationCompletion(self: *Self, sink: anytype) !bool {
