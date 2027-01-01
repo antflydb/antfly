@@ -2521,6 +2521,18 @@ def _checkpoint_record(case, catalog, family, positions, vectors):
     return props[0], row, message
 
 
+_CHECKPOINT_POSITIONS = ("sealed", "membership_exit", "converted", "previous_revision")
+
+
+def _reopened_checkpoint(row, applied, revision):
+    # A matching catalog revision alone says nothing about WAL replay. The
+    # successor image includes the committed exit from joint membership.
+    return (
+        row["sealed"] < row["membership_exit"] <= row["converted"] <= applied
+        and row["previous_revision"] < revision
+    )
+
+
 def checkpoint_replacement(case, catalog, unmatched):
     """Reconcile the sealed prefix, voter slot and live policy on both cold reads."""
     prop, row, message = _checkpoint_record(
@@ -2532,9 +2544,8 @@ def checkpoint_replacement(case, catalog, unmatched):
             "source",
             "alternate",
             "publication_queries",
-            "sealed",
+            *_CHECKPOINT_POSITIONS,
             "rows",
-            "previous_revision",
             "successor_revision",
         ),
         dict(previous=3, successors=3, revoked=3, cold_applied=2, cold_revisions=2),
@@ -2551,8 +2562,8 @@ def checkpoint_replacement(case, catalog, unmatched):
         or row["alternate"] not in before
         or row["source"] == row["alternate"]
         or row["publication_queries"] > 32
-        or not row["sealed"] < first < second
-        or row["previous_revision"] >= row["successor_revision"]
+        or not _reopened_checkpoint(row, first, row["successor_revision"])
+        or first >= second
         or row["cold_revisions"] != [row["successor_revision"]] * 2
         or row["revoked"] != after
         or row["rows"] != 4
@@ -2568,7 +2579,13 @@ def checkpoint_supersession(case, catalog, unmatched):
         case,
         catalog,
         "supersession",
-        ("group", "published_revision", "cold_revision", "cold_applied"),
+        (
+            "group",
+            *_CHECKPOINT_POSITIONS,
+            "published_revision",
+            "cold_revision",
+            "cold_applied",
+        ),
         dict(successors=3, terms=2),
     )
     voters = row["successors"]
@@ -2577,6 +2594,7 @@ def checkpoint_supersession(case, catalog, unmatched):
         voters != sorted(set(voters))
         or not set(voters) <= {4, 5, 6, 7}
         or old >= new
+        or not _reopened_checkpoint(row, row["cold_applied"], row["published_revision"])
         or row["published_revision"] != row["cold_revision"]
     ):
         raise ValueError(message)
@@ -3385,6 +3403,11 @@ def qualify_focused(
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
     tools = {target: binary.resolve(strict=True)}
+    if matrix is MANAGED_CHECKPOINTS and tools[target].name != "antfly":
+        # Both checkpoint fixtures resolve symlinks and require this CLI name.
+        raise ValueError(
+            "managed checkpoint drills require a binary that resolves to antfly"
+        )
     if client_binary is not None:
         if focus != GO_TLS_FOCUS:
             raise ValueError("separate TLS client requires go-sdk-ingress")

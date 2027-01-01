@@ -515,6 +515,57 @@ def test_checkpoint_reopen_refreshes_reports_and_requires_a_new_term(tmp_path):
     cluster.metadata_snapshot.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("mode", "retain_copy"), [("local", False), ("transfer", True)]
+)
+def test_document_checkpoint_audits_stopped_voters_before_restart(
+    monkeypatch, mode, retain_copy
+):
+    observed = Mock()
+
+    class Cluster(ManagedEnrollmentCluster):
+        def __init__(self):
+            self.data_procs = [observed.first, observed.second, observed.third]
+            self.catalog_read = observed.route
+            self.restart_crashed_node = observed.restart
+
+    cluster = Cluster()
+    artifact = Path("snapshots/state-4100-5.snap")
+    route = {"range": {"group_id": 23}}
+    observed.route.return_value = route
+    monkeypatch.setattr(
+        sys.modules[__name__], "_audit_ordinary_checkpoint", observed.audit
+    )
+    cluster.cold_restart_document_checkpoint(23, 5, artifact, mode)
+    assert observed.mock_calls == [
+        call.route(
+            {
+                "managed_table_point_route": {
+                    "target": {"table": "enrolled_records"},
+                    "key_hex": b"visit-a".hex(),
+                    "require_serving": True,
+                }
+            }
+        ),
+        call.first.kill(),
+        call.second.kill(),
+        call.third.kill(),
+        call.first.wait(timeout=10),
+        call.second.wait(timeout=10),
+        call.third.wait(timeout=10),
+        call.audit(cluster, route, artifact, 5, retain_copy=retain_copy),
+        call.restart(metadata=False, index=0),
+        call.restart(metadata=False, index=1),
+        call.restart(metadata=False, index=2),
+    ]
+
+    observed.reset_mock()
+    observed.audit.side_effect = AssertionError("retained inventory rejected")
+    with pytest.raises(AssertionError, match="retained inventory rejected"):
+        cluster.cold_restart_document_checkpoint(23, 5, artifact, mode)
+    observed.restart.assert_not_called()
+
+
 def test_checkpoint_prefix_requires_all_voters_in_one_report():
     cluster = Mock(spec=ManagedEnrollmentCluster)
     cluster.checkpoint_voter_indexes.side_effect = [
@@ -1900,6 +1951,32 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         for index in range(len(self.data_procs)):
             self.restart_crashed_node(metadata=False, index=index)
 
+    def cold_restart_document_checkpoint(
+        self, group: int, donor: int, artifact: Path, mode: str
+    ) -> None:
+        assert mode in ("local", "transfer")
+        route = wait_until(
+            lambda: self.catalog_read(
+                {
+                    "managed_table_point_route": {
+                        "target": {"table": "enrolled_records"},
+                        "key_hex": b"visit-a".hex(),
+                        "require_serving": True,
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert route is not None, self.debug_logs()
+        assert int(route["range"]["group_id"]) == group
+        # A completed transfer may already have released its snapshot pin.
+        # Exercise retirement against a separate copy while all voters are down.
+        self.cold_restart_data_voters(
+            before_start=lambda: _audit_ordinary_checkpoint(
+                self, route, artifact, donor, retain_copy=mode == "transfer"
+            )
+        )
+
     def checkpoint_data_leader(
         self, group: int, *, offline: int | None = None, after_term: int = 0
     ) -> int:
@@ -3209,7 +3286,6 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     checkpoint_table_id
                 )
                 group = int(activation_request["data_group"])
-                checkpoint_audit = None
                 if checkpoint_compaction:
                     receipts = _CheckpointDocumentReceipts()
 
@@ -3245,22 +3321,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         exercise_transfer=checkpoint_compaction == "transfer",
                     )
                     later_keys = receipts.verification_keys(later_keys)
-                    if checkpoint_compaction == "local":
-                        route = self.catalog_read(
-                            {
-                                "managed_table_point_route": {
-                                    "target": {"table": "enrolled_records"},
-                                    "key_hex": b"visit-a".hex(),
-                                    "require_serving": True,
-                                }
-                            }
-                        )
-                        assert route is not None, self.debug_logs()
-
-                        def checkpoint_audit():
-                            _audit_ordinary_checkpoint(
-                                self, route, artifact, compacted_voter
-                            )
+                    self.cold_restart_document_checkpoint(
+                        group, compacted_voter, artifact, checkpoint_compaction
+                    )
                 else:
                     worker = self.wait_for_metadata_work_owner()
                     self.metadata_procs[worker].kill()
@@ -3332,7 +3395,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     finally:
                         self.restart_crashed_node(metadata=False, index=donor - 4)
                     later_keys = ("checkpoint-failover",)
-                self.cold_restart_data_voters(before_start=checkpoint_audit)
+                    self.cold_restart_data_voters()
 
                 reopened = read_document(document, timeout_s=45)
                 assert reopened.status_code == 200, self.debug_logs()

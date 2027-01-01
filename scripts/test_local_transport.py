@@ -178,6 +178,8 @@ def replacement_evidence(catalog):
         "source": 4,
         "alternate": 6,
         "sealed": 33,
+        "membership_exit": 54,
+        "converted": 57,
         "cold_applied": [57, 60],
         "previous_revision": 45,
         "publication_queries": 3,
@@ -194,6 +196,10 @@ def supersession_evidence(catalog):
         "group": (1 << 63) + 41,
         "successors": [4, 6, 7],
         "terms": [7, 9],
+        "sealed": 31,
+        "membership_exit": 43,
+        "converted": 43,
+        "previous_revision": 121,
         "published_revision": 127,
         "cold_revision": 127,
         "cold_applied": 43,
@@ -2556,7 +2562,8 @@ def test_missing_required_case(tmp_path, replacement):
 
 @pytest.fixture
 def tools(tmp_path, monkeypatch):
-    for name in ("candidate", "proxy", "utility"):
+    (tmp_path / "antfly").write_bytes(b"candidate")
+    for name in ("proxy", "utility"):
         (tmp_path / name).write_bytes(name.encode())
     released = tmp_path / "released"
     released.write_bytes(
@@ -2567,7 +2574,7 @@ def tools(tmp_path, monkeypatch):
     released.chmod(0o700)
     monkeypatch.setattr(local.shutil, "which", lambda name: str(tmp_path / "utility"))
     return (
-        tmp_path / "candidate",
+        tmp_path / "antfly",
         released,
         tmp_path / "proxy",
         hashlib.sha256(released.read_bytes()).hexdigest(),
@@ -4085,6 +4092,27 @@ def test_managed_rotation_receipts_do_not_qualify_other_voters(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "focus", ["managed-checkpoints", "managed-encrypted-checkpoints"]
+)
+def test_checkpoint_checks_resolved_server_before_dispatch(
+    tmp_path, monkeypatch, focus
+):
+    candidate = tmp_path / "antfly-test"
+    candidate.write_bytes(b"test")
+    alias = tmp_path / "antfly"
+    alias.symlink_to(candidate)
+    monkeypatch.setattr(
+        local.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail(
+            "dispatched checkpoint without packaged CLI"
+        ),
+    )
+    with pytest.raises(ValueError, match="resolves to antfly"):
+        local.qualify_focused(alias, focus)
+
+
+@pytest.mark.parametrize(
     "test",
     (
         "test_managed_checkpoint_owner_seals_surviving_voter",
@@ -4129,6 +4157,11 @@ def test_checkpoint_replacement_requires_each_owner_and_volume(tmp_path, test, c
         {"alternate": 4},
         {"alternate": 7},
         {"sealed": 57},
+        {"membership_exit": 33},
+        {"membership_exit": 58},
+        {"converted": 53},
+        {"converted": False},
+        {"cold_applied": [56, 60]},
         {"cold_applied": [58, 58]},
         {"cold_applied": [58]},
         {"publication_queries": 0},
@@ -4203,7 +4236,14 @@ def test_replacement_requires_both_cold_reads_and_exact_successors(tmp_path, cha
         {"terms": [9, 7]},
         {"terms": [False, 2]},
         {"terms": [7, 2**64]},
+        {"membership_exit": 31},
+        {"membership_exit": 44},
+        {"converted": 42},
+        {"converted": 44},
+        {"converted": 43.0},
+        {"previous_revision": 127},
         {"cold_applied": 0},
+        {"cold_applied": 42},
         {"cold_applied": "43"},
         {"cold_revision": 126},
         {"cold_revision": 128},

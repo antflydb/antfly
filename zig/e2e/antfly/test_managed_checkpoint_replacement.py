@@ -1391,6 +1391,76 @@ def test_checkpoint_operator_observes_only_the_pinned_live_policy(tmp_path):
         assert calls == [("preview", "verify"), ("verify", "verify")]
 
 
+@dataclass(frozen=True, repr=False)
+class _PublishedCheckpoint:
+    floor: dict
+    sealed: int
+    membership_exit: int
+    converted: int
+    previous_revision: int
+
+    @classmethod
+    def confirmed(cls, published):
+        # This is the decision already matched against the approvals, archive
+        # and every completed install, including a superseding election.
+        decision = published["decision"]
+        checkpoint = cls(
+            published["published"],
+            decision["sealed"]["cut"]["index"],
+            decision["membership"]["exit_index"],
+            decision["target"]["converted"]["cut"]["index"],
+            decision["predecessor"]["revision"],
+        )
+        assert (
+            0
+            < checkpoint.sealed
+            < checkpoint.membership_exit
+            <= checkpoint.converted
+            < 2**64
+        )
+        assert 0 < checkpoint.previous_revision < checkpoint.floor["revision"] < 2**64
+        return checkpoint
+
+    def after(self, previous):
+        # _ready requires an index strictly above its argument. Opening at
+        # the converted checkpoint itself is sufficient on the first restart.
+        return max(previous, self.converted - 1)
+
+    def positions(self):
+        return {
+            "sealed": self.sealed,
+            "membership_exit": self.membership_exit,
+            "converted": self.converted,
+            "previous_revision": self.previous_revision,
+        }
+
+
+def test_managed_reopen_requires_the_archived_successor_cut():
+    published = {
+        "published": {"revision": 19},
+        "decision": {
+            "predecessor": {"revision": 17},
+            "sealed": {"cut": {"index": 31}},
+            "membership": {"exit_index": 45},
+            "target": {"converted": {"cut": {"index": 48}}},
+        },
+    }
+    checkpoint = _PublishedCheckpoint.confirmed(published)
+    assert checkpoint.after(31) == 47
+    assert checkpoint.after(48) == 48
+    assert checkpoint.after(52) == 52
+    assert checkpoint.positions() == {
+        "sealed": 31,
+        "membership_exit": 45,
+        "converted": 48,
+        "previous_revision": 17,
+    }
+    for invalid in (31, 49):
+        published["decision"]["membership"]["exit_index"] = invalid
+        with pytest.raises(AssertionError):
+            _PublishedCheckpoint.confirmed(published)
+
+
 class _Change:
     def __init__(self, case):
         self.case = case
@@ -1863,7 +1933,7 @@ class _Change:
             _require_archive(
                 self.step(node, "finish", finish)["progress"], archive, floor
             )
-        return floor
+        return _PublishedCheckpoint.confirmed(published)
 
 
 def test_proposal_only_repeats_an_explicit_wait_on_the_same_raft_cut():
@@ -1940,13 +2010,16 @@ def test_stopped_successors_cover_retained_payloads_and_staging(tmp_path):
         _audit_stopped_successors(case)
 
 
-def _reopen_successors(case, change, floor, *, after):
+def _reopen_successors(case, change, checkpoint, *, after):
+    floor = checkpoint.floor
     cluster = case.cluster
     cluster.cold_restart_data_voters(
         before_start=lambda: _audit_stopped_successors(case)
     )
     assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
-    leader, applied = _ready(cluster, case.group, change.successors, after=after)
+    leader, applied = _ready(
+        cluster, case.group, change.successors, after=checkpoint.after(after)
+    )
     route = wait_until(
         lambda: cluster.catalog_read(
             {
@@ -1989,10 +2062,11 @@ def test_managed_checkpoint_supersede_cold_reopen(
     """A real election must fence a pinned publish on either metadata backend."""
     case = managed_checkpoint_replacement
     change = _Change(case)
-    floor = change.publish(supersede=True)
+    checkpoint = change.publish(supersede=True)
+    floor = checkpoint.floor
     case.cluster.cold_restart_metadata_voters()
     _, applied, _, revision = _reopen_successors(
-        case, change, floor, after=case.applied
+        case, change, checkpoint, after=case.applied
     )
     assert revision == floor["revision"]
     for node in change.successors:
@@ -2005,6 +2079,7 @@ def test_managed_checkpoint_supersede_cold_reopen(
                 "group": case.group,
                 "successors": change.successors,
                 "terms": change.election_terms,
+                **checkpoint.positions(),
                 "published_revision": floor["revision"],
                 "cold_revision": revision,
                 "cold_applied": applied,
@@ -2027,12 +2102,13 @@ def test_managed_checkpoint_replacement_cold_reopen(
     assert int(unselected["seal"]["cut"]["index"]) <= int(
         change.source["seal"]["cut"]["index"]
     )
-    floor = change.publish()
+    checkpoint = change.publish()
+    floor = checkpoint.floor
     cluster = case.cluster
     cluster.cold_restart_metadata_voters()
 
     leader, applied, installation, first_revision = _reopen_successors(
-        case, change, floor, after=case.applied
+        case, change, checkpoint, after=case.applied
     )
     # Verify both the transferred prefix and a normal write made through
     # the published successor. The incoming voter must enforce the same
@@ -2064,7 +2140,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
     # A second cold open must retain the post-transfer write, the same
     # successor installation, and each listener's durable role revocation.
     _, confirmed, reopened, second_revision = _reopen_successors(
-        case, change, floor, after=applied
+        case, change, checkpoint, after=applied
     )
     assert reopened == installation
     revoked = []
@@ -2084,9 +2160,8 @@ def test_managed_checkpoint_replacement_cold_reopen(
                 "source": case.donor,
                 "alternate": alternate,
                 "publication_queries": change.publication_queries,
-                "sealed": int(change.source["seal"]["cut"]["index"]),
+                **checkpoint.positions(),
                 "cold_applied": [applied, confirmed],
-                "previous_revision": int(case.policy["policy_revision"]),
                 "successor_revision": floor["revision"],
                 "cold_revisions": [first_revision, second_revision],
                 "revoked": revoked,
