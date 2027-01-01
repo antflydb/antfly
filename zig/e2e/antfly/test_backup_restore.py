@@ -5605,6 +5605,7 @@ def test_store_root_enrollment_retries_only_snapshot_availability(monkeypatch, s
     [
         (503, "backup_decoder_unavailable", True),
         (500, "backup_decoder_unavailable", False),
+        (409, "backup_outcome_ambiguous", False),
         (503, "backup_outcome_ambiguous", False),
         (503, "backup_failed", False),
     ],

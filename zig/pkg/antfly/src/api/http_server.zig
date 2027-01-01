@@ -15426,6 +15426,13 @@ pub const ApiHttpServer = struct {
                 error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
                 error.ApplicationDecoderUnavailable => error.BackupDecoderUnavailable,
                 error.BackupSealWalBudgetExceeded => error.BackupSealWalBudgetExceeded,
+                // A lost cohort reply may leave an admitted job. Keep the
+                // non-retryable public outcome and the internal phase for
+                // recovery instead of inviting another backup request.
+                error.MetadataMutationOutcomeUnknown => blk: {
+                    self.cause = cause;
+                    break :blk error.BackupOutcomeAmbiguous;
+                },
                 else => self.internal(cause),
             };
         }
@@ -26629,7 +26636,7 @@ pub const ApiHttpServer = struct {
                     zig017_return_error = error.MetadataCapabilityUnavailable;
                     break :zig017_failure error.MetadataCapabilityUnavailable;
                 },
-                else => return trace.internal(err) catch |zig017_err| {
+                else => return trace.preparationError(err) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 },
@@ -76496,6 +76503,11 @@ test "backup preparation preserves interruption errors" {
     try std.testing.expect(trace.cause == null);
     try std.testing.expectError(error.InternalFailure, trace.preparationError(error.CommitDecisionUnknown));
     try std.testing.expectEqual(error.CommitDecisionUnknown, trace.cause.?);
+    for ([_]ApiHttpServer.ClusterBackupExecutionTrace.Phase{ .cohort_admission, .cohort_preparation }) |phase| {
+        trace.enter(phase);
+        try std.testing.expectError(error.BackupOutcomeAmbiguous, trace.preparationError(error.MetadataMutationOutcomeUnknown));
+        try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, trace.cause.?);
+    }
 }
 
 test "external lake read refresh hints coalesce without superseding active publication work" {
