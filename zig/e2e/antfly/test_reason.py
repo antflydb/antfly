@@ -163,13 +163,17 @@ def reason_runtime(tmp_path):
 
             def sql(statement):
                 # A server that has just started answers DDL with a retryable
-                # 503 until its relation catalog is published.
+                # 503 until its relation catalog is published, and its first
+                # statements can run out their deadline on a loaded machine.
                 deadline = time.monotonic() + 30
                 while True:
                     response = requests.post(
                         url + "/sql", json={"statement": statement}, timeout=30
                     )
-                    if response.status_code != 503 or time.monotonic() > deadline:
+                    starting = response.status_code == 503 or (
+                        response.status_code == 400 and '"57014"' in response.text
+                    )
+                    if not starting or time.monotonic() > deadline:
                         return accepted(response)
                     time.sleep(0.1)
 
