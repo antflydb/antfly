@@ -20457,6 +20457,16 @@ enrollment can still pass the read-only recovery drill. Keep its original
 archive for recovery and capture a fully enrolled successor before using
 the standby as retirement evidence.
 
+For encrypted metadata, `verify-metadata-seed` returns both the file
+`sha256` and the logical `checkpoint_sha256`. During the authenticated
+scan it hashes the policy header and the ordered row headers, keys and
+values in the checkpoint writer's encoding. This adds a streaming digest
+without a second decryption or a plaintext file. The [retirement
+controller](../docs/operations/encryption-lifecycle.md) requires the
+logical digest to match the verified public checkpoint. It checks each
+encrypted copy against the approved generation, topology and file digest.
+Credential seeds carry their encrypted file digest and generation only.
+
 Recovery merges missing enrollment rows into a fresh file. Existing
 enrollments must agree byte for byte. The command publishes only if the
 result matches the trusted digest, leaves existing destinations alone
@@ -21356,7 +21366,10 @@ as Colony's `kind-config.yaml`. Use synthetic data and the default local
 kind, creates its own namespace and deletes it on exit. The runner reads
 the UID of the active `kube-system` namespace before and after each drill
 and records it as `cluster_uid`. Recreating a cluster under the same
-name changes this UID. Run all four drills on the same cluster before
+name changes this UID. The runner also reads the node names, UIDs and
+roles at both ends of each drill. It rejects terminating nodes and
+incomplete lists. The roster is limited to 256 nodes independently of
+the shard count. Run all four drills on the same cluster before
 teardown. These drills use no provider credentials. Run from the repository
 root with a local image built for the nodes. For Linux arm64 workers on
 Docker Desktop use
@@ -21395,8 +21408,11 @@ identify a deployed cluster or authorize key retirement from this evidence.
 To check all four reports together, record each SHA-256 digest when
 the drill finishes. Keep the digests separate from the reports. For
 example, the following command requires a matching candidate, cluster
-name, cluster UID and shard count, with the oldest reported start in the
-last hour.
+name, cluster UID, node roster and shard count, with the oldest reported
+start in the last hour. The suite summary includes the common
+`node_roster` once. A saved individual report without a roster can still
+be inspected separately. The suite requires fresh reports that identify
+the nodes.
 
 ```sh
 PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \
