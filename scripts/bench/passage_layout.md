@@ -4185,6 +4185,26 @@ orders in ordinary policy comparisons. Compare latency and traversal
 reads per cohort across orders only as a diagnostic. Keep the raw plan,
 per-request observations and ordered digests on the private host.
 
+For a controlled test of which filter pays for the first posting reads,
+run two cold, disposable probes with the same worker, tree and cgroup.
+Supply the same authenticated `--layout`, enable stage I/O, and set
+`--pair-order two-first` for the first process and `--pair-order three-first`
+for the second. `--queries` selects the source sample before pairing. The
+observer keeps the first request of each copy count for every shared
+float32 vector. It requires distinct filters and eligible sets, and at
+least ten shared vectors. Both processes visit vectors in first-appearance
+order. Only the order of the two requests within each pair changes.
+
+Use `passage_retained_report.filter_crossover(two_first, three_first)`
+on the private host with the parsed receipts in that order. It verifies
+the canonical results, selected requests, binary and resource settings.
+Ordinary policy comparisons reject crossing orders. Compare per-request
+filter, mapping, traversal and rerank reads in the returned layout groups
+for each pass. A cost that follows the first request points to shared
+page loading. A cost that follows a particular scope in both orders
+warrants a closer look at its filter or vector lookup path. The paired
+sample changes the request mix and cannot qualify production p95.
+
 To isolate LSM capacity, adjust `ANTFLY_BENCH_RETAINED_CACHE_MIB` at a
 fixed cgroup limit. To measure the impact of additional memory headroom,
 keep that cache fixed and change only the cgroup limit. Each experiment
