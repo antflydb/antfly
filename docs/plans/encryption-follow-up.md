@@ -541,6 +541,35 @@ packaged release requires a fresh, complete native build log. A partial
 native run on `38aa51c0e6` found a physical database fixture in the
 interface-only target and an uninitialized Snowball submodule.
 
+### January 1 UTC voter replacement and local transport
+
+On CLI `016167cd0a44`, the initial replica run returned HTTP 503
+during the third QuePaxa voter removal after restore takeover. The
+fixture now observes all three metadata peers after an uncertain
+response. A new PUT requires explicit evidence of non-admission.
+Each peer must confirm the same completed removal, no pending groups
+or placement request, and the exact serving roster in one poll.
+The rerun completed in 61.88 seconds on encrypted APFS. Report
+`8521b5eef13f` includes restore attempt 2, 42 verified directories,
+three replacements, a cold reopen on voters 7 through 9 and HTTP 409
+for the conflicting replay. The live rerun does not establish that
+the original 503 committed. The offline probes simulate both outcomes.
+
+All 536 migration fixture tests passed (log `7728cb284054`). The expanded
+offline workflow includes those tests and the grant, takeover, promotion
+and diagnostic checks. All 674 added cases passed (log `a80a2dc9458a`).
+The 808-case local run used the CLI for checkpoint verifiers and the
+separate storage contract fixture for forced auth-seed creation. The older
+fixture alone rejected a managed checkpoint. Repeat the workflow on
+the rebuilt contract binary.
+
+Eight lake KMS cases passed in 185.15 seconds on the same CLI, proxy
+`7ba1f7ee9214` and OpenSSL `a0ca619bc4a3` (report `21d5126dd7e0`).
+The transport and release controller run passed 2,347 offline tests
+(log `cb811dbccb25`). Both S3 and GCS are now required in the combined
+local server suite. The separate emulator results above do not establish
+that the whole suite passed in one run.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
