@@ -20,6 +20,14 @@ const catalog = @import("catalog.zig");
 
 /// Owned concrete adjacency names selected by a bound graph execution.
 pub fn selectedIndexes(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph) ![]const []const u8 {
+    if (graph.layered()) {
+        const logical = try @import("layers.zig").view(a, graph);
+        defer {
+            a.free(logical.labels);
+            a.free(logical.relationships);
+        }
+        return selectedIndexes(a, query, logical);
+    }
     const Selection = struct {
         a: std.mem.Allocator,
         graph: catalog.Graph,
@@ -176,6 +184,26 @@ fn searchTarget(expr: *const ast.Expr) ?SearchTarget {
 }
 /// Null means unknown: capture the entire cohort. Names are physical tables.
 pub fn required(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph) !?[]const []const u8 {
+    if (graph.layered()) {
+        // An overlay table is read wherever the table it overlays is.
+        const layers = @import("layers.zig");
+        const logical = try layers.view(a, graph);
+        defer {
+            a.free(logical.labels);
+            a.free(logical.relationships);
+        }
+        const tables = try required(a, query, logical) orelse return null;
+        defer a.free(tables);
+        var all: std.ArrayList([]const u8) = .empty;
+        errdefer all.deinit(a);
+        try all.appendSlice(a, tables);
+        for (tables) |table| {
+            const overlays = try layers.overlayTables(a, graph, table);
+            defer a.free(overlays);
+            for (overlays) |name| try all.append(a, try a.dupe(u8, name));
+        }
+        return try all.toOwnedSlice(a);
+    }
     var plan: Plan = .{ .a = a, .graph = graph };
     defer plan.tables.deinit(a);
     try plan.walk(query);
@@ -227,6 +255,15 @@ test "dependencies retain nested patterns, unions, procedures and write cohorts"
 /// for writes/procedures whose storage dependencies cannot be proved here.
 /// Primary rows, scalar layouts, catalog and policy fences are always retained.
 pub fn indexesForTable(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph, table: []const u8) !?[]const []const u8 {
+    // Every layer of a label maps the same indexes under the same names.
+    if (graph.layered()) {
+        const logical = try @import("layers.zig").view(a, graph);
+        defer {
+            a.free(logical.labels);
+            a.free(logical.relationships);
+        }
+        return indexesForTable(a, query, logical, @import("layers.zig").baseTable(graph, table));
+    }
     const Demand = struct {
         a: std.mem.Allocator,
         graph: catalog.Graph,

@@ -121,6 +121,15 @@ pub fn execute(backing: A, backend: backend_mod.Backend, graph: catalog.Graph, c
 }
 pub fn executeWithWork(backing: A, backend: backend_mod.Backend, graph: catalog.Graph, compiled: *const compiler.Compiled, parameters: []const v.Entry, limits: Limits, parent_work: ?backend_mod.Work) !Result {
     try graph.validate();
+    if (graph.layered()) {
+        // Statements bind the definition without overlay labels and read
+        // every host's backend through the layer adapter.
+        if (queryHasWrites(compiled.query) and !compiled.query.explain) return error.CypherMutationsUnavailable;
+        var scratch = std.heap.ArenaAllocator.init(backing);
+        defer scratch.deinit();
+        var merged: @import("layers.zig").Layers = .{ .base = backend, .graph = graph };
+        return executeWithWork(backing, merged.backend(), try @import("layers.zig").view(scratch.allocator(), graph), compiled, parameters, limits, parent_work);
+    }
     try @import("binder.zig").validate(backing, graph, compiled.query);
     // Scratch frees must reach a reclaiming allocator, even when the host
     // supplied its request arena. Retaining those freed pages in the host
@@ -1020,6 +1029,9 @@ pub const NodeCursor = struct {
         }
         for (projection.items) |item| if (aggregates(item.expression) or @import("expressions.zig").containsPattern(item.expression)) return null;
         try graph.validate();
+        // A pull cursor would have to own the layer adapter. Decline, so the
+        // caller materializes through execute.
+        if (graph.layered()) return null;
         try @import("binder.zig").validate(backing, graph, query);
         const allocator = backend_mod.reclaimingAllocator(backing);
         const budget = try allocator.create(Budget);

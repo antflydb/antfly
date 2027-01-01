@@ -25,7 +25,8 @@ pub fn validate(a: std.mem.Allocator, graph: catalog.Graph, query: ast.Query) !v
     var memory: @import("budget.zig") = .{ .backing = a, .limit = 64 << 20 };
     var scratch = std.heap.ArenaAllocator.init(memory.allocator());
     defer scratch.deinit();
-    var binder: Binder = .{ .a = scratch.allocator(), .graph = graph, .source = query.source };
+    // Overlay labels and their mappings are storage, not names a statement can use.
+    var binder: Binder = .{ .a = scratch.allocator(), .graph = try @import("layers.zig").view(scratch.allocator(), graph), .source = query.source };
     const first = (try binder.clauses(query.clauses, .empty, false)).output;
     for (query.unions) |arm| {
         const other = (try binder.clauses(arm.clauses, .empty, false)).output;
@@ -38,7 +39,7 @@ pub fn columns(a: std.mem.Allocator, graph: catalog.Graph, query: ast.Query) ![]
     var memory: @import("budget.zig") = .{ .backing = a, .limit = 64 << 20 };
     var scratch = std.heap.ArenaAllocator.init(memory.allocator());
     defer scratch.deinit();
-    var binder: Binder = .{ .a = scratch.allocator(), .graph = graph, .source = query.source };
+    var binder: Binder = .{ .a = scratch.allocator(), .graph = try @import("layers.zig").view(scratch.allocator(), graph), .source = query.source };
     const output = (try binder.clauses(query.clauses, .empty, false)).output;
     const names = try a.alloc([]const u8, output.items.len);
     var initialized: usize = 0;

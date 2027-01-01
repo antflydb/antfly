@@ -79,6 +79,9 @@ pub const Layers = struct {
             .get = get,
             .get_many = getMany,
             .expand = expand,
+            .search = if (self.base.vtable.search != null) search else null,
+            .estimate_where = if (self.base.vtable.estimate_where != null) estimateWhere else null,
+            .population_upper_bound = if (self.base.vtable.population_upper_bound != null) populationUpperBound else null,
             .set_work = if (self.base.vtable.set_work != null) setWork else null,
             .startup_work = if (self.base.vtable.startup_work != null) startupWork else null,
         };
@@ -209,6 +212,52 @@ pub const Layers = struct {
             next += 1;
         };
         return out;
+    }
+
+    /// Every layer can only add candidates, so the sum bounds the merged table.
+    fn estimateWhere(ptr: *anyopaque, a: A, table: []const u8, filters: []const b.PropertyFilter, limit: usize) !?usize {
+        const self = cast(ptr);
+        const call = self.base.vtable.estimate_where.?;
+        var total = try call(self.base.ptr, a, table, filters, limit) orelse return null;
+        for (try self.overlays(a, table)) |layer| total +|= try call(self.base.ptr, a, layer.table, filters, limit) orelse return null;
+        return @min(total, limit);
+    }
+    fn populationUpperBound(ptr: *anyopaque, a: A, table: []const u8) !?u64 {
+        const self = cast(ptr);
+        const call = self.base.vtable.population_upper_bound.?;
+        var total = try call(self.base.ptr, a, table) orelse return null;
+        for (try self.overlays(a, table)) |layer| total +|= try call(self.base.ptr, a, layer.table) orelse return null;
+        return total;
+    }
+    /// Each layer ranks with its own statistics, so the merged order is by
+    /// score but not the order one table of the same documents would give.
+    fn search(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !b.SearchPage {
+        const self = cast(ptr);
+        const call = self.base.vtable.search.?;
+        const stack = try self.overlays(a, table);
+        if (stack.len == 0) return call(self.base.ptr, a, table, input);
+        var seeds: std.ArrayList(b.Seed) = .empty;
+        var examined: usize = 0;
+        for (0..stack.len + 1) |step| {
+            const overlay: ?catalog.Label = if (step < stack.len) stack[step] else null;
+            const page = try call(self.base.ptr, a, if (overlay) |layer| layer.table else table, input);
+            examined += page.examined;
+            const keys = try a.alloc([]const u8, page.seeds.len);
+            for (page.seeds, keys) |seed, *key| key.* = seed.node.identity.key;
+            const hidden = try self.shadowed(a, stack[0..step], keys);
+            for (page.seeds, hidden) |seed, shadow| {
+                if (shadow) continue;
+                if (overlay) |layer| {
+                    if (!dead(seed.node, layer)) try seeds.append(a, .{ .node = try self.surface(a, seed.node, table), .score = seed.score });
+                } else try seeds.append(a, seed);
+            }
+        }
+        std.mem.sort(b.Seed, seeds.items, {}, struct {
+            fn before(_: void, left: b.Seed, right: b.Seed) bool {
+                return left.score > right.score;
+            }
+        }.before);
+        return .{ .seeds = try seeds.toOwnedSlice(a), .examined = examined, .approximate = true };
     }
 
     /// A continuation names the layer or phase and that owner's own cursor.

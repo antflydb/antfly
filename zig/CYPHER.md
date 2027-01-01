@@ -54,17 +54,38 @@ relationship with the same index and stored type whose source label is the
 overlay. Statements bind against the definition without overlay labels, and
 node and relationship identities always carry the overlaid label's table.
 Owners keep the full definition, where every layer is an ordinary table with an
-ordinary mapping; the coordinator merges them (`lib/cypher/layers.zig`). A scan
+ordinary mapping; `runtime.execute` wraps the host's backend in the merge
+(`lib/cypher/layers.zig`), so the server, SQL `GRAPH_TABLE` and embedded Lite
+share it. `binder`, `dependencies` and `read_domains` take the full definition
+too: an overlay table is a read dependency wherever its label's table is. A scan
 pages each layer in turn and drops a lower version by presence of the key
 above it, never by the pushed filter, because the replacing version may no
 longer match. Outgoing edges are read from the layer that holds the source;
 incoming edges are read from every layer and dropped when a higher layer holds
-their source. Graphs with overlays are read-only in Cypher and are rejected by
-SQL `GRAPH_TABLE` and embedded Lite. Ordered scans, counts, pair seeks,
-batched expansion and `antfly.search` have no layered form yet and use the
-general paths. A row policy that hides an overlay document exposes the version
-below it, so overlay tables should carry the same policy as the table they
-overlay.
+their source. `antfly.search` queries each layer, drops replaced and
+tombstoned hits and orders the rest by score; each layer scores with its own
+statistics, so the result is marked approximate. Estimates and population
+bounds are sums over the layers.
+
+Limits of overlay graphs, and the shape each should take:
+
+- They are read-only. A write has to name its layer (the top overlay), turn a
+  delete into a tombstone and copy a base document before changing it; that
+  belongs in `transaction.Overlay` above the merge, not in the owners.
+- Statements capture whole tables, not key domains, because one key is read in
+  several tables. The domain of a label's table can be copied to its overlays.
+- Ordered scans, counts, pair seeks and batched expansion are not offered, so
+  the runtime uses its general paths. An ordered scan is a k-way merge of the
+  layers' ordered scans with the same shadow test. A count is the sum of layer
+  counts minus the keys present in two layers, which needs an owner-side key
+  intersection.
+- The pull cursor (`NodeCursor`) declines overlay graphs, so SQL
+  materializes the `GRAPH_TABLE` result.
+- The server refuses a statement when a row policy applies to one of its
+  overlay tables (`CypherOverlayRowPolicyUnsupported`). An owner answers a
+  hidden key as an absent one, and the merge would then read the version
+  below. Owners need to report presence apart from visibility before this can
+  be allowed. Embedded Lite does not make this check.
 
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees

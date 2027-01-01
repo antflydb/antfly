@@ -1343,3 +1343,91 @@ def test_concurrent_cypher_reads_keep_one_cut_while_sql_publishes(require_native
                 "type": "integer",
                 "value": "64",
             }
+
+
+def test_overlay_label_reads_the_top_version_in_cypher_and_graph_table(require_native, aflite_path):
+    def knows(name, source):
+        return {
+            "name": name,
+            "index": "links",
+            "source_label": source,
+            "target_label": "Document",
+            "stored_type": "knows",
+        }
+
+    main = {"name": "Document", "table": "docs"}
+    branch = {"name": "Branch", "table": "docs_branch"}
+    with af.create_hosted(aflite_path) as database:
+        database.sql("CREATE TABLE docs (id TEXT, title TEXT)")
+        database.sql("CREATE TABLE docs_branch (id TEXT, title TEXT, deleted BOOLEAN)")
+        database.sql(
+            "INSERT INTO docs (_id,id,title) VALUES ('a','a','Alpha'),('b','b','Beta'),('c','c','Gamma'),('d','d','Delta')"
+        )
+        # The branch changes a, deletes d and adds e.
+        database.sql(
+            "INSERT INTO docs_branch (_id,id,title,deleted) VALUES "
+            "('a','a','Alpha2',false),('d','d',NULL,true),('e','e','Epsilon',false)"
+        )
+        for name in ("docs", "docs_branch"):
+            with database.open_table(name) as table:
+                table.add_index({"name": "links", "kind": "graph", "config_json": "{}"})
+
+        def put(name, labels, relationships):
+            database.graph_catalog_json(
+                {"action": "put", "name": name, "definition": {"labels": labels, "relationships": relationships}}
+            )
+
+        # Each layer is written as an ordinary table of an ordinary graph.
+        put("layers", [main, branch], [knows("KNOWS", "Document"), knows("KNOWS_BRANCH", "Branch")])
+        for source, target in (("a", "b"), ("a", "c"), ("c", "b"), ("d", "b")):
+            database.cypher_json(
+                "layers",
+                {
+                    "query": f"MATCH (x:Document {{id:'{source}'}}),(y:Document {{id:'{target}'}}) CREATE (x)-[:KNOWS]->(y)",
+                    "write_request_id": uuid.uuid4().hex,
+                },
+            )
+        for source, target in (("a", "c"), ("e", "b")):
+            database.cypher_json(
+                "layers",
+                {
+                    "query": f"MATCH (x:Branch {{id:'{source}'}}),(y:Document {{id:'{target}'}}) CREATE (x)-[:KNOWS_BRANCH]->(y)",
+                    "write_request_id": uuid.uuid4().hex,
+                },
+            )
+        put(
+            "view",
+            [main, dict(branch, overlay_of="Document", tombstone="deleted")],
+            [knows("KNOWS", "Document"), knows("KNOWS_BRANCH", "Branch")],
+        )
+
+        def rows(query):
+            return [[cell["value"] for cell in row] for row in database.cypher_json("view", {"query": query})["rows"]]
+
+        assert rows("MATCH (n:Document) RETURN n.id,n.title ORDER BY n.id") == [
+            ["a", "Alpha2"],
+            ["b", "Beta"],
+            ["c", "Gamma"],
+            ["e", "Epsilon"],
+        ]
+        # The main version of a still has this title; the branch replaced it.
+        assert rows("MATCH (n:Document {title:'Alpha'}) RETURN n.id") == []
+        assert rows("MATCH (x:Document)-[:KNOWS]->(y:Document {id:'b'}) RETURN x.id ORDER BY x.id") == [["c"], ["e"]]
+        assert rows("MATCH (x:Document {id:'a'})-[:KNOWS]->(y:Document) RETURN y.id") == [["c"]]
+        assert rows("MATCH (x:Document {id:'c'})-[:KNOWS]-(y:Document) RETURN y.id ORDER BY y.id") == [["a"], ["b"]]
+        statement = (
+            "SELECT g.id FROM GRAPH_TABLE(view MATCH (x IS Document)-[r IS KNOWS]->(y IS Document) "
+            "WHERE y.id='b' COLUMNS (x.id AS id)) g ORDER BY g.id"
+        )
+        assert database.sql(statement)["rows"] == [["c"], ["e"]]
+        assert database.sql(
+            "SELECT g.id,g.title FROM GRAPH_TABLE(view MATCH (n IS Document) COLUMNS (n.id AS id,n.title AS title)) g ORDER BY g.id"
+        )["rows"] == [["a", "Alpha2"], ["b", "Beta"], ["c", "Gamma"], ["e", "Epsilon"]]
+        with pytest.raises(af.GraphError) as named:
+            database.cypher_json("view", {"query": "MATCH (n:Branch) RETURN n.id"})
+        assert named.value.graph_code == "UnknownGraphLabel"
+        with pytest.raises(af.GraphError) as write:
+            database.cypher_json(
+                "view", {"query": "MATCH (n:Document {id:'b'}) SET n.title='x'", "write_request_id": uuid.uuid4().hex}
+            )
+        assert write.value.graph_code == "CypherMutationsUnavailable"

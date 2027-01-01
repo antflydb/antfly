@@ -427,6 +427,12 @@ const Builder = struct {
 /// The invocation-arena result borrows graph and parameter strings. It must
 /// never be stored in a prepared query or reused with different bindings.
 pub fn plan(a: A, graph: catalog.Graph, query: ast.Query, parameters: []const v.Entry, options: Options) !Plan {
+    // Key domains are proved per table. A layered label reads each key in
+    // several tables, so its statements capture whole tables for now.
+    if (graph.layered()) {
+        if (options.checkpoint) |check| try check.call(check.ptr);
+        return .{ .domains = &.{} };
+    }
     if (options.prunable_tables) |demand| if (demand.count() == 0) {
         if (options.checkpoint) |check| try check.call(check.ptr);
         return .{ .domains = &.{} };

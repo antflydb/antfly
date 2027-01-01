@@ -475,8 +475,9 @@ large table in a few documents. Give the overlay its own label with
 same `index` and `stored_type` whose `source_label` is the overlay. A document in the
 overlay replaces the document with the same key, with its own relationships; a
 document whose `tombstone` property is true hides the key. Statements name only the
-overlaid label. Such graphs are read-only in Cypher and unavailable to SQL
-`GRAPH_TABLE`. Dropping the graph and the overlay table discards the branch; writing
+overlaid label. Cypher, SQL `GRAPH_TABLE` and embedded Lite all read the merged view;
+such graphs are read-only, and the server refuses statements that read an overlay
+table under a row policy. Dropping the graph and the overlay table discards the branch; writing
 the overlay's documents and deletions to the base table merges it.
 
 On several shards a derivation lives with its source document: the coordinator routes

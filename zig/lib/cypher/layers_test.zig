@@ -100,13 +100,11 @@ fn doc(a: A, table: []const u8, key: []const u8, name: []const u8) !v.Node {
 }
 
 fn expectNames(fixture: *Fixture, text: []const u8, expected: []const []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var layers: root.layers.Layers = .{ .base = fixture.backend(), .graph = fixture.graph };
     var diagnostic: root.compiler.Diagnostic = .{};
     var compiled = try root.compiler.compile(std.testing.allocator, text, .{}, &diagnostic);
     defer compiled.deinit();
-    var result = try root.runtime.execute(std.testing.allocator, layers.backend(), try root.layers.view(arena.allocator(), fixture.graph), &compiled, &.{}, .{});
+    // Hosts pass the whole definition; execution binds its view and merges.
+    var result = try root.runtime.execute(std.testing.allocator, fixture.backend(), fixture.graph, &compiled, &.{}, .{});
     defer result.deinit();
     try std.testing.expectEqual(expected.len, result.rows.len);
     for (expected, result.rows) |name, row| try std.testing.expectEqualStrings(name, row[0].string);
@@ -162,6 +160,17 @@ test "layered label reads the top version of each key and the edges of that vers
     try expectNames(&fixture, "MATCH (x:Node {name:'b'})-[:CALLS]-(y:Node) RETURN y.name ORDER BY y.name", &.{ "b", "c", "e", "f" });
     try expectNames(&fixture, "MATCH (x:Node {name:'e'})-[:CALLS*1..2]->(y:Node) RETURN DISTINCT y.name", &.{"b"});
     try expectNames(&fixture, "MATCH (x:Node)-[r:CALLS]->(y:Node {name:'c'}) RETURN type(r)", &.{"CALLS"});
+    try std.testing.expectError(error.CypherMutationsUnavailable, expectNames(&fixture, "MATCH (n:Node {name:'b'}) SET n.name = 'x' RETURN n.name", &.{}));
+    // Every layer of a label is a read dependency with the label's indexes.
+    var diagnostic: root.compiler.Diagnostic = .{};
+    var compiled = try root.compiler.compile(a, "MATCH (x:Node)-[:CALLS]->(y:Node) RETURN x.name", .{}, &diagnostic);
+    defer compiled.deinit();
+    const tables = (try root.dependencies.required(a, compiled.query, fixture.graph)).?;
+    try std.testing.expect(root.dependencies.contains(tables, "base") and root.dependencies.contains(tables, "branch") and tables.len == 2);
+    const indexes = (try root.dependencies.indexesForTable(a, compiled.query, fixture.graph, "branch")).?;
+    try std.testing.expectEqual(@as(usize, 1), indexes.len);
+    try std.testing.expectEqualStrings("g", indexes[0]);
+    try std.testing.expectEqual(@as(usize, 0), (try root.read_domains.plan(a, fixture.graph, compiled.query, &.{}, .{})).domains.len);
     // Overlay labels and mappings are not part of the statement's graph.
     try std.testing.expectError(error.UnknownGraphLabel, expectNames(&fixture, "MATCH (n:NodeBranch) RETURN n.name", &.{}));
 }

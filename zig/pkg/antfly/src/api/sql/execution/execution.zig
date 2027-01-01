@@ -1902,8 +1902,6 @@ pub const Adapter = struct {
         const record = state.find(.graph, 0, definition.name.table) orelse return error.CatalogNotFound;
         const cypher = @import("cypher");
         var graph = try system_catalog.graphForExecution(alloc, record);
-        // GRAPH_TABLE reads label tables directly and has no layer adapter.
-        if (graph.layered()) return error.UnsupportedQueryRequest;
         const logical = try cypher.catalog.parseDefinition(alloc, record.name, graph.incarnation, graph.revision, record.source_json);
         var targets: std.ArrayList(system_catalog.Target) = .empty;
         const positions = try alloc.alloc(usize, logical.labels.len);
@@ -4229,6 +4227,9 @@ pub const Adapter = struct {
         }
         const inputs = try owned.alloc(port.GraphTable, tables.items.len);
         for (tables.items, inputs) |table, *input| input.* = .{ .name = table.physical_name, .table_id = table.id, .schema_version = table.schema_version, .principal_proof = (try self.rowPolicyProof(owned, table)) orelse "", .database = table.scope.?.database, .filter_query_json = (try http_server.resolveEffectiveRowFilterJson(owned, self.identity.*, table.physical_name)) orelse "" };
+        for (requests) |request| if (request.table.graph) |binding| {
+            if (binding.graph.layered()) try @import("../../graph_execution.zig").overlayPolicies(binding.graph, inputs);
+        };
         for (inputs) |*input| {
             if (!prune_cohort or staged_tables.contains(input.name)) {
                 input.indexes = null;
