@@ -4122,6 +4122,103 @@ independent builds. The final pair has only one run per setting.
 Keep the hint opt-in. This experiment measures search after opening an
 existing index. It does not qualify immediate post-ingestion HTTP p95,
 concurrent serving, sustained write throughput, recovery or recall on
-a freshly constructed tree. The next full ingestion comparison should
-isolate centroid advice against mapped reads, keeping construction,
-document quantization and search effort unchanged.
+a freshly constructed tree.
+
+### Measuring the transition from indexing to dense search
+
+Use the memory-cycle worker with a fixed seed, immutable query plan and
+one fresh direct volume per arm. These runs keep four-bit HBC and search
+effort 0.50. The handoff settings hold centroid read-ahead, compact vector
+references, hash prefixes and compact metadata reads on. The control uses
+ordinary post-write reclamation. The other arms re-arm idle work when
+dense replay reaches the observed target. `scratch` also drains oversized
+idle workspaces, `trim` requests bounded cold-block release and `combined`
+requests both. An independent `control --allocator construction` run
+isolates the use of construction slabs.
+
+From the repository root, with an idle Linux Docker VM and the worker
+built as described above, use a fresh result directory for every series.
+
+```sh
+mkdir -p "$results"
+run_handoff() {
+  name=$1
+  shift
+  python3 scripts/bench/passage_memory_crossover.py "$binary" "$digest" \
+    "$results/$name.json" --rows 131072 --queries 128 --lexical-queries 512 \
+    --rate 6000 --limit-mib 1088 --cache-mib 64 --quiet-ms 4500 "$@"
+}
+run_handoff control --handoff control
+for policy in replay scratch trim combined; do
+  run_handoff "$policy" --handoff "$policy" --reference "$results/control.json"
+done
+run_handoff construction --handoff control --allocator construction \
+  --reference "$results/control.json"
+run_handoff repeat --handoff control --reference "$results/control.json"
+```
+
+Measure readiness first. The lexical loop repeats one synthetic query
+and checks its ordered result. It runs maintenance at query boundaries
+without sleeping or warming the dense path. The first dense pass runs
+in the ingesting process, before explicit consolidation. Compare its
+latency and device reads with the post-idle, immediate repeat, reopened
+and warm passes. A lexical loop shorter than the two-second quiet window
+can finish before the first reclaimer is eligible. Report the measured
+elapsed time and `cold_bytes_before_dense` separately from
+`cold_bytes_through_idle`. An armed replay pass alone proves no release.
+An embedded reopen shares the process and filesystem cache.
+
+For allocation attribution add `--owners` in a separate series with its
+own control. The live allocation census, anonymous RSS and charges on
+the resource manager overlap. A resident page with no tracked live
+allocation may still contain untracked state. Never count all such
+pages as reclaimable.
+
+### Separating query order from eligibility on a retained tree
+
+Use the disposable retained probe above with `--layout` and
+`--posting-turnover`. Run it again with `--reverse` in a separate cold
+process. This selects the same subset before reversing and keeps each
+request with its original eligibility cohort. Results are hashed in the
+original plan order. The comparison helper rejects crossing dispatch
+orders in ordinary policy comparisons. Compare latency and traversal
+reads per cohort across orders only as a diagnostic. Keep the raw plan,
+per-request observations and ordered digests on the private host.
+
+To isolate LSM capacity, adjust `ANTFLY_BENCH_RETAINED_CACHE_MIB` at a
+fixed cgroup limit. To measure the impact of additional memory headroom,
+keep that cache fixed and change only the cgroup limit. Each experiment
+uses an already built, read-only tree with indexing workers off. The
+public API after a fresh load remains the qualification workload.
+
+#### Screen on the v0.3.x Linux ARM64 worker
+
+With the handoff setup above at `b4a2f0a0aa`, two controls bracketed
+the first set of interventions. Two more construction runs followed.
+All nine runs reproduced the same ordering on all five passes, with
+84.61% synthetic recall@10. Construction slabs peaked at 308–321 MiB
+of claimed capacity with no capacity misses. The control and construction
+ranges below are observed extrema. Each other intervention ran once.
+
+| Policy | Searchable s | First dense p95 ms | First dense device reads | Catch-up anonymous MiB | Warm p95 ms |
+|---|---:|---:|---:|---:|---:|
+| Control | 27.63–28.27 | 20.61–20.91 | 9,212 | 737–740 | 11.98–12.13 |
+| Replay | 28.20 | 19.37 | 9,202 | 742 | 12.21 |
+| Scratch | 28.64 | 19.09 | 9,285 | 739 | 13.47 |
+| Trim | 30.07 | 21.52 | 9,213 | 738 | 13.34 |
+| Combined cleanup | 30.11 | 23.69 | 9,230 | 735 | 11.75 |
+| Construction only | 25.69–25.87 | 13.40–14.91 | 1,331–4,918 | 261–448 | 11.67–11.93 |
+
+The lexical loop took under a second in each run. None of the cleanup
+arms released cold blocks before the dense pass. Treat those arms as a
+check on when the mechanism runs. The construction comparison tests
+allocation lifetime without relying on the idle deadline.
+
+The retained-tree diagnostic on the same worker used a 2 GiB cgroup and
+6,000 read IOPS. With a 512 MiB cache, frozen-order traversal averaged
+288 and 391 reads per request for the two-copy and three-copy cohorts.
+Reverse order moved these to 638 and 274. Reducing the cache to 256 MiB
+raised first-pass p95 from 388 to 687 ms in frozen order and from 406
+to 1,296 ms in reverse order. All 3,264 timed results reproduced the
+archived reference. These measurements favor protecting hot filter
+blocks. They leave the production cache policy and allocator unchanged.

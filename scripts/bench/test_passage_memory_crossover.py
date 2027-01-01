@@ -84,7 +84,7 @@ class TestProbe(unittest.TestCase):
         def lines(peak=32768, fallbacks=0):
             return self.records() + [
                 "memory_construction_slabs "
-                + json.dumps(dict(peak=peak, fallbacks=fallbacks))
+                + json.dumps({"peak": peak, "fallbacks": fallbacks})
             ]
 
         result = self.check(lines(fallbacks=3), construction=True)
@@ -135,7 +135,12 @@ class TestProbe(unittest.TestCase):
     def test_handoff_validates_activation_and_separates_delayed_release(self):
         phases = ("caught_up", "before_indexed_search", "indexed", "idle")
         samples = [
-            dict(phase=p, read_trim_bytes=v, replay_trim_armed=True, cache_soft=2**20)
+            {
+                "phase": p,
+                "read_trim_bytes": v,
+                "replay_trim_armed": True,
+                "cache_soft": 2**20,
+            }
             for p, v in zip(phases, (10, 21, 22, 99), strict=True)
         ]
         lines = ['memory_handoff {"queries":8,"elapsed_ns":123,"released":11}']
@@ -153,6 +158,43 @@ class TestProbe(unittest.TestCase):
         samples[2]["read_trim_bytes"] = 0
         with self.assertRaises(ValueError):
             probe.verify_handoff(lines, samples, "trim", 8, 1)
+
+    def test_construction_is_an_independent_handoff_control(self):
+        self.assertEqual(
+            probe.handoff_settings("control", 64, allocator="construction"),
+            probe.handoff_settings("control", 64),
+        )
+        for mode, allocator in (("control", "storage"), ("combined", "construction")):
+            with self.assertRaisesRegex(ValueError, "isolate construction"):
+                probe.handoff_settings(mode, 64, allocator=allocator)
+
+    def test_handoff_reference_requires_matching_worker_and_pressure(self):
+        settings = {
+            "ANTFLY_BENCH_MEMORY_ROWS": 65536,
+            "ANTFLY_BENCH_MEMORY_SEED_OFFSET": 0,
+            "ANTFLY_BENCH_MEMORY_TRANSITION_QUERIES": 128,
+            "ANTFLY_BENCH_MEMORY_CACHE_MIB": 32,
+            "ANTFLY_BENCH_MEMORY_IDLE_MS": 4500,
+            "ANTFLY_BENCH_MEMORY_ORIGINS": 0,
+            "ANTFLY_BENCH_DENSE_IO_DEVICE": "253:16",
+            "LIMIT_MIB": 640,
+            "RATE": 6000,
+        }
+        control = {
+            "sha256": "worker",
+            "settings": settings | probe.handoff_settings("control", 192),
+            "recall_at_10": 0.75,
+            "passes": [{"ordered": "abc"}],
+        }
+        trial = dict(control, settings=settings | probe.handoff_settings("trim", 192))
+        probe.compare(control, trial)
+        for field in settings:
+            with self.assertRaises(ValueError):
+                probe.compare(
+                    control, dict(trial, settings=trial["settings"] | {field: -1})
+                )
+        with self.assertRaisesRegex(ValueError, "worker"):
+            probe.compare(control, dict(trial, sha256="other"))
 
     def test_consistent(self):
         result = self.check(self.records())
@@ -187,14 +229,16 @@ class TestProbe(unittest.TestCase):
             "ANTFLY_BENCH_MEMORY_SEED_OFFSET": 0,
             "ANTFLY_BENCH_MEMORY_TRANSITION_QUERIES": 16,
         }
-        control = dict(
-            settings=settings, recall_at_10=0.75, passes=[dict(ordered="abc")]
-        )
+        control = {
+            "settings": settings,
+            "recall_at_10": 0.75,
+            "passes": [{"ordered": "abc"}],
+        }
         probe.compare(control, control)
         for change in (
-            dict(settings=dict(settings, ANTFLY_BENCH_MEMORY_SEED_OFFSET=1)),
-            dict(recall_at_10=0.74),
-            dict(passes=[dict(ordered="abc"), dict(ordered="def")]),
+            {"settings": dict(settings, ANTFLY_BENCH_MEMORY_SEED_OFFSET=1)},
+            {"recall_at_10": 0.74},
+            {"passes": [{"ordered": "abc"}, {"ordered": "def"}]},
         ):
             with self.assertRaises(ValueError):
                 probe.compare(control, dict(control, **change))
