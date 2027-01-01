@@ -823,57 +823,61 @@ pub const HfTokenizer = struct {
 
         /// Builds the trie over `entries` (reordered in place). Empty tokens
         /// are skipped; a repeated spelling keeps the id inserted last.
+        /// Working tables are sized once from the total token length (a node
+        /// and an edge per byte at most), so the allocation count does not
+        /// depend on whether the allocator can grow or shrink in place.
         fn build(allocator: std.mem.Allocator, entries: []Entry) !VocabTrie {
             std.mem.sortUnstable(Entry, entries, {}, Entry.lessThan);
-            var nodes = std.ArrayListUnmanaged(Node).empty;
-            defer nodes.deinit(allocator);
-            var edge_bytes = std.ArrayListUnmanaged(u8).empty;
-            defer edge_bytes.deinit(allocator);
-            var edge_children = std.ArrayListUnmanaged(u32).empty;
-            defer edge_children.deinit(allocator);
-            var ranges = std.ArrayListUnmanaged(Range).empty;
-            defer ranges.deinit(allocator);
-            const count = std.math.cast(u32, entries.len) orelse return error.OutOfMemory;
-            try nodes.append(allocator, .{});
-            try ranges.append(allocator, .{ .lo = 0, .hi = count, .depth = 0 });
+            var bytes_total: usize = 0;
+            for (entries) |entry| bytes_total = std.math.add(usize, bytes_total, entry.token.len) catch return error.OutOfMemory;
+            const capacity = std.math.add(usize, bytes_total, 1) catch return error.OutOfMemory;
+            if (capacity > std.math.maxInt(u32)) return error.OutOfMemory;
+            const nodes = try allocator.alloc(Node, capacity);
+            defer allocator.free(nodes);
+            const ranges = try allocator.alloc(Range, capacity);
+            defer allocator.free(ranges);
+            const edge_bytes = try allocator.alloc(u8, capacity);
+            defer allocator.free(edge_bytes);
+            const edge_children = try allocator.alloc(u32, capacity);
+            defer allocator.free(edge_children);
+            nodes[0] = .{};
+            ranges[0] = .{ .lo = 0, .hi = std.math.cast(u32, entries.len) orelse return error.OutOfMemory, .depth = 0 };
+            var node_count: u32 = 1;
+            var edge_count: u32 = 0;
             // Breadth first: a node's children are appended together, so its
             // edges are contiguous and already sorted by byte.
-            var index: usize = 0;
-            while (index < nodes.items.len) : (index += 1) {
-                const range = ranges.items[index];
+            var index: u32 = 0;
+            while (index < node_count) : (index += 1) {
+                const range = ranges[index];
                 var lo = range.lo;
                 var token_id: i32 = -1;
                 while (lo < range.hi and entries[lo].token.len == range.depth) : (lo += 1) {
                     if (range.depth != 0) token_id = entries[lo].id;
                 }
-                const first_edge: u32 = @intCast(edge_bytes.items.len);
+                const first_edge = edge_count;
                 while (lo < range.hi) {
                     const byte = entries[lo].token[range.depth];
                     var hi = lo + 1;
                     while (hi < range.hi and entries[hi].token[range.depth] == byte) hi += 1;
-                    const next_node: u32 = std.math.cast(u32, nodes.items.len) orelse return error.OutOfMemory;
-                    try edge_bytes.append(allocator, byte);
-                    try edge_children.append(allocator, next_node);
-                    try nodes.append(allocator, .{});
-                    try ranges.append(allocator, .{ .lo = lo, .hi = hi, .depth = range.depth + 1 });
+                    edge_bytes[edge_count] = byte;
+                    edge_children[edge_count] = node_count;
+                    edge_count += 1;
+                    ranges[node_count] = .{ .lo = lo, .hi = hi, .depth = range.depth + 1 };
+                    node_count += 1;
                     lo = hi;
                 }
-                nodes.items[index] = .{
-                    .first_edge = first_edge,
-                    .edge_count = @as(u32, @intCast(edge_bytes.items.len)) - first_edge,
-                    .token_id = token_id,
-                };
+                nodes[index] = .{ .first_edge = first_edge, .edge_count = edge_count - first_edge, .token_id = token_id };
             }
             var trie: VocabTrie = .{};
-            const root = nodes.items[0];
-            for (edge_bytes.items[root.first_edge..][0..root.edge_count], edge_children.items[root.first_edge..][0..root.edge_count]) |byte, next_node| {
+            const root = nodes[0];
+            for (edge_bytes[root.first_edge..][0..root.edge_count], edge_children[root.first_edge..][0..root.edge_count]) |byte, next_node| {
                 trie.root[byte] = next_node;
             }
-            trie.nodes = try nodes.toOwnedSlice(allocator);
+            trie.nodes = try allocator.dupe(Node, nodes[0..node_count]);
             errdefer allocator.free(trie.nodes);
-            trie.edge_bytes = try edge_bytes.toOwnedSlice(allocator);
+            trie.edge_bytes = try allocator.dupe(u8, edge_bytes[0..edge_count]);
             errdefer allocator.free(trie.edge_bytes);
-            trie.edge_children = try edge_children.toOwnedSlice(allocator);
+            trie.edge_children = try allocator.dupe(u32, edge_children[0..edge_count]);
             return trie;
         }
 
