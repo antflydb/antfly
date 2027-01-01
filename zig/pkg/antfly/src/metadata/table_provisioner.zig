@@ -1874,6 +1874,35 @@ fn implementationTests() type {
             try catalog.expectSource(&db, "other");
         }
 
+        test "target index reconciliation propagates a second producer refusal from a retained sibling" {
+            const a = std.testing.allocator;
+            const catalog = GroupedTextCatalog;
+            var dir = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("grouped-text-shared");
+            defer dir.cleanup();
+            const options = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } };
+            const both = catalog.original[0 .. catalog.original.len - 1] ++
+                \\,"sibling":{"type":"full_text","artifact_name":"parts","_index_incarnation":55}}
+            ;
+            const changed = try catalog.reparent(a);
+            defer a.free(changed);
+            const next = try std.mem.replaceOwned(u8, a, changed, "41", "42");
+            defer a.free(next);
+            for ([_]bool{ false, true }) |reopen| {
+                var db = try db_mod.DB.open(a, dir.path(), options);
+                defer db.close();
+                if (!reopen) {
+                    _ = try catalog.reconcile(&db, both, false);
+                    try std.testing.expectEqual(41, db.core.index_manager.get("text").?.coverage_generation);
+                }
+                // This request may retire generation 41, but cannot retire the
+                // sibling. The producer update must still fail after retirement.
+                try std.testing.expectError(error.EnrichmentInUse, catalog.reconcile(&db, next, true));
+                try std.testing.expect(db.core.index_manager.get("text") == null);
+                try std.testing.expectEqual(55, db.core.index_manager.get("sibling").?.coverage_generation);
+                try catalog.expectSource(&db, "turns");
+            }
+        }
+
         test "target index reconciliation installs inline resolvers without changing siblings" {
             const alloc = std.testing.allocator;
             var directory = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("target-resolver");
