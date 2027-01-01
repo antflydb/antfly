@@ -3533,7 +3533,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // Keep retrieval's unit/contract gate independent of the HTTP-linked
     // serving harness pulled in by root-test. Reuse the same root module and
     // runner, with only retrieval tests selected for code generation.
-    const retrieval_filters = &[_][]const u8{ "api.agent_context.", "api.retrieval_agent.", "api.document_renderer.", "api.web_search.", "api.web_fetch.", "api.agent_tools.", "api.research_agent.", "api.research_jobs." };
+    const retrieval_filters = &[_][]const u8{ "api.agent_context.", "api.retrieval_agent.", "api.document_renderer.", "api.web_search.", "api.web_fetch.", "api.agent_reason.", "api.agent_tools.", "api.research_agent.", "api.research_jobs." };
     const retrieval_selected_filters = selectTestFilters(b, retrieval_filters);
     const retrieval_tests = b.addTest(.{
         .root_module = antfly_test_mod,
@@ -4021,6 +4021,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "context statement issuer",
         "statement SQL corpus",
         "Cypher context footprint",
+        "agent graph description",
+        "rule preview describes",
+        "agent rejections cover",
         "ranked generated source",
         "api http mandatory row filters admit vector query text producers before dispatch",
         "ranked private worker admits every selected producer",

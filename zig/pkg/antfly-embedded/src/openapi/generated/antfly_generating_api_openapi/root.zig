@@ -21,6 +21,7 @@ pub const GenerationConfidence = types.GenerationConfidence;
 pub const GenerationResult = types.GenerationResult;
 pub const GenerationStepConfig = types.GenerationStepConfig;
 pub const QueryStrategy = types.QueryStrategy;
+pub const ReasonConfig = types.ReasonConfig;
 pub const RetryConfig = types.RetryConfig;
 pub const RouteType = types.RouteType;
 pub const SemanticQueryMode = types.SemanticQueryMode;

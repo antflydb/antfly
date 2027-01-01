@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from ..models.exa_search_config import ExaSearchConfig
     from ..models.fetch_config import FetchConfig
     from ..models.linkup_search_config import LinkupSearchConfig
+    from ..models.reason_config import ReasonConfig
     from ..models.serper_search_config import SerperSearchConfig
     from ..models.tavily_search_config import TavilySearchConfig
     from ..models.vertex_search_config import VertexSearchConfig
@@ -60,6 +61,15 @@ class ChatToolsConfig:
                 - Private IP blocking (SSRF prevention)
                 - Download size limits
                 - Timeout controls
+            reason_config (ReasonConfig | Unset): Experimental. Configuration for the `reason` tool, which lets the model
+                answer
+                a question by writing read-only Cypher queries against a named graph. The model
+                marks each query as exploration or as support for its answer. A supporting query
+                that binds rows is reported as `proven`; when none does, the run is reported as
+                `not_proven` and the agent continues with ordinary retrieval.
+
+                The tool is offered only when this configuration is present and `reason` is
+                listed in `enabled_tools`. The shape may change while it is experimental.
             max_tool_iterations (int | Unset): Maximum number of tool call iterations per turn.
                 Prevents infinite loops in tool execution.
                  Default: 5.
@@ -78,6 +88,7 @@ class ChatToolsConfig:
     ) = UNSET
     web_search_connection: str | Unset = UNSET
     fetch_config: FetchConfig | Unset = UNSET
+    reason_config: ReasonConfig | Unset = UNSET
     max_tool_iterations: int | Unset = 5
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -120,6 +131,10 @@ class ChatToolsConfig:
         if not isinstance(self.fetch_config, Unset):
             fetch_config = self.fetch_config.to_dict()
 
+        reason_config: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.reason_config, Unset):
+            reason_config = self.reason_config.to_dict()
+
         max_tool_iterations = self.max_tool_iterations
 
         field_dict: dict[str, Any] = {}
@@ -133,6 +148,8 @@ class ChatToolsConfig:
             field_dict["web_search_connection"] = web_search_connection
         if fetch_config is not UNSET:
             field_dict["fetch_config"] = fetch_config
+        if reason_config is not UNSET:
+            field_dict["reason_config"] = reason_config
         if max_tool_iterations is not UNSET:
             field_dict["max_tool_iterations"] = max_tool_iterations
 
@@ -144,6 +161,7 @@ class ChatToolsConfig:
         from ..models.exa_search_config import ExaSearchConfig
         from ..models.fetch_config import FetchConfig
         from ..models.linkup_search_config import LinkupSearchConfig
+        from ..models.reason_config import ReasonConfig
         from ..models.serper_search_config import SerperSearchConfig
         from ..models.tavily_search_config import TavilySearchConfig
         from ..models.vertex_search_config import VertexSearchConfig
@@ -238,6 +256,13 @@ class ChatToolsConfig:
         else:
             fetch_config = FetchConfig.from_dict(_fetch_config)
 
+        _reason_config = d.pop("reason_config", UNSET)
+        reason_config: ReasonConfig | Unset
+        if isinstance(_reason_config, Unset):
+            reason_config = UNSET
+        else:
+            reason_config = ReasonConfig.from_dict(_reason_config)
+
         max_tool_iterations = d.pop("max_tool_iterations", UNSET)
 
         chat_tools_config = cls(
@@ -245,6 +270,7 @@ class ChatToolsConfig:
             web_search_config=web_search_config,
             web_search_connection=web_search_connection,
             fetch_config=fetch_config,
+            reason_config=reason_config,
             max_tool_iterations=max_tool_iterations,
         )
 

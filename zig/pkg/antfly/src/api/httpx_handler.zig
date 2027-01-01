@@ -92,6 +92,8 @@ const research_agent = @import("research_agent.zig");
 const research_jobs = @import("research_jobs.zig");
 const web_search = @import("web_search.zig");
 const web_fetch = @import("web_fetch.zig");
+const agent_reason = @import("agent_reason.zig");
+const graph_execution = @import("graph_execution.zig");
 const scraping = @import("antfly_scraping");
 const inference_gateway = @import("inference_gateway.zig");
 const generating_runtime = @import("antfly_local_sources").generating_mod;
@@ -1075,6 +1077,86 @@ const AgentQueryRunner = struct {
     query_embedding_security_scope: ApiHttpServer.QueryEmbeddingSecurityScope,
     authenticated_identity: ?AuthenticatedIdentity,
     request_context: managed_embedder.RequestContext,
+    /// Graph statement authority for the `reason` tool. Only handlers that
+    /// hold the request's identity for their whole lifetime provide it.
+    graph: ?GraphAccess = null,
+
+    const GraphAccess = struct {
+        identity: *?AuthenticatedIdentity,
+        context: operation_contract.RequestContext,
+        completion_io: std.Io,
+    };
+
+    /// Graph execution runs on the durable runtime, as it does for
+    /// `POST /graphs/{name}/query`; the agent's task waits for it.
+    const GraphJob = struct {
+        server: *ApiHttpServer,
+        access: GraphAccess,
+        name: []const u8,
+        /// Null describes the graph instead of executing a statement.
+        statement: ?[]const u8,
+        done: std.Io.Event = .unset,
+        diagnostic: @import("cypher").compiler.Diagnostic = .{},
+        description: ?[]u8 = null,
+        executed: ?graph_execution.AgentStatement = null,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            defer self.done.set(self.access.completion_io);
+            if (self.statement) |statement| {
+                self.executed = graph_execution.executeReadOnlyForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name, statement, &self.diagnostic) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+            } else {
+                self.description = graph_execution.describeForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+            }
+        }
+
+        fn runAndWait(self: *@This()) !void {
+            const runtime_io = ApiHttpServer.configuredDurableIo(self.server.cfg) orelse return error.GraphExecutionUnavailable;
+            var future = runtime_io.concurrent(run, .{self}) catch return error.GraphExecutionUnavailable;
+            self.done.waitUncancelable(self.access.completion_io);
+            @import("protected_future.zig").wait(runtime_io, &future);
+        }
+    };
+
+    fn describeGraph(ptr: *anyopaque, arena: std.mem.Allocator, graph: []const u8) ![]const u8 {
+        const runner: *@This() = @ptrCast(@alignCast(ptr));
+        const access = runner.graph orelse return error.UnsupportedRetrievalAgentRequest;
+        try runner.request_context.check();
+        var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = null };
+        try job.runAndWait();
+        // Elsewhere CatalogNotFound means the metadata catalog is unavailable.
+        // Here it names the caller's graph, which is a request error.
+        if (job.failure) |err| return if (err == error.CatalogNotFound) error.ReasonGraphNotFound else err;
+        const description = job.description.?;
+        defer std.heap.page_allocator.free(description);
+        return arena.dupe(u8, description);
+    }
+
+    fn reasonQuery(ptr: *anyopaque, arena: std.mem.Allocator, graph: []const u8, query: []const u8) !agent_reason.QueryOutcome {
+        const runner: *@This() = @ptrCast(@alignCast(ptr));
+        const access = runner.graph orelse return error.UnsupportedRetrievalAgentRequest;
+        try runner.request_context.check();
+        var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = query };
+        try job.runAndWait();
+        if (job.failure) |err| {
+            const rejection = graph_execution.agentRejection(err, job.diagnostic) orelse
+                return if (err == error.CatalogNotFound) error.ReasonGraphNotFound else err;
+            return .{ .rejected = .{ .code = rejection.code, .message = rejection.message, .budget = rejection.budget } };
+        }
+        switch (job.executed.?) {
+            .not_read_only => return .{ .rejected = .{ .code = "ReadOnlyQueryRequired", .message = "Only read-only statements are allowed. Remove write clauses, EXPLAIN and PROFILE." } },
+            .result => |body| {
+                defer std.heap.page_allocator.free(body);
+                return .{ .result = try arena.dupe(u8, body) };
+            },
+        }
+    }
 
     fn iface(runner: *@This(), admission: *const ?ApiHttpServer.ManagedReadFence) retrieval_agent.QueryRunner {
         return .{
@@ -1087,6 +1169,8 @@ const AgentQueryRunner = struct {
                 .prepare_web_search = prepareWebSearch,
                 .web_search = searchWeb,
                 .fetch_url = fetchUrl,
+                .describe_graph = describeGraph,
+                .reason_query = reasonQuery,
                 .scan_key_page = runScanKeyPage,
                 .probe_incoming_edges = probeIncomingEdges,
             },
@@ -12366,6 +12450,7 @@ pub const AntflyApiHandler = struct {
             .query_embedding_security_scope = ApiHttpServer.queryEmbeddingSecurityScope(authenticated_identity),
             .authenticated_identity = authenticated_identity,
             .request_context = generation_runner.request_context,
+            .graph = .{ .identity = &authenticated_identity, .context = tableMutationContext(ctx, &authenticated_identity), .completion_io = ctx.io },
         };
         var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
         const retrieval_resp = retrieval_agent.executeWithEventSink(alloc, query_runner.iface(&generation_runner.admission), generation_runner.iface(), body_data, sink.iface()) catch |err| {
@@ -12431,7 +12516,7 @@ pub const AntflyApiHandler = struct {
                     try ctx.setHeader("Retry-After", "1");
                     return ctx.status(503).json(connections_api.generationCapacityFailure());
                 },
-                error.TableNotFound => {
+                error.TableNotFound, error.ReasonGraphNotFound => {
                     _ = ctx.status(404);
                     return ctx.text("not found");
                 },
@@ -13397,6 +13482,44 @@ pub const AntflyApiHandler = struct {
         const runtime_io = http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg) orelse return jsonErrorResponse(ctx, 503, "graph execution capacity unavailable");
         var job: GraphJob = .{ .server = self.api_server, .identity = &identity, .context = tableMutationContext(ctx, &identity), .name = name, .body = body, .completion_io = ctx.io };
         var future = runtime_io.concurrent(GraphJob.run, .{&job}) catch return jsonErrorResponse(ctx, 503, "graph execution capacity unavailable");
+        job.done.waitUncancelable(ctx.io);
+        @import("protected_future.zig").wait(runtime_io, &future);
+        return job.reply.release(ctx, admission, std.heap.page_allocator);
+    }
+    const GraphRulePreviewJob = struct {
+        server: *http_server_mod.ApiHttpServer,
+        identity: *?AuthenticatedIdentity,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        name: []const u8,
+        body: []const u8,
+        completion_io: std.Io,
+        done: std.Io.Event = .unset,
+        reply: GraphReply = .{},
+        fn run(self: *@This()) void {
+            defer self.done.set(self.completion_io);
+            const reply = &self.reply;
+            reply.result = @import("graph_execution.zig").previewRules(std.heap.page_allocator, self.server, self.identity, self.context, self.name, self.body, &reply.diagnostic, &reply.write_outcome) catch |err| {
+                reply.failure = err;
+                return;
+            };
+        }
+    };
+    /// Experimental: checks a rule program and runs one predicate of it. The
+    /// route needs graph admin, like the rule catalog it previews.
+    pub fn previewGraphRules(self: *AntflyApiHandler, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response {
+        _ = graph_name;
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admission = ApiHttpServer.ManagedReadFence.agent(identity);
+        const route = (try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path))) orelse return jsonErrorResponse(ctx, 400, "invalid graph target");
+        defer route.deinit(ctx.allocator);
+        const name = route.name orelse return jsonErrorResponse(ctx, 400, "invalid graph target");
+        const body = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing rule preview body");
+        if (body.len > 128 << 10) return jsonErrorResponse(ctx, 413, "rule preview request exceeds 128 KiB");
+        const runtime_io = http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg) orelse return jsonErrorResponse(ctx, 503, "graph execution capacity unavailable");
+        var job: GraphRulePreviewJob = .{ .server = self.api_server, .identity = &identity, .context = tableMutationContext(ctx, &identity), .name = name, .body = body, .completion_io = ctx.io };
+        var future = runtime_io.concurrent(GraphRulePreviewJob.run, .{&job}) catch return jsonErrorResponse(ctx, 503, "graph execution capacity unavailable");
         job.done.waitUncancelable(ctx.io);
         @import("protected_future.zig").wait(runtime_io, &future);
         return job.reply.release(ctx, admission, std.heap.page_allocator);

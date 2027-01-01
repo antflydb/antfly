@@ -93,6 +93,7 @@ SOURCE_MODULES = {
     "sql_parser": ("zig/lib/sql/root.zig",),
     "cypher": ("zig/lib/cypher/root.zig",),
     "cypher_regex_capture": ("zig/lib/regex/src/captures.zig",),
+    "datalog": ("zig/lib/datalog/src/root.zig",),
     "antfly_public_server_openapi": (
         "zig/pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi/root.zig",
     ),

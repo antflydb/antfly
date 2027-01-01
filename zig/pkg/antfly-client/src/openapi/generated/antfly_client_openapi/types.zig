@@ -194,6 +194,50 @@ pub const AgentDecision = struct {
     }
 };
 
+/// Experimental. Outcome of the `reason` tool for this run. A proof records the query the model ran in support of its answer and the rows the engine bound for it. It does not verify that the stored facts are correct, nor that the answer follows from the rows; `answer_in_bindings` reports only whether the answer restates a returned value. The shape may change while experimental.
+pub const AgentProof = struct {
+    /// - proven: a query the model ran in support of its answer bound at least one row; `query`, `columns` and `bindings` describe it. Exploration queries never count. - not_proven: no supporting query bound a row. The answer, if any, came from exploration rows or ordinary retrieval. - incomplete: no supporting query bound a row and a query stopped at an execution budget, so an empty result says nothing about absence.
+    status: []const u8,
+    /// Graph the queries ran against.
+    graph: []const u8,
+    /// The Cypher query whose result is reported. Absent when no query executed.
+    query: ?[]const u8 = null,
+    /// Result column names of the reported query.
+    columns: ?[]const []const u8 = null,
+    /// Rows bound by the reported query, one array per row in column order. May be truncated.
+    bindings: ?[]const []const std.json.Value = null,
+    /// True when `bindings` omits rows to stay within the result limit.
+    truncated: ?bool = null,
+    /// Number of queries the model submitted, including exploration and rejected ones.
+    attempts: ?i64 = null,
+    /// Present on the final result when `status` is `proven` and an answer was generated. True when the answer text contains at least one value from `bindings`, compared case-insensitively on whole words and numbers. False when none of the returned values appears in the answer: the model then derived its answer after the query or took it from another source, and the rows do not state it. True is weak evidence, since a short value can occur in an answer by chance; false is the useful signal. Absent when `bindings` is truncated and no retained value matched.
+    answer_in_bindings: ?bool = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "status", "status", false },
+        .{ "graph", "graph", false },
+        .{ "query", "query", true },
+        .{ "columns", "columns", true },
+        .{ "bindings", "bindings", true },
+        .{ "truncated", "truncated", true },
+        .{ "attempts", "attempts", true },
+        .{ "answer_in_bindings", "answer_in_bindings", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
 pub const AgentQuestion = struct {
     /// Stable question identifier for client-carried continuation
     id: []const u8,
@@ -3557,7 +3601,7 @@ pub const ChatMessageRole = enum {
     }
 };
 
-/// Available tool names for retrieval agents. - add_filter: Add search filters (field constraints) - ask_clarification: Ask user for clarification - web_search: Search the web (requires web_search_connection or web_search_config) - fetch: Fetch URL content (subject to security controls) - semantic_search: Execute semantic/vector search against an index - full_text_search: Execute full-text BM25 search against an index - tree_search: Execute tree search with beam search navigation - graph_search: Execute graph traversal search - aggregate: Execute aggregations against an index
+/// Available tool names for retrieval agents. - add_filter: Add search filters (field constraints) - ask_clarification: Ask user for clarification - web_search: Search the web (requires web_search_connection or web_search_config) - fetch: Fetch URL content (subject to security controls) - semantic_search: Execute semantic/vector search against an index - full_text_search: Execute full-text BM25 search against an index - tree_search: Execute tree search with beam search navigation - graph_search: Execute graph traversal search - aggregate: Execute aggregations against an index - reason: Answer by executing one read-only Cypher query against a named graph (experimental; requires reason_config and is never enabled by default)
 pub const ChatToolName = enum {
     add_filter,
     ask_clarification,
@@ -3568,6 +3612,7 @@ pub const ChatToolName = enum {
     tree_search,
     graph_search,
     aggregate,
+    reason,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         const s = switch (self) {
@@ -3580,6 +3625,7 @@ pub const ChatToolName = enum {
             .tree_search => "tree_search",
             .graph_search => "graph_search",
             .aggregate => "aggregate",
+            .reason => "reason",
         };
         try jw.write(s);
     }
@@ -3603,6 +3649,7 @@ pub const ChatToolName = enum {
             .{ "tree_search", .tree_search },
             .{ "graph_search", .graph_search },
             .{ "aggregate", .aggregate },
+            .{ "reason", .reason },
         });
         return map.get(s) orelse error.UnexpectedToken;
     }
@@ -3618,6 +3665,8 @@ pub const ChatToolsConfig = struct {
     web_search_connection: ?[]const u8 = null,
     /// URL fetching configuration. See specs/openapi/antfly/websearch.yaml for available options and security controls.
     fetch_config: ?FetchConfig = null,
+    /// Experimental. Enables the `reason` tool against one named graph when `reason` is also listed in `enabled_tools`.
+    reason_config: ?ReasonConfig = null,
     /// Maximum number of tool call iterations per turn. Prevents infinite loops in tool execution.
     max_tool_iterations: ?i64 = null,
 
@@ -3627,6 +3676,7 @@ pub const ChatToolsConfig = struct {
         .{ "web_search_config", "web_search_config", true },
         .{ "web_search_connection", "web_search_connection", true },
         .{ "fetch_config", "fetch_config", true },
+        .{ "reason_config", "reason_config", true },
         .{ "max_tool_iterations", "max_tool_iterations", true },
     };
 
@@ -21846,6 +21896,86 @@ pub const GraphRowCountTarget = enum {
             .{ "*", .@"*" },
         });
         return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+pub const GraphRulePredicate = struct {
+    name: []const u8,
+    arity: i64,
+    origin: []const u8,
+    /// Evaluation layer. A predicate is evaluated after every predicate in a lower stratum; stored predicates are 0.
+    stratum: i64,
+    /// `general` is mutual or nonlinear recursion, which cannot run as a query.
+    recursion: []const u8,
+    /// True when the predicate, or one it depends on, is defined with `not`. Its facts then hold for the stored fact set, not for the world.
+    uses_negation: bool,
+};
+
+pub const GraphRulePreview = struct {
+    predicate: []const u8,
+    evaluation: []const u8,
+    /// Why the predicate cannot run as a query. Present when `evaluation` is `fixpoint_required`.
+    reason: ?[]const u8 = null,
+    /// The statement the predicate was rewritten to. Present when `evaluation` is `query_time`.
+    cypher: ?[]const u8 = null,
+    /// Number of alternative derivations joined in `cypher`.
+    branches: ?i64 = null,
+    /// Every predicate the program reads or defines, stored ones first, then derived ones in evaluation order.
+    predicates: []const GraphRulePredicate,
+    /// The predicate's facts, one row per fact with one column per argument. Present when `evaluation` is `query_time`.
+    result: ?GraphQueryResult = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "predicate", "predicate", false },
+        .{ "evaluation", "evaluation", false },
+        .{ "reason", "reason", true },
+        .{ "cypher", "cypher", true },
+        .{ "branches", "branches", true },
+        .{ "predicates", "predicates", false },
+        .{ "result", "result", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
+pub const GraphRulePreviewRequest = struct {
+    /// Rule program text: property directives such as `:- transitive(reports_to).` and rules such as `owner(S, P) :- part_of(S, T), leads(P, T), not departed(P).`
+    rules: []const u8,
+    /// The predicate to preview. It must be stored in the graph or defined by `rules`.
+    predicate: []const u8,
+    /// Node property that identifies a node. Constants and comparisons in rules use it, and it is the value returned for each argument.
+    key_property: ?[]const u8 = null,
+    limits: ?GraphQueryLimits = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "rules", "rules", false },
+        .{ "predicate", "predicate", false },
+        .{ "key_property", "key_property", true },
+        .{ "limits", "limits", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -40222,6 +40352,39 @@ pub const ReadRequirements = struct {
     }
 };
 
+/// Experimental. Configuration for the `reason` tool, which lets the model answer a question by writing read-only Cypher queries against a named graph. The model marks each query as exploration or as support for its answer. A supporting query that binds rows is reported as `proven`; when none does, the run is reported as `not_proven` and the agent continues with ordinary retrieval. The tool is offered only when this configuration is present and `reason` is listed in `enabled_tools`. The shape may change while it is experimental.
+pub const ReasonConfig = struct {
+    /// Name of the graph to query (see `/graphs/{graphName}`). The caller needs read permission on it.
+    graph: []const u8,
+    /// What the model is told to use when writing the query. - search: search authorized tables first to find exact entity keys and relationship names, then write the query. - catalog: write the query from the graph definition alone.
+    grounding: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "graph", "graph", false },
+        .{ "grounding", "grounding", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("graph");
+        try jw.write(self.graph);
+        if (self.grounding) |value| {
+            try jw.objectField("grounding");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Match post-analysis indexed terms. Patterns are not stemmed; use match for analyzed natural-language input.
 pub const RegexpQuery = struct {
     /// Fold ASCII letter case when matching indexed terms, without stemming the pattern.
@@ -44559,6 +44722,8 @@ pub const RetrievalAgentRequest = struct {
 
 /// Result from the retrieval agent
 pub const RetrievalAgentResult = struct {
+    /// Experimental. Present when the `reason` tool was enabled for this run.
+    proof: ?AgentProof = null,
     /// Per-model-call preparation diagnostics, also emitted as context_management SSE events.
     context_management: ?[]const AgentContextEvent = null,
     /// Unique response ID for logging and tracing
@@ -44612,6 +44777,7 @@ pub const RetrievalAgentResult = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "proof", "proof", true },
         .{ "context_management", "context_management", true },
         .{ "id", "id", true },
         .{ "model", "model", true },

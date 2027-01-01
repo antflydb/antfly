@@ -1298,6 +1298,16 @@ pub fn parseExecuteGraphQueryBody(allocator: std.mem.Allocator, body: []const u8
     return request_json.parseFromSlice(types.GraphQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Preview rules over a named graph
+pub const PreviewGraphRulesPathParams = struct {
+    graph_name: []const u8,
+};
+
+/// Parse the JSON request body for previewGraphRules.
+pub fn parsePreviewGraphRulesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphRulePreviewRequest) {
+    return request_json.parseFromSlice(types.GraphRulePreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
 /// Parse the JSON request body for globalQuery.
 pub fn parseGlobalQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GlobalStatefulQueryRequest) {
     return request_json.parseFromSlice(types.GlobalStatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
@@ -2650,6 +2660,7 @@ pub const routes = [_]Route{
     .{ .method = "PUT", .path = "/graphs/{graphName}", .operation_id = "updateGraph", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/graphs/{graphName}", .operation_id = "dropGraph", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/graphs/{graphName}/query", .operation_id = "executeGraphQuery", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "POST", .path = "/graphs/{graphName}/rules/preview", .operation_id = "previewGraphRules", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/query", .operation_id = "globalQuery", .request_body = .buffered, .streaming_response = true },
     .{ .method = "POST", .path = "/restore", .operation_id = "restore", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/restore/jobs", .operation_id = "listRestoreJobs", .request_body = .none, .streaming_response = false },
@@ -2920,6 +2931,7 @@ pub const routes = [_]Route{
 //   fn updateGraph(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
 //   fn dropGraph(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
 //   fn executeGraphQuery(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
+//   fn previewGraphRules(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
 //   fn globalQuery(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn restore(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn listRestoreJobs(self: *Impl, ctx: *httpx.Context, params: ListRestoreJobsParams) !httpx.Response

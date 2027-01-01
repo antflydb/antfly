@@ -1055,6 +1055,16 @@ pub fn parseExecuteGraphQueryBody(allocator: std.mem.Allocator, body: []const u8
     return request_json.parseFromSlice(types.GraphQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Preview rules over a named graph
+pub const PreviewGraphRulesPathParams = struct {
+    graph_name: []const u8,
+};
+
+/// Parse the JSON request body for previewGraphRules.
+pub fn parsePreviewGraphRulesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphRulePreviewRequest) {
+    return request_json.parseFromSlice(types.GraphRulePreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
 /// Parse the JSON request body for globalQuery.
 pub fn parseGlobalQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GlobalStatefulQueryRequest) {
     return request_json.parseFromSlice(types.GlobalStatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
@@ -2383,6 +2393,7 @@ pub const routes = [_]Route{
     .{ .method = "PUT", .path = "/graphs/{graphName}", .operation_id = "updateGraph", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/graphs/{graphName}", .operation_id = "dropGraph", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/graphs/{graphName}/query", .operation_id = "executeGraphQuery", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "POST", .path = "/graphs/{graphName}/rules/preview", .operation_id = "previewGraphRules", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/query", .operation_id = "globalQuery", .request_body = .buffered, .streaming_response = true },
     .{ .method = "POST", .path = "/restore", .operation_id = "restore", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/restore/jobs", .operation_id = "listRestoreJobs", .request_body = .none, .streaming_response = false },
@@ -2638,6 +2649,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "updateGraph")) @compileError("ServerRouter: Impl missing required method 'updateGraph'");
         if (!@hasDecl(Impl, "dropGraph")) @compileError("ServerRouter: Impl missing required method 'dropGraph'");
         if (!@hasDecl(Impl, "executeGraphQuery")) @compileError("ServerRouter: Impl missing required method 'executeGraphQuery'");
+        if (!@hasDecl(Impl, "previewGraphRules")) @compileError("ServerRouter: Impl missing required method 'previewGraphRules'");
         if (!@hasDecl(Impl, "globalQuery")) @compileError("ServerRouter: Impl missing required method 'globalQuery'");
         if (!@hasDecl(Impl, "restore")) @compileError("ServerRouter: Impl missing required method 'restore'");
         if (!@hasDecl(Impl, "listRestoreJobs")) @compileError("ServerRouter: Impl missing required method 'listRestoreJobs'");
@@ -2891,6 +2903,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.put("/graphs/:graphName", httpx.Handler.bind(self.impl, updateGraph));
             try server.delete("/graphs/:graphName", httpx.Handler.bind(self.impl, dropGraph));
             try server.post("/graphs/:graphName/query", httpx.Handler.bind(self.impl, executeGraphQuery));
+            try server.post("/graphs/:graphName/rules/preview", httpx.Handler.bind(self.impl, previewGraphRules));
             try server.post("/query", httpx.Handler.bind(self.impl, Impl.globalQuery));
             try server.post("/restore", httpx.Handler.bind(self.impl, Impl.restore));
             try server.get("/restore/jobs", httpx.Handler.bind(self.impl, listRestoreJobs));
@@ -3892,6 +3905,13 @@ pub fn ServerRouter(comptime Impl: type) type {
         fn executeGraphQuery(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             const graph_name = ctx.param("graphName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: graphName");
             return impl.executeGraphQuery(ctx, graph_name);
+        }
+
+        /// Preview rules over a named graph
+        /// POST /graphs/{graphName}/rules/preview
+        fn previewGraphRules(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const graph_name = ctx.param("graphName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: graphName");
+            return impl.previewGraphRules(ctx, graph_name);
         }
 
         /// List durable restore jobs
@@ -4990,6 +5010,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn updateGraph(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
 //   fn dropGraph(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
 //   fn executeGraphQuery(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
+//   fn previewGraphRules(self: *Impl, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response
 //   fn globalQuery(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn restore(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn listRestoreJobs(self: *Impl, ctx: *httpx.Context, params: ListRestoreJobsParams) !httpx.Response

@@ -3066,6 +3066,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/db/v1/graphs/{graphName}/rules/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                graphName: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview rules over a named graph
+         * @description Checks a rule program against the graph and runs one of its predicates without storing anything. Rules are Datalog with stratified negation. A binary predicate names a relationship type and a unary one names a label; a constant names the node whose key property equals it. A name that is not a lowercase word is written in single quotes, as in `'LEADS'(P, T)`.
+         *
+         *     The program is rejected with `400` and a source span when it has a syntax error, uses an unknown predicate, is unsafe, or is not stratifiable. An admitted predicate that can be rewritten into one graph statement is executed under the caller's graph, table and row permissions and its facts are returned. A predicate that needs recursion beyond a `transitive` property is reported as `fixpoint_required` and is not executed.
+         *
+         *     Experimental. Requires graph admin permission, as rule authoring will.
+         */
+        post: operations["previewGraphRules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/db/v1/tablespaces": {
         parameters: {
             query?: never;
@@ -14272,8 +14298,48 @@ export interface components {
              */
             document_renderer?: string;
         };
+        /**
+         * @description Experimental. Outcome of the `reason` tool for this run. A proof records the
+         *     query the model ran in support of its answer and the rows the engine bound for
+         *     it. It does not verify that the stored facts are correct, nor that the answer
+         *     follows from the rows; `answer_in_bindings` reports only whether the answer
+         *     restates a returned value. The shape may change while experimental.
+         */
+        AgentProof: {
+            /**
+             * @description - proven: a query the model ran in support of its answer bound at least one row; `query`, `columns` and `bindings` describe it. Exploration queries never count.
+             *     - not_proven: no supporting query bound a row. The answer, if any, came from exploration rows or ordinary retrieval.
+             *     - incomplete: no supporting query bound a row and a query stopped at an execution budget, so an empty result says nothing about absence.
+             * @enum {string}
+             */
+            status: "proven" | "not_proven" | "incomplete";
+            /** @description Graph the queries ran against. */
+            graph: string;
+            /** @description The Cypher query whose result is reported. Absent when no query executed. */
+            query?: string;
+            /** @description Result column names of the reported query. */
+            columns?: string[];
+            /** @description Rows bound by the reported query, one array per row in column order. May be truncated. */
+            bindings?: unknown[][];
+            /** @description True when `bindings` omits rows to stay within the result limit. */
+            truncated?: boolean;
+            /** @description Number of queries the model submitted, including exploration and rejected ones. */
+            attempts?: number;
+            /**
+             * @description Present on the final result when `status` is `proven` and an answer was generated.
+             *     True when the answer text contains at least one value from `bindings`, compared
+             *     case-insensitively on whole words and numbers. False when none of the returned
+             *     values appears in the answer: the model then derived its answer after the query
+             *     or took it from another source, and the rows do not state it. True is weak
+             *     evidence, since a short value can occur in an answer by chance; false is the
+             *     useful signal. Absent when `bindings` is truncated and no retained value matched.
+             */
+            answer_in_bindings?: boolean;
+        };
         /** @description Result from the retrieval agent */
         RetrievalAgentResult: {
+            /** @description Experimental. Present when the `reason` tool was enabled for this run. */
+            proof?: components["schemas"]["AgentProof"];
             /** @description Per-model-call preparation diagnostics, also emitted as context_management SSE events. */
             context_management?: components["schemas"]["AgentContextEvent"][];
             /**
@@ -15955,6 +16021,48 @@ export interface components {
             intermediate_states?: number;
             path_depth?: number;
             recursion_depth?: number;
+        };
+        GraphRulePreviewRequest: {
+            /** @description Rule program text: property directives such as `:- transitive(reports_to).` and rules such as `owner(S, P) :- part_of(S, T), leads(P, T), not departed(P).` */
+            rules: string;
+            /** @description The predicate to preview. It must be stored in the graph or defined by `rules`. */
+            predicate: string;
+            /**
+             * @description Node property that identifies a node. Constants and comparisons in rules use it, and it is the value returned for each argument.
+             * @default id
+             */
+            key_property?: string;
+            limits?: components["schemas"]["GraphQueryLimits"];
+        };
+        GraphRulePredicate: {
+            name: string;
+            arity: number;
+            /** @enum {string} */
+            origin: "stored" | "derived";
+            /** @description Evaluation layer. A predicate is evaluated after every predicate in a lower stratum; stored predicates are 0. */
+            stratum: number;
+            /**
+             * @description `general` is mutual or nonlinear recursion, which cannot run as a query.
+             * @enum {string}
+             */
+            recursion: "none" | "linear" | "general";
+            /** @description True when the predicate, or one it depends on, is defined with `not`. Its facts then hold for the stored fact set, not for the world. */
+            uses_negation: boolean;
+        };
+        GraphRulePreview: {
+            predicate: string;
+            /** @enum {string} */
+            evaluation: "query_time" | "fixpoint_required";
+            /** @description Why the predicate cannot run as a query. Present when `evaluation` is `fixpoint_required`. */
+            reason?: string;
+            /** @description The statement the predicate was rewritten to. Present when `evaluation` is `query_time`. */
+            cypher?: string;
+            /** @description Number of alternative derivations joined in `cypher`. */
+            branches?: number;
+            /** @description Every predicate the program reads or defines, stored ones first, then derived ones in evaluation order. */
+            predicates: components["schemas"]["GraphRulePredicate"][];
+            /** @description The predicate's facts, one row per fact with one column per argument. Present when `evaluation` is `query_time`. */
+            result?: components["schemas"]["GraphQueryResult"];
         };
         GraphQueryRequest: {
             query: string;
@@ -23633,9 +23741,11 @@ export interface components {
          *     - tree_search: Execute tree search with beam search navigation
          *     - graph_search: Execute graph traversal search
          *     - aggregate: Execute aggregations against an index
+         *     - reason: Answer by executing one read-only Cypher query against a named graph
+         *       (experimental; requires reason_config and is never enabled by default)
          * @enum {string}
          */
-        ChatToolName: "add_filter" | "ask_clarification" | "web_search" | "fetch" | "semantic_search" | "full_text_search" | "tree_search" | "graph_search" | "aggregate";
+        ChatToolName: "add_filter" | "ask_clarification" | "web_search" | "fetch" | "semantic_search" | "full_text_search" | "tree_search" | "graph_search" | "aggregate" | "reason";
         /**
          * @description The web search provider to use.
          *
@@ -24073,6 +24183,29 @@ export interface components {
             timeout_seconds?: number;
         };
         /**
+         * @description Experimental. Configuration for the `reason` tool, which lets the model answer
+         *     a question by writing read-only Cypher queries against a named graph. The model
+         *     marks each query as exploration or as support for its answer. A supporting query
+         *     that binds rows is reported as `proven`; when none does, the run is reported as
+         *     `not_proven` and the agent continues with ordinary retrieval.
+         *
+         *     The tool is offered only when this configuration is present and `reason` is
+         *     listed in `enabled_tools`. The shape may change while it is experimental.
+         */
+        ReasonConfig: {
+            /** @description Name of the graph to query (see `/graphs/{graphName}`). The caller needs read permission on it. */
+            graph: string;
+            /**
+             * @description What the model is told to use when writing the query.
+             *     - search: search authorized tables first to find exact entity keys and
+             *       relationship names, then write the query.
+             *     - catalog: write the query from the graph definition alone.
+             * @default search
+             * @enum {string}
+             */
+            grounding?: "search" | "catalog";
+        };
+        /**
          * @description Configuration for retrieval agent tools.
          *
          *     If `enabled_tools` is empty/omitted, retrieval agents default to all retrieval tools
@@ -24111,6 +24244,11 @@ export interface components {
              *     for available options and security controls.
              */
             fetch_config?: components["schemas"]["FetchConfig"];
+            /**
+             * @description Experimental. Enables the `reason` tool against one named graph when
+             *     `reason` is also listed in `enabled_tools`.
+             */
+            reason_config?: components["schemas"]["ReasonConfig"];
             /**
              * @description Maximum number of tool call iterations per turn.
              *     Prevents infinite loops in tool execution.
@@ -41333,6 +41471,69 @@ export interface operations {
             };
             /** @description Graph write exceeds transaction capacity */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Query capacity or resource budget exhausted */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Required owner unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    previewGraphRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                graphName: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GraphRulePreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description The admitted program, and the previewed predicate's facts when it can run as a query */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GraphRulePreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Graph or underlying table access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            /** @description Catalog or policy generation changed */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

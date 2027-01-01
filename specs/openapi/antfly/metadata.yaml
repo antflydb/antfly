@@ -9923,6 +9923,60 @@ components:
             - `Title: {{{this.fields.title}}}`
           example: "{{encodeToon this.fields}}"
 
+    AgentProof:
+      type: object
+      description: |
+        Experimental. Outcome of the `reason` tool for this run. A proof records the
+        query the model ran in support of its answer and the rows the engine bound for
+        it. It does not verify that the stored facts are correct, nor that the answer
+        follows from the rows; `answer_in_bindings` reports only whether the answer
+        restates a returned value. The shape may change while experimental.
+      required:
+        - status
+        - graph
+      properties:
+        status:
+          type: string
+          enum: [proven, not_proven, incomplete]
+          description: |
+            - proven: a query the model ran in support of its answer bound at least one row; `query`, `columns` and `bindings` describe it. Exploration queries never count.
+            - not_proven: no supporting query bound a row. The answer, if any, came from exploration rows or ordinary retrieval.
+            - incomplete: no supporting query bound a row and a query stopped at an execution budget, so an empty result says nothing about absence.
+        graph:
+          type: string
+          description: Graph the queries ran against.
+        query:
+          type: string
+          description: The Cypher query whose result is reported. Absent when no query executed.
+        columns:
+          type: array
+          items:
+            type: string
+          description: Result column names of the reported query.
+        bindings:
+          type: array
+          items:
+            type: array
+            items: {}
+          description: Rows bound by the reported query, one array per row in column order. May be truncated.
+        truncated:
+          type: boolean
+          description: True when `bindings` omits rows to stay within the result limit.
+        attempts:
+          type: integer
+          minimum: 0
+          description: Number of queries the model submitted, including exploration and rejected ones.
+        answer_in_bindings:
+          type: boolean
+          description: |
+            Present on the final result when `status` is `proven` and an answer was generated.
+            True when the answer text contains at least one value from `bindings`, compared
+            case-insensitively on whole words and numbers. False when none of the returned
+            values appears in the answer: the model then derived its answer after the query
+            or took it from another source, and the rows do not state it. True is weak
+            evidence, since a short value can occur in an answer by chance; false is the
+            useful signal. Absent when `bindings` is truncated and no retained value matched.
+
     RetrievalAgentResult:
       type: object
       description: Result from the retrieval agent
@@ -9930,6 +9984,9 @@ components:
         - hits
         - status
       properties:
+        proof:
+          $ref: "#/components/schemas/AgentProof"
+          description: Experimental. Present when the `reason` tool was enabled for this run.
         context_management:
           type: array
           items:
@@ -12374,6 +12431,72 @@ components:
         intermediate_states: {type: integer, minimum: 0}
         path_depth: {type: integer, minimum: 0}
         recursion_depth: {type: integer, minimum: 0}
+    GraphRulePreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [rules, predicate]
+      properties:
+        rules:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          description: "Rule program text: property directives such as `:- transitive(reports_to).` and rules such as `owner(S, P) :- part_of(S, T), leads(P, T), not departed(P).`"
+        predicate:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: The predicate to preview. It must be stored in the graph or defined by `rules`.
+        key_property:
+          type: string
+          maxLength: 128
+          default: id
+          description: Node property that identifies a node. Constants and comparisons in rules use it, and it is the value returned for each argument.
+        limits:
+          $ref: '#/components/schemas/GraphQueryLimits'
+    GraphRulePredicate:
+      type: object
+      required: [name, arity, origin, stratum, recursion, uses_negation]
+      properties:
+        name: {type: string}
+        arity: {type: integer, minimum: 1}
+        origin:
+          type: string
+          enum: [stored, derived]
+        stratum:
+          type: integer
+          minimum: 0
+          description: Evaluation layer. A predicate is evaluated after every predicate in a lower stratum; stored predicates are 0.
+        recursion:
+          type: string
+          enum: [none, linear, general]
+          description: "`general` is mutual or nonlinear recursion, which cannot run as a query."
+        uses_negation:
+          type: boolean
+          description: True when the predicate, or one it depends on, is defined with `not`. Its facts then hold for the stored fact set, not for the world.
+    GraphRulePreview:
+      type: object
+      required: [predicate, evaluation, predicates]
+      properties:
+        predicate: {type: string}
+        evaluation:
+          type: string
+          enum: [query_time, fixpoint_required]
+        reason:
+          type: string
+          description: Why the predicate cannot run as a query. Present when `evaluation` is `fixpoint_required`.
+        cypher:
+          type: string
+          description: The statement the predicate was rewritten to. Present when `evaluation` is `query_time`.
+        branches:
+          type: integer
+          description: Number of alternative derivations joined in `cypher`.
+        predicates:
+          type: array
+          items: {$ref: '#/components/schemas/GraphRulePredicate'}
+          description: Every predicate the program reads or defines, stored ones first, then derived ones in evaluation order.
+        result:
+          $ref: '#/components/schemas/GraphQueryResult'
+          description: The predicate's facts, one row per fact with one column per argument. Present when `evaluation` is `query_time`.
     GraphQueryRequest:
       type: object
       additionalProperties: false
@@ -20696,6 +20819,41 @@ paths:
         "404": {$ref: '#/components/responses/NotFound'}
         "409": {description: "Catalog or policy generation changed, or a write conflicted"}
         "413": {description: Graph write exceeds transaction capacity}
+        "429": {description: Query capacity or resource budget exhausted}
+        "503": {description: Required owner unavailable}
+
+  /graphs/{graphName}/rules/preview:
+    parameters:
+      - name: graphName
+        in: path
+        required: true
+        schema: {type: string, maxLength: 128}
+    post:
+      summary: Preview rules over a named graph
+      description: |-
+        Checks a rule program against the graph and runs one of its predicates without storing anything. Rules are Datalog with stratified negation. A binary predicate names a relationship type and a unary one names a label; a constant names the node whose key property equals it. A name that is not a lowercase word is written in single quotes, as in `'LEADS'(P, T)`.
+
+        The program is rejected with `400` and a source span when it has a syntax error, uses an unknown predicate, is unsafe, or is not stratifiable. An admitted predicate that can be rewritten into one graph statement is executed under the caller's graph, table and row permissions and its facts are returned. A predicate that needs recursion beyond a `transitive` property is reported as `fixpoint_required` and is not executed.
+
+        Experimental. Requires graph admin permission, as rule authoring will.
+      tags: [query_operations]
+      operationId: previewGraphRules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GraphRulePreviewRequest'}
+      responses:
+        "200":
+          description: The admitted program, and the previewed predicate's facts when it can run as a query
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GraphRulePreview'}
+        "400": {$ref: '#/components/responses/BadRequest'}
+        "401": {description: Authentication required}
+        "403": {description: Graph or underlying table access denied}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "409": {description: Catalog or policy generation changed}
         "429": {description: Query capacity or resource budget exhausted}
         "503": {description: Required owner unavailable}
 

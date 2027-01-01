@@ -73,6 +73,291 @@ pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServe
     return executeBound(a, server, identity, context, name, body, diagnostic, write_outcome, null);
 }
 
+/// A statement defect or budget stop the agent `reason` tool may show its
+/// model. Authorization, catalog and availability failures are not listed:
+/// they end the request instead of becoming repair feedback.
+pub const AgentRejection = struct { code: []const u8, message: []const u8, budget: bool };
+
+pub fn agentRejection(err: anyerror, diagnostic: cypher.compiler.Diagnostic) ?AgentRejection {
+    const budget = switch (err) {
+        error.CypherResponseTooLarge, error.CypherMemoryBudgetExceeded, error.CypherAnchorBudgetExceeded, error.CypherEdgeBudgetExceeded, error.CypherStateBudgetExceeded, error.DeadlineExceeded => true,
+        error.OutOfMemory, error.Canceled => return null,
+        else => if (httpStatus(err) != 400) return null else false,
+    };
+    return .{ .code = @errorName(err), .message = if (diagnostic.message.len != 0) diagnostic.message else errorMessage(err, .not_started), .budget = budget };
+}
+
+pub const AgentStatement = union(enum) {
+    /// Encoded GraphQueryResult, owned by the caller's allocator.
+    result: []u8,
+    /// The statement has write clauses or is an EXPLAIN/PROFILE.
+    not_read_only,
+};
+
+/// One read-only statement for the agent `reason` tool. The model supplies
+/// the query text only: no parameters, limits or write request ID. Graph,
+/// table and row authorization are those of an ordinary graph query.
+pub fn executeReadOnlyForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, statement: []const u8, diagnostic: *cypher.compiler.Diagnostic) !AgentStatement {
+    if (!validGraphName(name)) return error.CatalogNotFound;
+    const body = try std.json.Stringify.valueAlloc(a, .{ .query = statement }, .{});
+    defer a.free(body);
+    {
+        var compiled = try cypher.compiler.compile(a, statement, .{}, diagnostic);
+        defer compiled.deinit();
+        if (cypher.runtime.queryHasWrites(compiled.query) or compiled.query.explain or compiled.query.profile) return .not_read_only;
+    }
+    var outcome: WriteOutcome = .not_started;
+    return .{ .result = (try executeBound(a, server, identity, context, name, body, diagnostic, &outcome, null)).body };
+}
+
+/// Labels and relationships of a named graph as JSON, for the agent `reason`
+/// tool's prompt. This is catalog metadata under graph read permission; it
+/// contains no row data. A label also lists the properties its table
+/// declares when the caller may read that table, so the model does not have
+/// to spend a query discovering them.
+pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8) ![]u8 {
+    try context.ensureActive();
+    if (!validGraphName(name)) return error.CatalogNotFound;
+    if (identity.*) |principal| {
+        if (!server_mod.permissionsAllow(principal.permissions, .graph, name, .read)) return error.Forbidden;
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const selection = try GraphSelection.read(scratch, server, context, name);
+    const graph = try domain.graphForExecution(scratch, selection.record);
+    const schemas = try scratch.alloc(?[]const u8, graph.labels.len);
+    @memset(schemas, null);
+    // Properties are a convenience. A catalog that cannot supply definitions
+    // leaves them out; the statement itself still runs under the full checks.
+    const snapshot: ?domain.ResolvedMany = selection.resolve(scratch, server, context, true) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => null,
+    };
+    if (snapshot) |resolved| for (schemas, selection.positions) |*schema, position| {
+        const table = resolved.tables[position] orelse continue;
+        table.requireRequestAccess(context.native_service, context.sql_relation_owner) catch continue;
+        const definition = table.query_definition orelse continue;
+        if (identity.*) |principal| {
+            if (!server_mod.permissionsAllow(principal.permissions, .table, try selection.targets[position].resourceNameAlloc(scratch), .read)) continue;
+        }
+        schema.* = definition.schema_json;
+    };
+    return describeGraphAlloc(a, scratch, graph, schemas);
+}
+
+/// Checks a rule program against a named graph and, when the chosen
+/// predicate can be rewritten into one statement, runs it. Nothing is stored.
+/// A rejected program returns `error.InvalidRule` with the span and message
+/// in `diagnostic`; the span indexes the request's `rules` text.
+pub fn previewRules(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, diagnostic: *cypher.compiler.Diagnostic, write_outcome: *WriteOutcome) !Delivery {
+    try context.ensureActive();
+    if (!validGraphName(name)) return error.CatalogNotFound;
+    if (identity.*) |principal| {
+        if (!server_mod.permissionsAllow(principal.permissions, .graph, name, .read)) return error.Forbidden;
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const Request = struct { rules: []const u8, predicate: []const u8, key_property: []const u8 = "id", limits: ?std.json.Value = null };
+    const request = std.json.parseFromSliceLeaky(Request, scratch, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            diagnostic.* = .{ .message = "A rule preview needs `rules` and `predicate`, with optional `key_property` and `limits`." };
+            return error.InvalidRulePreviewRequest;
+        },
+    };
+
+    const selection = try GraphSelection.read(scratch, server, context, name);
+    const graph = try domain.graphForExecution(scratch, selection.record);
+    var base: std.ArrayList(cypher.rules.BasePredicate) = .empty;
+    for (graph.labels) |label| try base.append(scratch, .{ .name = label.name, .arity = 1 });
+    for (graph.relationships) |relationship| try base.append(scratch, .{ .name = relationship.name, .arity = 2 });
+
+    var rule_diagnostic: cypher.rules.Diagnostic = .{};
+    const preview = previewPlan(scratch, request.rules, request.predicate, request.key_property, base.items, &rule_diagnostic) catch |err| switch (err) {
+        error.InvalidRule => {
+            diagnostic.* = .{ .span = .{ .start = rule_diagnostic.span.start, .end = rule_diagnostic.span.end }, .message = rule_diagnostic.message };
+            return err;
+        },
+        else => return err,
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, preview.header);
+    if (preview.cypher) |statement| {
+        const query = try std.json.Stringify.valueAlloc(scratch, .{ .query = statement, .limits = request.limits }, .{ .emit_null_optional_fields = false });
+        const delivery = try executeBound(scratch, server, identity, context, name, query, diagnostic, write_outcome, null);
+        try out.appendSlice(a, ",\"result\":");
+        try out.appendSlice(a, delivery.body);
+    }
+    try out.append(a, '}');
+    return .{ .body = try out.toOwnedSlice(a) };
+}
+
+const RulePreview = struct {
+    /// The response object without its closing brace and without `result`.
+    header: []const u8,
+    /// Null when the predicate cannot run as one statement.
+    cypher: ?[]const u8,
+};
+
+fn previewPlan(scratch: std.mem.Allocator, rules: []const u8, predicate: []const u8, key_property: []const u8, base: []const cypher.rules.BasePredicate, diagnostic: *cypher.rules.Diagnostic) !RulePreview {
+    const program = try cypher.rules.parse(scratch, rules, .{}, diagnostic);
+    const analysis = try cypher.rules.analyze(scratch, program, base, diagnostic);
+    if (analysis.find(predicate) == null) {
+        diagnostic.* = .{ .message = "the predicate to preview is not defined by these rules or stored in the graph" };
+        return error.InvalidRule;
+    }
+    const Described = struct { name: []const u8, arity: usize, origin: cypher.rules.analysis.Origin, stratum: u32, recursion: cypher.rules.analysis.Recursion, uses_negation: bool };
+    const described = try scratch.alloc(Described, analysis.predicates.len);
+    for (analysis.predicates, described) |entry, *out| out.* = .{ .name = entry.name, .arity = entry.arity, .origin = entry.origin, .stratum = entry.stratum, .recursion = entry.recursion, .uses_negation = entry.uses_negation };
+
+    var reason: ?[]const u8 = null;
+    const plan: ?cypher.rules.Plan = cypher.rules.lower(scratch, program, analysis, predicate, .{ .key_property = key_property }, diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.NotLowerable => not_lowered: {
+            reason = diagnostic.message;
+            break :not_lowered null;
+        },
+    };
+    const encoded = try std.json.Stringify.valueAlloc(scratch, .{
+        .predicate = predicate,
+        .evaluation = if (plan != null) "query_time" else "fixpoint_required",
+        .reason = reason,
+        .cypher = if (plan) |lowered| lowered.cypher else null,
+        .branches = if (plan) |lowered| lowered.branches else null,
+        .predicates = described,
+    }, .{ .emit_null_optional_fields = false });
+    return .{ .header = encoded[0 .. encoded.len - 1], .cypher = if (plan) |lowered| lowered.cypher else null };
+}
+
+test "rule preview describes the program and the statement it lowers to" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const base = [_]cypher.rules.BasePredicate{ .{ .name = "LEADS" }, .{ .name = "PART_OF" }, .{ .name = "Departed", .arity = 1 } };
+    var diagnostic: cypher.rules.Diagnostic = .{};
+
+    const lowered = try previewPlan(arena.allocator(), "owner(S, P) :- 'PART_OF'(S, T), 'LEADS'(P, T), not 'Departed'(P).", "owner", "id", &base, &diagnostic);
+    try std.testing.expect(std.mem.indexOf(u8, lowered.cypher.?, "NOT EXISTS { MATCH (v1:Departed)") != null);
+    try std.testing.expect(std.mem.startsWith(u8, lowered.header, "{\"predicate\":\"owner\",\"evaluation\":\"query_time\",\"cypher\":\"MATCH "));
+    try std.testing.expect(std.mem.indexOf(u8, lowered.header, "{\"name\":\"owner\",\"arity\":2,\"origin\":\"derived\",\"stratum\":1,\"recursion\":\"none\",\"uses_negation\":true}") != null);
+    // The statement the preview would run is one the graph language accepts.
+    var cypher_diagnostic: cypher.compiler.Diagnostic = .{};
+    var compiled = try cypher.compiler.compile(std.testing.allocator, lowered.cypher.?, .{}, &cypher_diagnostic);
+    compiled.deinit();
+
+    const recursive = try previewPlan(arena.allocator(), "chain(X, Y) :- 'LEADS'(X, Y).\nchain(X, Z) :- 'LEADS'(X, Y), chain(Y, Z).", "chain", "id", &base, &diagnostic);
+    try std.testing.expect(recursive.cypher == null);
+    try std.testing.expect(std.mem.indexOf(u8, recursive.header, "\"evaluation\":\"fixpoint_required\",\"reason\":\"recursive rules need") != null);
+
+    try std.testing.expectError(error.InvalidRule, previewPlan(arena.allocator(), "owner(S, P) :- heads(P, S).", "owner", "id", &base, &diagnostic));
+    try std.testing.expectEqualStrings("unknown predicate", diagnostic.message);
+    try std.testing.expectError(error.InvalidRule, previewPlan(arena.allocator(), "owner(S, P) :- 'LEADS'(P, S).", "absent", "id", &base, &diagnostic));
+}
+
+/// Properties listed per label. A wide table is cut off instead of crowding
+/// the prompt; the model can still read any property by name.
+const max_described_properties = 64;
+const DescribedProperty = struct { name: []const u8, type: ?[]const u8 = null };
+
+/// Declared top-level properties of a table schema, in declaration order.
+/// A schema that declares none, or that cannot be read, yields an empty list.
+fn describedProperties(scratch: std.mem.Allocator, schema_json: []const u8) ![]const DescribedProperty {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, schema_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+    if (parsed != .object) return &.{};
+    const documents = parsed.object.get("document_schemas") orelse return &.{};
+    if (documents != .object) return &.{};
+    var out: std.ArrayList(DescribedProperty) = .empty;
+    var types = documents.object.iterator();
+    while (types.next()) |entry| {
+        if (entry.value_ptr.* != .object) continue;
+        const schema = entry.value_ptr.object.get("schema") orelse continue;
+        if (schema != .object) continue;
+        const properties = schema.object.get("properties") orelse continue;
+        if (properties != .object) continue;
+        var fields = properties.object.iterator();
+        next: while (fields.next()) |field| {
+            if (out.items.len == max_described_properties) return out.items;
+            for (out.items) |seen| if (std.mem.eql(u8, seen.name, field.key_ptr.*)) continue :next;
+            const kind: ?[]const u8 = if (field.value_ptr.* == .object) kind: {
+                const declared = field.value_ptr.object.get("type") orelse break :kind null;
+                break :kind if (declared == .string) declared.string else null;
+            } else null;
+            try out.append(scratch, .{ .name = field.key_ptr.*, .type = kind });
+        }
+    }
+    return out.items;
+}
+
+fn describeGraphAlloc(a: std.mem.Allocator, scratch: std.mem.Allocator, graph: cypher.catalog.Graph, schemas: []const ?[]const u8) ![]u8 {
+    const Label = struct { label: []const u8, table: []const u8, properties: ?[]const DescribedProperty = null };
+    const Relationship = struct { type: []const u8, from: []const u8, to: []const u8 };
+    const labels = try scratch.alloc(Label, graph.labels.len);
+    for (graph.labels, labels, schemas) |label, *out, schema| {
+        out.* = .{ .label = label.name, .table = if (label.logical_table.len != 0) label.logical_table else label.table };
+        const properties = try describedProperties(scratch, schema orelse continue);
+        if (properties.len != 0) out.properties = properties;
+    }
+    const relationships = try scratch.alloc(Relationship, graph.relationships.len);
+    for (graph.relationships, relationships) |relationship, *out| out.* = .{ .type = relationship.name, .from = relationship.source_label, .to = relationship.target_label };
+    return std.json.Stringify.valueAlloc(a, .{ .labels = labels, .relationships = relationships }, .{ .emit_null_optional_fields = false });
+}
+
+test "agent graph description lists labels, declared properties and relationships" {
+    const graph = cypher.catalog.Graph{
+        .name = "org",
+        .incarnation = 1,
+        .revision = 1,
+        .labels = &.{ .{ .name = "Person", .table = "physical_people", .logical_table = "people" }, .{ .name = "Team", .table = "teams" } },
+        .relationships = &.{.{ .name = "LEADS", .index = "edges", .source_label = "Person", .target_label = "Team", .stored_type = "leads" }},
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // The first table declares columns; the second is schemaless, so its
+    // label carries no property list instead of an empty one.
+    const encoded = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{
+        "{\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"keyword\",\"nullable\":true},\"joined\":{\"type\":[\"integer\",\"null\"]}}}}}}",
+        "{\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"additionalProperties\":true}}}}",
+    });
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqualStrings(
+        \\{"labels":[{"label":"Person","table":"people","properties":[{"name":"name","type":"keyword"},{"name":"joined"}]},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
+    , encoded);
+    // Without definitions, or with an unreadable one, the description still
+    // names every label.
+    const bare = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{ null, "not json" });
+    defer std.testing.allocator.free(bare);
+    try std.testing.expectEqualStrings(
+        \\{"labels":[{"label":"Person","table":"people"},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
+    , bare);
+    var wide: std.ArrayList(u8) = .empty;
+    try wide.appendSlice(arena.allocator(), "{\"document_schemas\":{\"row\":{\"schema\":{\"properties\":{");
+    for (0..max_described_properties + 3) |index| try wide.print(arena.allocator(), "{s}\"c{d}\":{{}}", .{ if (index == 0) "" else ",", index });
+    try wide.appendSlice(arena.allocator(), "}}}}}");
+    try std.testing.expectEqual(@as(usize, max_described_properties), (try describedProperties(arena.allocator(), wide.items)).len);
+}
+
+test "agent rejections cover statement defects and budgets, not authorization" {
+    var diagnostic: cypher.compiler.Diagnostic = .{};
+    try std.testing.expect(agentRejection(error.Forbidden, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.CatalogNotFound, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.UnknownGroup, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.OutOfMemory, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.Canceled, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.CypherStateBudgetExceeded, diagnostic).?.budget);
+    try std.testing.expect(agentRejection(error.DeadlineExceeded, diagnostic).?.budget);
+    const defect = agentRejection(error.UnsupportedCypherFeature, diagnostic).?;
+    try std.testing.expect(!defect.budget);
+    try std.testing.expectEqualStrings("UnsupportedCypherFeature", defect.code);
+    diagnostic.message = "unknown label";
+    try std.testing.expectEqualStrings("unknown label", agentRejection(error.UnsupportedCypherFeature, diagnostic).?.message);
+}
+
 pub const ContextSource = struct { source_id: u64, source_name: []const u8 };
 pub const ContextFootprint = struct {
     graph_id: u64,
@@ -1329,4 +1614,13 @@ test "graph readiness failures remain retryable after topology refresh is exhaus
     try std.testing.expectEqual(@as(u16, 503), httpStatus(error.CatalogRoutingSnapshotTimeout));
     try std.testing.expectEqual(@as(u16, 503), httpStatus(error.TopologyChanged));
     try std.testing.expectEqual(@as(u16, 503), httpStatus(error.DocIdentityNamespaceMismatch));
+}
+
+test "every function the reason prompt offers exists in the Cypher catalogue" {
+    for (@import("agent_reason.zig").functions) |name| {
+        if (cypher.functions.lookup(name) == null) {
+            std.debug.print("reason prompt names unknown function {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
 }

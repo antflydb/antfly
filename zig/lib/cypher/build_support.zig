@@ -17,6 +17,7 @@ const std = @import("std");
 pub fn createModule(b: *std.Build, root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
     const module = b.createModule(.{ .root_source_file = root.path(b, "root.zig"), .target = target, .optimize = optimize });
     module.addImport("cypher_regex_capture", b.createModule(.{ .root_source_file = root.path(b, "../regex/src/captures.zig"), .target = target, .optimize = optimize }));
+    module.addImport("datalog", b.createModule(.{ .root_source_file = root.path(b, "../datalog/src/root.zig"), .target = target, .optimize = optimize }));
     return module;
 }
 pub fn addSteps(b: *std.Build, options: struct { root: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, codegen: *std.Build.Step.Compile, compare_tool: *std.Build.Step.Compile, filters: []const []const u8 = &.{}, test_runner: ?std.Build.Step.Compile.TestRunner = null }) *std.Build.Module {
