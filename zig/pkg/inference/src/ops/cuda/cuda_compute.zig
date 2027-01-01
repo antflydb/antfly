@@ -2795,6 +2795,21 @@ pub const CudaCompute = struct {
         return self;
     }
 
+    /// Whether `preNormCausalAttention` takes packed prompts
+    /// (`PreNormCausalAttentionRequest.starts`) of this head geometry on
+    /// `cb`: a BF16-projection prefill session with the causal tiles. A
+    /// caller packs only then; the packed forward has no separate route.
+    pub fn packedCausalAttentionEnabled(cb: *const ops.ComputeBackend, heads: usize, kv_heads: usize, head_dim: usize) bool {
+        if (comptime !cuda_enabled) return false;
+        if (!acceptsPhysicalImplementation(cb.vtable)) return false;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (!self.q8_bf16_projections or self.strict_f32_weights or self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8) return false;
+        if (self.kernels.gqa_prefill_profile != .automatic or !self.kernels.paged_causal_tiles_enabled or !paged_causal_tiles_mod.supportsDevice(&self.ctx.info)) return false;
+        if ((head_dim != 128 and head_dim != 256) or kv_heads == 0 or heads % kv_heads != 0) return false;
+        const group = heads / kv_heads;
+        return group <= 16 and std.math.isPowerOfTwo(group);
+    }
+
     pub fn lightOnFfnBlockEnabled(cb: *const ops.ComputeBackend) bool {
         const self = denseDecoderCompute(cb) orelse return false;
         return self.lighton.ffn_block_enabled;
@@ -10301,6 +10316,316 @@ test "CUDA BF16-projection gated FFN rounds its SiLU product to BF16 once, and i
     compute.q8_bf16_projections = false;
 }
 
+test "CUDA warp-row BF16 norm equals the F32 norm narrowed, and row-chunked head passes equal one pass" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (compute.kernels.rms_norm_f32_warp_rows == null) return error.SkipZigTest;
+    const rows = 77;
+    for ([_]usize{ 128, 1024 }) |width| {
+        const x = try a.alloc(f32, rows * width);
+        defer a.free(x);
+        for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7919) % 1999)) - 999)) / 311.0;
+        const w = try a.alloc(f32, width);
+        defer a.free(w);
+        for (w, 0..) |*v, i| v.* = 0.5 + @as(f32, @floatFromInt(i % 97)) / 61.0;
+        var input = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, rows * width * 4);
+        defer input.free(&compute.ctx);
+        var weight = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, width * 4);
+        defer weight.free(&compute.ctx);
+        var normed = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, rows * width * 4);
+        defer normed.free(&compute.ctx);
+        var separate = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, rows * width * 2);
+        defer separate.free(&compute.ctx);
+        var fused = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, rows * width * 2);
+        defer fused.free(&compute.ctx);
+        try input.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(x));
+        try weight.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(w));
+        try compute.kernels.launchRmsNormF32(&compute.ctx, normed, input, weight, rows, width, 1e-6);
+        try compute.kernels.launchF32ToBf16(&compute.ctx, separate, normed, rows * width);
+        try compute.kernels.compact_rows.normWarpRowsBf16(&compute.ctx, fused, input, weight, rows, width, 1e-6);
+        try compute.ctx.synchronize();
+        const want = try a.alloc(u16, rows * width);
+        defer a.free(want);
+        const got = try a.alloc(u16, rows * width);
+        defer a.free(got);
+        try separate.copyToHost(&compute.ctx, std.mem.sliceAsBytes(want));
+        try fused.copyToHost(&compute.ctx, std.mem.sliceAsBytes(got));
+        try std.testing.expectEqualSlices(u16, want, got);
+    }
+    // The head pass over rows [0, 64) and [64, 100) equals one pass.
+    const heads = 4;
+    const kv_heads = 2;
+    const dim = 128;
+    const total = 100;
+    const q_count = total * heads * dim;
+    const kv_count = total * kv_heads * dim;
+    const host = try a.alloc(f32, q_count + 2 * kv_count + 2 * dim);
+    defer a.free(host);
+    for (host, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 104729) % 4099)) - 2049)) / 977.0;
+    var source = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, host.len * 4);
+    defer source.free(&compute.ctx);
+    try source.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(host));
+    var whole_q = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, q_count * 4);
+    defer whole_q.free(&compute.ctx);
+    var split_q = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, q_count * 4);
+    defer split_q.free(&compute.ctx);
+    var whole_kv = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 2 * kv_count * 2);
+    defer whole_kv.free(&compute.ctx);
+    var split_kv = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 2 * kv_count * 2);
+    defer split_kv.free(&compute.ctx);
+    const k_src = buffer_mod.DeviceBuffer{ .ptr = source.ptr + q_count * 4, .len = kv_count * 4 };
+    const v_src = buffer_mod.DeviceBuffer{ .ptr = source.ptr + (q_count + kv_count) * 4, .len = kv_count * 4 };
+    const q_w = buffer_mod.DeviceBuffer{ .ptr = source.ptr + (q_count + 2 * kv_count) * 4, .len = dim * 4 };
+    const k_w = buffer_mod.DeviceBuffer{ .ptr = q_w.ptr + dim * 4, .len = dim * 4 };
+    try copyFromDeviceTracked(&compute, whole_q, source, q_count * 4);
+    try copyFromDeviceTracked(&compute, split_q, source, q_count * 4);
+    const params: @import("compact_rows.zig").CausalQkvParams = .{ .rows = total, .heads = heads, .kv_heads = kv_heads, .dim = dim, .sequence = 30, .eps = 1e-6, .theta = 1_000_000 };
+    try compute.kernels.compact_rows.causalQkv(&compute.ctx, whole_q, k_src, v_src, q_w, k_w, null, .{ .ptr = whole_kv.ptr, .len = kv_count * 2 }, .{ .ptr = whole_kv.ptr + kv_count * 2, .len = kv_count * 2 }, null, params);
+    for ([_][2]usize{ .{ 0, 64 }, .{ 64, 36 } }) |chunk| {
+        var p = params;
+        p.rows = @intCast(chunk[1]);
+        p.first_row = @intCast(chunk[0]);
+        p.position_rows = total;
+        try compute.kernels.compact_rows.causalQkv(
+            &compute.ctx,
+            .{ .ptr = split_q.ptr + chunk[0] * heads * dim * 4, .len = chunk[1] * heads * dim * 4 },
+            .{ .ptr = k_src.ptr + chunk[0] * kv_heads * dim * 4, .len = chunk[1] * kv_heads * dim * 4 },
+            .{ .ptr = v_src.ptr + chunk[0] * kv_heads * dim * 4, .len = chunk[1] * kv_heads * dim * 4 },
+            q_w,
+            k_w,
+            null,
+            .{ .ptr = split_kv.ptr + chunk[0] * kv_heads * dim * 2, .len = chunk[1] * kv_heads * dim * 2 },
+            .{ .ptr = split_kv.ptr + kv_count * 2 + chunk[0] * kv_heads * dim * 2, .len = chunk[1] * kv_heads * dim * 2 },
+            null,
+            p,
+        );
+    }
+    try compute.ctx.synchronize();
+    const bytes = q_count * 4 + 2 * kv_count * 2;
+    const want = try a.alloc(u8, bytes);
+    defer a.free(want);
+    const got = try a.alloc(u8, bytes);
+    defer a.free(got);
+    try whole_q.copyToHost(&compute.ctx, want[0 .. q_count * 4]);
+    try whole_kv.copyToHost(&compute.ctx, want[q_count * 4 ..]);
+    try split_q.copyToHost(&compute.ctx, got[0 .. q_count * 4]);
+    try split_kv.copyToHost(&compute.ctx, got[q_count * 4 ..]);
+    try std.testing.expectEqualSlices(u8, want, got);
+}
+
+test "CUDA BF16-projection pre-norm causal attention sublayer matches an F64 reference" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!cudaTensorCoreQuantAvailable(&compute) or compute.cublaslt == null or !paged_causal_tiles_mod.supportsDevice(&compute.ctx.info)) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const hidden = 256;
+    const heads = 4;
+    const kv_heads = 2;
+    const dim = 128;
+    const batch = 2;
+    const seq = 24;
+    const rows = batch * seq;
+    const theta: f32 = 1_000_000;
+    const eps: f32 = 1e-6;
+    const names = [_][]const u8{ "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight", "model.layers.0.self_attn.v_proj.weight", "model.layers.0.self_attn.o_proj.weight" };
+    const shapes = [_][2]usize{ .{ heads * dim, hidden }, .{ kv_heads * dim, hidden }, .{ kv_heads * dim, hidden }, .{ hidden, heads * dim } };
+    var dequantized: [4][]f32 = undefined;
+    compute.q8_packed_projections = true;
+    compute.q8_bf16_projections = true;
+    defer compute.q8_bf16_projections = false;
+    for (names, shapes, 0..) |name, shape, which| {
+        const count = shape[0] * shape[1];
+        const raw = try a.alloc(u8, count / 32 * 34);
+        defer a.free(raw);
+        for (0..count / 32) |block| {
+            const scale: f16 = @floatCast(0.002 + 0.0004 * @as(f32, @floatFromInt((block + which) % 7)));
+            std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+            for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 37 + i * 11 + which * 5) % 255)) - 127)));
+        }
+        dequantized[which] = try a.alloc(f32, count);
+        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, raw, dequantized[which]);
+        const loaded = weight_source_mod.LoadedWeight{
+            .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+            .quantized = true,
+            .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = raw, .shape = &.{ @intCast(shape[0]), @intCast(shape[1]) }, .allocator = a },
+        };
+        try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
+    }
+    defer for (dequantized) |values| a.free(values);
+    compute.q8_packed_projections = false;
+    var weights: [4]CT = undefined;
+    for (names, &weights) |name, *w| w.* = try cb.getWeight(name);
+    defer for (weights) |w| cb.free(w);
+    var x: [rows * hidden]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 53) % 101)) - 50)) / 40.0;
+    var norm_values: [hidden]f32 = undefined;
+    for (&norm_values, 0..) |*v, i| v.* = 0.8 + 0.003 * @as(f32, @floatFromInt(i % 40));
+    var head_norms: [2][dim]f32 = undefined;
+    for (&head_norms, 0..) |*values, which| for (values, 0..) |*v, i| {
+        v.* = 0.9 + 0.01 * @as(f32, @floatFromInt((i + which * 3) % 17));
+    };
+    const input = try cb.fromFloat32Shape(&x, &.{ rows, hidden });
+    defer cb.free(input);
+    const norm = try cb.fromFloat32Shape(&norm_values, &.{hidden});
+    defer cb.free(norm);
+    const q_norm = try cb.fromFloat32Shape(&head_norms[0], &.{dim});
+    defer cb.free(q_norm);
+    const k_norm = try cb.fromFloat32Shape(&head_norms[1], &.{dim});
+    defer cb.free(k_norm);
+    const result = (try cb.preNormCausalAttention(&.{
+        .input = input,
+        .norm_weight = norm,
+        .q_weight = weights[0],
+        .k_weight = weights[1],
+        .v_weight = weights[2],
+        .o_weight = weights[3],
+        .q_norm_weight = q_norm,
+        .k_norm_weight = k_norm,
+        .eps = eps,
+        .rows = rows,
+        .batch = batch,
+        .seq_len = seq,
+        .hidden_size = hidden,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = dim,
+        .rope_theta = theta,
+    })) orelse return error.SkipZigTest;
+    defer cb.free(result);
+    const got = try cb.toFloat32(result, a);
+    defer a.free(got);
+    const round = struct {
+        fn bf16(value: f64) f64 {
+            return @as(f32, @bitCast(@as(u32, f32ToBf16BitsRoundNearestEven(@floatCast(value))) << 16));
+        }
+        fn half(value: f64) f64 {
+            return @as(f16, @floatCast(value));
+        }
+    };
+    // F64 reference over the BF16 weight copies: the norm narrowed to BF16,
+    // the head norms and split-half rotation, F16 keys and values, causal
+    // softmax per prompt, the attention rows narrowed to BF16, the input added.
+    const q_all = try a.alloc(f64, rows * heads * dim);
+    defer a.free(q_all);
+    const k_all = try a.alloc(f64, rows * kv_heads * dim);
+    defer a.free(k_all);
+    const v_all = try a.alloc(f64, rows * kv_heads * dim);
+    defer a.free(v_all);
+    for (0..rows) |r| {
+        var sq: f64 = 0;
+        for (0..hidden) |c| sq += @as(f64, x[r * hidden + c]) * x[r * hidden + c];
+        const inv = 1.0 / @sqrt(sq / hidden + eps);
+        var normed: [hidden]f64 = undefined;
+        for (&normed, 0..) |*n, c| n.* = round.bf16(x[r * hidden + c] * inv * norm_values[c]);
+        const position: f64 = @floatFromInt(r % seq);
+        for (0..heads + 2 * kv_heads) |slot| {
+            const which: usize = if (slot < heads) 0 else if (slot < heads + kv_heads) 1 else 2;
+            const head = if (which == 0) slot else if (which == 1) slot - heads else slot - heads - kv_heads;
+            var values: [dim]f64 = undefined;
+            for (&values, 0..) |*out, d| {
+                var sum: f64 = 0;
+                for (0..hidden) |c| sum += normed[c] * round.bf16(dequantized[which][(head * dim + d) * hidden + c]);
+                out.* = sum;
+            }
+            if (which == 2) {
+                for (values, 0..) |value, d| v_all[(r * kv_heads + head) * dim + d] = round.half(value);
+                continue;
+            }
+            var hs: f64 = 0;
+            for (values) |value| hs += value * value;
+            const hinv = 1.0 / @sqrt(hs / dim + eps);
+            for (0..dim / 2) |j| {
+                const w = head_norms[which];
+                const x0 = values[j] * hinv * w[j];
+                const x1 = values[dim / 2 + j] * hinv * w[dim / 2 + j];
+                const angle = position / std.math.pow(f64, theta, @as(f64, @floatFromInt(2 * j)) / dim);
+                const first = x0 * @cos(angle) - x1 * @sin(angle);
+                const second = x0 * @sin(angle) + x1 * @cos(angle);
+                if (which == 0) {
+                    q_all[(r * heads + head) * dim + j] = first;
+                    q_all[(r * heads + head) * dim + dim / 2 + j] = second;
+                } else {
+                    k_all[(r * kv_heads + head) * dim + j] = round.half(first);
+                    k_all[(r * kv_heads + head) * dim + dim / 2 + j] = round.half(second);
+                }
+            }
+        }
+    }
+    const scale = 1.0 / @sqrt(@as(f64, dim));
+    for (0..rows) |r| {
+        const start = r - r % seq;
+        var attended: [heads * dim]f64 = undefined;
+        for (0..heads) |h| {
+            const kvh = h / (heads / kv_heads);
+            var scores: [seq]f64 = undefined;
+            var top: f64 = -std.math.inf(f64);
+            for (start..r + 1, 0..) |key, at| {
+                var dot: f64 = 0;
+                for (0..dim) |d| dot += round.half(q_all[(r * heads + h) * dim + d]) * k_all[(key * kv_heads + kvh) * dim + d];
+                scores[at] = dot * scale;
+                top = @max(top, scores[at]);
+            }
+            var total: f64 = 0;
+            for (scores[0 .. r + 1 - start]) |*score| {
+                score.* = @exp(score.* - top);
+                total += score.*;
+            }
+            for (0..dim) |d| {
+                var sum: f64 = 0;
+                for (start..r + 1, 0..) |key, at| sum += scores[at] * v_all[(key * kv_heads + kvh) * dim + d];
+                attended[h * dim + d] = round.bf16(sum / total);
+            }
+        }
+        for (0..hidden) |c| {
+            var want: f64 = x[r * hidden + c];
+            for (0..heads * dim) |k| want += attended[k] * round.bf16(dequantized[3][c * heads * dim + k]);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), got[r * hidden + c], 0.02 * (1 + @abs(@as(f32, @floatCast(want)))));
+        }
+    }
+    // Packed prompts: the first prompt whole and the first 17 rows of the
+    // second, back to back, give the padded forward's rows.
+    const kept = 17;
+    const packed_rows = seq + kept;
+    const starts_host = [_]i32{ 0, seq, packed_rows };
+    var positions_host: [packed_rows]i32 = undefined;
+    for (&positions_host, 0..) |*p, r| p.* = @intCast(if (r < seq) r else r - seq);
+    const packed_input = try cb.fromFloat32Shape(x[0 .. packed_rows * hidden], &.{ packed_rows, hidden });
+    defer cb.free(packed_input);
+    const starts = (try cb.fromInt32Shape(&starts_host, &.{3})).?;
+    defer cb.free(starts);
+    const row_positions = (try cb.fromInt32Shape(&positions_host, &.{packed_rows})).?;
+    defer cb.free(row_positions);
+    const packed_result = (try cb.preNormCausalAttention(&.{
+        .input = packed_input,
+        .norm_weight = norm,
+        .q_weight = weights[0],
+        .k_weight = weights[1],
+        .v_weight = weights[2],
+        .o_weight = weights[3],
+        .q_norm_weight = q_norm,
+        .k_norm_weight = k_norm,
+        .eps = eps,
+        .rows = packed_rows,
+        .batch = 2,
+        .seq_len = seq,
+        .hidden_size = hidden,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = dim,
+        .rope_theta = theta,
+        .starts = starts,
+        .row_positions = row_positions,
+    })).?;
+    defer cb.free(packed_result);
+    const packed_values = try cb.toFloat32(packed_result, a);
+    defer a.free(packed_values);
+    for (packed_values, got[0 .. packed_rows * hidden]) |p, padded| try std.testing.expectApproxEqAbs(padded, p, 1e-4 * (1 + @abs(padded)));
+}
+
 test "CUDA packed-only Q8_0 projections take tensor cores at one row and the int8 tiles bit for bit at several" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -12809,6 +13134,34 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
 /// FFN sublayer) the RMS norm's rows are narrowed once into the BF16
 /// activation and the down GEMM adds the input in its epilogue: no separate
 /// residual pass.
+/// Whether `compact_rows.normWarpRowsBf16` replaces the F32 RMS norm and
+/// its BF16 conversion bit for bit: the rows `launchRmsNormF32` gives a warp
+/// each (at most 1,024 values, several rows), four-wide.
+fn normWarpRowsBf16Eligible(width: usize) bool {
+    return width <= 1024 and width % 4 == 0;
+}
+
+const gated_ffn_max_chunks = 64;
+
+/// Rows per chunk for a several-thousand-row BF16-projection sublayer: a
+/// chunk's F32 intermediates (`bytes_per_row` each) stay in L2 between the
+/// GEMMs that write them and the pass that reads them, beside the weights
+/// the chunks re-read (`weight_bytes`). A quarter of L2 a chunk, when the
+/// weights and a chunk fit in three quarters of it; every chunk takes the
+/// same row count (the last one's extra rows are scratch), so the GEMMs of
+/// a layer run one schedule. Fewer than 4,096 rows, or weights that do not
+/// fit, run as one chunk: at 1,549 rows (the 0.6B reranker's 8 x 128 set)
+/// the chunks' launches cost more than the traffic they save.
+pub fn l2RowChunk(self: *const CudaCompute, rows: usize, bytes_per_row: usize, weight_bytes: usize) usize {
+    const l2 = self.ctx.info.l2_cache_bytes;
+    if (rows < 4096 or l2 == 0 or bytes_per_row == 0) return rows;
+    const chunk_bytes = l2 / 4;
+    if (weight_bytes + chunk_bytes > l2 / 4 * 3) return rows;
+    const fit = @max(64, (chunk_bytes / bytes_per_row) / 64 * 64);
+    const bounded = std.mem.alignForward(usize, std.math.divCeil(usize, rows, gated_ffn_max_chunks) catch unreachable, 64);
+    return @min(rows, @max(fit, bounded));
+}
+
 fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
     if (request.rows <= 1 or request.activation != .silu) return null;
     if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
@@ -12835,17 +13188,29 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     try self.lighton.activation.init(&self.ctx);
     // The pre-norm writes its F32 rows beside the BF16 ones the GEMMs read
     // (the kernel's contract); both are this call's temporaries.
-    var normed = if (pre_norm != null) try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32))) else buffer_mod.DeviceBuffer{};
+    const narrow_norm = pre_norm != null and normWarpRowsBf16Eligible(hidden);
+    var normed = if (pre_norm != null and !narrow_norm) try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32))) else buffer_mod.DeviceBuffer{};
     defer releaseDeviceBuffer(self, &normed);
-    var normed_bf16 = if (pre_norm != null) try allocDeviceBuffer(self, try checkedMul(narrow_count, 2)) else buffer_mod.DeviceBuffer{};
+    const ffn_chunk_rows = l2RowChunk(self, rows, intermediate * 2 * @sizeOf(f32), try checkedMul(try checkedMul(hidden, intermediate), 4));
+    const ffn_padded_rows = if (pre_norm != null) (std.math.divCeil(usize, rows, ffn_chunk_rows) catch unreachable) * ffn_chunk_rows else rows;
+    var normed_bf16 = if (pre_norm != null) try allocDeviceBuffer(self, try checkedMul(try checkedMul(ffn_padded_rows, hidden), 2)) else buffer_mod.DeviceBuffer{};
     defer releaseDeviceBuffer(self, &normed_bf16);
     const activation: Bf16Activation = if (pre_norm != null)
         .{ .buffer = normed_bf16, .cast = false, .count = narrow_count }
     else
         try acquireBf16ActivationForCublasLt(self, input, rows, hidden, rows) orelse return null;
-    var gate_values = try allocDeviceBuffer(self, try checkedMul(wide_count, @sizeOf(f32)));
+    // Row chunks keep the F32 gate and up values of a chunk in L2 for the
+    // SiLU product that reads them next (one chunk buffer, reused).
+    // A pre-norm request projects whole chunks from its padded BF16 rows;
+    // a staged activation has exactly `rows`, so its last chunk is short.
+    const chunk_rows = ffn_chunk_rows;
+    const chunk_count = std.math.divCeil(usize, rows, chunk_rows) catch unreachable;
+    if (chunk_count > gated_ffn_max_chunks) return null;
+    const padded_rows = ffn_padded_rows;
+    const chunk_wide = try checkedMul(chunk_rows, intermediate);
+    var gate_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
     defer releaseDeviceBuffer(self, &gate_values);
-    var up_values = try allocDeviceBuffer(self, try checkedMul(wide_count, @sizeOf(f32)));
+    var up_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
     defer releaseDeviceBuffer(self, &up_values);
     var product = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
     defer releaseDeviceBuffer(self, &product);
@@ -12854,10 +13219,27 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     defer if (!published) releaseDeviceBuffer(self, &output);
     const blas = &self.cublaslt.?;
     const workspace = cublasLtWorkspace(self);
-    var gate_plan = try prepareBf16Projection(self, gate_values, activation.buffer, gate.buffer, workspace, rows, hidden, intermediate, false) orelse return null;
-    defer gate_plan.deinit();
-    var up_plan = try prepareBf16Projection(self, up_values, activation.buffer, up.buffer, workspace, rows, hidden, intermediate, false) orelse return null;
-    defer up_plan.deinit();
+    var gate_plans: [gated_ffn_max_chunks]Bf16Projection = undefined;
+    var up_plans: [gated_ffn_max_chunks]Bf16Projection = undefined;
+    var prepared: usize = 0;
+    defer for (gate_plans[0..prepared], up_plans[0..prepared]) |*g, *u| {
+        g.deinit();
+        u.deinit();
+    };
+    for (0..chunk_count) |chunk| {
+        const start = chunk * chunk_rows;
+        const n = @min(chunk_rows, padded_rows - start);
+        const source = buffer_mod.DeviceBuffer{ .ptr = activation.buffer.ptr + start * hidden * 2, .len = n * hidden * 2 };
+        gate_plans[chunk] = try prepareBf16Projection(self, gate_values, source, gate.buffer, workspace, n, hidden, intermediate, false) orelse return null;
+        up_plans[chunk] = prepareBf16Projection(self, up_values, source, up.buffer, workspace, n, hidden, intermediate, false) catch |err| {
+            gate_plans[chunk].deinit();
+            return err;
+        } orelse {
+            gate_plans[chunk].deinit();
+            return null;
+        };
+        prepared += 1;
+    }
     var down_plan: ?Bf16Projection = if (pre_norm == null) try prepareBf16Projection(self, output, product, down.buffer, workspace, rows, intermediate, hidden, false) orelse return null else null;
     defer if (down_plan) |*plan| plan.deinit();
     const shape = try allocShape2(self.allocator, rows, hidden);
@@ -12868,18 +13250,257 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     if (pre_norm) |norm| {
         // The ordinary F32 norm narrowed once, so the GEMMs read exactly what
         // staging the separate norm's output would give them.
-        try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
-        try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
+        if (narrow_norm) {
+            try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
+        } else {
+            try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
+            try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
+        }
         self.stats.launch_norm += 1;
         self.stats.launch_norm_rms += 1;
         self.stats.bf16_cublaslt_activation_staging_calls += 1;
     } else try convertBf16ActivationForCublasLt(self, input, activation, rows);
-    try gate_plan.submit(self);
-    try up_plan.submit(self);
-    try self.lighton.activation.runSeparate(&self.ctx, .{ product.ptr, gate_values.ptr, up_values.ptr }, @intCast(wide_count));
+    for (gate_plans[0..chunk_count], up_plans[0..chunk_count], 0..) |*g, *u, chunk| {
+        const start = chunk * chunk_rows;
+        const n = @min(chunk_rows, rows - start);
+        try g.submit(self);
+        try u.submit(self);
+        try self.lighton.activation.runSeparate(&self.ctx, .{ product.ptr + start * intermediate * 2, gate_values.ptr, up_values.ptr }, @intCast(n * intermediate));
+    }
     if (down_plan) |*plan| try plan.submit(self) else try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, product, down.buffer, input.buffer, workspace, rows, intermediate, hidden);
     self.stats.launch_elementwise += 1;
     self.stats.bf16_cublaslt_linear_calls += 3;
+    const result = try createTensor(self, output, shape, narrow_count);
+    published = true;
+    return result;
+}
+
+/// `ComputeBackend.preNormCausalAttention` for several-row prefill over BF16
+/// projections held for a prefill-only session (`q8_bf16_projections`, the
+/// Qwen3 generative rerankers): the ordinary F32 RMS norm narrowed once to
+/// the BF16 activation (what staging the separate norm gives the Q, K and V
+/// GEMMs), the three GEMMs to F32, one pass that normalizes and rotates
+/// every query and key head and writes F16 keys and values
+/// (`compact_rows.causalQkv`, the arithmetic of the separate warp-row head
+/// norm and `antfly_rope_f32`), the batched causal tiles, and the output
+/// GEMM from the staged attention rows with the input added in its epilogue.
+/// The separate route ran each head norm, each rotation and each F16 copy as
+/// its own pass over F32 rows and added the residual in another. Plans
+/// every GEMM before any launch, so a decline runs nothing.
+fn bf16ProjectionCausalAttention(ctx: *anyopaque, request: *const ops.PreNormCausalAttentionRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const tiles_mod = paged_causal_tiles_mod;
+    const packed_rows = request.starts != null;
+    if (!self.q8_bf16_projections or request.rows <= 1 or request.batch == 0 or request.seq_len == 0) return null;
+    if (if (packed_rows) request.seq_len > request.rows else request.rows != request.batch * request.seq_len) return null;
+    if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
+    if (self.strict_f32_weights or self.kernels.gqa_prefill_profile != .automatic or !self.kernels.paged_causal_tiles_enabled or
+        !tiles_mod.supportsDevice(&self.ctx.info) or (!packed_rows and request.seq_len < 16)) return null;
+    const rows = request.rows;
+    const hidden = request.hidden_size;
+    const heads = request.heads;
+    const kv_heads = request.kv_heads;
+    const dim = request.head_dim;
+    if ((dim != 128 and dim != 256) or kv_heads == 0 or heads % kv_heads != 0 or rows > std.math.maxInt(u32)) return null;
+    const group = heads / kv_heads;
+    if (group > 16 or !std.math.isPowerOfTwo(group)) return null;
+    const capturing = self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active;
+    if (capturing and (if (packed_rows) self.kernels.paged_causal_tiles.needsVarlenPreparation(dim, true) else self.kernels.paged_causal_tiles.needsPreparation(dim))) return null;
+    const input = tensorFromCt(request.input);
+    const narrow_count = try checkedMul(rows, hidden);
+    if (input.dtype != .f32 or input.quant_type != null or input.elem_count != narrow_count) return null;
+    for ([_]CT{request.norm_weight}) |t| {
+        const weight = tensorFromCt(t);
+        if (weight.dtype != .f32 or weight.elem_count != hidden) return null;
+    }
+    for ([_]CT{ request.q_norm_weight, request.k_norm_weight }) |t| {
+        const weight = tensorFromCt(t);
+        if (weight.dtype != .f32 or weight.elem_count != dim) return null;
+    }
+    const q_width = try checkedMul(heads, dim);
+    const kv_width = try checkedMul(kv_heads, dim);
+    const projections = [_]struct { CT, usize, usize }{
+        .{ request.q_weight, hidden, q_width },
+        .{ request.k_weight, hidden, kv_width },
+        .{ request.v_weight, hidden, kv_width },
+        .{ request.o_weight, q_width, hidden },
+    };
+    for (projections) |entry| {
+        const weight = tensorFromCt(entry[0]);
+        const count = try checkedMul(entry[1], entry[2]);
+        if (!isBf16Weight(weight) or weight.quant_type != null or weight.elem_count != count or weight.buffer.len < try checkedMul(count, 2)) return null;
+    }
+    const positions: ?buffer_mod.DeviceBuffer = if (request.positions) |t| positions: {
+        const table = tensorFromCt(t);
+        if (table.dtype != .i32 or table.quant_type != null or table.elem_count != try checkedMul(3, rows)) return null;
+        if (2 * (@as(usize, request.mrope_section_height) + request.mrope_section_width) > dim) return null;
+        break :positions table.buffer;
+    } else null;
+    const starts: ?buffer_mod.DeviceBuffer = if (request.starts) |t| starts: {
+        const table = tensorFromCt(t);
+        if (table.dtype != .i32 or table.quant_type != null or table.elem_count != request.batch + 1) return null;
+        break :starts table.buffer;
+    } else null;
+    const row_positions: ?buffer_mod.DeviceBuffer = if (request.row_positions) |t| row_positions: {
+        const table = tensorFromCt(t);
+        if (table.dtype != .i32 or table.quant_type != null or table.elem_count != rows or positions != null) return null;
+        break :row_positions table.buffer;
+    } else null;
+    if (packed_rows and positions == null and row_positions == null) return null;
+    const query_values = try checkedMul(rows, q_width);
+    const key_values = try checkedMul(rows, kv_width);
+    const varlen_probe: tiles_mod.VarlenRequest = .{
+        .output = .{ .ptr = 1, .len = query_values * 2 },
+        .query = .{ .ptr = 1, .len = query_values * 2 },
+        .keys = .{ .ptr = 16, .len = key_values * 2 },
+        .values = .{ .ptr = 16, .len = key_values * 2 },
+        .starts = starts orelse .{ .ptr = 1, .len = (request.batch + 1) * 4 },
+        .sequences = request.batch,
+        .rows = rows,
+        .max_rows = request.seq_len,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = dim,
+        .half_rows = true,
+    };
+    if (packed_rows and !tiles_mod.varlenEligible(&varlen_probe)) return null;
+    const tiles_request_probe: tiles_mod.Request = .{
+        .output = .{ .ptr = 1, .len = query_values * 4 },
+        .query = .{ .ptr = 1, .len = query_values * 4 },
+        .keys = .{ .ptr = 16, .len = key_values * 2 },
+        .values = .{ .ptr = 16, .len = key_values * 2 },
+        .rows = request.seq_len,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = dim,
+        .capacity = request.seq_len,
+        .query_start = 0,
+        .batch = request.batch,
+    };
+    if (!packed_rows and !tiles_mod.eligible(&tiles_request_probe)) return null;
+
+    // Rows of up to 1,024 values narrow the warp-row norm in its own pass;
+    // wider rows write the F32 norm and convert it.
+    const narrow_norm = normWarpRowsBf16Eligible(hidden);
+    var normed = if (narrow_norm) buffer_mod.DeviceBuffer{} else try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32)));
+    defer releaseDeviceBuffer(self, &normed);
+    // Row chunks keep a chunk's F32 keys and values (and its queries, which
+    // the head pass rewrites in place) in L2 between the GEMMs and the head
+    // pass; the queries stay whole for the attention tiles.
+    const chunk_rows = l2RowChunk(self, rows, (q_width + 2 * kv_width) * @sizeOf(f32), try checkedMul(hidden, q_width + 2 * kv_width) * 2);
+    const chunk_count = std.math.divCeil(usize, rows, chunk_rows) catch unreachable;
+    if (chunk_count > gated_ffn_max_chunks) return null;
+    const padded_rows = chunk_count * chunk_rows;
+    var normed_bf16 = try allocDeviceBuffer(self, try checkedMul(try checkedMul(padded_rows, hidden), 2));
+    defer releaseDeviceBuffer(self, &normed_bf16);
+    var q = try allocDeviceBuffer(self, try checkedMul(try checkedMul(padded_rows, q_width), @sizeOf(f32)));
+    defer releaseDeviceBuffer(self, &q);
+    var k = try allocDeviceBuffer(self, try checkedMul(try checkedMul(chunk_rows, kv_width), @sizeOf(f32)));
+    defer releaseDeviceBuffer(self, &k);
+    var v = try allocDeviceBuffer(self, try checkedMul(try checkedMul(chunk_rows, kv_width), @sizeOf(f32)));
+    defer releaseDeviceBuffer(self, &v);
+    var halves = try allocDeviceBuffer(self, try checkedMul(key_values, 4));
+    defer releaseDeviceBuffer(self, &halves);
+    const keys = buffer_mod.DeviceBuffer{ .ptr = halves.ptr, .len = key_values * 2 };
+    const values = buffer_mod.DeviceBuffer{ .ptr = halves.ptr + key_values * 2, .len = key_values * 2 };
+    // Packed prompts read F16 queries and write BF16 attention rows (the
+    // F32 entry's values rounded as it and the O projection's staging round
+    // them); the right-padded tiles read F32 queries and write F32 rows,
+    // narrowed after.
+    var q_half = if (packed_rows) try allocDeviceBuffer(self, try checkedMul(query_values, 2)) else buffer_mod.DeviceBuffer{};
+    defer releaseDeviceBuffer(self, &q_half);
+    var attention = if (packed_rows) buffer_mod.DeviceBuffer{} else try allocDeviceBuffer(self, try checkedMul(query_values, @sizeOf(f32)));
+    defer releaseDeviceBuffer(self, &attention);
+    var attention_bf16 = try allocDeviceBuffer(self, try checkedMul(query_values, 2));
+    defer releaseDeviceBuffer(self, &attention_bf16);
+    var output = try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32)));
+    var published = false;
+    defer if (!published) releaseDeviceBuffer(self, &output);
+    const blas = &self.cublaslt.?;
+    const workspace = cublasLtWorkspace(self);
+    var plans: [3 * gated_ffn_max_chunks]Bf16Projection = undefined;
+    var prepared: usize = 0;
+    defer for (plans[0..prepared]) |*plan| plan.deinit();
+    // Every chunk projects `chunk_rows` rows (the last one's extra rows are
+    // scratch) so the layer's GEMMs share one schedule.
+    for (0..chunk_count) |chunk| {
+        const start = chunk * chunk_rows;
+        const source = buffer_mod.DeviceBuffer{ .ptr = normed_bf16.ptr + start * hidden * 2, .len = chunk_rows * hidden * 2 };
+        const targets = [3]struct { buffer_mod.DeviceBuffer, CT, usize }{
+            .{ .{ .ptr = q.ptr + start * q_width * 4, .len = chunk_rows * q_width * 4 }, request.q_weight, q_width },
+            .{ k, request.k_weight, kv_width },
+            .{ v, request.v_weight, kv_width },
+        };
+        for (targets) |target| {
+            plans[prepared] = try prepareBf16Projection(self, target[0], source, tensorFromCt(target[1]).buffer, workspace, chunk_rows, hidden, target[2], false) orelse return null;
+            prepared += 1;
+        }
+    }
+    const shape = try allocShape2(self.allocator, rows, hidden);
+    errdefer self.allocator.free(shape);
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
+    defer if (operation_profile) |*scope| scope.end();
+    if (narrow_norm) {
+        try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
+    } else {
+        try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
+        try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
+    }
+    for (0..chunk_count) |chunk| {
+        const start = chunk * chunk_rows;
+        const n = @min(chunk_rows, rows - start);
+        for (plans[3 * chunk ..][0..3]) |*plan| try plan.submit(self);
+        try self.kernels.compact_rows.causalQkv(
+            &self.ctx,
+            .{ .ptr = q.ptr + start * q_width * 4, .len = n * q_width * 4 },
+            k,
+            v,
+            tensorFromCt(request.q_norm_weight).buffer,
+            tensorFromCt(request.k_norm_weight).buffer,
+            positions orelse row_positions,
+            .{ .ptr = keys.ptr + start * kv_width * 2, .len = n * kv_width * 2 },
+            .{ .ptr = values.ptr + start * kv_width * 2, .len = n * kv_width * 2 },
+            if (packed_rows) .{ .ptr = q_half.ptr + start * q_width * 2, .len = n * q_width * 2 } else null,
+            .{
+                .rows = @intCast(n),
+                .heads = @intCast(heads),
+                .kv_heads = @intCast(kv_heads),
+                .dim = @intCast(dim),
+                .sequence = @intCast(request.seq_len),
+                .positions = if (positions != null) 2 else if (row_positions != null) 1 else 0,
+                .section_height = request.mrope_section_height,
+                .section_width = request.mrope_section_width,
+                .first_row = @intCast(start),
+                .position_rows = @intCast(rows),
+                .eps = request.eps,
+                .theta = request.rope_theta,
+                .freq_scale = request.rope_freq_scale,
+            },
+        );
+    }
+    if (packed_rows) {
+        var varlen = varlen_probe;
+        varlen.output = attention_bf16;
+        varlen.query = q_half;
+        varlen.keys = keys;
+        varlen.values = values;
+        try self.kernels.paged_causal_tiles.launchVarlen(&self.ctx, &varlen);
+    } else {
+        var tiles_request = tiles_request_probe;
+        tiles_request.output = .{ .ptr = attention.ptr, .len = query_values * 4 };
+        tiles_request.query = .{ .ptr = q.ptr, .len = query_values * 4 };
+        tiles_request.keys = keys;
+        tiles_request.values = values;
+        try self.kernels.paged_causal_tiles.launch(&self.ctx, &tiles_request);
+        try self.kernels.launchF32ToBf16(&self.ctx, attention_bf16, attention, query_values);
+    }
+    try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, attention_bf16, tensorFromCt(request.o_weight).buffer, input.buffer, workspace, rows, q_width, hidden);
+    self.stats.launch_norm += 1;
+    self.stats.launch_norm_rms += 1;
+    self.stats.launch_attention += 1;
+    self.stats.bf16_cublaslt_activation_staging_calls += 2;
+    self.stats.bf16_cublaslt_linear_calls += 4;
     const result = try createTensor(self, output, shape, narrow_count);
     published = true;
     return result;
@@ -36362,6 +36983,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .gatedFfnNoBias = &lightOnGatedFfnNoBias,
+    .preNormCausalAttention = &bf16ProjectionCausalAttention,
     .linearNoBiasPairActivation = &linearNoBiasPairActivationQ4_0,
     .loraUpAdd = &loraUpAdd,
     .sliceLastDim = &sliceLastDimOp,

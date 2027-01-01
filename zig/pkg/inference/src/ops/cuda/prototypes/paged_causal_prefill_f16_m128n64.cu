@@ -31,6 +31,22 @@ __device__ uint32_t pack_pair(float a, float b) {
     return uint32_t(__half_as_ushort(__float2half_rn(a))) | (uint32_t(__half_as_ushort(__float2half_rn(b))) << 16);
 }
 
+// F16 queries are the F32 queries rounded as `pack_pair` rounds them.
+__device__ uint32_t pack_pair(__half a, __half b) {
+    return uint32_t(__half_as_ushort(a)) | (uint32_t(__half_as_ushort(b)) << 16);
+}
+
+__device__ __half to_half(float a) { return __float2half_rn(a); }
+__device__ __half to_half(__half a) { return a; }
+
+__device__ void store_output(float* output, size_t index, float value) { output[index] = value; }
+
+// BF16 output: the F32 value rounded to nearest even (`antfly_f32_to_bf16`).
+__device__ void store_output(unsigned short* output, size_t index, float value) {
+    const unsigned bits = __float_as_uint(value);
+    output[index] = (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
 template<bool Transpose>
 __device__ void load_pair(const __half* source, uint32_t& a, uint32_t& b) {
     const uint32_t offset = __cvta_generic_to_shared(source);
@@ -56,9 +72,9 @@ __device__ void mma(float (&out)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template<unsigned HeadDim>
+template<unsigned HeadDim, typename Query = float, typename Output = float>
 __device__ __forceinline__ void tile(
-    float* output, const float* query, const __half* keys, const __half* values, const uint32_t* page_ids,
+    Output* output, const Query* query, const __half* keys, const __half* values, const uint32_t* page_ids,
     unsigned rows, unsigned heads, unsigned kv_heads, unsigned capacity, unsigned page_count,
     unsigned query_start, float scale
 ) {
@@ -95,8 +111,8 @@ __device__ __forceinline__ void tile(
     #pragma unroll
     for (unsigned d = 0; d < HeadDim / 16; ++d) {
         const unsigned element = d * 16 + pair;
-        const float* low = query + (valid[0] ? query_head[0] * HeadDim : 0);
-        const float* high = query + (valid[1] ? query_head[1] * HeadDim : 0);
+        const Query* low = query + (valid[0] ? query_head[0] * HeadDim : 0);
+        const Query* high = query + (valid[1] ? query_head[1] * HeadDim : 0);
         q[d][0] = pack_pair(low[element], low[element + 1]);
         q[d][1] = pack_pair(high[element], high[element + 1]);
         q[d][2] = pack_pair(low[element + 8], low[element + 9]);
@@ -210,8 +226,8 @@ __device__ __forceinline__ void tile(
         #pragma unroll
         for (unsigned d = 0; d < HeadDim / 8; ++d) {
             const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
-            output[idx] = out[d][r * 2] * inverse;
-            output[idx + 1] = out[d][r * 2 + 1] * inverse;
+            store_output(output, idx, out[d][r * 2] * inverse);
+            store_output(output, idx + 1, out[d][r * 2 + 1] * inverse);
         }
     }
 }
@@ -231,9 +247,9 @@ __device__ void load_quad(const __half* source, uint32_t (&m)[4]) {
 // Wide head dims: 64 query rows by 64 keys with the queries staged once
 // in shared memory and one buffer holding the key tile, then the value
 // tile. Softmax state and output stay in registers.
-template<unsigned HeadDim>
+template<unsigned HeadDim, typename Query = float, typename Output = float>
 __device__ __forceinline__ void shared_query_tile(
-    float* output, const float* query, const __half* keys, const __half* values, const uint32_t* page_ids,
+    Output* output, const Query* query, const __half* keys, const __half* values, const uint32_t* page_ids,
     unsigned rows, unsigned heads, unsigned kv_heads, unsigned capacity, unsigned page_count,
     unsigned query_start, float scale
 ) {
@@ -273,7 +289,7 @@ __device__ __forceinline__ void shared_query_tile(
         const unsigned row = first_row + tile_row / group;
         const size_t head = size_t(row) * heads + kv_head * group + tile_row % group;
         query_tile[tile_row][tile_column(tile_row, feature)] =
-            row < rows ? __float2half_rn(query[head * HeadDim + feature]) : __float2half_rn(0.0f);
+            row < rows ? to_half(query[head * HeadDim + feature]) : __float2half_rn(0.0f);
     }
 
     const unsigned end = query_start + min(rows, first_row + tile_rows);
@@ -396,8 +412,8 @@ __device__ __forceinline__ void shared_query_tile(
         #pragma unroll
         for (unsigned d = 0; d < HeadDim / 8; ++d) {
             const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
-            output[idx] = out[d][r * 2] * inverse;
-            output[idx + 1] = out[d][r * 2 + 1] * inverse;
+            store_output(output, idx, out[d][r * 2] * inverse);
+            store_output(output, idx + 1, out[d][r * 2 + 1] * inverse);
         }
     }
 }
@@ -417,6 +433,34 @@ void antfly_paged_causal_prefill_f16_d128_m128n64(
     antfly_paged_causal_prefill_f16::tile<128>(output, query, keys, values, page_ids, rows, heads, kv_heads, capacity, page_count, query_start, scale);
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void antfly_paged_causal_prefill_f16_d128_m128n64_varlen(
+    float* output, const float* query, const __half* keys, const __half* values, const uint32_t* starts,
+    unsigned heads, unsigned kv_heads, float scale
+) {
+    const unsigned start = starts[blockIdx.z];
+    const unsigned rows = starts[blockIdx.z + 1] - start;
+    output += size_t(start) * heads * 128;
+    query += size_t(start) * heads * 128;
+    keys += size_t(start) * kv_heads * 128;
+    values += size_t(start) * kv_heads * 128;
+    antfly_paged_causal_prefill_f16::tile<128, float, float>(output, query, keys, values, nullptr, rows, heads, kv_heads, rows, 0u, 0u, scale);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void antfly_paged_causal_prefill_f16q_bf16o_d128_m128n64_varlen(
+    unsigned short* output, const __half* query, const __half* keys, const __half* values, const uint32_t* starts,
+    unsigned heads, unsigned kv_heads, float scale
+) {
+    const unsigned start = starts[blockIdx.z];
+    const unsigned rows = starts[blockIdx.z + 1] - start;
+    output += size_t(start) * heads * 128;
+    query += size_t(start) * heads * 128;
+    keys += size_t(start) * kv_heads * 128;
+    values += size_t(start) * kv_heads * 128;
+    antfly_paged_causal_prefill_f16::tile<128, __half, unsigned short>(output, query, keys, values, nullptr, rows, heads, kv_heads, rows, 0u, 0u, scale);
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void antfly_paged_causal_prefill_f16_d256_m64n64(
     float* output, const float* query, const __half* keys, const __half* values, const uint32_t* page_ids,
@@ -429,4 +473,32 @@ void antfly_paged_causal_prefill_f16_d256_m64n64(
     keys += item * capacity * kv_heads * 256;
     values += item * capacity * kv_heads * 256;
     antfly_paged_causal_prefill_f16::shared_query_tile<256>(output, query, keys, values, page_ids, rows, heads, kv_heads, capacity, page_count, query_start, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void antfly_paged_causal_prefill_f16_d256_m64n64_varlen(
+    float* output, const float* query, const __half* keys, const __half* values, const uint32_t* starts,
+    unsigned heads, unsigned kv_heads, float scale
+) {
+    const unsigned start = starts[blockIdx.z];
+    const unsigned rows = starts[blockIdx.z + 1] - start;
+    output += size_t(start) * heads * 256;
+    query += size_t(start) * heads * 256;
+    keys += size_t(start) * kv_heads * 256;
+    values += size_t(start) * kv_heads * 256;
+    antfly_paged_causal_prefill_f16::shared_query_tile<256, float, float>(output, query, keys, values, nullptr, rows, heads, kv_heads, rows, 0u, 0u, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void antfly_paged_causal_prefill_f16q_bf16o_d256_m64n64_varlen(
+    unsigned short* output, const __half* query, const __half* keys, const __half* values, const uint32_t* starts,
+    unsigned heads, unsigned kv_heads, float scale
+) {
+    const unsigned start = starts[blockIdx.z];
+    const unsigned rows = starts[blockIdx.z + 1] - start;
+    output += size_t(start) * heads * 256;
+    query += size_t(start) * heads * 256;
+    keys += size_t(start) * kv_heads * 256;
+    values += size_t(start) * kv_heads * 256;
+    antfly_paged_causal_prefill_f16::shared_query_tile<256, __half, unsigned short>(output, query, keys, values, nullptr, rows, heads, kv_heads, rows, 0u, 0u, scale);
 }

@@ -1444,6 +1444,46 @@ pub const GatedFfnNoBiasRequest = struct {
     }
 };
 
+/// One pre-norm causal self-attention sublayer over `batch` right-padded
+/// prompts of `seq_len` rows (`rows = batch * seq_len`; row `r` at position
+/// `r % seq_len`, or at M-RoPE `positions`): RMSNorm(input), no-bias Q/K/V
+/// projections, per-head RMSNorm of Q and K, split-half rotary over the
+/// whole head, causal
+/// grouped-query attention within each prompt, the output projection, and
+/// the input added back. Returns `[rows, hidden_size]` F32. A backend that
+/// cannot honor every step declines the whole request.
+pub const PreNormCausalAttentionRequest = struct {
+    input: CT,
+    norm_weight: CT,
+    q_weight: CT,
+    k_weight: CT,
+    v_weight: CT,
+    o_weight: CT,
+    q_norm_weight: CT,
+    k_norm_weight: CT,
+    eps: f32,
+    rows: usize,
+    batch: usize,
+    seq_len: usize,
+    hidden_size: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    rope_freq_scale: f32 = 1,
+    /// Axis-major M-RoPE positions `[3 * rows]` I32 (Qwen3-VL), with the
+    /// height and width sections in rotary pairs; null for `r % seq_len`.
+    positions: ?CT = null,
+    mrope_section_height: u32 = 0,
+    mrope_section_width: u32 = 0,
+    /// Packed prompts: `[batch + 1]` I32 row offsets (prompt `i` is rows
+    /// `[starts[i], starts[i + 1])`, `seq_len` bounds every prompt's length)
+    /// with each row's position in `row_positions` (`[rows]` I32) or
+    /// `positions`. Null for the right-padded layout.
+    starts: ?CT = null,
+    row_positions: ?CT = null,
+};
+
 pub const RunAttentionRequest = struct {
     q: CT,
     k: CT,
