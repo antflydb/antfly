@@ -3769,11 +3769,17 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             "if(!ready)tryquorum.run(.admission,Peer.requireAllCapabilities,", work
         )
-        self.assertLess(
-            work.index("Peer.requireAllCapabilities"), work.index("Peer.submitAtPrefix")
+        submit = work.index(
+            "quorum.run(.admission,Peer.submitSlotBoundAtPrefix,"
+            ".{self.peer,observation.prefix,random.int(u64),barrier,"
         )
-        self.assertIn("Peer.submitAtPrefix,.{self.peer,observation.prefix,", work)
-        installed = work[work.index("Peer.submitAtPrefix") :]
+        self.assertLess(work.index("Peer.requireAllCapabilities"), submit)
+        self.assertLess(work.index("Peer.requireDecoderVersion"), submit)
+        installed = work[submit:]
+        self.assertLess(
+            installed.index("quorum.run(.admission,observeWork,"),
+            installed.index("self.requireLocalWork(observation)"),
+        )
         self.assertIn(
             "if(!token.equals(tryself.requireLocalWork(observation)))", installed
         )
@@ -9681,14 +9687,28 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         destination = function_flow(hosted, "destinationLookupOptions")
         check = destination.index(
-            "self.internal_service_secretorelsereturnerror.StorageReadTemporarilyUnavailable"
+            "self.internal_service_secretorelsereturnerror.InternalServiceSecretMissing"
         )
         clear = destination.index("forwarded.route_captured_group=false")
         self.assertIn("if(remote){", destination[:check])
         self.assertIn(
-            "if(secret.len==0)returnerror.StorageReadTemporarilyUnavailable",
+            "if(secret.len==0)returnerror.InternalServiceSecretMissing",
             destination[check:clear],
         )
+        # A missing credential is terminal for every voter. Translate it to
+        # public unavailability before considering another discovery pass.
+        retry = function_flow(hosted, "retryReadIndexLookup")
+        self.assertNotIn("error.InternalServiceSecretMissing", retry)
+        self.assertIn("else=>returnerr,", retry)
+        boundary = (ROOT / "antfly-embedded/src/api/table_read_source.zig").read_text()
+        capture = function_flow(boundary, "lookupCapturedGroup")
+        attempt = capture.index("local.lookupGroupLocal(")
+        refusal = capture.index(
+            "if(err==error.InternalServiceSecretMissing)"
+            "returnerror.StorageReadTemporarilyUnavailable;",
+            attempt,
+        )
+        self.assertLess(refusal, capture.index("if(attempt!=0", attempt))
         for name, remote in (
             ("lookupViaRoute", "route==.remote"),
             ("lookupAcrossActivePlacements", "true"),
@@ -10712,17 +10732,41 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             enrollment,
         )
         capture = function_flow(server, "authorizeArtifacts")
-        route = capture.index("table_catalog.routedGroupSnapshotUntil(")
-        owner = capture.index("fence.table_id!=self.table_id", route)
-        send = capture.index("tryserver.contextGroupRead(", owner)
-        approve = capture.index("tryself.approvedInputs(", send)
+        catalog = (ROOT / "antfly/src/api/table_catalog.zig").read_text()
+        discover = function_flow(catalog, "routedGroupSnapshotForRead")
+        self.assertIn("constbudget=catalog.requestBudget(request);", discover)
+        self.assertIn(
+            "takeGroupSnapshot(alloc,tryresolveReadRoute(alloc,catalog,table_name,.{.key=key},budget))",
+            discover,
+        )
+        bounded = capture.index("constbounded=tryartifactReadBudget(context);")
+        route = capture.index(
+            "constroute=trytable_catalog.routedGroupSnapshotForRead("
+            "tmp,server.catalogSource(),self.table,member.key,bounded)",
+            bounded,
+        )
+        fence = capture.index(
+            "constfence=route.fence()orelsereturnerror.TopologyChanged", route
+        )
+        owner = capture.index(
+            "if(fence.table_id!=self.table_id)returnerror.CatalogGenerationChanged",
+            fence,
+        )
+        send = capture.index(
+            "tryserver.contextGroupRead(tmp,bounded,fence,self.table,", owner
+        )
+        approve = capture.index(
+            "tryself.approvedInputs(tmp,server,bounded,admitted,evidence)", send
+        )
         self.assertIn('.op="statement_artifact_inputs"', capture[send:approve])
         self.assertIn(".own_table_id=projection.source", capture[send:approve])
         self.assertIn(".key=member.key", capture[send:approve])
         self.assertIn(".source_digest=member.source_digest", capture[send:approve])
+        self.assertIn(".names=projection.names", capture[send:approve])
         budget = capture.index("size>transport.max_reply_bytes", approve)
+        active = capture.index("trybounded.ensureActive();", budget)
         capture.index(
-            "member.statement_artifact_inputs_json=trya.dupe(u8,approved)", budget
+            "member.statement_artifact_inputs_json=trya.dupe(u8,approved)", active
         )
         checks = function_flow(server, "approvedInputs")
         validated = checks.index("tryevidence.capture.resolved(a)")
@@ -12293,10 +12337,28 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "tryself.runReadProbes(null,required,true,null,.storage);",
             function_flow(peer, "requireStorageReaders"),
         )
+        # A recorder bound can be served while apply holds the mutex. Both
+        # that path and the locked voter must enforce the full requested mask.
+        self.assertIn(
+            "if(self.config.read_capabilities&required!=required)returnerror.ReadCapabilityUnavailable;",
+            function_flow(peer, "requireReadCapabilities"),
+        )
+        self.ordered(
+            function_flow(peer, "handle"),
+            "if(receiver==null)switch(req.message){",
+            "if(req.message==.capability_read_probe)tryself.requireReadCapabilities(req.message.capability_read_probe.required);",
+            "break:blk.{.read_bound=upper};",
+            "tryself.mutex.lock(self.io);",
+            ".capability_read_probe=>|request|{tryself.requireReadCapabilities(request.required);",
+            "if(self.log.sealed!=null)returnerror.ConfigurationSealed;",
+            "break:blk.{.read_bound=tryself.log.readUpperBound()};",
+        )
         self.ordered(
             function_flow(peer, "runReadProbes"),
-            "self.config.read_capabilities&required!=required",
+            "if(required!=0){if(local_bound!=null)returnerror.ReadCapabilityUnavailable;",
+            "tryself.requireReadCapabilities(required);",
             "if(caller==.storage)",
+            "if(upper!=0)break:blkupper;",
             "if(!self.mutex.tryLock())returnerror.ReadUnavailable;",
             "if(self.log.sealed!=null)returnerror.ConfigurationSealed;",
             "tryself.log.readUpperBound()",
@@ -12715,7 +12777,12 @@ class StorageKeyPolicy(unittest.TestCase):
         activated = activation.index(
             "if(!tryneedsProtectedCompactionBarrier(active))returnprefix;", floor
         )
-        self.assertLess(activated, activation.index("self.peer.submitAfter("))
+        submit = activation.index(
+            "self.peer.submitSlotBoundAfter(prefix,random.int(u64),barrier,"
+        )
+        self.assertLess(activated, submit)
+        self.assertIn("error.PrefixChanged=>continue,", activation[submit:])
+        self.assertIn("else=>returnerr,", activation[submit:])
         gate = function_flow(mount, "needsProtectedCompactionBarrier")
         self.assertIn("if(protocol.isQuePaxaDirectoryMarker(active))returnfalse;", gate)
         self.assertIn(
