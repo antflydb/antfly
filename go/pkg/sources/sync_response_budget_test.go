@@ -254,6 +254,7 @@ func TestSourceMergeAdaptsIdentityReadsWithoutReplayingWrite(t *testing.T) {
 type proofReadClient struct {
 	SyncClient
 	snapshots []string
+	firstView queryFreshness
 	failNew   bool
 	reply     string
 }
@@ -270,6 +271,9 @@ func (c *proofReadClient) Query(ctx context.Context, table string, body []byte) 
 		return nil, &candidateBudgetError{&PublishHTTPError{Status: 422}}
 	}
 	raw, err := c.SyncClient.Query(ctx, table, body)
+	if err == nil && len(c.snapshots) == 1 {
+		_, c.firstView, err = decodeSyncPage(raw)
+	}
 	if err != nil || len(c.snapshots) == 1 || c.reply == "" {
 		return raw, err
 	}

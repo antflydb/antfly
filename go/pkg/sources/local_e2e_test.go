@@ -70,6 +70,16 @@ func localSourceEndpoint(t *testing.T) *url.URL {
 	return target
 }
 
+// Exercise retained reads even when the server normally serves the first
+// sorted page live. Production callers never need to request retention.
+type retainedCheckpointTransport struct{}
+
+func (retainedCheckpointTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("Prefer", "retained-snapshot")
+	return http.DefaultTransport.RoundTrip(req)
+}
+
 // With lake_indexes.query_cursors.max_durable_native_cuts=1 on v0.3.10,
 // opening a sorted first page per ID batch rejects even singletons after
 // the first batch. A whole checkpoint must fit in one capture. On Lite
@@ -105,7 +115,11 @@ func TestLocalAntflyCheckpointRead(t *testing.T) {
 		proofs[key] = fmt.Sprintf("%x", digest)
 	}
 	require.NoError(t, client.Batch(ctx, table, rows, nil))
-	reads := &proofReadClient{SyncClient: client}
+	reader := *client
+	if !nativeSourceLite() {
+		reader.Client = &http.Client{Transport: retainedCheckpointTransport{}, Timeout: time.Minute}
+	}
+	reads := &proofReadClient{SyncClient: &reader}
 	writer, err := NewSyncWriterWithIdentity(reads, table, testSourceID, "", items, true)
 	require.NoError(t, err)
 	ok, err := writer.RestorePublicationProofs(ctx, proofs)
@@ -113,10 +127,17 @@ func TestLocalAntflyCheckpointRead(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, writer.verified, count)
 	require.Len(t, reads.snapshots, 3)
-	require.Empty(t, reads.snapshots[0])
-	require.True(t, reads.snapshots[1] == reads.snapshots[2])
+	require.True(t, reads.snapshots[0] == "", "the first page must open a fresh view")
 	if nativeSourceLite() {
-		require.Empty(t, reads.snapshots[1])
+		require.True(t, reads.firstView.LiveRead)
+		require.True(t, reads.firstView.Snapshot == "")
+	} else {
+		require.False(t, reads.firstView.LiveRead)
+		require.True(t, reads.firstView.Snapshot != "", "expected a retained checkpoint view")
+	}
+	// Compare tokens without including the capability in a failure message.
+	for i, snapshot := range reads.snapshots[1:] {
+		require.True(t, snapshot == reads.firstView.Snapshot, "page %d did not use the initial read source", i+2)
 	}
 }
 
