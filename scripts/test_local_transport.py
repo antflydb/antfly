@@ -5915,7 +5915,13 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
     rolling = [r for r in receipts.values() if r["roll_order"] != "direct"]
     assert len(rolling) == 8
     assert {r["cold_rows_per_voter"] for r in rolling} == {31}
-    assert {r["plaintext_primaries"] for r in rolling} == {9}
+    assert {(r["storage_mode"], r["plaintext_primaries"]) for r in rolling} == {
+        ("document", 18),
+        ("relational", 9),
+    }
+    for row in receipts.values():
+        if row["roll_order"] == "direct":
+            assert row["plaintext_primaries"] == 3 * row["shards"]
     assert {r["verified_data_stores"] for r in rolling} == {42}
     for row in rolling:
         assert row["rejected_rows_per_voter"] == (
@@ -5949,6 +5955,7 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
         {"protection": "primary"},
         {"backup_format": "native"},
         {"plaintext_primaries": 3},
+        {"plaintext_primaries": 9},  # Omits every control-table replica.
         {"verified_data_stores": 21},
         {"unchanged_envelopes": 41},
         {"restarted_processes": 3},

@@ -651,6 +651,9 @@ def released_transfer_profile(
     # protection also verifies the root projection and each shard's WAL and apply.
     stores = 3 * (1 + 2 * shards)
     rolling = order != "direct"
+    # Only the rolling document source owns an additional control table
+    # on each voter. Only the requested table is restored.
+    source_tables = 2 if rolling and kind == "document" else 1
     # Rolling retains two seeds, six distinct writes, one overwritten progress
     # row and a final write per shard. Each restore adds one more before restart.
     return {
@@ -660,7 +663,7 @@ def released_transfer_profile(
         "backup_format": archive,
         "protection": protection,
         "shards": shards,
-        "plaintext_primaries": 3 * shards,
+        "plaintext_primaries": 3 * shards * source_tables,
         "verified_data_stores": stores if protection == "primary" else 2 * stores,
         "restarted_processes": 6,
         "cold_rows_per_voter": (10 if rolling else 1) * shards + 1,
