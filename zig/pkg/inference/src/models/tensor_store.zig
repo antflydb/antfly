@@ -29,6 +29,8 @@ const gguf_mod = @import("../gguf/root.zig");
 const c_file = if (builtin.os.tag == .freestanding) struct {
     pub const MmapRegion = struct {
         data: []u8 = &.{},
+        /// Never read: `init` always fails, so no region exists here.
+        fd: std.posix.fd_t = undefined,
 
         pub fn init(_: std.mem.Allocator, _: []const u8) !MmapRegion {
             return error.UnsupportedOnFreestanding;
