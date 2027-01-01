@@ -14459,7 +14459,7 @@ test "A4B stage detail isolates one real routed layer and folds into FFN" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return ANTFLY_METAL_STAGE_FFN"));
 }
 
-test "A4B exact-shape expert kernels have an umbrella gate and rollback" {
+test "A4B exact-shape expert kernels have an exact geometry gate" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
@@ -14467,7 +14467,6 @@ test "A4B exact-shape expert kernels have an umbrella gate and rollback" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_linear_id_a4b_down"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "hidden_size == 2816u && inter_size == 704u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_experts == 128u && top_k == 8u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"specialized_id\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_a4b_q4_0_id_replay"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint32_t route_values[8] = { 0u, 17u, 33u, 49u, 65u, 81u, 97u, 127u }"));
 }
@@ -14853,14 +14852,13 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     ));
 }
 
-test "A4B local HD256 flash prefill has exact geometry admission and a rollback switch" {
+test "A4B local HD256 flash prefill has exact geometry admission" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 16u && num_kv_heads == 8u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 1024u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"flash_prefill_hd256\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_a4b_flash_prefill_hd256: enabled=1 heads=16 kv_heads=8 window=1024"));
 }
 
