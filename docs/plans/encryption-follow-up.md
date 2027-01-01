@@ -120,6 +120,33 @@ in 944.68 s. Report `340a669509bf` matched the expected cases and
 tool fingerprints. The container used loopback clusters and a simulated
 GCS audit. No hosted backup or cloud identity participated.
 
+### Linux SQL session registration
+
+The [Better Auth remote job](https://github.com/antflydb/antfly/actions/runs/53182109830/job/164726031305)
+lost its server during concurrent SQL registration. One connection
+open reproduced the abort. Both Linux x86_64 Debug builds below used
+the same target and stripped configuration with local inference disabled.
+Of the 7,344 checked inputs, only the public server configuration and
+its two listener integrations changed.
+
+| CLI | Observation |
+| --- | --- |
+| `322df0c240bf` at [790170245f](https://github.com/antflydb/antfly/commit/790170245f) | The first connection open aborted on a 16 MiB worker in QEMU. Log `1e5bc7392919`. |
+| `cf11476742b5` at [b1c11520f9](https://github.com/antflydb/antfly/commit/b1c11520f9) | The first open, read and close passed. Three rounds of 24 concurrent registrations retained all connection IDs until readback and close. Both QEMU and a separate Ubuntu container reported a clean server exit. Logs `3417cdda3e20` and `1bdabd93afe7`. |
+
+The public listener now uses the catalog worker stack budget for
+registration. The standalone restart and configuration check passed
+in component log `d09c83d00100`. The four
+[remote Vitest cases](../../ts/packages/better-auth/test/remote.test.ts)
+passed on the second CLI in an offline Linux container with Node 24.16.0
+in 52.04 s, log `7d9cc5bbf3a6`.
+
+The same Linux build produced eight runtime and storage archives,
+manifest `65bb3ec8409f`. Both GNU readelf (`39f3885d4584`) and LLVM
+readelf (`a43fe0c6a967`) passed the ownership checks using llvm-nm for
+defined symbols. The tools render some long private names differently.
+The archive hashes, defined endpoints and all ownership decisions agreed.
+
 ### Voter replacement and grant withdrawal
 
 On macOS arm64 the stripped Debug CLI `ba506484c0a4` passed both
