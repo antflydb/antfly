@@ -661,14 +661,19 @@ def test_enrollment_snapshot_retries_only_proven_authority_loss(monkeypatch, pro
             assert now == 10
 
 
-def _boot_observation(metadata_url, table_id=None, *, node=2):
+def _boot_observation(metadata_url, table_id=None, *, node=2, timeout_s=4):
     query = {"node": node}
     if table_id is not None:
         query["binding_table"] = table_id
-    return _catalog_read(metadata_url, {"sql_relation_boot_read": query}, grant="admin")
+    return _catalog_read(
+        metadata_url,
+        {"sql_relation_boot_read": query},
+        grant="admin",
+        timeout_s=timeout_s,
+    )
 
 
-def _catalog_read(metadata_url, request, *, grant="read"):
+def _catalog_read(metadata_url, request, *, grant="read", timeout_s=4):
     body = json.dumps(request).encode()
     response = requests.post(
         metadata_url + "/internal/v1/system-catalog",
@@ -677,15 +682,19 @@ def _catalog_read(metadata_url, request, *, grant="read"):
             **internal_service_headers(),
             **setting_authority_header(body, grant),
             "Content-Type": "application/json",
-            "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
+            "X-Antfly-Raft-Mutation-Remaining-Ms": str(
+                max(1, min(3000, int(timeout_s * 1000)))
+            ),
             "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
             "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
         },
-        timeout=4,
+        timeout=timeout_s,
+        allow_redirects=False,
     )
     if response.status_code in (409, 503, 504):
         return None
     response.raise_for_status()
+    assert response.status_code == 200
     return response.json()
 
 
@@ -1668,9 +1677,9 @@ def _local_address_unavailable(error):
     return False
 
 
-def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45, replacement=None):
-    # CREATE already returned. Only repeat the read proving publication.
-    # The recovery check without a new CREATE uses a single direct read.
+def _wait_for_fk_read(read, *, timeout_s, request_limit, retry_not_found=False):
+    # Only for positive observations. A missed read cannot establish
+    # that a voter is fenced or that a write had no effect.
     deadline = time.monotonic() + timeout_s
 
     def observe():
@@ -1678,18 +1687,29 @@ def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45, replacement=None
         if remaining <= 0:
             return None
         try:
-            table_id = _public_fk_table_id(
-                writer, name, timeout_s=min(5, remaining), replacement=replacement
-            )
+            result = read(min(request_limit, remaining))
         except requests.ReadTimeout:
             return None
         except requests.ConnectionError as err:
             if not _local_address_unavailable(err):
                 raise
             return None
-        return table_id if time.monotonic() < deadline else None
+        return result if time.monotonic() < deadline else None
 
-    return wait_until(observe, timeout_s=timeout_s, retry_not_found=True)
+    return wait_until(observe, timeout_s=timeout_s, retry_not_found=retry_not_found)
+
+
+def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45, replacement=None):
+    # CREATE already returned. Only repeat the read proving publication.
+    # The recovery check without a new CREATE uses a single direct read.
+    return _wait_for_fk_read(
+        lambda budget: _public_fk_table_id(
+            writer, name, timeout_s=budget, replacement=replacement
+        ),
+        timeout_s=timeout_s,
+        request_limit=5,
+        retry_not_found=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1907,6 +1927,10 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
 
 def _replacement_boot(metadata, node, old_boot, *, require_fk=False):
     current = _boot_observation(metadata, node=node)
+    return _validate_replacement(current, node, old_boot, require_fk=require_fk)
+
+
+def _validate_replacement(current, node, old_boot, *, require_fk=False):
     if not current or not current["registration_current"]:
         return None
     previous = old_boot["record"]
@@ -1926,6 +1950,22 @@ def _replacement_boot(metadata, node, old_boot, *, require_fk=False):
     return boot
 
 
+def _wait_for_ready_fk_owner(metadata, node, previous, *, timeout_s=120):
+    def read(budget):
+        current = _boot_observation(metadata, node=node, timeout_s=budget)
+        boot = _validate_replacement(current, node, previous)
+        return current if boot and boot["phase"] == "ready" else None
+
+    return _wait_for_fk_read(read, timeout_s=timeout_s, request_limit=4)
+
+
+def _require_recovering_fk_owner(metadata, node, previous):
+    # Use a direct observation while the parent is stopped. A missed
+    # catalog read or an old registration cannot establish the fence.
+    boot = _replacement_boot(metadata, node, previous)
+    assert boot and boot["phase"] == "recovering"
+
+
 def _restart_private_fk_owner(cluster, index, metadata, previous, gate):
     cluster.restart_crashed_node(metadata=False, index=index)
     if gate is None:
@@ -1941,6 +1981,93 @@ def _restart_private_fk_owner(cluster, index, metadata, previous, gate):
     assert after, cluster.debug_logs()
     gate.heal()
     return after
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["recovered", "late", "denied", "wrong-key", "stale", "recovering", "unavailable"],
+)
+def test_fk_owner_poll_requires_exact_live_boot_within_deadline(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import helpers
+
+    node = 5
+    previous = dict(
+        registration_current=True,
+        sql_binding_pq_key_id=[9] * 32,
+        record=dict(
+            node_id=node,
+            identity={"node_id": node},
+            phase="ready",
+            generation=3,
+            instance=[1],
+        ),
+    )
+    replacement = dict(
+        previous["record"], generation=4, instance=[2], unclean_restart=True
+    )
+    current = dict(previous, record=replacement)
+    now = 0
+    calls = []
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setitem(globals(), "time", clock)
+    monkeypatch.setattr(helpers, "time", clock)
+    monkeypatch.setitem(globals(), "internal_service_headers", dict)
+    monkeypatch.setitem(globals(), "setting_authority_header", lambda *_: {})
+
+    def post(url, *, data, headers, timeout, allow_redirects):
+        assert url == "http://catalog.invalid/internal/v1/system-catalog"
+        assert json.loads(data) == {"sql_relation_boot_read": {"node": node}}
+        assert not allow_redirects
+        assert int(headers["X-Antfly-Raft-Mutation-Remaining-Ms"]) == min(
+            3000, timeout * 1000
+        )
+        calls.append(timeout)
+        if len(calls) == 1 and case not in ("recovering", "unavailable"):
+            try:
+                raise OSError(errno.EADDRNOTAVAIL, "local port unavailable")
+            except OSError as err:
+                raise requests.ConnectionError() from err
+        response = requests.Response()
+        response.status_code = {"denied": 403, "unavailable": 503}.get(case, 200)
+        if case == "late":
+            sleep(timeout)
+        if case == "wrong-key":
+            current["sql_binding_pq_key_id"] = [8] * 32
+        if case == "recovering":
+            replacement["phase"] = "recovering"
+        response._content = json.dumps(
+            previous if case == "stale" else current
+        ).encode()
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    metadata = "http://catalog.invalid"
+    if case in ("recovering", "unavailable"):
+        if case == "recovering":
+            _require_recovering_fk_owner(metadata, node, previous)
+        else:
+            with pytest.raises(AssertionError):
+                _require_recovering_fk_owner(metadata, node, previous)
+        assert calls == [4]
+    elif case in ("wrong-key", "denied"):
+        with pytest.raises(
+            AssertionError if case == "wrong-key" else requests.HTTPError
+        ):
+            _wait_for_ready_fk_owner(metadata, node, previous, timeout_s=3)
+        assert calls == [3, 2]
+    else:
+        observed = _wait_for_ready_fk_owner(metadata, node, previous, timeout_s=3)
+        if case == "recovered":
+            assert observed == current and calls == [3, 2]
+        else:
+            assert observed is None and now == 3
 
 
 @pytest.mark.parametrize("index", [0, 1])
@@ -2075,7 +2202,7 @@ def test_encrypted_private_fk_owner_loss(
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
 
-    def ready(after=0, node=node):
+    def ready(node):
         observed = _boot_observation(metadata, node=node)
         if (
             observed
@@ -2083,7 +2210,7 @@ def test_encrypted_private_fk_owner_loss(
             and observed.get("sql_binding_pq_key_id")
         ):
             boot = observed["record"]
-            if boot and boot["phase"] == "ready" and boot["generation"] > after:
+            if boot and boot["phase"] == "ready" and boot["generation"] > 0:
                 return observed
         return None
 
@@ -2325,7 +2452,7 @@ def test_encrypted_private_fk_owner_loss(
             assert not blocked["parent_canceled"]
             assert "lost_parent_boots" not in blocked
             assert directory.is_dir()
-            assert not ready(before["record"]["generation"])
+            _require_recovering_fk_owner(metadata, node, before)
             # Crash with an outstanding receipt. The recovered child must
             # neither forget its journal nor adopt the old private image.
             _committed_private_retirement(root, job, wait=True)
@@ -2367,8 +2494,8 @@ def test_encrypted_private_fk_owner_loss(
                     assert not progress["parent_canceled"]
                     assert progress["native_initialized"] == image
                     assert waiting.is_file() and directory.is_dir()
-                    assert not ready(before["record"]["generation"])
-    after = wait_until(lambda: ready(before["record"]["generation"]), timeout_s=120)
+                    _require_recovering_fk_owner(metadata, node, before)
+    after = _wait_for_ready_fk_owner(metadata, node, before)
     assert after, cluster.debug_logs()
     assert after["record"]["unclean_restart"]
     assert before["sql_binding_pq_key_id"] == after["sql_binding_pq_key_id"]
@@ -2424,7 +2551,7 @@ def test_encrypted_private_fk_owner_loss(
         cluster.restart_crashed_node(metadata=True, index=2)
     trash.unlink()
     cluster.restart_crashed_node(metadata=False, index=0)
-    replayed = wait_until(lambda: ready(after["record"]["generation"]), timeout_s=120)
+    replayed = _wait_for_ready_fk_owner(metadata, node, after)
     assert replayed and replayed["record"]["unclean_restart"], cluster.debug_logs()
     assert replayed["sql_binding_pq_key_id"] == before["sql_binding_pq_key_id"]
     assert _catalog_read(metadata, query) == terminal
@@ -2438,12 +2565,7 @@ def test_encrypted_private_fk_owner_loss(
         owner_node = cluster.data_node_ids[index]
         if table_id in lost_tables:
             loss = losses[lost_tables.index(table_id)]
-            recovered_parent = wait_until(
-                lambda prior=old_boot, owner=owner_node: ready(
-                    prior["record"]["generation"], owner
-                ),
-                timeout_s=120,
-            )
+            recovered_parent = _wait_for_ready_fk_owner(metadata, owner_node, old_boot)
             assert recovered_parent and recovered_parent["record"]["unclean_restart"], (
                 cluster.debug_logs()
             )
