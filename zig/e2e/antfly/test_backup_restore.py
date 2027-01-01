@@ -15507,8 +15507,12 @@ def _rotate_raft_snapshots(
 
 def _frozen_statement_detail(exc):
     """Parse the two PGWire receipts accepted by the frozen import fixture."""
+    from recovery.evidence import unique_fields
+
     try:
-        detail = json.loads(exc.diag.message_detail or "{}")
+        detail = json.loads(
+            exc.diag.message_detail or "{}", object_pairs_hook=unique_fields
+        )
     except (ValueError, TypeError):
         return {}
     if not isinstance(detail, dict) or not isinstance(detail.get("retryable"), bool):
@@ -15544,33 +15548,44 @@ def _advance_frozen_checkpoint(db, amount):
     assert result.rowcount == 1
 
 
-def _drive_frozen_compaction(cluster, db, amount):
+_FROZEN_TRANSFER_ROWS = "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
+_FROZEN_LOST_ACK = (
+    "mutation committed but its acknowledgement failed; do not replay this statement",
+    "mutation committed but its acknowledgement could not be prepared; do not replay",
+)
+
+
+def _drive_frozen_compaction(cluster, db, amount, live):
     """Observe a lost reply on a fresh connection without issuing another UPDATE."""
     psycopg = pytest.importorskip("psycopg")
     try:
         _advance_frozen_checkpoint(db, amount)
     except psycopg.errors.StatementCompletionUnknown as exc:
-        # This fixture is the only writer. Each amount is assigned once, in
-        # increasing order, after the import commits 53. A stale read or a
-        # different row cannot establish this particular update.
+        state = psycopg.pq.TransactionStatus
+        status = db.info.transaction_status
         detail = _frozen_statement_detail(exc)
         if (
-            db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            status not in (state.IDLE, state.INERROR)
             or detail.get("retryable") is not False
         ):
             raise
         if "transaction_id" in detail:
-            _observe_committed_transaction(
-                cluster,
-                cluster.pgwire_ports.index(db.info.port),
-                detail["transaction_id"],
-            )
+            issuer = cluster.pgwire_ports.index(db.info.port)
+            if status == state.INERROR:
+                # An uncertain implicit COMMIT retains its transaction and
+                # reports ReadyForQuery E. Disconnect without sending COMMIT
+                # or ROLLBACK. Only the durable owner can resolve the receipt.
+                db.close()
+            _observe_committed_transaction(cluster, issuer, detail["transaction_id"])
+        elif status != state.IDLE or exc.diag.message_primary not in _FROZEN_LOST_ACK:
+            # Only the explicit post-commit acknowledgement diagnostics can
+            # lack an ID. An unidentified unknown outcome is inconclusive.
+            raise
+        # The fixture is the sole writer. Each amount is assigned once and
+        # the random note identifies this import across elections and restarts.
         with cluster.connect() as observer:
             observed = partial(
-                _frozen_read,
-                observer,
-                "SELECT amount FROM frozen_transfer WHERE id = 1",
-                [(amount,)],
+                _frozen_read, observer, _FROZEN_TRANSFER_ROWS, [(1, amount, live)]
             )
             if not wait_until(observed, timeout_s=30):
                 raise
@@ -15581,6 +15596,10 @@ def _drive_frozen_compaction(cluster, db, amount):
     "case",
     [
         "visible",
+        "ack_preparation",
+        "unidentified",
+        "failed_without_id",
+        "duplicate_id",
         "committed",
         "aborted",
         "committed_stale",
@@ -15604,6 +15623,9 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     identified = case in ("committed", "aborted", "committed_stale")
     tx = "a" * 32
     detail = {
+        "duplicate_id": (
+            f'{{"transaction_id":"{tx}","transaction_id":"{tx}","retryable":false}}'
+        ),
         "retryable": '{"retryable":true}',
         "zero": '{"retryable":0}',
         "receipt": '{"retryable":false,"transaction_id":"abc"}',
@@ -15613,12 +15635,22 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     if identified:
         detail = json.dumps(dict(retryable=False, transaction_id=tx))
 
+    primary = {
+        "unidentified": "transaction outcome is unknown; do not replay this statement",
+        "ack_preparation": "mutation committed but its acknowledgement could not be prepared; do not replay",
+    }.get(
+        case,
+        "mutation committed but its acknowledgement failed; do not replay this statement",
+    )
+
     class Unknown(psycopg.errors.StatementCompletionUnknown):
-        diag = SimpleNamespace(message_detail=detail)
+        diag = SimpleNamespace(message_detail=detail, message_primary=primary)
 
     def lose_reply(statement):
         if case == "active":
             info.transaction_status = state.INTRANS
+        if case == "failed_without_id":
+            info.transaction_status = state.INERROR
         raise Unknown()
 
     writer = SimpleNamespace(
@@ -15628,7 +15660,9 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     )
     observer = Mock(autocommit=True)
     stale = case in ("stale", "committed_stale")
-    observer.execute.return_value.fetchall.return_value = [(53 if stale else 54,)]
+    observer.execute.return_value.fetchall.return_value = [
+        (1, 53 if stale else 54, "live")
+    ]
     cluster = SimpleNamespace(
         connect=lambda: nullcontext(observer), pgwire_ports=[1001, 1002]
     )
@@ -15636,11 +15670,12 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
         side_effect=AssertionError("aborted") if case == "aborted" else None
     )
     monkeypatch.setitem(globals(), "_observe_committed_transaction", decision)
-    if case in ("visible", "committed"):
-        _drive_frozen_compaction(cluster, writer, 54)
+    confirmed = case in ("visible", "ack_preparation", "committed")
+    if confirmed:
+        _drive_frozen_compaction(cluster, writer, 54, "live")
     else:
         with pytest.raises(AssertionError if stale or case == "aborted" else Unknown):
-            _drive_frozen_compaction(cluster, writer, 54)
+            _drive_frozen_compaction(cluster, writer, 54, "live")
     if identified:
         decision.assert_called_once_with(cluster, 1, tx)
     else:
@@ -15648,9 +15683,9 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     writer.execute.assert_called_once_with(
         "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
     )
-    if stale or case in ("visible", "committed"):
+    if stale or confirmed:
         observer.execute.assert_called_once_with(
-            "SELECT amount FROM frozen_transfer WHERE id = 1"
+            "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
         )
     else:
         observer.execute.assert_not_called()
@@ -15742,13 +15777,13 @@ def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
         )
 
     update = "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
-    query = "SELECT amount FROM frozen_transfer WHERE id = 1"
+    query = "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
 
     def read(sql):
         assert sql == query
         observe.assert_called_once_with(cluster, 1, tx)
         return SimpleNamespace(
-            fetchall=lambda: [(53 if outcome == "wrong_row" else 54,)]
+            fetchall=lambda: [(1, 53 if outcome == "wrong_row" else 54, "live")]
         )
 
     reader.execute.side_effect = read
@@ -15767,13 +15802,13 @@ def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
     monkeypatch.setattr(time, "sleep", lambda _: None)
     expected = [call(update)] * (2 if outcome == "second_attempt" else 1)
     if outcome in ("committed", "second_attempt"):
-        _drive_frozen_compaction(cluster, db, 54)
+        _drive_frozen_compaction(cluster, db, 54, "live")
     elif outcome in ("aborted", "wrong_row"):
         with pytest.raises(AssertionError):
-            _drive_frozen_compaction(cluster, db, 54)
+            _drive_frozen_compaction(cluster, db, 54, "live")
     else:
         with pytest.raises(Unknown):
-            _drive_frozen_compaction(cluster, db, 54)
+            _drive_frozen_compaction(cluster, db, 54, "live")
         observe.assert_not_called()
     if outcome in ("committed", "second_attempt", "wrong_row"):
         reader.execute.assert_called_once_with(query)
@@ -15782,6 +15817,98 @@ def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
     if outcome == "aborted":
         observe.assert_called_once_with(cluster, 1, tx)
     assert db.execute.call_args_list == expected
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "committed",
+        "aborted",
+        "not_found",
+        "pending",
+        "wrong_id",
+        "duplicate_decision",
+        "volatile",
+        "no_effect",
+        "other_key",
+        "other_import",
+        "extra_row",
+    ],
+)
+def test_frozen_checkpoint_reconciles_failed_implicit_commit(monkeypatch, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    state = psycopg.pq.TransactionStatus
+    tx = "0000000000000002" + "a" * 16
+    info = SimpleNamespace(port=1002, transaction_status=state.IDLE)
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(
+            message_primary="transaction outcome is unknown; do not replay this statement",
+            message_detail=json.dumps(dict(transaction_id=tx, retryable=False)),
+        )
+
+    def fail_update(sql):
+        info.transaction_status = state.INERROR
+        raise Unknown()
+
+    writer = SimpleNamespace(
+        autocommit=True, info=info, execute=Mock(side_effect=fail_update), close=Mock()
+    )
+    observer = Mock(autocommit=True)
+    rows = {
+        "committed": [(1, 54, "live")],
+        "no_effect": [(1, 53, "live")],
+        "other_key": [(2, 54, "live")],
+        "other_import": [(1, 54, "old")],
+        "extra_row": [(1, 54, "live"), (2, 54, "live")],
+    }
+    observer.execute.return_value.fetchall.return_value = rows.get(outcome)
+    cluster = SimpleNamespace(
+        backend="raft",
+        pgwire_ports=[1001, 1002],
+        metadata_public_urls=["http://leader", "http://issuer"],
+        metadata_leader_id_once=Mock(side_effect=[None, 1]),
+        connect=Mock(return_value=nullcontext(observer)),
+    )
+    receipt = dict(
+        transaction_id="f" * 32 if outcome == "wrong_id" else tx,
+        durable=outcome != "volatile",
+        disposition={"aborted": "aborted", "pending": "committed_pending"}.get(
+            outcome, "committed"
+        ),
+    )
+    absent = SimpleNamespace(status_code=404)
+    decision = requests.Response()
+    decision.status_code = 200
+    body = json.dumps(receipt)
+    if outcome == "duplicate_decision":
+        body = '{"disposition":"aborted",' + body[1:]
+    decision._content = body.encode()
+    get = Mock(side_effect=[absent, absent if outcome == "not_found" else decision])
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setitem(
+        globals(), "wait_until", lambda probe, **kwargs: probe() or probe()
+    )
+    error = ValueError if outcome == "duplicate_decision" else AssertionError
+    with nullcontext() if outcome == "committed" else pytest.raises(error):
+        _drive_frozen_compaction(cluster, writer, 54, "live")
+    writer.execute.assert_called_once_with(
+        "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+    )
+    writer.close.assert_called_once_with()
+    assert [call.args[0] for call in get.call_args_list] == [
+        f"http://{host}/transactions/{tx}/status" for host in ("issuer", "leader")
+    ]
+    if outcome in rows:
+        cluster.connect.assert_called_once_with()
+        observer.execute.assert_called_once_with(
+            "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
+        )
+    else:
+        cluster.connect.assert_not_called()
 
 
 _FROZEN_ADMISSION = (
@@ -15905,6 +16032,8 @@ def _observe_committed_transaction(cluster, original, tx):
 
 def _observe_transaction_decision(cluster, original, tx, expected):
     """Follow metadata ownership using only the original durable receipt."""
+    from recovery.evidence import unique_fields
+
     assert re.fullmatch("[0-9a-f]{32}", tx)
     assert expected in ("aborted", "committed")
     observations = {}
@@ -15930,7 +16059,7 @@ def _observe_transaction_decision(cluster, original, tx, expected):
             observations[observer] = response.status_code
             return False
         assert response.status_code == 200, response.status_code
-        receipt = response.json()
+        receipt = response.json(object_pairs_hook=unique_fields)
         assert receipt["transaction_id"] == tx
         assert receipt["durable"] is True
         state = receipt["disposition"]
@@ -15993,7 +16122,7 @@ def test_frozen_commit_observes_only_original_decision(
             durable=not (final and outcome == "volatile"),
             disposition=state,
         )
-        return SimpleNamespace(status_code=200, headers={}, json=lambda: receipt)
+        return SimpleNamespace(status_code=200, headers={}, json=lambda **_: receipt)
 
     expected = "committed" if statement == "COMMIT" else "aborted"
     end = {"unresolved": "outcome_unknown"}.get(outcome, outcome)
@@ -19110,7 +19239,10 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             historical, live = secrets.token_hex(32), secrets.token_hex(32)
-            with cluster.connect() as db:
+            # A lost implicit commit can leave a failed transaction attached.
+            # Close writers directly, without psycopg's context-manager finish.
+            with ExitStack() as writers:
+                db = writers.enter_context(closing(cluster.connect()))
                 db.execute(
                     "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
                 )
@@ -19175,7 +19307,9 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 # retired SQL generation. Drive the full compaction window
                 # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
-                    _drive_frozen_compaction(cluster, db, amount)
+                    _drive_frozen_compaction(cluster, db, amount, live)
+                    if db.closed:
+                        db = writers.enter_context(closing(cluster.connect()))
                 assert wait_until(
                     lambda: (
                         counter(leader_index, publications) >= before + 2
@@ -19211,12 +19345,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     assert wait_until(applied, timeout_s=100), cluster.debug_logs()
                 else:
                     cluster.restart_crashed_node(metadata=False, index=receiver)
-                assert (
-                    db.execute(
-                        "UPDATE frozen_transfer SET amount = 94 WHERE id = 1"
-                    ).rowcount
-                    == 1
-                )
+                _drive_frozen_compaction(cluster, db, 94, live)
                 assert wait_until(
                     lambda: (
                         counter(receiver, "directory_checkpoint_installs") > 0
@@ -19310,8 +19439,8 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 recovered = partial(
                     _frozen_read,
                     db,
-                    "SELECT amount FROM frozen_transfer ORDER BY id",
-                    [(94,)],
+                    _FROZEN_TRANSFER_ROWS,
+                    [(1, 94, live)],
                 )
                 assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
         finally:
