@@ -47,7 +47,8 @@ def run(*args):
 
 
 def previous_sources(ref, dest):
-    """Stage only the reference reader and generated endpoint modules."""
+    """Stage the reference and check the entire reader input inventory."""
+    identical = True
     for directory in (
         "lib/json/src",
         "pkg/antfly-embedded/src/openapi/generated",
@@ -58,10 +59,20 @@ def previous_sources(ref, dest):
         names = run("git", "ls-tree", "--full-tree", "-r", "--name-only", tree)
         output = dest / directory
         output.mkdir(parents=True)
-        for name in names.splitlines():
-            if name.endswith(".zig"):
-                (output / name).parent.mkdir(exist_ok=True, parents=True)
-                (output / name).write_text(run("git", "show", f"{tree}/{name}"))
+        files = {name for name in names.splitlines() if name.endswith(".zig")}
+        local = ROOT / directory
+        local_files = {
+            p.relative_to(local).as_posix() for p in local.rglob("*.zig") if p.is_file()
+        }
+        if files != local_files:
+            identical = False
+        for name in sorted(files):
+            (output / name).parent.mkdir(exist_ok=True, parents=True)
+            data = subprocess.check_output(["git", "show", f"{tree}/{name}"], cwd=ROOT)
+            (output / name).write_bytes(data)
+            if identical and (local / name).read_bytes() != data:
+                identical = False
+    return identical
 
 
 def parse_ns(value):
@@ -607,8 +618,20 @@ def main():
                         exe = ROOT / "zig-out/bin/json-wire"
                         current_exe = folder / "current"
                         shutil.copy2(exe, current_exe)
-                        previous_sources(previous, folder)
-                        prior = measure(mode, op, False, 1, None, candidate, folder)
+                        # Different source roots can perturb Debug layout even
+                        # when every benchmark input matches. Use the same paths
+                        # for that control and still time both executable copies.
+                        identical_sources = previous_sources(previous, folder)
+                        prior = measure(
+                            mode,
+                            op,
+                            False,
+                            1,
+                            None,
+                            candidate,
+                            None if identical_sources else folder,
+                        )
+                        prior["identical_sources"] = identical_sources
                         if (
                             prior["ns_per_op"].keys()
                             != variants[candidate]["ns_per_op"].keys()

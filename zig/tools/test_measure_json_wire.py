@@ -17,6 +17,7 @@
 import contextlib
 import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -32,6 +33,7 @@ from measure_json_wire import (
     over_budget,
     paired_change,
     paired_samples,
+    previous_sources,
     timings,
 )
 
@@ -46,6 +48,34 @@ def result(size=100, peak=100, calls=10, ns=100):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_previous_sources_requires_exact_files_and_bytes(self):
+        with tempfile.TemporaryDirectory() as local, patch("measure_json_wire.ROOT", Path(local)):
+            src = Path(local) / "lib/json/src"
+            src.mkdir(parents=True)
+            probe = src / "probe.zig"
+            probe.write_bytes(b"abc")
+
+            def listing(*args):
+                return "probe.zig" if args[-1].endswith("/json/src") else ""
+
+            def matches():
+                with tempfile.TemporaryDirectory() as dest:
+                    result = previous_sources("ref", Path(dest))
+                    self.assertEqual((Path(dest) / "lib/json/src/probe.zig").read_bytes(), b"abc")
+                    return result
+
+            with patch("measure_json_wire.run", side_effect=listing), patch(
+                "measure_json_wire.subprocess.check_output", return_value=b"abc"
+            ):
+                self.assertTrue(matches())
+                probe.write_bytes(b"abd")
+                self.assertFalse(matches())
+                probe.unlink()
+                self.assertFalse(matches())
+                probe.write_bytes(b"abc")
+                (src / "extra.zig").touch()
+                self.assertFalse(matches())
+
     def test_compare_executables_checks_contents_and_outputs(self):
         paths = (Path("old"), Path("new"))
         with patch.object(Path, "read_bytes", side_effect=[b"abc", b"abc", b"abc", b"abd"]):
