@@ -151,67 +151,6 @@ pub const DeviceToken = struct {
 
 pub const DeviceTokenOutcome = struct { token: usize, token_tensor: ?ops.CT = null };
 pub const DeviceStepEvents = struct { handoff_attempts: usize = 0, handoff_hits: usize = 0, handoff_fallbacks: usize = 0 };
-pub const PendingCandidateRequest = struct {
-    token_ids: []const i64,
-    sequence_length: usize,
-    generated_tokens: usize,
-    input_token_tensor: ops.CT,
-    pure_greedy: bool,
-    grammar_active: bool,
-    prefetch_drain_budget: usize = 4,
-};
-pub const PendingCandidateEvents = struct {
-    tensor_route: ?DeviceRoute = null,
-    scalar_route: ?DeviceRoute = null,
-    attempts: usize = 0,
-    handoff: DeviceStepEvents = .{},
-};
-pub const PendingCandidate = union(enum) { tensor: ops.CT, scalar: DeviceTokenOutcome, declined };
-
-pub const DeviceStepRequest = struct {
-    token_ids: []const i64,
-    sequence_length: usize,
-    input_token_tensor: ?ops.CT = null,
-    sampling: ?graph_mod.model_runtime.SamplingConfig = null,
-    prefetch_drain_budget: usize = 4,
-};
-pub const DeviceStepResult = union(enum) { token: DeviceTokenOutcome, logits: []f32, declined };
-
-pub fn metalDirectTailDefault() bool {
-    return true;
-}
-pub fn metalDirectTailEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_METAL_DIRECT_GREEDY", metalDirectTailDefault());
-}
-
-/// The pipelined Metal ABI requires a paged Gemma decoder with PLE
-/// and both direct-greedy and driver-frame routes enabled.
-pub fn metalPipelinedGreedyAvailable(backend: *const ComputeBackend, model: *const gpt_arch.Config, state: *NativeDecodeState) bool {
-    if (backend.kind() != .metal) return false;
-    var decode = BorrowedDecodeStateRuntime.init(state);
-    return decode.kvView() != null and model.family == .gemma and model.hasPle() and
-        metalDirectTailEnabled() and metal_runtime.pipelinedDecodeFrameEnabled();
-}
-
-/// Task semantics that affect physical device-token placement. The runtime
-/// inspects its actual backend/cache/state; no grammar or sampler is retained.
-pub const DeviceRouteRequest = struct {
-    mode: enum { scalar, tensor, seed },
-    generated_tokens: usize,
-    pure_greedy: bool,
-    grammar_active: bool,
-};
-pub const DeviceRoute = enum {
-    eligible,
-    backend_not_device,
-    graph_blocked,
-    first_token_blocked,
-    kv_missing,
-    non_greedy,
-    grammar_blocked,
-    handoff_disabled,
-};
-
 /// The vocabulary head can consume the producer directly, a contiguous row
 /// view, or one gathered tensor for the whole packet. Keep the producer live
 /// until the head returns in all three cases.
@@ -401,10 +340,6 @@ pub const Runtime = struct {
         try self.truncateTo(state, original_count);
     }
 
-    fn classifyDeviceStep(result: DeviceStepResult) @import("invocation_observation.zig").ResultClassification {
-        return .{ .unsupported = result == .declined };
-    }
-
     context: graph_mod.execution.Context,
     graph_cache: ?*graph_mod.cache.GraphCache = null,
     io: ?std.Io = null,
@@ -419,97 +354,6 @@ pub const Runtime = struct {
         activation: []f32,
         next_target_choice: ?u32 = null,
     };
-
-    pub fn deviceRoute(self: *const Runtime, state: *NativeDecodeState, request: DeviceRouteRequest) DeviceRoute {
-        const kind = self.context.cb.kind();
-        // Preserve the seed route's existing opt-out-before-probe behavior.
-        if (if (request.mode == .scalar) kind != .cuda and kind != .metal else kind != .cuda) return .backend_not_device;
-        if (self.graph_cache != null or self.context.compiled_partition_backend != null) return .graph_blocked;
-        var decode = BorrowedDecodeStateRuntime.init(state);
-        if (request.mode != .seed and request.generated_tokens == 0 and decode.kvView() == null) return .first_token_blocked;
-        if (decode.kvView() == null) return .kv_missing;
-        if (request.mode != .scalar and !request.pure_greedy) return .non_greedy;
-        if (request.grammar_active) return .grammar_blocked;
-        return .eligible;
-    }
-
-    /// A pending greedy step keeps the original tensor-only -> scalar device
-    /// fallback order. Each accepted callback retains its own observation;
-    /// this selector neither wraps a second invocation nor publishes a token.
-    pub fn pendingCandidate(self: *Runtime, state: *NativeDecodeState, request: PendingCandidateRequest, events: *PendingCandidateEvents) !PendingCandidate {
-        if (!request.pure_greedy or request.grammar_active) return .declined;
-        if (try self.pendingTensorCandidate(state, request, null, events)) |tensor| return .{ .tensor = tensor };
-        events.attempts += 1;
-        events.scalar_route = self.deviceRoute(state, .{ .mode = .scalar, .generated_tokens = request.generated_tokens, .pure_greedy = request.pure_greedy, .grammar_active = request.grammar_active });
-        if (events.scalar_route.? != .eligible) return .declined;
-        return switch (try self.forwardDeviceStep(state, .{ .token_ids = request.token_ids, .sequence_length = request.sequence_length, .input_token_tensor = request.input_token_tensor, .prefetch_drain_budget = request.prefetch_drain_budget }, &events.handoff)) {
-            .token => |value| .{ .scalar = value },
-            .declined => .declined,
-            .logits => |values| {
-                // Only sampled device steps return logits. This operation has
-                // no sampling request and cannot replay a submitted fallback.
-                self.context.allocator.free(values);
-                return error.InvalidModelOutput;
-            },
-        };
-    }
-
-    /// Tensor-only lookahead must never resolve a scalar or select another
-    /// physical forward after the pending position has been reserved. The
-    /// regular pending selector shares this first attempt before its scalar
-    /// fallback; actual route and partial callback events remain caller-owned.
-    pub fn pendingTensorCandidate(self: *Runtime, state: *NativeDecodeState, request: PendingCandidateRequest, resolved_input_owner: ?*?ops.CT, events: *PendingCandidateEvents) !?ops.CT {
-        events.attempts += 1;
-        events.tensor_route = self.deviceRoute(state, .{ .mode = .tensor, .generated_tokens = request.generated_tokens, .pure_greedy = request.pure_greedy, .grammar_active = request.grammar_active });
-        if (events.tensor_route.? != .eligible) return null;
-        return self.forwardDeviceTokenTensor(state, request.sequence_length, request.input_token_tensor, request.prefetch_drain_budget, resolved_input_owner, &events.handoff);
-    }
-
-    pub fn forwardDeviceStep(self: *Runtime, state: *NativeDecodeState, request: DeviceStepRequest, events: *DeviceStepEvents) !DeviceStepResult {
-        return @import("invocation_observation.zig").callContextOperationClassified(&self.context, .decode_step, classifyDeviceStep, @This().forwardDeviceStepUnobserved, .{ self, state, request, events });
-    }
-
-    fn forwardDeviceStepUnobserved(self: *Runtime, state: *NativeDecodeState, request: DeviceStepRequest, events: *DeviceStepEvents) !DeviceStepResult {
-        const cb = self.context.cb;
-        const allocator = self.context.allocator;
-        const model = self.context.gpt_config.*;
-        const kind = cb.kind();
-        var physical = BorrowedDecodeStateRuntime.init(state);
-        if (request.sampling) |sampling| {
-            if (kind != .metal or model.family != .gemma or !model.hasPle() or !metalDirectTailEnabled()) return .declined;
-            cb.drainPrefetchBudget(request.prefetch_drain_budget);
-            var decode = physical.makeDecodeContext(request.sequence_length, 1);
-            try self.context.bindDecoderCleanup(&decode);
-            if (try decoder_gated_runtime.forwardSampledToken(cb, allocator, model, model.num_hidden_layers, request.token_ids[request.sequence_length - 1], request.sequence_length, &decode, sampling, request.token_ids[0..request.sequence_length])) |token| {
-                if (token < 0) return error.InvalidModelOutput;
-                return .{ .token = .{ .token = @intCast(token) } };
-            }
-            if (try decoder_gated_runtime.forwardLastLogits(cb, allocator, model, model.num_hidden_layers, request.token_ids[request.sequence_length - 1], request.sequence_length, &decode)) |logits|
-                return .{ .logits = logits };
-            return .declined;
-        }
-        cb.drainPrefetchBudget(request.prefetch_drain_budget);
-        var decode = physical.makeDecodeContext(request.sequence_length, 1);
-        try self.context.bindDecoderCleanup(&decode);
-        if (kind == .metal and model.family == .gemma and model.hasPle() and metalDirectTailEnabled()) {
-            if (try decoder_gated_runtime.forwardGreedyToken(cb, allocator, model, model.num_hidden_layers, request.token_ids[request.sequence_length - 1], request.sequence_length, &decode)) |token| {
-                if (token < 0) return error.InvalidModelOutput;
-                return .{ .token = .{ .token = @intCast(token) } };
-            }
-        }
-        if (request.input_token_tensor) |tensor| {
-            {
-                events.handoff_attempts += 1;
-                if (try gpt_arch.forwardGreedyLastTokenFromTokenTensor(cb, allocator, model, tensor, 1, request.sequence_length, &decode)) |result| {
-                    events.handoff_hits += 1;
-                    return .{ .token = .{ .token = result.token_id, .token_tensor = result.token_tensor } };
-                }
-                events.handoff_fallbacks += 1;
-            }
-        }
-        const ids = request.token_ids[request.sequence_length - 1 .. request.sequence_length];
-        return .{ .token = .{ .token = try gpt_arch.forwardGreedyLastToken(cb, allocator, model, ids, 1, request.sequence_length, &decode) } };
-    }
 
     pub fn forwardDeviceTokenTensor(self: *Runtime, state: *NativeDecodeState, sequence_length: usize, input: ops.CT, drain_budget: usize, resolved_input_owner: ?*?ops.CT, events: *DeviceStepEvents) !?ops.CT {
         return @import("invocation_observation.zig").callContextOperation(&self.context, .decode_step, @This().forwardDeviceTokenTensorUnobserved, .{ self, state, sequence_length, input, drain_budget, resolved_input_owner, events });
@@ -2192,42 +2036,6 @@ fn populateDeviceStepWeights(store: *@import("../ops/native_compute.zig").Weight
     try fixture.putWeight(store, "model.norm.weight", &.{4}, 1);
 }
 
-fn checkActualDeviceStep(cb_value: ComputeBackend, reference_value: ComputeBackend) !void {
-    const a = std.testing.allocator;
-    const cb = &cb_value;
-    const reference = &reference_value;
-    const config = @import("../models/gpt.zig").Config{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .vocab_size = 4, .weight_tying = true, .norm_type = .rms_norm, .position_encoding = .rope };
-    var state = NativeDecodeState.initContiguous(a);
-    defer state.deinit();
-    try state.notePrefill(2);
-    var borrowed = BorrowedDecodeStateRuntime.init(&state);
-    const decode = borrowed.makeDecodeContext(2, 1);
-    const expected = try gpt_arch.forwardGreedyLastToken(reference, a, config, &.{1}, 1, 2, &decode);
-    var numerical = Runtime{ .context = .{ .allocator = a, .cb = cb, .gpt_config = &config, .weight_semantics = .traced_decoder } };
-    var events = DeviceStepEvents{};
-    const result = try numerical.forwardDeviceStep(&state, .{ .token_ids = &.{ 0, 1 }, .sequence_length = 2 }, &events);
-    try std.testing.expect(result == .token);
-    defer if (result.token.token_tensor) |tensor| cb.free(tensor);
-    try std.testing.expectEqual(expected, result.token.token);
-    try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
-    try std.testing.expectEqualDeep(DeviceStepEvents{}, events);
-    // An unsupported physical sampled frame is a pre-numerical decline; the
-    // task retains its canonical sampler and full-logits compatibility route.
-    const declined = try numerical.forwardDeviceStep(&state, .{ .token_ids = &.{ 0, 1 }, .sequence_length = 2, .sampling = .{ .temperature = 0.5 } }, &events);
-    try std.testing.expect(declined == .declined);
-    try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
-    try std.testing.expectEqualDeep(DeviceStepEvents{}, events);
-}
-
-test "decoder device step matches independent Native greedy output without advancing task state" {
-    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
-    try @import("../ops/media_residency_test.zig").onNative(populateDeviceStepWeights, checkActualDeviceStep);
-}
-
-test "decoder device step preserves actual Metal greedy output and pre-numerical sampled decline" {
-    try @import("../ops/media_residency_test.zig").onMetal(populateDeviceStepWeights, checkActualDeviceStep);
-}
-
 const DecoderObservationFixture = struct {
     const session_mod = @import("../backends/session.zig");
     const helper = @import("../ops/media_residency_test.zig");
@@ -2385,12 +2193,8 @@ test "physical decoder publishes actual Metal prefill decode and explicit submis
 
 fn checkDevicePlacementOwner(cb: ComputeBackend, _: ComputeBackend) !void {
     const a = std.testing.allocator;
-    const cfg = @import("testing/decoder.zig").config();
     var state = NativeDecodeState.initContiguous(a);
     defer state.deinit();
-    const physical = Runtime{ .context = .{ .allocator = a, .cb = &cb, .gpt_config = &cfg } };
-    const route = physical.deviceRoute(&state, .{ .mode = .scalar, .generated_tokens = 0, .pure_greedy = true, .grammar_active = false });
-    try std.testing.expectEqual(if (cb.kind() == .native) DeviceRoute.backend_not_device else DeviceRoute.first_token_blocked, route);
     try std.testing.expectEqual(@as(usize, 0), state.total_tokens);
     // The same real backend and lane are used for placement and cancellation.
     // No copied callback table is accepted as evidence of a device route.
@@ -2580,67 +2384,6 @@ test "physical decoder Metal head rows preserve borrowed source selected slice a
     try @import("../ops/media_residency_test.zig").onMetal(populateDeviceStepWeights, checkPhysicalHeadRows);
 }
 
-fn checkActualPendingCandidate(cb_value: ComputeBackend, _: ComputeBackend) !void {
-    const a = std.testing.allocator;
-    const cb = &cb_value;
-    const config = @import("../models/gpt.zig").Config{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .vocab_size = 4, .weight_tying = true, .norm_type = .rms_norm, .position_encoding = .rope };
-    const kv = @import("../runtime/root.zig").kv;
-    var manager = kv.manager.KvManager.init(a);
-    defer manager.deinit();
-    const pool = try manager.addPool(.{ .backend = if (cb.kind() == .metal) .metal else .native, .dtype = .f32, .page_size_tokens = 4, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 4, .store_cpu_bytes = false });
-    var state = NativeDecodeState.initPaged(a, &manager, pool, null);
-    defer state.deinit();
-    try state.notePrefill(2);
-    var numerical = Runtime{ .context = .{ .allocator = a, .cb = cb, .gpt_config = &config, .weight_semantics = .traced_decoder } };
-    const input = (try cb.fromInt32Shape(&.{1}, &.{ 1, 1 })) orelse return error.UnsupportedBackend;
-    defer cb.free(input);
-    var events = PendingCandidateEvents{};
-    const request = PendingCandidateRequest{ .token_ids = &.{ 0, 1 }, .sequence_length = 2, .generated_tokens = 1, .input_token_tensor = input, .pure_greedy = true, .grammar_active = false };
-    var tensor_events = PendingCandidateEvents{};
-    try std.testing.expect(try numerical.pendingTensorCandidate(&state, request, null, &tensor_events) == null);
-    try std.testing.expectEqual(@as(usize, 1), tensor_events.attempts);
-    try std.testing.expectEqual(DeviceRoute.backend_not_device, tensor_events.tensor_route.?);
-    try std.testing.expect(tensor_events.scalar_route == null);
-    try std.testing.expectEqual(@as(usize, 0), tensor_events.handoff.handoff_attempts);
-    try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
-    if (cb.kind() == .metal) {
-        // This actual backend declines the CUDA-only tensor route, then runs
-        // the original scalar callback against its real model/current KV view.
-        var expected_events = DeviceStepEvents{};
-        const expected = try numerical.forwardDeviceStep(&state, .{ .token_ids = request.token_ids, .sequence_length = 2, .input_token_tensor = input }, &expected_events);
-        defer if (expected == .token) if (expected.token.token_tensor) |tensor| cb.free(tensor);
-        try std.testing.expect(expected == .token);
-        const actual = try numerical.pendingCandidate(&state, request, &events);
-        defer if (actual == .scalar) if (actual.scalar.token_tensor) |tensor| cb.free(tensor);
-        try std.testing.expect(actual == .scalar);
-        try std.testing.expectEqual(expected.token.token, actual.scalar.token);
-        try std.testing.expectEqual(DeviceRoute.backend_not_device, events.tensor_route.?);
-        try std.testing.expectEqual(DeviceRoute.eligible, events.scalar_route.?);
-        try std.testing.expectEqualDeep(expected_events, events.handoff);
-    } else {
-        try std.testing.expect(try numerical.pendingCandidate(&state, request, &events) == .declined);
-        try std.testing.expectEqual(DeviceRoute.backend_not_device, events.tensor_route.?);
-        try std.testing.expectEqual(DeviceRoute.backend_not_device, events.scalar_route.?);
-        try std.testing.expectEqualDeep(DeviceStepEvents{}, events.handoff);
-    }
-    try std.testing.expectEqual(@as(usize, 2), events.attempts);
-    try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
-    var grammar_events = PendingCandidateEvents{};
-    var grammar_request = request;
-    grammar_request.grammar_active = true;
-    try std.testing.expect(try numerical.pendingCandidate(&state, grammar_request, &grammar_events) == .declined);
-    try std.testing.expectEqualDeep(PendingCandidateEvents{}, grammar_events);
-}
-
-test "pending candidate preserves actual Native pre-numerical decline and mapped attempts" {
-    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
-    try @import("../ops/media_residency_test.zig").onNative(populateDeviceStepWeights, checkActualPendingCandidate);
-}
-
-test "pending candidate keeps actual Metal tensor decline scalar fallback output and handoff counts" {
-    try @import("../ops/media_residency_test.zig").onMetal(populateDeviceStepWeights, checkActualPendingCandidate);
-}
-
 fn checkActualPredictorWindow(cb_value: ComputeBackend, _: ComputeBackend) !void {
     const a = std.testing.allocator;
     const cb = &cb_value;
@@ -2701,113 +2444,4 @@ fn checkActualPredictorWindow(cb_value: ComputeBackend, _: ComputeBackend) !void
 test "predictor verification window preserves actual Native mapped rows cached first pending suffix and rollback" {
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     try @import("../ops/media_residency_test.zig").onNative(populateDeviceStepWeights, checkActualPredictorWindow);
-}
-
-fn checkActualCudaPendingCandidates(cb_value: ComputeBackend, _: ComputeBackend) !void {
-    const a = std.testing.allocator;
-    const cb = &cb_value;
-    const config = @import("../models/gpt.zig").Config{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .vocab_size = 4, .weight_tying = true, .norm_type = .rms_norm, .position_encoding = .rope };
-    const kv = @import("../runtime/root.zig").kv;
-    var manager = kv.manager.KvManager.init(a);
-    defer manager.deinit();
-    const pool = try manager.addPool(.{ .backend = .cuda, .dtype = .f32, .page_size_tokens = 2, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 4, .store_cpu_bytes = false });
-    var state = NativeDecodeState.initPaged(a, &manager, pool, null);
-    defer state.deinit();
-    try state.notePrefill(2);
-    var numerical = Runtime{ .context = .{ .allocator = a, .cb = cb, .gpt_config = &config, .weight_semantics = .traced_decoder } };
-    const input = (try cb.fromInt32Shape(&.{1}, &.{ 1, 1 })) orelse return error.UnsupportedBackend;
-    defer cb.free(input);
-    const request = PendingCandidateRequest{ .token_ids = &.{ 0, 1 }, .sequence_length = 2, .generated_tokens = 1, .input_token_tensor = input, .pure_greedy = true, .grammar_active = false };
-    var physical = BorrowedDecodeStateRuntime.init(&state);
-    const decode = physical.makeDecodeContext(2, 1);
-    if (decode.kv_cache == null) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(usize, 1), decode.query_sequence_len);
-
-    const Check = struct {
-        fn clear(backend: *const ComputeBackend, value: PendingCandidate) void {
-            switch (value) {
-                .tensor => |tensor| backend.free(tensor),
-                .scalar => |token| if (token.token_tensor) |tensor| backend.free(tensor),
-                .declined => {},
-            }
-        }
-        fn resolve(backend: *const ComputeBackend, allocator: std.mem.Allocator, value: PendingCandidate) !?usize {
-            return switch (value) {
-                .tensor => |tensor| try (DeviceToken{ .backend = backend, .tensor = tensor }).resolve(allocator),
-                .scalar => |token| token.token,
-                .declined => null,
-            };
-        }
-    };
-
-    // Reproduce the old lookahead adapter directly: route metadata followed
-    // by the SAME tensor callback, with no scalar fallback or host selection.
-    var original_tensor_events = PendingCandidateEvents{ .attempts = 1 };
-    original_tensor_events.tensor_route = numerical.deviceRoute(&state, .{ .mode = .tensor, .generated_tokens = 1, .pure_greedy = true, .grammar_active = false });
-    const original_tensor = if (original_tensor_events.tensor_route.? == .eligible)
-        try numerical.forwardDeviceTokenTensor(&state, 2, input, request.prefetch_drain_budget, null, &original_tensor_events.handoff)
-    else
-        null;
-    defer if (original_tensor) |tensor| cb.free(tensor);
-    var lookahead_events = PendingCandidateEvents{};
-    const lookahead = try numerical.pendingTensorCandidate(&state, request, null, &lookahead_events);
-    defer if (lookahead) |tensor| cb.free(tensor);
-    try std.testing.expectEqualDeep(original_tensor_events, lookahead_events);
-    try std.testing.expectEqual(@as(usize, 1), lookahead_events.attempts);
-    try std.testing.expect(lookahead_events.scalar_route == null);
-    try std.testing.expectEqual(original_tensor == null, lookahead == null);
-    if (original_tensor) |tensor| {
-        try std.testing.expectEqual(try (DeviceToken{ .backend = cb, .tensor = tensor }).resolve(a), try (DeviceToken{ .backend = cb, .tensor = lookahead.? }).resolve(a));
-        try std.testing.expectEqual(@as(usize, 1), lookahead_events.handoff.handoff_hits);
-    }
-
-    // Independently reproduce the old candidate's tensor-then-scalar adapter
-    // sequence. Actual default/opt-out policy controls every eligibility check;
-    // this fixture never forces a route or changes a backend table.
-    var original_events = PendingCandidateEvents{ .attempts = 1 };
-    original_events.tensor_route = numerical.deviceRoute(&state, .{ .mode = .tensor, .generated_tokens = 1, .pure_greedy = true, .grammar_active = false });
-    var original: PendingCandidate = .declined;
-    if (original_events.tensor_route.? == .eligible) {
-        if (try numerical.forwardDeviceTokenTensor(&state, 2, input, request.prefetch_drain_budget, null, &original_events.handoff)) |tensor| original = .{ .tensor = tensor };
-    }
-    if (original == .declined) {
-        original_events.attempts += 1;
-        original_events.scalar_route = numerical.deviceRoute(&state, .{ .mode = .scalar, .generated_tokens = 1, .pure_greedy = true, .grammar_active = false });
-        if (original_events.scalar_route.? == .eligible) {
-            const result = try numerical.forwardDeviceStep(&state, .{ .token_ids = request.token_ids, .sequence_length = 2, .input_token_tensor = input, .prefetch_drain_budget = request.prefetch_drain_budget }, &original_events.handoff);
-            original = switch (result) {
-                .token => |token| .{ .scalar = token },
-                .declined => .declined,
-                .logits => |values| {
-                    a.free(values);
-                    return error.UnexpectedSampledPendingResult;
-                },
-            };
-        }
-    }
-    defer Check.clear(cb, original);
-    var actual_events = PendingCandidateEvents{};
-    const actual = try numerical.pendingCandidate(&state, request, &actual_events);
-    defer Check.clear(cb, actual);
-    try std.testing.expectEqual(std.meta.activeTag(original), std.meta.activeTag(actual));
-    try std.testing.expectEqualDeep(original_events, actual_events);
-    try std.testing.expectEqual(try Check.resolve(cb, a, original), try Check.resolve(cb, a, actual));
-    try std.testing.expect(actual != .declined);
-    if (actual == .tensor) try std.testing.expectEqual(@as(usize, 1), actual_events.attempts);
-    if (actual == .scalar) try std.testing.expectEqual(@as(usize, 2), actual_events.attempts);
-    try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
-    try std.testing.expectEqual(@as(usize, 2), manager.tokenCount(state.sequence_id.?).?);
-    var guarded = request;
-    guarded.grammar_active = true;
-    var guarded_events = PendingCandidateEvents{};
-    try std.testing.expect(try numerical.pendingCandidate(&state, guarded, &guarded_events) == .declined);
-    try std.testing.expectEqualDeep(PendingCandidateEvents{}, guarded_events);
-    guarded = request;
-    guarded.pure_greedy = false;
-    try std.testing.expect(try numerical.pendingCandidate(&state, guarded, &guarded_events) == .declined);
-    try std.testing.expectEqualDeep(PendingCandidateEvents{}, guarded_events);
-}
-
-test "CUDA pending candidates preserve original tensor scalar callback sequence and tensor only lookahead" {
-    try @import("../ops/media_residency_test.zig").onCuda(populateDeviceStepWeights, checkActualCudaPendingCandidates);
 }
