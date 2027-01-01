@@ -1762,14 +1762,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 try collectPendingDocumentUnitSparseChunkEmbeddings(alloc, db, &entry, &sparse_pending);
                 const runtime = S.ownerField(db, "enrichment_runtime").*;
-                const dense_embedder = if (runtime) |rt| rt.config.dense_embedder else null;
-                const sparse_embedder = if (runtime) |rt| rt.config.sparse_embedder else null;
+                var dense_embedder = if (runtime) |rt| rt.config.dense_embedder else null;
+                var sparse_embedder = if (runtime) |rt| rt.config.sparse_embedder else null;
 
-                if (dense_embedder) |provider| {
-                    for (dense_pending.items) |*pending| pending.generation = try preparation_memo.generation(provider, pending.embedding_name);
+                if (dense_embedder) |*provider| {
+                    provider.* = provider.withRequestContext(preparation_memo.context);
+                    for (dense_pending.items) |*pending| pending.generation = try preparation_memo.generation(provider.*, pending.embedding_name);
                 }
-                if (sparse_embedder) |provider| {
-                    for (sparse_pending.items) |*pending| pending.revision = @as(?[32]u8, try preparation_memo.sparseRevision(provider, pending.embedding_name));
+                if (sparse_embedder) |*provider| {
+                    provider.* = provider.withRequestContext(preparation_memo.context);
+                    for (sparse_pending.items) |*pending| pending.generation = try preparation_memo.sparseGeneration(provider.*, pending.embedding_name);
                 }
 
                 var ordinal = first;
@@ -8302,15 +8304,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer alloc.free(doc_key);
                 pending.reprocess_generation = try enrichment_runtime_mod.embeddingReprocessGeneration(runtime, doc_key, pending.embedding_name);
             }
-            if (pending.revision == null) pending.revision = @as(?[32]u8, try sparse_embedder.captureRevision(alloc, pending.embedding_name));
+            if (pending.generation == null) pending.generation = try sparse_embedder.captureGeneration(alloc, pending.embedding_name);
             try flushGeneratedSparseChunkBatch(
                 alloc,
                 runtime,
-                sparse_embedder,
+                sparse_embedder.withGeneration(pending.generation.?),
                 pending.embedding_name,
                 pending.producer_json,
                 pending.reprocess_generation.?,
-                pending.revision.?,
+                pending.generation.?.revision,
                 artifact_writes,
                 sparse_embeddings,
                 pending.sources.items,

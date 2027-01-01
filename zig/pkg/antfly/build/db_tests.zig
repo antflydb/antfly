@@ -541,6 +541,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "parallel dense inference preserves order",
         "forced dense generations",
         "commit requirements sparse execution pins",
+        "ordered artifact inventory legacy direct sparse writes",
         "storage.db.enrichment.enrichment_runtime.test.enrichment extractSourceText with template error directive fails instead of returning text",
         "storage.db.enrichment.enrichment_runtime.test.enrichment extractSourceText empty fields and templates share no output while preserving whitespace",
         "storage.db.enrichment.enrichment_runtime.test.enrichment foreground catch up reconciles retry state after checkpoint apply",

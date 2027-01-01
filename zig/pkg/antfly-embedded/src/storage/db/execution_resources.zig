@@ -1634,7 +1634,7 @@ pub const PendingDocumentUnitDenseChunkEmbedding = struct {
 };
 
 pub const PendingDocumentUnitSparseChunkEmbedding = struct {
-    revision: ??[32]u8 = null,
+    generation: ?embedder_mod.SparseEmbedder.Generation = null,
     reprocess_generation: ?u64 = null,
     embedding_name: []const u8,
     producer_json: []const u8,

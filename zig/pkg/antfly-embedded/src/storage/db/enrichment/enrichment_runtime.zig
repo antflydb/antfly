@@ -6366,6 +6366,16 @@ fn computationKey(provider: embedder_mod.DenseEmbedder, namespace: ?[32]u8, name
     return base;
 }
 
+// Publication rechecks the generation later, after a worker might already
+// have reused a memoized vector. Check an observed, unenforced alias once
+// per computed batch before making its results visible to other workers.
+fn validateDenseMemoFill(provider: embedder_mod.DenseEmbedder, runtime: *EnrichmentRuntime, name: []const u8) !void {
+    const lease = provider.part_lease orelse return;
+    const caps = lease.capabilities orelse return;
+    if (caps.model_revision != null or caps.observed_model_revision == null) return;
+    try requireDenseGeneration(runtime, provider, runtime.alloc, name, .{ .lease = lease }, null);
+}
+
 fn cacheableVector(vector: []const f32, dims: u32) bool {
     if (vector.len != dims) return false;
     for (vector) |value| if (!std.math.isFinite(value)) return false;
@@ -6378,7 +6388,11 @@ fn embedDenseWithRetry(provider: embedder_mod.DenseEmbedder, runtime: *Enrichmen
     try runtime.active_provider_guard.check();
     if (reuse_computation) if (try cache.lookup(cache.ptr, runtime.alloc, key)) |vector| return vector;
     const vector = try embedDenseWithRetryUncached(provider, runtime, name, text, dims);
-    if (cacheableVector(vector, dims)) cache.remember(cache.ptr, key, vector);
+    errdefer runtime.alloc.free(vector);
+    if (cacheableVector(vector, dims)) {
+        try validateDenseMemoFill(provider, runtime, name);
+        cache.remember(cache.ptr, key, vector);
+    }
     return vector;
 }
 
@@ -6417,9 +6431,12 @@ fn embedDenseBatchWithRetryLimits(provider: embedder_mod.DenseEmbedder, runtime:
             for (computed) |vector| runtime.alloc.free(vector);
             return error.InvalidEmbeddingResponse;
         }
-        for (computed, misses.items) |vector, index| {
-            vectors[index] = vector;
-            if (keys[index]) |key| if (cacheableVector(vector, dims)) cache.remember(cache.ptr, key, vector);
+        // Transfer ownership before validation so the common error path
+        // also frees newly computed vectors on cancellation or alias drift.
+        for (computed, misses.items) |vector, index| vectors[index] = vector;
+        try validateDenseMemoFill(provider, runtime, name);
+        for (misses.items) |index| {
+            if (keys[index]) |key| if (cacheableVector(vectors[index], dims)) cache.remember(cache.ptr, key, vectors[index]);
         }
     }
     return vectors;
@@ -6521,6 +6538,27 @@ test "forced dense generations recompute cached vectors and refresh the memo" {
     try std.testing.expectError(error.EmbedRequestFailed, embedDenseWithRetry(provider, &runtime, "model", "same", 1, false));
     try std.testing.expectEqual(@as(usize, 3), harness.calls);
     try std.testing.expectEqual(@as(usize, 2), harness.remembered);
+
+    const Alias = struct {
+        fn lease(ptr: *anyopaque, _: Allocator, _: []const u8, _: ?inference_request_context.RequestContext) !inference_work.CapabilityLease {
+            const state: *Harness = @ptrCast(@alignCast(ptr));
+            return .{ .capabilities = .{
+                .task = .embed,
+                .input_modalities = .{ .text = true },
+                .input_granularity = .item,
+                .output = .embedding,
+                .observed_model_revision = @splat(@as(u8, @intCast(state.calls))),
+            } };
+        }
+    };
+    harness.reject = false;
+    var floating = provider;
+    floating.resolve_part_lease_fn = Alias.lease;
+    const planned = floating.withTextGeneration(try floating.captureTextGeneration(alloc, "model"));
+    try std.testing.expectError(error.EnrichmentSourceChanged, embedDenseBatchWithRetry(planned, &runtime, "model", &texts, 1, &mixed));
+    try std.testing.expectError(error.EnrichmentSourceChanged, embedDenseWithRetry(planned, &runtime, "model", "same", 1, false));
+    try std.testing.expectEqual(@as(usize, 2), harness.remembered);
+    try std.testing.expectEqual(@as(f32, 2), harness.cached);
 }
 
 fn captureDenseGeneration(runtime: *EnrichmentRuntime, provider: embedder_mod.DenseEmbedder, alloc: Allocator, name: []const u8, context: ?inference_request_context.RequestContext) !embedder_mod.DenseEmbedder.TextGeneration {
@@ -7124,17 +7162,24 @@ fn captureDenseCacheRevision(runtime: *EnrichmentRuntime, provider: embedder_mod
     return revision;
 }
 
-fn captureSparseRevision(runtime: *EnrichmentRuntime, provider: embedder_mod.SparseEmbedder, alloc: Allocator, name: []const u8, foreground: ?inference_request_context.RequestContext) !?[32]u8 {
+fn captureSparseGeneration(runtime: *EnrichmentRuntime, provider: embedder_mod.SparseEmbedder, alloc: Allocator, name: []const u8, foreground: ?inference_request_context.RequestContext) !embedder_mod.SparseEmbedder.Generation {
     const guard = runtime.active_provider_guard;
     var cancellation: AssetInvocationCancellation = undefined;
     const scoped = provider.withRequestContext(scopedEmbeddingRequestContext(runtime, foreground, provider.request_context, &cancellation));
     try checkEmbeddingInvocationOwner(runtime, guard, scoped.request_context);
-    const revision = scoped.captureRevision(alloc, name) catch |err| {
+    const generation = scoped.captureGeneration(alloc, name) catch |err| {
         try checkEmbeddingInvocationOwner(runtime, guard, scoped.request_context);
         return classifyProviderCancellation(err, guard, false);
     };
     try checkEmbeddingInvocationOwner(runtime, guard, scoped.request_context);
-    return revision;
+    return generation;
+}
+
+fn requireSparseGeneration(runtime: *EnrichmentRuntime, provider: embedder_mod.SparseEmbedder, alloc: Allocator, name: []const u8, generation: embedder_mod.SparseEmbedder.Generation, foreground: ?inference_request_context.RequestContext) !void {
+    var current = provider;
+    current.captured_generation = null;
+    const observed = try captureSparseGeneration(runtime, current, alloc, name, foreground);
+    if (!generation.matches(observed)) return error.EnrichmentSourceChanged;
 }
 
 fn embedSparseWithRetry(
@@ -11573,10 +11618,10 @@ test "enrichment cancellation defers dense sparse and multimodal provider calls 
     runtime.active_provider_guard.deadline_ns = std.math.maxInt(u64);
     const context = assetProviderRequestContext(&runtime);
     mock.expected_deadline = context.deadline_ns;
-    const revision = try captureSparseRevision(&runtime, controlled_sparse, std.testing.allocator, "sparse", context);
-    try requireChunkProviderRevision(&runtime, std.testing.allocator, request, null, controlled_sparse, .{}, revision, context);
+    const sparse_generation = try captureSparseGeneration(&runtime, controlled_sparse, std.testing.allocator, "sparse", context);
+    try requireChunkProviderRevision(&runtime, std.testing.allocator, request, null, controlled_sparse, sparse_generation, context);
     mock.cancel_revision = true;
-    try std.testing.expectError(error.EnrichmentWaitCanceled, requireChunkProviderRevision(&runtime, std.testing.allocator, request, null, controlled_sparse, .{}, revision, context));
+    try std.testing.expectError(error.EnrichmentWaitCanceled, requireChunkProviderRevision(&runtime, std.testing.allocator, request, null, controlled_sparse, sparse_generation, context));
     try std.testing.expectEqual(@as(usize, 3), mock.revision_calls);
 
     mock.inherited.store(false, .release);
@@ -39772,12 +39817,12 @@ fn chunkVectorAtRevision(request: enrichment_types.GeneratedEnrichmentRequest, t
     return if (request.kind == .dense_embedding) metadata.header.kind == .dense_embedding and metadata.dense_dimensions == request.expected_dims else metadata.header.kind == .sparse_embedding;
 }
 
-fn requireChunkProviderRevision(runtime: *EnrichmentRuntime, a: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, generation: embedder_mod.DenseEmbedder.TextGeneration, revision: ?[32]u8, context: inference_request_context.RequestContext) !void {
+fn requireChunkProviderRevision(runtime: *EnrichmentRuntime, a: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, generation: embedder_mod.DenseEmbedder.TextGeneration, context: inference_request_context.RequestContext) !void {
     try checkEnrichmentExecutionContext(runtime, context);
     if (dense) |provider| try requireDenseGeneration(runtime, provider, a, requestEmbeddingName(request), generation, context);
     const guard = runtime.active_provider_guard;
     const foreground = if (guard.deadline_ns != null or guard.cancellation.ptr != null) context else null;
-    if (sparse) |provider| if (!std.meta.eql(revision, try captureSparseRevision(runtime, provider, a, requestEmbeddingName(request), foreground))) return error.EnrichmentSourceChanged;
+    if (sparse) |provider| try requireSparseGeneration(runtime, provider, a, requestEmbeddingName(request), generation, foreground);
     try checkEnrichmentExecutionContext(runtime, context);
 }
 
@@ -40092,11 +40137,19 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
     // match this deployed generation before a completed census can be reused.
     const context = assetProviderRequestContext(runtime);
     try checkEnrichmentExecutionContext(runtime, context);
-    const text_generation = if (shared) |batch| batch.generation else if (dense) |provider| try captureDenseGeneration(runtime, provider, alloc, requestEmbeddingName(request), context) else embedder_mod.DenseEmbedder.TextGeneration{};
     const guard = runtime.active_provider_guard;
     const sparse_foreground = if (guard.deadline_ns != null or guard.cancellation.ptr != null) context else null;
-    const sparse_revision = if (sparse) |provider| try captureSparseRevision(runtime, provider, alloc, requestEmbeddingName(request), sparse_foreground) else null;
-    const execution_revision = if (dense != null) text_generation.revision else sparse_revision;
+    const text_generation = if (shared) |batch|
+        batch.generation
+    else if (dense) |provider|
+        try captureDenseGeneration(runtime, provider, alloc, requestEmbeddingName(request), context)
+    else if (sparse) |provider|
+        try captureSparseGeneration(runtime, provider, alloc, requestEmbeddingName(request), sparse_foreground)
+    else
+        return error.InvalidArgument;
+    // Only an explicit execution revision binds receipts and persisted hashes.
+    // Carry observed revisions in the lease while this batch is in flight.
+    const execution_revision = text_generation.revision;
     try checkEnrichmentExecutionContext(runtime, context);
     const publication = @import("../artifact_chunk_vector_publication.zig");
     const logical = @import("../artifact_chunk_cursor.zig");
@@ -40297,7 +40350,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
             if (!publishing) try observation.?.requireCurrent(&read, request.doc_key);
         }
         if (validated_complete) {
-            try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, sparse_revision, context);
+            try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, context);
             return switch (try driveOrderedChunkVectorCensus(runtime, alloc, request, .{}, submission)) {
                 .complete => true,
                 .pending => error.ArtifactPublicationPending,
@@ -40305,7 +40358,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
             };
         }
         if (!publishing) {
-            try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, sparse_revision, context);
+            try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, context);
             census.?.observation = observation.?;
             census.?.enumerated = exhausted;
             var prepared_checkpoint = try checkpoints.Prepared.init(alloc, census.?);
@@ -40421,9 +40474,9 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                 if (dense_vectors.?.len != texts.items.len) return error.InvalidEmbeddingResponse;
                 try requireDenseGeneration(runtime, provider, alloc, requestEmbeddingName(request), text_generation, null);
             } else if (sparse) |provider| {
-                sparse_vectors = try embedSparseBatchWithRetry(provider, runtime, requestEmbeddingName(request), texts.items);
+                sparse_vectors = try embedSparseBatchWithRetry(provider.withGeneration(text_generation), runtime, requestEmbeddingName(request), texts.items);
                 if (sparse_vectors.?.len != texts.items.len) return error.InvalidEmbeddingResponse;
-                if (!std.meta.eql(sparse_revision, try captureSparseRevision(runtime, provider, alloc, requestEmbeddingName(request), sparse_foreground))) return error.EnrichmentSourceChanged;
+                try requireSparseGeneration(runtime, provider, alloc, requestEmbeddingName(request), text_generation, sparse_foreground);
             } else return error.InvalidArgument;
             succeeded = true;
         }
@@ -40434,12 +40487,12 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
             if (!item.failed) break true;
         } else false;
         if (shared == null or publishes_locally)
-            try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, sparse_revision, context);
+            try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, context);
         var vector_index: usize = 0;
         for (items.items) |*item| {
             if (item.failed) continue;
             const value = if (item.carried) |carried| try alloc.dupe(u8, carried) else if (item.precomputed) |vector| try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, item.model_hash.?, vector) else if (item.text) |text| blk: {
-                const hash = retainedTextEmbeddingHashAtRevision(request, text, if (dense != null) text_generation.revision else sparse_revision);
+                const hash = retainedTextEmbeddingHashAtRevision(request, text, execution_revision);
                 const encoded = if (dense_vectors) |values|
                     try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, hash, values[vector_index])
                 else
@@ -40467,7 +40520,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
     // Verify every accepted vector against its current provider generation
     // before permitting the census driver to certify these proofs.
     if (!publishing) {
-        try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, sparse_revision, context);
+        try requireChunkProviderRevision(runtime, alloc, request, dense, sparse, text_generation, context);
         if (try driveOrderedChunkVectorCensus(runtime, alloc, request, .{}, submission) == .complete) return true;
     }
     // Enumerating members is not an exact-input stream-completion certificate.
@@ -40807,12 +40860,14 @@ fn processMaterializedChunkSparseRequest(
     request: enrichment_types.GeneratedEnrichmentRequest,
     chunk_artifact_name: []const u8,
     embedding_artifact_name: []const u8,
-    sparse_embedder: embedder_mod.SparseEmbedder,
+    provider: embedder_mod.SparseEmbedder,
     consumer_indexes: []const []const u8,
     window: *GeneratedReplayWindow,
 ) !void {
-    if (try processOrderedChunkVectorRequest(runtime, request, null, sparse_embedder, consumer_indexes)) return;
-    const revision = try captureSparseRevision(runtime, sparse_embedder, runtime.alloc, embedding_artifact_name, foregroundProviderRequestContext(runtime));
+    if (try processOrderedChunkVectorRequest(runtime, request, null, provider, consumer_indexes)) return;
+    const generation = try captureSparseGeneration(runtime, provider, runtime.alloc, embedding_artifact_name, foregroundProviderRequestContext(runtime));
+    const sparse_embedder = provider.withGeneration(generation);
+    const revision = generation.revision;
     const max_window_items = generatedReplayWindowItems();
     const max_batch_items = effectiveRequestEmbedBatchItems(runtime, request);
     const max_batch_bytes = requestEmbedBatchBytes(runtime.alloc, request);
@@ -44786,8 +44841,8 @@ fn processSparseEmbedding(
             return;
         }
 
-        const chunk_revision = try captureSparseRevision(runtime, sparse_embedder, runtime.alloc, embedding_artifact_name, foregroundProviderRequestContext(runtime));
-        const chunk_embeddings = try buildChunkSparseEmbeddingsFromSources(runtime, request, sparse_embedder, consumer_indexes, source_set.sources, chunk_revision);
+        const chunk_generation = try captureSparseGeneration(runtime, sparse_embedder, runtime.alloc, embedding_artifact_name, foregroundProviderRequestContext(runtime));
+        const chunk_embeddings = try buildChunkSparseEmbeddingsFromSources(runtime, request, sparse_embedder.withGeneration(chunk_generation), consumer_indexes, source_set.sources, chunk_generation.revision);
         defer {
             for (chunk_embeddings) |embedding| freeDerivedSparseEmbedding(runtime.alloc, embedding);
             runtime.alloc.free(chunk_embeddings);
@@ -44819,7 +44874,8 @@ fn processSparseEmbedding(
     defer runtime.alloc.free(raw);
     var input = try captureProducerInput(runtime, request, doc_store_key, raw);
     defer if (input) |*token| token.deinit();
-    const revision = try captureSparseRevision(runtime, sparse_embedder, runtime.alloc, embedding_artifact_name, foregroundProviderRequestContext(runtime));
+    const generation = try captureSparseGeneration(runtime, sparse_embedder, runtime.alloc, embedding_artifact_name, foregroundProviderRequestContext(runtime));
+    const revision = generation.revision;
     // Only protocol 17 can carry an execution identity or an output guard.
     if (input) |*token| {
         var read = try runtime.store.beginProbe();
@@ -44856,14 +44912,14 @@ fn processSparseEmbedding(
 
     noteEmbedBatchStarted(runtime, consumer_indexes, 1, source_text.len, source_text.len);
     const embed_started_ns = runtime.clock.nowRealtimeNs();
-    var sparse = embedSparseWithRetry(sparse_embedder, runtime, embedding_artifact_name, source_text) catch |err| {
+    var sparse = embedSparseWithRetry(sparse_embedder.withGeneration(generation), runtime, embedding_artifact_name, source_text) catch |err| {
         noteEmbedBatchFinished(runtime, consumer_indexes, 1, source_text.len, source_text.len, elapsedNsSince(runtime, embed_started_ns), false);
         return err;
     };
     noteEmbedBatchFinished(runtime, consumer_indexes, 1, source_text.len, source_text.len, elapsedNsSince(runtime, embed_started_ns), true);
     defer finishActivePostprocess(runtime);
     defer sparse.deinit(runtime.alloc);
-    if (!std.meta.eql(revision, try captureSparseRevision(runtime, sparse_embedder, runtime.alloc, embedding_artifact_name, foregroundProviderRequestContext(runtime)))) return error.EnrichmentSourceChanged;
+    try requireSparseGeneration(runtime, sparse_embedder, runtime.alloc, embedding_artifact_name, generation, foregroundProviderRequestContext(runtime));
     const payload = try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(runtime.alloc, source_hash, sparse.indices, sparse.values);
     defer runtime.alloc.free(payload);
     if (input) |*token| return enqueueProducerArtifact(runtime, token, artifact_key, payload);
@@ -55215,6 +55271,31 @@ test "ordered artifact inventory legacy direct sparse writes fence the source an
         calls: usize = 0,
         generation: u8 = 1,
         rewrite: bool = false,
+        change_during_call: bool = false,
+
+        fn resolve(ptr: *anyopaque, _: Allocator, _: []const u8, _: ?inference_request_context.RequestContext) !embedder_mod.SparseEmbedder.Generation {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .lease = .{ .capabilities = .{
+                .task = .embed,
+                .input_modalities = .{ .text = true },
+                .input_granularity = .item,
+                .output = .embedding,
+                .observed_model_revision = @splat(self.generation),
+            } } };
+        }
+
+        fn planned(ptr: *anyopaque, a: Allocator, name: []const u8, texts: []const []const u8, _: ?inference_request_context.RequestContext, plan: embedder_mod.SparseEmbedder.Generation) ![]embedder_mod.SparseEmbedding {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(plan.revision == null);
+            try std.testing.expectEqual(self.generation, plan.cacheRevision().?[0]);
+            try std.testing.expectEqual(@as(usize, 1), texts.len);
+            const result = try a.alloc(embedder_mod.SparseEmbedding, 1);
+            errdefer a.free(result);
+            result[0] = try embed(ptr, a, name, texts[0]);
+            if (self.change_during_call) self.generation += 1;
+            return result;
+        }
+
         fn revision(ptr: *anyopaque, _: Allocator, _: []const u8) !?[32]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return @splat(self.generation);
@@ -55290,6 +55371,21 @@ test "ordered artifact inventory legacy direct sparse writes fence the source an
     harness.generation = 2;
     try processSparseEmbedding(runtime, request, &cache, &window);
     try std.testing.expectEqual(@as(usize, 3), harness.calls);
+
+    // An unpinned model must not cross a known weight change mid-call.
+    // Once accepted, its artifact remains reusable after a later change.
+    const previous = try Stored.hash(&db, output);
+    runtime.config.sparse_embedder.?.resolve_generation_fn = Harness.resolve;
+    runtime.config.sparse_embedder.?.sparse_embed_batch_planned_fn = Harness.planned;
+    harness.change_during_call = true;
+    try std.testing.expectError(error.EnrichmentSourceChanged, processSparseEmbedding(runtime, request, &cache, &window));
+    try std.testing.expectEqual(previous, try Stored.hash(&db, output));
+    harness.change_during_call = false;
+    try processSparseEmbedding(runtime, request, &cache, &window);
+    try std.testing.expectEqual(retainedTextEmbeddingHashAtRevision(request, "newer", null), (try Stored.hash(&db, output)).?);
+    harness.generation += 1;
+    try processSparseEmbedding(runtime, request, &cache, &window);
+    try std.testing.expectEqual(@as(usize, 5), harness.calls);
 }
 
 test "ordered artifact inventory chunk vector callback publishes and retires without reinference after acceptance" {

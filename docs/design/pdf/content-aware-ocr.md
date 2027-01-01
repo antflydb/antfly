@@ -190,7 +190,11 @@ Pairing both v6 outputs with ten saved grounding responses from the same image b
 A successful grounding pass may still omit words. Compare the detected
 regions to literal spans, excluding generated descriptions. A retained
 rectangular HTML table can account for a group of cell detections only
-when its grid and the geometry agree. Keep uncertain cells in the
+when its grid and the geometry agree. Count a populated header as one
+row and require its boxes to align with the body. Ignore a completely
+empty generated header. Mixed headers, merged cells and missing boxes
+remain ambiguous. Count the header toward the 1,024-cell limit and
+require at least two body rows. Keep uncertain cells in the
 unresolved evidence and flag the page for review. A coarse table box alone
 cannot localize missing text to a particular cell. Plan recovery for
 independent uncovered regions outside the table, and keep unrelated
@@ -810,9 +814,12 @@ search alias.
 
 For a LightOnOCR grounded read, periodically check a bounded suffix of
 generated tokens for a short cycle. Stop only on a degenerate image list,
-a solid run of mask characters, or an uninterrupted run of identical clock
-readings in a small, narrow text block. Keep decoding repeated table cells
-and ordinary numeric rows. A stop reports output truncation and preserves
+a solid run of mask characters, an uninterrupted run of identical clock
+readings in a small, narrow text block, or a zero fill in a tiny image.
+The last case requires one image at most 160 pixels on each axis,
+a valid grounded text box, a single numeric line and at least 256
+consecutive zero tokens. Unknown dimensions disable this check.
+Keep decoding repeated table cells and ordinary numeric rows. A stop reports output truncation and preserves
 the recovery path. It never turns a partial generation into a transcript.
 
 A scanned page can have just two short hidden text lines and a visible
