@@ -29925,21 +29925,52 @@ test "httpx agent generation remote inference retains request deadlines and canc
     }
 }
 
-test "httpx agent generation refused by the generator is a terminal retrieval upstream failure" {
+test "httpx agent generation reports refused and dropped generator connections as terminal upstream failures" {
     const a = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
     const io = io_impl.io();
+    const Upstream = struct {
+        fn serve(server: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            server.handleOne() catch |err| {
+                failure.* = err;
+            };
+        }
+    };
     // Close a dynamically assigned listener before the first model round.
-    var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
-    defer request.deinit();
-    const body = blk: {
+    const refused = blk: {
         var upstream = try httpx.TestServer.start(a, io, &.{});
         defer upstream.deinit();
-        break :blk try std.fmt.allocPrint(a,
-            \\{{"query":"hello?","queries":[{{"table":"docs"}}],"stream":false,"max_internal_iterations":2,"steps":{{"generation":{{}}}},"generator":{{"provider":"openai","model":"fixture","api_key":"unused","url":"{s}/v1"}}}}
-        , .{upstream.baseUrl()});
+        break :blk try a.dupe(u8, upstream.baseUrl());
     };
+    defer a.free(refused);
+    try expectRetrievalGeneratorFailure(io, refused);
+
+    // Once a POST has been received, losing its response is ambiguous.
+    for ([_]httpx.testing_mod.ResponseSpec{
+        .{ .disconnect_before_response = true },
+        .{ .body = "{\"choices\":[]}", .truncate_body_at = 5 },
+    }) |spec| {
+        var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/v1/chat/completions", .respond = spec }});
+        defer upstream.deinit();
+        var failure: ?anyerror = null;
+        var group = std.Io.Group.init;
+        try group.concurrent(io, Upstream.serve, .{ &upstream, &failure });
+        defer group.cancel(io);
+        try expectRetrievalGeneratorFailure(io, upstream.baseUrl());
+        try group.await(io);
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
+    }
+}
+
+fn expectRetrievalGeneratorFailure(io: std.Io, url: []const u8) !void {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
+    defer request.deinit();
+    const body = try std.fmt.allocPrint(a,
+        \\{{"query":"hello?","queries":[{{"table":"docs"}}],"stream":false,"max_internal_iterations":2,"steps":{{"generation":{{}}}},"generator":{{"provider":"openai","model":"fixture","api_key":"unused","url":"{s}/v1"}}}}
+    , .{url});
     defer a.free(body);
     request.body = body;
     var status = AuthStatusSource{};

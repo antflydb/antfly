@@ -38124,7 +38124,7 @@ fn queryBuilderFailureResponse(alloc: std.mem.Allocator, err: anyerror) !context
         error.EmbedRateLimited => try contextualRetryableTextResponse(alloc, 429, "query embedding rate limited"),
         error.EmbedTransientFailure => try contextualQueryTemporarilyUnavailableResponse(alloc, .query_embedding_temporarily_unavailable),
         error.EmbedUpstreamFailure => try contextual_operations.jsonErrorAlloc(alloc, 502, "query embedding provider failed"),
-        error.Timeout => try contextual_operations.jsonErrorAlloc(alloc, 504, "query embedding timed out"),
+        error.Timeout => try contextual_operations.jsonErrorAlloc(alloc, 504, "query planning timed out"),
         else => {
             warnError("query builder failed", err);
             return err;
@@ -74210,6 +74210,11 @@ test "query builder incomplete generation preserves upstream failure and budget 
     try std.testing.expect(std.mem.indexOf(u8, parsed.value.object.get("message").?.string, "token budget") != null);
     for (response.headers) |header| try std.testing.expect(!std.ascii.eqlIgnoreCase(header.name, "Retry-After"));
     try std.testing.expect(try generationOutputErrorResponse(a, error.InvalidQueryBuilderRequest) == null);
+
+    var timeout = try queryBuilderFailureResponse(a, error.Timeout);
+    defer timeout.deinit(a);
+    try std.testing.expectEqual(@as(u16, 504), timeout.status);
+    try std.testing.expect(std.mem.indexOf(u8, timeout.body, "query planning timed out") != null);
 }
 
 test "query builder dependency 503 responses preserve public retry contract" {

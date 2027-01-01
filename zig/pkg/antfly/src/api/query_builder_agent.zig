@@ -55,11 +55,10 @@ pub const GenerationRunner = struct {
     }
 };
 
-fn specialistGenerationError(err: anyerror) anyerror {
-    return switch (err) {
-        error.InferenceOutputIncomplete, error.GeneratorConnectionRefused, error.GeneratorTransportFailure => err,
-        else => error.UnsupportedQueryBuilderGeneration,
-    };
+/// A deterministic plan can replace an unsupported specialist or an invalid
+/// plan. Do not hide an operational failure by returning a different query.
+fn canFallbackToDeterministicPlan(err: anyerror) bool {
+    return err == error.UnsupportedQueryBuilderGeneration or err == error.InvalidQueryBuilderGeneration;
 }
 
 pub fn buildQueryBuilderResponse(
@@ -2168,12 +2167,10 @@ pub fn buildQueryBuilderResponseWithContext(
         table_context.plan_validator,
         generation_runner,
         &warnings,
-    ) catch |err| switch (err) {
-        error.UnsupportedQueryBuilderGeneration, error.InvalidQueryBuilderGeneration => blk: {
-            try warnings.append(alloc, "Generator-backed full-text query building failed, so the deterministic full-text builder was used.");
-            break :blk try buildQueryBuilderQuery(alloc, request, effective_intent, effective_fields, &warnings);
-        },
-        else => return err,
+    ) catch |err| blk: {
+        if (!canFallbackToDeterministicPlan(err)) return err;
+        try warnings.append(alloc, "Generator-backed full-text query building failed, so the deterministic full-text builder was used.");
+        break :blk try buildQueryBuilderQuery(alloc, request, effective_intent, effective_fields, &warnings);
     };
     const explanation = try buildQueryBuilderExplanation(alloc, effective_fields, built_query);
     const confidence = queryBuilderConfidence(effective_fields, built_query);
@@ -2478,7 +2475,8 @@ fn buildQueryBuilderSpecialist(
 ) !BuiltQueryBuilderQuery {
     const effective_mode = try queryBuilderEffectiveMode(alloc, request, fields, semantic_indexes);
     if (shouldUseGeneratedSemanticBuilder(request, effective_mode, generation_runner)) {
-        return buildGeneratedSemanticOrHybridQueryBuilder(alloc, request, effective_mode.?, intent, fields, full_text_index_metadata, field_capabilities, embedding_index_metadata, semantic_indexes, plan_validator, generation_runner.?, warnings) catch {
+        return buildGeneratedSemanticOrHybridQueryBuilder(alloc, request, effective_mode.?, intent, fields, full_text_index_metadata, field_capabilities, embedding_index_metadata, semantic_indexes, plan_validator, generation_runner.?, warnings) catch |err| {
+            if (!canFallbackToDeterministicPlan(err)) return err;
             try warnings.append(alloc, "Generator-backed semantic or hybrid query building failed, so the deterministic semantic or hybrid builder was used.");
             if (try buildSemanticOrHybridQueryBuilder(alloc, request, effective_mode, intent, fields, semantic_indexes, warnings)) |built| {
                 return built;
@@ -2725,18 +2723,30 @@ test "query builder incomplete generation and transport failures remain terminal
             return self.cause;
         }
     };
-    const a = std.testing.allocator;
-    const request = metadata_openapi.QueryBuilderRequest{ .intent = "find evidence" };
     for ([_][2]anyerror{
         .{ error.InferenceOutputIncomplete, error.InferenceOutputIncomplete },
         .{ error.ConnectionRefused, error.GeneratorConnectionRefused },
         .{ error.ConnectionResetByPeer, error.GeneratorTransportFailure },
+        .{ error.Timeout, error.Timeout },
+        .{ error.Cancelled, error.Cancelled },
+        .{ error.GenerationCapacityUnavailable, error.GenerationCapacityUnavailable },
     }) |case| {
         var fake = Fake{ .cause = case[0] };
         const runner = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } };
-        try std.testing.expectError(case[1], buildGeneratedSemanticQueryBuilderAttemptFromMessages(a, request, "semantic", &.{}, &.{}, null, runner, &.{}, &.{}));
-        try std.testing.expectError(case[1], buildGeneratedFullTextQueryBuilderAttemptFromMessages(a, request, &.{}, null, runner, &.{}, &.{}));
-        try std.testing.expectError(case[1], buildGeneratedGraphQueryBuilderAttemptFromMessages(a, request, &.{}, &.{}, .{}, null, runner, &.{}, &.{}));
+        for ([_][]const u8{ "full_text", "semantic", "hybrid", "graph" }) |mode| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            try std.testing.expectError(case[1], buildQueryBuilderResponseWithContext(arena.allocator(), .{
+                .intent = "find evidence",
+                .table = "docs",
+                .schema_fields = &.{"body"},
+                .mode = mode,
+                .generator = .{ .provider = "antfly", .model = "fixture" },
+            }, .{
+                .semantic_indexes = &.{"semantic_idx"},
+                .graph_indexes = &.{"doc_graph"},
+            }, runner));
+        }
     }
 }
 
@@ -2772,8 +2782,7 @@ fn buildGeneratedSemanticQueryBuilderAttemptFromMessages(
     chain: []const generating.ChainLink,
     messages: []const generating.ChatMessage,
 ) !GeneratedSemanticQueryBuilderAttempt {
-    var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return specialistGenerationError(err);
+    var result = try generation_runner.executeChain(alloc, chain, messages);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
@@ -2915,8 +2924,7 @@ fn buildGeneratedFullTextQueryBuilderAttemptFromMessages(
     chain: []const generating.ChainLink,
     messages: []const generating.ChatMessage,
 ) !GeneratedFullTextQueryBuilderAttempt {
-    var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return specialistGenerationError(err);
+    var result = try generation_runner.executeChain(alloc, chain, messages);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
@@ -2952,7 +2960,8 @@ fn buildGeneratedGraphQueryBuilder(
     warnings: *std.ArrayListUnmanaged([]const u8),
 ) !BuiltQueryBuilderQuery {
     var base = try buildQueryBuilderQuery(alloc, request, intent, fields, warnings);
-    const generated = buildGeneratedGraphQueryBuilderPlan(alloc, request, intent, fields, graph_indexes, graph_index_metadata, base, plan_validator, generation_runner) catch {
+    const generated = buildGeneratedGraphQueryBuilderPlan(alloc, request, intent, fields, graph_indexes, graph_index_metadata, base, plan_validator, generation_runner) catch |err| {
+        if (!canFallbackToDeterministicPlan(err)) return err;
         try warnings.append(alloc, "Generator-backed graph query building failed, so the deterministic graph builder was used.");
         return base;
     };
@@ -3019,8 +3028,7 @@ fn buildGeneratedGraphQueryBuilderAttemptFromMessages(
     chain: []const generating.ChainLink,
     messages: []const generating.ChatMessage,
 ) !GeneratedGraphQueryBuilderAttempt {
-    var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return specialistGenerationError(err);
+    var result = try generation_runner.executeChain(alloc, chain, messages);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
