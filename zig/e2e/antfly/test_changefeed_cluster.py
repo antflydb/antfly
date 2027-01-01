@@ -669,15 +669,10 @@ def test_changefeed_pressure_reconciles_with_strong_reads_only():
         _reconcile_pressure_write(client, tables, 0, "unknown", str)
 
 
-@pytest.mark.parametrize(
-    "outcome",
-    ["observed", "absent", "disconnect", "mixed", "redirect", "throttle", "late"],
-)
-def test_changefeed_pressure_routes_only_fresh_raft_writes(monkeypatch, outcome):
-    apis = ("http://a", "http://b", "http://c")
+@pytest.fixture
+def pressure_transport(monkeypatch):
     client = Mock(spec_set=["get", "post", "request"])
     now = 0.0
-    budgets = []
 
     def advance(seconds):
         nonlocal now
@@ -685,11 +680,6 @@ def test_changefeed_pressure_routes_only_fresh_raft_writes(monkeypatch, outcome)
 
     monkeypatch.setattr(time, "monotonic", lambda: now)
     monkeypatch.setattr(time, "sleep", advance)
-
-    def owner(remaining):
-        budgets.append(remaining)
-        advance(remaining if outcome == "late" and len(budgets) == 15 else 0.25)
-        return (len(budgets) - 1) % len(apis)
 
     def reply(status, value):
         response = requests.Response()
@@ -703,6 +693,23 @@ def test_changefeed_pressure_routes_only_fresh_raft_writes(monkeypatch, outcome)
         reply(201, {"id": "feed", "cursor": "cursor"}),
         reply(409, {"error": "changefeed_resynchronization_required"}),
     ]
+    return client, reply
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["observed", "absent", "disconnect", "mixed", "redirect", "throttle", "late"],
+)
+def test_changefeed_pressure_routes_only_fresh_raft_writes(pressure_transport, outcome):
+    apis = ("http://a", "http://b", "http://c")
+    client, reply = pressure_transport
+    budgets = []
+
+    def owner(remaining):
+        budgets.append(remaining)
+        time.sleep(remaining if outcome == "late" and len(budgets) == 15 else 0.25)
+        return (len(budgets) - 1) % len(apis)
+
     refusal = {
         "code": "transaction_precommit_read_unavailable",
         "retryable": True,
@@ -759,7 +766,7 @@ def test_changefeed_pressure_routes_only_fresh_raft_writes(monkeypatch, outcome)
             run()
         assert len(budgets) == client.post.call_count == 15
         assert client.get.call_count >= 3
-        assert now == pytest.approx(15 * 0.25 + 1.25 + 30)
+        assert time.monotonic() == pytest.approx(15 * 0.25 + 1.25 + 30)
     elif outcome in ("redirect", "throttle"):
         with pytest.raises(
             AssertionError, match="HTTP 307|Unrecognized write backpressure"
@@ -787,6 +794,63 @@ def test_changefeed_pressure_routes_only_fresh_raft_writes(monkeypatch, outcome)
     assert after.kwargs["allow_redirects"] is False
     assert after.kwargs["timeout"] == 58.25
     assert after.kwargs["headers"] is None
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "lost", "absent", "mixed"])
+def test_changefeed_pressure_changes_identity_only_on_fresh_rejection(
+    pressure_transport, outcome
+):
+    client, reply = pressure_transport
+    refusal = {"code": "table_backpressured", "retryable": True}
+    if outcome == "mixed":
+        refusal["mutation_outcome"] = "unknown"
+    throttled = reply(429, refusal)
+    throttled.headers["Retry-After"] = "1"
+    accepted = reply(201, {"status": "committed"})
+    missing = reply(404, {})
+    client.get.return_value = missing
+    if outcome == "lost":
+        client.get.side_effect = [missing, missing, reply(200, {"ordinal": 22})]
+    first = requests.ReadTimeout() if outcome in ("lost", "absent") else throttled
+    client.post.side_effect = [accepted] * 22 + [first, throttled] + [accepted] * 7
+
+    def run():
+        _exercise_changefeed_pressure(
+            client,
+            "http://a",
+            "docs",
+            str,
+            read_state=lambda _: {"phase": "reset_required", "reset_reason": "quota"},
+            write_group=71,
+        )
+
+    if outcome == "mixed":
+        with pytest.raises(AssertionError, match="Unrecognized write backpressure"):
+            run()
+        assert client.post.call_count == 23
+        return
+    if outcome == "absent":
+        with pytest.raises(pytest.fail.Exception, match="Write 22 remained uncertain"):
+            run()
+        assert client.post.call_count == 24
+    else:
+        run()
+        assert client.post.call_count == (31 if outcome == "rejected" else 30)
+
+    calls = [
+        call
+        for call in client.post.call_args_list
+        if "row-22" in call.kwargs["json"]["inserts"]
+    ]
+    keys = [call.kwargs["headers"]["Idempotency-Key"] for call in calls]
+    assert all(call.kwargs["json"] == calls[0].kwargs["json"] for call in calls)
+    assert all(key.startswith("71:") for key in keys)
+    if outcome == "rejected":
+        assert len(set(keys)) == len(keys) == 3
+        client.get.assert_not_called()
+    else:
+        assert len(keys) == 2 and keys[0] == keys[1]
+        assert client.get.call_count >= 3
 
 
 @backups.both_replication_backends
