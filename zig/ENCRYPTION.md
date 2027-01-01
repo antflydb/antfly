@@ -11237,6 +11237,20 @@ ends with a fixed `Forbidden` error event on revocation. The checks cover future
 handoffs. They cannot retract results already sent to a client or
 provider.
 
+The [passage generator](pkg/antfly/src/api/retrieval_agent.zig) sends
+the selected field from each authorized hit. The model supplies byte
+offsets into those passages. The agent verifies the quoted text against
+the original span before emitting a citation. Foreground requests, durable
+jobs and A2A calls share [generation admission](pkg/antfly/src/api/agent_generation.zig).
+The caller keeps the read grant through the queue and checks it again at
+dispatch and on return, including a provider failure.
+
+A send records possible delivery until the next durable checkpoint.
+A timeout after that point cannot establish that the model missed the
+request. Live and buffered streams check permission separately for the
+answer and its citations. Revocation between the two stops citation
+delivery and the normal completion event.
+
 Stripped Debug CLI `56f5d3de6c19` passed eight local cases across
 encrypted Raft and an encrypted APFS volume. The [retrieval tests](e2e/antfly/test_context_sources_auth.py)
 revoked and restored the table grant during a rate-limited call. Only the

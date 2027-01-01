@@ -7900,7 +7900,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     missing = [test for test in checks if f'"{test}"' not in ladder]
     assert not missing
     # Count distinct evidence records independently of the Zig build step count.
-    assert len(checks) == 369
+    assert len(checks) == 374
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():

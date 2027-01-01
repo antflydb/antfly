@@ -11432,6 +11432,51 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             )[0],
         )
 
+    def test_passage_generation_shares_read_grants_and_delivery_across_runners(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        handlers = (api / "httpx_handler.zig").read_text()
+        retrieval = (api / "retrieval_agent.zig").read_text()
+        generation = (api / "agent_generation.zig").read_text()
+        passages = function_flow(retrieval, "generateFromPassages")
+        self.assertIn("runner.executeMemoryModule(", passages)
+        self.assertNotIn(".vtable.memory_module", passages)
+        dispatch = function_flow(retrieval, "executeMemoryModule")
+        before, after = dispatch.split("invoke(self.ptr,")
+        self.assertIn("tryself.check()", before)
+        self.assertIn(".context=&self,.check_fn=checkModule", after)
+        self.assertIn("tryrunner.check()", function_flow(retrieval, "checkModule"))
+        self.assertIn("tryself.check()", after.split("catch|err|", 1)[1].split("};")[0])
+        self.assertIn("tryself.check();returnbytes;", after)
+
+        for source, name in (
+            (handlers, "AgentGenerationRunner"),
+            (server, "ServerAgentGenerationRunner"),
+        ):
+            runner = source.split(f"const {name} = struct", 1)[1]
+            self.assertIn(
+                ".memory_module=generateWithMemoryModule",
+                function_flow(runner, "iface"),
+            )
+            handoff = function_flow(runner, "generateWithMemoryModule")
+            self.assertIn("server.generateFromModule(a,body,&runner.delivery,", handoff)
+            self.assertIn("authorization,runner.managed_connections", handoff)
+            self.assertNotIn("invokeInferenceConnection", handoff)
+
+        submit = function_flow(server, "generateFromModule")
+        hold = submit.index("delivery.beginModule(context,&authorization)")
+        attempt = submit.index("invokeInferenceConnectionWithRequest(")
+        self.assertIn("defercall.release();", submit[hold:attempt])
+        self.assertIn("tryauthorization.check();", submit[hold:attempt])
+        self.assertIn(".attempt_observer=call.attemptObserver()", submit[attempt:])
+        self.assertIn("tryauthorization.check();", submit[attempt:])
+        acquire = function_flow(generation, "beginModule")
+        self.assertIn("self.pool.acquire(context,authorization.*)", acquire)
+        self.assertIn(".submitted=&self.submitted", acquire)
+        observer = function_flow(generation, "attemptObserver")
+        self.assertIn("self.guard.observer()", observer)
+        self.assertIn(".before_send=Observer.beforeSend", observer)
+
     def test_agent_queue_preserves_the_read_grant_until_dispatch(self):
         api = ROOT / "antfly/src/api"
         handler = (api / "httpx_handler.zig").read_text()

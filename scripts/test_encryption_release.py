@@ -302,6 +302,7 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     embedding = "semantic query planning reuses equivalent embeddings across tables and isolates principals"
     generation = (
         "httpx agent generation queue releases revoked sources before dispatch",
+        "httpx agent generation binds passage delivery to foreground job and A2A read grants",
         "httpx agent generation queue returns permits on timeout cancellation and shutdown",
         "httpx agent generation never offers replay after a previous model submission",
         "httpx agent generation requires readmission after a producer changes",
@@ -320,6 +321,10 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         "retrieval agent revocation while a sink blocks stops further events",
         "retrieval agent revocation stops remote query, tree and web tools before handoff",
         "retrieval agent revocation takes precedence over failed model and owner calls",
+        "pipeline memory module projects only the selected field and verifies the original span",
+        "research agent memory module registers only supported hits and marks gaps",
+        "retrieval agent revocation between memory answer and citations preserves SSE parity",
+        "retrieval agent revocation and cancellation supersede passage provider errors",
         "research agent request cancellation supersedes queued provider refusal",
         "retrieval agent sse distinguishes unsent overload from generator transport failures",
         "research agent revocation stops report generation on first pass and model fallback",
@@ -337,6 +342,9 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     for name in providers:
         assert name in migration.AUTHORIZATION_TESTS
         assert name.startswith(prefixes), name
+    for selection in ("pipeline memory module", "research agent memory module"):
+        assert selection in prefixes
+        assert f"-Dtest-filter='{selection}'" in workflow
     assert set(generation) <= set(migration.AUTHORIZATION_TESTS)
     analyzer = (
         "storage.db snapshot admission cancels ranked and parent analyzer waits before releasing the writer",

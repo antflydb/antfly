@@ -1000,6 +1000,8 @@ jobs:
           zig build antfly-retrieval-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='retrieval agent sse distinguishes unsent overload from generator transport failures' \
             -Dtest-filter='retrieval agent revocation' \
+            -Dtest-filter='pipeline memory module' \
+            -Dtest-filter='research agent memory module' \
             -Dtest-filter='research agent request cancellation supersedes queued provider refusal' \
             -Dtest-filter='research agent revocation' \
             -Dtest-filter='research job store survives reopen'

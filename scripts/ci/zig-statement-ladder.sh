@@ -356,6 +356,11 @@ if [[ "$stage" == release ]]; then
         "retrieval agent revocation while a sink blocks stops further events"
         "retrieval agent revocation stops remote query, tree and web tools before handoff"
         "retrieval agent revocation takes precedence over failed model and owner calls"
+        "pipeline memory module projects only the selected field and verifies the original span"
+        "research agent memory module registers only supported hits and marks gaps"
+        "retrieval agent revocation between memory answer and citations preserves SSE parity"
+        "retrieval agent revocation and cancellation supersede passage provider errors"
+        "httpx agent generation binds passage delivery to foreground job and A2A read grants"
         "httpx agent generation queue releases revoked sources before dispatch"
         "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant"
         "api query contract global distance bounds survive worker transport"
@@ -829,6 +834,8 @@ if [[ "$stage" == release ]]; then
     "${build[@]}" antfly-retrieval-test "${flags[@]}" \
         -Dtest-filter="retrieval agent sse distinguishes unsent overload from generator transport failures" \
         -Dtest-filter="retrieval agent revocation" \
+        -Dtest-filter="pipeline memory module" \
+        -Dtest-filter="research agent memory module" \
         -Dtest-filter="research agent request cancellation supersedes queued provider refusal" \
         -Dtest-filter="research agent revocation" \
         -Dtest-filter="research job store survives reopen" \
