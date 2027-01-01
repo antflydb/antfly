@@ -21,6 +21,10 @@ on:
         type: choice
         default: all
         options: [all, runtime-unit-api_kernel, runtime-unit-storage-adapter, runtime-unit-serverless]
+      candidate_only:
+        description: Skip the control compile when reusing a recorded operation baseline
+        type: boolean
+        default: false
       test_filter:
         description: Optional literal test filter for capi-test or antfly-storage-owner-source-test
         type: string
@@ -204,6 +208,7 @@ jobs:
         if: ${{ (inputs.step == 'restore-costs' || inputs.step == 'operation-costs') }}
         env:
           RESTORE_BASELINE: ${{ inputs.restore_baseline }}
+          CANDIDATE_ONLY: ${{ inputs.candidate_only }}
           BUILD_OPTIMIZE: ${{ inputs.optimize }}
           SUPPORTED: ${{ inputs.target == 'x86_64-linux-gnu' && inputs.strip && inputs.optimize != 'safe' && !inputs.time_report && inputs.cli_optimize == 'inherit' && inputs.shared_pdf_templates && !inputs.shared_pdf_sessions && !inputs.shared_image_operations && !inputs.shared_lake_execution }}
         run: |
@@ -211,8 +216,10 @@ jobs:
             echo "::error::Operation comparison requires default stripped x86_64 Linux Debug or Fast settings"
             exit 1
           fi
+          control="--baseline=$RESTORE_BASELINE"
+          if [ "$CANDIDATE_ONLY" = true ]; then control=--candidate-only; fi
           python3 zig/tools/measure_restore_units.py --linux-baseline --optimize "$BUILD_OPTIMIZE" \
-            --unit="${PROFILE_UNIT:-runtime-unit-api_kernel}" --baseline="$RESTORE_BASELINE" \
+            --unit="${PROFILE_UNIT:-runtime-unit-api_kernel}" "$control" \
             --report .benchmark-results/compile-costs/restore-costs.json
       - name: Measure selected build without changing concurrency
         if: ${{ inputs.step != 'operation-cache' && inputs.step != 'restore-costs' && inputs.step != 'operation-costs' }}

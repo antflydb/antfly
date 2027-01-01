@@ -68,3 +68,30 @@ class OperationProfiles(unittest.TestCase):
         storage = self.phases("storage-adapter", ["restore"])
         self.assertEqual(storage[-1][1], "antfly-storage-kernel")
         self.assertTrue(storage[-1][2].endswith("/table_reads.zig"))
+
+    def test_candidate_only_uses_one_snapshot_and_no_baseline(self):
+        from unittest.mock import patch
+
+        import measure_restore_units as profile
+
+        cli = [
+            "measure_restore_units.py",
+            "--candidate-only",
+            "--optimize",
+            "fast",
+            "--report",
+            ".zig-cache/test-operation-profile.json",
+        ]
+        with (
+            patch("sys.argv", cli),
+            patch.object(profile, "git", return_value=b"") as git,
+            patch.object(profile, "snapshot") as snapshot,
+            patch.object(profile, "measure") as measure,
+        ):
+            profile.main()
+        snapshot.assert_called_once()
+        self.assertIsNone(snapshot.call_args.args[1])
+        measure.assert_called_once()
+        self.assertEqual(measure.call_args.args[2], "after")
+        self.assertIsNone(measure.call_args.args[3]["baseline"])
+        self.assertFalse(any("--verify" in call.args for call in git.call_args_list))

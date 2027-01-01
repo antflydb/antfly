@@ -209,7 +209,13 @@ def measure(root, args, label, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", default="HEAD^")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--baseline", default="HEAD^")
+    control.add_argument(
+        "--candidate-only",
+        action="store_true",
+        help="Skip the control build when repeating a profile against a recorded baseline",
+    )
     parser.add_argument("--linux-baseline", action="store_true")
     parser.add_argument("--unit", choices=PROFILES, default="runtime-unit-api_kernel")
     parser.add_argument("--report", type=Path, required=True)
@@ -219,11 +225,13 @@ def main():
     args.report.parent.mkdir(parents=True, exist_ok=True)
     cache = (ROOT / ".zig-cache").resolve()
     cache.mkdir(exist_ok=True)
-    ref = (
-        git("rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}")
-        .decode()
-        .strip()
-    )
+    ref = None
+    if not args.candidate_only:
+        ref = (
+            git("rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}")
+            .decode()
+            .strip()
+        )
     report = {
         "baseline": ref,
         "head": git("rev-parse", "HEAD").decode().strip(),
@@ -233,6 +241,8 @@ def main():
         "unit": args.unit,
     }
     for label, source in [("before", ref), ("after", None)]:
+        if label == "before" and ref is None:
+            continue
         with tempfile.TemporaryDirectory(
             dir=cache, prefix="restore-costs-"
         ) as directory:
