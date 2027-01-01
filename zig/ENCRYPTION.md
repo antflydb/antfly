@@ -265,9 +265,13 @@ the recorded fixture set. It does not identify the Python interpreter,
 installed packages, compiler or host.
 
 The auditor checks the original input digests, reparses the component
-log, and verifies ten drills in order. The first five cover migration,
+log, and verifies twelve drills in order. The first five cover migration,
 controller takeover, rolling QuePaxa enrollment, remote reads and
-standby promotion.
+standby promotion. In both hot standby migration cases, the initial
+capture and the cold recovery must agree on the topology, encrypted
+seed and logical checkpoint. The inventory must independently reproduce
+these identities for the captured and installed copies. Verifying those
+copies grants no authority to delete their keys.
 
 The sixth drill runs all 19 [checkpoint verifier archive cases](e2e/antfly/test_checkpoint_verifier_archive.py).
 Live runs check the eight [v0.3.12 public proof files](#offline-enrollment-recovery)
@@ -284,6 +288,18 @@ replays an interrupted selector publication and changes the replacement
 voter’s keys. It must remount the encrypted volume and recover a committed
 prefix with each survivor in turn. The combined receipt must show two
 verified cases and one physical remount.
+
+The ninth drill exercises [voter grant withdrawal](e2e/antfly/voter_read_grants.py)
+through replacement and rejoin. Each backend must report two independent
+groups, one per storage mode. The auditor checks each observed backend,
+table and mode, the read and denial sequence, and the distinct row
+digests across the two clusters.
+
+The tenth drill exercises [managed SQL](e2e/antfly/test_managed_enrollment.py)
+on the Raft file cohort. It covers shared and separate roles, recovery
+and prepared queries over both protected inputs. Both grant drills
+require the full set of mounted encrypted workspaces. Neither counts
+toward cold volume remounts.
 
 The final two drills exercise derived data access on encrypted Raft and
 QuePaxa clusters. Each requires the complete backend-specific set of
@@ -15218,8 +15234,8 @@ second reader authorized. A denial must return HTTP 403 and SQLSTATE
 its original view while fresh reads see the updates.
 
 Check the two `voter_read_grants` receipts for the final roster, distinct
-groups, separate before and after hashes, and successful reads after
-regrant. The fixture also checks the replacement’s local rows and
+groups, observed table names and storage modes, separate before and
+after hashes, and successful reads after regrant. The fixture also checks the replacement’s local rows and
 primary envelopes. A routed SQL response alone cannot demonstrate local
 recovery. Native owner tests check physical retention and reclamation.
 

@@ -1860,6 +1860,46 @@ def test_release_requires_native_candidate_before_dispatch_and_audit(
         gate.audit(binary, log, path, _save_report(path, report), 3600)
 
 
+@pytest.mark.parametrize(
+    "focus,key",
+    [("managed_grants", "managed_sql_grants"), ("voter_grants", "voter_read_grants")],
+)
+@pytest.mark.parametrize(
+    "change", ["omitted", "partial", "remount", "altered", "replayed"]
+)
+def test_release_rechecks_retained_grants_offline(release, focus, key, change):
+    binary, log, path, report = release
+    drill = report[focus]
+    rows = drill[key]
+    if change == "omitted":
+        del report[focus]
+    elif change == "partial":
+        rows.popitem()
+    elif change == "remount":
+        drill["volume_recovery"]["verified_remounts"] = 1
+    elif focus == "voter_grants":
+        first, second = (row["modes"] for row in rows.values())
+        if change == "altered":
+            first["document"], first["relational"] = (
+                first["relational"],
+                first["document"],
+            )
+        else:
+            first["document"]["before_sha256"] = second["document"]["before_sha256"]
+    else:
+        item = next(
+            v
+            for case, v in rows.items()
+            if case.endswith(gate.local.MANAGED_RANGE_CASE)
+        )
+        if change == "altered":
+            item["checks"].remove("two-source-except-grants")
+        else:
+            item["checks"] = next(v["checks"] for v in rows.values() if v is not item)
+    with pytest.raises(ValueError):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
 @pytest.mark.parametrize("name", [name for name, _, _ in gate._DRILLS])
 def test_release_audit_rejects_unknown_evidence_in_every_drill(release, name):
     binary, log, path, report = release
@@ -2270,7 +2310,7 @@ def test_release_audit_requires_backend_bound_derived_grants(
     elif change == "binary":
         drill["sha256"]["antfly"] = report["sha256"]["components"]
     elif change == "overlap":
-        prior = "catalog_rotation" if backend == "raft" else "raft_derived_grants"
+        prior = "managed_grants" if backend == "raft" else "raft_derived_grants"
         finish = datetime.fromisoformat(report[prior]["finished_at"])
         drill["started_at"] = (finish - timedelta(microseconds=1)).isoformat()
     elif change == "missing-storage":

@@ -171,8 +171,10 @@ def _require_volumes(report, cases, *, remounts=None):
     expected = {
         **local.volume_environment(),
         "verified_cases": len(cases),
-        "verified_remounts": len(cases) if remounts is None else remounts,
     }
+    # A mounted workspace is required even when no cold remount was attempted.
+    if remounts != 0:
+        expected["verified_remounts"] = len(cases) if remounts is None else remounts
     if not _matches_receipt(report.get("volume_recovery"), expected):
         raise ValueError(f"incomplete or mismatched volumes for {report['scope']}")
 
@@ -351,6 +353,33 @@ def _catalog_rotation(report, pins):
     )
 
 
+def _voter_grants(report, pins):
+    # Cover the original reader and the separately authorized control through
+    # replacement and cold rejoin on both backends, for both storage modes.
+    cases = local.VOTER_GRANT_CASES
+    key = "voter_read_grants"
+    require_matrix(
+        report, f"local-loopback/{local.VOTER_GRANT_FOCUS}", pins, cases, key
+    )
+    _require_volumes(report, cases, remounts=0)
+    images = set()
+    for name, row in report[key].items():
+        local.validate_voter_read_grants(name, row, images)
+    drill_report.require_fields(report, "volume_recovery", key)
+
+
+def _managed_grants(report, pins):
+    cases = local.MANAGED_SQL_CASES
+    key = "managed_sql_grants"
+    require_matrix(
+        report, f"local-loopback/{local.MANAGED_SQL_FOCUS}", pins, cases, key
+    )
+    _require_volumes(report, cases, remounts=0)
+    for name, row in report[key].items():
+        local.validate_managed_sql_grants(name.split("::", 1)[1], row)
+    drill_report.require_fields(report, "volume_recovery", key)
+
+
 def _derived_drill(focus, consensus):
     # The backend and full matrix come from the release contract, never the
     # submitted case names. A focused subset can still run independently.
@@ -390,6 +419,8 @@ _DRILLS = (
     ("verifier_archive", local.VERIFIER_FOCUS, _verifier_archive),
     ("statement_paging", local.PAGE_FOCUS, _statement_pages),
     ("catalog_rotation", local.COMPACTED_CATALOG_FOCUS, _catalog_rotation),
+    ("voter_grants", local.VOTER_GRANT_FOCUS, _voter_grants),
+    ("managed_grants", local.MANAGED_SQL_FOCUS, _managed_grants),
     _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
     _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
 )

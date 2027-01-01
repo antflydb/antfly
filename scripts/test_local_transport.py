@@ -8247,6 +8247,12 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "catalog-both-remounted",
         "catalog-no-rebuild",
         "catalog-receipt",
+        "voter-grants-binary",
+        "selected-voter-grants",
+        "voter-grants-volume",
+        "managed-grants-binary",
+        "selected-managed-grants",
+        "managed-grants-volume",
         "raft-derived-binary",
         "selected-raft-derived",
         "quepaxa-derived-binary",
@@ -8274,6 +8280,8 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         *sorted(local.expected_cases(local.VERIFIER_ARCHIVE)),
         *sorted(local.PAGE_CASES),
         *sorted([local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE]),
+        *sorted(local.VOTER_GRANT_CASES),
+        *sorted(local.MANAGED_SQL_CASES),
     ]
     for backend, focus in (
         ("raft", local.RAFT_DERIVED_FOCUS),
@@ -8429,6 +8437,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             local.VERIFIER_FOCUS: "proofs",
             local.PAGE_FOCUS: "pages",
             local.COMPACTED_CATALOG_FOCUS: "catalog",
+            local.VOTER_GRANT_FOCUS: "voter-grants",
+            local.MANAGED_SQL_FOCUS: "managed-grants",
             local.RAFT_DERIVED_FOCUS: "raft-derived",
             local.QUEPAXA_DERIVED_FOCUS: "quepaxa-derived",
         }[focus]
@@ -8451,6 +8461,12 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         if fault == "selected-" + suite:
             package["selection"] = {"requested": passed}
 
+        if suite in ("voter-grants", "managed-grants"):
+            package["volume_recovery"] = {
+                **local.volume_environment(),
+                "verified_cases": len(passed) - int(fault == suite + "-volume"),
+            }
+            return package
         if suite in ("pages", "proofs", "raft-derived", "quepaxa-derived"):
             return package
         if suite == "catalog":

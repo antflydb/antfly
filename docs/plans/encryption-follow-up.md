@@ -10,8 +10,9 @@ pre-merge package was built. The earlier admin merge of #2300 at
 ## Current review guide
 
 The [local release audit](../../zig/ENCRYPTION.md#recheck-an-existing-local-release-report)
-requires one CLI, its component log, the enrollment driver and all ten
-packaged drills. The checks below can diagnose a failure independently.
+requires one CLI, its component log, the enrollment driver and all twelve
+packaged drills. The two new drills cover voter rejoin and managed SQL
+grant withdrawal. The checks below can diagnose a failure independently.
 Passing subsets on different binaries cannot qualify a release.
 
 | Review area | What to check |

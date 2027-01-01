@@ -2113,16 +2113,29 @@ def managed_sql_grants(case, unmatched):
     test = case.get("name")
     properties = case.findall("./properties/property[@name='managed_sql_grant']")
     checks = [prop.get("value") for prop in properties]
-    if checks != MANAGED_SQL_CHECKS.get(test):
-        raise ValueError(f"missing or invalid managed SQL grant evidence: {test}")
     unmatched.difference_update(properties)
     try:
         elapsed = float(case.get("time", "nan"))
     except ValueError as exc:
         raise ValueError(f"invalid managed SQL elapsed time: {test}") from exc
-    if not math.isfinite(elapsed) or elapsed <= 0:
+    return validate_managed_sql_grants(
+        test, {"checks": checks, "elapsed_seconds": elapsed}
+    )
+
+
+def validate_managed_sql_grants(test, row):
+    """Use the identical ordered grant and timing contract on JUnit and replay."""
+    if (
+        not isinstance(row, dict)
+        or row.keys() != {"checks", "elapsed_seconds"}
+        or test not in MANAGED_SQL_CHECKS
+        or row["checks"] != MANAGED_SQL_CHECKS[test]
+    ):
+        raise ValueError(f"missing or invalid managed SQL grant evidence: {test}")
+    elapsed = row["elapsed_seconds"]
+    if type(elapsed) is not float or not math.isfinite(elapsed) or elapsed <= 0:
         raise ValueError(f"invalid managed SQL elapsed time: {test}")
-    return {"checks": checks, "elapsed_seconds": elapsed}
+    return row
 
 
 def release_observation(case, field, unmatched, error):
@@ -2143,6 +2156,14 @@ def voter_read_grants(case, name, unmatched, images):
     """Bind two independent SQL grants to the same replacement and rejoin."""
     error = f"invalid voter read grant evidence: {name}"
     row = release_observation(case, "voter_read_grants", unmatched, error)
+    return validate_voter_read_grants(name, row, images)
+
+
+def validate_voter_read_grants(name, row, images):
+    """Check one observation against its case and both backends' image set."""
+    error = f"invalid voter read grant evidence: {name}"
+    if not isinstance(row, dict) or name not in VOTER_GRANT_CASES:
+        raise ValueError(error)
     modes = row.get("modes")
     if not isinstance(modes, dict) or modes.keys() != set(migration.MODES):
         raise ValueError(error)
