@@ -17,6 +17,7 @@
 //! A retained result is observed before this guard; an absent, still-admissible
 //! request is fenced before effects. No second receipt or coordinator exists.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const scopes = local.storage_pessimistic_lock_authority;
 const protocol = @import("../metadata/topology_protocol.zig");
@@ -32,7 +33,7 @@ pub fn check(a: std.mem.Allocator, txn: anytype, group: u64, incarnation: [16]u8
         else => err,
     };
     if (raw.len > protocol.max_activation_bytes) return error.InvalidCatalogRecord;
-    var activation = try std.json.parseFromSlice(protocol.Activation, a, raw, .{});
+    var activation = try record_reader.parseFromSlice(protocol.Activation, a, raw, .{});
     defer activation.deinit();
     if (activation.value.version < protocol.sql_command_fence_version) return error.TableTopologyProtocolUpgradeRequired;
     if (activation.value.version > protocol.current_version or activation.value.member_count == 0 or

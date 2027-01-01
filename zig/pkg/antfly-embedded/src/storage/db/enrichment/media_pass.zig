@@ -17,6 +17,7 @@
 //! publication. A page and its cursor commit together under the source and
 //! ownership fences. Restart never infers coverage from a partial artifact set.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const chunker = @import("inference_chunker");
 const Allocator = std.mem.Allocator;
 pub const page_size = 64;
@@ -78,7 +79,7 @@ pub fn encodePage(alloc: Allocator, page: chunker.types.ChunkPage) ![]u8 {
 
 pub fn decodePage(alloc: Allocator, raw: []const u8) !chunker.types.ChunkPage {
     const Stored = struct { recipes: chunker.types.ChunkPage, vectors: []const ?[]const f32, outputs: ?[]const ?[]const u8 = null };
-    var parsed = try std.json.parseFromSlice(Stored, alloc, try payload(raw), .{});
+    var parsed = try record_reader.parseFromSlice(Stored, alloc, try payload(raw), .{});
     defer parsed.deinit();
     const source = parsed.value.recipes;
     if (parsed.value.vectors.len != source.chunks.len) return error.InvalidEnrichmentState;
@@ -177,7 +178,7 @@ pub fn releaseResultPayloads(a: Allocator, metadata: *chunker.types.ModelMetadat
     if (metadata.embedding) |vector| a.free(vector);
     metadata.embedding = null;
     if (metadata.outputs_json) |encoded| {
-        var values = try std.json.parseFromSlice([]chunker.outputs.Result, a, encoded, .{});
+        var values = try record_reader.parseFromSlice([]chunker.outputs.Result, a, encoded, .{});
         defer values.deinit();
         for (values.value) |*value| {
             value.embedding = null;

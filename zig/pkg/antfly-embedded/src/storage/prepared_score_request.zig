@@ -16,6 +16,7 @@
 //! Owned immutable graph request. Inputs are copied at construction; callers
 //! keep the request alive during delivery and never mutate its owned plan.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Plan = @import("prepared_score_plan.zig").PreparedScorePlan;
 
 // Borrowed only while encoding; indexed inputs avoid a second descriptor slab.
@@ -132,7 +133,7 @@ pub const PreparedScoreRequest = struct {
                 index += 1;
             }
         }
-        std.mem.sort(CanonicalTarget, targets, bytes, struct {
+        stable_sort.sort(CanonicalTarget, targets, bytes, struct {
             fn less(encoded: []const u8, x: CanonicalTarget, y: CanonicalTarget) bool {
                 return std.mem.order(u8, x.key(encoded), y.key(encoded)) == .lt;
             }
@@ -346,7 +347,7 @@ pub const PreparedScoreChunks = struct {
         var unique_count = nodes.len;
         if (!row_order_identity) {
             for (order, 0..) |*row, i| row.* = i;
-            std.mem.sort(usize, order, nodes, struct {
+            stable_sort.sort(usize, order, nodes, struct {
                 fn less(inputs: []const []const u8, x: usize, y: usize) bool {
                     const cmp = std.mem.order(u8, inputs[x], inputs[y]);
                     return cmp == .lt or (cmp == .eq and x < y);

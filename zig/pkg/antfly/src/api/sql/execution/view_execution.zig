@@ -16,6 +16,8 @@
 //! Statement-owned expansion over durable source IDs. This provider changes
 //! resolver authority, never the adapter's caller/session identity.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const sources = @import("antfly_local_sources");
 const catalog = sources.sql_catalog;
 const ast = sources.sql_ast;
@@ -40,7 +42,7 @@ pub fn lookup(root: *Adapter, a: A, target: domain.Target) !domain.ResolvedMany 
         .expected_revision = root.revision,
         .include_query_definitions = true,
     } });
-    const result = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     if (!result.sql_sources_resolved or result.sql_sources.len != 1) return error.UnsupportedSqlExecution;
     if (root.revision) |revision| if (result.revision != revision) return error.CatalogGenerationChanged;
     root.revision = result.revision;
@@ -203,7 +205,7 @@ const Context = struct {
                         column.name = captured.name;
                         try columns.append(a, .{ .ordinal = captured.ordinal, .column = column });
                     }
-                    std.mem.sort(Item, columns.items, {}, struct {
+                    stable_sort.sort(Item, columns.items, {}, struct {
                         fn less(_: void, left: Item, right: Item) bool {
                             return left.ordinal < right.ordinal;
                         }
@@ -232,7 +234,7 @@ const Context = struct {
                             } else return error.CatalogGenerationChanged;
                             output.* = .{ .captured = column.ordinal, .exposure = .{ .ordinal = ordinal, .name = column.name } };
                         }
-                        std.mem.sort(Item, selected, {}, struct {
+                        stable_sort.sort(Item, selected, {}, struct {
                             fn less(_: void, left: Item, right: Item) bool {
                                 return left.captured < right.captured;
                             }
@@ -298,7 +300,7 @@ pub fn prepare(root: *Adapter, a: A, target: domain.Target, resource: domain.Res
             .expected_revision = root.revision,
             .include_query_definitions = true,
         } });
-        const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         if (!snapshot.sql_sources_resolved or snapshot.revision != root.revision.? or snapshot.sql_sources.len != 1) return error.CatalogGenerationChanged;
         const source = snapshot.sql_sources[0] orelse return error.CatalogGenerationChanged;
         if (source.value != .table or source.value.table.binding.table_id != backing.table_id or
@@ -322,7 +324,7 @@ pub fn prepare(root: *Adapter, a: A, target: domain.Target, resource: domain.Res
             .expected_revision = root.revision,
             .include_query_definitions = true,
         } });
-        const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         if (!snapshot.sql_sources_resolved or snapshot.sql_sources.len != lookups.len or snapshot.revision != root.revision.?) return error.CatalogGenerationChanged;
         resolved = snapshot.sql_sources;
     }

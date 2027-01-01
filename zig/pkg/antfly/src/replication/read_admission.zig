@@ -24,9 +24,107 @@ const hot_standby_public_gate_state = @import("../storage/hot_standby/public_gat
 const hot_standby_read_gate_mod = @import("hot_standby/read_gate.zig");
 const hot_standby_standby_mod = @import("hot_standby/standby.zig");
 
+/// Report admission delays in diagnostic builds without recording table,
+/// key, query, destination or credential data. Include failed attempts.
+pub const AdmissionTrace = if (@hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) struct {
+    const clock = @import("antfly_platform").time;
+    started: ?u64,
+    phase: []const u8,
+
+    pub fn start(phase: []const u8) @This() {
+        return .{ .started = if (std.c.getenv("ANTFLY_STATEMENT_PHASES") != null) clock.monotonicNs() else null, .phase = phase };
+    }
+
+    pub fn enter(self: *@This(), phase: []const u8) void {
+        self.finish();
+        self.phase = phase;
+        if (self.started != null) self.started = clock.monotonicNs();
+    }
+
+    pub fn finish(self: @This()) void {
+        const start_ns = self.started orelse return;
+        const elapsed = clock.monotonicNs() -| start_ns;
+        if (elapsed >= 5 * std.time.ns_per_ms)
+            std.debug.print("statement_admission phase={s} total_us={d}\n", .{ self.phase, elapsed / std.time.ns_per_us });
+    }
+} else struct {
+    pub inline fn start(_: []const u8) @This() {
+        return .{};
+    }
+    pub inline fn enter(_: *@This(), _: []const u8) void {}
+    pub inline fn finish(_: @This()) void {}
+};
+
 pub const HotStandbyReadGate = union(enum) {
     standby: *const hot_standby_standby_mod.Standby,
     shared: *const hot_standby_public_gate_state.State,
+
+    /// Public state outlives every reader, including those opened before
+    /// promotion. Never borrow the mutable standby or primary handles.
+    pub const PrimaryStatement = struct {
+        state: *const hot_standby_public_gate_state.State,
+        generation: u64,
+
+        pub fn validate(self: @This()) !void {
+            if (self.generation != self.state.currentGeneration() or self.state.currentRole() != .primary)
+                return error.HAReadRequiresPrimary;
+            try self.state.checkRead(.{ .consistency = .primary });
+            if (self.generation != self.state.currentGeneration()) return error.HAReadRequiresPrimary;
+        }
+    };
+
+    /// Replay may advance within a standby generation. Promotion invalidates
+    /// its outstanding reads even when a new primary could serve the request.
+    pub const Delivery = union(enum) {
+        primary: PrimaryStatement,
+        stale: ?struct {
+            state: *const hot_standby_public_gate_state.State,
+            generation: u64,
+            role: hot_standby_public_gate_state.Role,
+        },
+
+        pub fn validate(self: @This()) !void {
+            switch (self) {
+                .primary => |proof| try proof.validate(),
+                .stale => |binding| if (binding) |proof| {
+                    if (proof.generation != proof.state.currentGeneration() or proof.role != proof.state.currentRole())
+                        return error.HAReadRequiresPrimary;
+                    try proof.state.checkRead(.{ .consistency = .stale_ok });
+                    if (proof.role != proof.state.currentRole() or proof.generation != proof.state.currentGeneration())
+                        return error.HAReadRequiresPrimary;
+                },
+            }
+        }
+    };
+
+    pub fn admitDelivery(self: HotStandbyReadGate, consistency: ReadConsistency) !Delivery {
+        const state = switch (self) {
+            .standby => {
+                // This non-promoting adapter has no shared role state. Do
+                // not retain a mutable Standby pointer past admission.
+                try self.check(consistency);
+                return .{ .stale = null };
+            },
+            .shared => |published| published,
+        };
+        const generation = state.currentGeneration();
+        const role = state.currentRole();
+        const proof: Delivery = if (consistency == .stale and role != .primary)
+            .{ .stale = .{ .state = state, .generation = generation, .role = role } }
+        else
+            .{ .primary = .{ .state = state, .generation = generation } };
+        try proof.validate();
+        return proof;
+    }
+
+    /// A stale read can pass the deployment gate without acquiring primary
+    /// authority. Such a read must keep using the standby's existing path.
+    pub fn admitStatement(self: HotStandbyReadGate, consistency: ReadConsistency) !?PrimaryStatement {
+        return switch (try self.admitDelivery(consistency)) {
+            .primary => |proof| proof,
+            .stale => null,
+        };
+    }
 
     pub fn check(self: HotStandbyReadGate, consistency: ReadConsistency) !void {
         const request = hot_standby_read_gate_mod.Request{

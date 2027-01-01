@@ -1283,12 +1283,16 @@ const split_gqa_production_selection_checks = [_]SplitGqaSelectionCheck{
     // 20-page physical rotation puts the retained page-table suffix across the
     // ring boundary while keeping the allocation a bounded page permutation.
     .{ .check = .{ .name = "decode_gqa_default_local_kv2003_ring_wrap", .shape = .{ .q_len = 1, .kv_tokens = 2003, .num_heads = 8, .num_kv_heads = 2, .head_dim = 256, .query_position_offset = 2002, .sliding_window = 512, .page_size = 16, .physical_page_bias = 1, .physical_page_rotation = 20 } }, .expect_route = true },
-    .{ .check = .{ .name = "decode_gqa_default_a4b_global_kv31", .shape = .{ .q_len = 1, .kv_tokens = 31, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 30, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = false },
-    .{ .check = .{ .name = "decode_gqa_default_a4b_global_kv32", .shape = .{ .q_len = 1, .kv_tokens = 32, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 31, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = true },
+    // Sixteen-query-head geometries take the split schedule from 1,024 keys
+    // (ANTFLY_METAL_DECODE_GQA_SPLIT_WIDE_GROUP_DEFAULT_MIN_KV_TOKENS); shorter
+    // histories go to the shared decode attention.
+    .{ .check = .{ .name = "decode_gqa_default_a4b_global_kv32", .shape = .{ .q_len = 1, .kv_tokens = 32, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 31, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = false },
+    .{ .check = .{ .name = "decode_gqa_default_a4b_global_kv1023", .shape = .{ .q_len = 1, .kv_tokens = 1023, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 1022, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = false },
+    .{ .check = .{ .name = "decode_gqa_default_a4b_global_kv1024", .shape = .{ .q_len = 1, .kv_tokens = 1024, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 1023, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = true },
     // M4-qualified devices promote these A4B shapes with the pipelined-frame
     // default. The on-device runner resolves the device-qualified expectation.
-    .{ .check = .{ .name = "decode_gqa_default_a4b_local_device_policy", .shape = .{ .q_len = 1, .kv_tokens = 512, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .query_position_offset = 511, .sliding_window = 1024, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = true },
-    .{ .check = .{ .name = "decode_gqa_default_a4b_global_device_policy", .shape = .{ .q_len = 1, .kv_tokens = 512, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 511, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = true },
+    .{ .check = .{ .name = "decode_gqa_default_a4b_local_device_policy", .shape = .{ .q_len = 1, .kv_tokens = 1024, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .query_position_offset = 1023, .sliding_window = 1024, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = true },
+    .{ .check = .{ .name = "decode_gqa_default_a4b_global_device_policy", .shape = .{ .q_len = 1, .kv_tokens = 8320, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 8319, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } }, .expect_route = true },
 };
 
 const FlashPrefillCheckCase = struct {
@@ -2488,9 +2492,9 @@ test "quant kernel metal runtime split GQA production policy uses qualified mode
         a4b_count += 1;
         try std.testing.expectEqual(@as(usize, 16), selection.check.shape.num_heads);
         try std.testing.expectEqual(@as(usize, 1), selection.check.shape.q_len);
-        try std.testing.expectEqual(selection.check.shape.kv_tokens >= 32, selection.expect_route);
+        try std.testing.expectEqual(selection.check.shape.kv_tokens >= 1024, selection.expect_route);
     }
-    try std.testing.expectEqual(@as(usize, 4), a4b_count);
+    try std.testing.expectEqual(@as(usize, 5), a4b_count);
     try std.testing.expectEqualSlices(
         usize,
         &.{ 31, 32, 33, 191, 192, 193, 511, 512, 513, 1023, 1024, 2003, 4095, 4096, 8191 },

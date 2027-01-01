@@ -1618,6 +1618,21 @@ pub const GroupedAttentionRequest = struct {
     // `groupedAttentionKeysF16` rows.
 };
 
+/// A retained key or value cache kept as the F16 rows `groupedAttention`
+/// reads (`groupedAttentionKeysF16`): the last `keep` rows of `prefix`
+/// (`[prefix_rows, width]` F16, or none) followed by the first `real` rows
+/// of `rows` (token-major F32 `[n, width]`, n >= real), each F32 value
+/// converted exactly as `groupedAttentionKeysF16` converts it. Returns a new
+/// F16 `[keep, width]` tensor, or null where the backend keeps no F16 rows.
+pub const GroupedAttentionRetainF16Request = struct {
+    prefix: ?CT = null,
+    prefix_rows: usize = 0,
+    rows: CT,
+    real: usize,
+    width: usize,
+    keep: usize,
+};
+
 pub const BlockScaledFormat = enum { nvfp4, mxfp8, q8_0 };
 
 /// Reorder a block-scaled expert bank (`values` and `scales` of `experts`
@@ -5025,6 +5040,8 @@ pub const ComputeBackend = struct {
         groupedAttention: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRequest) anyerror!?CT = null,
         /// The F16 key/value rows `groupedAttention` reads (`GroupedAttentionKeysF16`).
         groupedAttentionKeysF16: ?*const fn (ctx: *anyopaque, rows: CT) anyerror!?CT = null,
+        /// A retained F16 cache extended by new rows (`GroupedAttentionRetainF16Request`).
+        groupedAttentionRetainF16: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRetainF16Request) anyerror!?CT = null,
         logitSoftcap: ?*const fn (ctx: *anyopaque, request: *const LogitSoftcapRequest) anyerror!?CT = null,
         /// Residual stack depth mix (`ResidualDepthMixRequest`).
         residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
@@ -5460,6 +5477,13 @@ pub const ComputeBackend = struct {
 
         /// The same device op accepts physical heads wider than their rotary prefix.
         mrope_strided_prefix: bool = false,
+
+        /// The most rows a model should give one prompt append (a prefill
+        /// chunk) on this backend, where that is narrower than the model's
+        /// own widest; 0 leaves the model's. A backend sets it where wider
+        /// appends stop buying throughput and their temporaries take the
+        /// memory the weights share (`metal_compute.zig`).
+        prompt_append_rows: u32 = 0,
 
         /// `mrope` with the positions on the device (`[3 * token_count]`
         /// I32, axis-major), so a recorded device frame (a CUDA graph)
@@ -9718,6 +9742,13 @@ pub const ComputeBackend = struct {
     pub fn groupedAttentionKeysF16(self: *const ComputeBackend, rows: CT) !?CT {
         const op = self.vtable.groupedAttentionKeysF16 orelse return null;
         return op(self.ptr, rows);
+    }
+
+    pub fn groupedAttentionRetainF16(self: *const ComputeBackend, request: *const GroupedAttentionRetainF16Request) !?CT {
+        const op = self.vtable.groupedAttentionRetainF16 orelse return null;
+        const r = request;
+        if (r.width == 0 or r.keep == 0 or r.keep > r.prefix_rows + r.real or (r.prefix == null) != (r.prefix_rows == 0)) return error.InvalidShape;
+        return op(self.ptr, request);
     }
 
     pub fn residualDepthMix(self: *const ComputeBackend, request: *const ResidualDepthMixRequest) !?CT {

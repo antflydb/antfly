@@ -97,11 +97,7 @@ pub const Part = struct {
         const ids = try sa.alloc([]const u8, latest.count());
         var iterator = latest.keyIterator();
         for (ids) |*id| id.* = iterator.next().?.*;
-        std.mem.sort([]const u8, ids, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.less);
+        @import("sort_strings.zig").sort(ids);
         const a = self.arena.allocator();
         const entries = try a.alloc(Entry, ids.len);
         const changes = try a.alloc(Change, ids.len);

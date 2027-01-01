@@ -17,6 +17,9 @@ const storage = @import("metadata/storage/mod.zig");
 
 test {
     _ = storage.raft_apply_store;
+    _ = @import("metadata/quepaxa_split_reconciliation.zig");
+    _ = @import("metadata/quepaxa_split_cutover.zig");
+    _ = @import("metadata/quepaxa_initial_placement.zig");
     _ = @import("metadata/sql/testing/extensions/store_test.zig");
     _ = @import("metadata/sql/testing/extensions/control_test.zig");
     _ = @import("metadata/sql/testing/extensions/auxiliary_test.zig");

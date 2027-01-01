@@ -15,6 +15,7 @@
 
 //! Compiles a graph overlay into the existing native distributed transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const local = @import("antfly_local_sources");
 const server_mod = @import("http_server.zig");
@@ -71,7 +72,7 @@ pub const Provider = struct {
         for (self.tables, plans) |table, *entry| entry.* = .{ .table = table };
         const body = try std.json.Stringify.valueAlloc(a, cypher.rpc.Request{ .operation = .observe_ranges, .graph_incarnation = self.graph.incarnation, .graph_revision = self.graph.revision }, .{});
         const bytes = try self.channel.call(self.channel.ptr, a, body);
-        const owners = try std.json.parseFromSliceLeaky([]const local.storage_db_cypher_write_observation.Owner, a, bytes, .{});
+        const owners = try record_reader.parseFromSliceLeaky([]const local.storage_db_cypher_write_observation.Owner, a, bytes, .{});
         for (owners) |owner| {
             const entry = try plan(plans, owner.table);
             if (entry.table.table_id != owner.fence.table_id) return error.CatalogGenerationChanged;
@@ -91,7 +92,7 @@ pub const Provider = struct {
         for (plans, requests) |entry, *request| {
             if (entry.guards.items.len == 0) return error.SqlRangeTrackingRequired;
             const proof = (try self.server.rowPolicyWriteProof(a, self.context, entry.table.table_id, entry.table.name, entry.table.database, if (entry.table.schema_version == 0) null else entry.table.schema_version)) orelse "";
-            request.* = .{ .normalized_graph_rows = true, .table_name = entry.table.name, .schema_version = if (entry.table.schema_version == 0) null else entry.table.schema_version, .writes = entry.writes.items, .deletes = entry.deletes.items, .predicates = entry.predicates.items, .graph_writes = entry.edges.items, .graph_deletes = entry.removed_edges.items, .range_guards = entry.guards.items, .row_policy_principal_proof = proof, .row_policy_database = if (proof.len == 0) "" else entry.table.database, .row_policy_admitted_at_seconds = if (proof.len == 0) 0 else @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s) };
+            request.* = .{ .source_producer = .ordinary, .normalized_graph_rows = true, .table_name = entry.table.name, .schema_version = if (entry.table.schema_version == 0) null else entry.table.schema_version, .writes = entry.writes.items, .deletes = entry.deletes.items, .predicates = entry.predicates.items, .graph_writes = entry.edges.items, .graph_deletes = entry.removed_edges.items, .range_guards = entry.guards.items, .row_policy_principal_proof = proof, .row_policy_database = if (proof.len == 0) "" else entry.table.database, .row_policy_admitted_at_seconds = if (proof.len == 0) 0 else @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s) };
         }
         // All result values, normalized postimages and conflict proofs are
         // owned now. Retaining resident read leases across Raft prepare can

@@ -17,6 +17,7 @@
 //! after its last FK is dropped: absence means legacy/unregistered, whereas a
 //! present scope with no active generation denies every delayed attach.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const integrity = @import("contract.zig");
 
 pub const prefix = "\x00\x00__metadata__:relational_integrity_child_generation:";
@@ -317,8 +318,8 @@ pub fn activateTransition(alloc: std.mem.Allocator, txn: anytype, transition: Tr
     try txn.put(&key, encoded);
 }
 
-/// Only the native owner acting on a committed private-child loss may
-/// retire an already active scope. The child was never publicly writable.
+/// Only the owner acting on a committed private-child loss may retire
+/// an already active scope. The child was never publicly writable.
 /// Generic aborts still cannot reverse activation.
 pub fn retireLostInitialParent(alloc: std.mem.Allocator, txn: anytype, fence: @import("topology_contract.zig").Fence, transitions: []const Transition) !void {
     if (fence.role != .child_generation_parent) return error.InvalidGenerationAdmission;
@@ -349,6 +350,8 @@ fn retireLostInitialChild(alloc: std.mem.Allocator, txn: anytype, transition: Tr
     if (transition.expected_generation != null or transition.next_generation == null) return error.GenerationAdmissionChanged;
     if (try @import("../../empty_generation_handoff.zig").active(txn)) return error.IntegrityTopologyChanged;
     var before = (try load(txn, transition.child_table_name, transition.constraint_name)) orelse return;
+    if (before.phase == .staged and before.staged_child_table_id != transition.child_table_id)
+        return error.GenerationAdmissionChanged;
     if (before.phase == .staged or before.active_generation == null) return cancelTransition(alloc, txn, transition);
     if (before.child_table_id != transition.child_table_id or
         !std.mem.eql(u8, &before.plan_id, &transition.plan_id) or
@@ -677,7 +680,7 @@ pub fn requireDualCatalogMatch(alloc: std.mem.Allocator, txn: anytype, table_id:
         if (scope.phase != .active) return error.GenerationAdmissionChanged;
         const candidate_binding = candidate.find(.foreign_key, scope.constraint_name);
         const binding = if (candidate_binding) |value| blk: {
-            const payload = std.json.parseFromSliceLeaky(struct { parent_table: []const u8 }, arena.allocator(), value.definition.payload, .{ .ignore_unknown_fields = true }) catch return error.IntegrityCatalogChanged;
+            const payload = record_reader.parseFromSliceLeaky(struct { parent_table: []const u8 }, arena.allocator(), value.definition.payload, .{ .ignore_unknown_fields = true }) catch return error.IntegrityCatalogChanged;
             break :blk if (std.mem.eql(u8, payload.parent_table, scope.child_table_name)) value else null;
         } else null;
         if (scope.active_generation) |generation| {
@@ -687,7 +690,7 @@ pub fn requireDualCatalogMatch(alloc: std.mem.Allocator, txn: anytype, table_id:
     const table_name = own_name orelse return error.GenerationAdmissionChanged;
     for (candidate.bindings) |binding| {
         if (binding.retired or binding.definition.kind != .foreign_key) continue;
-        const payload = std.json.parseFromSliceLeaky(struct { parent_table: []const u8 }, arena.allocator(), binding.definition.payload, .{ .ignore_unknown_fields = true }) catch return error.IntegrityCatalogChanged;
+        const payload = record_reader.parseFromSliceLeaky(struct { parent_table: []const u8 }, arena.allocator(), binding.definition.payload, .{ .ignore_unknown_fields = true }) catch return error.IntegrityCatalogChanged;
         if (!std.mem.eql(u8, payload.parent_table, table_name)) continue;
         const scope = (try load(txn, table_name, binding.definition.name)) orelse return error.GenerationAdmissionChanged;
         if (scope.child_table_id != table_id or scope.phase != .active or scope.active_generation == null or
@@ -753,6 +756,9 @@ test "parent generation publication stages then activates exact successor and re
     var scope = (try load(&txn, create.child_table_name, create.constraint_name)).?;
     try std.testing.expectEqual(Phase.staged, scope.phase);
     try std.testing.expect(scope.active_generation == null);
+    var wrong_child = create;
+    wrong_child.child_table_id += 1;
+    try std.testing.expectError(error.GenerationAdmissionChanged, retireLostInitialChild(alloc, &txn, wrong_child));
     try activateTransition(alloc, &txn, create);
     try activateTransition(alloc, &txn, create);
     scope = (try load(&txn, create.child_table_name, create.constraint_name)).?;

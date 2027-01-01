@@ -387,6 +387,33 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 	g.Grounding = `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":"OPEN","box":[1,2,30,50]}]}`
 	g.Recovery.Route, g.Recovery.Outcome, g.Recovery.Calls = "detected", "review", 1
 	g.Recovery.ModelHash = fmt.Sprintf("%x", sha256.Sum256([]byte("alternate")))
+	// Interrupted detection retains the failed cursor and never grants
+	// the first crop authority over a full page.
+	interrupted := g
+	interrupted.Recovery.Outcome = "failed"
+	interrupted.Grounding = strings.Replace(g.Grounding, "1,2,30,50", "0,0,500,900", 1)
+	for _, tc := range []struct {
+		calls   int
+		warning string
+		want    bool
+	}{
+		{1, "; region_recovery=ReadRequestTimeout; region_calls=1", false},
+		{1, "; region_recovery=RecoveryWindowElapsed; region_calls=1", true},
+		{1, "; region_recovery=Timeout; region_preflight=true; region_calls=1", true},
+		{1, "; region_recovery=Timeout; region_preflight=true; region_calls=1; region_recovery=Timeout; region_calls=1", false},
+		{2, "; region_recovery=Timeout; region_calls=2", true},
+		{2, "; region_recovery=Timeout; region_calls=1", false},
+		{2, "; region_recovery=arbitrary; region_calls=2", false},
+	} {
+		interrupted.Recovery.Calls, interrupted.Warning = tc.calls, tc.warning
+		if (interrupted.observedCrops() > 0) != tc.want {
+			t.Fatalf("wrong preview projection for %q", tc.warning)
+		}
+		got := interrupted.reviewCandidates()
+		if (got != nil) != tc.want || got != nil && (!got.Incomplete || got.WholePage || got.Draftable || !interrupted.alternateDisagrees("OPEN")) {
+			t.Fatalf("invalid interrupted review for %q", tc.warning)
+		}
+	}
 	full := g
 	full.Recovery.Route = "quality_retry"
 	if full.reviewCandidates() != nil {
@@ -416,9 +443,14 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 		{"OPEN EFTA00000028", false}, {"<td>![image](image_1.png)</td> EFTA00000027", false},
 	} {
 		v := full
-		v.Grounding = strings.Replace(full.Grounding, `"version":1`, `"version":1,"draftable":true`, 1)
+		v.Grounding = strings.Replace(full.Grounding, `"version":1`, `"version":1,"draftable":true,"incomplete":true`, 1)
 		v.Grounding = strings.Replace(v.Grounding, `"text":"OPEN"`, fmt.Sprintf(`"text":%q`, tc.text), 1)
-		if got := v.reviewSuggestions("doj-01:EFTA00000027.pdf:p0000001", 1); got == nil || !got.WholePage || got.Draftable != tc.want {
+		got := v.reviewCandidates()
+		if got == nil || got.Draftable || got.Incomplete {
+			t.Fatal("missing suggestion or trusted embedded properties")
+		}
+		got.compareOriginal("doj-01:EFTA00000027.pdf:p0000001", 1, &literalBaseline{pages: []string{tc.text}}, "OPEN EFTA00000027")
+		if got == nil || !got.WholePage || got.Draftable != tc.want {
 			t.Fatalf("incorrect full-page draft for %q: %+v", tc.text, got)
 		}
 	}

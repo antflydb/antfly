@@ -1093,6 +1093,52 @@ class TestAntflyClient:
         assert requests == [{"consistency": "read_index"}, expected, expected, expected]
         client.close()
 
+    def test_managed_lookup_filter_and_namespace(self) -> None:
+        from antfly import AntflyHTTPError, AntflyNotFoundError
+
+        client = AntflyClient(base_url="http://test")
+        requests: list[httpx.URL] = []
+
+        def handler(request):
+            requests.append(request.url)
+            if request.url.path.endswith("/denied"):
+                return httpx.Response(403, json={"error": "denied"})
+            if request.url.path.endswith("/hidden"):
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(200, json={"title": "A"}, headers={"X-Antfly-Version": "9007199254740993"})
+
+        install_transport(client, httpx.MockTransport(handler))
+        predicate = {"conjuncts": [{"term": {"ward": "A+B & C/50% #1"}}, {"term": {"visits": 9007199254740993}}]}
+        scope = {"database": "clinic", "namespace": "care"}
+        assert client.get("docs", "a", filter_query=predicate) == {"title": "A"}
+        assert client.get_with_version(
+            "docs", "a", database="clinic", namespace="care", filter_query=predicate, fields=["notes"], decrypt=True
+        ) == ({"title": "A"}, "9007199254740993")
+        with pytest.raises(AntflyHTTPError) as exc:
+            client.get("docs", "denied", filter_query=predicate, **scope)
+        assert exc.value.status_code == 403
+        with pytest.raises(AntflyNotFoundError):
+            client.get_with_version("docs", "hidden", filter_query=predicate)
+        assert client.get("docs", "a", **scope) == {"title": "A"}
+        with pytest.raises(ValueError):
+            client.get("docs", "a", database="clinic")
+        with pytest.raises(ValueError):
+            client.get_with_version("docs", "a", namespace="care")
+        with pytest.raises(TypeError):
+            client.get("docs", "a", filter_query="{}")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            client.get("docs", "a", filter_query=predicate, fields=[])
+        assert len(requests) == 5
+        assert requests[0].path == "/db/v1/tables/docs/documents/a"
+        assert requests[1].path == "/db/v1/databases/clinic/namespaces/care/tables/docs/documents/a"
+        assert requests[1].params["fields"] == "notes"
+        assert requests[1].params["decrypt"] == "true"
+        for url in requests[:4]:
+            (encoded,) = url.params.get_list("filter_query")
+            assert json.loads(encoded) == predicate
+        assert "filter_query" not in requests[-1].params
+        client.close()
+
     def test_public_transport_projection_snapshot_and_inference(self) -> None:
         calls = []
         client = AntflyClient(base_url="http://test")

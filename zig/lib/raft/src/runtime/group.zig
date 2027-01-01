@@ -132,7 +132,13 @@ pub const Group = struct {
     raw_node: core.RawNode,
     // An embedding with a transport capability handshake can admit one
     // leader and one exact configuration beyond the single-node default.
-    snapshot_grant: ?struct { term: u64, conf: core.types.ConfState } = null,
+    snapshot_grant: ?struct {
+        term: core.types.Term,
+        conf: core.types.ConfState,
+        retain_after: ?core.types.Index,
+    } = null,
+    // Submitted asynchronous publication cannot be revoked by a new grant.
+    pending_compact_index: core.types.Index = 0,
 
     tracked_proposal_receipts: std.AutoHashMapUnmanaged(ProposalReceiptKey, ProposalReceiptProof) = .empty,
 
@@ -143,13 +149,95 @@ pub const Group = struct {
             current.hard.current_term == grant.term and grant.conf.eql(current.conf_state);
     }
 
+    fn peerProgress(self: *const Group, node: core.types.NodeId) ?core.types.Progress {
+        const raft = &self.raw_node.raft;
+        if (raft.peers.len != raft.progress.len) return null;
+        const index = std.mem.indexOfScalar(core.types.NodeId, raft.peers, node) orelse return null;
+        return raft.progress[index];
+    }
+
+    /// Prefer the most up-to-date live voter, with a stable tie break.
+    /// Preserve an in-flight transfer and let Raft drive its catch-up or
+    /// timeout. Repeated reconciliation must not reset the election timer.
+    pub fn preferredTransferTarget(self: *const Group) ?core.types.NodeId {
+        const state = self.status();
+        const conf = state.conf_state;
+        if (state.soft.role != .leader or state.soft.leader_id != state.id or self.raw_node.raft.lead_transferee != null or
+            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0) return null;
+        var best: ?core.types.NodeId = null;
+        var matched: core.types.Index = 0;
+        for (conf.voters) |voter| {
+            if (voter == state.id) continue;
+            const peer = self.peerProgress(voter) orelse continue;
+            if (!peer.recent_active or peer.pending_snapshot_attempt != null) continue;
+            if (best == null or peer.match_index > matched or (peer.match_index == matched and voter < best.?)) {
+                best = voter;
+                matched = peer.match_index;
+            }
+        }
+        return best;
+    }
+
+    /// A checkpoint built for the replaying learner cannot be reissued
+    /// under the promotion roster. Preserve the suffix from its last Raft
+    /// acknowledgment even if a newer local checkpoint is ready. Neither
+    /// delivery confirmation nor an optimistic next_index proves application.
+    pub fn learnerCompactionLimit(self: *const Group) ?core.types.Index {
+        const raft = &self.raw_node.raft;
+        const learners = raft.conf_state.learners;
+        if (learners.len != 1 or !self.snapshotTransferAdmitted()) return null;
+        const floor = raft.log.firstIndex() - 1;
+        const peer = self.peerProgress(learners[0]) orelse return floor;
+        const acknowledged = @max(floor, peer.match_index);
+        const retained = self.snapshot_grant.?.retain_after orelse return acknowledged;
+        return @min(acknowledged, retained);
+    }
+
+    /// Check under the same owner lock as the promotion append. The
+    /// catalog's replay watermark can predate the latest applied prefix.
+    pub fn learnerReadyForPromotion(self: *const Group, node: core.types.NodeId, through: core.types.Index) bool {
+        const state = self.status();
+        if (through == 0 or state.applied_index != through or state.soft.role != .leader or state.soft.leader_id != state.id or
+            state.conf_state.learners.len != 1 or state.conf_state.learners[0] != node) return false;
+        const peer = self.peerProgress(node) orelse return false;
+        return peer.recent_active and peer.pending_snapshot_attempt == null and peer.match_index >= through;
+    }
+
     pub fn admitSnapshotTransfer(self: *Group, term: u64, conf: core.types.ConfState) !void {
+        try self.grantSnapshotTransfer(term, conf, null);
+    }
+
+    /// Keep every entry after a verified voter cut until this learner is
+    /// promoted or removed. The transfer image may cover a later applied
+    /// index. A replacement leader or reopened group must revalidate the cut.
+    pub fn admitLearnerSnapshotTransfer(self: *Group, term: core.types.Term, conf: core.types.ConfState, retain_after: core.types.Index) !void {
+        try self.grantSnapshotTransfer(term, conf, retain_after);
+    }
+
+    fn grantSnapshotTransfer(self: *Group, term: core.types.Term, conf: core.types.ConfState, retain_after: ?core.types.Index) !void {
         const current = self.status();
         if (current.soft.role != .leader or current.soft.leader_id != current.id or
             current.hard.current_term != term or !conf.eql(current.conf_state)) return error.NotLeader;
+        if (retain_after) |cut| {
+            if (conf.learners.len != 1 or conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or
+                cut == 0 or cut > current.applied_index or cut < self.raw_node.raft.log.firstIndex() - 1 or
+                cut < self.pending_compact_index) return error.InvalidSnapshotRetention;
+        }
+        if (self.snapshotTransferAdmitted()) {
+            const previous = self.snapshot_grant.?.retain_after;
+            if (previous == retain_after) return;
+            if (previous) |cut| {
+                if (retain_after == null or retain_after.? > cut) return error.SnapshotRetentionConflict;
+            }
+        }
         const owned = try conf.clone(self.alloc);
-        if (self.snapshot_grant) |*previous| previous.conf.deinit(self.alloc);
-        self.snapshot_grant = .{ .term = term, .conf = owned };
+        self.clearSnapshotGrant();
+        self.snapshot_grant = .{ .term = term, .conf = owned, .retain_after = retain_after };
+    }
+
+    fn clearSnapshotGrant(self: *Group) void {
+        if (self.snapshot_grant) |*grant| grant.conf.deinit(self.alloc);
+        self.snapshot_grant = null;
     }
 
     pub fn validateConfig(cfg: GroupConfig) !void {
@@ -179,7 +267,7 @@ pub const Group = struct {
     }
 
     pub fn deinit(self: *Group) void {
-        if (self.snapshot_grant) |*grant| grant.conf.deinit(self.alloc);
+        self.clearSnapshotGrant();
         self.tracked_proposal_receipts.deinit(self.alloc);
         self.raw_node.deinit();
         if (self.cfg.raft_config.peers.len > 0) self.alloc.free(self.cfg.raft_config.peers);
@@ -365,7 +453,12 @@ pub const Group = struct {
                     _ = try self.raw_node.applyConfChangeV2(conf_change);
                     changed = true;
                 },
-                .normal => {},
+                .normal => continue,
+            }
+            // A rollback and re-add can recreate the same roster in one
+            // term. The old leader grant cannot authorize that new learner.
+            if (self.snapshot_grant) |grant| {
+                if (!grant.conf.eql(self.raw_node.raft.conf_state)) self.clearSnapshotGrant();
             }
         }
         return changed;
@@ -402,6 +495,45 @@ pub const Group = struct {
         return try self.raw_node.termAt(index);
     }
 };
+
+test "leader transfer selects an active retained voter and keeps the in-flight target" {
+    const t = std.testing;
+    var storage = core.MemoryStorage.init(t.allocator);
+    defer storage.deinit();
+    var voters = [_]u64{ 1, 2, 3 };
+    var learners = [_]u64{4};
+    try storage.applySnapshot(.{
+        .metadata = .{ .index = 5, .term = 2, .conf_state = .{ .voters = &voters, .learners = &learners } },
+        .data = &.{},
+    });
+    storage.setHardState(.{ .current_term = 2, .commit_index = 5 });
+    var peers = [_]u64{ 1, 2, 3, 4 };
+    var group = try Group.init(t.allocator, .{
+        .group_id = 7,
+        .local_node_id = 1,
+        .raft_config = .{ .id = 1, .group_id = 7, .peers = &peers, .applied = 5, .pre_vote = false },
+        .storage = storage.storage(),
+    });
+    defer group.deinit();
+    try t.expect(group.preferredTransferTarget() == null);
+    try group.campaign();
+    try group.step(.{ .msg_type = .request_vote_response, .from = 2, .to = 1, .term = group.status().hard.current_term });
+    const raft = &group.raw_node.raft;
+    for (raft.peers, raft.progress) |node, *peer| {
+        peer.recent_active = node == 4;
+        if (node != 1) peer.match_index = if (node == 4) 6 else 5;
+    }
+    try t.expect(group.preferredTransferTarget() == null);
+    const second = &raft.progress[std.mem.indexOfScalar(u64, raft.peers, 2).?];
+    const third = &raft.progress[std.mem.indexOfScalar(u64, raft.peers, 3).?];
+    second.recent_active = true;
+    third.recent_active = true;
+    try t.expectEqual(@as(?u64, 2), group.preferredTransferTarget());
+    third.match_index = 6;
+    try t.expectEqual(@as(?u64, 3), group.preferredTransferTarget());
+    try group.transferLeader(3);
+    try t.expect(group.preferredTransferTarget() == null);
+}
 
 test "group wraps a real raw node" {
     var storage = core.MemoryStorage.init(std.testing.allocator);

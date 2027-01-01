@@ -18,6 +18,7 @@
 import base64
 import hashlib
 import json
+import os
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -676,26 +677,53 @@ def test_distributed_pdf_review_preview_and_preserve(
     )
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+# New document groups activate the full statement language up front.
+# Denying a legacy decoder probe would leave the reader upgrade untouched.
+_OCR_FAULT = "ANTFLY_TEST_UNAVAILABLE_OCR_DECODER"
+requires_ocr_fault = pytest.mark.skipif(
+    os.getenv(_OCR_FAULT) != "1",
+    reason=f"set {_OCR_FAULT}=1 with -Dstatement-test-faults=true",
 )
-@pytest.mark.parametrize("owner_link_fault", ["ocr_decoder"], indirect=True)
+
+
+@pytest.fixture
+def ocr_decoder_fault(tmp_path, monkeypatch):
+    # Pass the path to every process before startup. The producer's
+    # initial catalog remains available while this marker is absent.
+    marker = tmp_path / "hold-ocr-reader"
+    monkeypatch.setenv(_OCR_FAULT, str(marker))
+    evidence = f"statement_test_delivery held={_OCR_FAULT}".encode()
+
+    class Fault:
+        def arm(self, cluster):
+            self.offsets = {p: p.stat().st_size for p in cluster.data_log_paths}
+            marker.touch()
+
+        def observed(self):
+            for path, offset in self.offsets.items():
+                with path.open("rb") as log:
+                    log.seek(offset)
+                    if evidence in log.read():
+                        return True
+            return False
+
+        def release(self):
+            marker.unlink()
+
+    return Fault()
+
+
+@both_replication_backends
+@requires_ocr_fault
 def test_region_recovery_with_unavailable_decoder(
-    owner_link_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+    ocr_decoder_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
 ):
     cluster = three_by_three_backup_cluster
     server = pdf_ocr_e2e_server
-    fault = owner_link_fault
-    requests_at_probe = []
-    original = fault.block_peer
+    refused_before_ocr = []
 
-    def observe_probe(path, body):
-        blocked = original(path, body)
-        if blocked:
-            with fault.lock:
-                if not requests_at_probe:
-                    requests_at_probe.append(server.stats()["png_requests"])
-        return blocked
+    def check_admission():
+        refused_before_ocr.append(ocr_decoder_fault.observed())
 
     def arm(table):
         # Settle producer registration on a non-PDF before measuring OCR.
@@ -714,9 +742,9 @@ def test_region_recovery_with_unavailable_decoder(
         assert wait_until(
             lambda: _manifest_ready(replicated_api, table, "warmup"), timeout_s=60
         ), cluster.debug_logs()
-        fault.block_decoder.set()
+        ocr_decoder_fault.arm(cluster)
+        server.before_png = check_admission
 
-    fault.block_peer = observe_probe
     table, _ = _write_region_pdf(
         replicated_api,
         server,
@@ -730,7 +758,7 @@ def test_region_recovery_with_unavailable_decoder(
         sync_level="write",
     )
     manifest = _settled_pdf_manifest(replicated_api, table, server, cluster)
-    assert requests_at_probe == [0], requests_at_probe
+    assert refused_before_ocr == [True] * 3, refused_before_ocr
     assert not manifest["ocr_failed_page_numbers"]
     assert server.stats()["png_requests"] == 3, cluster.debug_logs()
     response = replicated_api.post(
@@ -753,18 +781,16 @@ def test_region_recovery_with_unavailable_decoder(
     assert unit["ocr_recovery"] is None
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
-)
-@pytest.mark.parametrize("owner_link_fault", ["ocr_decoder"], indirect=True)
+@both_replication_backends
+@requires_ocr_fault
 def test_review_with_unavailable_decoder(
-    owner_link_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+    ocr_decoder_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
 ):
     _assert_pdf_review_preview_and_preserve(
         replicated_api,
         pdf_ocr_e2e_server,
         three_by_three_backup_cluster,
-        decoder_fault=owner_link_fault,
+        decoder_fault=ocr_decoder_fault,
     )
 
 

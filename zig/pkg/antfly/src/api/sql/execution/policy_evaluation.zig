@@ -17,6 +17,7 @@
 //! This uses the same typed policy evaluator as physical owners; it does not
 //! reconstruct a policy as an Antfly filter or trust roles from request JSON.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const policies = local.system_catalog_policies;
 const settings = local.sql_setting_catalog;
@@ -50,7 +51,7 @@ pub const Evaluation = struct {
         const bytes = try server.source.systemCatalog(alloc, authenticated, .{ .policy_snapshot = .{ .table_id = table.id, .principal = caller, .database = scope.database } });
         defer alloc.free(bytes);
         const Header = struct { schema_digest: [32]u8, policy_generation: u64, catalog_epoch: u64 };
-        var header = try std.json.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true });
+        var header = try record_reader.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         const self = try alloc.create(Evaluation);
         errdefer alloc.destroy(self);
@@ -182,7 +183,7 @@ const SettingOwner = struct {
         const self: *SettingOwner = @ptrCast(@alignCast(ptr));
         const bytes = try self.server.source.systemCatalog(alloc, self.context, .{ .setting_snapshot = scope });
         defer alloc.free(bytes);
-        const snapshot = try std.json.parseFromSliceLeaky(settings.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(settings.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
         return http.authorizeSqlRoleDefaults(self.server, alloc, snapshot);
     }
 };
@@ -192,7 +193,7 @@ const PolicyOwner = struct {
     principal: []const u8,
     fn load(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, _: []const u8, _: []const u8) !policies.Snapshot {
         const self: *PolicyOwner = @ptrCast(@alignCast(ptr));
-        var value = try std.json.parseFromSliceLeaky(policies.Snapshot, alloc, self.bytes, .{ .allocate = .alloc_always });
+        var value = try record_reader.parseFromSliceLeaky(policies.Snapshot, alloc, self.bytes, .{ .allocate = .alloc_always });
         value.principal = try alloc.dupe(u8, self.principal);
         return value;
     }

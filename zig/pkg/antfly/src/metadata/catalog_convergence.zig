@@ -45,6 +45,14 @@ pub const LifecycleReconcileHook = struct {
 pub const TableLifecycleExpectation = enum {
     present,
     absent,
+
+    // A pending timeline reserves the name but cannot serve statements.
+    pub fn matchesProjection(self: @This(), record: ?*const metadata_table_manager.TableRecord) bool {
+        return switch (self) {
+            .absent => record == null,
+            .present => if (record) |table| !table.awaitingStatementTimeline() else false,
+        };
+    }
 };
 
 pub const TableProjectionExpectation = struct {
@@ -169,9 +177,9 @@ pub const Demand = union(enum) {
         };
         switch (self) {
             .lifecycle => |expected| {
-                if (expected == .absent) return record == null;
-                const table = record orelse return false;
-                if (table.storage.engine == .object) return true;
+                if (!expected.matchesProjection(if (record) |*table| table else null)) return false;
+                const table = record orelse return true;
+                if (table.storage.engine == .object or table.sql_persistence != null) return true;
                 return readiness.projected(a, snapshot, table.table_id, if (scope == .routed) .routed else .local);
             },
             .retired_table => |id| {
@@ -186,7 +194,8 @@ pub const Demand = union(enum) {
             .committed_schema => |expected| return expected.matches(a, record orelse return false),
             .write_quorum => {
                 const table = record orelse return false;
-                if (table.storage.engine == .object) return true;
+                if (table.awaitingStatementTimeline()) return false;
+                if (table.storage.engine == .object or table.sql_persistence != null) return true;
                 return readiness.projected(a, snapshot, table.table_id, .write_quorum);
             },
         }
@@ -413,6 +422,19 @@ test "catalog convergence blocks restoring ranges locally and at the gateway" {
     try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", .local));
     try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", .routed));
     statuses[0].restore_pending = false;
+    tables[0].requires_statement_timeline = true;
+    const absent = Demand{ .lifecycle = .absent };
+    const write: Demand = .write_quorum;
+    try std.testing.expect(!TableLifecycleExpectation.present.matchesProjection(&tables[0]));
+    try std.testing.expect(!TableLifecycleExpectation.absent.matchesProjection(&tables[0]));
+    inline for (.{ .local, .routed }) |scope| {
+        try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", scope));
+        try std.testing.expect(!try absent.matches(std.testing.allocator, &snapshot, "docs", scope));
+        try std.testing.expect(!try write.matches(std.testing.allocator, &snapshot, "docs", scope));
+        try std.testing.expect(try absent.matches(std.testing.allocator, &snapshot, "missing", scope));
+    }
+    tables[0].statement_timeline = .{ .lineage = @splat(7), .activation_epoch = 1 };
+    try std.testing.expect(TableLifecycleExpectation.present.matchesProjection(&tables[0]));
     try std.testing.expect(try demand.matches(std.testing.allocator, &snapshot, "docs", .routed));
     statuses[0].leader_known = false;
     try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", .routed));

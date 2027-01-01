@@ -16,6 +16,7 @@
 //! Owned transaction-local notification intents. Native publication, listener
 //! delivery and queue reclamation belong to the accepting metadata writer.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_channel_bytes = 63;
 pub const max_payload_bytes = 7999;
@@ -141,11 +142,11 @@ pub const Pending = struct {
         try writer.write(self.commands.items);
     }
     pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !Pending {
-        const commands = try std.json.innerParse([]const Command, a, source, options);
+        const commands = try record_reader.innerParse([]const Command, a, source, options);
         return fromCommands(a, commands) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.UnexpectedToken;
     }
     pub fn jsonParseFromValue(a: A, value: std.json.Value, options: std.json.ParseOptions) !Pending {
-        const commands = try std.json.innerParseFromValue([]const Command, a, value, options);
+        const commands = try record_reader.innerParseFromValue([]const Command, a, value, options);
         return fromCommands(a, commands) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.UnexpectedToken;
     }
     pub fn fromCommands(a: A, commands: []const Command) !Pending {

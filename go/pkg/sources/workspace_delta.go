@@ -75,8 +75,7 @@ func (c *CollaborationConnector) workspaceSelection(ctx context.Context, r Reque
 		if delta && err == nil {
 			return refs, removed, tokens, true, nil
 		}
-		var api *ProviderHTTPError
-		if err != nil && !(errors.As(err, &api) && (api.Status == 404 || api.Status == 410)) && !errors.Is(err, ErrInventoryIncomplete) {
+		if err != nil && !errors.Is(err, ErrInventoryIncomplete) {
 			return nil, nil, nil, false, err
 		}
 		// Expired change cursors require a new authoritative selection. The previous
@@ -119,6 +118,17 @@ func (c *CollaborationConnector) workspaceSelection(ctx context.Context, r Reque
 	refs, err := c.workspaceRefs(ctx, config)
 	return refs, nil, tokens, false, err
 }
+
+// Only a failure of the cursor request can indicate an expired cursor.
+// A missing message or mailbox must keep its own identity and failure.
+func workspaceCursorError(err error) error {
+	var api *ProviderHTTPError
+	if errors.As(err, &api) && (api.Status == 404 || api.Status == 410) {
+		return ErrInventoryIncomplete
+	}
+	return err
+}
+
 func (c *CollaborationConnector) gmailDelta(ctx context.Context, config CollaborationConfig, before, after map[string]string, removed map[string]bool) ([]collaborationRef, error) {
 	account, err := c.gmailAccount(ctx)
 	if err != nil {
@@ -158,7 +168,7 @@ func (c *CollaborationConnector) gmailDelta(ctx context.Context, config Collabor
 			} `json:"history"`
 		}
 		if err := c.get(ctx, "gmail", "/history?"+q.Encode(), &result); err != nil {
-			return nil, err
+			return nil, workspaceCursorError(err)
 		}
 		for _, entry := range result.History {
 			for _, message := range entry.Messages {
@@ -203,29 +213,17 @@ func (c *CollaborationConnector) gmailDelta(ctx context.Context, config Collabor
 		if removed[refKey(ref.Resource, ref.Container, ref.ID)] {
 			continue
 		}
-		// A label removal is a selection tombstone only after reading the message's
-		// current labels under the same pinned mailbox account.
-		var message struct {
-			ID     string   `json:"id"`
-			Labels []string `json:"labelIds"`
+		// A history record alone cannot establish current label membership.
+		// For unfiltered mail, hydration checks the live parent instead.
+		if len(config.LabelIDs) == 0 {
+			selected = append(selected, ref)
+			continue
 		}
-		if err := c.get(ctx, "gmail", "/messages/"+url.PathEscape(ref.ID)+"?format=minimal", &message); err != nil {
+		labels, err := c.gmailDeltaLabels(ctx, ref)
+		if err != nil {
 			return nil, err
 		}
-		if message.ID != ref.ID {
-			return nil, ErrInventoryIncomplete
-		}
-		matched := true
-		for _, label := range config.LabelIDs {
-			found := false
-			for _, actual := range message.Labels {
-				if label == actual {
-					found = true
-				}
-			}
-			matched = matched && found
-		}
-		if !matched {
+		if !matchesGmailLabels(labels, config.LabelIDs) {
 			removed[refKey(ref.Resource, ref.Container, ref.ID)] = true
 			continue
 		}
@@ -233,6 +231,21 @@ func (c *CollaborationConnector) gmailDelta(ctx context.Context, config Collabor
 	}
 	return selected, nil
 }
+
+func (c *CollaborationConnector) gmailDeltaLabels(ctx context.Context, ref collaborationRef) ([]string, error) {
+	var message struct {
+		ID     string   `json:"id"`
+		Labels []string `json:"labelIds"`
+	}
+	if err := c.get(ctx, "gmail", "/messages/"+url.PathEscape(ref.ID)+"?format=minimal", &message); err != nil {
+		return nil, gmailParentReadError(ref, err)
+	}
+	if message.ID != ref.ID {
+		return nil, fmt.Errorf("%w: Gmail message identity changed", ErrInvalidInput)
+	}
+	return message.Labels, nil
+}
+
 func (c *CollaborationConnector) calendarDelta(ctx context.Context, config CollaborationConfig, before, after map[string]string, removed map[string]bool) ([]collaborationRef, error) {
 	refs := []collaborationRef{}
 	for _, selected := range config.CalendarIDs {
@@ -257,7 +270,7 @@ func (c *CollaborationConnector) calendarDelta(ctx context.Context, config Colla
 				Token string          `json:"nextSyncToken"`
 			}
 			if err := c.get(ctx, "calendar", "/calendars/"+url.PathEscape(id)+"/events?"+q.Encode(), &result); err != nil {
-				return nil, err
+				return nil, workspaceCursorError(err)
 			}
 			for _, event := range result.Items {
 				if !googleFileID(event.ID) {

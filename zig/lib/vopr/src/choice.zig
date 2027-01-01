@@ -582,6 +582,43 @@ pub const Enumerating = struct {
     }
 };
 
+/// Test-only witness for a newly enabled task. This is not a transition
+/// field, an input to scheduling, or part of the recorded artifact.
+pub const SpawnDiagnostic = struct {
+    actor: ids.StableId,
+    parent: ?ids.StableId,
+    parent_resume: u64,
+    sequence: u64,
+    family: enum { future_async, future_concurrent, group },
+    callback: u64,
+    context_len: usize,
+    result_len: usize,
+
+    threadlocal var recent: [16]SpawnDiagnostic = undefined;
+    threadlocal var count: usize = 0;
+
+    pub fn reset() void {
+        count = 0;
+    }
+
+    pub fn remember(spawn: SpawnDiagnostic) void {
+        recent[count % recent.len] = spawn;
+        count += 1;
+    }
+
+    fn log(actor: ids.StableId) void {
+        for (0..@min(count, recent.len)) |offset| {
+            const spawn = recent[(count - 1 - offset) % recent.len];
+            if (spawn.actor != actor) continue;
+            std.debug.print(
+                "\nnew task actor={d} parent={?d} parent_resume={d} sequence={d} family={s} callback={d} context_len={d} result_len={d}",
+                .{ actor, spawn.parent, spawn.parent_resume, spawn.sequence, @tagName(spawn.family), spawn.callback, spawn.context_len, spawn.result_len },
+            );
+            break;
+        }
+    }
+};
+
 pub const Replay = struct {
     records: []const trace.ChoiceRecord,
     expected_transitions: []const trace.TransitionRecord = &.{},
@@ -660,6 +697,21 @@ pub const Replay = struct {
         );
     }
 
+    // Only selected transitions retain their descriptors. A later selection
+    // is a witness for this ID, not proof it stayed enabled in the interim.
+    fn logRecordedWitness(self: *const Replay, index: usize, side: []const u8, id: ids.StableId) void {
+        if (index >= self.expected_transitions.len) return;
+        for (self.expected_transitions[index..]) |item| {
+            if (item.id != id) continue;
+            std.debug.print(
+                "\n{s} id={d} recorded_choice={d} name={s} kind={s} actor={?d} resource={?d} parameter={d}",
+                .{ side, id, item.index, item.name, @tagName(item.kind), item.actor_id, item.resource_id, item.parameter },
+            );
+            return;
+        }
+        std.debug.print("\n{s} id={d} never selected in recorded suffix", .{ side, id });
+    }
+
     fn logEnabledSetDivergence(self: *const Replay, index: usize, record: trace.ChoiceRecord, request: Request) void {
         std.debug.print(
             "exact replay enabled set diverged choice={d} site={s} occurrence={d} expected_count={d} actual_count={d} recorded_selected={d}",
@@ -673,6 +725,18 @@ pub const Replay = struct {
                 "\nactual enabled[{d}]={d} name={s} actor={?d} resource={?d} parameter={d} semantic={d} payload={d}",
                 .{ ordinal, enabled.id, enabled.name, enabled.actor_id, enabled.resource_id, enabled.parameter, enabled.semantic_digest, enabled.payloadDigest() },
             );
+        for (record.enabled_ids[0..@min(record.enabled_ids.len, diagnostic_limit)]) |id| {
+            for (request.enabled) |enabled| {
+                if (enabled.id == id) break;
+            } else self.logRecordedWitness(index, "missing", id);
+        }
+        for (request.enabled[0..@min(request.enabled.len, diagnostic_limit)]) |enabled| {
+            if (std.mem.indexOfScalar(ids.StableId, record.enabled_ids, enabled.id) != null) continue;
+            self.logRecordedWitness(index, "extra", enabled.id);
+            if (@import("builtin").is_test and enabled.parameter == 1 and std.mem.eql(u8, enabled.name, "vopr-io.task_resume")) {
+                if (enabled.actor_id) |actor| SpawnDiagnostic.log(actor);
+            }
+        }
         if (index < self.expected_transitions.len) {
             const expected = self.expected_transitions[index];
             std.debug.print(

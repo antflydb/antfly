@@ -26,18 +26,27 @@ import antfly_embedded as af
 from antfly_embedded import _ffi
 
 
+def _bytes_address(data: bytes) -> int:
+    # Read the pointer itself so embedded NULs never truncate the input.
+    address = ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p).value
+    assert address is not None
+    return address
+
+
 def test_borrowed_slice_pins_binary_input():
     value = bytes(range(256)) * 8192
     view = _ffi.borrow_slice(value)
-    assert ctypes.addressof(view.ptr.contents) == ctypes.cast(value, ctypes.c_void_p).value
+    assert ctypes.addressof(view.ptr.contents) == _bytes_address(value)
     del value
     gc.collect()
     assert ctypes.string_at(view.ptr, view.len) == bytes(range(256)) * 8192
     assert not _ffi.borrow_slice(b"").ptr
     mutable = bytearray(b"before")
     view = _ffi.borrow_slice(mutable)
+    readonly = _ffi.borrow_slice(memoryview(mutable).toreadonly())
     mutable[:] = b"after!"
     assert ctypes.string_at(view.ptr, view.len) == b"before"
+    assert ctypes.string_at(readonly.ptr, readonly.len) == b"before"
 
 
 @pytest.mark.parametrize("fail_copy", [False, True])
@@ -118,7 +127,7 @@ def test_plain_backup_native_buffers(require_native, tmp_path, monkeypatch, tabl
     with af.create(tmp_path / "import.aflite") as destination:
         destination.import_backup(archive)
         assert destination.lookup("key") == row
-    assert addresses == [ctypes.cast(archive, ctypes.c_void_p).value] * 2
+    assert addresses == [_bytes_address(archive)] * 2
     assert hashlib.sha256(archive).digest() == original
     with af.open_readonly(target) as restored:
         assert restored.lookup("key") == row

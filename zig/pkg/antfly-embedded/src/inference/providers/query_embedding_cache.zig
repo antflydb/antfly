@@ -409,7 +409,10 @@ pub const QueryEmbeddingCache = struct {
             return err;
         };
         const computed = compute(context, self.alloc) catch |err| {
-            const abandoned = ownerStopped(self.nowNs(), deadline_ns, cancellation);
+            // This producer lost its own grant. Allow coalesced callers to
+            // elect another owner, just as after a caller cancellation. The
+            // original caller receives its own denial and never retries it.
+            const abandoned = err == error.QueryEmbeddingProducerDenied or ownerStopped(self.nowNs(), deadline_ns, cancellation);
             self.mutex.lockUncancelable(io);
             self.recordProducerDurationLocked(compute_started_ns);
             flight.err = if (abandoned) error.QueryEmbeddingProducerAbandoned else err;
@@ -865,14 +868,18 @@ test "query embedding cache coalesces concurrent misses" {
 }
 
 test "query embedding waiters can cancel independently and replace an abandoned producer" {
-    try testProducerFailureSharing(true);
+    try testProducerFailureSharing(.owner_canceled);
 }
 
 test "query embedding waiters share provider cancellation when the producer is live" {
-    try testProducerFailureSharing(false);
+    try testProducerFailureSharing(.provider_canceled);
 }
 
-fn testProducerFailureSharing(abandon_owner: bool) !void {
+test "query embedding waiters replace a producer whose own grant was withdrawn" {
+    try testProducerFailureSharing(.owner_denied);
+}
+
+fn testProducerFailureSharing(cause: enum { owner_canceled, provider_canceled, owner_denied }) !void {
     const Worker = struct {
         cache: *QueryEmbeddingCache,
         budget: *cache_budget.CacheBudget,
@@ -881,6 +888,7 @@ fn testProducerFailureSharing(abandon_owner: bool) !void {
         entered: std.Io.Event = .unset,
         block: bool = false,
         request_can_cancel: bool = true,
+        blocked_error: anyerror = error.Canceled,
         failure: ?anyerror = null,
         result: ?[]f32 = null,
 
@@ -889,7 +897,7 @@ fn testProducerFailureSharing(abandon_owner: bool) !void {
             self.entered.set(self.io);
             if (self.block) {
                 while (!self.cancel.load(.acquire)) try self.io.sleep(.fromMilliseconds(1), .awake);
-                return error.Canceled;
+                return self.blocked_error;
             }
             return a.dupe(f32, &.{2});
         }
@@ -915,7 +923,14 @@ fn testProducerFailureSharing(abandon_owner: bool) !void {
     var budget = cache_budget.CacheBudget.init(1024 * 1024);
     var cache = QueryEmbeddingCache.init(a, io, .{ .max_inflight = 1 });
     defer cache.deinit(&budget);
-    var owner: Worker = .{ .cache = &cache, .budget = &budget, .io = io, .block = true, .request_can_cancel = abandon_owner };
+    var owner: Worker = .{
+        .cache = &cache,
+        .budget = &budget,
+        .io = io,
+        .block = true,
+        .request_can_cancel = cause == .owner_canceled,
+        .blocked_error = if (cause == .owner_denied) error.QueryEmbeddingProducerDenied else error.Canceled,
+    };
     var owner_task = try io.concurrent(Worker.run, .{&owner});
     defer {
         owner.cancel.store(true, .release);
@@ -953,14 +968,14 @@ fn testProducerFailureSharing(abandon_owner: bool) !void {
     try std.testing.expectEqual(@as(u64, 2), cache.stats(&budget).coalesced_waiters);
     owner.cancel.store(true, .release);
     continuing_task.await(io);
-    if (abandon_owner) {
+    if (cause != .provider_canceled) {
         try std.testing.expectEqualSlices(f32, &.{2}, continuing.result orelse return error.TestUnexpectedResult);
     } else {
         try std.testing.expectEqual(error.Canceled, continuing.failure.?);
         try std.testing.expect(!continuing.entered.isSet());
     }
     owner_task.await(io);
-    try std.testing.expectEqual(error.Canceled, owner.failure.?);
+    try std.testing.expectEqual(owner.blocked_error, owner.failure.?);
 }
 
 pub fn testInflightAdmissionBound() !void {

@@ -16,6 +16,7 @@
 //! Cover directories authenticate independently addressable stripes in one pack.
 //! Fixed-size key witnesses bind identity without retaining full ordered tuples.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -165,7 +166,7 @@ fn publishScratch(a: A, store: stores.ArtifactStore, scope: stores.UploadScope, 
     return put(a, store, scope, try std.json.Stringify.valueAlloc(a, directory, .{}), token, writes);
 }
 fn parse(a: A, ref: Ref, bytes: []const u8) !Directory {
-    const directory = try std.json.parseFromSliceLeaky(Directory, a, bytes, .{ .allocate = .alloc_always });
+    const directory = try record_reader.parseFromSliceLeaky(Directory, a, bytes, .{ .allocate = .alloc_always });
     try directory.validate();
     const parent = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeRowIndex;
     const pack_scope = (try stores.uploadScopeFromArtifactId(directory.pack.artifact_id)) orelse return error.InvalidNativeLakeRowIndex;
@@ -458,7 +459,13 @@ test "external lake bounded window profiles covering stripes prune wide columns 
     const Load = struct {
         fn run(backing: A, backend: stores.ArtifactStore, reference: Ref) !void {
             var reads: u64 = 64 * 1024;
-            var loaded = try load(backing, backend, reference, true, &.{ 0, 1 }, 3, .none, null, 256 * 1024, &reads, null);
+            // Fault injection enumerates allocation sites. In-place arena
+            // growth depends on addresses and can skip a site on later runs.
+            var vtable = backing.vtable.*;
+            vtable.resize = A.noResize;
+            vtable.remap = A.noRemap;
+            const deterministic: A = .{ .ptr = backing.ptr, .vtable = &vtable };
+            var loaded = try load(deterministic, backend, reference, true, &.{ 0, 1 }, 3, .none, null, 256 * 1024, &reads, null);
             defer loaded.deinit();
             try std.testing.expect(64 * 1024 - reads < 16 * 1024);
             for (0..count) |i| {

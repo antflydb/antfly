@@ -16,6 +16,7 @@
 //! Logical compatibility for artifact definitions. Eligibility is checked
 //! separately against the negotiated effect protocol and producer readiness.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 
 fn frame(hash: *Hash, bytes: []const u8) void {
@@ -44,11 +45,7 @@ fn canonical(hash: *Hash, alloc: std.mem.Allocator, value: std.json.Value) anyer
             const keys = try alloc.alloc([]const u8, object.count());
             defer alloc.free(keys);
             for (object.keys(), 0..) |key, i| keys[i] = key;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             for (keys) |key| {
                 frame(hash, key);
                 try canonical(hash, alloc, object.get(key).?);
@@ -125,7 +122,7 @@ fn digestImpl(alloc: std.mem.Allocator, indexes: []const u8, enrichments: []cons
         entry.* = .{ .name = name, .digest = definition.finalResult() };
     }
     if (offset != indexes.len) return error.InvalidArtifactCatalogCommand;
-    std.mem.sort(Entry, entries, {}, struct {
+    stable_sort.sort(Entry, entries, {}, struct {
         fn less(_: void, a: Entry, b: Entry) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
@@ -193,7 +190,7 @@ fn producerDefinitions(hash: *Hash, alloc: std.mem.Allocator, enrichments: []con
             if (name != .string or name.string.len == 0) return error.InvalidArtifactCatalogCommand;
             entry.* = .{ .name = name.string, .value = value };
         }
-        std.mem.sort(Entry, entries, {}, struct {
+        stable_sort.sort(Entry, entries, {}, struct {
             fn less(_: void, a: Entry, b: Entry) bool {
                 return std.mem.lessThan(u8, a.name, b.name);
             }

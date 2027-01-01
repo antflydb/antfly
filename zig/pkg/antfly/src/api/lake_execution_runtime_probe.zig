@@ -15,6 +15,8 @@
 
 //! Bounded source/native whole-attempt probe; semantic checks precede metrics.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const support = @import("lake_execution_qualification_support.zig");
 const publication = @import("lake_index_publication.zig");
@@ -292,7 +294,7 @@ fn runParquet(io: std.Io, uri: []const u8) !void {
     if (std.c.getenv("ANTFLY_LAKE_BULK_EXPECTED_INVENTORY")) |raw| {
         const expected_bytes = try cwd.readFileAlloc(io, std.mem.span(raw), a, .limited(16 * 1024 * 1024));
         defer a.free(expected_bytes);
-        var expected = try std.json.parseFromSlice([]const InputFile, a, expected_bytes, .{});
+        var expected = try record_reader.parseFromSlice([]const InputFile, a, expected_bytes, .{});
         defer expected.deinit();
         if (expected.value.len != input_files.len) return error.ProbeSourceInventoryMismatch;
         const matched = try a.alloc(bool, expected.value.len);
@@ -443,7 +445,7 @@ fn parquetRecall(a: A, io: std.Io, index: *local.storage_hbc_adapter.HBCIndex, s
     const order = try a.alloc(usize, inventory.files.len);
     defer a.free(order);
     for (order, 0..) |*ordinal, i| ordinal.* = i;
-    std.mem.sort(usize, order, inventory.files, struct {
+    stable_sort.sort(usize, order, inventory.files, struct {
         fn less(files: []const local.serverless_external_source_types.FileEntry, left: usize, right: usize) bool {
             return std.mem.lessThan(u8, files[left].object_uri, files[right].object_uri);
         }

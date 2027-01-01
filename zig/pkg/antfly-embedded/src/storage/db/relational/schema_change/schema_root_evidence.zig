@@ -85,19 +85,14 @@ pub fn seal(guard: *const checkpoint.Guard, physical_root_dir: []const u8, audit
     if (!std.mem.eql(u8, &pq.key_id, &guard.pq_key_id)) return error.SchemaValidationRuntimeRecoveryRequired;
     if (try checkpoints.read(&opened, max_encoded, errors)) |previous| {
         defer opened.alloc.free(previous);
-        // A released image still constrains installation lineage. It may
-        // never satisfy a new audit without a fresh qualified signature.
-        const retained = if (Evidence.isHistorical(previous))
-            try Evidence.decodeHistorical(opened.alloc, previous, opened.root.public_key)
-        else
-            try Evidence.decode(opened.alloc, previous, opened.root.public_key, &try pq.verifier());
+        const retained = try Evidence.decode(opened.alloc, previous, opened.root.public_key, &try pq.verifier());
         if (retained.value.signing_root != opened.root.root_incarnation or
             !retained.value.rows.header.binding.fence.namespace.eql(facts.rows.header.binding.fence.namespace)) return error.InvalidSchemaValidationJob;
         // A receiver record is immutable for a physical root. Restarting
         // without it must not downgrade previously signed lineage to absence.
         if (retained.value.physical_root == facts.physical_root and
             !std.meta.eql(retained.value.qualification.installation, facts.qualification.installation)) return error.SchemaValidationRuntimeRecoveryRequired;
-        if (retained.image_mldsa87 != null and std.meta.eql(retained.value, facts)) {
+        if (std.meta.eql(retained.value, facts)) {
             // Repeated completion polls reuse verified bytes: no second
             // signature, new temporary file, rename or fsync is needed.
             try checkpoints.requireRoot(guard, errors);

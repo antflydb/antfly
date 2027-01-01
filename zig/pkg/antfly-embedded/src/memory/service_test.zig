@@ -6947,11 +6947,7 @@ const IndexedRecallFixture = struct {
             if (!audience or (request.embedding == null and std.mem.indexOf(u8, projection.text, request.query) == null)) continue;
             try keys.append(a, entry.key_ptr.*);
         }
-        std.mem.sort([]const u8, keys.items, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(keys.items);
         const start = @min(request.offset, keys.items.len);
         const end = @min(start + request.limit, keys.items.len);
         return .{ .keys = keys.items[start..end], .more = end < keys.items.len };

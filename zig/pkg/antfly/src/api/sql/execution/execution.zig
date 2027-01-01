@@ -15,6 +15,7 @@
 
 //! SQL adapter to the existing authenticated catalog and relational row APIs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const http_server = @import("../../http_server.zig");
 const catalog = @import("antfly_local_sources").sql_catalog;
 const ast = @import("antfly_local_sources").sql_ast;
@@ -409,18 +410,26 @@ const ImplicitTransaction = struct {
         }
     }
 
-    fn retirePopulationRead(self: *ImplicitTransaction) !void {
+    fn retireReadLocks(self: *ImplicitTransaction) !void {
         if (self.phase == .dormant or self.phase == .done) return;
         if (self.phase != .active or self.mutation) return error.SqlTransactionOutcomeUnknown;
         const id = self.owned_transaction_id orelse return error.SqlTransactionOutcomeUnknown;
         if (self.session.transaction_id == null or !std.mem.eql(u8, &self.session.transaction_id.?, &id)) return error.SqlTransactionOutcomeUnknown;
+        const guard = try @import("../session/session.zig").Adapter.admissionFor(self.session.owner, id);
         // Keep nontransactional sequence state at its existing explicit flush
         // boundary, before detaching this read-only transaction attachment.
         try @import("sequence_execution.zig").flush(self.root);
+        // A terminal read still has to detach from this command. Releasing
+        // here and trying again in rollback lets upkeep take the stripe in
+        // between, turning a confirmed retirement into an unknown outcome.
+        const lease = try self.coordinator.acquireRollbackExecution(id);
+        defer lease.release();
+        self.coordinator.borrowed_execution = &lease;
+        defer self.coordinator.borrowed_execution = null;
         const previous_outcome = self.root.outcome_transaction_id;
         self.root.outcome_transaction_id = std.fmt.bytesToHex(id, .lower);
         self.phase = .deciding;
-        const completed = @import("../session/prepared_coordinator.zig").retirePopulationRead(self.root.server, self.root.identity.*, self.coordinator.context, id) catch |err| {
+        const completed = @import("../session/prepared_coordinator.zig").retireReadLocks(self.root.server, self.root.identity.*, &lease, self.coordinator.context, guard) catch |err| {
             var state = self.root.server.txn_sessions.getSqlState(self.root.server.alloc, id) catch return error.SqlTransactionOutcomeUnknown;
             defer if (state) |*value| value.deinit(self.root.server.alloc);
             if (state) |value| if (!value.execution_started and value.terminal == null and !value.terminal_prepare and !value.terminal_abort) {
@@ -431,16 +440,16 @@ const ImplicitTransaction = struct {
         // Only canonical cancellation + complete native release can detach.
         // A lost reply retains this exact read purpose and never seals output.
         if (completed.outcome != .aborted) return error.SqlTransactionOutcomeUnknown;
-        try self.finishRetiredPopulationRead(id, previous_outcome);
+        try self.finishRetiredRead(id, previous_outcome);
     }
 
-    fn finishRetiredPopulationRead(self: *ImplicitTransaction, id: [16]u8, previous_outcome: ?[32]u8) !void {
+    fn finishRetiredRead(self: *ImplicitTransaction, id: [16]u8, previous_outcome: ?[32]u8) !void {
         try rollbackOwnedSession(self.session, id);
         self.session.transaction_id = null;
         self.phase = .done;
         self.completed_outcome = .aborted;
-        // This was internal read custody. The DDL receipt remains the public
-        // outcome; an unknown read above deliberately retains its own ID.
+        // Only the internal lock transaction was retired. The parent SQL
+        // command still owns its original result and delivery receipt.
         self.root.outcome_transaction_id = previous_outcome;
     }
 
@@ -704,7 +713,7 @@ pub const Adapter = struct {
                 try internal.ensureActive();
                 const id = entry.key_ptr.*;
                 const bytes = try root.server.source.systemCatalog(self.allocator, internal, .{ .policy_publication_status = id });
-                const stamp = std.json.parseFromSliceLeaky(Stamp, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
+                const stamp = record_reader.parseFromSliceLeaky(Stamp, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
                 try stamp.validateShape();
                 if (stamp.table_id != id or stamp.phase != .active) return error.Forbidden;
                 const current = try stamp.servingAuthority() orelse return error.Forbidden;
@@ -758,6 +767,10 @@ pub const Adapter = struct {
     notification_interest: ?*bool = null,
     identity: *?http_server.AuthenticatedIdentity,
     context: operation.RequestContext,
+    /// The stream owns this slot for as long as its linked cursors. Only
+    /// the active, synchronous pull borrows a request. Keep the original
+    /// statement's identity, grants and hard deadline intact on suspension.
+    page_request: ?*const PageRequest = null,
     database: []const u8 = "default",
     namespace: []const u8 = "public",
     /// Borrowed from the pinned connection request, never retained by a plan.
@@ -781,14 +794,7 @@ pub const Adapter = struct {
     revision: ?u64 = null,
     missing_target_epoch: ?@import("antfly_local_sources").system_catalog_relation_reconciliation.Epoch = null,
     target: ?system_catalog.Target = null,
-    managed_plaintext_projections: []const ast.Projection = &.{},
-    managed_plaintext_order: []const ast.Order = &.{},
-    managed_having: ?*const ast.Scalar = null,
-    managed_group_keys: []const *const ast.Scalar = &.{},
-    managed_distinct_keys: ?[]const *const ast.Scalar = null,
-    managed_plaintext_predicate: ?*const ast.Predicate = null,
-    managed_join: ?*const ast.Relation = null,
-    managed_natural_probe: bool = false,
+    managed_read: @import("managed_relation.zig").ReadRequirements = .{},
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
     managed_operation: ?@import("managed_relation.zig").TrackedExecution = null,
     managed_operation_affected: ?u8 = null,
@@ -808,7 +814,7 @@ pub const Adapter = struct {
     /// Borrowed only while an autocommit read is executing. Bound routines,
     /// operators and casts reach the same provider as direct SQL calls.
     implicit_advisory: ?*ImplicitTransaction = null,
-    population_source_completion: ?*PopulationReadCompletion = null,
+    read_lock_completion: ?*ReadLockCompletion = null,
     data_lock_owner: ?*@import("../session/table_lock_execution.zig").Owner = null,
     lock_provider: @import("antfly_local_sources").sql_locking.Provider = .{
         .ptr = undefined,
@@ -1047,7 +1053,7 @@ pub const Adapter = struct {
         var ephemeral_binding: ?ephemeral.Scope.Binding = null;
         defer if (ephemeral_binding) |binding| binding.restore(self);
         var coordinator = session_api.Coordinator{ .tenant_commit = self.tenant_commit, .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
-        var owner = session_api.Adapter{ .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failedAdmitted else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
+        var owner = session_api.Adapter{ .begin_context = &self.context, .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failedAdmitted else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
         var session = sessions.Session{ .owner = owner.owner(), .scope = .{ .principal = http_server.transactionPrincipal(self.identity.*) orelse "", .database = self.database, .namespace = self.session_namespace orelse self.namespace } };
         if (inherited) |state| {
             if (!std.mem.eql(u8, state.metadata.database, session.scope.database) or !std.mem.eql(u8, state.metadata.namespace, session.scope.namespace)) return error.SqlTransactionNotActive;
@@ -1141,16 +1147,10 @@ pub const Adapter = struct {
                 // A failed session keeps its locks until ROLLBACK completes.
                 // Unrelated transactions can briefly own the same execution stripe.
                 if (command == .rollback) {
-                    if (self.server.sharedApiNetworkIo()) |io| {
-                        var cleanup = try self.context.platformDeadline();
-                        const limit = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
-                        cleanup.deadline_io = null;
-                        cleanup.deadline_ns = @min(cleanup.deadline_ns orelse limit, limit);
-                        break :lease self.server.txn_sessions.acquireCommitExecutionControlled(id, io, cleanup) catch |err| {
-                            zig017_return_error = err;
-                            return err;
-                        };
-                    }
+                    break :lease coordinator.acquireRollbackExecution(id) catch |err| {
+                        zig017_return_error = err;
+                        return err;
+                    };
                 }
                 break :lease self.server.txn_sessions.tryAcquireCommitExecution(id) orelse {
                     zig017_return_error = error.SqlWriteCapacityUnavailable;
@@ -1296,7 +1296,7 @@ pub const Adapter = struct {
                 .owned_transaction_id = session.transaction_id,
                 .mutation = true,
             };
-            self.admitted_mutation = owner.admitted orelse try self.server.txn_sessions.mutation(self.server.alloc, session.transaction_id.?, self.server.localSessionNodeId());
+            self.admitted_mutation = try @import("../session/session.zig").Adapter.admissionFor(session.owner, session.transaction_id.?);
             var result = self.executeTransaction(alloc, compiled, parameters, limits, guarded_backend, .{
                 .session = &session,
                 .implicit = if (implicit_guarded) &implicit_scope else null,
@@ -1559,18 +1559,27 @@ pub const Adapter = struct {
     }
 
     fn executeImplicit(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, statement_backend: catalog.Backend, advisory_scope: *ImplicitTransaction) !@import("antfly_local_sources").sql_runtime.Result {
+        // ACCESS SHARE can start a lazy transaction even for a plain SELECT.
+        // Keep its native locks through evaluation and delivery. An actual
+        // transactional effect, even in a bound routine, disables retirement.
+        const prior = self.read_lock_completion;
+        const implicit_select = compiled.statement == .select and prior == null and self.connection_id != null and
+            self.context.sql_command_fence != null and self.active_transaction == null and advisory_scope.phase == .dormant;
+        var read: ReadLockCompletion = .{ .root = self, .scope = advisory_scope, .eligible = .init(implicit_select) };
+        if (implicit_select) self.read_lock_completion = &read;
+        defer self.read_lock_completion = prior;
         if (self.read_delivery) |delivery| if (self.session_id == null and compiled.statement == .select) {
             if (try @import("antfly_local_sources").sql_read_stream.Stream.openOwned(try @import("memory_owner.zig").create(self.server.alloc, alloc, self.server.shared_resource_manager orelse &self.server.local_resource_manager), statement_backend, compiled, parameters, limits)) |stream| {
                 defer stream.close();
                 var result = try delivery.deliver(delivery.ptr, alloc, stream);
                 errdefer result.deinit();
-                try advisory_scope.finish();
+                try read.finishStatement(advisory_scope);
                 return result;
             }
         };
         var result = try @import("antfly_local_sources").sql_runtime.executeOwned(try @import("memory_owner.zig").create(self.server.alloc, alloc, self.server.shared_resource_manager orelse &self.server.local_resource_manager), statement_backend, compiled, parameters, limits);
         errdefer result.deinit();
-        try advisory_scope.finish();
+        try read.finishStatement(advisory_scope);
         return result;
     }
 
@@ -1626,7 +1635,7 @@ pub const Adapter = struct {
         // and fallback execution within that scope share the receipt budget.
         self.receipt_wait_budget = .{};
         self.lock_provider.ptr = self;
-        return .{ .index_attribution = .{ .ptr = self, .bind = bindIndexAttribution }, .distributed_join = self.server.cfg.distributed_sql_join, .distributed_context = self.context, .notification_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .stage = @import("../notifications/execution.zig").stage } else null, .locking_provider = if (self.context.sql_command_fence != null) &self.lock_provider else null, .prepare_definition_copy = .{ .ptr = self, .prepare = @import("../catalog/definition_copy.zig").prepare }, .named_type_resolver = if (self.server.source.supports(.sql_types)) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindCast } else null, .resolve_declared_types = if (self.server.source.supports(.sql_types)) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindDeclaredColumns } else null, .validate_persisted_expressions = .{ .ptr = self, .validate = @import("persisted_expressions.zig").validate }, .copy_filter = self.copy_filter, .notice_sink = self.notice_sink, .procedure_resolver = if (self.server.source.supports(.sql_routines)) .{ .ptr = self, .resolve = @import("routine_execution.zig").bindProcedure } else null, .routine_resolver = if (self.server.source.supports(.sql_routines)) .{ .ptr = self, .resolve = @import("routine_execution.zig").bind, .resolve_operator = @import("routine_execution.zig").bindOperator, .resolve_aggregate = @import("routine_execution.zig").bindAggregate, .resolve_cast = @import("routine_execution.zig").bindCast } else null, .sequence_resolver = if (self.server.source.supports(.sql_sequences)) .{ .ptr = self, .resolve = @import("sequence_execution.zig").bind } else null, .advisory_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .invoke = @import("../session/advisory_execution.zig").invoke } else null, .sequence_provider = if (self.server.source.supports(.sql_sequences)) .{ .ptr = self, .invoke = @import("sequence_execution.zig").invoke, .flush = @import("sequence_execution.zig").flush } else null, .write_version = self.active_write_version, .execution_binding_validator = if (self.read_requirements.after_write != null or self.pending_transaction_cut != null) .{ .ptr = self, .validate = validatePreparedExecution } else null, .scalar_control = .{ .ptr = self, .checkpoint = scalarCheckpoint }, .execution_io = self.server.embedding_provider_runtime.io, .ptr = self, .decision_provider = self.decision_provider, .temporary_relation_owner = self.temporaryLookupOwner(), .supports_managed_table_enrollment = self.server.cfg.sql_catalog_session_authority and self.server.cfg.managed_grant_secret != null, .supports_native_partition_membership = true, .supports_native_relation_lifetimes = @import("../../../metadata/topology_protocol.zig").current_version >= @import("../../../metadata/topology_protocol.zig").sql_relation_persistence_version, .supports_graph_relations = true, .supports_text_predicates = true, .supports_expression_access_hints = self.staged == null or self.staged.?.tables.len == 0, .predicate_only_mutations = true, .statement_mutations = if (self.active_transaction != null and self.range_reads != null) .{ .ptr = self, .begin = beginCommand } else null, .atomic_statement_read_set = self.active_transaction != null and self.range_reads != null, .coordinated_point_reads = self.active_transaction != null and self.range_reads != null, .coordinated_index_reads = self.dynamic_snapshot == null and self.pending_transaction_cut == null and self.active_transaction != null and self.range_reads != null and (self.staged == null or self.staged.?.tables.len == 0), .dynamic_statement_read_set = self.dynamic_snapshot != null or self.pending_transaction_cut != null, .vtable = if (self.server.source.supports(.sql_views)) &view_vtable else &table_vtable };
+        return .{ .managed_read_authorizer = .{ .ptr = self, .authorize = @import("managed_relation.zig").authorizeManagedRead }, .index_attribution = .{ .ptr = self, .bind = bindIndexAttribution }, .distributed_join = self.server.cfg.distributed_sql_join, .distributed_context = self.context, .notification_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .stage = @import("../notifications/execution.zig").stage } else null, .locking_provider = if (self.context.sql_command_fence != null) &self.lock_provider else null, .prepare_definition_copy = .{ .ptr = self, .prepare = @import("../catalog/definition_copy.zig").prepare }, .named_type_resolver = if (self.server.source.supports(.sql_types)) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindCast } else null, .resolve_declared_types = if (self.server.source.supports(.sql_types)) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindDeclaredColumns } else null, .validate_persisted_expressions = .{ .ptr = self, .validate = @import("persisted_expressions.zig").validate }, .copy_filter = self.copy_filter, .notice_sink = self.notice_sink, .procedure_resolver = if (self.server.source.supports(.sql_routines)) .{ .ptr = self, .resolve = @import("routine_execution.zig").bindProcedure } else null, .routine_resolver = if (self.server.source.supports(.sql_routines)) .{ .ptr = self, .resolve = @import("routine_execution.zig").bind, .resolve_operator = @import("routine_execution.zig").bindOperator, .resolve_aggregate = @import("routine_execution.zig").bindAggregate, .resolve_cast = @import("routine_execution.zig").bindCast } else null, .sequence_resolver = if (self.server.source.supports(.sql_sequences)) .{ .ptr = self, .resolve = @import("sequence_execution.zig").bind } else null, .advisory_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .invoke = @import("../session/advisory_execution.zig").invoke } else null, .sequence_provider = if (self.server.source.supports(.sql_sequences)) .{ .ptr = self, .invoke = @import("sequence_execution.zig").invoke, .flush = @import("sequence_execution.zig").flush } else null, .write_version = self.active_write_version, .execution_binding_validator = if (self.read_requirements.after_write != null or self.pending_transaction_cut != null) .{ .ptr = self, .validate = validatePreparedExecution } else null, .scalar_control = .{ .ptr = self, .checkpoint = scalarCheckpoint }, .execution_io = self.server.embedding_provider_runtime.io, .ptr = self, .decision_provider = self.decision_provider, .temporary_relation_owner = self.temporaryLookupOwner(), .supports_managed_table_enrollment = self.server.cfg.sql_catalog_session_authority and self.server.cfg.managed_grant_secret != null, .supports_native_partition_membership = true, .supports_native_relation_lifetimes = @import("../../../metadata/topology_protocol.zig").current_version >= @import("../../../metadata/topology_protocol.zig").sql_relation_persistence_version, .supports_graph_relations = true, .supports_text_predicates = true, .supports_expression_access_hints = self.staged == null or self.staged.?.tables.len == 0, .predicate_only_mutations = true, .statement_mutations = if (self.active_transaction != null and self.range_reads != null) .{ .ptr = self, .begin = beginCommand } else null, .atomic_statement_read_set = self.active_transaction != null and self.range_reads != null, .coordinated_point_reads = self.active_transaction != null and self.range_reads != null, .coordinated_index_reads = self.dynamic_snapshot == null and self.pending_transaction_cut == null and self.active_transaction != null and self.range_reads != null and (self.staged == null or self.staged.?.tables.len == 0), .dynamic_statement_read_set = self.dynamic_snapshot != null or self.pending_transaction_cut != null, .vtable = if (self.server.source.supports(.sql_views)) &view_vtable else &table_vtable };
     }
 
     pub fn lockingFrame(self: *Adapter) !@import("../session/advisory_execution.zig").Frame {
@@ -1648,14 +1657,14 @@ pub const Adapter = struct {
     }
     fn lockingTransactionMode(self: *Adapter, read_only_allowed: bool) ![16]u8 {
         const id = if (self.active_transaction) |active| active else if (self.implicit_advisory) |scope| try scope.transaction() else return error.SqlTransactionNotActive;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         if (!read_only_allowed and state.metadata.mode == .read_only) return error.SqlReadOnlyTransaction;
         return id;
     }
     pub fn lockingReadCommitted(self: *Adapter) !bool {
         const id = self.effectTransaction() orelse return error.SqlTransactionNotActive;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         return state.metadata.isolation == .read_committed;
     }
@@ -1707,7 +1716,7 @@ pub const Adapter = struct {
         context.setting_read_principal = scope.principal;
         const bytes = try self.server.source.systemCatalog(alloc, context, .{ .setting_snapshot = scope });
         defer alloc.free(bytes);
-        const snapshot = try std.json.parseFromSliceLeaky(setting_catalog.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(setting_catalog.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
         if (!snapshot.scope.matchesRequest(scope)) return error.InvalidSettingCatalogSnapshot;
         if (self.expected_setting_epoch) |epoch| if (snapshot.epoch != epoch) return error.SettingCatalogChanged;
         return http_server.authorizeSqlRoleDefaults(self.server, alloc, snapshot);
@@ -1763,10 +1772,22 @@ pub const Adapter = struct {
         return if (generation) |version| .{ .generation_set = version, .commands = commands.items } else null;
     }
 
-    const PopulationReadCompletion = struct {
+    const ReadLockCompletion = struct {
         root: *Adapter,
         scope: ?*ImplicitTransaction,
         eligible: std.atomic.Value(bool),
+
+        fn finishStatement(self: *@This(), scope: *ImplicitTransaction) !void {
+            if (self.eligible.load(.acquire) and scope.phase == .active) {
+                const id = scope.owned_transaction_id orelse return error.SqlTransactionOutcomeUnknown;
+                if (self.root.data_lock_owner) |owner| {
+                    if (owner.onlyAccessShare(id)) try complete(self);
+                }
+            }
+            // A retired lock scope is already done. Otherwise use the normal
+            // coordinator, including every write or non-table lock effect.
+            try scope.finish();
+        }
 
         fn complete(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1778,22 +1799,24 @@ pub const Adapter = struct {
             const id = scope.owned_transaction_id orelse return error.SqlTransactionOutcomeUnknown;
             if (scope.session.transaction_id == null or !std.mem.eql(u8, &scope.session.transaction_id.?, &id)) return error.SqlTransactionOutcomeUnknown;
             const durable = self.root.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            var state = (try durable.loadInto(self.root.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+            var state = (try durable.loadIntoControlled(self.root.server.alloc, id, self.root.context)) orelse return error.SqlTransactionNotActive;
             defer state.deinit(self.root.server.alloc);
             if (!std.mem.eql(u8, &state.txn_id, &id) or !std.meta.eql(state.connection_id, self.root.connection_id)) return error.SqlTransactionOutcomeUnknown;
             // A lazy table-lock-only read has no row/effect capsule. Never
             // commit unrelated staged effects early merely because it SELECTed.
-            if (!try populationReadOnly(self.root.server.alloc, state)) return;
-            try scope.retirePopulationRead();
+            if (!try hasOnlyReadLocks(self.root.server.alloc, state)) return;
+            try scope.retireReadLocks();
         }
     };
 
-    pub fn populationReadOnly(a: std.mem.Allocator, state: @import("../../transactions.zig").Session) !bool {
+    pub fn hasOnlyReadLocks(a: std.mem.Allocator, state: @import("../../transactions.zig").Session) !bool {
         if (state.staged != null or state.volatile_payload != null or !state.volatile_payload_available or state.commit_execution_started or
             state.commit_body_digest != null or state.execution_plan != null or state.external_preparation != null or
             state.external_preparation_prepared or state.terminal_abort or state.terminal_commit != null or state.savepoints.count() != 0) return false;
         const metadata = state.sql orelse return false;
-        if (metadata.failed or metadata.notifications.commands.items.len != 0 or !std.meta.eql(metadata.search_path_active, metadata.search_path_committed)) return false;
+        if (metadata.failed or metadata.isolation != .read_committed or state.native_sql_cut != null or
+            metadata.catalog_generations.entries.items.len != 0 or metadata.notifications.commands.items.len != 0 or
+            !std.meta.eql(metadata.search_path_active, metadata.search_path_committed)) return false;
         // Existing connection baselines are allowed. Compare values, not their
         // independently owned JSON string/slice addresses.
         const active = try std.json.Stringify.valueAlloc(a, state.setting_active.items, .{});
@@ -1806,8 +1829,8 @@ pub const Adapter = struct {
     /// Actual effect providers call this only when invoked (including through
     /// routines and untaken syntax is irrelevant). Their original execution
     /// and outer completion remain unchanged; only early read completion stops.
-    pub fn notePopulationTransactionalEffect(self: *Adapter) void {
-        if (self.population_source_completion) |completion| completion.eligible.store(false, .release);
+    pub fn noteTransactionalEffect(self: *Adapter) void {
+        if (self.read_lock_completion) |completion| completion.eligible.store(false, .release);
     }
 
     fn ddl(ptr: *anyopaque, allocators: catalog.DdlAllocators, input: catalog.Ddl) !catalog.DdlOutcome {
@@ -1834,13 +1857,13 @@ pub const Adapter = struct {
         if (input == .catalog_ddl and (input.catalog_ddl.kind == .function or input.catalog_ddl.kind == .procedure or input.catalog_ddl.kind == .operator or input.catalog_ddl.kind == .aggregate))
             return @import("../catalog/routine_ddl.zig").execute(self, allocators, input.catalog_ddl);
         if (input == .populate) {
-            if (self.population_source_completion) |outer| outer.eligible.store(false, .release);
+            if (self.read_lock_completion) |outer| outer.eligible.store(false, .release);
             const scope = self.implicit_advisory;
-            var completion: PopulationReadCompletion = .{ .root = self, .scope = scope, .eligible = .init(self.population_source_completion == null and self.active_transaction == null and (scope == null or scope.?.phase == .dormant)) };
-            const prior = self.population_source_completion;
-            self.population_source_completion = &completion;
-            defer self.population_source_completion = prior;
-            var source: @import("population_delivery.zig").SourceCompletion = .{ .owner = &completion, .complete = PopulationReadCompletion.complete };
+            var completion: ReadLockCompletion = .{ .root = self, .scope = scope, .eligible = .init(self.read_lock_completion == null and self.active_transaction == null and (scope == null or scope.?.phase == .dormant)) };
+            const prior = self.read_lock_completion;
+            self.read_lock_completion = &completion;
+            defer self.read_lock_completion = prior;
+            var source: @import("population_delivery.zig").SourceCompletion = .{ .owner = &completion, .complete = ReadLockCompletion.complete };
             const bound = try source.bind(input.populate);
             if (bound.intent.operation == .refresh_materialized_view)
                 return @import("population.zig").executeRefresh(self, allocators, bound);
@@ -1894,7 +1917,7 @@ pub const Adapter = struct {
         if (!std.mem.eql(u8, database, system_catalog.default_database_name) or !std.mem.eql(u8, namespace, system_catalog.default_namespace_name)) return error.CatalogNotFound;
         if (!try http_server.resourcePermissionCurrentlyAllowed(self.identity.*, .graph, definition.name.table, .read)) return error.Forbidden;
         const bytes = try self.server.source.systemCatalog(alloc, self.context, .{ .read = .{ .kind = .graph, .name = definition.name.table } });
-        const state = try std.json.parseFromSliceLeaky(system_catalog.State, alloc, bytes, .{ .allocate = .alloc_always });
+        const state = try record_reader.parseFromSliceLeaky(system_catalog.State, alloc, bytes, .{ .allocate = .alloc_always });
         // Resolve the label tables at the same logical cut as the mapping.
         if (self.revision) |revision| if (revision != state.revision) return error.CatalogGenerationChanged;
         self.revision = state.revision;
@@ -1983,7 +2006,7 @@ pub const Adapter = struct {
         var private = self.context;
         if (sql_principal != null) private.setting_admin = true;
         const bytes = try self.server.source.systemCatalog(alloc, private, .{ .resolve_many = lookup });
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
         try snapshot.validateAuthority(alloc, lookup);
         if (snapshot.sql_authority) |authority| self.sql_authority = authority;
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
@@ -2001,9 +2024,11 @@ pub const Adapter = struct {
                 return error.TableNotFound;
             };
             if (table.managed_relational != null) {
-                const original = self.managed_plaintext_projections;
-                defer self.managed_plaintext_projections = original;
-                if (retained) |projections| self.managed_plaintext_projections = projections[i];
+                const original = self.managed_read;
+                defer self.managed_read = original;
+                // A retained policy already names physical protected inputs.
+                // Never reinterpret them through a prior query's aliases.
+                if (retained) |projections| self.managed_read = .{ .projections = projections[i] };
                 binding.* = try self.bindResolvedTable(alloc, target, table, snapshot.revision, action);
                 continue;
             }
@@ -2069,7 +2094,7 @@ pub const Adapter = struct {
                     .expected_revision = self.revision,
                     .include_query_definitions = true,
                 } });
-                const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
+                const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
                 if (!snapshot.sql_sources_resolved or snapshot.sql_sources.len != 1) return error.UnsupportedSqlExecution;
                 if (self.revision) |revision| if (revision != snapshot.revision) return error.CatalogGenerationChanged;
                 self.revision = snapshot.revision;
@@ -2130,7 +2155,7 @@ pub const Adapter = struct {
         var private = self.context;
         if (sql_principal != null) private.setting_admin = true;
         const bytes = try self.server.source.systemCatalog(alloc, private, .{ .resolve_many = lookup });
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
         try snapshot.validateAuthority(alloc, lookup);
         if (snapshot.sql_authority) |authority| self.sql_authority = authority;
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
@@ -2146,7 +2171,7 @@ pub const Adapter = struct {
                 const resolved = try @import("view_execution.zig").lookup(self, alloc, target);
                 if (resolved.sql_sources[0]) |source| switch (source.value) {
                     .view => |view| {
-                        const record = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/views.zig").Record, alloc, view.source_json, .{});
+                        const record = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/views.zig").Record, alloc, view.source_json, .{});
                         if (record.materialization != null) return error.MaterializedViewReadOnly;
                         return error.UnsupportedSqlExecution;
                     },
@@ -2179,7 +2204,7 @@ pub const Adapter = struct {
         const lookup: system_catalog.ResolveMany = .{ .relations = &.{qualified}, .include_query_definitions = true, .include_partition_families = true, .include_source_epoch = self.context.bound_catalog_incarnation != null, .expected_revision = revision };
         const bytes = try self.server.source.systemCatalog(a, self.context, .{ .resolve_many = lookup });
         defer a.free(bytes);
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         try snapshot.validateRelations(lookup);
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
         if (snapshot.revision != revision or snapshot.relations.len != 1) return error.PartitionCatalogChanged;
@@ -2236,7 +2261,7 @@ pub const Adapter = struct {
         const bytes = try self.server.source.systemCatalog(alloc, context, .{ .policy_snapshot = .{ .table_id = table.id, .principal = caller, .database = database } });
         defer alloc.free(bytes);
         const policies = @import("antfly_local_sources").system_catalog_policies;
-        var parsed = try std.json.parseFromSlice(policies.Snapshot, alloc, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(policies.Snapshot, alloc, bytes, .{});
         defer parsed.deinit();
         const snapshot = parsed.value;
         if (snapshot.table_id != table.id or snapshot.schema_version != table.schema_version or
@@ -2294,7 +2319,6 @@ pub const Adapter = struct {
                 (classification.tenant_keys and binding.storage_mode != .document and !classification.native_sql_writes)) return error.Forbidden;
             try self.requireTenantBoundary(alloc, target.database, binding);
         }
-        if (self.managed_natural_probe) return binding;
         if (binding.is_partition_parent and (action == .admin or self.copy_input)) return error.SqlPartitionRoutingRequired;
         binding.schema_json = definition.schema_json;
         binding.logical_relation_id = table.logical_relation_id;
@@ -2397,11 +2421,11 @@ pub const Adapter = struct {
             if (!try http_server.resourcePermissionsCurrentlyAllowed(a, self.identity.*, checks.items)) return error.Forbidden;
             if (self.server.source.supports(.graph_authority_probe)) {
                 const bytes = try self.server.source.systemCatalog(a, self.context, .{ .graph_authority = .{ .name = binding.graph.name, .graph_id = binding.graph.incarnation } });
-                const reply = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").GraphAuthorityResult, a, bytes, .{});
+                const reply = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").GraphAuthorityResult, a, bytes, .{});
                 if (!reply.present) return error.CatalogGenerationChanged;
             } else {
                 const bytes = try self.server.source.systemCatalog(a, self.context, .{ .read = .{ .kind = .graph, .name = binding.graph.name } });
-                const state = try std.json.parseFromSliceLeaky(system_catalog.State, a, bytes, .{});
+                const state = try record_reader.parseFromSliceLeaky(system_catalog.State, a, bytes, .{});
                 const record = state.find(.graph, 0, binding.graph.name) orelse return error.CatalogGenerationChanged;
                 if (record.id != binding.graph.incarnation) return error.CatalogGenerationChanged;
             }
@@ -2415,7 +2439,7 @@ pub const Adapter = struct {
                 target.* = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name };
             }
             const bytes = try self.server.source.systemCatalog(a, self.context, .{ .resolve_many = .{ .targets = targets, .expected_revision = revision, .include_source_epoch = self.context.bound_catalog_incarnation != null } });
-            const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
+            const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
             try self.context.checkCatalogIncarnation(snapshot.source_epoch);
             if (snapshot.revision != revision or snapshot.tables.len != binding.dependencies.len) return error.CatalogGenerationChanged;
             for (snapshot.tables, binding.dependencies) |maybe_current, dependency| {
@@ -2440,7 +2464,7 @@ pub const Adapter = struct {
         }
         if (table.materialized_view_id) |view_id| {
             const bytes = try self.server.source.systemCatalog(temporary, self.context, .{ .resolve_many = .{ .sql_sources = &.{.{ .view_id = view_id }}, .expected_revision = scope.revision } });
-            const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, bytes, .{});
+            const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, bytes, .{});
             if (snapshot.revision != scope.revision or snapshot.sql_sources.len != 1) return error.CatalogGenerationChanged;
             const found = snapshot.sql_sources[0] orelse return error.CatalogGenerationChanged;
             if (found.value != .view) return error.CatalogGenerationChanged;
@@ -2450,7 +2474,7 @@ pub const Adapter = struct {
             return;
         }
         const observed_bytes = try self.server.source.systemCatalog(temporary, self.context, .{ .resolve_many = .{ .targets = &.{target}, .include_source_epoch = self.context.bound_catalog_incarnation != null, .expected_revision = scope.revision } });
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, observed_bytes, .{});
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, observed_bytes, .{});
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
         if (snapshot.revision != scope.revision or snapshot.tables.len != 1) return error.CatalogGenerationChanged;
         const current = snapshot.tables[0] orelse return error.CatalogGenerationChanged;
@@ -2467,7 +2491,7 @@ pub const Adapter = struct {
     /// Mixed native writes need a lake participant in distributed prepare;
     /// they cannot safely use this read-only validation protocol.
     pub fn validateAcceptedSerializable(self: *Adapter, a: std.mem.Allocator, id: db_types.TxnId) !void {
-        var state = (try self.server.txn_sessions.getSqlState(a, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(a, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(a);
         if (state.metadata.isolation != .serializable or !state.metadata.accepted_lake_reads) return;
         if (state.metadata.mode != .read_only) return error.UnsupportedSqlExecution;
@@ -2736,6 +2760,23 @@ pub const Adapter = struct {
         return scan_request;
     }
 
+    pub const PageRequest = struct {
+        active: ?*const operation.RequestContext = null,
+
+        pub fn current(slot: ?*const PageRequest, base: operation.RequestContext) !operation.RequestContext {
+            const owner = slot orelse return base;
+            const active_pull = owner.active orelse return base;
+            // Individual scans can have narrower policy or deadline than
+            // the root adapter. Only borrow the normalized pull controls.
+            std.debug.assert(active_pull.deadline_io == null);
+            var page = base;
+            page.cancellation = active_pull.cancellation;
+            if (page.deadline_io != null) page = try page.platformDeadline();
+            if (active_pull.deadline_ns) |cutoff| page.deadline_ns = @min(page.deadline_ns orelse cutoff, cutoff);
+            return page;
+        }
+    };
+
     const ReadCursor = struct {
         alloc: std.mem.Allocator,
         adapter: *Adapter,
@@ -2746,6 +2787,7 @@ pub const Adapter = struct {
         frozen_archive: bool = false,
         projection: @import("antfly_local_sources").sql_document_row.Projection,
         view: @import("antfly_local_sources").api_table_read_source.RelationalReadView,
+        failed: bool = false,
         column_page: ?catalog.Page = null,
         statistics_arena: ?std.heap.ArenaAllocator = null,
         fn retireStatistics(self: *@This()) void {
@@ -2758,10 +2800,12 @@ pub const Adapter = struct {
         }
         fn countRows(ptr: *anyopaque) !?u64 {
             const self: *ReadCursor = @ptrCast(@alignCast(ptr));
-            try self.adapter.context.ensureActive();
+            const request = try PageRequest.current(self.adapter.page_request, self.adapter.context);
+            try request.ensureActive();
+            if (self.failed) return error.InvalidSqlCursor;
             if (self.require_primary_digest or self.frozen_archive) return null;
             const count = try self.view.countRows();
-            try self.adapter.context.ensureActive();
+            try request.ensureActive();
             return count;
         }
         fn nextColumns(ptr: *anyopaque, _: std.mem.Allocator, limit: u32) !catalog.ColumnPage {
@@ -2808,8 +2852,12 @@ pub const Adapter = struct {
         fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !catalog.Page {
             const self: *ReadCursor = @ptrCast(@alignCast(ptr));
             self.retireColumns();
-            try self.adapter.context.ensureActive();
-            var page = try self.view.next(alloc, limit);
+            if (self.failed) return error.InvalidSqlCursor;
+            const request = try PageRequest.current(self.adapter.page_request, self.adapter.context);
+            // Foreign callbacks may have advanced even if a late completion
+            // had to be discarded. Never retry a partially consumed cursor.
+            errdefer self.failed = true;
+            var page = try self.view.nextControlled(alloc, limit, &request);
             errdefer page.deinit();
             if (page.rows.len > limit) return error.InvalidSqlBackendResponse;
             const rows = try page.arena.allocator().alloc(catalog.Row, page.rows.len);
@@ -2828,6 +2876,7 @@ pub const Adapter = struct {
                     out.id = try birth.logicalAlloc(page.arena.allocator());
                 }
             }
+            try request.ensureActive();
             return .{ .rows = rows, .after = page.after, .storage_page = page };
         }
 
@@ -3312,7 +3361,7 @@ pub const Adapter = struct {
             const coverage = try @import("../../../serverless/lake_ingestion.zig").coverage(scratch, current.table);
             const covered = if (self.lake_visibility == .accepted) (@import("../../../serverless/lake_ingestion.zig").pending(scratch, binding, options, context, coverage) catch |err| return receiptPollingError(normalized, deadline, err)).lsn else coverage;
             context.ensureActive() catch |err| return receiptPollingError(normalized, deadline, err);
-            if (covered >= receipt.wal_lsn) return try std.json.parseFromSliceLeaky(@import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.Table, a, try std.json.Stringify.valueAlloc(scratch, current.table, .{}), .{ .allocate = .alloc_always });
+            if (covered >= receipt.wal_lsn) return try record_reader.parseFromSliceLeaky(@import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.Table, a, try std.json.Stringify.valueAlloc(scratch, current.table, .{}), .{ .allocate = .alloc_always });
             const now = time.monotonicNs();
             if (now >= deadline) return error.ReadRequirementNotReady;
             try context.io.?.sleep(.fromNanoseconds(@intCast(@min(deadline - now, 50 * std.time.ns_per_ms))), .awake);
@@ -3504,7 +3553,7 @@ pub const Adapter = struct {
         statement: catalog.StatementRead,
         fn asCursor(self: *@This()) catalog.Cursor {
             const child = self.statement.cursors[0];
-            return .{
+            return child.wrappedBy(.{
                 .ptr = self,
                 .next = next,
                 .close = close,
@@ -3519,13 +3568,7 @@ pub const Adapter = struct {
                 // The statement therefore pins their shared source until close.
                 .split_scan = if (child.split_scan != null) splitScan else null,
                 .split_ordered = if (child.split_ordered != null) splitOrdered else null,
-                .order_satisfied = child.order_satisfied,
-                .column_statistics = child.column_statistics,
-                .estimated_filtered_rows = child.estimated_filtered_rows,
-                .estimated_rows = child.estimated_rows,
-                .estimated_bytes = child.estimated_bytes,
-                .ordered_split_bytes = child.ordered_split_bytes,
-            };
+            });
         }
         fn countRows(raw: *anyopaque) !?u64 {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3676,10 +3719,21 @@ pub const Adapter = struct {
         }
     };
 
-    fn activateRangeTracking(self: *Adapter, a: std.mem.Allocator, writes: @import("antfly_local_sources").api_table_write_source.TableWriteSource, table: []const u8) !void {
+    /// A connection owns a namespace, but only a captured TEMP relation
+    /// requires its signing authority. Bind activation and snapshot capture
+    /// to the same descriptor and never carry a previous table's minter.
+    fn activateRangeTracking(
+        self: *Adapter,
+        a: std.mem.Allocator,
+        writes: @import("antfly_local_sources").api_table_write_source.TableWriteSource,
+        table: []const u8,
+        persistence: ?@import("../catalog/relation_lifetimes.zig").Descriptor,
+    ) !?@import("antfly_local_sources").common_relation_owner_authority.Minter {
         var context = self.context;
-        context.sql_relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinter(self.server, context);
+        try context.ensureActive();
+        context.sql_relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, context, persistence);
         try writes.activateRangeTracking(a, table, context);
+        return context.sql_relation_owner_minter;
     }
 
     fn captureOneStatementSnapshot(self: *Adapter, a: std.mem.Allocator, reads: @import("antfly_local_sources").api_table_read_source.TableReadSource, table: catalog.Table) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
@@ -3711,7 +3765,7 @@ pub const Adapter = struct {
         const a = self.server.alloc;
         const bytes = try self.server.source.systemCatalog(a, private, .{ .sql_publication_capture_work = .{ .slot = .{ .database = self.database } } });
         defer a.free(bytes);
-        const scope = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/replication/installation.zig").PublisherView, a, bytes, .{});
+        const scope = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/replication/installation.zig").PublisherView, a, bytes, .{});
         const cut = try registry.snapshot_exports.acquire(token, scope.realm);
         defer cut.release();
         try cut.renew((try self.context.platformDeadline()).deadline_ns);
@@ -3740,7 +3794,7 @@ pub const Adapter = struct {
         if (cohort_context.sql_relation_owner != null) cohort_context.setting_admin = true;
         const bytes = try self.server.source.systemCatalog(a, cohort_context, .{ .sql_snapshot_cohort = .{ .database = self.database, .owner = cohort_context.sql_relation_owner } });
         if (bytes.len > @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort.max_encoded_bytes) return error.SqlProgramLimitExceeded;
-        const cohort = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").SqlSnapshotCohort, a, bytes, .{ .allocate = .alloc_always });
+        const cohort = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").SqlSnapshotCohort, a, bytes, .{ .allocate = .alloc_always });
         if (cohort.tables.len > @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort.max_tables) return error.SqlProgramLimitExceeded;
         if (self.revision) |revision| if (revision != cohort.revision) return error.CatalogGenerationChanged;
         self.revision = cohort.revision;
@@ -3764,12 +3818,11 @@ pub const Adapter = struct {
         }
         const reads = self.server.table_reads orelse return error.SqlStatementSnapshotRequired;
         const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
-        var targets: std.ArrayList(@import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget) = .empty;
+        var targets = try std.ArrayList(@import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget).initCapacity(a, native_tables);
         for (cohort.tables) |table| {
-            try self.context.ensureActive();
             if (table.external or (exporting and table.sql_persistence != null)) continue;
-            try targets.append(a, .{ .relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, self.context, table.sql_persistence), .table = table.table, .schema_version = table.schema_version, .table_id = table.id });
-            try self.activateRangeTracking(a, writes, table.table);
+            const minter = try self.activateRangeTracking(a, writes, table.table, table.sql_persistence);
+            targets.appendAssumeCapacity(.{ .relation_owner_minter = minter, .table = table.table, .schema_version = table.schema_version, .table_id = table.id });
         }
         self.statistics_reads_started = true;
         const snapshot = reads.openRelationalSnapshotCohort(self.server.alloc, targets.items, .read_index, self.context.cancellation, (try self.context.platformDeadline()).deadline_ns) catch |err| return physicalReadAdmissionError(self.context, err);
@@ -3842,7 +3895,7 @@ pub const Adapter = struct {
         for (routing.ranges) |range| {
             try context.ensureActive();
             const raw = try self.server.source.systemCatalog(scratch, context, .{ .sql_population_lineage = .{ .table_id = table_id, .owner_group_id = range.group_id } });
-            const lineage = (try std.json.parseFromSliceLeaky(?stages.SqlPopulationLineage, scratch, raw, .{})) orelse return null;
+            const lineage = (try record_reader.parseFromSliceLeaky(?stages.SqlPopulationLineage, scratch, raw, .{})) orelse return null;
             const prior = lineage.predecessor_table_id orelse return null;
             if (lineage.table_id != table_id or (predecessor != null and predecessor.? != prior)) return error.CatalogGenerationChanged;
             if (predecessor == null and !snapshot.containsTable(prior)) return null;
@@ -3921,7 +3974,7 @@ pub const Adapter = struct {
                     // observed, then replace the stale cut. Once a view exists we
                     // must never silently mix two cuts within one SQL statement.
                     const writes = self.server.table_writes orelse return err;
-                    try self.activateRangeTracking(temporary, writes, bound_table);
+                    _ = try self.activateRangeTracking(temporary, writes, bound_table, request.table.sql_persistence);
                     const reads = self.server.table_reads orelse return error.SqlStatementSnapshotRequired;
                     const replacement = self.captureOneStatementSnapshot(alloc, reads, request.table) catch |read_err| return physicalReadAdmissionError(self.context, read_err);
                     snapshot.deinit();
@@ -4150,7 +4203,7 @@ pub const Adapter = struct {
                 duplicate = true;
                 break;
             };
-            if (!duplicate) try records.append(owned, try std.json.parseFromSliceLeaky(system_catalog.Resource, owned, binding.catalog_json, .{ .allocate = .alloc_always }));
+            if (!duplicate) try records.append(owned, try record_reader.parseFromSliceLeaky(system_catalog.Resource, owned, binding.catalog_json, .{ .allocate = .alloc_always }));
         };
         var tables: std.ArrayList(catalog.Table) = .empty;
         for (requests, needed_rows) |request, needed| {
@@ -4170,7 +4223,7 @@ pub const Adapter = struct {
             const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
             for (tables.items) |table| {
                 try self.verify(owned, table);
-                try writes.activateRangeTracking(owned, table.physical_name, self.context);
+                _ = try self.activateRangeTracking(owned, writes, table.physical_name, table.sql_persistence);
             }
         }
         // Resolve physical capture requirements before spending proof work.
@@ -4318,7 +4371,7 @@ pub const Adapter = struct {
         if (self.range_reads) |observed| {
             const body = try std.json.Stringify.valueAlloc(owned, cypher.rpc.Request{ .operation = .observe_ranges, .graph_incarnation = graph.graph.incarnation, .graph_revision = graph.graph.revision }, .{});
             const bytes = try client.channel.call(client.channel.ptr, owned, body);
-            const observations = try std.json.parseFromSliceLeaky([]const @import("antfly_local_sources").storage_db_cypher_write_observation.Owner, owned, bytes, .{});
+            const observations = try record_reader.parseFromSliceLeaky([]const @import("antfly_local_sources").storage_db_cypher_write_observation.Owner, owned, bytes, .{});
             for (tables.items) |table| {
                 var proofs: std.ArrayList(@import("antfly_local_sources").api_range_read_guards.OwnerRangeProof) = .empty;
                 for (observations) |observation| {
@@ -4516,7 +4569,7 @@ pub const Adapter = struct {
             for (requests) |request| {
                 if ((try activated.getOrPut(temporary, request.table.physical_name)).found_existing) continue;
                 try self.verify(temporary, request.table);
-                try self.activateRangeTracking(temporary, writes, request.table.physical_name);
+                _ = try self.activateRangeTracking(temporary, writes, request.table.physical_name, request.table.sql_persistence);
             }
             break :blk read_source.openRelationalStatement(alloc, scans, .read_index) catch |read_err| return physicalReadAdmissionError(self.context, read_err);
         };
@@ -4868,7 +4921,7 @@ pub const Adapter = struct {
             return @import("managed_relation.zig").mutatePoint(self, alloc, table, raw_input);
         }
         if (table.partition_family != null) return self.insertPartitions(alloc, scratch, table, raw_input);
-        if (raw_input.len != 0) self.notePopulationTransactionalEffect();
+        if (raw_input.len != 0) self.noteTransactionalEffect();
         try self.verify(alloc, table);
         try self.requireUnprotectedMutation(alloc, table);
         // Normalize final images before enforcing ingress row filters, even
@@ -5168,7 +5221,7 @@ fn mutationTransactionId(body: []const u8) ?[32]u8 {
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
     const Receipt = struct { transaction_id: ?[]const u8 = null };
-    var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return null;
+    var parsed = record_reader.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return null;
     defer parsed.deinit();
     return copyTransactionId(parsed.value.transaction_id);
 }
@@ -5190,7 +5243,7 @@ fn committedMutationOutcome(body: []const u8) !catalog.MutationOutcome {
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
     const Receipt = struct { status: []const u8, failure: ?struct { code: []const u8 } = null };
-    var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return error.SqlMutationOutcomeUnknown;
+    var parsed = record_reader.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return error.SqlMutationOutcomeUnknown;
     defer parsed.deinit();
     if (std.mem.eql(u8, parsed.value.status, "committed_pending")) return .committed_pending;
     if (std.mem.eql(u8, parsed.value.status, "committed_repair_required")) {
@@ -5215,7 +5268,7 @@ fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
         transaction_id: ?[]const u8 = null,
         retryable: ?bool = null,
     };
-    var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch {
+    var parsed = record_reader.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch {
         // Legacy plain text has only a deliberately small exact whitelist.
         // A malformed/oversized JSON receipt must not lose an unknown-outcome
         // marker and become a definitely-aborted result from its status alone.
@@ -5629,7 +5682,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
         session.transaction_id = id;
         scope.phase = .deciding;
         root.outcome_transaction_id = receipt;
-        try scope.finishRetiredPopulationRead(id, previous_outcome);
+        try scope.finishRetiredRead(id, previous_outcome);
         try std.testing.expectEqual(previous_outcome, root.outcome_transaction_id);
         try std.testing.expect(session.transaction_id == null and scope.phase == .done);
         try std.testing.expectEqual(sql.CommitOutcome.aborted, scope.completed_outcome.?);
@@ -5640,7 +5693,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
     session.transaction_id = id;
     scope.phase = .deciding;
     root.outcome_transaction_id = receipt;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, scope.finishRetiredPopulationRead(id, null));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, scope.finishRetiredRead(id, null));
     try std.testing.expectEqual(@as(?sql.Id, id), session.transaction_id);
     try std.testing.expectEqual(.deciding, scope.phase);
     try std.testing.expectEqualSlices(u8, &receipt, &root.outcome_transaction_id.?);
@@ -7801,11 +7854,13 @@ test "SQL lake statement wrapper preserves ordering counts estimates and split s
         }
     };
     var fixture: Fixture = .{};
-    const physical: catalog.Cursor = .{ .ptr = &fixture, .next = Fixture.next, .close = Fixture.close, .order_satisfied = true, .estimated_rows = 12345, .estimated_bytes = 98765, .ordered_split_bytes = 64, .count_rows = Fixture.count, .split_scan = Fixture.split, .split_ordered = Fixture.split };
+    const physical: catalog.Cursor = .{ .ptr = &fixture, .next = Fixture.next, .close = Fixture.close, .order_satisfied = true, .row_upper_bound = 20000, .managed_access = .{ .path = .sparse, .public_conditions = 2, .private_cells_per_row = 1 }, .estimated_rows = 12345, .estimated_bytes = 98765, .ordered_split_bytes = 64, .count_rows = Fixture.count, .split_scan = Fixture.split, .split_ordered = Fixture.split };
     const owner = try a.create(Adapter.SingleStatementCursor);
     owner.* = .{ .alloc = a, .statement = .{ .ptr = &fixture, .cursors = &.{physical}, .close = Fixture.close } };
     const wrapped = owner.asCursor();
     try std.testing.expect(wrapped.order_satisfied);
+    try std.testing.expectEqual(physical.managed_access, wrapped.managed_access);
+    try std.testing.expectEqual(physical.row_upper_bound, wrapped.row_upper_bound);
     try std.testing.expectEqual(physical.estimated_rows, wrapped.estimated_rows);
     try std.testing.expectEqual(physical.estimated_bytes, wrapped.estimated_bytes);
     try std.testing.expectEqual(physical.ordered_split_bytes, wrapped.ordered_split_bytes);
@@ -8145,6 +8200,7 @@ test "SQL pgwire native read cursor keeps transported JSON encoded through colum
     var fixture: Fixture = .{ .bytes = encoded_page };
     var adapter: Adapter = undefined;
     adapter.context = .{};
+    adapter.page_request = null;
     const table: catalog.Table = .{ .id = 1, .physical_name = "docs", .schema_version = 3, .columns = &.{.{ .name = "j", .path = "j", .type = .json }} };
     var projection = try Sources.sql_document_row.Projection.init(a, table, &.{"j"});
     defer projection.deinit(a);
@@ -8373,35 +8429,38 @@ test "SQL implicit lock cleanup population read completion excludes demanded and
     defer arena.deinit();
     const scratch = arena.allocator();
     var state: @import("../../transactions.zig").Session = .{ .txn_id = @splat(1), .owner_node_id = 0, .begin_timestamp = 1, .last_touched_timestamp = 1, .sync_level = .write, .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } };
-    try std.testing.expect(try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(try Adapter.hasOnlyReadLocks(a, state));
+    state.sql.?.isolation = .repeatable_read;
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
+    state.sql.?.isolation = .read_committed;
     state.staged = .{};
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.staged = null;
     state.commit_execution_started = true;
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.commit_execution_started = false;
     state.external_preparation = @constCast("sealed-owner");
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.external_preparation = null;
     try state.sql.?.notifications.commands.append(scratch, .unlisten_all);
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.sql.?.notifications.commands.clearRetainingCapacity();
     const baseline: setting_catalog.OverlayEntry = .{ .identity = .{ .id = 7, .generation = 2 }, .value = .{ .string = "captured-value" } };
     try state.setting_active.append(scratch, baseline);
     var copied = baseline;
     copied.value.string = try scratch.dupe(u8, baseline.value.string);
     try state.setting_committed.append(scratch, copied);
-    try std.testing.expect(try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(try Adapter.hasOnlyReadLocks(a, state));
     state.setting_active.items[0].value.string = "changed";
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     var root: Adapter = undefined;
-    root.population_source_completion = null;
-    // A requested effect outside population keeps all existing behavior.
-    root.notePopulationTransactionalEffect();
-    var owner: Adapter.PopulationReadCompletion = .{ .root = &root, .scope = null, .eligible = .init(true) };
-    root.population_source_completion = &owner;
+    root.read_lock_completion = null;
+    // A requested effect outside a read completion keeps its existing behavior.
+    root.noteTransactionalEffect();
+    var owner: Adapter.ReadLockCompletion = .{ .root = &root, .scope = null, .eligible = .init(true) };
+    root.read_lock_completion = &owner;
     try std.testing.expect(owner.eligible.load(.acquire));
-    root.notePopulationTransactionalEffect();
+    root.noteTransactionalEffect();
     try std.testing.expect(!owner.eligible.load(.acquire));
 }
 

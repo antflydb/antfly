@@ -16,6 +16,8 @@
 //! Authenticated metadata plus independently addressable posting blocks.
 //! Native segment offsets, dictionaries, norms and global scoring stay intact.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
 const decoded = @import("lake_index_decoded_metadata.zig");
@@ -388,7 +390,7 @@ fn initialMetadataMode(a: A, source: local.index.SegmentSource, delivery: bool) 
             try ranges.append(a, .{ .offset = @intCast(range.offset), .len = @intCast(range.length) });
         };
     };
-    std.mem.sort(Range, ranges.items, {}, struct {
+    stable_sort.sort(Range, ranges.items, {}, struct {
         fn less(_: void, lhs: Range, rhs: Range) bool {
             return lhs.offset < rhs.offset;
         }
@@ -795,7 +797,7 @@ fn loadDirectoryInner(a: A, read: Read, ref: Ref, publication: bool) !Directory 
     if (ref.byte_len > 4 * 1024 * 1024) return error.InvalidNativeLakeTextCorpus;
     const bytes = if (publication) try artifacts.readPublicationArtifact(a, read.store, ref, read.cancellation) else try artifacts.readArtifact(a, read.store, ref, read.cancellation, read.cache);
     defer a.free(bytes);
-    const directory = try std.json.parseFromSliceLeaky(Directory, a, bytes, .{ .allocate = .alloc_always });
+    const directory = try record_reader.parseFromSliceLeaky(Directory, a, bytes, .{ .allocate = .alloc_always });
     try directory.validate();
     const scope = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeTextCorpus;
     if (directory.metadata_bundle) |bundle| {

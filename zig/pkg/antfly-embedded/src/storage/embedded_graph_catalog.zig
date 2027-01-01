@@ -16,6 +16,7 @@
 //! Connection-owned graph catalog for C, Lite, and WASM databases. Definitions
 //! pin native table and index incarnations exactly like hosted graph records.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const A = std.mem.Allocator;
 const key = "\x00antfly/embedded/graphs/v1";
@@ -38,16 +39,16 @@ fn recordKey(a: A, name: []const u8) ![]const u8 {
 }
 fn decode(a: A, bytes: ?[]const u8) !Decoded {
     const input = bytes orelse return .{ .manifest = .{} };
-    const header = try std.json.parseFromSliceLeaky(struct { version: u8 = 1 }, a, input, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSliceLeaky(struct { version: u8 = 1 }, a, input, .{ .ignore_unknown_fields = true });
     if (header.version == 1) {
-        const legacy = try std.json.parseFromSliceLeaky(Catalog, a, input, .{ .allocate = .alloc_always });
+        const legacy = try record_reader.parseFromSliceLeaky(Catalog, a, input, .{ .allocate = .alloc_always });
         if (legacy.next_id == 0 or legacy.records.len > 1024) return error.InvalidGraphDefinition;
         const names = try a.alloc([]const u8, legacy.records.len);
         for (legacy.records, names) |record, *name| name.* = record.name;
         return .{ .manifest = .{ .next_id = legacy.next_id, .names = names }, .legacy = legacy };
     }
     if (header.version != 2) return error.InvalidGraphDefinition;
-    const manifest = try std.json.parseFromSliceLeaky(Manifest, a, input, .{ .allocate = .alloc_always });
+    const manifest = try record_reader.parseFromSliceLeaky(Manifest, a, input, .{ .allocate = .alloc_always });
     if (manifest.next_id == 0 or manifest.names.len > 1024) return error.InvalidGraphDefinition;
     return .{ .manifest = manifest };
 }
@@ -65,7 +66,7 @@ fn validateFormat(format: ?[]const u8, bytes: ?[]const u8, decoded: Decoded) !vo
     } else if (bytes != null and decoded.legacy == null) return error.InvalidGraphDefinition;
 }
 fn readRecord(a: A, bytes: []const u8, name: []const u8) !Record {
-    const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, record.name, name) or record.incarnation == 0 or record.revision == 0) return error.InvalidGraphDefinition;
     return record;
 }
@@ -146,7 +147,7 @@ pub fn execute(context: anytype, result_allocator: A, json: []const u8) ![]u8 {
     defer arena.deinit();
     const a = arena.allocator();
     const Input = struct { action: enum { get, list, put, drop }, name: ?[]const u8 = null, definition: ?std.json.Value = null, expected_revision: ?[]const u8 = null };
-    const input = try std.json.parseFromSliceLeaky(Input, a, json, .{ .allocate = .alloc_always });
+    const input = try record_reader.parseFromSliceLeaky(Input, a, json, .{ .allocate = .alloc_always });
     if (input.action == .list) {
         if (input.name != null or input.definition != null or input.expected_revision != null) return error.InvalidGraphDefinition;
         const catalog = try load(a, context);

@@ -14,9 +14,11 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const Config = struct { output_name: []const u8 };
 pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Config) {
-    var parsed = try std.json.parseFromSlice(Config, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(Config, a, bytes, .{});
     errdefer parsed.deinit();
     if (parsed.value.output_name.len == 0 or parsed.value.output_name.len > 128) return error.InvalidAssetProducerConfig;
     return parsed;
@@ -61,7 +63,7 @@ pub fn stampTranscriptChunks(a: std.mem.Allocator, chunks: []@import("../../../c
 // The full-scan mode provides an output-equivalent benchmark baseline. Both
 // paths retain the same validation, phrase clocks and output serialization.
 fn stampTranscriptChunksImpl(a: std.mem.Allocator, chunks: []@import("../../../chunking/chunk.zig").Chunk, raw: []const u8, source_name: []const u8, comptime use_sweep: bool) !void {
-    var asset = try std.json.parseFromSlice(struct { text: []const u8, source_artifact_name: []const u8 = "", transcript_spans: []const TranscriptSpan }, a, raw, .{ .ignore_unknown_fields = true });
+    var asset = try record_reader.parseFromSlice(struct { text: []const u8, source_artifact_name: []const u8 = "", transcript_spans: []const TranscriptSpan }, a, raw, .{ .ignore_unknown_fields = true });
     defer asset.deinit();
     // Generated offsets are ordered. Imported/unordered spans or cuts retain
     // the general path; do not assume an ordering that was never validated.
@@ -108,7 +110,7 @@ fn stampTranscriptChunksImpl(a: std.mem.Allocator, chunks: []@import("../../../c
             var heard: @import("speaker_times.zig").Times = .{};
             var covered: usize = 0;
             var complete = true;
-            if (!ordered) std.mem.sort(TranscriptSpan, spans.items, {}, struct {
+            if (!ordered) stable_sort.sort(TranscriptSpan, spans.items, {}, struct {
                 fn before(_: void, left: TranscriptSpan, right: TranscriptSpan) bool {
                     return left.char_start < right.char_start;
                 }

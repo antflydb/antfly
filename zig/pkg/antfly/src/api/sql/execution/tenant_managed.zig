@@ -16,6 +16,7 @@
 //! Durable maintenance tickets. The queue contains no credentials. Dispatch
 //! rebuilds the delegated identity, and each page pins the ticket and grant.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const docs = @import("tenant_documents.zig");
@@ -141,7 +142,7 @@ pub fn managed(id: S) bool {
 
 pub fn parse(a: A, row: Row) !Task {
     if (row.json.len > max_ticket_bytes) return error.SqlProgramLimitExceeded;
-    const task = try std.json.parseFromSliceLeaky(Task, a, row.json, .{});
+    const task = try record_reader.parseFromSliceLeaky(Task, a, row.json, .{});
     try validateTask(task);
     return task;
 }

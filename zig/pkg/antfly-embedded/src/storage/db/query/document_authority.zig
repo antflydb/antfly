@@ -15,6 +15,7 @@
 
 //! Private candidate/hydration proof. Public request parsers never enable it.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 /// Internal read modes. Lookup returns whole primary rows under the admitted
 /// read fence; candidates/hydrate retain the two-phase authority protocol.
 pub const Mode = enum { none, candidates, hydrate, lookup };
@@ -44,7 +45,7 @@ pub const Pending = struct {
         const raw = self.proof orelse return null;
         if (self.unknown) return error.InvalidRemoteResponse;
         if (self.document) |document| if (document.len == 0 or document[0] != '{') return error.InvalidRemoteResponse;
-        const parsed = std.json.parseFromSlice(struct { group: u64, version: u64, sha256: []const u8 }, alloc, raw, .{ .allocate = .alloc_if_needed }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
+        const parsed = record_reader.parseFromSlice(struct { group: u64, version: u64, sha256: []const u8 }, alloc, raw, .{ .allocate = .alloc_if_needed }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
         defer parsed.deinit();
         const wire = parsed.value;
         if (wire.group == 0 or wire.sha256.len != 64) return error.InvalidRemoteResponse;
@@ -80,7 +81,7 @@ fn parseInner(alloc: std.mem.Allocator, bytes: []const u8) !?Envelope {
         const name = try std.json.innerParse([]const u8, a, &scanner, options);
         if (std.mem.eql(u8, name, marker)) {
             if (proof != null) return error.InvalidRemoteResponse;
-            const wire = try std.json.innerParse(struct { group: u64, version: u64, sha256: []const u8 }, a, &scanner, options);
+            const wire = try record_reader.innerParse(struct { group: u64, version: u64, sha256: []const u8 }, a, &scanner, options);
             if (wire.group == 0 or wire.sha256.len != 64) return error.InvalidRemoteResponse;
             var digest: [32]u8 = undefined;
             _ = std.fmt.hexToBytes(&digest, wire.sha256) catch return error.InvalidRemoteResponse;

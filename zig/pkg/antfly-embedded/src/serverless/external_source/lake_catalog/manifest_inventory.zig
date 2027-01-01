@@ -16,6 +16,7 @@
 //! Immutable Avro inventories packed into authenticated, range-readable chunks.
 //! Cache storage may be a private maintenance lane distinct from the source.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage = @import("objectstore");
 const types = @import("types.zig");
 const rows = @import("row_commit.zig");
@@ -92,7 +93,7 @@ pub const Store = struct {
         if (try self.get(a, path, types.max_metadata_bytes)) |value| {
             var object = value;
             defer object.deinit(a);
-            const result = try std.json.parseFromSliceLeaky(Inventory, a, object.body, .{ .allocate = .alloc_always });
+            const result = try record_reader.parseFromSliceLeaky(Inventory, a, object.body, .{ .allocate = .alloc_always });
             if (result.version != 1 or result.manifest_list != manifest_list or !std.mem.eql(u8, result.uri, uri) or result.chunks.len > 65536) return error.InvalidLakeReachability;
             var count: usize = 0;
             var offset: usize = 0;
@@ -197,7 +198,7 @@ pub const Store = struct {
                 defer object.deinit(self.a);
                 self.store.bytes_read += object.body.len;
                 if (!std.mem.eql(u8, &types.digestHex(object.body), &std.fmt.bytesToHex(hash, .lower))) return error.InvalidLakeReachability;
-                const parsed = try std.json.parseFromSliceLeaky(Chunk, self.a, object.body, .{ .allocate = .alloc_always });
+                const parsed = try record_reader.parseFromSliceLeaky(Chunk, self.a, object.body, .{ .allocate = .alloc_always });
                 if (parsed.paths.len == 0 or parsed.paths.len > 256 or parsed.paths.len != ref.count) return error.InvalidLakeReachability;
                 self.paths = parsed.paths;
                 self.chunk += 1;

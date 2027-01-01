@@ -17,6 +17,7 @@
 //! A publication copies only changed search paths. Readers pin a root in O(1)
 //! and materialize their shared read/planning projection outside the writer lock.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const repository = @import("repository.zig");
 const state = @import("state.zig");
 const Account = @import("memory_account.zig").Account;
@@ -106,11 +107,14 @@ test "directory accounting token charges selected payloads without pinning unrel
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
+const Manager = @import("../resource_manager.zig").ResourceManager;
+
 const Payload = struct {
     refs: std.atomic.Value(usize) = .init(1),
     run: Run,
     owner: *anyopaque,
-    release_pin: *const fn (*anyopaque, *Run) void,
+    release_pin: *const fn (*anyopaque, *Run, ?*Manager) void,
+    manager: ?*Manager,
     account: *Account,
     bytes: usize,
 };
@@ -159,7 +163,7 @@ const Entry = struct {
     pub fn deinit(self: Entry, allocator: std.mem.Allocator) void {
         const payload = self.payload orelse return;
         if (payload.refs.fetchSub(1, .acq_rel) != 1) return;
-        payload.release_pin(payload.owner, &payload.run);
+        payload.release_pin(payload.owner, &payload.run, payload.manager);
         payload.run.deinit(allocator);
         payload.account.discharge(payload.bytes);
         allocator.destroy(payload);
@@ -423,11 +427,16 @@ pub const Directory = struct {
         errdefer allocator.destroy(payload);
         var owned = try repository.cloneRunCompactionSnapshot(allocator, run);
         errdefer owned.deinit(allocator);
-        try backend.retainRunSnapshotRef(&owned);
+        const manager = if (comptime @hasDecl(@TypeOf(backend.*), "retainDirectoryRunSnapshotRef"))
+            try backend.retainDirectoryRunSnapshotRef(&owned)
+        else blk: {
+            try backend.retainRunSnapshotRef(&owned);
+            break :blk null;
+        };
         const release = struct {
-            fn call(ctx: *anyopaque, value: *Run) void {
+            fn call(ctx: *anyopaque, value: *Run, account_manager: ?*Manager) void {
                 if (comptime @hasDecl(@TypeOf(backend.*), "releaseDirectoryRunSnapshotRef")) {
-                    @TypeOf(backend.*).releaseDirectoryRunSnapshotRef(value);
+                    @TypeOf(backend.*).releaseDirectoryRunSnapshotRef(value, account_manager);
                     return;
                 }
                 const owner: @TypeOf(backend) = @ptrCast(@alignCast(ctx));
@@ -441,7 +450,7 @@ pub const Directory = struct {
         if (owned.state) |*present| bytes += @intCast(present.estimatedMemoryBytes());
         const account = self.tree.account.?;
         account.charge(bytes);
-        payload.* = .{ .run = owned, .owner = @ptrCast(backend), .release_pin = release, .account = account, .bytes = bytes };
+        payload.* = .{ .run = owned, .owner = @ptrCast(backend), .release_pin = release, .manager = manager, .account = account, .bytes = bytes };
         const domain = if (comptime @hasField(@TypeOf(backend.*), "options")) blk: {
             if (comptime @hasField(@TypeOf(backend.options), "run_partition_key")) {
                 if (backend.options.run_partition_key) |partition| break :blk partition(payload.run.smallest_key);
@@ -1093,7 +1102,7 @@ pub const Directory = struct {
             if (state.compareNamespace(.{ .name = entries[0].run.smallest_namespace_name }, .{ .name = entry.run.smallest_namespace_name }) != .eq or !std.mem.eql(u8, entries[0].domain, entry.domain)) one_domain = false;
             domain[i] = i;
         }
-        if (!one_domain) std.mem.sort(usize, domain, entries, struct {
+        if (!one_domain) stable_sort.sort(usize, domain, entries, struct {
             fn less(all: []Entry, a: usize, b: usize) bool {
                 return compareDomain(all[a], all[b]) == .lt;
             }

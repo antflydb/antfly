@@ -47,6 +47,7 @@ pub const ControlledWal = struct {
 pub const NodeWalProtection = wal_replica_state.NodeWalProtection;
 
 pub const WalReplicaProviderConfig = struct {
+    directory: ?@import("../../replication/native_snapshot_delegate.zig").DirectoryVerifier = null,
     node_wal: ?NodeWalProtection = null,
     controlled: ?ControlledWal = null,
     root_dir: []const u8,
@@ -87,13 +88,16 @@ pub const WalReplicaProvider = struct {
         base_factory: host.ReplicaDescriptorFactory,
     ) !WalReplicaProvider {
         if (cfg.node_wal != null and (cfg.controlled != null or cfg.state.wal.directory_keyring != null or
-            cfg.native_raft_returns.len != 0 or cfg.raft_returns.len != 0)) return error.InvalidConfiguration;
+            cfg.raft_returns.len != 0)) return error.InvalidConfiguration;
+        if (cfg.directory != null and (cfg.state.managed_row_log or cfg.controlled != null))
+            return error.InvalidConfiguration;
         var effective = cfg;
         var owned: ?std.heap.ArenaAllocator = null;
         errdefer if (owned) |*arena| arena.deinit();
         if (cfg.native_raft_returns.len != 0) {
             const application = cfg.native_return_application orelse return error.MissingRaftReturnApplication;
             if (application.format != .native) return error.WrongHandoffApplication;
+            if ((cfg.node_wal != null) != application.protected_native) return error.UnsupportedRaftReturnHost;
             owned = std.heap.ArenaAllocator.init(alloc);
             const scratch = owned.?.allocator();
             const bindings = try scratch.alloc(returned.Binding, cfg.raft_returns.len + cfg.native_raft_returns.len);
@@ -108,6 +112,10 @@ pub const WalReplicaProvider = struct {
             effective.native_raft_returns = &.{};
         }
         try returned.validateBindings(effective.raft_returns);
+        if (effective.directory) |directory| for (effective.raft_returns) |binding| {
+            if (!binding.plan.protected_native or directory.bind(binding.plan.target_group) == null)
+                return error.UnsupportedRaftReturnHost;
+        };
         return .{
             .alloc = alloc,
             .cfg = effective,
@@ -349,7 +357,7 @@ pub const WalReplicaProvider = struct {
                 if (!std.meta.eql(guard.downstream, downstream) or guard.identified_rows != binding.plan.identified_rows)
                     return error.ReturnAdmissionChanged;
             } else {
-                state.return_admission = .{ .alloc = self.alloc, .group = record.group_id, .plan = binding.authorized, .application = binding.application, .downstream = downstream, .identified_rows = binding.plan.identified_rows };
+                state.return_admission = .{ .alloc = self.alloc, .roster = try state.returnRoster(), .plan = binding.authorized, .application = binding.application, .downstream = downstream, .identified_rows = binding.plan.identified_rows };
             }
             desc.group.raft_config.proposal_admission = state.return_admission.?.admission();
             desc.group.raft_config.disable_proposal_forwarding = true;
@@ -389,10 +397,7 @@ pub const WalReplicaProvider = struct {
     }
 
     fn returnBinding(self: *const WalReplicaProvider, group: u64) ?returned.Binding {
-        for (self.cfg.raft_returns) |binding| {
-            if (binding.plan.target_group == group) return binding;
-        }
-        return null;
+        return (returned.Binding.find(self.cfg.raft_returns, group) orelse return null).*;
     }
 
     fn freeDescriptor(ptr: *anyopaque, alloc: std.mem.Allocator, desc: *raft_engine.runtime.ReplicaDescriptor) void {
@@ -515,7 +520,8 @@ pub const WalReplicaProvider = struct {
                 if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
             else
                 null;
-            break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, config, bootstrap);
+            const admission = if (self.cfg.directory) |directory| directory.bind(record.group_id) else null;
+            break :blk try wal_replica_state.WalReplicaState.initForGroup(self.alloc, layout, config, bootstrap, admission);
         };
         errdefer state.deinit();
 

@@ -16,6 +16,7 @@
 //! Query-role execution service. Shared records, rather than a particular pod,
 //! own accepted outputs. Dispatch can be HTTP, a queue, or in-process calls.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage = @import("objectstore");
 const local = @import("antfly_local_sources");
 const plan = @import("plan.zig");
@@ -181,7 +182,7 @@ pub const Service = struct {
             else => return err,
         };
         defer object.deinit(a);
-        const value = try std.json.parseFromSliceLeaky(state.Admission, a, object.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+        const value = try record_reader.parseFromSliceLeaky(state.Admission, a, object.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         if (value.version != 1 or !std.meta.eql(value.query, query) or value.task_attempt_limit == 0 or value.task_attempt_limit > state.max_task_attempts) return error.InvalidSqlExecutionState;
         if (!std.meta.eql(value.tenant, self.tenant)) return error.SqlExecutionUnauthorized;
         return value.task_attempt_limit;
@@ -194,7 +195,7 @@ pub const Service = struct {
         var object = try client.getObject(self.state_store.bucket, key, .{ .skip_metadata_probe = true, .max_response_bytes = 1024 * 1024, .cancellation = local.serverless_external_source_mod.lake_catalog.types.contextCancellation(&self.context) });
         defer object.deinit(a);
         if (!std.mem.eql(u8, &digest(object.body), &query.id)) return error.InvalidSqlDistributedPlan;
-        const specification = try std.json.parseFromSliceLeaky(plan.Plan, a, object.body, .{ .allocate = .alloc_always });
+        const specification = try record_reader.parseFromSliceLeaky(plan.Plan, a, object.body, .{ .allocate = .alloc_always });
         if (specification.expires_ms != query.expires_ms) return error.InvalidSqlDistributedPlan;
         if (!std.mem.eql(u8, &self.tenant, &specification.tenant)) return error.SqlExecutionUnauthorized;
         try specification.validate(self.clock.now());
@@ -631,7 +632,7 @@ pub const Service = struct {
     }
     pub fn resolvePhysical(self: Service, a: A, spec: plan.Plan, record: state.Record) !plan.Plan {
         if (record.physical) |ref| {
-            const index = try std.json.parseFromSliceLeaky(physical.Index, a, try self.getMetadata(a, ref, physical.max_index_bytes), .{ .allocate = .alloc_always });
+            const index = try record_reader.parseFromSliceLeaky(physical.Index, a, try self.getMetadata(a, ref, physical.max_index_bytes), .{ .allocate = .alloc_always });
             return spec.withPhysical(index.boundaries, index.skew);
         }
         return spec.withPhysical(record.reduce_boundaries, record.skew);
@@ -709,7 +710,7 @@ pub const Service = struct {
         if (page_id >= pages.len) return error.InvalidSqlExecutionState;
         const page = pages[page_id];
         if (page.first > ordinal or ordinal - page.first >= page.count or page.count > physical.page_tiles) return error.InvalidSqlExecutionState;
-        const tiles = try std.json.parseFromSliceLeaky([]const physical.Tile, a, try self.getMetadata(a, page.output, 8192), .{ .allocate = .alloc_always });
+        const tiles = try record_reader.parseFromSliceLeaky([]const physical.Tile, a, try self.getMetadata(a, page.output, 8192), .{ .allocate = .alloc_always });
         if (tiles.len != page.count) return error.InvalidSqlExecutionState;
         return tiles[ordinal - page.first];
     }
@@ -837,7 +838,7 @@ pub const Service = struct {
     }
     fn coalesce(self: Service, a: A, spec: plan.Plan, query: state.Query, previous: ?state.Output) !Resolution {
         var progress: Adaptive = if (previous) |ref|
-            try std.json.parseFromSliceLeaky(Adaptive, a, try self.getMetadata(a, ref, physical.max_index_bytes), .{ .allocate = .alloc_always })
+            try record_reader.parseFromSliceLeaky(Adaptive, a, try self.getMetadata(a, ref, physical.max_index_bytes), .{ .allocate = .alloc_always })
         else blk: {
             const bytes = try a.alloc(u64, spec.partitions);
             @memset(bytes, 0);
@@ -911,10 +912,10 @@ pub const Service = struct {
     pub const ResultPage = struct { pages: []const state.Output, rows: u64, previous: ?state.Output = null };
     const ResultProgress = struct { cursor: u32 = 0, rows: u64 = 0, head: ?state.Output = null };
     pub fn readResultPage(self: Service, a: A, ref: state.Output) !ResultPage {
-        return std.json.parseFromSliceLeaky(ResultPage, a, try self.getMetadata(a, ref, 128 * 1024), .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(ResultPage, a, try self.getMetadata(a, ref, 128 * 1024), .{ .allocate = .alloc_always });
     }
     fn assembleResult(self: Service, a: A, spec: plan.Plan, query: state.Query, query_key: []const u8, claim: state.Claim, previous: ?state.Output) !bool {
-        var progress: ResultProgress = if (previous) |ref| try std.json.parseFromSliceLeaky(ResultProgress, a, try self.getMetadata(a, ref, physical.max_index_bytes), .{ .allocate = .alloc_always }) else .{};
+        var progress: ResultProgress = if (previous) |ref| try record_reader.parseFromSliceLeaky(ResultProgress, a, try self.getMetadata(a, ref, physical.max_index_bytes), .{ .allocate = .alloc_always }) else .{};
         const count = try tasks(spec, spec.finalStage() - 1);
         if (progress.cursor > count) return error.InvalidSqlExecutionState;
         const capacity = @min(count - progress.cursor, 64);
@@ -1138,7 +1139,7 @@ pub const Service = struct {
         var object = try client.getObject(self.exchange_store.bucket, output.key, .{ .skip_metadata_probe = true, .max_response_bytes = 4 * 1024 * 1024, .cancellation = local.serverless_external_source_mod.lake_catalog.types.contextCancellation(&self.context) });
         defer object.deinit(a);
         if (!std.mem.eql(u8, &digest(object.body), &output.hash)) return error.InvalidSqlExchange;
-        const value = try std.json.parseFromSliceLeaky(Result, a, object.body, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSliceLeaky(Result, a, object.body, .{ .allocate = .alloc_always });
         if (value.version != 2 or !std.meta.eql(value.query, query) or value.rows != output.rows) return error.InvalidSqlExchange;
         return value;
     }

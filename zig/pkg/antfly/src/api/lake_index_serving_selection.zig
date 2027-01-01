@@ -17,6 +17,7 @@
 //! Unknown or broad sets retain the full serving path; negative clauses never
 //! establish a positive restriction. Scoring still uses authenticated global totals.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const corpus = @import("lake_index_native_text.zig");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
@@ -70,7 +71,7 @@ const Selector = struct {
         // term in a large Parquet file to every native segment in that file.
         if (self.root.inventory_version == 3) {
             const result = try self.a.dupe(Id, selected);
-            std.mem.sort(Id, result, {}, less);
+            stable_sort.sort(Id, result, {}, less);
             return result;
         }
         var files: std.AutoHashMapUnmanaged(Id, void) = .empty;
@@ -86,7 +87,7 @@ const Selector = struct {
         const result = try self.a.alloc(Id, files.count());
         var iterator = files.keyIterator();
         for (result) |*id| id.* = iterator.next().?.*;
-        std.mem.sort(Id, result, {}, less);
+        stable_sort.sort(Id, result, {}, less);
         return result;
     }
     fn term(self: *Selector, field: []const u8, text: []const u8) !?[]const Id {

@@ -143,6 +143,7 @@ pub const LocalQueryExecutionOptions = extern struct {
     response_table_name: BorrowedBytes = .{},
     /// Coordinator monotonic timestamp for same-process response timing.
     public_query_started_ns: u64 = 0,
+    telemetry_statement_id: [16]u8 = @splat(0),
     /// Synchronous borrow of the coordinator's runtime I/O clock.
     public_query_clock: ?*const anyopaque = null,
 };

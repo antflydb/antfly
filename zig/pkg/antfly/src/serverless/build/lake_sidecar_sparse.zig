@@ -16,6 +16,7 @@
 //! Lake-native sparse sidecar builders over RowSource batches.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const artifact_ref = @import("antfly_local_sources").serverless_manifest_artifact_ref;
@@ -142,7 +143,7 @@ fn buildSparseSidecarBoundedAlloc(
         };
         terms_initialized += 1;
     }
-    std.mem.sort(sparse_segment.TermEntry, term_entries, {}, lessSparseTermEntry);
+    stable_sort.sort(sparse_segment.TermEntry, term_entries, {}, lessSparseTermEntry);
 
     var segment = sparse_segment.Segment{
         .docs = doc_entries,

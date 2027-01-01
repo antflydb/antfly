@@ -36,7 +36,10 @@ pub const LocalSnapshotTransport = struct {
         self.* = undefined;
     }
 
+    /// Local simulation copies the test payload verbatim. Production
+    /// transports must obtain authenticated snapshots from their owner.
     pub fn transport(self: *LocalSnapshotTransport) snapshot_transport_iface.SnapshotTransport {
+        if (!@import("builtin").is_test) @compileError("LocalSnapshotTransport is a Raft simulation fixture");
         return .{
             .ptr = self,
             .sender = .{ .synchronous = sendSnapshot },
@@ -61,7 +64,7 @@ pub const LocalSnapshotTransport = struct {
         const meta_path = try std.fmt.allocPrint(self.alloc, "{s}/{d}-{s}.meta", .{ self.root_dir, req.group_id, snapshot_key });
         defer self.alloc.free(meta_path);
 
-        var file = try std.Io.Dir.cwd().createFile(io.io(), data_path, .{ .truncate = true });
+        var file = try std.Io.Dir.cwd().createFile(io.io(), data_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
         defer file.close(io.io());
         var file_buffer: [1024]u8 = undefined;
         var file_writer = file.writer(io.io(), &file_buffer);
@@ -70,7 +73,7 @@ pub const LocalSnapshotTransport = struct {
 
         const meta_bytes = try encodeSnapshotMetadata(self.alloc, req.snapshot.metadata);
         defer self.alloc.free(meta_bytes);
-        var meta_file = try std.Io.Dir.cwd().createFile(io.io(), meta_path, .{ .truncate = true });
+        var meta_file = try std.Io.Dir.cwd().createFile(io.io(), meta_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
         defer meta_file.close(io.io());
         var meta_buffer: [512]u8 = undefined;
         var meta_writer = meta_file.writer(io.io(), &meta_buffer);

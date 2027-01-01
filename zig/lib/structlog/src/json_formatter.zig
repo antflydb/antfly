@@ -110,7 +110,7 @@ pub fn printEscaped(writer: *std.Io.Writer, comptime pattern: []const u8, args: 
     try escaping.writer.print(pattern, args);
 }
 
-const EscapingWriter = struct {
+pub const EscapingWriter = struct {
     target: *std.Io.Writer,
     writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
 

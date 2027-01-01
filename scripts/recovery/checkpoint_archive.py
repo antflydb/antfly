@@ -379,3 +379,14 @@ def checkpoint_archive_dependencies(report, *, journal) -> tuple[KeyDependency, 
         published = prior
     _require(checksum is None, "truncated history")
     return tuple(uses)
+
+
+def checkpoint_manifest_bindings(report):
+    """Compare already verified archive entries across independent journals."""
+    # A converted manifest can become another publication's source. The role
+    # and revision describe the use, while the encrypted file pins one envelope.
+    for page in report["archive_dependencies"]:
+        for role in ("source", "converted"):
+            manifest = page[role]
+            digest = _digest(manifest["manifest_sha256"]).hex()
+            yield ("managed_checkpoint_manifest", digest), manifest["key_dependency"]

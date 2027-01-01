@@ -56,6 +56,9 @@ pub const Shared = struct {
             self.lost.store(true, .release);
             return err;
         };
+        // An importer and the exporting session can renew the same cut
+        // concurrently. A late success cannot undo another owner's loss.
+        if (self.lost.load(.acquire)) return error.RetainedReadRestartRequired;
     }
     pub fn release(self: *Shared) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
@@ -71,9 +74,16 @@ test "SQL retained snapshots retire outside registry locks and close exactly onc
     const Fixture = struct {
         closes: usize = 0,
         renewals: usize = 0,
+        overlapping: ?*Shared = null,
         fn renew(ptr: *anyopaque, _: ?u64) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.renewals += 1;
+            if (self.overlapping) |other| {
+                // Complete the second renewal while the first is in flight.
+                self.overlapping = null;
+                try std.testing.expectError(error.ConnectionResetByPeer, other.renew(null));
+                return;
+            }
             return error.ConnectionResetByPeer;
         }
         fn open(_: *anyopaque, _: std.mem.Allocator, _: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan) !@import("antfly_local_sources").api_table_read_source.RelationalReadView {
@@ -99,6 +109,21 @@ test "SQL retained snapshots retire outside registry locks and close exactly onc
     try std.testing.expectEqual(0, fixture.closes);
     retirement.drain();
     retirement.drain();
+    try std.testing.expectEqual(1, fixture.closes);
+
+    fixture = .{};
+    const exporter = try Shared.create(std.testing.allocator, snapshot, &retirement);
+    const importer = exporter.retain();
+    {
+        defer retirement.drain();
+        defer exporter.release();
+        defer importer.release();
+        fixture.overlapping = exporter;
+        try std.testing.expectError(error.RetainedReadRestartRequired, importer.renew(null));
+        try std.testing.expectError(error.RetainedReadRestartRequired, exporter.renew(null));
+        try std.testing.expectEqual(2, fixture.renewals);
+        try std.testing.expectEqual(0, fixture.closes);
+    }
     try std.testing.expectEqual(1, fixture.closes);
 }
 

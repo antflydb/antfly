@@ -37,10 +37,13 @@ fn stageReplayFrontier(txn: anytype, key: []const u8, sequence: ?u64) !void {
     } else if (previous != null) try txn.delete(key);
 }
 
-pub const DagMergeCopy = struct {
-    source: @import("db/merge_page_contract.zig").Source,
-    receiver: @import("db/doc_identity_namespace.zig").Namespace,
-    transition_id: u64,
+pub const DagMergeCopy = union(enum) {
+    page: struct {
+        source: @import("db/merge_page_contract.zig").Source,
+        receiver: @import("db/doc_identity_namespace.zig").Namespace,
+        transition_id: u64,
+    },
+    timeline: @import("db/merge_contract.zig").TimelineCopy.RemoteDag,
 };
 
 pub const Capture = struct {
@@ -408,8 +411,18 @@ pub const Capture = struct {
             // Only the ordered merge page planner can supply a copy
             // witness. Its rows already contributed to the surviving
             // authority. Recheck the binding within this physical commit.
-            if (self.dag_expected_source != null or copy.source.dag_enrollment == null) return error.InvalidMergePage;
-            try copy.source.requireDagReceiver(self.allocator orelse std.heap.page_allocator, txn, copy.transition_id, copy.receiver, .ordered);
+            if (self.dag_expected_source != null) return error.InvalidMergePage;
+            const alloc = self.allocator orelse std.heap.page_allocator;
+            switch (copy) {
+                .page => |page| {
+                    if (page.source.dag_enrollment == null) return error.InvalidMergePage;
+                    try page.source.requireDagReceiver(alloc, txn, page.transition_id, page.receiver, .ordered);
+                },
+                .timeline => |proof| {
+                    const owner = (try authority.load(txn)) orelse return error.GraphConstraintNotReady;
+                    try proof.requireCurrent(alloc, txn, owner.namespace);
+                },
+            }
         } else if (self.dag_expected_source) |expected| {
             var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
             defer arena.deinit();
@@ -566,7 +579,7 @@ pub const Capture = struct {
                 };
                 defer alloc.free(tombstone.document_key);
                 if (layout == null) layout = try Layout.prepare(alloc, try @import("db/artifact_inventory.zig").catalogs(txn), expected);
-                try layout.?.retire(alloc, txn, tombstone.document_key);
+                try layout.?.retirePrimary(alloc, txn, tombstone.document_key);
             }
         }
         var invalidated = self.invalidate_empty_windows.keyIterator();
@@ -951,6 +964,65 @@ test "ordered artifact inventory input capture requires same transaction authori
             try std.testing.expectEqualStrings("replacement", try txn.get(document));
             previous = next;
         }
+
+        // A split recounts only the retained range. Both physical rows and
+        // their old markers can survive until the next ordered merge scrub.
+        const ranges = @import("db/range_state.zig");
+        const hidden_skip = try epoch.marker(alloc, active, "g", 7, "m");
+        defer alloc.free(hidden_skip);
+        const hidden_produced = try epoch.marker(alloc, active, "g", 7, "z");
+        defer alloc.free(hidden_produced);
+        const produced_count = try epoch.counter(alloc, active, "g", 7, "produced");
+        defer alloc.free(produced_count);
+        const one = [_]u8{ 1, 0, 0, 0, 0, 0, 0, 0 };
+        const zero = @as([8]u8, @splat(0));
+        const retained_skip = try keys.documentKeyAlloc(alloc, "m");
+        defer alloc.free(retained_skip);
+        const retained_produced = try keys.documentKeyAlloc(alloc, "z");
+        defer alloc.free(retained_produced);
+        try txn.put(retained_skip, "retained");
+        try txn.put(retained_produced, "retained");
+        try txn.put(hidden_skip, "skipped");
+        try txn.put(hidden_produced, "produced");
+        try txn.put(produced_count, &one);
+        const narrowed = try ranges.encodeRangeAlloc(alloc, .{ .start = "", .end = "m" });
+        defer alloc.free(narrowed);
+        try txn.put(ranges.range_key, narrowed);
+        try txn.put(skip_count, &one);
+        try txn.put(produced_count, &zero);
+        var cleanup: Capture = .{};
+        defer cleanup.deinit(alloc);
+        for ([_][]const u8{ retained_skip, retained_produced }) |stale| {
+            try cleanup.touch(alloc, &txn, stale, null);
+            try txn.delete(stale);
+        }
+        if (kind == .raft) {
+            var marker: [16]u8 = undefined;
+            std.mem.writeInt(u64, marker[0..8], 2, .little);
+            std.mem.writeInt(u64, marker[8..16], 17, .little);
+            try cleanup.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
+        }
+        try cleanup.stage(&txn, false);
+        try std.testing.expectError(error.NotFound, txn.get(hidden_skip));
+        try std.testing.expectError(error.NotFound, txn.get(hidden_produced));
+        try std.testing.expectEqualStrings("skipped", try txn.get(skip_key));
+        try std.testing.expectEqualSlices(u8, &one, try txn.get(skip_count));
+        try std.testing.expectEqualSlices(u8, &zero, try txn.get(produced_count));
+
+        // Missing retained markers are idempotent. Corrupt markers and
+        // broken baselines remain errors, even outside the serving range.
+        try layout.retirePrimary(alloc, &txn, "m");
+        try txn.put(hidden_skip, "bad");
+        try std.testing.expectError(error.InvalidDerivedCoverageOutcome, layout.retirePrimary(alloc, &txn, "m"));
+        try txn.put(hidden_skip, "skipped");
+        try txn.delete(produced_count);
+        try std.testing.expectError(error.ArtifactCoverageBaselinePending, layout.retirePrimary(alloc, &txn, "m"));
+        try std.testing.expectEqualStrings("skipped", try txn.get(hidden_skip));
+        try txn.put(produced_count, &zero);
+        try layout.retirePrimary(alloc, &txn, "doc");
+        try std.testing.expectEqualSlices(u8, &zero, try txn.get(skip_count));
+        try txn.put(skip_key, "skipped");
+        try std.testing.expectError(error.InvalidDerivedCoverageCounter, layout.retirePrimary(alloc, &txn, "doc"));
     }
 }
 

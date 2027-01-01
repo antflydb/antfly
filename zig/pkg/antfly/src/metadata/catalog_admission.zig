@@ -24,7 +24,6 @@ const kernel = @import("../api/kernel_bridge.zig");
 const authority = @import("authority.zig");
 const common = @import("antfly_local_sources").common_http_http_common;
 
-const time = @import("antfly_platform").time;
 const auth = @import("../api/internal_service_auth.zig");
 
 pub const ServiceAuth = struct {
@@ -32,6 +31,19 @@ pub const ServiceAuth = struct {
     verification_secret: ?[]const u8 = null,
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,
+
+    /// A standalone admin listener has no public catalog or API workers.
+    pub fn privateListener(self: *ServiceAuth) httpx.Middleware {
+        return httpx.Middleware.bind("catalog-authority", self, struct {
+            fn handle(credentials: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) anyerror!httpx.Response {
+                const uri = ctx.request.uri;
+                if (classify(ctx.request.method, uri.path, uri.query orelse "").needsCredential(false)) {
+                    if (try credentials.rejection(ctx)) |denied| return denied;
+                }
+                return next.call(ctx);
+            }
+        }.handle);
+    }
 
     fn rejection(self: ServiceAuth, ctx: *httpx.Context) !?httpx.Response {
         const path = ctx.request.uri.path;
@@ -48,7 +60,9 @@ pub const ServiceAuth = struct {
                 return try ctx.status(404).text("routing snapshot unavailable");
             return try ctx.status(403).text("authenticated service required");
         };
-        const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
+        // Use the listener's wall clock, just as the signing executor uses
+        // its transport clock. The simulated listener never uses host time.
+        const now: i64 = @intCast(@divFloor(std.Io.Clock.real.now(ctx.io).nanoseconds, std.time.ns_per_s));
         auth.verifyToken(ctx.allocator, bytes, self.primary, now) catch {
             const secondary = self.verification_secret orelse return try ctx.status(403).text("authenticated service required");
             var config = self.primary;

@@ -16,6 +16,7 @@
 //! Process-local outbound provider quotas. Identity is independent of policy;
 //! named consumers cannot multiply capacity by choosing different limits.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const credentials = @import("credential_source_identity.zig");
 const sync = @import("antfly_platform").sync;
@@ -157,7 +158,7 @@ pub fn responseUsage(body: []const u8) ?ReportedUsage {
     };
     var buffer: [4096]u8 = undefined;
     var storage = std.heap.BufferFirstAllocator.init(&buffer, std.heap.smp_allocator);
-    const parsed = std.json.parseFromSlice(Wire, storage.allocator(), body, .{ .ignore_unknown_fields = true }) catch return null;
+    const parsed = record_reader.parseFromSlice(Wire, storage.allocator(), body, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
     if (parsed.value.usage) |usage| return .{
         .input_tokens = if (usage.input_tokens) |input| input +| usage.cache_creation_input_tokens +| usage.cache_read_input_tokens else usage.prompt_tokens orelse usage.inputTokens orelse return null,

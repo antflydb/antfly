@@ -28,7 +28,14 @@ test {
     _ = @import("api/schema_validation/plan_builder.zig");
     _ = @import("metadata/schema_validation/plan.zig");
     _ = @import("metadata/schema_validation/attestation.zig");
+    _ = @import("metadata/detached_proof.zig");
+    _ = @import("metadata/standalone_native_owner.zig");
     _ = @import("metadata/schema_validation/bootstrap.zig");
+    _ = @import("metadata/sql/relation_lifecycle/boot_wire.zig");
+    _ = @import("metadata/sql/relation_lifecycle/target_images.zig");
+    _ = @import("metadata/sql/relation_lifecycle/restore_terminal.zig");
+    _ = @import("metadata/native_restore_acceptance.zig");
+    _ = @import("metadata/storage/apply_store.zig");
     _ = @import("api/logical_replication_publisher_attestation.zig");
     _ = @import("system_catalog/replication/installation.zig");
     _ = @import("api/store_root_enrollment_http.zig");
@@ -88,4 +95,10 @@ test "SQL pgwire native metadata system catalog HTTP discovery" {
 test "index alias metadata HTTP discovery" {
     _ = http_server;
     _ = http_client;
+}
+
+// Activation coverage must be explicit in the focused worker target.
+test "statement recovery discovery" {
+    _ = service;
+    _ = @import("metadata/quepaxa_catalog_runtime.zig");
 }

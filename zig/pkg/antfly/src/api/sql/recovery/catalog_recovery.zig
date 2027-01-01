@@ -16,6 +16,7 @@
 //! Read-only recovery of the exact bound catalog operation. A token carries
 //! identity, not authority or permission to resubmit a mutation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sources = @import("antfly_local_sources");
 const catalog = sources.sql_catalog;
 const errors = sources.sql_errors;
@@ -26,6 +27,17 @@ const A = std.mem.Allocator;
 const Context = sources.api_operation.RequestContext;
 pub const Receipt = catalog.CatalogOperationReceipt;
 pub const max_token_bytes = 8192;
+
+/// Return a proven rejection to the SQL executor. After possible submission
+/// the caller must consult its exact journal entry and retain an unknown
+/// receipt when the entry cannot be observed. Never resubmit here.
+pub fn journaledReply(result: anyerror![]u8) error{MetadataMutationNotApplied}!?[]u8 {
+    return result catch |err| switch (err) {
+        error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
+        else => return null,
+    };
+}
+
 const base64 = std.base64.url_safe_no_pad;
 pub const Token = struct { version: u8, kind: Receipt.Kind, observed_revision: u64, request: seq.Mutation };
 
@@ -47,7 +59,7 @@ pub fn decode(a: A, encoded: []const u8) !Token {
     const bytes = try a.alloc(u8, size);
     defer a.free(bytes);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const result = std.json.parseFromSliceLeaky(Token, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const result = record_reader.parseFromSliceLeaky(Token, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSqlRecoveryToken,
     };
@@ -96,7 +108,7 @@ pub fn checkResult(request: seq.Mutation, revision: u64, result: seq.Result) !vo
 }
 
 pub fn decodeOutcome(a: A, bytes: []const u8, request: seq.Mutation, revision: u64) ?seq.Outcome {
-    const value = (std.json.parseFromSliceLeaky(?seq.Outcome, a, bytes, .{}) catch return null) orelse return null;
+    const value = (record_reader.parseFromSliceLeaky(?seq.Outcome, a, bytes, .{}) catch return null) orelse return null;
     if (value == .success) checkResult(request, revision, value.success) catch return null;
     if (value == .pending) {
         const pending = value.pending;

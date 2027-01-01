@@ -18,6 +18,7 @@
 //! LMDB-backed catalog code into official serverless builds.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const graph_mod = @import("antfly_local_sources").graph_graph;
 const graph_metric_policy = @import("graph_metric_policy.zig");
@@ -84,7 +85,7 @@ pub fn parseIndexSpecsAlloc(alloc: Allocator, indexes_json: []const u8) ![]Index
         try specs.append(alloc, spec);
         moved = true;
     }
-    std.mem.sort(IndexSpec, specs.items, {}, struct {
+    stable_sort.sort(IndexSpec, specs.items, {}, struct {
         fn lessThan(_: void, a: IndexSpec, b: IndexSpec) bool {
             return std.mem.lessThan(u8, a.index_name, b.index_name);
         }
@@ -152,7 +153,7 @@ pub fn parseMetricConfigsAlloc(alloc: Allocator, index: std.json.Value) ![]graph
         try configs.append(alloc, config);
         moved = true;
     }
-    std.mem.sort(graph_mod.GraphMetricConfig, configs.items, {}, struct {
+    stable_sort.sort(graph_mod.GraphMetricConfig, configs.items, {}, struct {
         fn lessThan(_: void, a: graph_mod.GraphMetricConfig, b: graph_mod.GraphMetricConfig) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }

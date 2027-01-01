@@ -5038,6 +5038,7 @@ pub const Node = struct {
     };
 
     pub const DirectGeneratePreflight = struct {
+        grounded_read: bool = false,
         text_bytes: usize = 0,
         encoded_media_bytes: usize = 0,
         decoded_media_bytes: usize = 0,
@@ -7307,6 +7308,7 @@ pub const Node = struct {
             model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
         var generation_config = generation.GenerationConfig{
+            .grounded_read = preflight.grounded_read,
             .max_tokens = max_tokens,
             .grammar = preflight.grammar,
             .enable_thinking = preflight.enable_thinking,
@@ -10999,7 +11001,7 @@ pub const Node = struct {
             .continue_fn = Continue.check,
         };
         try control.update(.executing, 0, 1);
-        var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk });
+        var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk, .grounded_read = std.mem.eql(u8, prompt, "grounding") });
         defer result.deinit();
         try control.check();
         const truncated = std.mem.eql(u8, result.finish_reason, "length");
@@ -11286,7 +11288,7 @@ pub const Node = struct {
             try self.checkPage();
             try self.payload.control.update(.executing, 0, 1);
             const messages = [_]generation.Message{.{ .role = "user", .content = self.payload.prompt, .image_bytes = &self.image, .content_parts = &self.parts }};
-            var result = try self.pipeline.generate(&messages, .{ .max_tokens = self.payload.max_tokens, .prefill_chunk_size = self.lease.prefill_chunk_size });
+            var result = try self.pipeline.generate(&messages, .{ .max_tokens = self.payload.max_tokens, .prefill_chunk_size = self.lease.prefill_chunk_size, .grounded_read = std.mem.eql(u8, self.payload.prompt, "grounding") });
             defer result.deinit();
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                 std.debug.print("LIGHTONOCR3 tokens prompt={d} completion={d}\n", .{ result.prompt_tokens, result.tokens_used });
@@ -11718,7 +11720,10 @@ pub const Node = struct {
             }};
             var preflight = try directGeneratePreflightForMessages(&messages);
             preflight.cache_dtype = control.reader_cache_dtype;
-            if (manifest.isLightOnOcr3()) preflight.device_start = .refill;
+            if (manifest.isLightOnOcr3()) {
+                preflight.device_start = .refill;
+                preflight.grounded_read = std.mem.eql(u8, prompt, "grounding");
+            }
             const generation_units = estimateGenerateAdmissionUnitsFromShape(
                 preflight.text_bytes,
                 preflight.media_count,
@@ -11780,6 +11785,10 @@ pub const Node = struct {
         return self.readImagesDirectWithControl(allocator, model_name, request, .{});
     }
 
+    fn requireReaderPublication(expected: ?[32]u8, selected: ?[32]u8) !void {
+        if (expected != null and !std.meta.eql(expected, selected)) return error.ModelArtifactsChanging;
+    }
+
     pub fn readImagesDirectWithControl(
         self: *Node,
         allocator: std.mem.Allocator,
@@ -11791,6 +11800,7 @@ pub const Node = struct {
         try control.check();
         if (request.task == .detect and (request.audio != null or request.documents.len != 0)) return error.InvalidDocumentSource;
         if (request.audio) |audio| {
+            try requireReaderPublication(control.expected_reader_publication, null);
             if (request.images.len > 0 or request.documents.len > 0) return error.InvalidDocumentSource;
             const raw = try std.json.Stringify.valueAlloc(allocator, api.ReadRequest{ .model = model_name, .audio = audio, .audio_options = request.audio_options, .prompt = request.prompt, .max_tokens = request.max_tokens }, .{ .emit_null_optional_fields = false });
             defer allocator.free(raw);
@@ -11804,6 +11814,7 @@ pub const Node = struct {
         const definition = try self.documentDefinition(allocator, model_name, .read);
         defer if (definition) |bytes| allocator.free(bytes);
         if (request.documents.len > 0 or definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
+            try requireReaderPublication(control.expected_reader_publication, null);
             if (request.task == .detect or (request.documents.len > 0 and request.images.len > 0)) return error.InvalidDocumentSource;
             const Image = struct { url: []const u8 };
             const images = try allocator.alloc(Image, request.images.len);
@@ -11849,6 +11860,8 @@ pub const Node = struct {
 
         control = model_path_selection.bind(control);
         defer self.allocator.free(model_path);
+        try requireReaderPublication(control.expected_reader_publication, model_path_selection.publication);
+        control.expected_reader_publication = null;
         var admission_manifest = try self.readAdmissionManifest(allocator, model_path_selection, control);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
@@ -12134,6 +12147,7 @@ pub const Node = struct {
             const definition = try self.documentDefinition(allocator, model_name, .read);
             defer if (definition) |bytes| allocator.free(bytes);
             if (definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
+                try requireReaderPublication(execution_control.expected_reader_publication, null);
                 if (request.task == .detect) return error.InvalidModelForReading;
                 const result = try self.documentOperationJson(allocator, model_name, null, execution_control, .read, .{ .images = request });
                 defer allocator.free(result);
@@ -12192,6 +12206,8 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         execution_control = model_path_selection.bind(execution_control);
         defer self.allocator.free(model_path);
+        try requireReaderPublication(execution_control.expected_reader_publication, model_path_selection.publication);
+        execution_control.expected_reader_publication = null;
         try execution_control.check();
 
         // Generator-backed readers execute serially through the same resident
@@ -12472,6 +12488,7 @@ pub const Node = struct {
             model_name,
             request,
             null,
+            null,
             .{},
         );
     }
@@ -12481,6 +12498,7 @@ pub const Node = struct {
         allocator: std.mem.Allocator,
         model_name: []const u8,
         request: readers_api.RasterRequest,
+        expected_reader_publication: ?[32]u8,
         deadline_ns: ?u64,
         cancellation: ExecutorCancellation,
     ) !readers_api.BatchResult {
@@ -12530,6 +12548,7 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         execution_control = model_path_selection.bind(execution_control);
         defer self.allocator.free(model_path);
+        try requireReaderPublication(expected_reader_publication, model_path_selection.publication);
         try execution_control.check();
 
         // Keep renderer-owned raster bytes borrowed while compatible pages
@@ -26995,7 +27014,7 @@ pub const Node = struct {
                     .@"error" = "OUTPUT_TRUNCATED",
                     .finish_reason = "length",
                     .max_tokens = max_tokens.?,
-                    .message = try std.fmt.allocPrint(ctx.allocator, "{s} reached max_tokens={d} before completing OCR; increase max_tokens within model and deployment limits, or inspect output for repetition if already at the limit", .{
+                    .message = try std.fmt.allocPrint(ctx.allocator, "{s} stopped before completing OCR (max_tokens={d}). Check for repeated output or raise the token budget within deployment limits.", .{
                         if (admission_manifest.isLightOnOcr3()) @as([]const u8, "LightOnOCR-3") else "The image reader", max_tokens.?,
                     }),
                 }),
@@ -31792,6 +31811,9 @@ pub const Node = struct {
         // Composite discovery reads only bounded declarative metadata. It
         // never loads model weights or exposes private provider bindings.
         const ca = catalog.arena.allocator();
+        // A document definition can select mutable readers or remote bindings.
+        // Its own installation receipt cannot attest to those executions.
+        var composite_readers: std.StringHashMapUnmanaged(void) = .empty;
         if (listing_scope == null) {
             const native_info = try self.documentCatalogInfo(ca, null, "read");
             try catalog.value.object.getPtr("readers").?.object.put(ca, "antfly/native-document", native_info);
@@ -31813,6 +31835,7 @@ pub const Node = struct {
                     const scope = if (is_read) "readers" else "extractors";
                     const task = if (is_read) "read" else "extract";
                     try catalog.value.object.getPtr(scope).?.object.put(ca, entry.path, try self.documentCatalogInfo(ca, definition, task));
+                    if (is_read) try composite_readers.put(ca, entry.path, {});
                 }
             }
         }
@@ -31827,7 +31850,20 @@ pub const Node = struct {
                 for (names) |selector| {
                     if (listing_scope) |name| if (!std.mem.eql(u8, name.name, selector)) continue;
                     const owner = (inventory.lookup(selector, task) catch continue) orelse continue;
-                    if (std.mem.eql(u8, owner, entry.path)) try models.object.put(ca, selector, descriptor);
+                    if (!std.mem.eql(u8, owner, entry.path)) continue;
+                    // Proxies cache the full catalog. Reuse the validated receipt
+                    // generation that also binds local execution, without hashing
+                    // weights or advertising a pin for mutable aliases.
+                    var info = descriptor;
+                    if (std.mem.eql(u8, task, "readers") and info == .object and
+                        !composite_readers.contains(entry.path))
+                    {
+                        if (entry.publication) |revision| {
+                            info.object = try descriptor.object.clone(ca);
+                            try info.object.put(ca, "model_revision", .{ .string = try ca.dupe(u8, &std.fmt.bytesToHex(revision, .lower)) });
+                        }
+                    }
+                    try models.object.put(ca, selector, info);
                 }
             }
             // Paths are private descriptor keys, never public model IDs.
@@ -61811,6 +61847,30 @@ fn installReaderSelectionFixture(dir: std.Io.Dir, leaf: []const u8) !void {
     try dir.writeFile(io, .{ .sub_path = path, .data = receipt });
 }
 
+test "model selection reader aliases omit execution revisions for document compositions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try installReaderSelectionFixture(tmp.dir, "models/readers/acme/reader");
+    const definition =
+        \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/readers/acme/reader/document_agent.json", .data = definition });
+    const root = try tmp.dir.realPathFileAlloc(io, "models", a);
+    defer a.free(root);
+    var node = try Node.init(a, .{ .models_dir = root });
+    defer node.deinit();
+    const body = try node.listModelsJsonAlloc(a, io);
+    defer a.free(body);
+    var catalog = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer catalog.deinit();
+    const selector = "acme/reader@0123456789abcdef0123456789abcdef01234567";
+    const info = catalog.value.object.get("readers").?.object.get(selector).?;
+    try std.testing.expectEqualStrings("declarative_composite", info.object.get("inference_capabilities").?.object.get("executor").?.string);
+    try std.testing.expect(!info.object.contains("model_revision"));
+}
+
 test "model selection reader aliases follow execution scopes and reject cross-scope ambiguity" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -61827,7 +61887,17 @@ test "model selection reader aliases follow execution scopes and reject cross-sc
     var catalog = try std.json.parseFromSlice(std.json.Value, a, body, .{});
     defer catalog.deinit();
     for (selectors) |selector| {
-        try std.testing.expect(catalog.value.object.get("readers").?.object.contains(selector));
+        const info = catalog.value.object.get("readers").?.object.get(selector).?;
+        {
+            const actual = try node.resolveReadModelSelection(io, selector);
+            defer a.free(actual.path);
+            try std.testing.expectEqualStrings(&std.fmt.bytesToHex(actual.publication.?, .lower), info.object.get("model_revision").?.string);
+            try Node.requireReaderPublication(actual.publication, actual.publication);
+            try std.testing.expectError(error.ModelArtifactsChanging, Node.requireReaderPublication(actual.publication, null));
+            var other = actual.publication.?;
+            other[0] ^= 1;
+            try std.testing.expectError(error.ModelArtifactsChanging, Node.requireReaderPublication(other, actual.publication));
+        }
         const selected = try node.resolveReadingPath(a, io, selector, true);
         a.free(selected);
     }

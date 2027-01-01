@@ -19,6 +19,7 @@
 //! algebraic segment to satisfy repeated group-by aggregate workloads.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const algebraic_segment = @import("../algebraic_segment/mod.zig");
 const aggregate_math = algebraic_segment.aggregate_math;
@@ -1084,7 +1085,7 @@ fn resultFromSourceAlloc(
         };
         initialized += 1;
     }
-    std.mem.sort(GroupResult, groups, {}, compareGroupResult);
+    stable_sort.sort(GroupResult, groups, {}, compareGroupResult);
     return .{ .groups = groups, .source = .rowsource_scan };
 }
 

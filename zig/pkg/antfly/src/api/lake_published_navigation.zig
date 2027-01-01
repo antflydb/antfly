@@ -16,6 +16,7 @@
 //! Publication-bound cold source opening. Fresh metadata and credential scope
 //! must match the authenticated plan before data manifests can be deferred.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const nav = @import("lake_source_navigation.zig");
 const Store = @import("lake_index_store.zig").Store;
@@ -169,7 +170,7 @@ const Factory = struct {
         owner.store.implementation.cloud_io = owned_context.io;
         try owner.store.bindPublication(self.publication, token);
         const oa = owner.arena.allocator();
-        const owned_root = try std.json.parseFromSliceLeaky(nav.Root, oa, try std.json.Stringify.valueAlloc(oa, root, .{}), .{ .allocate = .alloc_always });
+        const owned_root = try record_reader.parseFromSliceLeaky(nav.Root, oa, try std.json.Stringify.valueAlloc(oa, root, .{}), .{ .allocate = .alloc_always });
         var owned_reads = cached;
         owned_reads.context = owned_context;
         owner.resolver = .{ .root = owned_root, .store = owner.store.artifactStore(), .cached = owned_reads, .token = token };

@@ -209,11 +209,7 @@ fn hashJson(a: std.mem.Allocator, hash: anytype, value: std.json.Value) anyerror
         .object => |object| {
             const keys = try a.dupe([]const u8, object.keys());
             defer a.free(keys);
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             length(hash, keys.len);
             for (keys) |key| {
                 length(hash, key.len);

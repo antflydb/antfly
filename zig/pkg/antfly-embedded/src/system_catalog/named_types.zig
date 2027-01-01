@@ -16,6 +16,8 @@
 //! Immutable named-type identities and enum symbol layouts. Catalog names,
 //! physical value identities and ordering keys are deliberately independent.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const order = @import("../common/sql_enum_order.zig");
 const A = std.mem.Allocator;
 pub const max_labels = 4096;
@@ -128,8 +130,8 @@ pub const View = struct {
                 return std.mem.order(u8, def.labels[left].order_key, def.labels[right].order_key) == .lt;
             }
         };
-        std.mem.sort(u32, names, definition, Sort.name);
-        std.mem.sort(u32, ordered, definition, Sort.rank);
+        stable_sort.sort(u32, names, definition, Sort.name);
+        stable_sort.sort(u32, ordered, definition, Sort.rank);
         if (names.len > 1) for (1..names.len) |i| {
             if (std.mem.eql(u8, definition.labels[names[i - 1]].text, definition.labels[names[i]].text)) return error.SqlDuplicateEnumLabel;
             if (std.mem.eql(u8, definition.labels[ordered[i - 1]].order_key, definition.labels[ordered[i]].order_key)) return error.InvalidSqlEnumOrder;
@@ -378,7 +380,7 @@ pub const Record = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Record) {
         if (bytes.len > max_encoded_bytes) return error.InvalidSqlNamedType;
-        var parsed = std.json.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSqlNamedType,
         };

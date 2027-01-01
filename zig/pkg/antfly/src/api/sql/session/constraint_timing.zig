@@ -16,6 +16,7 @@
 //! SET CONSTRAINTS changes durable session validation timing, never commit
 //! authority. Publishing IMMEDIATE atomically validates the pending overlay.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const http = @import("../../http_server.zig");
 const sessions = @import("../../transactions.zig");
 const sql = @import("antfly_local_sources").sql_session;
@@ -46,7 +47,7 @@ pub fn set(server: *http.ApiHttpServer, alloc: std.mem.Allocator, identity: ?htt
         while (true) {
             try context.ensureActive();
             const bytes = try server.source.systemCatalog(a, context, .{ .list_tables = request });
-            const listing = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/projection.zig").TableListing, a, bytes, .{ .allocate = .alloc_always });
+            const listing = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/projection.zig").TableListing, a, bytes, .{ .allocate = .alloc_always });
             if (request.revision) |revision| if (revision != listing.revision) return error.CatalogGenerationChanged;
             request.revision = listing.revision;
             request.legacy_membership = listing.legacy_membership;

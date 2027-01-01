@@ -16,6 +16,7 @@
 //! Demand-driven batch operator. Scalar evaluation only requests missing
 //! decision columns; provider I/O happens here, outside the scalar evaluator.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scalar = @import("scalar.zig");
 const decisions = @import("../functions/decisions.zig");
 pub fn limitsFor(backend: @import("catalog.zig").Backend) scalar.EvalLimits {
@@ -410,7 +411,7 @@ const Mock = struct {
                 "{\"model\":\"mock\",\"answers\":[{\"name\":\"answer\",\"type\":\"score\",\"decision_method\":\"typed\",\"score\":99,\"probabilities\":[{\"value\":0,\"label\":\"low\",\"probability\":0.2},{\"value\":1,\"label\":\"high\",\"probability\":0.8}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}"
             else
                 "{\"model\":\"mock\",\"answers\":[{\"name\":\"answer\",\"type\":\"predicate\",\"decision_method\":\"typed\",\"probability\":0.9}],\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}";
-            result.* = try std.json.parseFromSliceLeaky(decisions.Json, a, bytes, .{});
+            result.* = try record_reader.parseFromSliceLeaky(decisions.Json, a, bytes, .{});
         }
         return results;
     }

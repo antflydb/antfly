@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const algebra = @import("algebra.zig");
 const ir = @import("ir.zig");
@@ -274,7 +275,7 @@ pub fn mergePartialsWithControlAlloc(alloc: Allocator, partials: []const Partial
             .value = try alloc.dupe(u8, entry.value_ptr.value),
         });
     }
-    std.mem.sort(Merged, rows.items, {}, lessMerged);
+    stable_sort.sort(Merged, rows.items, {}, lessMerged);
     return .{ .rows = try rows.toOwnedSlice(alloc) };
 }
 
@@ -331,7 +332,7 @@ pub fn mergeBucketCountsAlloc(alloc: Allocator, partials: []const BucketPartial)
             .count = entry.value_ptr.count,
         });
     }
-    std.mem.sort(MergedBucket, buckets.items, {}, lessBucket);
+    stable_sort.sort(MergedBucket, buckets.items, {}, lessBucket);
     return .{ .buckets = try buckets.toOwnedSlice(alloc) };
 }
 

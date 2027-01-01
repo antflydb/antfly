@@ -17,6 +17,7 @@
 //! have crossed the proposal boundary, neither cancellation nor transport loss
 //! permits replaying it. Only immutable job observations resolve uncertainty.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const root = @import("../metadata/retirement/table/ledger.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const Server = @import("http_server.zig").ApiHttpServer;
@@ -41,7 +42,7 @@ fn stepInternal(server: *Server, after: u64, context: operation.RequestContext, 
     defer arena.deinit();
     const a = arena.allocator();
     const page_bytes = try server.source.systemCatalog(a, context, .{ .table_retirement_queue = after });
-    const page = try std.json.parseFromSliceLeaky(@import("../metadata/retirement/table/work.zig").Page, a, page_bytes, .{});
+    const page = try record_reader.parseFromSliceLeaky(@import("../metadata/retirement/table/work.zig").Page, a, page_bytes, .{});
     const lookup = page.lookup orelse return page.next;
     return stepLookup(server, a, lookup, page.next, context, lose_owner_reply, null);
 }
@@ -59,7 +60,7 @@ fn stepLookup(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: 
 
 fn readWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, context: operation.RequestContext) !root.Work {
     const bytes = try server.source.systemCatalog(a, context, .{ .table_retirement_owner_work = lookup });
-    return std.json.parseFromSliceLeaky(root.Work, a, bytes, .{});
+    return record_reader.parseFromSliceLeaky(root.Work, a, bytes, .{});
 }
 
 fn stepWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u64, context: operation.RequestContext, comptime lose_owner_reply: bool, expected_parent: ?@import("../metadata/retirement/scope/ledger.zig").Child, work: root.Work) !u64 {

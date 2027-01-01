@@ -19,6 +19,7 @@
 
 const replication_ingress = @import("replication_ingress.zig");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const retained = @import("../retained_effects.zig");
 const topology = @import("relational/integrity/topology.zig");
 const contract = @import("online_source_contract.zig");
@@ -553,7 +554,7 @@ fn readDagScan(alloc: std.mem.Allocator, txn: anytype, slot: usize, ordinal: usi
     if (raw.len < 96 or !std.mem.eql(u8, raw[0..32], &receipt) or
         !std.mem.eql(u8, raw[32..64], &try cut.digest()) or
         !std.mem.eql(u8, raw[64..96], &digest(raw[96..]))) return error.OnlineSourceCorrupt;
-    const decoded = try std.json.parseFromSlice(ScanProgress, alloc, raw[96..], .{ .allocate = .alloc_always });
+    const decoded = try record_reader.parseFromSlice(ScanProgress, alloc, raw[96..], .{ .allocate = .alloc_always });
     errdefer decoded.deinit();
     try decoded.value.validate(cut);
     return decoded;

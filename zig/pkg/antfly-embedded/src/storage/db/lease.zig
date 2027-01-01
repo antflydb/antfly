@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const backend_erased = @import("../backend_erased.zig");
 const lsm_backend = @import("../lsm_backend.zig");
@@ -73,7 +74,7 @@ pub const Lease = struct {
 
     /// The caller owns the returned record independently of the read buffer.
     pub fn decodeRecord(alloc: Allocator, raw: []const u8) !?LeaseRecord {
-        const parsed = try std.json.parseFromSlice(LeaseRecord, alloc, raw, .{});
+        const parsed = try record_reader.parseFromSlice(LeaseRecord, alloc, raw, .{});
         defer parsed.deinit();
         if (parsed.value.expires_at_ms == 0) return null;
         return try cloneRecord(alloc, parsed.value);
@@ -108,7 +109,7 @@ pub const Lease = struct {
         var kind: AcquireKind = .acquired;
         var expires_at_ms = std.math.add(u64, now_ms, ttl_ms) catch std.math.maxInt(u64);
         if (current_raw) |raw| {
-            const parsed = try std.json.parseFromSlice(LeaseRecord, self.allocator, raw, .{
+            const parsed = try record_reader.parseFromSlice(LeaseRecord, self.allocator, raw, .{
                 .allocate = .alloc_always,
             });
             defer parsed.deinit();
@@ -154,7 +155,7 @@ pub const Lease = struct {
             error.NotFound => return false,
             else => return err,
         };
-        const parsed = try std.json.parseFromSlice(LeaseRecord, self.allocator, raw, .{ .allocate = .alloc_always });
+        const parsed = try record_reader.parseFromSlice(LeaseRecord, self.allocator, raw, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.owner_id, owner_id) or
             parsed.value.epoch != epoch or parsed.value.expires_at_ms <= now_ms) return false;
@@ -192,7 +193,7 @@ pub const Lease = struct {
             error.NotFound => return false,
             else => return err,
         };
-        const parsed = try std.json.parseFromSlice(LeaseRecord, self.allocator, current_raw, .{
+        const parsed = try record_reader.parseFromSlice(LeaseRecord, self.allocator, current_raw, .{
             .allocate = .alloc_always,
         });
         defer parsed.deinit();

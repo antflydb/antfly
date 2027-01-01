@@ -19,6 +19,7 @@
 // provider-neutral Embedder, Generator, and Reranker interfaces.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const httpx = @import("httpx");
 const inference_api = @import("inference_api");
@@ -46,7 +47,7 @@ const JsonEmbeddingResponse = struct {
 };
 
 fn parseDenseJsonResponseAlloc(alloc: std.mem.Allocator, body: []const u8, expected_identity: ?[]const u8) !inference.EmbedResult {
-    var parsed = std.json.parseFromSlice(JsonEmbeddingResponse, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(JsonEmbeddingResponse, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidEmbeddingResponse,
     };
@@ -86,7 +87,7 @@ fn parseSparseJsonResponseAlloc(alloc: std.mem.Allocator, body: []const u8, expe
         data: []const struct { embedding: Vector },
         model_identity: ?[]const u8 = null,
     };
-    var parsed = std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidEmbeddingResponse,
     };
@@ -993,7 +994,7 @@ pub const Provider = struct {
                 },
             },
         };
-        var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const choices = parsed.value.choices;
         var synthesized = false;
@@ -1108,7 +1109,7 @@ pub const Provider = struct {
             const view = try httpx.numeric_response.parse(body, .scores, document_count, 1);
             return .{ .scores = try view.scoresAlloc(alloc), .allocator = alloc };
         };
-        var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const scores = if (parsed.value.scores) |scores_src| blk: {
             break :blk try alloc.dupe(f32, scores_src);
@@ -1147,7 +1148,7 @@ fn classifyEmbedResponse(alloc: std.mem.Allocator, status: u16, body: ?[]const u
     if (retry_hint) |hint| hint.* = header_retry_ms;
     if (body) |bytes| {
         if (bytes.len > 4096) return mapEmbedStatus(status);
-        const parsed = std.json.parseFromSlice(struct {
+        const parsed = record_reader.parseFromSlice(struct {
             @"error": []const u8 = "",
             reason: ?[]const u8 = null,
             retryable: ?bool = null,
@@ -1198,7 +1199,7 @@ fn isInferenceAdmissionDenied(response: httpx.Response) bool {
     var scratch: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch);
     const Failure = struct { reason: ?[]const u8 = null, retryable: bool = false };
-    var parsed = std.json.parseFromSlice(Failure, fba.allocator(), body, .{ .ignore_unknown_fields = true }) catch return false;
+    var parsed = record_reader.parseFromSlice(Failure, fba.allocator(), body, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
     return parsed.value.retryable and std.mem.eql(u8, parsed.value.reason orelse "", "inference_admission");
 }

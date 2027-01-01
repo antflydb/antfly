@@ -238,6 +238,14 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
+    const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in statement timeline traces for isolated qualification") orelse false;
+    production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal);
+    // Tracing is observational. Only the isolated failure ladder may compile
+    // workers that park storage or deliberately withhold transaction delivery.
+    const test_faults = b.option(bool, "statement-test-faults", "Enable statement fault injection for isolated qualification only") orelse false;
+    if (test_faults and !trace_terminal)
+        @panic("-Dstatement-test-faults=true requires -Dstatement-terminal-trace=true");
+    production_build_options.addOption(bool, "statement_test_faults", test_faults);
     if (b.option(bool, "test-ttl-handoff", "Enable the Debug-only distributed TTL handoff fixture") orelse false) {
         if (optimize != .debug) @panic("-Dtest-ttl-handoff requires -Doptimize=Debug");
         production_build_options.addOption(bool, "test_ttl_handoff", true);
@@ -441,12 +449,13 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     run_mutation_domain_tests.addArg("--require-no-skips");
     b.step("sql-mutation-domain-test", "Verify PostgreSQL assignment admission and precise borrowed temporal domains").dependOn(&run_mutation_domain_tests.step);
     const relation_name_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/system_catalog/relation_names.zig"),
+        .root_source_file = b.path("pkg/antfly-embedded/src/relation_names_test_root.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     const run_relation_name_tests = b.addRunArtifact(relation_name_tests);
     relation_name_tests.root_module.addImport("antfly_platform", platform_mod);
+    relation_name_tests.root_module.addImport("antfly-json", json_mod);
     relation_name_tests.root_module.addImport("cypher", cypher_mod);
     b.step("system-catalog-relation-test", "Test namespace ownership and atomic catalog publication plans")
         .dependOn(&run_relation_name_tests.step);
@@ -466,6 +475,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     }) });
+    sequence_tests.root_module.addImport("antfly-json", json_mod);
     const run_sequence_tests = b.addRunArtifact(sequence_tests);
     b.step("system-catalog-sequence-test", "Test sequence arithmetic and bounded retry contracts against PostgreSQL witnesses")
         .dependOn(&run_sequence_tests.step);
@@ -475,6 +485,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     }) });
+    naming_wire_tests.root_module.addImport("antfly-json", json_mod);
     const run_naming_wire_tests = b.addRunArtifact(naming_wire_tests);
     b.step("system-catalog-naming-wire-test", "Test fixed-memory naming capability projection")
         .dependOn(&run_naming_wire_tests.step);
@@ -486,6 +497,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     graph_catalog_mod.addImport("cypher", cypher_mod);
     graph_catalog_mod.addImport("antfly_platform", platform_mod);
+    graph_catalog_mod.addImport("antfly-json", json_mod);
     const graph_catalog_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = graph_catalog_mod, .filters = &.{"graph catalog"} });
     const run_graph_catalog_tests = b.addRunArtifact(graph_catalog_tests);
     b.step("system-catalog-graph-test", "Test immutable graph catalog table bindings")
@@ -493,11 +505,12 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     run_sql_tests.step.dependOn(&run_graph_catalog_tests.step);
     const reconciliation_filters: []const []const u8 = &.{"relation_reconciliation.test."};
     const relation_reconciliation_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/system_catalog/relation_reconciliation.zig"),
+        .root_source_file = b.path("pkg/antfly-embedded/src/relation_reconciliation_test_root.zig"),
         .target = target,
         .optimize = optimize,
     }), .filters = reconciliation_filters });
     relation_reconciliation_tests.root_module.addImport("antfly_platform", platform_mod);
+    relation_reconciliation_tests.root_module.addImport("antfly-json", json_mod);
     relation_reconciliation_tests.root_module.addImport("cypher", cypher_mod);
     // The SQL target always needs the catalog prerequisite, even when a
     // caller selects a single planner test. Scope the standalone selector
@@ -530,6 +543,48 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .filters = buildArguments(b) orelse &.{"pgwire"},
     });
     const run_pgwire_tests = addFilteredTestRunArtifact(b, pgwire_tests);
+    // These owners use different test roots. Validate each selection against
+    // its own inventory, so an unimported planner or protocol test fails CI.
+    const protected_plan_step = b.step("sql-protected-plan-test", "Verify protected SQL access plans, cache ownership and prepared statement memory");
+    for ([_]struct { root: *std.Build.Module, filters: []const []const u8, name: []const u8 }{
+        .{ .root = sql_test_mod, .name = "protected-sql-planner", .filters = &.{
+            "SQL relation access",
+            "SQL derived demand",
+            "SQL set operations preserve multiplicities",
+            "SQL weighted relational operators",
+            "SQL managed hash join",
+            "SQL managed ordered aggregates",
+            "SQL managed residual joins",
+            "SQL managed nested build",
+            "SQL managed join bounds",
+            "SQL managed public candidates",
+            "SQL managed direct candidates",
+            "SQL managed qualified top K",
+            "SQL managed transparent",
+            "transparent graph relations forward order",
+            "managed join stars",
+            "SQL streaming joins",
+            "protected spill",
+            "managed SQL primary-key",
+            "protected Lite",
+            "SQL plan cache",
+        } },
+        .{ .root = pgwire_test_mod, .name = "protected-sql-pgwire", .filters = &.{
+            "pgwire retained SQL",
+            "pgwire truncated frontend",
+        } },
+    }) |suite| {
+        const tests = b.addTest(.{
+            .name = suite.name,
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+            .root_module = suite.root,
+            .filters = suite.filters,
+        });
+        tests.step.max_rss = sql_tests.step.max_rss;
+        const run = antfly_tests_build.addCuratedTestRunArtifact(b, tests, suite.filters);
+        run.addArg("--require-no-skips");
+        protected_plan_step.dependOn(&run.step);
+    }
     // Honor stripped CI builds: cold framing/array compiles fit the original
     // 1 GiB reservation. Debugger builds exceeded it, so reserve their larger
     // working set separately.
@@ -544,6 +599,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const openapi_root_check = addOpenApiRootCheckStep(b);
     openapi_check_step.dependOn(&openapi_root_check.step);
     const openapi_modules = pkg_antfly_build_codegen.createCommittedModules(b, .{
+        .create_decision_api = @import("../../lib/decisions/build.zig").createOpenApi,
         .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
         .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
         .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
@@ -598,6 +654,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     openapi_check_httpx.addImport("antfly-json", openapi_check_json);
     const openapi_check_modules = pkg_antfly_build_codegen.createCommittedModules(b, .{
+        .create_decision_api = @import("../../lib/decisions/build.zig").createOpenApi,
         .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
         .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
         .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
@@ -613,6 +670,8 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     openapi_split_test_mod.addAnonymousImport("sql_routine_records_source.zig", .{ .root_source_file = b.path("pkg/antfly-embedded/src/system_catalog/routines.zig") });
     openapi_split_test_mod.addAnonymousImport("extension_client_types.zig", .{ .root_source_file = b.path("pkg/antfly-client/src/openapi/generated/antfly_client_openapi/types.zig") });
+    openapi_split_test_mod.addImport("antfly_admin_openapi", openapi_check_modules.admin);
+    openapi_split_test_mod.addImport("antfly_internal_openapi", openapi_check_modules.internal);
     openapi_split_test_mod.addImport("antfly_public_openapi", openapi_check_modules.public);
     openapi_split_test_mod.addImport("antfly_public_server_openapi", openapi_check_modules.public_server);
     openapi_split_test_mod.addImport("antfly_metadata_openapi", openapi_check_modules.metadata);
@@ -795,6 +854,46 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    const runtime_tables = b.addModule("antfly_runtime_tables", .{
+        .root_source_file = b.path("lib/runtime_tables.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    // Each native server archive compiles the resolver independently.
+    // Link the generated Unicode tables once, as with the PDF font data.
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
+        const tables = b.addLibrary(.{
+            .name = "antfly-unicode-slug-tables",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("pkg/antfly-embedded/resolver/src/unicode_slug_owner.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = strip,
+                .pic = true,
+            }),
+            .use_llvm = @import("../embedded/shared_library.zig").llvmBackend(target.result),
+            .max_rss = 256 * 1024 * 1024,
+        });
+        resolver_mod.linkLibrary(tables);
+        const shared = b.addLibrary(.{
+            .name = "antfly-runtime-tables",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("lib/runtime_tables_owner.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = strip,
+                .pic = true,
+            }),
+            .use_llvm = @import("../embedded/shared_library.zig").llvmBackend(target.result),
+            .max_rss = 256 * 1024 * 1024,
+        });
+        shared.link_data_sections = true;
+        runtime_tables.linkLibrary(shared);
+        b.step("runtime-tables", "Compile shared Unicode and AAC tables").dependOn(&shared.step);
+    }
+    resolver_mod.addImport("antfly_grapheme", regex_mod.import_table.get("antfly_grapheme").?);
     resolver_mod.addImport("antfly_matcher", matcher_mod);
     resolver_mod.addImport("antfly_hash", hash_mod);
     resolver_mod.addImport("antfly_platform", platform_mod);
@@ -1273,6 +1372,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .optimize = optimize,
     });
     inference_bedrock_mod.addAnonymousImport("bedrock_api", .{ .root_source_file = b.path("pkg/antfly-embedded/src/openapi/generated/bedrock_api/root.zig") });
+    inference_bedrock_mod.addImport("antfly-json", json_mod);
     inference_bedrock_mod.addImport("antfly_cancellation", cancellation_mod);
     inference_bedrock_mod.addImport("httpx", httpx_mod);
     inference_bedrock_mod.addImport("antfly_hash", hash_mod);
@@ -1286,6 +1386,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    inference_local_mod.addImport("antfly-json", json_mod);
     inference_local_mod.addImport("antfly_cancellation", cancellation_mod);
     inference_local_mod.addImport("httpx", httpx_mod);
     inference_local_mod.addImport("inference_api", inference_api_mod);
@@ -1308,6 +1409,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    inference_list_models_mod.addImport("antfly-json", json_mod);
     inference_list_models_mod.addImport("httpx", httpx_mod);
     inference_list_models_mod.addImport("antfly_inference_bedrock", inference_bedrock_mod);
     inference_list_models_mod.addImport("antfly_inference_vertex", inference_vertex_mod);
@@ -1317,6 +1419,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    inference_remote_capabilities_mod.addImport("antfly-json", json_mod);
     inference_remote_capabilities_mod.addImport("antfly_platform", platform_mod);
     inference_remote_capabilities_mod.addImport("httpx", httpx_mod);
     inference_remote_capabilities_mod.addImport("antfly_inference_work", inference_work_mod);
@@ -1536,6 +1639,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .build_info = build_info,
 
         .build_options = build_options,
+        .statement_terminal_trace = trace_terminal,
         .lake_execution_options = lake_source_module,
         .lake_provider_options = lake_source_module,
         .local_inference = local_inference,
@@ -1657,6 +1761,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     sequence_binding_mod.addImport("antfly_schema_openapi", schema_openapi_mod);
     sequence_binding_mod.addImport("antfly_platform", platform_mod);
+    sequence_binding_mod.addImport("antfly-json", json_mod);
     const sequence_binding_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = sequence_binding_mod, .filters = &.{ "column sequence", "dependent retirement" } });
     const run_sequence_binding_tests = b.addRunArtifact(sequence_binding_tests);
     b.step("system-catalog-sequence-binding-test", "Verify canonical typed sequence references and allocation-failure ownership").dependOn(&run_sequence_binding_tests.step);

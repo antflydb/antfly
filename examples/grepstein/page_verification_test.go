@@ -173,6 +173,10 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 					t.Fatal("missing alternate receipt projection")
 				}
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"live_read":%t,"remote_snapshot":%q,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"ocr_retained","page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed","tasks":{"ocr":"completed"},"quality":{"status":"accepted","reasons":[]},"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q}}}}]}}]}`, liveAlternate && q.Snapshot != "", snapshot, producer, literal, source, hash, frame, reviewHash([]byte("alternate"))))
+				if slices.Contains(q.Fields, "provenance.reader_model") && slices.Contains(q.Fields, "provenance.reader_revision") {
+					const reader = `"provenance":{"reader_model":"reader","reader_revision":"revision",`
+					out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(reader), 1))
+				}
 				if orphanAlternate {
 					out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"ocr_recovery":`), []byte(`"unused":`), 1))
 				}
@@ -220,7 +224,16 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				t.Fatal("missing CAS guards or rewrote the document")
 			}
 			if head, ok := ledger[headKey]; ok {
-				if len(tx.Read) < 5 || tx.Read[4].Table != "decisions" || tx.Read[4].Version != "42" || !strings.HasSuffix(tx.Read[4].Key, ":event:"+head.Event) {
+				// Evidence guards come from a map. A side-journal decision
+				// can add more guards in either order.
+				found := false
+				for _, guard := range tx.Read[4:] {
+					if guard.Table == "decisions" && guard.Version == "42" && strings.HasSuffix(guard.Key, ":event:"+head.Event) {
+						found = true
+						break
+					}
+				}
+				if !found {
 					t.Fatal("missing private decision read guard")
 				}
 			}
@@ -242,7 +255,11 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				break
 			}
 			for k, e := range tx.Tables["decisions"].Inserts {
-				if strings.Contains(k, ":verified:") {
+				if strings.Contains(k, ":ai:") {
+					if len(tx.Tables) != 1 || len(tx.Read) < 5 || tx.Read[1].Key != k {
+						t.Fatal("AI write outside guarded side journal")
+					}
+				} else if strings.Contains(k, ":verified:") {
 					headKey = k
 				} else {
 					eventKey = k
@@ -262,6 +279,8 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
+		AIMatched  bool        `json:"ai_verified"`
+		AI         reviewEvent `json:"ai_decision"`
 		Advice     string
 		Advisor    string         `json:"advisor_model"`
 		Repair     *repairPreview `json:"repair_required"`
@@ -278,6 +297,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		Text      string
 		Decision  reviewEvent
 	}
+	activeCredential := token
 	request := func(path string, cmd *reviewCommand, code int) preview {
 		method := "GET"
 		if cmd != nil {
@@ -285,7 +305,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		}
 		raw, _ := json.Marshal(cmd)
 		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
-		req.Header.Set("X-Grepstein-Reviewer", token)
+		req.Header.Set("X-Grepstein-Reviewer", activeCredential)
 		w := httptest.NewRecorder()
 		h(w, req)
 		if w.Code != code {
@@ -343,6 +363,22 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			q, err := inspect(corpusUnits)
 			if err != nil || q.AdvisoryPages != 1 || q.VerifiedPages != 0 || q.Records != 1 || q.Compared != 1 || q.SecondaryCompared != 1 || journalReads != 4 || decisionReads != 0 {
 				t.Fatalf("unexpected available result %+v reads %d/%d err %v", q, journalReads, decisionReads, err)
+			}
+			var queue bytes.Buffer
+			result, err := scanPublication(t.Context(), client, table, state, 2, candidate, false, false, true, corpusUnits, json.NewEncoder(&queue))
+			if err != nil || result.Complete || result.AdvisoryPages != 1 || result.ReviewIssues != 0 || queue.Len() != 0 {
+				t.Fatalf("available diagnostics changed policy: %+v %s %v", result, queue.String(), err)
+			}
+			// The availability gate cannot return after the first bad record.
+			// A diagnostic scan and the actual promotion gate must agree.
+			blocked := t.TempDir()
+			writeAppendState(t, blocked, []corpusRecord{
+				{ID: "left", Document: map[string]any{"url": "private"}},
+				{ID: "right", Document: map[string]any{"url": "private"}},
+			}, corpusConfig{Profile: "pdf"})
+			all, err := inspectPublication(t.Context(), client, table, blocked, 2, candidate, false, false, true, corpusUnits)
+			if err == nil || all.Complete || all.ReviewIssues != 2 || all.Unverified != 2 || !strings.Contains(err.Error(), "2 unresolved issues") {
+				t.Fatalf("stopped before the last record %+v %v", all, err)
 			}
 			metadata := doc["metadata"].(map[string]any)
 			metadata["original_pages"] = 2.0
@@ -408,6 +444,74 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		if p.Binding == nil || p.Verified || p.Binding.Reason != reason {
 			t.Fatal("advisory missing from review")
 		}
+		t.Run("AI decisions require separate credentials and explicit trust", func(t *testing.T) {
+			defer func() {
+				activeCredential = token
+				ledger = map[string]reviewEvent{}
+				commits = 0
+				headKey = ""
+				eventKey = ""
+			}()
+			const machine = "independent-identity-0123456789012345"
+			t.Setenv("GREPSTEIN_AI_REVIEWERS", `{"agent":"`+reviewHash([]byte(machine))+`"}`)
+			reason = "partial_review"
+			defer func() { reason = "footer_only" }()
+			page := request(route, nil, 200)
+			cmd := reviewCommand{Action: "verify_ai", Version: version, Row: "42", Verification: page.Binding}
+			request(route, &cmd, 403)
+			activeCredential = machine
+			for _, action := range []string{"verify", "revoke", "publish", "correct", "withdraw", "advise", "queue"} {
+				bad := cmd
+				bad.Action = action
+				request(route, &bad, 403)
+			}
+			request(route, &cmd, 200)
+			request(route, &cmd, 200)
+			result := request(route, nil, 200)
+			if commits != 1 || result.Verified || !result.AIMatched || result.Decision.Event != "" || result.AI.Reviewer != "agent" || result.AI.Action != "verify_ai" {
+				t.Fatal("AI and human decisions conflated")
+			}
+			historical := request(route+"&event="+result.AI.Event, nil, 200)
+			if historical.Decision.Event != result.AI.Event {
+				t.Fatal("missing AI history")
+			}
+			t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", "")
+			available("missing", 0, 0)
+			t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", `["another"]`)
+			available("missing", 0, 0)
+			t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", `["agent"]`)
+			q, err := inspectRecord(t.Context(), client, table, row, profile, artifact, nil, true, corpusUnits)
+			if err != nil || q.AIVerifiedPages != 1 || q.VerifiedPages != 0 || q.AdvisoryPages != 0 {
+				t.Fatalf("wrong AI qualification %+v: %v", q, err)
+			}
+			saved := ledger[eventKey]
+			delete(ledger, eventKey)
+			available("unverified journal event", 0, 0)
+			ledger[eventKey] = saved
+			current++
+			available("stale", 0, 0)
+			current--
+			activeCredential = token
+			cmd.Action = "revoke_ai"
+			request(route, &cmd, 409)
+			cmd.PreviousAI = result.AI.Event
+			request(route, &cmd, 200)
+			available("revoked", 0, 0)
+			activeCredential = machine
+			cmd.Action = "verify_ai"
+			cmd.PreviousAI = request(route, nil, 200).AI.Event
+			request(route, &cmd, 409)
+			activeCredential = token
+			cmd.Action, cmd.PreviousAI = "verify", ""
+			request(route, &cmd, 200)
+			available("", 0, 1)
+			cmd.Action, cmd.Previous = "revoke", ledger[headKey].Event
+			request(route, &cmd, 200)
+			activeCredential = machine
+			cmd.Action, cmd.Previous = "verify_ai", ledger[headKey].Event
+			request(route, &cmd, 409)
+			available("revoked", 0, 0)
+		})
 		cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
 		request(route, &cmd, 200)
 		available("", 0, 1)
@@ -420,6 +524,57 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		cmd.Action, cmd.Previous = "revoke", ledger[headKey].Event
 		request(route, &cmd, 200)
 		available("revoked", 0, 0)
+
+		// The next generation is identical and has no machine warning.
+		// Require a fresh binding without making unrelated clean pages editable.
+		current++
+		legacy, allowPreview = text, true
+		defer func() { legacy, allowPreview = "", false }()
+		available("stale", 0, 0)
+		check("stale")
+		revoked := ledger[headKey]
+		delete(ledger, headKey)
+		request(route, nil, 409)
+		exportPath := filepath.Join(t.TempDir(), "clean")
+		checkExport := func(verified bool) {
+			t.Helper()
+			candidate, _ := selectPipeline("v3_preserved")
+			if err := exportRecord(t.Context(), client, table, profile, candidate, row, exportPath, nil); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(exportPath + ".jsonl")
+			var unit datasetUnit
+			if err != nil || json.Unmarshal(raw, &unit) != nil || unit.Verified != verified ||
+				unit.Quality != "accepted" || unit.Text != text || unit.Model != "reader" || unit.Revision != "revision" || bytes.Contains(raw, []byte("alice")) {
+				t.Fatalf("wrong verification on a clean page %s %v", raw, err)
+			}
+		}
+		checkExport(false)
+		t.Run("strict checks clean pages without per-page journal reads", func(t *testing.T) {
+			state := t.TempDir()
+			writeAppendState(t, state, []corpusRecord{row}, corpusConfig{Profile: "pdf"})
+			candidate, _ := selectPipeline("v3_preserved")
+			journalReads, decisionReads = 0, 0
+			q, err := inspectPublication(t.Context(), client, table, state, 1, candidate, false, false, false, corpusUnits)
+			if err != nil || !q.Complete || q.VerifiedPages != 0 || journalReads != 4 || decisionReads != 0 {
+				t.Fatalf("unexpected strict result %+v reads %d/%d err %v", q, journalReads, decisionReads, err)
+			}
+			journalReads, insertDuringScan = 0, true
+			defer func() { insertDuringScan = false }()
+			if _, err := inspectPublication(t.Context(), client, table, state, 1, candidate, false, false, false, corpusUnits); err == nil || !strings.Contains(err.Error(), "changed during qualification") {
+				t.Fatalf("strict scan missed concurrent review %v", err)
+			}
+		})
+		ledger[headKey] = revoked
+		p = request(route, nil, 200)
+		if p.Binding == nil || p.Verified || p.Binding.Reason != "review_state" {
+			t.Fatal("missing generation-bound review of an earlier decision")
+		}
+		cmd = reviewCommand{Action: "verify", Version: version, Row: "42", Previous: revoked.Event, Verification: p.Binding}
+		request(route, &cmd, 200)
+		available("", 0, 1)
+		check("")
+		checkExport(true)
 	})
 	t.Run("inspect a failed window without issuing a verification receipt", func(t *testing.T) {
 		failed = true
@@ -663,7 +818,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			export := func() error { return exportRecord(t.Context(), client, table, profile, pipeline, row, path) }
+			export := func() error { return exportRecord(t.Context(), client, table, profile, pipeline, row, path, nil) }
 			if err := export(); err != nil {
 				t.Fatal(err)
 			}
@@ -865,5 +1020,45 @@ func TestUnknownLiteralHoldsCannotQualifyAsVisualOnly(t *testing.T) {
 		if got := incompleteLiteral(true, tc.task, "needs_review", tc.reasons); got != tc.want {
 			t.Errorf("task %s, reasons %v gave %q, want %q", tc.task, tc.reasons, got, tc.want)
 		}
+	}
+}
+
+func TestAIReviewPolicy(t *testing.T) {
+	for _, bad := range []string{`null`, `"agent"`, `[""]`, `[" agent"]`, `["agent","agent"]`} {
+		t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", bad)
+		if _, err := trustedAIReviewers(); err == nil {
+			t.Fatal("accepted malformed trust list")
+		}
+	}
+	token := strings.Repeat("x", 32)
+	hash := reviewHash([]byte(token))
+	t.Setenv("GREPSTEIN_REVIEWERS", `{"alice":"`+hash+`"}`)
+	for _, bad := range []string{`{"agent":"` + hash + `"}`, `{"alice":"` + reviewHash([]byte("other")) + `"}`, `null`} {
+		t.Setenv("GREPSTEIN_AI_REVIEWERS", bad)
+		if name, _ := reviewPrincipal("Bearer " + token); name != "" {
+			t.Fatal("ambiguous credential")
+		}
+	}
+}
+
+func TestAIMatchesPublishedCorrection(t *testing.T) {
+	head := reviewEvent{reviewCommand: reviewCommand{Action: "correct"}, Event: strings.Repeat("e", 64)}
+	b := pageVerification{Artifact: correctedUnits, Correction: head.Event, PDF: strings.Repeat("a", 64), Comparison: strings.Repeat("b", 64), Change: "literal_regression"}
+	event := reviewEvent{reviewCommand: reviewCommand{Action: "verify_ai", Row: "1", Previous: head.Event, Verification: &b, Acknowledge: true}, At: "now", Reviewer: "agent"}
+	if !event.aiMatches(&b, head) || event.matches(&b) || event.aiMatches(&b, reviewEvent{}) {
+		t.Fatal("AI decision not bound to correction")
+	}
+	for _, change := range []func(*pageVerification){
+		func(v *pageVerification) { v.Manifest = "new" }, func(v *pageVerification) { v.Generation = "new" }, func(v *pageVerification) { v.Fragment = "new" }, func(v *pageVerification) { v.Text = "new" }, func(v *pageVerification) { v.Comparison = "new" }, func(v *pageVerification) { v.PDF = "new" }, func(v *pageVerification) { v.Reason = "failed_ocr" },
+	} {
+		updated := b
+		change(&updated)
+		if event.aiMatches(&updated, head) {
+			t.Fatal("accepted stale AI decision")
+		}
+	}
+	event.Acknowledge = false
+	if event.aiMatches(&b, head) {
+		t.Fatal("unacknowledged difference")
 	}
 }

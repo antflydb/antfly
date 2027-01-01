@@ -43,6 +43,9 @@ pub const PublicationReadLease = extern struct {
 pub const RelationalMetadata = struct { schema_version: u32, index_name: ?[]const u8 };
 
 pub const Budget = struct {
+    /// A retained caller with a finite statement budget cannot spend
+    /// another record just to discover that the last page was full.
+    resolve_primary_end: bool = false,
     /// Retain native SQL Datums instead of public JSON projections.
     native_cells: bool = false,
     rows: usize = 128,

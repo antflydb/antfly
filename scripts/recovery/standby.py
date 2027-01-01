@@ -20,10 +20,13 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from time import monotonic
 
+from . import operation_control
 from .authority import digest_pinned
-from .evidence import string_set, unique_fields
+from .evidence import remaining_seconds, string_set, unique_fields
 from .generations import current_generations
+from .native import run_command
 from .snapshots import snapshot_identities
 
 
@@ -139,7 +142,7 @@ def pin_standby_inputs(pin, raw, antfly, register):
         register(base / row["archive"])
 
 
-def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
+def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None, admit=None):
     """Run the operator-selected CLI on every retained pair, without repairing it."""
     copies = _copies(pin, raw)
     if antfly is None:
@@ -155,10 +158,14 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
         seen.add(identity)
         return pins
 
+    def digest(pins):
+        # A standalone cold check has no enclosing fleet approval.
+        return digest_pinned(pins, deadline=admit() if admit is not None else None)
+
     # Bind the entire roster before starting any recovery subprocess. A
     # second pair must not silently select a replacement during a long scan.
     executable = register(binary)
-    if digest_pinned(executable) != pin["antfly_sha256"]:
+    if digest(executable) != pin["antfly_sha256"]:
         raise ValueError("standby executable differs from pin")
     base = pin["path"].parent
     pending = []
@@ -181,8 +188,8 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
         # Authenticate the on-disk checkpoint independently of the CLI's
         # reconstructed output. A repairable seed is not ready for retirement.
         if (
-            digest_pinned(archive_pins) != row["archive_sha256"]
-            or digest_pinned(checkpoint_pins) != row["checkpoint_sha256"]
+            digest(archive_pins) != row["archive_sha256"]
+            or digest(checkpoint_pins) != row["checkpoint_sha256"]
         ):
             raise ValueError("standby recovery file differs from pin")
         pending.append((row, checkpoint_pins, archive_pins, links))
@@ -193,10 +200,19 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
         checkpoint, generation = checkpoint_pins[-1]
         size = generation[2]
         inputs = (*executable, *checkpoint_pins, *archive_pins)
+        # A roster scan or prior CLI can outlast the operator's lease.
+        # Refresh approval first, then recheck the files after that wait.
+        deadline = admit() if admit is not None else None
         if not current_generations(inputs):
             raise ValueError(f"standby inputs changed before verification for {ref}")
+        command_deadline = monotonic() + 300
+        if deadline is not None:
+            command_deadline = min(command_deadline, deadline)
         try:
-            result = subprocess.run(
+            # The seven-field receipt has a fixed shape. Bound its pipe
+            # independently of archive size and poll the same read lease
+            # while waiting for a potentially large cold verification.
+            result = run_command(
                 [
                     str(executable[-1][0]),
                     "storage",
@@ -205,13 +221,23 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
                     str(archive_pins[-1][0]),
                     row["checkpoint_sha256"],
                 ],
-                capture_output=True,
-                timeout=300,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                deadline=command_deadline,
+                memory_bytes=4 << 20,
+                report_limit=4096,
+                read_check=admit or operation_control.check,
             )
-        except subprocess.TimeoutExpired as exc:
+        except TimeoutError as exc:
             raise ValueError(f"standby verification timed out for {ref}") from exc
+        remaining_seconds(command_deadline)
+        if admit is not None:
+            deadline = admit()
         if not current_generations(inputs):
             raise ValueError(f"standby inputs changed during verification for {ref}")
+        if deadline is not None:
+            remaining_seconds(deadline)
         if result.returncode:
             raise ValueError(f"standby verification failed for {ref}")
         report = json.loads(result.stdout, object_pairs_hook=unique_fields)

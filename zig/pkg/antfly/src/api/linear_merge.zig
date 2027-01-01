@@ -323,6 +323,9 @@ pub fn executeResponse(
         // cancellation after it begins because the outcome may be durable.
         try request.ensureActive();
         const accepted = writes.batch(alloc, table_name, .{
+            // Linear merge is a public document mutation, including the
+            // delete-only final page. It carries no replication capture.
+            .source_producer = .ordinary,
             .writes = changed_writes.items,
             .deletes = deleted_ids.items,
             .sync_level = req.sync_level,
@@ -526,6 +529,7 @@ test "linear merge uses one ordered hash scan and delegates mutations to the HA 
         fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, req: db_mod.types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
+            try std.testing.expectEqual(.ordinary, req.source_producer);
             self.writes += req.writes.len;
             self.deletes += req.deletes.len;
             self.sync_level = req.sync_level;
@@ -652,6 +656,7 @@ const ScopedMergeFixture = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         for (request.deletes) |id| try std.testing.expect(std.mem.startsWith(u8, id, "source/"));
         self.calls += 1;
+        try std.testing.expectEqual(.ordinary, request.source_producer);
         self.inserted += request.writes.len;
         self.deleted += request.deletes.len;
         return {};

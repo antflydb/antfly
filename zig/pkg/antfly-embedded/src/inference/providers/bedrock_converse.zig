@@ -16,6 +16,7 @@
 //! Model-independent Bedrock Converse translation. Never infer vision support
 //! from model IDs: the gateway's capability declaration owns that admission.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const inference = @import("antfly_inference_types");
 const api = @import("bedrock_api");
 const Allocator = std.mem.Allocator;
@@ -190,9 +191,9 @@ pub fn requestJsonAlloc(alloc: Allocator, messages: []const inference.ChatMessag
     // stripping opaque provider fields could invalidate signed reasoning.
     // Validate known fields, then serialize the original tree unchanged.
     if (options.streaming) {
-        _ = std.json.parseFromValueLeaky(api.ConverseStreamRequestBody, a, root, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceRequest;
+        _ = record_reader.parseFromValueLeaky(api.ConverseStreamRequestBody, a, root, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceRequest;
     } else {
-        _ = std.json.parseFromValueLeaky(api.ConverseRequestBody, a, root, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceRequest;
+        _ = record_reader.parseFromValueLeaky(api.ConverseRequestBody, a, root, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceRequest;
     }
     return std.json.Stringify.valueAlloc(alloc, root, .{});
 }
@@ -259,7 +260,7 @@ pub fn finishReason(native: []const u8) !inference.GenerationFinishReason {
 pub fn responseAlloc(alloc: Allocator, body: []const u8) !inference.GenerateResult {
     var parsed = try std.json.parseFromSlice(Value, alloc, body, .{});
     defer parsed.deinit();
-    var envelope = std.json.parseFromValue(api.ConverseResponse, alloc, parsed.value, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBedrockResponse;
+    var envelope = record_reader.parseFromValue(api.ConverseResponse, alloc, parsed.value, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBedrockResponse;
     defer envelope.deinit();
     const native_output = try field(parsed.value, "output");
     if (native_output != .object or native_output.object.count() != 1) return error.InvalidBedrockResponse;

@@ -18,6 +18,7 @@
 //! as the matching `/ai/v1` route of the inference HTTP API, dispatched in
 //! memory to the same handlers.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const capi = @import("types.zig");
 const db = @import("db.zig");
 const inference_provider = db.inference_provider;
@@ -517,7 +518,7 @@ pub fn antfly_inference_pull_json(
     const result = call.result orelse return if (pulled) |_| .internal else |err| mapCallError(err);
     out.* = .{ .ptr = result.ptr, .len = result.len };
     _ = pulled catch {
-        const parsed = std.json.parseFromSlice(struct { @"error": []const u8 }, alloc, result, .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+        const parsed = record_reader.parseFromSlice(struct { @"error": []const u8 }, alloc, result, .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
         defer parsed.deinit();
         return pullErrorCode(parsed.value.@"error");
     };

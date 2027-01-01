@@ -57,12 +57,42 @@ export interface PendingProtectedMigration {
   state: "copying" | "cancelling" | "verified";
   file_id: string;
   stage_id: string;
+  /** Present for bounded copies. Older libraries can omit this field. */
+  operation_id?: string | null;
 }
+/** Per-call budgets. Retrying the same window can use different limits. */
+export type ProtectedCopyLimits = {
+  /** Positive integer up to 4,294,967,295 milliseconds. */
+  timeout_ms?: number;
+  /** Pending keys and ciphertext, from 1 to 2,097,152 bytes. One record must fit. */
+  max_batch_bytes?: number;
+};
+export type ProtectedTimeoutOptions = {
+  /** Positive integer up to 4,294,967,295 milliseconds. */
+  timeout_ms: number;
+};
+export type ProtectedMigrationFinishOptions = {
+  /** Set false to verify without publishing, true to verify and publish. */
+  publish: boolean;
+  timeout_ms?: number;
+};
+export type ProtectedMigrationWindow = {
+  /** A fresh nonzero 32-character lowercase hex ID per import. */
+  operation_id: string;
+  /** Last acknowledged rows count, initially zero. */
+  after_rows: Uint64Like;
+  /** Number of rows to copy in one call, from 1 to 256. */
+  max_rows: number;
+  copy_limits?: ProtectedCopyLimits;
+};
 export interface ProtectedMigrationReceipt {
   rows: Uint64Like;
   resumed_rows: Uint64Like;
   source_sha256: string;
   file_id: string;
+}
+export interface ProtectedMigrationPageReceipt extends ProtectedMigrationReceipt {
+  verified: boolean;
 }
 export interface ProtectedKeyDependencies {
   file_id: string;
@@ -91,11 +121,42 @@ export interface ProtectedFileInventory {
     presence: "missing" | "file" | "unexpected_type";
   }>;
 }
+export type ProtectedRekeyRequest = {
+  operation_id: string;
+  expected_file_id: string;
+  file_key_id: string;
+  field_key_id: string;
+  max_rows?: number;
+} & (
+  | {
+      cancel: true;
+      stage_only?: false;
+      after_rows?: never;
+      verified_successor?: never;
+      /** Cleanup verifies the cancelled file without copying any rows. */
+      copy_limits?: { timeout_ms: number; max_batch_bytes?: never };
+    }
+  | {
+      cancel?: false;
+      stage_only: true;
+      after_rows: Uint64Like;
+      verified_successor?: never;
+      copy_limits?: ProtectedCopyLimits;
+    }
+  | {
+      cancel?: false;
+      stage_only?: boolean;
+      after_rows?: never;
+      verified_successor?: { file_id: string; rows_copied: Uint64Like };
+      copy_limits?: ProtectedCopyLimits;
+    }
+);
 export interface ProtectedRekeyProgress {
   rows_copied: Uint64Like;
   complete: boolean;
   cancelled: boolean;
   file_id: string;
+  staged_file_id?: string;
   cleanup?: "removed" | "absent" | "deferred";
 }
 export interface ProtectedSelectResult {
@@ -104,15 +165,92 @@ export interface ProtectedSelectResult {
 }
 export type ProtectedOperationRunner<T> = (session: ProtectedSession) => Promise<T>;
 
+function isUint64(value: unknown): value is Uint64Like {
+  return typeof value === "bigint"
+    ? value >= 0n && value <= 0xffffffffffffffffn
+    : typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function protectedUint64(value: Uint64Like) {
-  if (
-    (typeof value !== "bigint" && !Number.isSafeInteger(value)) ||
-    value < 0 ||
-    value > 0xffffffffffffffffn
-  ) {
+  if (!isUint64(value)) {
     throw new InvalidArgumentError("Expected a uint64 bigint or a safe unsigned integer");
   }
   return BigInt(value);
+}
+
+function timeoutMs(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 0xffffffff)
+    throw new InvalidArgumentError("Expected timeout_ms to be a positive uint32");
+  return value;
+}
+
+function lifecycleId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{32}$/.test(value) && value !== "0".repeat(32);
+}
+
+function digestHex(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function migrationFinishRequest(
+  name: SliceArg,
+  reservation: PendingProtectedMigration,
+  options: ProtectedMigrationFinishOptions
+) {
+  if (reservation?.state !== "verified" || reservation.table !== name.ptr?.toString())
+    throw new InvalidArgumentError("Expected a verified migration for this table");
+  const { table_id, rows, file_id, stage_id, operation_id, source_sha256, file_sha256 } =
+    reservation;
+  const publish = options?.publish;
+  const timeout = options?.timeout_ms;
+  if (
+    typeof publish !== "boolean" ||
+    !isUint64(table_id) ||
+    table_id < 1 ||
+    !isUint64(rows) ||
+    !lifecycleId(file_id) ||
+    !lifecycleId(stage_id) ||
+    (operation_id !== null && !lifecycleId(operation_id)) ||
+    !digestHex(source_sha256) ||
+    !digestHex(file_sha256)
+  )
+    throw new InvalidArgumentError(
+      "Expected an exact migration reservation and publication choice"
+    );
+  return {
+    table_id,
+    rows,
+    file_id,
+    stage_id,
+    operation_id,
+    source_sha256,
+    file_sha256,
+    publish,
+    ...(timeout === undefined ? {} : { timeout_ms: timeoutMs(timeout) }),
+  };
+}
+
+function rewrapRequiresLifecycle(slice: SliceArg): boolean {
+  if (!slice.ptr || slice.len > 4096) throw new InvalidArgumentError("Invalid rewrap request size");
+  let request: unknown;
+  try {
+    request = parseMemoryJson(slice.ptr);
+  } catch {
+    throw new InvalidArgumentError("Invalid rewrap JSON");
+  }
+  if (!isObject(request)) throw new InvalidArgumentError("Expected a rewrap request object");
+  if ("timeout_ms" in request) timeoutMs(request.timeout_ms);
+  return (
+    "timeout_ms" in request ||
+    "operation_id" in request ||
+    ("stage_only" in request && request.stage_only !== false) ||
+    "verified_successor" in request ||
+    "max_file_bytes" in request
+  );
 }
 
 function nativeView(out: DecodedBuffer): Buffer {
@@ -167,6 +305,13 @@ export class ProtectedSession {
     const slice = memoryJsonSlice(input);
     if (slice.ptr) this.#buffers.push(slice.ptr);
     return slice;
+  }
+  rewrapRequest(input: JsonInput) {
+    // Inspect the exact bytes passed to native, including raw JSON. Older
+    // libraries can otherwise ignore stage_only and publish immediately.
+    const request = this.json(input);
+    if (rewrapRequiresLifecycle(request)) protectedFunction(this.native, "protected_retired_file");
+    return request;
   }
   async invoke(name: ProtectedOperation, args: unknown[]) {
     checkCode(await callAsync(protectedFunction(this.native, name), this.handle, ...args));
@@ -428,11 +573,24 @@ export class ProtectedTable {
     );
   }
   rewrapKey(secret: Uint8Array, request: JsonInput) {
-    return this.#run((s) =>
-      s.read<boolean>("protected_rewrap_key", [this.#name, s.secret(secret), s.json(request)])
-    );
+    return this.#run(async (s) => {
+      const changed = await s.read<boolean>("protected_rewrap_key", [
+        this.#name,
+        s.secret(secret),
+        s.rewrapRequest(request),
+      ]);
+      if (typeof changed !== "boolean") throw new InternalError("Missing key rewrap status");
+      return changed;
+    });
   }
-  rekeyField(secret: Uint8Array, request: JsonInput) {
+  /**
+   * Use stage_only and after_rows (zero initially, then rows_copied) to retry
+   * the same page safely. Once staged_file_id appears, omit after_rows and
+   * supply that ID and rows_copied in verified_successor to verify or publish.
+   * Cancellation accepts only timeout_ms in copy_limits. Retry deferred
+   * cleanup with the same operation, source file and wrapping keys.
+   */
+  rekeyField(secret: Uint8Array, request: ProtectedRekeyRequest | JsonInput) {
     return this.#run((s) =>
       s.read<ProtectedRekeyProgress>("protected_rekey_field", [
         this.#name,
@@ -441,33 +599,94 @@ export class ProtectedTable {
       ])
     );
   }
-  retiredKeyDependencies(secret: Uint8Array, suffix = "") {
-    return this.#run((s) =>
-      s.read<ProtectedKeyDependencies>("protected_retired_key_dependencies", [
-        this.#name,
-        s.secret(secret),
-        s.text(suffix),
-      ])
-    );
+  #timedRetiredFile<T>(
+    s: ProtectedSession,
+    secret: Uint8Array,
+    suffix: string,
+    options: ProtectedTimeoutOptions,
+    action: "dependencies" | "verify" | "reclaim",
+    digest?: Uint8Array
+  ) {
+    if (suffix !== "" && !lifecycleId(suffix))
+      throw new InvalidArgumentError("Expected a generation suffix or an empty string");
+    const request: JsonObject = {
+      action,
+      version: suffix === "" ? null : suffix,
+      timeout_ms: timeoutMs(options?.timeout_ms),
+    };
+    if (digest !== undefined) {
+      const bytes = toRawBytes(digest);
+      if (bytes.length !== 0 && bytes.length !== 32)
+        throw new InvalidArgumentError("Expected a 32-byte envelope digest");
+      if (bytes.length) request.envelope_sha256 = bytes.toString("hex");
+    }
+    return s.read<T>("protected_retired_file", [this.#name, s.secret(secret), s.json(request)]);
   }
-  verifyRetiredFile(secret: Uint8Array, suffix = "") {
-    return this.#run((s) =>
-      s.invoke("protected_verify_retired_file", [this.#name, s.secret(secret), s.text(suffix)])
-    );
+  retiredKeyDependencies(secret: Uint8Array, suffix = "", options?: ProtectedTimeoutOptions) {
+    return this.#run(async (s) => {
+      if (options === undefined)
+        return s.read<ProtectedKeyDependencies>("protected_retired_key_dependencies", [
+          this.#name,
+          s.secret(secret),
+          s.text(suffix),
+        ]);
+      const result = await this.#timedRetiredFile<ProtectedKeyDependencies>(
+        s,
+        secret,
+        suffix,
+        options,
+        "dependencies"
+      );
+      const keys = result?.key_dependencies;
+      if (
+        !isObject(keys?.file) ||
+        !isObject(keys?.field) ||
+        !digestHex(keys.file_envelope_sha256) ||
+        !digestHex(keys.field_envelope_sha256)
+      )
+        throw new InternalError("Incomplete retained key dependency report");
+      return result;
+    });
+  }
+  verifyRetiredFile(secret: Uint8Array, suffix = "", options?: ProtectedTimeoutOptions) {
+    return this.#run(async (s) => {
+      if (options === undefined)
+        return s.invoke("protected_verify_retired_file", [
+          this.#name,
+          s.secret(secret),
+          s.text(suffix),
+        ]);
+      const verified = await this.#timedRetiredFile<boolean>(s, secret, suffix, options, "verify");
+      if (verified !== true) throw new InternalError("Missing retained file verification");
+    });
   }
   reclaimRetiredFile(
     secret: Uint8Array,
     suffix: string,
-    envelopeSHA256: Uint8Array = new Uint8Array()
+    envelopeSHA256: Uint8Array = new Uint8Array(),
+    options?: ProtectedTimeoutOptions
   ) {
-    return this.#run((s) =>
-      s.read<boolean>("protected_reclaim_retired_file", [
-        this.#name,
-        s.secret(secret),
-        s.text(suffix),
-        s.secret(envelopeSHA256),
-      ])
-    );
+    return this.#run(async (s) => {
+      const removed =
+        options === undefined
+          ? await s.read<boolean>("protected_reclaim_retired_file", [
+              this.#name,
+              s.secret(secret),
+              s.text(suffix),
+              s.secret(envelopeSHA256),
+            ])
+          : await this.#timedRetiredFile<boolean>(
+              s,
+              secret,
+              suffix,
+              options,
+              "reclaim",
+              envelopeSHA256
+            );
+      if (typeof removed !== "boolean")
+        throw new InternalError("Missing retained file removal status");
+      return removed;
+    });
   }
   stagePlaintext(secret: Uint8Array, schema: JsonInput, path: string, sha256: string) {
     return this.#run((s) =>
@@ -480,6 +699,27 @@ export class ProtectedTable {
       ])
     );
   }
+  /**
+   * Stage one bounded page. After a lost reply, repeat the same window.
+   * Publish separately with migratePlaintext only after verified is true.
+   */
+  stagePlaintextPage(
+    secret: Uint8Array,
+    schema: JsonInput,
+    path: string,
+    sha256: string,
+    window: ProtectedMigrationWindow | string | Uint8Array
+  ) {
+    return this.#run(async (s) => {
+      const receipt = await s.read<ProtectedMigrationPageReceipt>(
+        "protected_stage_plaintext_page",
+        [this.#name, s.secret(secret), s.json(schema), s.text(path), s.text(sha256), s.json(window)]
+      );
+      if (typeof receipt?.verified !== "boolean")
+        throw new InternalError("Missing bounded migration verification status");
+      return receipt;
+    });
+  }
   migratePlaintext(secret: Uint8Array, schema: JsonInput, path: string, sha256: string) {
     return this.#run((s) =>
       s.read<ProtectedMigrationReceipt>("protected_migrate_plaintext", [
@@ -490,6 +730,37 @@ export class ProtectedTable {
         s.text(sha256),
       ])
     );
+  }
+  /**
+   * Recheck an approved verified reservation without opening the source.
+   * Publish only on explicit request. After an uncertain publication, check
+   * the active file and pending reservations before retrying.
+   */
+  finishPlaintext(
+    secret: Uint8Array,
+    schema: JsonInput,
+    reservation: PendingProtectedMigration,
+    options: ProtectedMigrationFinishOptions
+  ) {
+    return this.#run(async (s) => {
+      const request = migrationFinishRequest(this.#name, reservation, options);
+      const result = await s.read<ProtectedMigrationReceipt>("protected_finish_plaintext", [
+        this.#name,
+        s.secret(secret),
+        s.json(schema),
+        s.json(request),
+      ]);
+      if (
+        result?.file_id !== request.file_id ||
+        result.source_sha256 !== request.source_sha256 ||
+        !isUint64(result.rows) ||
+        BigInt(result.rows) !== BigInt(request.rows) ||
+        !isUint64(result.resumed_rows) ||
+        result.resumed_rows > result.rows
+      )
+        throw new InternalError("Migration receipt does not match the verified reservation");
+      return result;
+    });
   }
   cancelPlaintextCopy(secret: Uint8Array, fileId: string) {
     return this.#run((s) =>

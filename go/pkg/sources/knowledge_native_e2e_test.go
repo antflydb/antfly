@@ -247,7 +247,7 @@ func TestNativeSourceKnowledgeRecipeMigration(t *testing.T) {
 	table := fmt.Sprintf("knowledge_migration_%d", time.Now().UnixNano())
 	entities := table + "_entities"
 	for _, name := range []string{table, entities} {
-		_, err = p.call(ctx, "POST", tablePath(name), map[string]any{"num_shards": 2})
+		_, err = p.call(ctx, "POST", tablePath(name), map[string]any{"num_shards": nativeSourceShards(2)})
 		require.NoError(t, err)
 	}
 	preset := KnowledgePreset{Name: "facts", SourceID: testSourceID, Audience: "research", Field: "facts", EntityTable: entities, Resolver: map[string]any{"labels": []string{"person", "organization"}}}

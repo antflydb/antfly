@@ -16,6 +16,7 @@
 //! Immutable graph deltas carried by the existing primary-owner row intent.
 //! No callback, executable SQL, or independent transaction decision is retained.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const types = @import("types.zig");
 const A = std.mem.Allocator;
 pub const max_encoded_bytes = 16 * 1024 * 1024;
@@ -62,7 +63,7 @@ pub const Effects = struct {
 };
 pub fn decode(a: A, bytes: []const u8, owner_key: []const u8) !std.json.Parsed(Effects) {
     if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidPreparedGraphEffects;
-    var parsed = try std.json.parseFromSlice(Effects, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Effects, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate(owner_key);
     return parsed;

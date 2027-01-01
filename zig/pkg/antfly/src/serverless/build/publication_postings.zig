@@ -17,6 +17,7 @@
 //! contains immutable roots plus an authenticated input byte offset, allowing
 //! one accepted WAL record to span invocations without partial publication.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const input = @import("publication_input.zig");
 const tree = @import("../graph_segment/page_tree.zig");
@@ -76,7 +77,7 @@ pub const Job = struct {
             a.free(old);
         }
         if (old[0]) |row| {
-            const features = try std.json.parseFromSlice([]Feature, scratch, row.value, .{});
+            const features = try record_reader.parseFromSlice([]Feature, scratch, row.value, .{});
             for (features.value) |feature| try input.appendFrame(scratch, &old_bytes, feature.term, "");
         }
         var new_bytes = std.ArrayList(u8).empty;

@@ -16,6 +16,7 @@
 //! Stable public recovery identity. The checksum detects damage, not forgery;
 //! possession never grants table access, admission, cancellation or adoption.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const reads = @import("../../metadata/schema_validation/read.zig");
 const local = @import("antfly_local_sources");
 const admission = @import("../../metadata/schema_validation/admission.zig");
@@ -80,7 +81,7 @@ pub fn read(source: anytype, alloc: std.mem.Allocator, context: local.api_operat
     defer alloc.free(bytes);
     try context.ensureActive();
     if (bytes.len == 0 or bytes.len > admission.Status.max_wire_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(admission.Status, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(admission.Status, alloc, bytes, .{});
     defer parsed.deinit();
     try parsed.value.requireFor(request);
     return project(alloc, encoded, parsed.value);
@@ -99,7 +100,7 @@ pub fn readTable(source: anytype, alloc: std.mem.Allocator, context: local.api_o
         defer alloc.free(bytes);
         try context.ensureActive();
         if (bytes.len == 0 or bytes.len > 16 * 1024) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(domain.ResolvedMany, alloc, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(domain.ResolvedMany, alloc, bytes, .{});
         defer parsed.deinit();
         try parsed.value.validateRelations(request);
         const owner = parsed.value.relations[0] orelse return error.TableNotFound;

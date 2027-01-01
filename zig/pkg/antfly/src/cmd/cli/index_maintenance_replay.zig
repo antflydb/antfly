@@ -16,6 +16,7 @@
 //! Immutable, bounded recovery input. Validate the complete saved selection
 //! before sending anything; replay never obtains newer status observations.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const client_mod = @import("antfly-client");
 const types = client_mod.types;
 
@@ -87,7 +88,7 @@ pub const Plan = struct {
             const line = bytes[offset..end];
             offset = end + 1;
             if (line.len == 0 or line.len > max_line_bytes or batches.items.len >= 128) return error.InvalidMaintenanceRecovery;
-            const envelope = std.json.parseFromSliceLeaky(Envelope, owned, line, .{ .allocate = .alloc_always }) catch return error.InvalidMaintenanceRecovery;
+            const envelope = record_reader.parseFromSliceLeaky(Envelope, owned, line, .{ .allocate = .alloc_always }) catch return error.InvalidMaintenanceRecovery;
             if (!std.mem.eql(u8, envelope.table, table) or !std.mem.eql(u8, envelope.index, index)) return error.MaintenanceRecoveryTargetMismatch;
             try validateRequest(envelope.request);
             if (batches.items.len != 0) {

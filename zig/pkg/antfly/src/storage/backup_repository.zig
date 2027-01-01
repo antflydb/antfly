@@ -28,6 +28,7 @@
 //! based, but must use conditional ref publication and immutable puts.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const manifest_attestation = @import("backup_manifest_attestation.zig");
 const bundle = @import("antfly_local_sources").storage_backup_bundle;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -464,7 +465,7 @@ pub const ParsedCompletionSeal = std.json.Parsed(CompletionSeal);
 
 pub fn parseManifestCanonical(alloc: std.mem.Allocator, encoded: []const u8) !ParsedManifest {
     try validateManifestEncodedSize(encoded.len);
-    var parsed = std.json.parseFromSlice(Manifest, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(Manifest, alloc, encoded, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return error.InvalidBackupManifest;
@@ -478,7 +479,7 @@ pub fn parseManifestCanonical(alloc: std.mem.Allocator, encoded: []const u8) !Pa
 
 pub fn parseRefCanonical(alloc: std.mem.Allocator, encoded: []const u8) !ParsedRef {
     if (encoded.len == 0 or encoded.len > 64 * 1024) return error.InvalidBackupRef;
-    var parsed = std.json.parseFromSlice(Ref, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(Ref, alloc, encoded, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return error.InvalidBackupRef;
@@ -496,7 +497,7 @@ pub fn parseLeaseCanonical(
     now_unix_ns: i128,
 ) !ParsedLease {
     if (encoded.len == 0 or encoded.len > 64 * 1024) return error.InvalidBackupLease;
-    var parsed = std.json.parseFromSlice(Lease, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(Lease, alloc, encoded, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return error.InvalidBackupLease;
@@ -528,7 +529,7 @@ pub fn parseCompletionSealCanonical(
 ) !ParsedCompletionSeal {
     if (encoded.len == 0 or encoded.len > 64 * 1024)
         return error.InvalidBackupCompletionSeal;
-    var parsed = std.json.parseFromSlice(CompletionSeal, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(CompletionSeal, alloc, encoded, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return error.InvalidBackupCompletionSeal;
@@ -2156,7 +2157,7 @@ const TestFilesystemBackend = struct {
             .limited(64 * 1024),
         );
         defer self.alloc.free(encoded_lease);
-        var parsed = try std.json.parseFromSlice(Lease, self.alloc, encoded_lease, .{
+        var parsed = try record_reader.parseFromSlice(Lease, self.alloc, encoded_lease, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = false,
         });

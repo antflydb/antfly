@@ -16,6 +16,7 @@
 //! Operation-local bridge between immutable graph pages and artifact storage.
 //! The capability is borrowed; its owner and allocator are never modified.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const tree = @import("page_tree.zig");
 const artifacts = @import("../artifacts/store.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -317,7 +318,7 @@ pub const PageStore = struct {
             try ref.validate();
             index.* = i;
         }
-        std.mem.sort(usize, order[0..refs_.len], refs_, struct {
+        stable_sort.sort(usize, order[0..refs_.len], refs_, struct {
             fn less(input: []const tree.Ref, l: usize, r: usize) bool {
                 const left = input[l];
                 const right = input[r];

@@ -16,6 +16,7 @@
 //! Rank the speakers of overlapping transcript phrases by total duration.
 //! Durations use the caller's clock. A zero-length phrase still names its speakers.
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 
 pub const Times = struct {
     bits: u256 = 0,
@@ -46,7 +47,7 @@ pub const Times = struct {
                     id.* = @intCast(@ctz(mask));
                     mask &= mask - 1;
                 }
-                std.mem.sort(u8, ids, self, longer);
+                stable_sort.sort(u8, ids, self, longer);
                 a.free(chunk.speaker_order);
                 chunk.speaker_order = ids;
             } else {

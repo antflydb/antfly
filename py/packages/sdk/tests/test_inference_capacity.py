@@ -11,6 +11,9 @@ from antfly.client_generated.models.inference_transient_capacity_error import (
 from antfly.client_generated.models.inference_transient_capacity_error_reason import (
     InferenceTransientCapacityErrorReason,
 )
+from antfly.client_generated.models.query_temporarily_unavailable_error_code import (
+    QueryTemporarilyUnavailableErrorCode,
+)
 
 
 @pytest.mark.parametrize(
@@ -52,12 +55,10 @@ def test_transient_capacity_response_preserves_retry_metadata(
 @pytest.mark.parametrize(
     "payload",
     [
-        {"code": "doc_identity_unavailable", "message": "doc identity unavailable", "retryable": True},
-        {
-            "code": "query_embedding_temporarily_unavailable",
-            "message": "query embedding temporarily unavailable",
-            "retryable": True,
-        },
+        *(
+            {"code": code.value, "message": "temporarily unavailable", "retryable": True}
+            for code in QueryTemporarilyUnavailableErrorCode
+        ),
         {
             "error": "GenerationCapacityUnavailable",
             "message": "inference capacity temporarily unavailable",

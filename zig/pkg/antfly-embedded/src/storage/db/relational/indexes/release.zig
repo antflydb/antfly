@@ -17,6 +17,7 @@
 //! receivers must obtain metadata permission and stage the record, exact fence
 //! release, authority cut and transport marker/outbox in one transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const validation = @import("validation.zig");
 const owner = @import("owner_job.zig");
 const positions = @import("../../receipt_position.zig");
@@ -144,7 +145,7 @@ pub const Record = struct {
     pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !@This() {
         if (bytes.len <= magic.len + 32 or bytes.len > max_wire_bytes or !std.mem.eql(u8, bytes[0..magic.len], magic) or
             !std.mem.eql(u8, bytes[bytes.len - 32 ..], &hash(bytes[0 .. bytes.len - 32]))) return error.InvalidPrivateIndexNativeReceipt;
-        var parsed = std.json.parseFromSlice(@This(), alloc, bytes[magic.len .. bytes.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(@This(), alloc, bytes[magic.len .. bytes.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidPrivateIndexNativeReceipt,
         };

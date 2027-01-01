@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
 const platform_time = @import("antfly_platform").time;
@@ -500,7 +501,7 @@ pub const Store = struct {
     fn currentLocked(self: *Store, id: u64) !Current {
         const read = try self.readLocked(null, id) orelse return error.NotFound;
         errdefer if (read.owned) self.alloc.free(read.bytes);
-        return .{ .read = read, .state = try std.json.parseFromSlice(JobState, self.alloc, read.bytes, .{ .ignore_unknown_fields = true }) };
+        return .{ .read = read, .state = try record_reader.parseFromSlice(JobState, self.alloc, read.bytes, .{ .ignore_unknown_fields = true }) };
     }
 
     fn readLocked(self: *Store, output: ?std.mem.Allocator, job_id: u64) !?Read {
@@ -535,7 +536,7 @@ pub const Store = struct {
         var count: usize = 0;
         for (page.entries) |kv| {
             const Record = if (mode == .recover_issuer) JobState else History;
-            const parsed = std.json.parseFromSlice(Record, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const parsed = record_reader.parseFromSlice(Record, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => if (mode == .recover_issuer) return error.CorruptInput else continue,
             };
@@ -557,7 +558,7 @@ pub const Store = struct {
                     if (mode == .recover_issuer) {
                         try self.recoverAttemptLocked(store, kv.key, record, now_ms);
                     } else {
-                        const full = std.json.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                        const full = record_reader.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                             error.OutOfMemory => return err,
                             else => continue,
                         };
@@ -1310,14 +1311,14 @@ fn testOverdueAdvance(durable: ?*docstore_mod.DocStore, sweep: bool) !void {
     if (durable) |db| try store.attachBorrowedStore(db);
     const initial = try store.startJob(a, "docs", "advice", .{ .model_binding = @splat(9) });
     defer a.free(initial);
-    const queued = try std.json.parseFromSlice(JobState, a, initial, .{});
+    const queued = try record_reader.parseFromSlice(JobState, a, initial, .{});
     defer queued.deinit();
     const id = queued.value.job_id;
     {
         const claim = try store.beginAdvance(a, queued.value);
         defer claim.deinit(a);
         try std.testing.expect(claim.started());
-        const lease = try std.json.parseFromSlice(JobState, a, claim.encoded, .{});
+        const lease = try record_reader.parseFromSlice(JobState, a, claim.encoded, .{});
         defer lease.deinit();
 
         // Age the durable lease while the handler still owns the pass.
@@ -1616,9 +1617,10 @@ pub const ModelChange = struct {
                 original = if (slot == 1 and !ocr.object.contains("recovery_generator")) try text(ocr, "recovery_model") else try text(spec, "model");
             }
             if (visual and !std.mem.eql(u8, self.provider, "antfly")) {
-                if (self.role != .captioner or self.revision == null) return error.InvalidModel;
+                if (self.role != .captioner or std.mem.indexOfScalar(u8, self.model, '@') != null) return error.InvalidModel;
                 visual_provider = self.provider;
-                original = try std.fmt.allocPrint(arena, "{s}@{s}", .{ original, try text(ocr, "caption_revision") });
+                if (ocr.object.contains("caption_revision"))
+                    original = try std.fmt.allocPrint(arena, "{s}@{s}", .{ original, try text(ocr, "caption_revision") });
             }
         } else {
             if (r.selection == .needs_review or (pdf and r.selection == .previous_model)) return error.InvalidSelection;
@@ -1792,7 +1794,8 @@ test "model rotation binds hosted caption and detector selectors to the outgoing
     const recipe = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "visual_descriptions", .generator = generator, .caption_revision = pin } } }, .{});
     const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "caption", .kind = "asset", .producer_json = recipe }} }, .{});
     var change = ModelChange{ .role = .captioner, .provider = "openai", .model = "new", .reprocess = .{ .selection = .previous_model } };
-    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "caption", 0));
+    const unpinned = (try change.prepare(a, catalog, "caption", 0)).?;
+    try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(db_mod.types.ModelRotation.bind(false, "openai/old@" ++ pin, recipe, "new", ""), 1), unpinned.job.?.model_binding.?);
     change.revision = pin;
     const update = (try change.prepare(a, catalog, "caption", 0)).?;
     try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(db_mod.types.ModelRotation.bind(false, "openai/old@" ++ pin, recipe, "new@" ++ pin, ""), 1), update.job.?.model_binding.?);

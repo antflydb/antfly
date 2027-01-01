@@ -17,6 +17,7 @@
 //! It cannot decide an external transaction. Decision recovery rejoins both
 //! independent durable facts before acknowledging effects of that old image.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const registry = @import("../../../system_catalog/prepared_transactions.zig");
 const catalog = @import("../../table_catalog.zig");
@@ -65,7 +66,7 @@ fn terminalDecisionMode(a: A, source: anytype, context: Context, table: []const 
     const bytes = try source.systemCatalog(a, private, .{ .sql_prepared_read = .{ .operation = owner.operation_id } });
     defer a.free(bytes);
     if (bytes.len > registry.max_bytes + 4096) return error.InvalidSqlBackendResponse;
-    var parsed = try std.json.parseFromSlice(registry.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(registry.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const snapshot = parsed.value;
     if (snapshot.records.len > 1 or snapshot.receipts.len > 1 or !std.mem.eql(u8, &std.fmt.bytesToHex(snapshot.incarnation, .lower), &owner.metadata_incarnation)) return error.ExternalTransactionDecisionChanged;
@@ -121,7 +122,7 @@ fn terminalDecisionMode(a: A, source: anytype, context: Context, table: []const 
     const receipt_bytes = try source.systemCatalog(a, private, .{ .sql_prepared_read = .{ .receipt = owner.operation_id } });
     defer a.free(receipt_bytes);
     if (receipt_bytes.len > registry.max_bytes + 4096) return error.InvalidSqlBackendResponse;
-    var final = try std.json.parseFromSlice(registry.Snapshot, a, receipt_bytes, .{ .allocate = .alloc_always });
+    var final = try record_reader.parseFromSlice(registry.Snapshot, a, receipt_bytes, .{ .allocate = .alloc_always });
     defer final.deinit();
     if (final.value.records.len != 0 or final.value.receipts.len > 1 or !std.mem.eql(u8, &std.fmt.bytesToHex(final.value.incarnation, .lower), &owner.metadata_incarnation)) return error.ExternalTransactionDecisionChanged;
     for (final.value.receipts) |receipt| {

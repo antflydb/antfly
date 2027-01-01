@@ -105,6 +105,14 @@ Optional GCS variables:
 - `GCS_JSON_API_ENDPOINT`
 - `GCS_JSON_API_UPLOAD_ENDPOINT`
 
+A successful conditional read must match the requested ETag. When the
+media response and the JSON metadata expose different ETags, the client
+checks metadata for the exact generation it read. A matching media tag
+keeps the direct range path at one request. The integration test also
+requires atomic conditional writes and deletes. Some emulators ignore
+delete preconditions. Use the [local archive drill](../../ENCRYPTION.md#post-quantum-migration)
+to test restore and TLS independently of the deletion contract.
+
 The service-account path is implemented in
 `lib/objectstore/src/google_auth.zig`. It is intentionally narrow and specific
 to GCS objectstore auth, not a generic repo-wide OAuth library.

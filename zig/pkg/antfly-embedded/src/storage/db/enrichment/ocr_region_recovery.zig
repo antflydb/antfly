@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Conservative layout recovery for sparse PDF pages. Every visible pixel
-//! belongs to one crop and cropped regions retain top-to-bottom order.
+//! Conservative layout recovery for sparse PDF pages. Transcription
+//! bands partition a page. Review-only observations may overlap.
 const std = @import("std");
 
 pub const max_regions = 8;
@@ -62,6 +62,31 @@ pub const Plan = struct {
         return true;
     }
 };
+
+// A sparse fallback cannot validate concatenated text. Keep the two
+// observations separate. The overlap lets a reviewer compare boundary
+// lines, even when the page has no detectable whitespace gutter.
+pub fn reviewHalves(w: u32, h: u32, limit: u8) ?Plan {
+    if (limit < 2 or @min(w, h) < 384 or @max(w, h) > 8192) return null;
+    var result = Plan{ .count = 2 };
+    const extent = @max(w, h);
+    const margin = @min(96, extent / 16);
+    const low = extent / 2 - margin;
+    const high = extent / 2 + margin;
+    result.boxes[0] = .{ .left = 0, .top = 0, .right = if (w > h) high else w, .bottom = if (w > h) h else high };
+    result.boxes[1] = .{ .left = if (w > h) low else 0, .top = if (w > h) 0 else low, .right = w, .bottom = h };
+    return result;
+}
+
+test "content aware OCR bounds overlapping review observations" {
+    const check = std.testing.expect;
+    try check(reviewHalves(1024, 2000, 1) == null);
+    try check(reviewHalves(200, 800, 2) == null);
+    const portrait = reviewHalves(1024, 2001, 4).?;
+    try check(portrait.count == 2 and portrait.boxes[0].bottom == 1096 and portrait.boxes[1].top == 904 and portrait.boxes[1].bottom == 2001);
+    const landscape = reviewHalves(2001, 1024, 2).?;
+    try check(landscape.boxes[0].right == 1096 and landscape.boxes[1].left == 904 and landscape.boxes[1].bottom == 1024);
+}
 
 /// Keep the outline of each band without retaining any page-sized scratch.
 fn addRow(bands: *Plan, left: u32, right: u32, y: u32, gap: u32, limit: u8) bool {
@@ -500,7 +525,7 @@ pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anyty
 }
 
 pub fn detailForReview(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype, comptime both_axes: bool) !?Photo {
-    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len / stride < h) return null;
+    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len < @as(usize, h - 1) *| stride +| @as(usize, w) * 4) return null;
     var mid: usize = 0;
     var samples: usize = 0;
     var tones: u16 = 0;
@@ -614,7 +639,7 @@ test "PDF evidence photo detail requires texture and clustered strokes" {
 }
 
 pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
-    if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len / stride < h) return null;
+    if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len < @as(usize, h - 1) *| stride +| @as(usize, w) * 4) return null;
     const tile = 48;
     var bounds = Box{ .left = w, .top = h, .right = 0, .bottom = 0 };
     var count: u32 = 0;
@@ -687,6 +712,11 @@ test "OCR quality photo detector excludes footer and honors padded strides and o
     };
     const selected = (try photo(pixels, 400, 400, 404 * 4, owner)).?;
     try std.testing.expect(selected.sideways);
+    // A view of the right half of a raster ends at the last pixel.
+    // The stride includes the next row's prefix, except in the last row.
+    const view = pixels[0 .. pixels.len - 16];
+    try std.testing.expectEqual(selected, (try photo(view, 400, 400, 404 * 4, owner)).?);
+    try std.testing.expect(try photo(view[0 .. view.len - 1], 400, 400, 404 * 4, owner) == null);
     try std.testing.expect(selected.box.bottom < 380);
     const rotated = try quarterTurn(a, pixels, 400, 400, 404 * 4, true, owner);
     defer a.free(rotated);
@@ -948,4 +978,111 @@ test "content aware OCR finds sideways strokes without requiring a decoded barco
     };
     const result = (try detailForReview(pixels, 512, 512, 2048, Owner{}, true)).?;
     try std.testing.expect(result.sideways and result.box.left <= 144 and result.box.right >= 288);
+}
+
+// Find a single small light panel with print on a darker surface. This
+// is a review hint, never a text-presence test. Work on a tile mask so
+// that strokes do not split the panel and no full-size mask is needed.
+pub fn printLabel(a: std.mem.Allocator, pixels: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
+    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or
+        pixels.len < @as(usize, h - 1) *| stride +| @as(usize, w) * 4) return null;
+    const tile: u32 = 16;
+    const cols = w / tile;
+    const rows = h / tile;
+    const mask = try a.alloc(bool, cols * rows);
+    defer a.free(mask);
+    for (0..rows) |y| {
+        try owner.check();
+        for (0..cols) |x| {
+            var light: u8 = 0;
+            for (0..4) |dy| for (0..4) |dx| {
+                const k = (y * tile + 2 + dy * 4) * stride + (x * tile + 2 + dx * 4) * 4;
+                if (pixels[k + 3] == 255 and pixels[k + 1] >= 175) light += 1;
+            };
+            mask[y * cols + x] = light >= 8;
+        }
+    }
+    // Flood each tile at most once. Ignore connected margins and the
+    // footer. A second plausible label makes the location ambiguous.
+    const queue = try a.alloc(u32, mask.len);
+    defer a.free(queue);
+    var result: ?Photo = null;
+    for (mask, 0..) |lit, i| {
+        if (i % cols == 0) try owner.check();
+        if (!lit) continue;
+        queue[0] = @intCast(i);
+        mask[i] = false;
+        var head: usize = 0;
+        var tail: u32 = 1;
+        var box = Box{ .left = w, .right = 0, .top = h, .bottom = 0 };
+        while (head < tail) : (head += 1) {
+            if (head % 1024 == 0) try owner.check();
+            const pos = queue[head];
+            const x = pos % cols;
+            const y = pos / cols;
+            box.left = @min(box.left, x * tile);
+            box.top = @min(box.top, y * tile);
+            box.right = @max(box.right, (x + 1) * tile);
+            box.bottom = @max(box.bottom, (y + 1) * tile);
+            for ([4]u32{ if (x > 0) pos - 1 else pos, if (x + 1 < cols) pos + 1 else pos, if (y > 0) pos - cols else pos, pos + cols }) |next| {
+                if (next >= mask.len or !mask[next]) continue;
+                mask[next] = false;
+                queue[tail] = next;
+                tail += 1;
+            }
+        }
+        const width = box.right - box.left;
+        const height = box.bottom - box.top;
+        const short = @min(width, height);
+        const long = @max(width, height);
+        if (box.left < tile or box.top < tile or box.right + tile > w or box.bottom > h * 9 / 10 or short < 64 or long < 128 or
+            long > short * 5 or width > w / 3 or height > h / 3 or tail * tile * tile * 5 < width * height * 4) continue;
+        // Count thin, dark strokes across several scan lines. Demand
+        // directional support before turning an observation sideways.
+        var horizontal: u32 = 0;
+        var vertical: u32 = 0;
+        for (box.top + 2..box.bottom - 2) |y| {
+            if (y % 32 == 0) try owner.check();
+            for (box.left + 2..box.right - 2) |x| {
+                const k = y * stride + x * 4;
+                if (pixels[k + 3] != 255 or pixels[k + 1] >= 161) continue;
+                const bright = pixels[k + 1] + 25;
+                if (pixels[k + 1 - 8] > bright and pixels[k + 1 + 8] > bright) horizontal += 1;
+                if (pixels[k + 1 - 2 * stride] > bright and pixels[k + 1 + 2 * stride] > bright) vertical += 1;
+            }
+        }
+        if (@max(horizontal, vertical) < long or @max(horizontal, vertical) > width * height / 10) continue;
+        if (result != null) return null;
+        padBox(&box, w, h, @max(tile * 2, short / 5));
+        result = .{ .box = box, .sideways = height > width and vertical > horizontal * 2 };
+    }
+    return result;
+}
+
+test "content aware OCR isolates a printed label without guessing across multiple panels" {
+    const Owner = struct {
+        cancel: bool = false,
+        pub fn check(o: @This()) !void {
+            if (o.cancel) return error.Cancelled;
+        }
+    };
+    const a = std.testing.allocator;
+    const pitch = 656 * 4;
+    const data = try a.alloc(u8, 640 * pitch);
+    defer a.free(data);
+    @memset(data, 50);
+    const owner = Owner{};
+    try std.testing.expectError(error.Cancelled, printLabel(a, data, 640, 640, pitch, Owner{ .cancel = true }));
+    try std.testing.expect(try printLabel(a, data[0..100], 640, 640, pitch, owner) == null);
+    for ([_]usize{ 96, 352 }, 0..) |left, n| {
+        for (176..368) |y| @memset(data[y * pitch + left * 4 ..][0 .. 96 * 4], 255);
+        if (n == 0) try std.testing.expect(try printLabel(a, data, 640, 640, pitch, owner) == null);
+        for (0..12) |j| for (left + 12..left + 82) |x| {
+            data[(187 + j * 13) * pitch + x * 4 + 1] = 30;
+        };
+        const result = try printLabel(a, data, 640, 640, pitch, owner);
+        if (n == 0) {
+            try std.testing.expect(result.?.sideways and result.?.box.top < 176 and result.?.box.bottom > 368);
+        } else try std.testing.expect(result == null);
+    }
 }

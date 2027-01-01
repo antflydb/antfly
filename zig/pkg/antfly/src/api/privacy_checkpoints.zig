@@ -17,6 +17,7 @@
 //! generations are attached atomically by the catalog owner and reclaimed in
 //! bounded transactions after their last catalog reference disappears.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const catalog = @import("antfly_local_sources").privacy_catalog;
 const keys = catalog.checkpoints;
 const jobs = @import("../metadata/job_state.zig");
@@ -203,7 +204,7 @@ pub const Context = struct {
         var buffer: [128]u8 = undefined;
         const raw = (try persistence.get(backing, try ref.storageKey(&buffer, self.table, null))) orelse return error.InvalidDocumentCheckpoint;
         defer backing.free(raw);
-        var parsed = try std.json.parseFromSlice(keys.Header, backing, raw, .{});
+        var parsed = try record_reader.parseFromSlice(keys.Header, backing, raw, .{});
         defer parsed.deinit();
         const header = parsed.value;
         if (header.state != .ready or header.length == 0 or header.length > keys.max_bytes) return error.InvalidDocumentCheckpoint;
@@ -272,7 +273,7 @@ pub fn collect(server: anytype, a: A) !void {
     state.next_ns = now +| std.time.ns_per_s;
     const raw = try persistence.scan(a, if (state.len == 0) "privacy/m/" else state.after[0..state.len]);
     defer a.free(raw);
-    var page = try std.json.parseFromSlice(jobs.Page, a, raw, .{});
+    var page = try record_reader.parseFromSlice(jobs.Page, a, raw, .{});
     defer page.deinit();
     var chunks: usize = keys.gc_chunks;
     var operations: usize = 32;
@@ -282,7 +283,7 @@ pub fn collect(server: anytype, a: A) !void {
             state.next_ns = now +| 100 * std.time.ns_per_ms;
             return;
         }
-        var parsed = try std.json.parseFromSlice(keys.Header, a, row.value, .{});
+        var parsed = try record_reader.parseFromSlice(keys.Header, a, row.value, .{});
         defer parsed.deinit();
         var header = parsed.value;
         var expected = jobs.digest(row.value);

@@ -410,12 +410,14 @@ All graph expansion work is budgeted across the whole request, including every n
 
 `order_by` produces exact sorted pages over `_id` or mapped scalar fields whose capability is `queryable` or `accelerated`. Antfly appends `_id` ascending as a deterministic tie-breaker when it is omitted.
 
-On [Lite](/docs/guides/lite), an ordered query returns one exact page from live
-state, marked `live_read: true`. Lite can't retain a snapshot, so that page has
-no `remote_snapshot` and can't be continued with a cursor.
+An ordered query can return one exact page marked `live_read: true`. This is
+the default on [Lite](/docs/guides/lite) and can also occur on distributed
+tables, for example when scanning documents in ascending `_id` order.
+A live page has no `remote_snapshot` and can't be continued with a cursor.
 
-First issue an ordered query without a cursor. The response returns a retained
-`remote_snapshot` token and each hit's `_sort` tuple:
+For pagination, send the HTTP header `Prefer: retained-snapshot` with the
+first ordered query and omit the cursor. Check that the response includes
+a `remote_snapshot` token and a `_sort` tuple for each hit.
 
 ```json
 {

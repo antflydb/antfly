@@ -63,6 +63,9 @@ func BuildTextProcessing(preset TextProcessingPreset) (ProcessingDeclaration, Se
 			return ProcessingDeclaration{}, SearchStream{}, ArtifactBinding{}, fmt.Errorf("transcription requires a native STT configuration object")
 		}
 		producer = NativeTranscriptProducer(config)
+		if preset.ResourceField != "" {
+			producer["config"].(map[string]any)["source"] = resourceMetadata(preset.ResourceField)
+		}
 	}
 	if preset.ResourceField != "" && producer == nil {
 		return ProcessingDeclaration{}, SearchStream{}, ArtifactBinding{}, fmt.Errorf("resource processing requires an explicit native producer")
@@ -200,6 +203,13 @@ func WithExternalVector(parent map[string]any, index string, space VectorSpace, 
 	}
 	embeddings[index] = vector
 	return out, nil
+}
+
+// A consumer added during or after publication must be able to prove that
+// its parent units belong to the same immutable resource. A URL alone cannot
+// establish this. Include the selectors before deriving the recipe identity.
+func resourceMetadata(field string) map[string]any {
+	return map[string]any{"version_field": field + ".version", "content_type_field": field + ".mime_type"}
 }
 
 // NativeTranscriptProducer uses the native extraction-unit protocol for speech:

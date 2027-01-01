@@ -1128,11 +1128,7 @@ pub fn resolveJsonNullFields(a: Allocator, before: []const []const u8, json_colu
         field.* = try a.dupe(u8, iterator.next().?.*);
         initialized += 1;
     }
-    std.mem.sort([]const u8, result, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
+    @import("../sort_strings.zig").sort(result);
     return result;
 }
 

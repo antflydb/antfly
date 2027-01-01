@@ -17,6 +17,7 @@
 //! A registered replica owns its slot until the host and transport stop.
 //! No Raft configuration or placement is inferred from the proposed roster.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const raft = @import("raft_engine").core;
 const Wal = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
 const activation = @import("../raft/transport/managed_checkpoint_activation.zig");
@@ -104,7 +105,7 @@ pub const Admission = struct {
             return error.PlacementIdentityMismatch;
         @memcpy(self.routes[0..p.count], previous);
         self.routes[p.count] = incoming.node_id;
-        std.mem.sort(u64, self.routes[0 .. p.count + 1], {}, std.sort.asc(u64));
+        stable_sort.sort(u64, self.routes[0 .. p.count + 1], {}, std.sort.asc(u64));
         return self;
     }
 

@@ -120,14 +120,38 @@ pub const TableWorkflow = struct {
         service: anytype,
         intent: table_manager.SplitIntent,
     ) !control_loop.ReconcileSummary {
+        return self.requestSplitWithBasis(service, intent, null);
+    }
+
+    pub const SplitBasis = struct {
+        table: table_manager.TableRecord,
+        source: table_manager.RangeRecord,
+    };
+
+    pub fn requestSplitWithBasis(
+        self: *TableWorkflow,
+        service: anytype,
+        intent: table_manager.SplitIntent,
+        basis: ?SplitBasis,
+    ) !control_loop.ReconcileSummary {
         try prepareTopologyIntent(service);
-        const catalog_locked = lockCatalogMutation(service);
+        var catalog_locked = lockCatalogMutation(service);
         defer unlockCatalogMutation(service, catalog_locked);
         self.bootstrapDesiredFromCommitted(service) catch |err| return beforeTopologyIntent(err);
         var current = self.loop.stateRef().captureCurrent(service) catch |err| return beforeTopologyIntent(err);
         defer current.deinit(self.loop.alloc);
         try validateSplitIntentDocIdentity(current.current, intent);
-        try self.loop.stateRef().tableManager().requestSplit(intent);
+        const manager = self.loop.stateRef().tableManager();
+        if (basis) |expected| {
+            // Recapture placement evidence only. Never advance a caller to a
+            // new source attempt or a different incarnation of the table.
+            const table = manager.tables.get(intent.table_id) orelse return error.TableNotFound;
+            const source = manager.ranges.get(intent.source_group_id) orelse return error.RangeNotFound;
+            if (!table_manager.tableDefinitionsEqual(expected.table, table) or
+                !table_manager.rangeRecordsEqual(expected.source, source)) return error.ConflictingSplitTransition;
+        }
+        try manager.requestSplit(intent);
+        if (basis != null) return self.loop.reconcilePreparedCatalogLockedWithContextAndGate(service, .{}, &catalog_locked);
         return try self.loop.reconcilePreparedCatalogLocked(service);
     }
 
@@ -136,13 +160,27 @@ pub const TableWorkflow = struct {
         service: anytype,
         intent: table_manager.MergeIntent,
     ) !control_loop.ReconcileSummary {
+        return self.requestMergeWithBasis(service, intent, null);
+    }
+
+    pub fn requestMergeWithBasis(
+        self: *TableWorkflow,
+        service: anytype,
+        intent: table_manager.MergeIntent,
+        basis: ?table_manager.TableRecord,
+    ) !control_loop.ReconcileSummary {
         try prepareTopologyIntent(service);
-        const catalog_locked = lockCatalogMutation(service);
+        var catalog_locked = lockCatalogMutation(service);
         defer unlockCatalogMutation(service, catalog_locked);
         self.bootstrapDesiredFromCommitted(service) catch |err| return beforeTopologyIntent(err);
         var current = self.loop.stateRef().captureCurrent(service) catch |err| return beforeTopologyIntent(err);
         defer current.deinit(self.loop.alloc);
-        const requires_reassignment = try self.loop.stateRef().tableManager().mergeRequiresDocIdentityReassignment(
+        const manager = self.loop.stateRef().tableManager();
+        if (basis) |expected| {
+            const table = manager.tables.get(intent.table_id) orelse return error.TableNotFound;
+            if (!table_manager.tableDefinitionsEqual(expected, table)) return error.ConflictingMergeTransition;
+        }
+        const requires_reassignment = try manager.mergeRequiresDocIdentityReassignment(
             intent.donor_group_id,
             intent.receiver_group_id,
         );
@@ -151,7 +189,8 @@ pub const TableWorkflow = struct {
             intent,
             requires_reassignment,
         );
-        try self.loop.stateRef().tableManager().requestMerge(normalized_intent);
+        try manager.requestMerge(normalized_intent);
+        if (basis != null) return self.loop.reconcilePreparedCatalogLockedWithContextAndGate(service, .{}, &catalog_locked);
         return try self.loop.reconcilePreparedCatalogLocked(service);
     }
 
@@ -428,24 +467,58 @@ pub fn unlockCatalogMutation(service: anytype, locked: bool) void {
         service.unlockCatalogMutation();
 }
 
+/// HTTP admission and the locked catalog workflow must use the same identity
+/// rules. Routing can be published before a store's first status report.
+pub const DocIdentityView = struct {
+    table_id: u64,
+    ranges: []const table_manager.RangeRecord,
+    statuses: []const metadata_reconciler.MergedGroupStatus,
+
+    pub fn init(table_id: u64, snapshot: anytype) DocIdentityView {
+        return .{ .table_id = table_id, .ranges = snapshot.ranges, .statuses = snapshot.merged_group_statuses };
+    }
+
+    fn checked(self: DocIdentityView, group_id: u64) !?table_manager.RuntimeDocIdentityStatusReport {
+        for (self.statuses) |status| {
+            if (status.group_id != group_id) continue;
+            if (status.doc_identity_reassignment_active or status.doc_identity_namespace_conflict or
+                status.doc_identity.rebuild_required or status.doc_identity.ordinal_capacity_exhausted)
+                return error.DocIdentityNamespaceMismatch;
+            return status.doc_identity;
+        }
+        // Only a current range of this table can be awaiting its first
+        // report. An unrelated or retired group remains a hard conflict.
+        for (self.ranges) |range| {
+            if (range.table_id == self.table_id and range.group_id == group_id) return null;
+        }
+        return error.DocIdentityNamespaceMismatch;
+    }
+
+    pub fn validateSplit(self: DocIdentityView, source: u64) !void {
+        _ = try self.checked(source) orelse return error.MetadataSnapshotUnavailable;
+    }
+
+    pub fn validateMerge(self: DocIdentityView, donor: u64, receiver: u64, allow_reassignment: bool) !void {
+        // A known conflict on either side takes precedence over waiting
+        // for the other side, even when reassignment was requested.
+        const left = try self.checked(donor);
+        const right = try self.checked(receiver);
+        if (left == null or right == null) return error.MetadataSnapshotUnavailable;
+        if (allow_reassignment or !runtimeDocIdentityHasOrdinalRows(left.?) or !runtimeDocIdentityHasOrdinalRows(right.?)) return;
+        if (!runtimeDocIdentitySameNamespace(left.?, right.?)) return error.DocIdentityNamespaceMismatch;
+    }
+};
+
 fn validateSplitIntentDocIdentity(current: metadata_reconciler.CurrentMetadataState, intent: table_manager.SplitIntent) !void {
-    const source = findMergedGroupStatus(current.merged_group_statuses, intent.source_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity_namespace_conflict) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity.rebuild_required) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity.ordinal_capacity_exhausted) return error.DocIdentityNamespaceMismatch;
+    DocIdentityView.init(intent.table_id, &current).validateSplit(intent.source_group_id) catch |err| return beforeTopologyIntent(err);
 }
 
 fn validateMergeIntentDocIdentity(current: metadata_reconciler.CurrentMetadataState, intent: table_manager.MergeIntent) !void {
-    const donor = findMergedGroupStatus(current.merged_group_statuses, intent.donor_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    const receiver = findMergedGroupStatus(current.merged_group_statuses, intent.receiver_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity_reassignment_active or receiver.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity_namespace_conflict or receiver.doc_identity_namespace_conflict) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity.rebuild_required or receiver.doc_identity.rebuild_required) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity.ordinal_capacity_exhausted or receiver.doc_identity.ordinal_capacity_exhausted) return error.DocIdentityNamespaceMismatch;
-    if (!runtimeDocIdentityHasOrdinalRows(donor.doc_identity) or !runtimeDocIdentityHasOrdinalRows(receiver.doc_identity)) return;
-    if (intent.allow_doc_identity_reassignment) return;
-    if (!runtimeDocIdentitySameNamespace(donor.doc_identity, receiver.doc_identity)) return error.DocIdentityNamespaceMismatch;
+    DocIdentityView.init(intent.table_id, &current).validateMerge(
+        intent.donor_group_id,
+        intent.receiver_group_id,
+        intent.allow_doc_identity_reassignment,
+    ) catch |err| return beforeTopologyIntent(err);
 }
 
 pub fn normalizeMergeIntentDocIdentity(
@@ -462,16 +535,6 @@ pub fn normalizeMergeIntentDocIdentity(
     var normalized = intent;
     normalized.allow_doc_identity_reassignment = true;
     return normalized;
-}
-
-fn findMergedGroupStatus(
-    statuses: []const metadata_reconciler.MergedGroupStatus,
-    group_id: u64,
-) ?metadata_reconciler.MergedGroupStatus {
-    for (statuses) |status| {
-        if (status.group_id == group_id) return status;
-    }
-    return null;
 }
 
 fn runtimeDocIdentityHasOrdinalRows(stats: table_manager.RuntimeDocIdentityStatusReport) bool {
@@ -515,6 +578,36 @@ test "table workflow doc identity guards reject active transition intents" {
     };
     var statuses = [_]metadata_reconciler.MergedGroupStatus{ left, right };
     var current = metadata_reconciler.CurrentMetadataState{ .merged_group_statuses = &statuses };
+
+    var pending: metadata_reconciler.CurrentMetadataState = .{
+        .ranges = &.{.{ .table_id = 9, .group_id = 93, .range_id = 9003, .start_key = "a", .end_key = "z" }},
+        .merged_group_statuses = &.{right},
+    };
+    const split = table_manager.SplitIntent{
+        .table_id = 9,
+        .source_group_id = 93,
+        .destination_group_id = 94,
+        .transition_id = 1,
+        .split_key = "doc:m",
+    };
+    try std.testing.expectError(error.MetadataMutationNotApplied, validateSplitIntentDocIdentity(pending, split));
+    try std.testing.expectError(error.MetadataMutationNotApplied, validateMergeIntentDocIdentity(pending, .{
+        .transition_id = 2,
+        .table_id = 9,
+        .donor_group_id = 92,
+        .receiver_group_id = 93,
+        .allow_doc_identity_reassignment = true,
+    }));
+    pending.merged_group_statuses = &.{left};
+    try std.testing.expectError(error.DocIdentityNamespaceMismatch, validateMergeIntentDocIdentity(pending, .{
+        .transition_id = 2,
+        .table_id = 9,
+        .donor_group_id = 93,
+        .receiver_group_id = 91,
+        .allow_doc_identity_reassignment = true,
+    }));
+    pending.ranges = &.{.{ .table_id = 8, .group_id = 93, .range_id = 8003, .start_key = "a", .end_key = "z" }};
+    try std.testing.expectError(error.DocIdentityNamespaceMismatch, validateSplitIntentDocIdentity(pending, split));
 
     try std.testing.expectError(error.DocIdentityNamespaceMismatch, validateSplitIntentDocIdentity(current, .{
         .transition_id = 0,

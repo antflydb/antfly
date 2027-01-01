@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly_client = @import("antfly-client");
 const httpx = antfly_client.httpx;
 const cli = @import("mod.zig");
@@ -83,6 +84,8 @@ const QueryOptions = struct {
     reranker_json: ?[]const u8 = null,
     pruner_json: ?[]const u8 = null,
     wait_ready_ms: ?u64 = null,
+    explain: bool = false,
+    analyze: bool = false,
     // Stage-shaped flags; the older ones above stay accepted through v0.4.
     text: ?[]const u8 = null,
     text_json: ?[]const u8 = null,
@@ -119,6 +122,7 @@ const QueryParseIssue = union(enum) {
     missing_table: void,
     mixed_shapes: void,
     semantic_without_indexes: void,
+    incomplete_explain: void,
 };
 
 const QueryParseResult = union(enum) { value: QueryOptions, issue: QueryParseIssue };
@@ -142,11 +146,17 @@ fn parseQueryOptions(iterator: std.process.Args.Iterator) QueryParseResult {
         } else if (std.mem.eql(u8, arg, "--fields")) {
             if (options.fields_str != null) return .{ .issue = .{ .duplicate = arg } };
             options.fields_str = args.next() orelse return .{ .issue = .{ .missing_value = arg } };
+        } else if (std.mem.eql(u8, arg, "--explain")) {
+            if (options.explain) return .{ .issue = .{ .duplicate = arg } };
+            options.explain = true;
+        } else if (std.mem.eql(u8, arg, "--analyze")) {
+            if (options.analyze) return .{ .issue = .{ .duplicate = arg } };
+            options.analyze = true;
         } else if (std.mem.eql(u8, arg, "--limit")) {
             if (options.limit != null) return .{ .issue = .{ .duplicate = arg } };
             const raw = args.next() orelse return .{ .issue = .{ .missing_value = arg } };
             const value = std.fmt.parseInt(i64, raw, 10) catch return .{ .issue = .{ .invalid_integer = .{ .flag = arg, .value = raw } } };
-            if (value <= 0) return .{ .issue = .{ .non_positive = .{ .flag = arg, .value = raw } } };
+            if (value < 0) return .{ .issue = .{ .non_positive = .{ .flag = arg, .value = raw } } };
             if (value > std.math.maxInt(u32)) return .{ .issue = .{ .too_large = .{ .flag = arg, .value = raw } } };
             options.limit = value;
         } else if (std.mem.eql(u8, arg, "--wait-ready-ms")) {
@@ -201,6 +211,11 @@ fn parseQueryOptions(iterator: std.process.Args.Iterator) QueryParseResult {
     if ((options.semantic_search != null or options.semantic != null or options.wait_ready_ms != null) and options.table_name == null) {
         return .{ .issue = .{ .missing_table = {} } };
     }
+    // Aggregation-only statements intentionally suppress all hits.
+    if (options.limit == 0 and options.aggregations_json == null)
+        return .{ .issue = .{ .non_positive = .{ .flag = "--limit", .value = "0" } } };
+    // A plan-only request must never silently execute a query.
+    if (options.explain != options.analyze) return .{ .issue = .{ .incomplete_explain = {} } };
     return .{ .value = options };
 }
 
@@ -236,6 +251,7 @@ fn fatalQueryParseIssue(issue: QueryParseIssue) noreturn {
         .semantic_offset => cli.argumentError("--offset is not supported with --semantic", .{}),
         .missing_table => cli.argumentError("--table is required", .{}),
         .mixed_shapes => cli.argumentError("--text, --semantic, --query, --fusion, --rerank, --graph, --computed and --post-filter replace --full-text-search, --semantic-search, --filter-query, --exclusion-query and --reranker; use one set", .{}),
+        .incomplete_explain => cli.argumentError("Use --explain --analyze together to execute the query and include its profile", .{}),
         .semantic_without_indexes => cli.argumentError("--semantic requires --indexes", .{}),
     }
 }
@@ -319,7 +335,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
         .aggregations = if (aggregations_value) |*parsed| parsed.value else null,
         .reranker = if (reranker_value) |*parsed| parsed.value else null,
         .pruner = if (pruner_value) |*parsed| parsed.value else null,
-        .profile = if (cli.isAgent() and cli.output.progress_enabled) true else null,
+        .profile = if (options.analyze or (cli.isAgent() and cli.output.progress_enabled)) true else null,
     };
 
     if (table_name) |tbl| {
@@ -365,6 +381,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
 }
 
 test "query parser fails closed for missing malformed duplicate and incompatible options" {
+    var aggregation_args = [_][*:0]const u8{ "--limit", "0", "--aggregations", "{}" };
+    try std.testing.expect(parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = aggregation_args[0..] })).value.limit == 0);
+    try std.testing.expect(parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = aggregation_args[0..2] })).issue == .non_positive);
+
+    var profile_args = [_][*:0]const u8{ "--table", "docs", "--explain", "--analyze" };
+    const plan = parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = profile_args[0..] }));
+    try std.testing.expect(plan.value.analyze and plan.value.explain);
+    const incomplete = parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = profile_args[0..3] }));
+    try std.testing.expect(incomplete.issue == .incomplete_explain);
+
     var valid_argv = [_][*:0]const u8{ "--table", "docs", "--semantic-search", "alpha", "--limit", "5", "--indexes", "dense" };
     const valid = parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = valid_argv[0..] }));
     try std.testing.expectEqualStrings("alpha", valid.value.semantic_search.?);
@@ -584,6 +610,7 @@ const LookupOptions = struct {
     key: ?[]const u8 = null,
     read_consistency: ?[]const u8 = null,
     fields: ?[]const u8 = null,
+    filter_query: ?[]const u8 = null,
     decrypt: bool = false,
 };
 
@@ -624,6 +651,9 @@ fn parseLookupOptions(iterator: std.process.Args.Iterator) LookupParseResult {
                     return .{ .issue = .invalid_fields };
             }
             options.fields = fields;
+        } else if (std.mem.eql(u8, arg, "--filter-query")) {
+            if (options.filter_query != null) return .{ .issue = .{ .duplicate = arg } };
+            options.filter_query = args.next() orelse return .{ .issue = .{ .missing_value = arg } };
         } else if (std.mem.eql(u8, arg, "--decrypt")) {
             if (options.decrypt) return .{ .issue = .{ .duplicate = arg } };
             options.decrypt = true;
@@ -653,7 +683,19 @@ pub fn lookup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.A
     const tbl = options.table_name orelse cli.argumentError("--table is required", .{});
     const k = options.key orelse cli.argumentError("--key is required", .{});
 
-    var resp = try client.lookupKey(tbl, k, .{ .fields = options.fields, .consistency = options.read_consistency, .decrypt = if (options.decrypt) "true" else null });
+    if (options.filter_query) |raw| {
+        const contract = @import("antfly_public_limits").managed_document;
+        contract.validateFilter(allocator, raw) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => cli.argumentError("--filter-query requires a managed document term or a conjunction of public terms", .{}),
+        };
+    }
+    var resp = try client.lookupKey(tbl, k, .{
+        .fields = options.fields,
+        .filter_query = options.filter_query,
+        .consistency = options.read_consistency,
+        .decrypt = if (options.decrypt) "true" else null,
+    });
     defer resp.deinit();
     cli.expectHttpSuccess(resp);
     cli.output.context = .{ .scope = .lookup, .execution = .complete };
@@ -685,6 +727,14 @@ test "lookup parser accepts read consistency and decryption and rejects invalid 
     var valid_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--read-consistency", "stale", "--decrypt", "--fields", "patient.*,-patient.notes" };
     const valid = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = valid_argv[0..] }));
     try std.testing.expectEqualStrings("doc:a", valid.value.key.?);
+    try std.testing.expect(valid.value.filter_query == null);
+    const term = "{\"term\":{\"visits\":7}}";
+    var filtered = [_][*:0]const u8{ "--filter-query", term, "--decrypt" };
+    const parsed = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = filtered[0..] }));
+    try std.testing.expectEqualStrings(term, parsed.value.filter_query.?);
+    try std.testing.expect(parsed.value.decrypt);
+    var conflicting = [_][*:0]const u8{ "--filter-query", term, "--filter-query", term };
+    try std.testing.expectEqualStrings("--filter-query", parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = conflicting[0..] })).issue.duplicate);
     try std.testing.expectEqualStrings("stale", valid.value.read_consistency.?);
     try std.testing.expect(valid.value.decrypt);
     try std.testing.expectEqualStrings("patient.*,-patient.notes", valid.value.fields.?);
@@ -771,7 +821,7 @@ const StageFields = struct {
 };
 
 fn parseJsonLeaky(comptime T: type, a: std.mem.Allocator, flag: []const u8, raw: []const u8) T {
-    return std.json.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
+    return record_reader.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
         cli.argumentError("invalid JSON for {s}: {}", .{ flag, err });
     };
 }
@@ -791,7 +841,7 @@ fn buildFullTextSearchValue(allocator: std.mem.Allocator, query: []const u8) std
 }
 
 fn parseJsonArg(comptime T: type, allocator: std.mem.Allocator, flag: []const u8, raw: []const u8) std.json.Parsed(T) {
-    return std.json.parseFromSlice(T, allocator, raw, .{
+    return record_reader.parseFromSlice(T, allocator, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch |err| {

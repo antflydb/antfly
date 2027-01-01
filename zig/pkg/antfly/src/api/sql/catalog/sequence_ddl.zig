@@ -16,6 +16,7 @@
 //! SQL admission to the existing catalog transaction/outcome lane. No table
 //! records are manufactured and an uncertain mutation is never re-proposed.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sources = @import("antfly_local_sources");
 const ast = sources.sql_ast;
 const catalog = sources.sql_catalog;
@@ -35,7 +36,7 @@ fn snapshot(server: *http.ApiHttpServer, a: A, context: Context, request: seq.Sn
         error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
         else => return err,
     };
-    const result = std.json.parseFromSliceLeaky(seq.Snapshot, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const result = record_reader.parseFromSliceLeaky(seq.Snapshot, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSqlBackendResponse,
     };
@@ -238,10 +239,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     try context.ensureActive();
     if (ddl.action == .drop and ddl.cascade and entry.value == .sequence)
         if (try beginRetirementIfNeeded(server, identity, context, allocators, request, cut.revision, receipt)) |outcome| return outcome;
-    const bytes = server.source.systemCatalog(a, private, .{ .sql_sequence_mutate = request }) catch |err| switch (err) {
-        error.MetadataMutationNotApplied => return err,
-        else => null,
-    };
+    const bytes = try recovery.journaledReply(server.source.systemCatalog(a, private, .{ .sql_sequence_mutate = request }));
     // A successful transport may still carry an exact known rejection. For
     // an ambiguous outcome, observe the same nonce once within the request
     // budget. The receipt identifies that operation even after a lost reply.

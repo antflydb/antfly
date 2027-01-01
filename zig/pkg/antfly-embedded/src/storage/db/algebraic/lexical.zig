@@ -270,11 +270,7 @@ pub fn buildFstAlloc(alloc: std.mem.Allocator, labels: []const []const u8) ![]u8
     if (labels.len == 0) return try alloc.alloc(u8, 0);
     const sorted = try alloc.dupe([]const u8, labels);
     defer alloc.free(sorted);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.lessThan);
+    @import("../../sort_strings.zig").sort(sorted);
 
     var builder = try fst.Builder.init(alloc, .{
         .registry_table_size = std.math.clamp(labels.len, 64, 65_536),

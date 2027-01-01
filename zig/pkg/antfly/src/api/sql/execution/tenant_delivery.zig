@@ -16,6 +16,7 @@
 //! Tenant-only snapshot and logical log delivery. Cursors locate pages.
 //! The enclosing dispatcher verifies the live grant on every request.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const http = @import("../../http_server.zig");
 const docs = @import("tenant_documents.zig");
 const Adapter = @import("execution.zig").Adapter;
@@ -93,7 +94,7 @@ pub fn read(x: docs.Access, cuts: *Policies, op: docs.Operation, body: S) !docs.
         const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
         return snapshot(x, s, stamp, body, cut.whole_tenant and x.filter == null);
     }
-    const input = std.json.parseFromSliceLeaky(struct { after: ?u64 = null, scope: ?S = null }, x.a, body, .{}) catch return error.InvalidQueryRequest;
+    const input = record_reader.parseFromSliceLeaky(struct { after: ?u64 = null, scope: ?S = null }, x.a, body, .{}) catch return error.InvalidQueryRequest;
     const first = s.state.raw_from orelse return error.Forbidden;
     if ((input.after == null) != (input.scope == null)) return error.InvalidQueryRequest;
     if (input.scope) |value| if (!eq(value, stamp)) return error.CursorExpired;
@@ -103,7 +104,7 @@ pub fn read(x: docs.Access, cuts: *Policies, op: docs.Operation, body: S) !docs.
     if (pos < s.state.sequence) {
         pos += 1;
         const row = (try docs.Stream.read(x, s.name, try logKey(x, s, pos))) orelse return error.CursorExpired;
-        const item = try std.json.parseFromSliceLeaky(Record, x.a, row.json, .{ .parse_numbers = false });
+        const item = try record_reader.parseFromSliceLeaky(Record, x.a, row.json, .{ .parse_numbers = false });
         const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
         if (item.sequence != pos or item.first < first or item.first > pos or item.last < pos or item.last > s.state.sequence or
             item.generation != cut.generation or item.epoch != cut.epoch or item.schema != cut.schema or item.inserts != .object or
@@ -121,7 +122,7 @@ pub fn read(x: docs.Access, cuts: *Policies, op: docs.Operation, body: S) !docs.
 }
 
 fn snapshot(x: docs.Access, s: docs.Stream, stamp: S, body: S, complete: bool) !docs.Response {
-    const input = std.json.parseFromSliceLeaky(struct { limit: u16 = 64, after: S = "", scope: ?S = null, head: ?u64 = null }, x.a, body, .{}) catch return error.InvalidQueryRequest;
+    const input = record_reader.parseFromSliceLeaky(struct { limit: u16 = 64, after: S = "", scope: ?S = null, head: ?u64 = null }, x.a, body, .{}) catch return error.InvalidQueryRequest;
     if (input.limit == 0 or input.limit > 128) return error.InvalidQueryRequest;
     if (input.after.len != 0) {
         try x.key(input.after);
@@ -133,7 +134,7 @@ fn snapshot(x: docs.Access, s: docs.Stream, stamp: S, body: S, complete: bool) !
     var last = input.after;
     var rows: Json = .{ .object = .empty };
     while (lines.next()) |line| {
-        const id = (try std.json.parseFromSliceLeaky(struct { _id: S }, x.a, line, .{ .ignore_unknown_fields = true }))._id;
+        const id = (try record_reader.parseFromSliceLeaky(struct { _id: S }, x.a, line, .{ .ignore_unknown_fields = true }))._id;
         try x.key(id);
         if (rows.object.count() >= input.limit or !std.mem.lessThan(u8, last, id)) return error.InvalidSqlBackendResponse;
         const image = try x.lookup(id, "");
@@ -158,7 +159,7 @@ fn snapshot(x: docs.Access, s: docs.Stream, stamp: S, body: S, complete: bool) !
 // The comparison token locates no resources and grants no permissions.
 pub fn nativeJob(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
     if (!x.entry.native_jobs or !x.grant.native_jobs) return error.Forbidden;
-    const input = std.json.parseFromSliceLeaky(struct {
+    const input = record_reader.parseFromSliceLeaky(struct {
         keys: []const S,
         observation: ?S = null,
         transform: S = "",
@@ -204,7 +205,7 @@ fn readRestoreHead(x: docs.Access) !u64 {
 pub fn restore(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
     const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
     if (!cut.whole_tenant or !x.entry.restore_rows or !x.grant.restore_rows or x.entry.replica_source != null) return error.Forbidden;
-    const input = std.json.parseFromSliceLeaky(struct {
+    const input = record_reader.parseFromSliceLeaky(struct {
         archive: S,
         tenant_id: S,
         tenant_column: S,
@@ -222,7 +223,7 @@ pub fn restore(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.Rou
     const stamp = try scope(x, cuts);
     var progress: RestoreProgress = .{ .archive = input.archive, .scope = stamp, .total = input.total };
     if (prior) |row| {
-        progress = try std.json.parseFromSliceLeaky(RestoreProgress, x.a, row.json, .{});
+        progress = try record_reader.parseFromSliceLeaky(RestoreProgress, x.a, row.json, .{});
         if (input.inserts == null and input.after == null and input.scope == null) {
             try progress.validateProbe(input.archive, stamp, input.total, s.state.sequence, x, readRestoreHead);
         } else {

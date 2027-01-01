@@ -509,11 +509,13 @@ def handoff():
     return recovery, observed, final, check, reports
 
 
+@pytest.mark.parametrize("loss", ["before_retry", "during_inventory"])
 @pytest.mark.parametrize("cut", ["before_unlink", "lost_reply"])
 def test_retirement_retry_requires_joint_quorum_even_after_unlink(
-    handoff, tmp_path, monkeypatch, cut
+    handoff, tmp_path, monkeypatch, cut, loss
 ):
-    from recovery import lifecycle
+    from functools import partial
+
     from test_managed_lifecycle import mock_history_fleet
 
     recovery, observed, _, verify, _ = handoff
@@ -521,33 +523,26 @@ def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     pin = recovery["rolling"]["primary"]
     for stage in (pin, *pin["membership_transitions"]):
         stage["groups"]["catalog"] = dict(voters=list("acd"), quorum=2)
-    fleet, _, state, files, removals, left, right = mock_history_fleet(
+    offline, _, state, files, removals, left, right = mock_history_fleet(
         tmp_path, monkeypatch, fault="reappear" if cut == "lost_reply" else None
     )
+    stop = cut == "before_unlink"
+    approved = False
+
+    def approve():
+        nonlocal approved
+        decision = verify()
+        assert decision["next_check"] == "verify_retirement"
+        if stop:
+            raise InterruptedError("operator cancelled")
+        approved = True
+        return True
+
+    fleet = partial(offline, before_reclaim=approve)
     assert fleet()["cursor"] == 1
     assert fleet()["phase"] == "verifying"
     assert fleet()["phase"] == "verified"
 
-    # Exercise the operator hook alongside the real coordinator/member
-    # checks. A durable intent alone never authorizes a later retry.
-    advance_offline = lifecycle.advance_offline
-    stop = cut == "before_unlink"
-
-    def guarded(*args, **kwargs):
-        confirm_intent = kwargs.get("before_reclaim")
-        if confirm_intent is not None:
-
-            def approve():
-                confirm_intent()
-                decision = verify()
-                assert decision["next_check"] == "verify_retirement"
-                if stop:
-                    raise InterruptedError("operator cancelled")
-
-            kwargs["before_reclaim"] = approve
-        return advance_offline(*args, **kwargs)
-
-    monkeypatch.setattr(lifecycle, "advance_offline", guarded)
     if stop:
         failure = pytest.raises(InterruptedError, match="operator cancelled")
     else:
@@ -559,6 +554,9 @@ def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     intents = [path.read_bytes() for path in paths]
     assert all(json.loads(intent)["phase"] == "reclaiming" for intent in intents)
     assert files[0].exists() == (cut == "before_unlink")
+    # A retry cannot silently downgrade the verified plan to offline-only.
+    with pytest.raises(ValueError, match="lifecycle plan changed"):
+        offline("--reclaim")
     calls = int(cut == "lost_reply")
     assert left.reclaim_retired_file.call_count == calls
     with pytest.raises(ValueError, match="before any reclaim intent"):
@@ -567,9 +565,25 @@ def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     # The incoming group still has a majority. The outgoing group lost it.
     restart = observed["primary", "b"]["restart"]
     healthy = restart["ready_during"]
-    restart["ready_during"] = ["c", "d"]
-    with pytest.raises(ValueError, match="lost group quorum"):
-        fleet("--reclaim")
+    approved = False
+    inventory = left.file_inventory.side_effect
+
+    def observe(**kwargs):
+        row = inventory(**kwargs)
+        # Reopening the active and retained files after approval can wait
+        # on storage long enough for the outgoing majority to disappear.
+        if approved:
+            restart["ready_during"] = ["c", "d"]
+        return row
+
+    with monkeypatch.context() as checks:
+        if loss == "before_retry":
+            restart["ready_during"] = ["c", "d"]
+        else:
+            checks.setattr(left.file_inventory, "side_effect", observe)
+        with pytest.raises(ValueError, match="lost group quorum"):
+            fleet("--reclaim")
+    assert approved is (loss == "during_inventory")
     assert [path.read_bytes() for path in paths] == intents
     assert left.reclaim_retired_file.call_count == calls
     right.reclaim_retired_file.assert_not_called()
@@ -3019,6 +3033,25 @@ def test_raft_placement_cli_reconciles_joint_exit_atomically(tmp_path, capsys, f
         assert not capsys.readouterr().out
 
 
+@pytest.fixture
+def coarse_directory_clock(monkeypatch):
+    import stat
+
+    from recovery import generations, restart_files
+
+    original = generations.file_generation
+
+    def same_clock_tick(info):
+        pin = original(info)
+        # Simulate preallocated directories on a coarse clock. Keep all
+        # file pins and directory device and inode checks intact.
+        return pin[:2] + (0, 0, 0) if stat.S_ISDIR(info.st_mode) else pin
+
+    monkeypatch.setattr(generations, "file_generation", same_clock_tick)
+    monkeypatch.setattr(restart_files, "file_generation", same_clock_tick)
+
+
+@pytest.mark.usefixtures("coarse_directory_clock")
 @pytest.mark.parametrize(
     "origin",
     [
@@ -3105,6 +3138,7 @@ def test_restart_observes_new_peer_table_generations(tmp_path, origin, appearing
         files.check("primary", ["1"], index)
 
 
+@pytest.mark.usefixtures("coarse_directory_clock")
 @pytest.mark.parametrize("suffix", ["state-2-1.snap", "retained/extra.snap"])
 def test_restart_rechecks_empty_raft_catalog_snapshot_set(tmp_path, suffix):
     from recovery.generations import current_generations
@@ -3149,8 +3183,11 @@ def test_restart_rechecks_empty_raft_catalog_snapshot_set(tmp_path, suffix):
     extra = tmp_path / raft_catalog_stores(1)["wal"].path
     extra = extra.parents[1] / "snapshots" / suffix
     extra.parent.mkdir(parents=True)
-    extra.write_bytes(b"unlisted")
     assert not current_generations(prior)
+    empty = files.check("primary", ["1"], index)
+    assert current_generations(empty)
+    extra.write_bytes(b"unlisted")
+    assert not current_generations(empty)
     with pytest.raises(ValueError, match="unlisted Raft restart snapshot"):
         files.check("primary", ["1"], index)
 
@@ -3610,6 +3647,18 @@ def test_raft_restart_replays_surviving_quorum(fault):
         "package",
         "package_added",
         "partial",
+        "pending_previous",
+        "pending_live",
+        "sealed_live",
+        "sealed_unlisted",
+        "older_key",
+        "older_partial",
+        "older_unlisted",
+        "reclaimed_previous",
+        "archive_root_alias",
+        "archive_catalog_alias",
+        "archive_alias",
+        "archive_wal_alias",
         "report_changed",
         "wrong_manifest",
         "missing_receipt",
@@ -3623,12 +3672,12 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
     from recovery.quepaxa import Shard
 
     catalog = "ce" * 32
-    shard = Shard(42, 2, 2)
-    prior = Shard(42, 2, 1)
-    live = tmp_path / shard.wal_path(42, 1, 2) / "directory.key"
-    retired = (tmp_path / prior.wal_path(42, 1, 1)).parent
+    shard = Shard(42, 2, 3 if fault.startswith("older_") else 2)
+    prior = Shard(42, 2, shard.epoch - 1)
+    live = tmp_path / shard.wal_path(42, 1, shard.epoch) / "directory.key"
+    retired = (tmp_path / prior.wal_path(42, 1, prior.epoch)).parent
     disk = tmp_path / "other" if fault == "other_disk" else tmp_path
-    archive = disk / "quepaxa-history-archives" / catalog / "42-1"
+    archive = disk / "quepaxa-history-archives" / catalog / f"42-{prior.epoch}"
     manifest = archive / "archive.v1.json"
     sealed = archive / "wal/directory.key"
     retired.mkdir(parents=True)
@@ -3660,7 +3709,7 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             compacted=False,
             ready=dict(
                 group=42,
-                predecessor_epoch=1,
+                predecessor_epoch=prior.epoch,
                 plan_digest=[17] * 32,
                 cut=dict(index=33, hash=[37] * 32),
             ),
@@ -3675,8 +3724,15 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
         "wrong_envelope",
         "wrong_report",
     }
+    siblings = {
+        "pending_previous": ".pending-42-1",
+        "pending_live": ".pending-42-2",
+        "sealed_live": "42-2",
+        "sealed_unlisted": "42-3",
+        "reclaimed_previous": ".reclaimed-42-1",
+    }
     pins = {}
-    if fault in invalid | {"package", "report_changed"}:
+    if fault in invalid | {"package", "report_changed"} or fault in siblings:
         history["quepaxa_history"].update(snapshot_index=32, transfer_scope="ab" * 16)
         receipt = dict(
             ref="history",
@@ -3695,6 +3751,24 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             report_sha256="ef" * 32 if fault == "wrong_report" else digest,
         )
     rows = [active] if fault == "missing" else [active, history]
+    earlier = archive.with_name("42-1")
+    if fault in ("older_key", "older_partial"):
+        old_key = earlier / "wal/directory.key"
+        old_pin = history["quepaxa_history"]
+        rows.append(
+            dict(
+                history,
+                ref="older",
+                path=str(old_key),
+                sha256=write(old_key, b"older"),
+                owner=Shard(42, 2, 1).history_owner(1, catalog),
+                quepaxa_history=dict(
+                    old_pin,
+                    ready=dict(old_pin["ready"], predecessor_epoch=1),
+                    manifest_sha256=write(earlier / "archive.v1.json", b"older cut"),
+                ),
+            )
+        )
     scope = dict(
         **pins,
         id="local",
@@ -3735,6 +3809,31 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             package.write_bytes(b"changed")
         elif fault == "partial":
             package.with_name(package.name + ".partial").touch()
+        elif fault == "older_key":
+            write(earlier / "wal/directory.key", b"changed older envelope")
+        elif fault in ("older_unlisted", "older_partial"):
+            write(earlier / (package.name + ".partial"), b"independent transfer")
+        elif fault in siblings:
+            # The completed predecessor's envelope and transfer stay intact.
+            write(archive.with_name("43-1") / package.name, b"other group")
+            assert current_generations(observed)
+            check()
+            extra = archive.with_name(siblings[fault]) / package.name
+            if fault == "pending_live":
+                extra = extra.with_name(extra.name + ".partial")
+            write(extra, b"independent transfer")
+        elif fault.endswith("_alias"):
+            # A symlink to the moved directory preserves the leaf inode,
+            # envelope and manifest but changes the physical inventory.
+            original = {
+                "archive_root_alias": archive.parent.parent,
+                "archive_catalog_alias": archive.parent,
+                "archive_alias": archive,
+                "archive_wal_alias": sealed.parent,
+            }[fault]
+            moved = tmp_path / "moved-history"
+            original.rename(moved)
+            original.symlink_to(moved, target_is_directory=True)
         elif fault == "report_changed":
             report.write_bytes(b"changed")
         elif fault == "key":

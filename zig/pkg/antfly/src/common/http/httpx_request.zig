@@ -38,6 +38,16 @@ pub fn requestHeaders(alloc: std.mem.Allocator, req: common.HttpRequest) ![][2][
     return header_pairs;
 }
 
+/// HTTPX shares its boolean probe between the network task and its caller.
+/// Check a parent with no worker-safe probe on the owner at dispatch and
+/// after the transport joins. Never reset the delivery observer on return.
+pub fn checkOwnerCancellation(req: common.HttpRequest) error{Cancelled}!void {
+    const cancellation = req.cancellation orelse return;
+    const parent = cancellation.borrowed_token;
+    if (parent.ptr == null or parent.check_fn == null or parent.is_cancelled_fn != null) return;
+    if (cancellation.isCancelled()) return error.Cancelled;
+}
+
 /// Keep local setup and connection failures distinguishable from ambiguous
 /// writes. The observer runs before the first possible send on HTTP/1 or
 /// HTTP/2 and never clears delivery evidence from an earlier attempt.
@@ -114,6 +124,55 @@ pub fn takeResponse(alloc: std.mem.Allocator, response: *httpx.Response) !common
         .headers = headers,
         .body = try response.takeBodyAlloc(alloc),
     };
+}
+
+test "HTTPX transport probes leave check-only cancellation and delivery to the owner" {
+    const Owner = struct {
+        checks: usize = 0,
+        expired: bool = false,
+
+        fn checkpoint(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.expired) return error.DeadlineExceeded;
+        }
+    };
+    const t = std.testing;
+    var owner = Owner{};
+    var signal = common.RequestCancellation.fromToken(.{ .ptr = &owner, .check_fn = Owner.checkpoint });
+    var tracker = common.RequestDeliveryTracker{};
+    tracker.markNotSent();
+    const req = common.HttpRequest{
+        .uri = "http://peer",
+        .method = .POST,
+        .cancellation = &signal,
+        .delivery_tracker = &tracker,
+        .timeout_ms = 173,
+    };
+    const options = requestOptions(req, &.{});
+    const probe = options.cancellation.?;
+    try t.expectEqual(173, options.timeout_ms.?);
+    owner.expired = true;
+    try t.expect(!probe.isCancelled());
+    try t.expectEqual(@as(usize, 0), owner.checks);
+    try t.expectError(error.Cancelled, checkOwnerCancellation(req));
+    try t.expectEqual(.not_sent, tracker.load());
+
+    owner.expired = false;
+    try checkOwnerCancellation(req);
+    const observer = options.delivery_observer.?;
+    observer.before_send(observer.context);
+    owner.expired = true;
+    try t.expect(!probe.isCancelled());
+    try t.expectEqual(@as(usize, 2), owner.checks);
+    try t.expectError(error.Cancelled, checkOwnerCancellation(req));
+    try t.expectEqual(.may_have_been_sent, tracker.load());
+    try t.expectError(error.DeadlineExceeded, signal.token().check());
+
+    signal.cancel();
+    try t.expect(probe.isCancelled());
+    try t.expectError(error.Canceled, signal.token().check());
+    try t.expectEqual(@as(usize, 4), owner.checks);
 }
 
 test "HTTPX frame bodies borrow request bytes and transfer matching response storage" {

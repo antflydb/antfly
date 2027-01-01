@@ -16,6 +16,7 @@
 //! Streaming internal expansion decoder. Temporary parsing is retired per
 //! node/hit/status; exported data owns its bytes independently of the wire.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const graph = @import("graph.zig");
 const query = graph.graph_query_mod;
 const types = graph.db_mod.types;
@@ -284,7 +285,7 @@ const Parser = struct {
         _ = try self.scanner.next();
     }
     fn read(self: *@This(), comptime T: type) !T {
-        return std.json.innerParse(T, self.scratch.allocator(), &self.scanner, self.options);
+        return record_reader.innerParse(T, self.scratch.allocator(), &self.scanner, self.options);
     }
     fn field(self: *@This(), comptime names: []const []const u8, seen: *u16) !?usize {
         self.reset();
@@ -381,12 +382,12 @@ pub fn parse(a: Allocator, body: []const u8) !graph.GraphExpandResponse {
             }
             try parser.expect(.array_end);
         },
-        1 => scanned = try parser.read(?u32),
+        1 => scanned = try parser.read(u32),
         else => unreachable,
     };
-    if (seen & 1 == 0) return error.MissingField;
     try parser.expect(.end_of_document);
-    return .{ .expansions = try expansions.toOwnedSlice(a), .scanned_rows = scanned orelse @intCast(graph.graph_pattern_mod.default_max_explored_edges) };
+    if (seen & 1 == 0 or scanned == null) return error.MissingField;
+    return .{ .expansions = try expansions.toOwnedSlice(a), .scanned_rows = scanned.? };
 }
 
 test "public graph metric borrowed wire decoder retires scratch after failed shrink" {

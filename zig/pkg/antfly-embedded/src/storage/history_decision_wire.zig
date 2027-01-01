@@ -16,6 +16,7 @@
 //! Private coordinator decision/admission observation from one native snapshot.
 //! Absence never authorizes replay, presume-abort, or checkpoint advancement.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const completion = @import("transaction_completion.zig");
 const publication = @import("history_publication_wire.zig");
 pub const max_request_bytes = 4096;
@@ -56,6 +57,9 @@ pub const Record = struct {
     acknowledgments_pending: bool = true,
     /// The metadata coordinator retains exclusive decision and handoff custody.
     externally_owned: bool = false,
+    // Captured in the same read as the terminal coordinator record. A
+    // recovery worker must deliver that exact instant to every follower.
+    statement_time: ?[16]u8 = null,
     /// Retained source ownership, independent of ordinary expiry/recovery jobs.
     source_purpose: ?[32]u8 = null,
     source_scope: ?@import("source_scope.zig").Reference = null,
@@ -70,7 +74,7 @@ pub const Record = struct {
                     value
                 else
                     true,
-                ?[32]u8, ?@import("source_scope.zig").Reference => value != null,
+                ?[16]u8, ?[32]u8, ?@import("source_scope.zig").Reference => value != null,
                 else => true,
             };
             if (write_field) {
@@ -82,6 +86,9 @@ pub const Record = struct {
     }
     pub fn validate(self: Record) !void {
         if (self.begin_timestamp == 0 or self.created_at_ns == 0 or std.mem.allEqual(u8, &self.digest, 0)) return error.HistoryCorrupt;
+        if (self.statement_time) |at| {
+            if (self.status != .committed or self.externally_owned or std.mem.allEqual(u8, &at, 0) or std.mem.allEqual(u8, &at, 255)) return error.HistoryCorrupt;
+        }
         if (self.externally_owned and (!self.retain_terminal or self.source_purpose != null or self.source_scope != null)) return error.HistoryCorrupt;
         if (self.source_purpose) |purpose| if (std.mem.allEqual(u8, &purpose, 0)) return error.HistoryCorrupt;
         if (self.source_scope) |scope| {
@@ -132,7 +139,7 @@ pub const Reply = struct {
 pub const OwnedReply = std.json.Parsed(Reply);
 pub fn decodeQuery(a: std.mem.Allocator, raw: []const u8) !Query {
     if (raw.len == 0 or raw.len > max_request_bytes) return error.InvalidHistoryAdmission;
-    var parsed = std.json.parseFromSlice(Query, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
+    var parsed = record_reader.parseFromSlice(Query, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -146,7 +153,7 @@ pub fn encodeReply(a: std.mem.Allocator, query: Query, reply: Reply) ![]u8 {
 }
 pub fn decodeReply(a: std.mem.Allocator, raw: []const u8, query: Query) !OwnedReply {
     if (raw.len == 0 or raw.len > max_reply_bytes) return error.HistoryCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
     errdefer parsed.deinit();
     try parsed.value.validate(query);
     return parsed;

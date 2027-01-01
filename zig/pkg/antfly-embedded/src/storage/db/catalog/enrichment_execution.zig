@@ -17,6 +17,7 @@
 //! Keeping them outside the frozen catalog preserves ordered receipts and
 //! active source pins while future requests observe the new policy.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const catalog = @import("enrichment_catalog.zig");
 const semantics = @import("../artifact_semantics.zig");
 pub const key = "\x00\x00__metadata__:enrichment_execution";
@@ -39,7 +40,7 @@ pub fn stage(a: std.mem.Allocator, txn: anytype, desired: []const u8) !void {
 /// Bind settings to the encoding of the immutable bytes being retained.
 /// An older reader opening them after a rollback computes the same digest.
 pub fn stageWithEncoding(a: std.mem.Allocator, txn: anytype, desired: []const u8, encoding: semantics.ContextEncoding) !void {
-    const parsed = try std.json.parseFromSlice([]catalog.EnrichmentConfig, a, desired, .{});
+    const parsed = try record_reader.parseFromSlice([]catalog.EnrichmentConfig, a, desired, .{});
     defer parsed.deinit();
     const rows = try a.alloc(Row, parsed.value.len);
     defer a.free(rows);
@@ -62,7 +63,7 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, entries: []catalog.EnrichmentCo
         error.NotFound => return,
         else => return err,
     };
-    const parsed = try std.json.parseFromSlice(Overlay, a, raw, .{});
+    const parsed = try record_reader.parseFromSlice(Overlay, a, raw, .{});
     defer parsed.deinit();
     if (parsed.value.version != 1) return error.InvalidEnrichmentExecutionConfig;
     var names: std.StringHashMapUnmanaged(Row) = .empty;

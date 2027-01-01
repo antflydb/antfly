@@ -15,6 +15,7 @@
 
 //! Metadata process runtime for an explicitly provisioned QuePaxa catalog.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const maintenance = @import("catalog_maintenance.zig");
 const httpx = @import("httpx");
 const admission = @import("catalog_admission.zig");
@@ -32,9 +33,30 @@ const publication_scheduler = @import("catalog_publication.zig");
 const WorkToken = @import("job_state.zig").WorkToken;
 const replica_root = @import("../replication/replica_root.zig");
 
+/// Offline catalog operations release the replica lock to reopen a voter.
+/// The sibling name must keep referring to this lock throughout publication.
+pub const MetadataRootLock = struct {
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    file: std.Io.File,
+
+    pub fn close(self: MetadataRootLock, io: std.Io) void {
+        self.file.close(io);
+        self.allocator.free(self.path);
+    }
+
+    pub fn requireCurrent(self: MetadataRootLock, io: std.Io) !void {
+        const named = std.Io.Dir.cwd().statFile(io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return error.SourceFileChanged,
+            else => return err,
+        };
+        if (named.kind != .file or named.inode != (try self.file.stat(io)).inode) return error.SourceFileChanged;
+    }
+};
+
 /// Both metadata process modes hold the same lock for the configured root.
 /// Keep the lock beside the root so an empty QuePaxa directory can enroll.
-pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engine: enum { raft, quepaxa }) !std.Io.File {
+pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engine: enum { raft, quepaxa }) !MetadataRootLock {
     const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, root, a) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -53,15 +75,19 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
         else => return err,
     };
     errdefer lock.close(io);
+    const path = try std.fs.path.join(a, &.{ parent_path, lock_name });
+    errdefer a.free(path);
+    const held: MetadataRootLock = .{ .file = lock, .allocator = a, .path = path };
+    try held.requireCurrent(io);
     if (engine == .raft) {
         const replica_dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return lock,
+            error.FileNotFound => return held,
             else => return err,
         };
         defer replica_dir.close(io);
         if (try replica_root.hasEnrollment(io, replica_dir)) return error.QuePaxaCatalogRoot;
     }
-    return lock;
+    return held;
 }
 
 /// The production mount installs all application callbacks together.
@@ -417,10 +443,13 @@ pub fn Server(comptime voters: usize) type {
             const catalog = &self.host.voter.catalog;
             var config = allocation;
             config.automatic_transition_backend = .quepaxa;
-            config.allow_automatic_merges = catalog.allow_online_merge_admissions;
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
             var cursor: splitting.Reconciler = .{};
+            var parents: u64 = 0;
+            var decided: u64 = 0;
+            var last_decision_error: ?anyerror = null;
+            var last_parent_error: ?anyerror = null;
             var last_admission_error: ?anyerror = null;
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
@@ -430,13 +459,39 @@ pub fn Server(comptime voters: usize) type {
                     var client = @import("../api/http_client.zig").ApiHttpClient.init(arena.allocator(), catalog.peer.transport);
                     _ = client.withInternalServiceAuth(self.service_auth.primary.secret, self.service_auth.primary.issuer);
                     if (catalog.acquireWork()) |work| {
-                        if (splitting.admitAutomatic(catalog, work, &client, &planner)) {
-                            last_admission_error = null;
+                        if (catalog.initial_placement_backend == .quepaxa) {
+                            if (splitting.admitAutomatic(catalog, work, &client, &planner)) {
+                                last_admission_error = null;
+                            } else |err| {
+                                if (err == error.Canceled or err == error.Cancelled) return;
+                                if (err != error.NotLeader and err != error.PrefixChanged and (last_admission_error == null or last_admission_error.? != err))
+                                    std.log.warn("QuePaxa automatic shard transition admission deferred err={s}", .{@errorName(err)});
+                                last_admission_error = err;
+                            }
+                        }
+                        const Owner = StatementOwner(@TypeOf(catalog.*));
+                        const Service = @import("service.zig").MetadataHttpService;
+                        var owner = Owner.forWork(catalog, work, self.service_auth.primary);
+                        const cancellation: @import("antfly_local_sources").api_operation.CancellationToken = .fromAtomic(&self.stopping);
+                        // Decided publications must progress independently
+                        // of other ranges still waiting for their copy.
+                        if (Service.resumeStatementSplit(&owner, &decided, null, cancellation)) {
+                            last_decision_error = null;
                         } else |err| {
                             if (err == error.Canceled or err == error.Cancelled) return;
-                            if (err != error.NotLeader and err != error.PrefixChanged and (last_admission_error == null or last_admission_error.? != err))
-                                std.log.warn("QuePaxa automatic shard transition admission deferred err={s}", .{@errorName(err)});
-                            last_admission_error = err;
+                            if (err != error.NotLeader and err != error.PrefixChanged and (last_decision_error == null or last_decision_error.? != err))
+                                std.log.warn("QuePaxa statement split publication deferred err={s}", .{@errorName(err)});
+                            last_decision_error = err;
+                        }
+                        // The source controller sees only splits. Parent work
+                        // must advance across both split and merge IDs.
+                        if (Service.resumeStatementParents(&owner, &parents, null, .{ .ptr = &owner, .deliver = Owner.deliver }, cancellation)) {
+                            last_parent_error = null;
+                        } else |err| {
+                            if (err == error.Canceled or err == error.Cancelled) return;
+                            if (err != error.NotLeader and err != error.PrefixChanged and err != error.SplitBootstrapIncomplete and (last_parent_error == null or last_parent_error.? != err))
+                                std.log.warn("QuePaxa statement split parent work deferred err={s}", .{@errorName(err)});
+                            last_parent_error = err;
                         }
                         if (cursor.step(catalog, work, &client)) {
                             last_error = null;
@@ -451,6 +506,27 @@ pub fn Server(comptime voters: usize) type {
                     }
                 }
                 std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+            }
+        }
+
+        pub fn runStatementReconciliation(self: *Self, io: std.Io) void {
+            const Service = @import("service.zig").MetadataHttpService;
+            const group = &self.host.voter.catalog;
+            const Owner = StatementOwner(@TypeOf(group.*));
+            var cursor: Service.ActivationCursor = .{};
+            var last_error: ?anyerror = null;
+            while (!self.stopping.load(.acquire)) {
+                Owner.step(group, self.service_auth.primary, &cursor, .fromAtomic(&self.stopping)) catch |err| {
+                    if (err == error.Canceled or err == error.Cancelled or self.stopping.load(.acquire)) return;
+                    if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
+                        std.log.warn("QuePaxa statement activation deferred err={s}", .{@errorName(err)});
+                    last_error = err;
+                    std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+                    continue;
+                };
+                last_error = null;
+                if (self.stopping.load(.acquire)) return;
+                std.Io.sleep(io, .fromNanoseconds(cursor.takeRetryDelayNs()), .awake) catch return;
             }
         }
 
@@ -488,11 +564,10 @@ pub fn Server(comptime voters: usize) type {
             };
             var config = allocation;
             config.automatic_transition_backend = .quepaxa;
-            config.allow_automatic_merges = catalog.allow_online_merge_admissions;
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
             var cursor: successor_reconciliation.Reconciler = .{
-                .range_planner = if (self.host.profile.initial_placement_backend == .quepaxa and config.hasRangeWork()) &planner else null,
+                .range_planner = if (catalog.initial_placement_backend == .quepaxa and config.hasRangeWork()) &planner else null,
             };
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
@@ -518,7 +593,7 @@ pub fn Server(comptime voters: usize) type {
                 generation: []const u8,
                 index: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid recovery request");
+            const parsed = record_reader.parseFromSlice(Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid recovery request");
             defer parsed.deinit();
             const input = parsed.value;
             if (input.index == 0) return ctx.status(400).text("invalid recovery index");
@@ -589,7 +664,7 @@ pub fn Server(comptime voters: usize) type {
                 action: ranked.Action,
                 expected_epoch: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(Control, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid control");
+            const parsed = record_reader.parseFromSlice(Control, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid control");
             defer parsed.deinit();
             const input = parsed.value;
             const profile = self.host.profile;
@@ -614,4 +689,217 @@ pub fn Server(comptime voters: usize) type {
             return ctx.text("ok");
         }
     };
+}
+
+// A single attempt borrows one exact work token. A new owner must
+// rediscover any pending preparation from the replicated projection.
+pub fn StatementOwner(comptime Group: type) type {
+    return struct {
+        const Owner = @This();
+        const Service = @import("service.zig").MetadataHttpService;
+        const Catalog = @import("quepaxa_catalog.zig");
+        const Activation = @import("storage/statement_activation.zig");
+        const Request = @import("antfly_local_sources").api_operation.RequestContext;
+        const storage = @import("storage/mod.zig");
+
+        group: *Group,
+        token: @import("job_state.zig").WorkToken,
+        metadata_group_id: u64,
+        alloc: std.mem.Allocator,
+        internal_service_secret: []const u8,
+        internal_service_issuer: []const u8,
+
+        // Inbound grant requests never campaign for work or carry
+        // outbound credentials. Every grant revalidates this generation.
+        pub fn reader(group: *Group) !Owner {
+            return .{
+                .group = group,
+                .token = group.localWork() orelse return error.NotLeader,
+                .metadata_group_id = group.peer.log.config.group,
+                .alloc = group.peer.alloc,
+                .internal_service_secret = "",
+                .internal_service_issuer = "",
+            };
+        }
+
+        fn forWork(group: *Group, token: @import("job_state.zig").WorkToken, credentials: auth.Config) Owner {
+            return .{
+                .group = group,
+                .token = token,
+                .metadata_group_id = group.peer.log.config.group,
+                .alloc = group.peer.alloc,
+                .internal_service_secret = credentials.secret,
+                .internal_service_issuer = credentials.issuer,
+            };
+        }
+
+        pub fn prepareOnlineMergeSourceCheckpoints(self: *Owner, a: std.mem.Allocator, row: @import("transition_state.zig").MergeTransitionRecord, request: Request) !bool {
+            return @import("quepaxa_catalog_http.zig").prepareNativeSourceCheckpointTransfer(
+                self.group,
+                self.token,
+                a,
+                row,
+                self.internal_service_secret,
+                self.internal_service_issuer,
+                .transfer,
+                request,
+            );
+        }
+
+        pub fn statementRounds(self: *Owner) *Service.SplitRounds {
+            return &self.group.split_rounds;
+        }
+
+        pub fn checkMountedSuccessorActivation(self: *Owner, generation: u64, request: Request) !void {
+            if (try self.statementLeaderTerm(request) != generation) return error.NotLeader;
+            try self.ensureLinearizableReadWithContext(request);
+            if (!try self.group.mountedSuccessorReady()) return error.TableTopologyProtocolUpgradeRequired;
+        }
+
+        pub fn ensureMountedSuccessorActivation(self: *Owner, request: Request) !void {
+            try self.checkMountedSuccessorActivation(self.token.generation, request);
+        }
+
+        fn step(group: *Group, credentials: auth.Config, cursor: *Service.ActivationCursor, cancellation: @import("antfly_local_sources").api_operation.CancellationToken) !void {
+            var owner = forWork(group, try group.acquireWork(), credentials);
+            try Service.resumeStatementFor(&owner, cursor, .{ .ptr = &owner, .deliver = deliver }, cancellation);
+        }
+
+        fn deliver(ptr: *anyopaque, intent: Activation.Intent, digest: [32]u8, range: Activation.Range, request: Request) anyerror!Activation.Ack {
+            const owner: *Owner = @ptrCast(@alignCast(ptr));
+            return Service.deliverStatementFor(owner, intent, digest, range, request);
+        }
+
+        pub fn projectedStore(self: *Owner) ?*storage.ApplyStore {
+            return self.group.store;
+        }
+
+        pub fn statementExecutor(self: *Owner) @import("../raft/transport/http_common.zig").RequestExecutor {
+            return self.group.peer.transport;
+        }
+
+        pub fn statementIo(self: *Owner) std.Io {
+            return self.group.peer.io;
+        }
+
+        pub fn statementLeaderTerm(self: *Owner, request: Request) !u64 {
+            try request.ensureActive();
+            if (!self.group.locallyHoldsWork(self.token.generation)) return error.NotLeader;
+            return self.token.generation;
+        }
+
+        pub fn ensureLinearizableReadWithContext(self: *Owner, request: Request) !void {
+            _ = try catalog_http.runCatalogRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, self.token });
+        }
+
+        pub fn submitStatement(self: *Owner, generation: u64, command: storage.TransitionCommand, request: Request) !void {
+            if (generation != self.token.generation) return error.NotLeader;
+            try catalog_http.runCatalogRequest(void, self.group, request, publish, .{ self, command, request });
+        }
+
+        fn publish(self: *Owner, command: storage.TransitionCommand, request: Request) !void {
+            const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
+            try self.publishAtWorkCut(command, request, entropy.interface().int(u128) | 1);
+        }
+
+        fn publishAtWorkCut(self: *Owner, command: storage.TransitionCommand, request: Request, request_id: u128) !void {
+            // A concurrent store report can win the slot after a wide
+            // capture. Only PrefixChanged from publishWork proves that a
+            // different value won. Keep the immutable command, work token
+            // and request ID, and reacquire quorum authority for each try.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                try request.ensureActive();
+                try self.group.ensureStatementReady(self.token);
+                try request.ensureActive();
+                const receipt = self.group.publishWork(self.token, request_id, command) catch |err| {
+                    if (err != error.PrefixChanged or attempt >= 2) return err;
+                    switch (command) {
+                        .prepare_statement_timeline, .activate_statement_timeline => continue,
+                        .stage_statement_page => |page| if ((try @import("storage/statement_evidence.zig").Page.read(page)).vector.kind == .activation) continue,
+                        else => {},
+                    }
+                    return err;
+                };
+                // An apply failure or uncertain outcome goes back to the
+                // durable recovery cursor. Never repeat an accepted write.
+                _ = try self.group.waitForApplied(receipt);
+                return;
+            }
+        }
+    };
+}
+
+test "statement recovery rechecks QuePaxa authority only after losing a catalog slot" {
+    const Command = @import("storage/mod.zig").TransitionCommand;
+    const token = WorkToken{ .group = 1, .node = 2, .generation = 3, .incarnation = @splat(4), .engine = .quepaxa };
+    const Group = struct {
+        checks: usize = 0,
+        submissions: usize = 0,
+        waits: usize = 0,
+        conflicts: usize = 1,
+        lose_work: bool = false,
+        cancel: bool = false,
+        uncertain: bool = false,
+        apply_failure: bool = false,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn ensureStatementReady(self: *@This(), current: WorkToken) !void {
+            try std.testing.expectEqualDeep(token, current);
+            self.checks += 1;
+            if (self.lose_work and self.checks > 1) return error.NotLeader;
+        }
+
+        fn publishWork(self: *@This(), current: WorkToken, id: u128, command: Command) !u64 {
+            try std.testing.expectEqualDeep(token, current);
+            try std.testing.expectEqual(7, id);
+            try std.testing.expectEqualStrings("capture", command.prepare_statement_timeline);
+            self.submissions += 1;
+            if (self.uncertain) return error.QuorumUnavailable;
+            if (self.cancel) self.stop.store(true, .release);
+            if (self.submissions <= self.conflicts) return error.PrefixChanged;
+            return 11;
+        }
+
+        fn waitForApplied(self: *@This(), receipt: u64) !u64 {
+            self.waits += 1;
+            try std.testing.expectEqual(11, receipt);
+            if (self.apply_failure) return error.PrefixChanged;
+            return receipt;
+        }
+
+        fn run(self: *@This()) !void {
+            var owner: StatementOwner(@This()) = .{
+                .group = self,
+                .token = token,
+                .metadata_group_id = token.group,
+                .alloc = std.testing.allocator,
+                .internal_service_secret = "",
+                .internal_service_issuer = "",
+            };
+            try owner.publishAtWorkCut(.{ .prepare_statement_timeline = "capture" }, .{ .cancellation = .fromAtomic(&self.stop) }, 7);
+        }
+    };
+
+    var success: Group = .{};
+    try success.run();
+    try std.testing.expectEqual(2, success.checks);
+    try std.testing.expectEqual(2, success.submissions);
+    try std.testing.expectEqual(1, success.waits);
+    var stale: Group = .{ .lose_work = true };
+    try std.testing.expectError(error.NotLeader, stale.run());
+    try std.testing.expectEqual(1, stale.submissions);
+    var stopped: Group = .{ .cancel = true };
+    try std.testing.expectError(error.Canceled, stopped.run());
+    try std.testing.expectEqual(1, stopped.checks);
+    var busy: Group = .{ .conflicts = 5 };
+    try std.testing.expectError(error.PrefixChanged, busy.run());
+    try std.testing.expectEqual(3, busy.submissions);
+    var unknown: Group = .{ .uncertain = true };
+    try std.testing.expectError(error.QuorumUnavailable, unknown.run());
+    try std.testing.expectEqual(1, unknown.submissions);
+    var accepted: Group = .{ .conflicts = 0, .apply_failure = true };
+    try std.testing.expectError(error.PrefixChanged, accepted.run());
+    try std.testing.expectEqual(1, accepted.submissions);
+    try std.testing.expectEqual(1, accepted.waits);
 }

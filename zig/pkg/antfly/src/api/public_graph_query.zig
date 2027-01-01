@@ -24,7 +24,7 @@ const graph_query_mod = @import("antfly_local_sources").graph_query;
 const query_contract = @import("antfly_local_sources").api_query_contract;
 
 pub fn rejectInternalDocIdentityFields(alloc: std.mem.Allocator, body: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return error.InvalidQueryRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     try query_contract.validatePublicQueryEnvelopeValueAlloc(alloc, parsed.value);
 }

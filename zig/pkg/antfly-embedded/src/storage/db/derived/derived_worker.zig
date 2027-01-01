@@ -171,6 +171,7 @@ pub const CatchUpOptions = struct {
     /// new apply window once this deadline is reached. Callers must still size
     /// windows so an individual backend apply fits within their service SLO.
     deadline_ns: ?u64 = null,
+    cancellation: db_types.CancellationToken = .none,
     /// Durable resume points inside one oversized full-text record. With both
     /// set and `max_items_per_window` nonzero, a single-record window may stop
     /// between item subchunks once `max_call_ns` or `deadline_ns` is reached,
@@ -186,6 +187,13 @@ pub const CatchUpOptions = struct {
     /// computed against (VOPR's controlled clock under simulation, the real
     /// OS monotonic clock in production).
     clock: ?platform_clock.Clock = null,
+
+    fn checkWindow(self: *const CatchUpOptions) !void {
+        if (self.cancellation.isCancelled()) return error.EnrichmentWaitCanceled;
+        if (self.deadline_ns) |deadline| {
+            if (catchUpNowNs(self.clock) >= deadline) return error.CatchUpDeadlineExceeded;
+        }
+    }
 };
 
 pub const catch_up_max_records_per_window_default: usize = 2048;
@@ -256,7 +264,12 @@ pub fn catchUpIndexWithOptions(
     apply_fn: ApplyFn,
     options: CatchUpOptions,
 ) !CatchUpStats {
-    return try catchUpIndexFromReplaySource(alloc, replay_source, index_ref, from_sequence, apply_ctx, apply_fn, options);
+    var telemetry = @import("../operation_trace.zig").Span.begin(.replay);
+    defer telemetry.finish(null);
+    return catchUpIndexFromReplaySource(alloc, replay_source, index_ref, from_sequence, apply_ctx, apply_fn, options) catch |failure| {
+        telemetry.failure = failure;
+        return failure;
+    };
 }
 
 fn catchUpIndexFromReplaySource(
@@ -290,6 +303,9 @@ fn catchUpIndexFromReplaySource(
         return err;
     };
     defer replay_cursor.deinit(alloc);
+    // This cursor belongs to one call. Bound it before hint filtering,
+    // including when all later records belong to a different consumer.
+    if (options.target_sequence != 0) replay_cursor.setUpperSequence(options.target_sequence);
     stats = catchUpIndexFromMatchingCursor(alloc, &replay_cursor, index_ref, apply_ctx, apply_fn, options) catch |err| {
         logCatchUpError(index_ref, "replay_source_iterate", next_sequence, stats.scanned_entries, stats.applied_entries, err);
         return err;
@@ -355,9 +371,7 @@ pub fn catchUpIndexFromMatchingCursor(
             decode_scratch.trimRetainedCapacity(scratch_alloc, @intCast(retained_limit));
             if (scratch_budget) |*budget| _ = budget.releaseUnusedCredit();
         }
-        if (options.deadline_ns) |deadline| {
-            if (catchUpNowNs(options.clock) >= deadline) return error.CatchUpDeadlineExceeded;
-        }
+        try options.checkWindow();
         var builder = ReplayChunkBuilder.init(alloc, index_ref, options.resource_manager, options.max_chunk_bytes);
         if (options.max_call_bytes != 0)
             builder.max_chunk_bytes = @min(builder.max_chunk_bytes, options.max_call_bytes -| call_bytes);
@@ -418,9 +432,7 @@ pub fn catchUpIndexFromMatchingCursor(
         // Never begin a storage mutation after the caller's deadline. The
         // replay cursor is disposable; a retry reopens it from the last
         // durably persisted applied sequence.
-        if (options.deadline_ns) |deadline| {
-            if (catchUpNowNs(options.clock) >= deadline) return error.CatchUpDeadlineExceeded;
-        }
+        try options.checkWindow();
         stats.scanned_entries += if (chunk_stats.scanned_entries != 0) chunk_stats.scanned_entries else chunk_stats.matched_entries;
         stats.replay_scan_batches += chunk_stats.scan_batches;
         stats.replay_hint_filter_skips += chunk_stats.hint_filter_skips;
@@ -441,6 +453,8 @@ pub fn catchUpIndexFromMatchingCursor(
         const single_record = builder.work_records == 1;
         const work_sequence = builder.work_sequence;
         const batch = try builder.finishBorrowed(chunk_stats.last_sequence);
+        // Progress callbacks may have suspended the caller or canceled it.
+        try options.checkWindow();
         var window_open = false;
         errdefer if (window_open) {
             if (options.finish_window_fn) |finish_window| {
@@ -453,6 +467,8 @@ pub fn catchUpIndexFromMatchingCursor(
                 return err;
             };
             window_open = true;
+            // A blocked begin needs its matching abort on cancellation.
+            try options.checkWindow();
         }
 
         const resume_offset: usize = if (resume_cursor) |cursor|
@@ -1750,7 +1766,86 @@ test "catchUpIndex refuses to open an apply window after its deadline" {
         testApplyCapture,
         .{ .deadline_ns = 1 },
     ));
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.EnrichmentWaitCanceled, catchUpIndexWithOptions(
+        alloc,
+        replay_source_mod.Source.fromJournal(&journal),
+        .{ .name = "dv_v1", .kind = .dense_vector },
+        0,
+        &capture,
+        testApplyCapture,
+        .{ .cancellation = .fromAtomic(&cancelled) },
+    ));
     try std.testing.expectEqual(@as(usize, 0), capture.call_count);
+}
+
+test "catchUpIndex rechecks cancellation after scan progress and window admission before applying" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/derived-window-cancellation", .{tmp.sub_path});
+    defer alloc.free(path);
+    const journal_path = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(journal_path);
+    var journal = try change_journal_mod.Journal.open(journal_path, testInMemoryJournalOpenOptions());
+    defer journal.close();
+    try appendChangeJournalRecord(&journal, alloc, .{
+        .sequence = 1,
+        .deleted_doc_keys = &.{"doc:a"},
+        .target_hints = &.{.dense_vector},
+    });
+
+    const Cancellation = struct {
+        during_begin: bool,
+        flag: std.atomic.Value(bool) = .init(false),
+        begins: usize = 0,
+        aborts: usize = 0,
+
+        fn progress(ptr: *anyopaque, _: []const u8, _: CatchUpProgress) !void {
+            const state: *@This() = @ptrCast(@alignCast(ptr));
+            if (!state.during_begin) state.flag.store(true, .release);
+        }
+
+        fn begin(ptr: *anyopaque, _: index_manager_mod.ManagedIndexRef) !void {
+            const state: *@This() = @ptrCast(@alignCast(ptr));
+            state.begins += 1;
+            if (state.during_begin) state.flag.store(true, .release);
+        }
+
+        fn finish(ptr: *anyopaque, _: index_manager_mod.ManagedIndexRef, success: bool) !void {
+            const state: *@This() = @ptrCast(@alignCast(ptr));
+            if (!success) state.aborts += 1;
+        }
+    };
+
+    var capture = TestApplyCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const index_ref = index_manager_mod.ManagedIndexRef{ .name = "dv_v1", .kind = .dense_vector };
+    for ([_]bool{ false, true }) |during_begin| {
+        var state = Cancellation{ .during_begin = during_begin };
+        try std.testing.expectError(error.EnrichmentWaitCanceled, catchUpIndexWithOptions(
+            alloc,
+            replay_source_mod.Source.fromJournal(&journal),
+            index_ref,
+            0,
+            &capture,
+            testApplyCapture,
+            .{
+                .cancellation = .fromAtomic(&state.flag),
+                .progress_ctx = &state,
+                .progress_fn = Cancellation.progress,
+                .window_ctx = &state,
+                .begin_window_fn = Cancellation.begin,
+                .finish_window_fn = Cancellation.finish,
+            },
+        ));
+        try std.testing.expectEqual(@as(usize, @intFromBool(during_begin)), state.begins);
+        try std.testing.expectEqual(state.begins, state.aborts);
+        try std.testing.expectEqual(@as(usize, 0), capture.call_count);
+    }
+    const retried = try catchUpIndexWithOptions(alloc, replay_source_mod.Source.fromJournal(&journal), index_ref, 0, &capture, testApplyCapture, .{});
+    try std.testing.expectEqual(@as(u64, 1), retried.last_applied_sequence);
+    try std.testing.expectEqual(@as(usize, 1), capture.call_count);
 }
 
 test "catchUpIndex can stop after bounded replay windows" {

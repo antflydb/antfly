@@ -75,7 +75,7 @@ pub const Registry = struct {
         defer entry.lock.unlock();
         const collector = try a.create(Collector);
         defer a.destroy(collector);
-        collector.* = Collector.init(a, wal, io);
+        collector.init(a, wal, io);
         collector.inventory_limit = @intCast(@min(maximum, 16));
         if (entry.state) |state| collector.restoreState(state);
         // Suspend even on an error: local grace must remain conservative, and

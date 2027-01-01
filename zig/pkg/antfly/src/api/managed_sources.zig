@@ -16,6 +16,7 @@
 //! Incarnation-fenced configuration for a managed CDC controller. Provider
 //! ownership remains in its durable workflow; Antfly owns CDC execution.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const api = @import("http_server.zig");
 const authorization = local.api_stored_destination_authorization;
@@ -111,7 +112,7 @@ pub fn configure(a: A, server: *api.ApiHttpServer, physical: []const u8, bound_i
         if (!api.permissionsAllow(value.permissions, .table, physical, .admin) or api.hasEffectiveRowFilter(value, physical)) return error.Forbidden;
     }
     if (body.len > 4 * 1024 * 1024) return error.InvalidCreateTableRequest;
-    var parsed = try std.json.parseFromSlice(Input, a, body, .{});
+    var parsed = try record_reader.parseFromSlice(Input, a, body, .{});
     defer parsed.deinit();
     if (parsed.value.replication_sources != .array) return error.InvalidCreateTableRequest;
     var snapshot = (try server.source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;

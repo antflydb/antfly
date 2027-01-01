@@ -2227,6 +2227,7 @@ pub const KernelModule = struct {
     attention_tiles_long_f16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_bf16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_f16kv_d64_token_major: driver_mod.CUfunction = null,
+    attention_tiles_long_f16kv_bf16out_d64_token_major: driver_mod.CUfunction = null,
     attention_tiles_shared_ready: u16 = 0,
     /// Generated from `tile/attention_unmasked.zig` window and register tiles.
     attention_window_tiles_f16_d64: driver_mod.CUfunction = null,
@@ -8278,6 +8279,29 @@ pub const KernelModule = struct {
                 const desc = comptime attention_unmasked.tilesLongF16Kv(width);
                 const function = @field(self, desc.name["antfly_".len..]) orelse return false;
                 return self.launchAttentionTilesKernel(desc, function, null, ctx, dst, q, k, v, mask, batch, seq, heads, dim, scale);
+            }
+        }
+        return false;
+    }
+
+    /// `launchAttentionTilesLongF16Kv` writing BF16 output rows
+    /// (`attention_unmasked.tilesLongF16KvBf16Out`): the same rows rounded
+    /// as the separate BF16 staging rounds them. False where the long F16
+    /// key/value schedule declines or the image lacks the entry.
+    pub fn launchAttentionTilesLongF16KvBf16Out(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, scale: f32) driver_mod.Error!bool {
+        if (batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
+        if (ctx.info.compute_major < 8 or seq < attention_unmasked.tile_long_min_keys) return false;
+        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
+        try checkRawBytes(dst, count * 2);
+        try checkRawBytes(q, count * 4);
+        try checkRawBytes(k, count * 2);
+        try checkRawBytes(v, count * 2);
+        if (k.ptr % 16 != 0 or v.ptr % 16 != 0 or dst.ptr % 4 != 0) return false;
+        inline for (attention_unmasked.tile_long_f16kv_widths) |width| {
+            if (dim == width) {
+                const desc = comptime attention_unmasked.tilesLongF16KvBf16Out(width);
+                const function = @field(self, desc.name["antfly_".len..]) orelse return false;
+                return self.launchAttentionTilesKernel(desc, function, null, ctx, dst, q, k, v, .{}, batch, seq, heads, dim, scale);
             }
         }
         return false;

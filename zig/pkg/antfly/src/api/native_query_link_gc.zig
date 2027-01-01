@@ -17,6 +17,7 @@
 //! the publication lock; traversal and unlinking use a separate collector lease.
 //! The only durable progress required after a crash is the retired tree itself.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const Cancellation = @import("antfly_cancellation").CancellationToken;
 const A = std.mem.Allocator;
@@ -38,7 +39,7 @@ pub fn readRetention(a: A, io: std.Io, bucket: []const u8) !?u64 {
         else => return err,
     };
     defer a.free(bytes);
-    const parsed = std.json.parseFromSlice(Retention, a, bytes, .{}) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Retention, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.CatalogGenerationChanged,
     };

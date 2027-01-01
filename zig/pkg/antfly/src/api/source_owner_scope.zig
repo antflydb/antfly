@@ -15,6 +15,7 @@
 
 //! Shared immutable owner/route qualification for private source reads.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const operation = local.api_operation;
 const metadata = @import("../metadata/api.zig");
@@ -39,7 +40,7 @@ pub const Scope = struct {
     pub fn initWithEpoch(a: A, group: u64, table: []const u8, owner: Owner, allow_refreshed_epoch: bool, context: operation.RequestContext) !Scope {
         try context.ensureActive();
         if (group == 0 or table.len == 0 or table.len > 1024 or context.catalog_route_fence_json.len == 0 or context.catalog_route_fence_json.len > 16384) return error.InvalidCatalogRouteFence;
-        var parsed = try std.json.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        var parsed = try record_reader.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
         errdefer parsed.deinit();
         var fence = parsed.value;
         var routed = owner;

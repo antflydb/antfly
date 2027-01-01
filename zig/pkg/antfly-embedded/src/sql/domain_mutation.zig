@@ -16,6 +16,7 @@
 //! Statement-owned domain provenance. References originate in pinned compiler
 //! descriptors; neither JSON values nor public parameter metadata can mint them.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const catalog = @import("catalog.zig");
 const rows = @import("../schema/domain_row.zig");
 const values = @import("../schema/domain_value.zig");
@@ -45,7 +46,7 @@ pub const Builder = struct {
             inputs[index] = .{ .ordinal = column.storage_ordinal orelse return error.InvalidSqlBackendResponse, .source = if (preserve_existing and !column.generated) reference(column.domain_view) else null };
             index += 1;
         };
-        std.mem.sort(rows.Input, inputs, {}, struct {
+        stable_sort.sort(rows.Input, inputs, {}, struct {
             fn less(_: void, left: rows.Input, right: rows.Input) bool {
                 return left.ordinal < right.ordinal;
             }

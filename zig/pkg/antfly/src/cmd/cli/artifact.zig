@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly_client = @import("antfly-client");
 const cli = @import("mod.zig");
 
@@ -146,7 +147,7 @@ pub fn putArtifactEnrichment(allocator: std.mem.Allocator, io: std.Io, client: *
     };
     defer allocator.free(normalized_json);
 
-    var parsed = std.json.parseFromSlice(antfly_client.types.EnrichmentConfig, allocator, normalized_json, .{}) catch |err| {
+    var parsed = record_reader.parseFromSlice(antfly_client.types.EnrichmentConfig, allocator, normalized_json, .{}) catch |err| {
         cli.argumentError("parsing artifact enrichment file {s}: {}", .{ path, err });
     };
     defer parsed.deinit();

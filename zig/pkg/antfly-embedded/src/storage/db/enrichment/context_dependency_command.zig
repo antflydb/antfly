@@ -34,6 +34,7 @@
 //! command that deletes them in the same commit.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const store = @import("context_dependency_store.zig");
@@ -119,6 +120,14 @@ pub const Command = struct {
         for (self.acks) |d| _ = parseAck(d) catch return error.InvalidContextDependencyCommand;
         if (self.rebuilds.len > max_effects or (self.rebuilds.len != 0 and self.isInbox())) return error.InvalidContextDependencyCommand;
         for (self.rebuilds) |r| if (!isHex(r.artifact) or !isHex(r.doc_key) or r.artifact.len == 0 or r.doc_key.len == 0) return error.InvalidContextDependencyCommand;
+    }
+
+    /// Stamped plans may compare arbitrary inputs, but their effects must
+    /// use the same dependency key space as captured standby effects.
+    /// Notices, acknowledgements and rebuilds derive their own keys.
+    pub fn validateStampedEffects(self: Command, alloc: Allocator) !void {
+        for (self.puts) |put| try validateHexEffectKey(alloc, put.key);
+        for (self.deletes) |key| try validateHexEffectKey(alloc, key);
     }
 
     /// Identity recorded after a successful apply.
@@ -394,9 +403,18 @@ const DecodedEffect = struct {
     }
 };
 
+fn validateHexEffectKey(alloc: Allocator, hex: []const u8) !void {
+    var local: [256]u8 = undefined;
+    const len = hex.len / 2;
+    const key = if (len <= local.len) local[0..len] else try alloc.alloc(u8, len);
+    defer if (len > local.len) alloc.free(key);
+    _ = std.fmt.hexToBytes(key, hex) catch return error.InvalidContextDependencyCommand;
+    if (!contextEffectKey(key)) return error.InvalidContextDependencyCommand;
+}
+
 fn contextEffectKey(key: []const u8) bool {
     const kind = store.docScopedKind(key);
-    return std.mem.startsWith(u8, key, store.familyPrefix(0)[0..3]) or
+    return std.mem.startsWith(u8, key, &store.globalRootPrefix()) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:context_dependency:") or
         kind == store.state_kind or kind == store.history_kind or
         kind == @import("context_notices.zig").shadow_kind;
@@ -603,7 +621,7 @@ pub fn rebuildIntentKeyAlloc(alloc: Allocator, rebuild: Command.Rebuild) ![]u8 {
 
 /// Decode a stored rebuild intent (JSON of `Command.Rebuild`, hex fields).
 pub fn decodeRebuildIntentAlloc(alloc: Allocator, value: []const u8) !struct { artifact: []u8, doc_key: []u8 } {
-    const parsed = try std.json.parseFromSlice(Command.Rebuild, alloc, value, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(Command.Rebuild, alloc, value, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const artifact = try unhexAlloc(alloc, parsed.value.artifact);
     errdefer alloc.free(artifact);
@@ -979,6 +997,53 @@ test "context dependency commands fence inherited publication intent bytes" {
     try testing.expect(memGet(&standby, key) == null);
     try applyCommittedEffects(alloc, &standby_txn, effects.items, .{ .row_digests = true, .inherited_rows = true });
     try testing.expectEqualStrings(inherited_intent, memGet(&standby, key).?);
+}
+
+test "stamped context effects confine plan writes to dependency keys without restricting read evidence" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keys = @import("../../internal_keys.zig");
+    const notices = @import("context_notices.zig");
+    var doc: [264]u8 = @splat('x');
+    doc[3] = 0;
+    const notice = notices.outboxKey(7, 1);
+    const index = notices.outboxIndexKey(@splat(1), &notice);
+    const reserved = keys.globalReplayPrefix(.statement_timeline) ++ [_]u8{0};
+    const foreign = try hexAlloc(a, &reserved);
+    for ([_][]const u8{
+        try store.stateKeyAlloc(a, &doc, "brief"),
+        try store.historyKeyAlloc(a, &doc, "brief", 1),
+        try notices.shadowKeyAlloc(a, &doc),
+        try store.subscriptionKeyAlloc(a, @splat(2), @splat(3), "brief", &doc),
+        &notice,
+        &index,
+        try inboxKeyAlloc(a, "notice"),
+        "\x00\x00__metadata__:context_dependency:host",
+        "\x00\x00__metadata__:context_dependency:reconcile_generation",
+        "\x00\x00__metadata__:context_dependency:generated_pending:follower",
+    }) |key| {
+        const encoded = try hexAlloc(a, key);
+        var plan: Command = .{ .reads = &.{.{ .key = foreign }}, .puts = &.{.{ .key = encoded, .value = "00" }} };
+        try plan.validate();
+        try plan.validateStampedEffects(testing.allocator);
+        plan.puts = &.{};
+        plan.deletes = &.{encoded};
+        try plan.validateStampedEffects(testing.allocator);
+    }
+    for ([_][]const u8{
+        &reserved,
+        try keys.embeddingArtifactKeyForDocumentAlloc(a, &doc, "dense"),
+        "\x00\x00__metadata__:context_dependency_other:host",
+    }) |key| {
+        const encoded = try hexAlloc(a, key);
+        var plan: Command = .{ .puts = &.{.{ .key = encoded, .value = "00" }} };
+        try plan.validate();
+        try testing.expectError(error.InvalidContextDependencyCommand, plan.validateStampedEffects(testing.allocator));
+        plan.puts = &.{};
+        plan.deletes = &.{encoded};
+        try testing.expectError(error.InvalidContextDependencyCommand, plan.validateStampedEffects(testing.allocator));
+    }
 }
 
 test "standby context effects preserve the selected plan and its receipt without rechecking the source" {

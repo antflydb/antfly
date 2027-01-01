@@ -17,6 +17,7 @@
 //! supplies an authenticated full catalog cut and pins its metadata authority.
 //! No peer transport, native table writer, or retained snapshot is admitted.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/api.zig");
@@ -58,7 +59,7 @@ pub const CohortSelection = cohort_selection.CohortSelection;
 const CohortSelectionRecord = cohort_selection.CohortSelectionRecord;
 
 fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: managed_file.Plan, reporter: u64, sequence: u64, selection: CohortSelection, wrapping: ReplicaCheckpointWrappingIds) ![32]u8 {
-    const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     const ticket = parsed.value;
     try ticket.validate(a);
@@ -457,7 +458,7 @@ pub const Node = struct {
     pub fn stageManagedFileRotation(self: Node, a: std.mem.Allocator, io: std.Io, owner: ManagedFileOwnerRef, mounted_ticket: managed_file.Ticket, operator_secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext, input: RotationStage) !void {
         const encoded = try self.fetchManagedFileRotation(a, io, mounted_ticket, catalog, context, .{ .sequence = input.sequence });
         defer a.free(encoded);
-        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.Ticket, a, encoded, .{});
         defer parsed.deinit();
         if (parsed.value.entry.previous_selection) |previous| {
             try Replica.requireRotationFloor(previous.request, try self.readCohortSelection(a, io, mounted_ticket.entry.plan));
@@ -485,7 +486,7 @@ pub const Node = struct {
     fn fencedRotationTicket(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, catalog: ManagedFileCatalog, context: RequestContext, sequence: u64) !std.json.Parsed(managed_file.Ticket) {
         const encoded = try self.fetchManagedFileRotation(a, io, ticket, catalog, context, .{ .sequence = sequence, .recovery = true });
         defer a.free(encoded);
-        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        const parsed = try record_reader.parseFromSlice(managed_file.Ticket, a, encoded, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         errdefer parsed.deinit();
         try parsed.value.validate(a);
         if (parsed.value.reporter != ticket.reporter or !std.meta.eql(parsed.value.entry.plan, ticket.entry.plan))
@@ -538,7 +539,7 @@ pub const Node = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_cohort_attestation_scope = request });
         defer a.free(bytes);
         if (bytes.len > cohort.max_attestation_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(cohort.Scope, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(cohort.Scope, a, bytes, .{});
         defer parsed.deinit();
         var scope = parsed.value;
         const key_id = scope.attestation_pq_key_id;
@@ -559,7 +560,7 @@ pub const Node = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_offer_assignment = request });
         defer a.free(bytes);
         if (bytes.len > managed_file.max_offer_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(managed_file.OfferRequest, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.OfferRequest, a, bytes, .{});
         defer parsed.deinit();
         if (!std.meta.eql(parsed.value, expected) or !std.meta.eql(parsed.value.slot.identity, request.identity)) return error.StoreRootEnrollmentChanged;
         const path = try self.registry.keyringPath(a, io, .{ .bytes = expected.scope.primary_policy });
@@ -1047,7 +1048,7 @@ pub const ManagedFileSweep = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_work_page = request });
         defer a.free(bytes);
         if (bytes.len > page_size * 512) return error.InvalidManagedFileWorkPage;
-        const page = try std.json.parseFromSlice(managed_file.WorkPage, a, bytes, .{});
+        const page = try record_reader.parseFromSlice(managed_file.WorkPage, a, bytes, .{});
         defer page.deinit();
         try page.value.validate(request);
 
@@ -1075,7 +1076,7 @@ pub const ManagedFileSweep = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_raft_bootstrap_ticket = request });
         defer a.free(bytes);
         if (bytes.len > managed_file.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
-        const ticket = try std.json.parseFromSlice(managed_file.BootstrapTicket, a, bytes, .{});
+        const ticket = try record_reader.parseFromSlice(managed_file.BootstrapTicket, a, bytes, .{});
         defer ticket.deinit();
         const plan = ticket.value.file.entry.plan;
         if (plan.group.namespace.table_id != item.table_id or !std.mem.eql(u8, &plan.expected.file_id, &item.file_id))
@@ -1102,7 +1103,7 @@ pub const ManagedFileSweep = struct {
         try context.ensureActive();
         const result = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = ack } } });
         defer a.free(result);
-        const status = try std.json.parseFromSlice(managed_file.Status, a, result, .{});
+        const status = try record_reader.parseFromSlice(managed_file.Status, a, result, .{});
         defer status.deinit();
         if (status.value.phase != .installed or !std.mem.eql(u8, &status.value.file_id, &item.file_id)) return error.MetadataMutationOutcomeUnknown;
     }
@@ -1149,7 +1150,7 @@ fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: man
         .selection_generation = generation orelse 0,
     }, &output));
     defer abi.antfly_storage_owner_buffer_destroy(&output);
-    const parsed = try std.json.parseFromSlice(?managed_file.Acknowledgment, a, output.slice(), .{});
+    const parsed = try record_reader.parseFromSlice(?managed_file.Acknowledgment, a, output.slice(), .{});
     defer parsed.deinit();
     return parsed.value;
 }
@@ -1273,20 +1274,18 @@ pub const ManagedFileOwner = struct {
         apply_versioned: local.storage_lite_protected_documents.CommittedPosition,
     };
 
-    pub fn readRow(self: *ManagedFileOwner, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool) !?ManagedReadRow {
+    pub fn readRow(self: *ManagedFileOwner, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool, context: *const RequestContext) !?ManagedReadRow {
+        try context.ensureActive();
         return switch (self.selected.owner) {
             .document => |owner| blk: {
-                if (!versioned) break :blk .{ .json = (try owner.get(a, token, key, decrypt)) orelse return null };
+                if (!versioned) break :blk .{ .json = (try owner.getControlled(a, token, key, decrypt, context)) orelse return null };
                 var version: u64 = undefined;
-                const json = (try owner.getVersioned(a, token, key, decrypt, &version)) orelse return null;
+                const json = (try owner.getProjectedVersionedControlled(a, token, key, decrypt, &version, context)) orelse return null;
                 break :blk .{ .json = json, .version = version };
             },
             .relational => |owner| blk: {
                 var version: u64 = undefined;
-                const row = (try if (versioned)
-                    owner.getVersioned(a, token, key, decrypt, &version)
-                else
-                    owner.get(a, token, key, decrypt)) orelse return null;
+                const row = (try owner.getControlled(a, token, key, decrypt, if (versioned) &version else null, context)) orelse return null;
                 break :blk .{
                     .json = .{ .bytes = row.public_json },
                     .private_value = row.private_value,
@@ -1640,14 +1639,47 @@ pub const ManagedFileOwnerRef = struct {
     }
 
     pub fn readRow(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool) !?ManagedReadRow {
-        if (!linked) return self.native.readRow(a, token, key, decrypt, versioned);
+        return self.readRowControlled(a, token, key, decrypt, versioned, &.{});
+    }
+
+    pub fn readRowControlled(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool, controls: *const RequestContext) !?ManagedReadRow {
+        const context = try controls.platformDeadline();
+        var result = if (linked)
+            try self.readLinkedRow(a, token, key, decrypt, versioned, &context)
+        else
+            try self.native.readRow(a, token, key, decrypt, versioned, &context);
+        errdefer if (result) |*row| row.deinit(a);
+        // A miss and the final copy out of a linked owner are observable too.
+        try context.ensureActive();
+        return result;
+    }
+
+    fn readLinkedRow(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool, context: *const RequestContext) !?ManagedReadRow {
         const abi = @import("kernel_owner_abi");
+        const Cancellation = struct {
+            fn probe(ptr: ?*anyopaque) callconv(.c) u8 {
+                const value: *const RequestContext = @ptrCast(@alignCast(ptr.?));
+                return @intFromBool(value.cancellation.isCancelled());
+            }
+
+            fn checkpoint(ptr: ?*anyopaque) callconv(.c) abi.Status {
+                const value: *const RequestContext = @ptrCast(@alignCast(ptr.?));
+                value.cancellation.check() catch |err| return @import("kernel_error_identity").statusFromError(err);
+                return .ok;
+            }
+        };
+        const active = context.cancellation.ptr != null;
         var row: abi.ManagedFileReadResult = .{};
         defer abi.antfly_managed_file_read_result_destroy(&row);
         const request: abi.ManagedFileReadRequest = .{
             .decrypt = @intFromBool(decrypt),
             .token = .fromSlice(token),
             .key = .fromSlice(key),
+            .has_execution_deadline = @intFromBool(context.deadline_ns != null),
+            .execution_deadline_ns = context.deadline_ns orelse 0,
+            .cancellation_ctx = if (active) @ptrCast(@constCast(context)) else null,
+            .cancellation_fn = if (active) Cancellation.probe else null,
+            .checkpoint_fn = if (active and context.cancellation.check_fn != null) Cancellation.checkpoint else null,
         };
         var version: abi.ManagedFileReadVersion = .{};
         const status = if (versioned)
@@ -1671,12 +1703,19 @@ pub const ManagedFileOwnerRef = struct {
         if (!linked) return .{ .native = try self.native.openRange(token, options) };
         const abi = @import("kernel_owner_abi");
         if (options.private_columns.len > local.storage_lite_protected_documents.definition.max_protected_fields or
-            options.conditions.len > 256) return error.InvalidArgument;
+            options.conditions.len > RangeOptions.max_conditions or !RangeOptions.validPublicKeys(options.public_primary_keys)) return error.InvalidArgument;
         if (options.lower) |bound| if (bound.key.len == 0) return error.InvalidArgument;
         if (options.upper) |bound| if (bound.key.len == 0) return error.InvalidArgument;
         const names = try a.alloc(abi.BorrowedBytes, options.private_columns.len);
         defer a.free(names);
         for (options.private_columns, names) |name, *out| out.* = .fromSlice(name);
+        const projected = options.public_columns orelse &.{};
+        if (projected.len > RangeOptions.max_public_columns) return error.InvalidArgument;
+        var public_names: [RangeOptions.max_public_columns]abi.BorrowedBytes = undefined;
+        for (projected, 0..) |name, i| public_names[i] = .fromSlice(name);
+        const public_keys = try a.alloc(abi.BorrowedBytes, options.public_primary_keys.len);
+        defer a.free(public_keys);
+        for (options.public_primary_keys, public_keys) |key, *out| out.* = .fromSlice(key);
         const conditions = try a.alloc(abi.ManagedFileRangeCondition, options.conditions.len);
         defer a.free(conditions);
         for (options.conditions, conditions) |condition, *out| {
@@ -1708,8 +1747,16 @@ pub const ManagedFileOwnerRef = struct {
             .upper_inclusive = @intFromBool(if (options.upper) |bound| bound.inclusive else true),
             .private_columns = if (names.len != 0) names.ptr else null,
             .private_count = @intCast(names.len),
+            .project_public = @intFromBool(options.public_columns != null),
+            .public_columns = if (projected.len != 0) &public_names else null,
+            .public_count = @intCast(projected.len),
             .conditions = if (conditions.len != 0) conditions.ptr else null,
             .condition_count = @intCast(conditions.len),
+            .public_primary_keys = if (public_keys.len != 0) public_keys.ptr else null,
+            .public_primary_key_count = @intCast(public_keys.len),
+            .candidate_column = .fromSlice(if (options.public_candidates) |order| order.column else ""),
+            .candidate_count = if (options.public_candidates) |order| order.count else 0,
+            .candidate_descending = if (options.public_candidates) |order| @intFromBool(order.descending) else 0,
         }, &cursor));
         return .{ .native = cursor orelse return error.BackendRuntimeUnavailable };
     }
@@ -1738,7 +1785,7 @@ pub const ManagedFileOwnerRef = struct {
             if (!linked) return self.native.next(a, token, budget);
             try budget.validate();
             if (budget.native_cells) return error.InvalidArgument;
-            var output: PageReceiver = .{ .alloc = a, .row_limit = budget.rows };
+            var output: PageReceiver = .{ .alloc = a, .budget = budget };
             errdefer if (output.page) |*page| page.deinit(a);
             try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_range_next(self.native, &.{
                 .token = .fromSlice(token),
@@ -1753,14 +1800,22 @@ pub const ManagedFileOwnerRef = struct {
 
         const PageReceiver = struct {
             alloc: std.mem.Allocator,
-            row_limit: usize,
+            budget: Budget,
             page: ?Page = null,
 
-            fn consume(raw: ?*anyopaque, records: ?[*]const abi.ManagedFileRangeRow, count: u32, more: u8) callconv(.c) abi.Status {
+            fn consume(raw: ?*anyopaque, records: ?[*]const abi.ManagedFileRangeRow, count: u32, more: u8, native: *const abi.ManagedFileRangeWork) callconv(.c) abi.Status {
                 const self: *PageReceiver = @ptrCast(@alignCast(raw orelse return .invalid_argument));
-                if (self.page != null or more > 1 or count > self.row_limit or (count != 0 and records == null)) return .invalid_argument;
+                const work: ManagedColumnTable.RangeCursor.Work = .{
+                    .records_examined = native.records_examined,
+                    .primary_lookups = native.primary_lookups,
+                    .public_scores = native.public_scores,
+                    .projected_bytes = native.projected_bytes,
+                };
+                if (self.page != null or more > 1 or count > self.budget.rows or (count != 0 and records == null) or
+                    !work.valid(self.budget.records, self.budget.output_bytes, count)) return .invalid_argument;
                 const input = if (records) |rows| rows[0..count] else &.{};
                 self.page = self.copy(input, more != 0) catch |err| return @import("kernel_error_identity").statusFromError(err);
+                self.page.?.work = work;
                 return .ok;
             }
 
@@ -1979,7 +2034,7 @@ pub const ManagedFileOwnerRef = struct {
             .operator_secret = .fromSlice(secret),
         }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
-        const parsed = try std.json.parseFromSlice(managed_file.Acknowledgment, a, output.slice(), .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.Acknowledgment, a, output.slice(), .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -3542,7 +3597,7 @@ pub const Replica = struct {
         defer dir.close(io);
         const stored = try dir.readFileAlloc(io, "rotation.json", a, .limited(managed_file.max_command_bytes));
         defer a.free(stored);
-        const parsed = try std.json.parseFromSlice(managed_file.Rotation, a, stored, .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.Rotation, a, stored, .{});
         defer parsed.deinit();
         const intent = parsed.value;
         if (!intent.local_capture or intent.sequence != sequence) return error.InvalidManagedApplyIdentity;
@@ -4015,21 +4070,14 @@ pub const Replica = struct {
         try decision.validate(a, request.current);
         const installation = try self.installSuccessor(a, io, node, status, request, null);
         const slot = self.membership_slot orelse return error.PlacementNotReady;
-        const message = try decision.mountedMessage(a, request.current, &self.wal, status, slot.owner, recipients, .{
+        _ = try decision.mountedMessage(a, request.current, &self.wal, status, slot.owner, recipients, .{
             .selected = request.selection(),
             .recipient = installation.recipient(),
         });
         var root = try node.matchingRoot(a, io, request.ticket);
         defer std.crypto.secureZero(u8, &root.seed);
-        const signer: @import("../raft/transport/managed_checkpoint_signer.zig").Owner = .{
-            .incarnation = root.root_incarnation,
-            .classical_public_key = root.public_key,
-        };
         const voter = request.current.voters[@intCast(slot.owner.replica - 1)];
-        const result: checkpoint_activation.Approval = .{
-            .classical = try root.sign(&message),
-            .pq = try signer.sign(a, io, node.replica_root_dir, voter.pq_key_id, &message, .raft_checkpoint_policy_activation),
-        };
+        const result = try checkpoint_activation.Approval.issue(a, io, node.replica_root_dir, voter, decision.cut, &root);
         _ = try decision.verifyApproval(request.current, voter.node, &result);
         try request.floor.require(request.current.replacement());
         return result;

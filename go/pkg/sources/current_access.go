@@ -72,7 +72,15 @@ func (c *CollaborationConnector) AuthorizeInventory(ctx context.Context, r Reque
 				delay = 0
 			}
 		}
-		if time.Since(started)+delay >= c.accessAuditWindow {
+		// Preserve the provider cooldown for the scheduler when this
+		// worker cannot finish the wait within its remaining budget.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
+			return err
+		}
+		if delay >= c.accessAuditWindow-time.Since(started) {
 			return err
 		}
 		if c.accessWait != nil {
@@ -133,6 +141,31 @@ func (c *CollaborationConnector) authorizeInventoryOnce(ctx context.Context, r R
 			}
 		}
 		return nil
+	}
+	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "gmail" && len(inventory.Objects) != 0 {
+		// A mailbox grant alone cannot renew deleted or de-selected mail.
+		// Check parent IDs (also for attachments) against a live listing
+		// with exactly the ingestion label filters. New mail is harmless.
+		var account string
+		// Check every retained identity before reporting a changed selection,
+		// including when the mailbox or selected label is now empty.
+		parents := make(map[string]struct{}, len(inventory.Objects))
+		for _, item := range inventory.Objects {
+			var ref collaborationRef
+			if json.Unmarshal([]byte(configString(item.Metadata, "acquisition")), &ref) != nil ||
+				ref.Resource != "gmail" || ref.Container == "" || (account != "" && ref.Container != account) || !googleFileID(ref.ID) {
+				return ErrInvalidInput
+			}
+			if r.SourceNamespace != "" {
+				id, _ := c.collaborationIdentity(r.SourceNamespace, ref)
+				if item.ID != id {
+					return ErrInvalidInput
+				}
+			}
+			account = ref.Container
+			parents[gmailSelectionKey(account, ref.ID)] = struct{}{}
+		}
+		return c.checkGmailParents(ctx, config, acquisitionKey(account), parents)
 	}
 	for _, item := range inventory.Objects {
 		var ref collaborationRef
@@ -201,6 +234,77 @@ func (c *CollaborationConnector) checkedAuthority(key string, check func() error
 	}
 	c.scopeChecks[key] = time.Now()
 	return nil
+}
+
+// Discovery can lose a parent before the application has an inventory to
+// checkpoint. Keep only its opaque identity in this acquisition. A retry
+// must resolve it first, before a cursor fallback can select a new parent.
+type gmailParentCheck struct {
+	Account string `json:"account_key"`
+	Parent  string `json:"parent_key"`
+}
+
+func (c *CollaborationConnector) pendingGmailParent(ctx context.Context, config CollaborationConfig, key string, change *ParentChangeError) error {
+	var pending gmailParentCheck
+	if change != nil {
+		pending = gmailParentCheck{Account: acquisitionKey(change.account), Parent: change.SelectionKey()}
+		if c.Cache != nil {
+			raw, err := json.Marshal(pending)
+			if err != nil {
+				return err
+			}
+			if err := saveAcquisitionState(ctx, c.Cache, key, raw); err != nil {
+				return err
+			}
+		}
+	} else {
+		raw, found, err := c.Cache.Load(ctx, key)
+		if err != nil || !found {
+			return err
+		}
+		if json.Unmarshal(raw, &pending) != nil || !validContentSHA(pending.Account) || !validContentSHA(pending.Parent) {
+			return ErrInventoryIncomplete
+		}
+	}
+	if err := c.checkGmailParents(ctx, config, pending.Account, map[string]struct{}{pending.Parent: {}}); err != nil {
+		return err
+	}
+	if change != nil {
+		return change
+	}
+	// The failed parent is still selected. An unrelated removal must not
+	// turn this unconfirmed failure into an automatic inventory refresh.
+	return ErrInventoryIncomplete
+}
+
+// checkGmailParents consumes a private set of required message keys. Both
+// discovery and publication audits need a live, complete view of the same
+// account, labels and content grant. No acquisition cache or preview limit
+// applies. A partial listing can never establish that a message disappeared.
+func (c *CollaborationConnector) checkGmailParents(ctx context.Context, config CollaborationConfig, accountKey string, parents map[string]struct{}) error {
+	live := *c
+	live.Cache = nil
+	live.scopeChecks = nil
+	config.preview = false
+	if err := live.checkGmailContentAccess(ctx); err != nil {
+		return err
+	}
+	current, err := live.gmailAccount(ctx)
+	if err != nil {
+		return err
+	}
+	if acquisitionKey(current) != accountKey {
+		return ErrInvalidInput
+	}
+	if err := live.visitGmailSelection(ctx, config, func(id string) {
+		delete(parents, gmailSelectionKey(current, id))
+	}); err != nil {
+		return err
+	}
+	if len(parents) == 0 {
+		return nil
+	}
+	return &SelectionChangeError{missing: parents}
 }
 
 // Gmail search is unavailable to gmail.metadata credentials. A one-result,

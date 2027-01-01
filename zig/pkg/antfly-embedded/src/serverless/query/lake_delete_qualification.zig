@@ -16,6 +16,7 @@
 //! Query-owned delete authority. Selected views share one fresh qualification;
 //! no provider clients, callbacks or version authority enter resident caches.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const iceberg = @import("lake_iceberg_snapshot.zig");
 const external = @import("../external_source/types.zig");
 const storage = @import("../../storage/object_storage.zig");
@@ -98,7 +99,7 @@ pub const Qualification = struct {
             const result = try a.alloc(usize, selected.count());
             var it = selected.keyIterator();
             for (result) |*index| index.* = it.next().?.*;
-            std.mem.sort(usize, result, {}, std.sort.asc(usize));
+            stable_sort.sort(usize, result, {}, std.sort.asc(usize));
             return result;
         }
     };
@@ -186,9 +187,9 @@ pub const Qualification = struct {
             } else try data.unknown.append(a, index);
         }
         var scopes = data.scopes.valueIterator();
-        while (scopes.next()) |indices| std.mem.sort(usize, indices.items, data, Data.less);
-        std.mem.sort(usize, data.global.items, data, Data.less);
-        std.mem.sort(usize, data.unknown.items, data, Data.less);
+        while (scopes.next()) |indices| stable_sort.sort(usize, indices.items, data, Data.less);
+        stable_sort.sort(usize, data.global.items, data, Data.less);
+        stable_sort.sort(usize, data.unknown.items, data, Data.less);
     }
     fn build(self: *Qualification, client: storage.ObjectStorage, plan: iceberg.IcebergDeletePlan, context: Context) !Data {
         const a = self.arena.allocator();

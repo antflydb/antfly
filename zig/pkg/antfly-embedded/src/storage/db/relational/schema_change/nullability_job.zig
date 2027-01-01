@@ -19,6 +19,7 @@
 //! Public/generic topology admission remains guarded until the complete owner,
 //! metadata, standby and installation protocol is integrated.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const schema = @import("../../../schema.zig");
 const api = @import("../../../../schema/mod.zig");
@@ -512,39 +513,39 @@ pub const Candidate = struct {
     pub fn fromPreparationInputs(a: A, raw: []const u8, table_id: u64, purpose: contract.Purpose, control: projection.Control) !Candidate {
         const view = try parts(raw);
         var result: Candidate = if (purpose == .foreign_key_source) block: {
-            var config = try std.json.parseFromSlice(foreign_validation.SourceConfig, a, view[3], .{ .ignore_unknown_fields = false });
+            var config = try record_reader.parseFromSlice(foreign_validation.SourceConfig, a, view[3], .{ .ignore_unknown_fields = false });
             defer config.deinit();
             break :block try initForeignKeySource(a, table_id, view[0], view[1], view[2], config.value, control);
         } else if (purpose == .foreign_key_parent) block: {
             if (!std.mem.eql(u8, view[0], view[1])) return error.InvalidSchemaValidationJob;
-            var config = try std.json.parseFromSlice(foreign_validation.ParentConfig, a, view[3], .{ .ignore_unknown_fields = false });
+            var config = try record_reader.parseFromSlice(foreign_validation.ParentConfig, a, view[3], .{ .ignore_unknown_fields = false });
             defer config.deinit();
             break :block try initForeignKeyParent(a, table_id, view[0], view[2], config.value, control);
         } else if (purpose == .enum_epoch or purpose == .domain_not_null) block: {
-            var epoch = try std.json.parseFromSlice(contract.EnumEpoch, a, view[3], .{ .ignore_unknown_fields = false });
+            var epoch = try record_reader.parseFromSlice(contract.EnumEpoch, a, view[3], .{ .ignore_unknown_fields = false });
             defer epoch.deinit();
             var candidate = try initTypeEpoch(a, table_id, view[0], view[1], view[2], epoch.value, control);
             errdefer candidate.deinit();
             if (candidate.purpose != purpose) return error.InvalidSchemaValidationJob;
             break :block candidate;
         } else if (purpose == .sequence_default_removal) block: {
-            var selected = try std.json.parseFromSlice(@import("../../../../system_catalog/column_sequences.zig").DefaultRetirement, a, view[3], .{ .ignore_unknown_fields = false });
+            var selected = try record_reader.parseFromSlice(@import("../../../../system_catalog/column_sequences.zig").DefaultRetirement, a, view[3], .{ .ignore_unknown_fields = false });
             defer selected.deinit();
             break :block try initDefaultRetirement(a, table_id, view[0], view[1], view[2], selected.value, control);
         } else if (purpose == .partition_membership) block: {
-            var selected = try std.json.parseFromSlice(@import("../../../../schema/table_partitions.zig").Transition, a, view[3], .{ .ignore_unknown_fields = false });
+            var selected = try record_reader.parseFromSlice(@import("../../../../schema/table_partitions.zig").Transition, a, view[3], .{ .ignore_unknown_fields = false });
             defer selected.deinit();
             break :block try initPartitionMembership(a, table_id, view[0], view[1], view[2], selected.value, control);
         } else if (purpose == .dependent_object_retirement) block: {
-            var selected = try std.json.parseFromSlice(@import("../../../../system_catalog/dependency_retirement.zig").Selection, a, view[3], .{ .ignore_unknown_fields = false });
+            var selected = try record_reader.parseFromSlice(@import("../../../../system_catalog/dependency_retirement.zig").Selection, a, view[3], .{ .ignore_unknown_fields = false });
             defer selected.deinit();
             break :block try initDependencyRetirement(a, table_id, view[0], view[1], view[2], selected.value, control);
         } else if (purpose == .object_rename) block: {
-            var renames = try std.json.parseFromSlice([]const @import("../../../../system_catalog/object_annotations.zig").Rename, a, view[3], .{});
+            var renames = try record_reader.parseFromSlice([]const @import("../../../../system_catalog/object_annotations.zig").Rename, a, view[3], .{});
             defer renames.deinit();
             break :block try initObjectRename(a, table_id, view[0], view[1], view[2], renames.value, control);
         } else if (purpose == .not_null) block: {
-            var names = try std.json.parseFromSlice([]const []const u8, a, view[3], .{});
+            var names = try record_reader.parseFromSlice([]const []const u8, a, view[3], .{});
             defer names.deinit();
             break :block try init(a, table_id, view[0], view[1], view[2], names.value, control);
         } else return error.InvalidSchemaValidationJob;

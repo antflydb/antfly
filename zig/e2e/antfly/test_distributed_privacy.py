@@ -89,6 +89,21 @@ def _exercise_scan(cluster, replicated_api, mode):
     assert reader.get(path + "/findings")["findings"] == []
     assert reader.post(path + "/findings", {"limit": 1})["findings"] == []
 
+    def recovered_hits():
+        reply = reader._request(
+            "POST",
+            scoped + "/query",
+            {"full_text_search": {"match_all": {}}, "limit": 10},
+        )
+        if reply.status_code == 503:
+            return None
+        assert reply.status_code == 200, reply.text
+        return reply.json()["responses"][0]["hits"]["hits"]
+
+    hits = wait_until(recovered_hits, timeout_s=30, interval_s=0.2)
+    assert hits is not None and [hit["_id"] for hit in hits] == ["null"], hits
+    assert hits[0]["_source"]["body"] is None, hits
+
     # A quorum can serve reads before it assigns a worker. Wait for the
     # assignment so that the non-idempotent scan is submitted exactly once.
     if cluster.backend == "quepaxa":

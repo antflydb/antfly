@@ -17,9 +17,12 @@
 //! regular file under an exclusive generation lease, recording a durable byte
 //! cursor; then use the same source conversion/verifier as online migration.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const db = @import("antfly_local_sources").storage_db_db;
 const contract = @import("antfly_local_sources").common_vector_migration;
 const files = @import("../common/migration_files.zig");
+const snapshot_files = @import("snapshot_files.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const platform = @import("antfly_platform");
 const Allocator = std.mem.Allocator;
@@ -62,12 +65,12 @@ fn boundary(point: Boundary) !void {
 fn readJson(comptime T: type, alloc: Allocator, io: std.Io, path: []const u8) !std.json.Parsed(T) {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024 * 1024));
     defer alloc.free(bytes);
-    return try std.json.parseFromSlice(T, alloc, bytes, .{ .allocate = .alloc_always });
+    return try record_reader.parseFromSlice(T, alloc, bytes, .{ .allocate = .alloc_always });
 }
 fn save(alloc: Allocator, io: std.Io, path: []const u8, value: anytype) !void {
     const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
     defer alloc.free(encoded);
-    try files.writeAtomic(alloc, io, path, encoded);
+    try files.writeAtomic(io, path, .{ .vector_maintenance = encoded });
 }
 fn exists(io: std.Io, path: []const u8) !bool {
     std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
@@ -91,10 +94,11 @@ fn inventory(alloc: Allocator, io: std.Io, root: []const u8) ![]Entry {
         if (entry.kind != .file) return error.VectorMigrationUnsupportedFile;
         if (std.mem.eql(u8, entry.path, contract.offline_fence_file) or
             std.mem.eql(u8, entry.path, progress_file) or std.mem.endsWith(u8, entry.path, ".migration-tmp")) continue;
-        const stat = try dir.statFile(io, entry.path, .{});
+        const stat = try dir.statFile(io, entry.path, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return error.VectorMigrationUnsupportedFile;
         try result.append(alloc, .{ .path = try alloc.dupe(u8, entry.path), .size = stat.size });
     }
-    std.mem.sort(Entry, result.items, {}, struct {
+    stable_sort.sort(Entry, result.items, {}, struct {
         fn less(_: void, a: Entry, b: Entry) bool {
             return std.mem.lessThan(u8, a.path, b.path);
         }
@@ -114,14 +118,19 @@ fn copyChunk(alloc: Allocator, io: std.Io, live: []const u8, staging: []const u8
     const to = try std.fs.path.join(alloc, &.{ staging, entry.path });
     defer alloc.free(to);
     const count: usize = @intCast(@min(buffer.len, entry.size - progress.offset));
-    var input = try std.Io.Dir.cwd().openFile(io, from, .{});
-    defer input.close(io);
-    if ((try input.stat(io)).size != entry.size) return error.SourceFileChanged;
-    if (try input.readPositionalAll(io, buffer[0..count], progress.offset) != count) return error.SourceFileChanged;
+    // Copy the fenced generation's physical bytes without decoding or
+    // re-enrolling them. Both names must still select these files at ack.
+    const input = try snapshot_files.Published.openFile(io, .cwd(), from, null, error.SourceFileChanged);
+    defer input.file.close(io);
+    if (input.before.size != entry.size) return error.SourceFileChanged;
+    if (try input.file.readPositionalAll(io, buffer[0..count], progress.offset) != count) return error.SourceFileChanged;
     const parent = std.fs.path.dirname(to).?;
     try fs.createDirPathPortable(io, parent);
-    var output = try std.Io.Dir.cwd().createFile(io, to, .{ .read = true, .truncate = false });
+    const output = try snapshot_files.create(io, .cwd(), to, .preserve);
     defer output.close(io);
+    // Never fill a missing, already acknowledged prefix with sparse zeros.
+    if (progress.offset != 0 and (try output.stat(io)).size < progress.offset)
+        return error.VectorMigrationCopyMismatch;
     try output.writePositionalAll(io, buffer[0..count], progress.offset);
     if (progress.offset + count == entry.size) try output.setLength(io, entry.size);
     try output.sync(io);
@@ -141,6 +150,9 @@ fn copyChunk(alloc: Allocator, io: std.Io, live: []const u8, staging: []const u8
     try boundary(.chunk_synced);
     if (try output.readPositionalAll(io, verify[0..count], progress.offset) != count or
         !std.mem.eql(u8, buffer[0..count], verify[0..count])) return error.VectorMigrationCopyMismatch;
+    try input.requireCurrent(io, .cwd());
+    const staged: snapshot_files.Published = .{ .file = output, .path = to, .before = try output.stat(io) };
+    try staged.requireCurrent(io, .cwd());
     progress.offset += count;
     progress.copied_bytes += count;
     if (progress.offset == entry.size) {
@@ -175,7 +187,7 @@ pub fn run(alloc: Allocator, io: std.Io, root: []const u8, request: contract.Req
         defer source.close();
         if (try source.vectorMigrationStatus(alloc)) |raw| {
             defer alloc.free(raw);
-            var job = try std.json.parseFromSlice(contract.Job, alloc, raw, .{});
+            var job = try record_reader.parseFromSlice(contract.Job, alloc, raw, .{});
             defer job.deinit();
             if (std.mem.eql(u8, job.value.job_id, request.job_id) and job.value.mode == .offline and job.value.phase == .complete) {
                 if (!std.meta.eql(job.value.budget, request.budget)) return error.VectorMigrationIdempotencyConflict;
@@ -233,8 +245,10 @@ pub fn run(alloc: Allocator, io: std.Io, root: []const u8, request: contract.Req
     var steps: usize = 0;
     const buffer = try alloc.alloc(u8, @intCast(request.budget.batch_bytes));
     defer alloc.free(buffer);
+    defer std.crypto.secureZero(u8, buffer);
     const verify = try alloc.alloc(u8, buffer.len);
     defer alloc.free(verify);
+    defer std.crypto.secureZero(u8, verify);
     while (!progress.copy_complete) {
         if (options.max_steps != 0 and steps >= options.max_steps) return .pending;
         if (progress.file > fence.value.entries.len) return error.InvalidVectorMigrationState;
@@ -301,7 +315,7 @@ pub fn run(alloc: Allocator, io: std.Io, root: []const u8, request: contract.Req
             const raw = (try target.vectorMigrationStatus(alloc)).?;
             defer alloc.free(raw);
             if (options.progress_fn) |callback| try callback(options.progress_ctx, raw);
-            var job = try std.json.parseFromSlice(contract.Job, alloc, raw, .{});
+            var job = try record_reader.parseFromSlice(contract.Job, alloc, raw, .{});
             defer job.deinit();
             if (job.value.phase == .complete) break;
             if (options.max_steps != 0 and steps >= options.max_steps) return .pending;
@@ -341,7 +355,7 @@ pub fn cancel(alloc: Allocator, io: std.Io, root: []const u8, request: contract.
         if (source.local_execution.table_storage.dense_embeddings != .primary_lsm) return error.VectorMigrationAlreadyPublished;
         if (try source.vectorMigrationStatus(alloc)) |raw| {
             defer alloc.free(raw);
-            var job = try std.json.parseFromSlice(contract.Job, alloc, raw, .{});
+            var job = try record_reader.parseFromSlice(contract.Job, alloc, raw, .{});
             defer job.deinit();
             if (job.value.active() or job.value.published()) return error.VectorMigrationAlreadyExists;
         }
@@ -456,66 +470,133 @@ test "source vector migration copy crash model loses unsynced intermediate direc
 }
 
 test "source vector migration copy resumes durable chunks after directory sync failure and power loss" {
+    const vopr = @import("vopr");
     const alloc = std.testing.allocator;
-    const bytes = "first-second-third";
     inline for (.{ "empty", "data" }) |name| {
         inline for (.{ "parent_failure", "parent_retry", "chunk_synced", "cursor_synced" }) |fault| {
-            var sim = try @import("vopr").vopr_io.VoprIo.init(.{});
+            var sim = try vopr.vopr_io.VoprIo.init(.{ .task_allocator = alloc });
             defer sim.deinit();
-            var vtable = sim.io().vtable.*;
-            vtable.fileSync = CopyCrashTest.sync;
-            const io = std.Io{ .userdata = &sim, .vtable = &vtable };
-            try fs.createDirPathPortable(io, "/live/indexes/model/runs");
-            const expected = if (std.mem.eql(u8, name, "empty")) "" else bytes;
-            var source = try std.Io.Dir.cwd().createFile(io, "/live/indexes/model/runs/" ++ name, .{});
-            try source.writeStreamingAll(io, expected);
-            try source.sync(io);
-            source.close(io);
-            try sim.files.syncNamespace(); // The fenced source predates copying.
-            try fs.createDirPathPortable(io, "/stage");
-            const entry = Entry{ .path = "indexes/model/runs/" ++ name, .size = expected.len };
-            var progress = Progress{ .job_id = "copy" };
-            var buffer: [6]u8 = undefined;
-            var verify: [6]u8 = undefined;
-            const fail_parent = std.mem.startsWith(u8, fault, "parent_");
-            CopyCrashTest.fail_directory = if (fail_parent) "/stage/indexes" else null;
-            CopyCrashTest.stop_at = if (std.mem.eql(u8, fault, "chunk_synced")) .chunk_synced else if (std.mem.eql(u8, fault, "cursor_synced")) .cursor_synced else null;
-            test_boundary = CopyCrashTest.stop;
-            defer {
-                test_boundary = null;
-                CopyCrashTest.fail_directory = null;
-                CopyCrashTest.stop_at = null;
-            }
-            try std.testing.expectError(if (fail_parent) error.InputOutput else error.InjectedMigrationCrash, copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify));
-            CopyCrashTest.fail_directory = null;
-            CopyCrashTest.stop_at = null;
-            // Also retry without a crash: already-existing directories from a
-            // failed attempt must still be synced before publishing progress.
-            if (std.mem.eql(u8, fault, "parent_retry"))
-                try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
-            // Discard all volatile file data, directory entries and handles.
-            // Reload the acknowledged cursor after every subsequent chunk too.
-            while (true) {
-                try CopyCrashTest.crash(&sim);
-                progress = .{ .job_id = "copy" };
-                if (try exists(io, "/stage/" ++ progress_file)) {
-                    var saved = try readJson(Progress, alloc, io, "/stage/" ++ progress_file);
-                    defer saved.deinit();
-                    progress = saved.value;
-                    progress.job_id = "copy";
-                    inline for (.{ "/stage", "/stage/indexes", "/stage/indexes/model", "/stage/indexes/model/runs" }) |parent| {
-                        try std.testing.expect(try exists(io, parent));
-                    }
-                    const copied = try std.Io.Dir.cwd().readFileAlloc(io, "/stage/indexes/model/runs/" ++ name, alloc, .limited(1024));
-                    defer alloc.free(copied);
-                    const acknowledged = if (progress.file == 1) expected.len else progress.offset;
-                    try std.testing.expectEqualSlices(u8, expected[0..@intCast(acknowledged)], copied[0..@intCast(acknowledged)]);
-                    if (progress.file == 1) try std.testing.expectEqualSlices(u8, expected, copied);
+            // Atomic control-file publication masks cancellation during cleanup.
+            // Run the real publisher in a simulated task so cancellation state
+            // is tracked even when the simulated filesystem loses power.
+            const Case = struct {
+                fn run(runtime: *vopr.vopr_io.VoprIo) !void {
+                    return exerciseCopyCrash(runtime, name, fault);
                 }
-                if (progress.file == 1) break;
-                try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
+            };
+            var future = try sim.io().concurrent(Case.run, .{&sim});
+            const scheduler = sim.scheduler();
+            var ready: vopr.transition.List = .{};
+            defer ready.deinit(alloc);
+            var sink: vopr.event.Sink = .{};
+            defer sink.deinit(alloc);
+            while (!scheduler.quiescent()) {
+                ready.items.clearRetainingCapacity();
+                try scheduler.enumerateReady(&ready, alloc);
+                try std.testing.expectEqual(@as(usize, 1), ready.items.items.len);
+                try scheduler.executeReady(ready.items.items[0].id, &sink, alloc);
             }
+            try future.await(sim.io());
             try sim.ensureNoCapabilityViolation();
         }
     }
+}
+
+fn exerciseCopyCrash(sim: *@import("vopr").vopr_io.VoprIo, comptime name: []const u8, comptime fault: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const bytes = "first-second-third";
+    var vtable = sim.io().vtable.*;
+    vtable.fileSync = CopyCrashTest.sync;
+    const io = std.Io{ .userdata = sim, .vtable = &vtable };
+    try fs.createDirPathPortable(io, "/live/indexes/model/runs");
+    const expected = if (std.mem.eql(u8, name, "empty")) "" else bytes;
+    var source = try std.Io.Dir.cwd().createFile(io, "/live/indexes/model/runs/" ++ name, .{});
+    try source.writeStreamingAll(io, expected);
+    try source.sync(io);
+    source.close(io);
+    try sim.files.syncNamespace(); // The fenced source predates copying.
+    try fs.createDirPathPortable(io, "/stage");
+    const entry = Entry{ .path = "indexes/model/runs/" ++ name, .size = expected.len };
+    var progress = Progress{ .job_id = "copy" };
+    var buffer: [6]u8 = undefined;
+    var verify: [6]u8 = undefined;
+    const fail_parent = std.mem.startsWith(u8, fault, "parent_");
+    CopyCrashTest.fail_directory = if (fail_parent) "/stage/indexes" else null;
+    CopyCrashTest.stop_at = if (std.mem.eql(u8, fault, "chunk_synced")) .chunk_synced else if (std.mem.eql(u8, fault, "cursor_synced")) .cursor_synced else null;
+    test_boundary = CopyCrashTest.stop;
+    defer {
+        test_boundary = null;
+        CopyCrashTest.fail_directory = null;
+        CopyCrashTest.stop_at = null;
+    }
+    try std.testing.expectError(if (fail_parent) error.InputOutput else error.InjectedMigrationCrash, copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify));
+    CopyCrashTest.fail_directory = null;
+    CopyCrashTest.stop_at = null;
+    // Also retry without a crash: already-existing directories from a
+    // failed attempt must still be synced before publishing progress.
+    if (std.mem.eql(u8, fault, "parent_retry"))
+        try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
+    // Discard all volatile file data, directory entries and handles.
+    // Reload the acknowledged cursor after every subsequent chunk too.
+    while (true) {
+        try CopyCrashTest.crash(sim);
+        progress = .{ .job_id = "copy" };
+        if (try exists(io, "/stage/" ++ progress_file)) {
+            var saved = try readJson(Progress, alloc, io, "/stage/" ++ progress_file);
+            defer saved.deinit();
+            progress = saved.value;
+            progress.job_id = "copy";
+            inline for (.{ "/stage", "/stage/indexes", "/stage/indexes/model", "/stage/indexes/model/runs" }) |parent| {
+                try std.testing.expect(try exists(io, parent));
+            }
+            const copied = try std.Io.Dir.cwd().readFileAlloc(io, "/stage/indexes/model/runs/" ++ name, alloc, .limited(1024));
+            defer alloc.free(copied);
+            const acknowledged = if (progress.file == 1) expected.len else progress.offset;
+            try std.testing.expectEqualSlices(u8, expected[0..@intCast(acknowledged)], copied[0..@intCast(acknowledged)]);
+            if (progress.file == 1) try std.testing.expectEqualSlices(u8, expected, copied);
+        }
+        if (progress.file == 1) break;
+        try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
+    }
+}
+
+test "source vector migration checks a resumed private stage against the acknowledged length" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "source", .default_dir);
+    try tmp.dir.createDir(io, "shadow", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "source/data", .data = "abcdef" });
+    const source = try tmp.dir.realPathFileAlloc(io, "source", a);
+    defer a.free(source);
+    const stage = try tmp.dir.realPathFileAlloc(io, "shadow", a);
+    defer a.free(stage);
+    const cursor = try std.fs.path.join(a, &.{ stage, progress_file });
+    defer a.free(cursor);
+    var progress: Progress = .{ .job_id = "copy" };
+    const entry: Entry = .{ .path = "data", .size = 6 };
+    var buffer: [3]u8 = undefined;
+    var verify: [3]u8 = undefined;
+    try copyChunk(a, io, source, stage, cursor, entry, &progress, &buffer, &verify);
+    try std.testing.expectEqual(3, progress.offset);
+    const first = try tmp.dir.statFile(io, "shadow/data", .{});
+    try std.testing.expect(snapshot_files.canLink(first));
+    try tmp.dir.writeFile(io, .{ .sub_path = "shadow/data", .data = "ab" });
+    try std.testing.expectError(error.VectorMigrationCopyMismatch, copyChunk(a, io, source, stage, cursor, entry, &progress, &buffer, &verify));
+    var checkpoint = try readJson(Progress, a, io, cursor);
+    defer checkpoint.deinit();
+    try std.testing.expectEqual(3, checkpoint.value.offset);
+    try std.testing.expectEqual(3, progress.offset);
+    try tmp.dir.writeFile(io, .{ .sub_path = "shadow/data", .data = "abc" });
+    if (comptime @import("builtin").os.tag != .windows) {
+        const reopened = try tmp.dir.openFile(io, "shadow/data", .{ .mode = .read_write });
+        defer reopened.close(io);
+        try reopened.setPermissions(io, .fromMode(0o644));
+    }
+    try copyChunk(a, io, source, stage, cursor, entry, &progress, &buffer, &verify);
+    try std.testing.expectEqual(1, progress.file);
+    try std.testing.expect(snapshot_files.canLink(try tmp.dir.statFile(io, "shadow/data", .{})));
+    var actual: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("abcdef", try tmp.dir.readFile(io, "shadow/data", &actual));
 }

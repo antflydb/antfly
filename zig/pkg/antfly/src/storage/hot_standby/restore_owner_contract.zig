@@ -15,6 +15,7 @@
 
 //! Immutable restore-owner wire values and pure catalog projection.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const native = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const records = @import("antfly_local_sources").common_topology_records;
 
@@ -63,7 +64,7 @@ pub fn compact(alloc: std.mem.Allocator, owners: []const Owner) !Compact {
         }
         ref.* = .{ .scope = owner.scope, .byte_range = owner.byte_range };
     }
-    std.mem.sort(OwnerTable, tables.items, {}, struct {
+    stable_sort.sort(OwnerTable, tables.items, {}, struct {
         fn less(_: void, left: OwnerTable, right: OwnerTable) bool {
             return left.table_id < right.table_id;
         }

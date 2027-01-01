@@ -15,6 +15,7 @@
 
 //! Private cut-qualified immutable participant receipts; absence is unproven.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const wire = local.api_local_table_writes.table_write_source.history_resolution_wire;
 const operation = local.api_operation;
@@ -74,7 +75,7 @@ pub const Port = struct {
 };
 pub fn decode(a: std.mem.Allocator, body: []const u8, namespace: [24]u8) !Request {
     if (body.len > max_bytes) return error.InvalidHistoryAdmission;
-    var parsed = std.json.parseFromSlice(Request, a, body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
+    var parsed = record_reader.parseFromSlice(Request, a, body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try parsed.value.validate(namespace);
     return parsed.value;
@@ -82,7 +83,7 @@ pub fn decode(a: std.mem.Allocator, body: []const u8, namespace: [24]u8) !Reques
 pub fn execute(port: ?Port, a: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, context: operation.RequestContext) !wire.Reply {
     try context.ensureActive();
     if (group == 0 or table.len == 0 or table.len > 1024 or context.catalog_route_fence_json.len == 0 or context.catalog_route_fence_json.len > 16384) return error.InvalidCatalogRouteFence;
-    var parsed = std.json.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRouteFence;
+    var parsed = record_reader.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRouteFence;
     defer parsed.deinit();
     var fence = parsed.value;
     try fence.validate();

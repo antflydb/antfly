@@ -298,7 +298,7 @@ pub const Trainer = struct {
     pub fn init(a: Allocator, cb: *const ops.ComputeBackend, parameters: []const Parameter, config: Config) !Trainer {
         var result = try initOwnedHost(a, cb, parameters, config);
         errdefer result.deinit();
-        if (config.execution != .native) try result.initializeDevice(cb.execution_control);
+        if (config.execution.isResident()) try result.initializeDevice(cb.execution_control);
         return result;
     }
 
@@ -346,20 +346,20 @@ pub const Trainer = struct {
             const state_digest = try result.loadHostState(&reader, run, control, validation);
             result.last_restore_receipt = .{ .state_sha256 = state_digest, .identity = result.identity(), .accumulated_microbatches = result.owner.accum_count, .checkpoint = .{ .size_bytes = snapshot.len, .sha256 = digest.finalResult() } };
         }
-        if (config.execution != .native) try result.initializeDevice(control);
+        if (config.execution.isResident()) try result.initializeDevice(control);
         try check(control);
         return result;
     }
 
     fn initOwnedHost(a: Allocator, cb: *const ops.ComputeBackend, parameters: []const Parameter, config: Config) !Trainer {
-        if ((config.execution == .native and cb.kind() != .native) or (config.execution != .native and cb.kind() != config.execution.backendKind())) return error.UnsupportedSeededTrainingBackend;
+        if ((!config.execution.isResident() and cb.kind() != .native) or (config.execution.isResident() and !config.execution.matchesBackend(cb))) return error.UnsupportedSeededTrainingBackend;
         if (parameters.len == 0 or parameters.len > config.limits.max_parameters or config.groups.len == 0 or config.groups.len > config.limits.max_groups or config.grad_accum_steps == 0 or config.grad_accum_steps > 65536 or !std.math.isFinite(config.max_grad_norm) or config.max_grad_norm < 0) return error.InvalidSeededTrainerConfig;
         if (config.pytorch_clip_order) |order| {
-            if (config.execution != .resident_cuda) return error.UnsupportedSeededTrainingBackend;
+            if (config.execution.backendKind() != .cuda) return error.UnsupportedSeededTrainingBackend;
             try device_transaction.validateClippingOrder(order, parameters.len);
         }
         for (config.groups) |group| {
-            if (group.pytorch_fused != null and config.execution != .resident_cuda) return error.UnsupportedSeededTrainingBackend;
+            if (group.pytorch_fused != null and config.execution.backendKind() != .cuda) return error.UnsupportedSeededTrainingBackend;
             if (group.pytorch_fused != null) try device_transaction.validateGroup(group);
             const o = group.optimizer;
             if (!std.math.isFinite(o.beta1) or o.beta1 < 0 or o.beta1 >= 1 or !std.math.isFinite(o.beta2) or o.beta2 < 0 or o.beta2 >= 1 or !std.math.isFinite(o.eps) or o.eps <= 0 or !std.math.isFinite(o.weight_decay) or o.weight_decay < 0) return error.InvalidOptimizerGroup;
@@ -378,11 +378,11 @@ pub const Trainer = struct {
             }
             if (elements != parameter.values.len) return error.InvalidTrainingParameter;
             try finite(parameter.values);
-            bytes = std.math.add(usize, bytes, std.math.mul(usize, elements, @as(usize, if (config.execution != .native) 8 else 4) * @sizeOf(f32)) catch return error.TrainingOptimizerLimitExceeded) catch return error.TrainingOptimizerLimitExceeded;
+            bytes = std.math.add(usize, bytes, std.math.mul(usize, elements, @as(usize, if (config.execution.isResident()) 8 else 4) * @sizeOf(f32)) catch return error.TrainingOptimizerLimitExceeded) catch return error.TrainingOptimizerLimitExceeded;
             largest_upload = @max(largest_upload, std.math.mul(usize, elements, @sizeOf(f32)) catch return error.TrainingOptimizerLimitExceeded);
             bytes = std.math.add(usize, bytes, parameter.name.len * 2 + parameter.dimensions.len * @sizeOf(i32) + 1024) catch return error.TrainingOptimizerLimitExceeded;
         }
-        if (config.execution != .native) bytes = std.math.add(usize, bytes, @max(largest_upload, 2 * 1024 * 1024)) catch return error.TrainingOptimizerLimitExceeded;
+        if (config.execution.isResident()) bytes = std.math.add(usize, bytes, @max(largest_upload, 2 * 1024 * 1024)) catch return error.TrainingOptimizerLimitExceeded;
         if (bytes > config.limits.max_state_bytes) return error.TrainingOptimizerLimitExceeded;
         var owner = try real.RealAutodiffTrainer.init(a, cb, .{ .lora = .{ .rank = 1, .target_patterns = &.{} }, .optimizer = config.groups[0].optimizer, .lr_schedule = config.groups[0].schedule, .grad_accum_steps = config.grad_accum_steps, .max_grad_norm = config.max_grad_norm });
         errdefer owner.deinit();
@@ -457,7 +457,7 @@ pub const Trainer = struct {
         }
         const digest = try self.fingerprint(run);
         try check(control);
-        try self.owner.saveTrainingStateWithExtensions(path, &digest, null, .{ .tensors = tensors.items, .accumulation_count = self.owner.accum_count, .execution_control = control, .use_synchronized_host_state = self.execution != .native });
+        try self.owner.saveTrainingStateWithExtensions(path, &digest, null, .{ .tensors = tensors.items, .accumulation_count = self.owner.accum_count, .execution_control = control, .use_synchronized_host_state = self.execution.isResident() });
     }
 
     /// Restore into a fresh staged owner and swap only after every field has
@@ -478,11 +478,11 @@ pub const Trainer = struct {
         var largest_upload: usize = 0;
         for (self.owner.regular_params.items, self.group_ids, parameters) |slot, group, *parameter| {
             parameter.* = .{ .name = slot.name, .values = slot.weights, .dimensions = slot.dims, .group = group };
-            staging_bytes = std.math.add(usize, staging_bytes, std.math.mul(usize, slot.weights.len, @as(usize, if (self.execution != .native) 8 else 4) * @sizeOf(f32)) catch return error.TrainingOptimizerLimitExceeded) catch return error.TrainingOptimizerLimitExceeded;
+            staging_bytes = std.math.add(usize, staging_bytes, std.math.mul(usize, slot.weights.len, @as(usize, if (self.execution.isResident()) 8 else 4) * @sizeOf(f32)) catch return error.TrainingOptimizerLimitExceeded) catch return error.TrainingOptimizerLimitExceeded;
             largest_upload = @max(largest_upload, std.math.mul(usize, slot.weights.len, @sizeOf(f32)) catch return error.TrainingOptimizerLimitExceeded);
             staging_bytes = std.math.add(usize, staging_bytes, slot.name.len * 2 + slot.dims.len * @sizeOf(i32) + 1024) catch return error.TrainingOptimizerLimitExceeded;
         }
-        if (self.execution != .native) staging_bytes = std.math.add(usize, staging_bytes, @max(largest_upload, 2 * 1024 * 1024)) catch return error.TrainingOptimizerLimitExceeded;
+        if (self.execution.isResident()) staging_bytes = std.math.add(usize, staging_bytes, @max(largest_upload, 2 * 1024 * 1024)) catch return error.TrainingOptimizerLimitExceeded;
         if (staging_bytes >= self.limits.max_transaction_bytes) return error.TrainingOptimizerLimitExceeded;
         const file = try snapshot_file.openRegular(compat.io(), compat.cwd(), path, control);
         defer file.close(compat.io());
@@ -526,7 +526,7 @@ pub const Trainer = struct {
         errdefer staged.deinit();
         const state_digest = try staged.loadHostState(&reader, run, control, validation);
         staged.last_restore_receipt = .{ .state_sha256 = state_digest, .identity = staged.identity(), .accumulated_microbatches = staged.owner.accum_count, .checkpoint = .{ .size_bytes = snapshot.len, .sha256 = snapshot_hash.finalResult() } };
-        if (self.execution != .native) try staged.initializeDevice(control);
+        if (self.execution.isResident()) try staged.initializeDevice(control);
         try check(control);
         staged.collective = self.collective;
         staged.defer_gradient_sync = self.defer_gradient_sync;
@@ -602,7 +602,7 @@ pub const Trainer = struct {
                 for (slot.dims, shape.dims[0..shape.rank()]) |actual, expected| if (actual != expected) return error.TrainingBindingShapeMismatch;
                 var controlled = cb.*;
                 controlled.execution_control = combined.control();
-                const value = if (self.execution != .native)
+                const value = if (self.execution.isResident())
                     try controlled.residentTrainingPrimitive(&.{ .reshape = .{ .input = (slot.device orelse return error.DeviceOptimizerNotInitialized).weight, .shape = slot.dims } }, .{})
                 else
                     try controlled.fromFloat32Shape(slot.weights, slot.dims);
@@ -618,7 +618,7 @@ pub const Trainer = struct {
     }
 
     pub fn submit(self: *Trainer, expected: Identity, loss: f32, gradients: []const Gradient, control: ?Control) !Result {
-        if (self.execution != .native) return error.UnsupportedSeededTrainingBackend;
+        if (self.execution.isResident()) return error.UnsupportedSeededTrainingBackend;
         if (!std.math.isFinite(loss)) return error.NonFiniteTrainingUpdate;
         return self.update(expected, loss, gradients, false, control);
     }
@@ -627,7 +627,7 @@ pub const Trainer = struct {
     /// matching GLiNER2.5's _renormalize_partial_accumulation. Parameters absent
     /// for the entire window retain grad=None, including their weight decay.
     pub fn flush(self: *Trainer, expected: Identity, control: ?Control) !Result {
-        if (self.execution != .native) return self.updateResident(expected, null, &.{}, .flush, control);
+        if (self.execution.isResident()) return self.updateResident(expected, null, &.{}, .flush, control);
         return self.update(expected, null, &.{}, true, control);
     }
 
@@ -641,7 +641,7 @@ pub const Trainer = struct {
     /// Conservative all-slot flush admission for the enclosing run. This is
     /// metadata-only and does not touch accumulation, counters, or device data.
     pub fn nativeUpdateAdmission(self: *const Trainer) !NativeUpdateAdmission {
-        if (self.execution != .native) return error.UnsupportedSeededTrainingBackend;
+        if (self.execution.isResident()) return error.UnsupportedSeededTrainingBackend;
         const slots = self.owner.regular_params.items;
         if (slots.len == 0 or slots.len > self.limits.max_parameters or self.present.len != slots.len or self.group_ids.len != slots.len)
             return error.InvalidOptimizerState;
@@ -662,7 +662,7 @@ pub const Trainer = struct {
     /// Includes every device slot for a prospective complete flush, even when
     /// the current microbatch or accumulation window uses only a subset.
     pub fn residentUpdateAdmission(self: *const Trainer, a: Allocator) !device_transaction.Estimate {
-        if (self.execution == .native) return error.UnsupportedSeededTrainingBackend;
+        if (!self.execution.isResident()) return error.UnsupportedSeededTrainingBackend;
         const parameters = self.owner.regular_params.items;
         const slots = try a.alloc(device_transaction.Slot, parameters.len);
         defer a.free(slots);
@@ -692,7 +692,7 @@ pub const Trainer = struct {
             .flush, .synchronize => self.local_accumulation,
         };
         try check(control);
-        if (self.execution == .native) return error.UnsupportedSeededTrainingBackend;
+        if (!self.execution.isResident()) return error.UnsupportedSeededTrainingBackend;
         if (self.active_binding) return error.TrainingTapeStillLive;
         if (!std.meta.eql(expected, self.identity())) return error.TrainingTapeIdentityMismatch;
         const parameters = self.owner.regular_params.items;
@@ -791,7 +791,7 @@ pub const Trainer = struct {
     pub fn ensureHostState(self: *Trainer, control: ?Control) !void {
         try check(control);
         if (self.active_binding) return error.TrainingTapeStillLive;
-        if (self.execution == .native or self.host_mirrors_current) return;
+        if (!self.execution.isResident() or self.host_mirrors_current) return;
         const Epoch = struct {
             trainer: *Trainer,
             identity: Identity,
@@ -939,8 +939,8 @@ pub const Trainer = struct {
         defer a.free(settings);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly.seeded-gradient-trainer.v1");
-        if (self.execution != .native) hash.update("\x00resident_f32_optimizer_v1\x00");
-        if (self.execution == .resident_cuda) hash.update("cuda_f32_v1\x00");
+        if (self.execution.isResident()) hash.update("\x00resident_f32_optimizer_v1\x00");
+        if (self.execution.backendKind() == .cuda) hash.update("cuda_f32_v1\x00");
         hash.update(&run);
         hash.update(settings);
         for (self.owner.regular_params.items, self.group_ids) |slot, group| {

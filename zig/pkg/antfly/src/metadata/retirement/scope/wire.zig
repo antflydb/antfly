@@ -16,6 +16,7 @@
 //! Body-bound native scope reservation commands and exact observations.
 //! Reservation does not certify physical retirement or final DROP publication.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const contract = local.system_catalog_domain.scope_retirement;
 const ledger = @import("ledger.zig");
@@ -99,7 +100,7 @@ pub const Input = struct {
         var arena: std.heap.ArenaAllocator = .init(backing);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const request = try std.json.parseFromSliceLeaky(Request, a, bytes, .{ .allocate = .alloc_always });
+        const request = try record_reader.parseFromSliceLeaky(Request, a, bytes, .{ .allocate = .alloc_always });
         try request.validate(a);
         const lookup: ledger.Lookup = switch (request.operation) {
             inline .reserve, .reserve_lost_temporary => |manifest| blk: {

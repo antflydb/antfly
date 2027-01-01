@@ -16,6 +16,7 @@
 //! Private source-plan ingress. Submission and receipt recovery are distinct;
 //! neither a response status nor an unsealed bitmap grants checkpoint authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const entry = @import("source_plan_entry.zig");
 pub const native = entry.wire;
 pub const control = native.control;
@@ -109,7 +110,7 @@ pub const ControlReply = struct {
 pub fn decodeControlReply(a: A, request: ControlRequest, bytes: []const u8) !ControlReply {
     try request.validate(a);
     if (bytes.len > max_control_reply_bytes) return error.InvalidSourcePlanWire;
-    var parsed = try std.json.parseFromSlice(ControlReply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    var parsed = try record_reader.parseFromSlice(ControlReply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     try parsed.value.validate(request, try request.digest(a));
     return parsed.value;
@@ -136,7 +137,7 @@ pub const ChunkRequest = struct {
 };
 pub fn parse(comptime T: type, a: A, bytes: []const u8) !std.json.Parsed(T) {
     if (bytes.len > max_bytes) return error.InvalidSourcePlanWire;
-    return std.json.parseFromSlice(T, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    return record_reader.parseFromSlice(T, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
 }
 
 pub const test_support = if (@import("builtin").is_test) struct {

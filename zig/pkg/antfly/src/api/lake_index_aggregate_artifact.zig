@@ -15,6 +15,7 @@
 
 //! Exact native aggregate roots authenticate bounded immutable column blocks.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const operators = local.sql_operators;
 const recipes = local.sql_aggregate_materialization;
@@ -334,7 +335,7 @@ fn decodeCohort(a: A, store: stores.ArtifactStore, ref: Ref, token: Cancellation
     if (ref.byte_len > max_root_bytes) return error.InvalidNativeAggregateArtifact;
     const bytes = try readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, token, cached);
     defer a.free(bytes);
-    const cohort = try std.json.parseFromSliceLeaky(Cohort, a, bytes, .{ .allocate = .alloc_always });
+    const cohort = try record_reader.parseFromSliceLeaky(Cohort, a, bytes, .{ .allocate = .alloc_always });
     if (cohort.version != 1 or cohort.recipe.inputs.len == 0 or cohort.recipe.inputs.len > 256 or cohort.members.len != cohort.recipe.inputs.len or cohort.children.len > 64 or cohort.depth > max_partition_depth) return error.InvalidNativeAggregateArtifact;
     for (cohort.children) |child| if (child.slots.len != cohort.members.len or std.mem.allEqual(u8, &child.identity, 0)) return error.InvalidNativeAggregateArtifact;
     return cohort;
@@ -539,7 +540,7 @@ fn loadTreeControlInner(a: A, store: stores.ArtifactStore, ref: Ref, token: Canc
     const chunk: ChunkRef = .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len };
     const bytes = if (publication) try readPublicationArtifact(a, store, chunk, token) else try readArtifact(a, store, chunk, token, cached);
     defer a.free(bytes);
-    const value = try std.json.parseFromSliceLeaky(TreeControl, a, bytes, .{ .allocate = .alloc_always });
+    const value = try record_reader.parseFromSliceLeaky(TreeControl, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, value.format, "native-sql-aggregate-v8") or value.names.len == 0 or value.names.len > 256 or value.names.len != value.recipe.inputs.len) return error.InvalidNativeAggregateArtifact;
     for (value.names, 0..) |name, i| {
         if (name.len == 0) return error.InvalidNativeAggregateArtifact;
@@ -772,7 +773,7 @@ fn loadRoot(a: A, store: stores.ArtifactStore, artifact: Ref, cancellation: Canc
     if (artifact.metadata_version == 6) return (try loadPacked(a, store, artifact, cancellation, cached)).root(artifact.name);
     const bytes = try readArtifact(a, store, .{ .artifact_id = artifact.artifact_id, .byte_len = artifact.byte_len, .checksum = artifact.checksum }, cancellation, cached);
     defer a.free(bytes);
-    const root = try std.json.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
+    const root = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
     try validateRoot(artifact, root);
     return root;
 }
@@ -872,7 +873,7 @@ fn loadPacked(a: A, store: stores.ArtifactStore, ref: Ref, token: Cancellation, 
     if (bytes.len < 9 or !std.mem.eql(u8, bytes[0..5], pack_magic)) return error.InvalidNativeAggregateArtifact;
     const length = std.mem.readInt(u32, bytes[5..9], .little);
     if (length > bytes.len - 9) return error.InvalidNativeAggregateArtifact;
-    const control = try std.json.parseFromSliceLeaky(PackedControl, a, bytes[9..][0..length], .{ .allocate = .alloc_always });
+    const control = try record_reader.parseFromSliceLeaky(PackedControl, a, bytes[9..][0..length], .{ .allocate = .alloc_always });
     if (control.version != 1 or control.names.len == 0 or control.names.len > 256 or control.recipe.inputs.len != control.names.len or control.blocks.len != 1) return error.InvalidNativeAggregateArtifact;
     const body = bytes[9 + length ..];
     const block = control.blocks[0];

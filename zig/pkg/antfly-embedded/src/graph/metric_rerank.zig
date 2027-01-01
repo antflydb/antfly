@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Config = struct {
@@ -106,7 +107,7 @@ pub fn selectPageAlloc(
         }
     }
 
-    std.mem.sort(Selection, selected.items, {}, lessThan);
+    stable_sort.sort(Selection, selected.items, {}, lessThan);
     const start = @min(@as(usize, offset), selected.items.len);
     const count = @min(@as(usize, limit), selected.items.len - start);
     return try alloc.dupe(Selection, selected.items[start .. start + count]);

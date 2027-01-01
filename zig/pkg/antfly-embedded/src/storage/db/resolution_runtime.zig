@@ -25,6 +25,7 @@
 //! it pure and unit-testable.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const AtomicU64 = @import("antfly_platform").atomic.Value(u64);
 const resolver_lib = @import("antfly_resolver");
@@ -87,7 +88,7 @@ fn loadReplayProgress(alloc: Allocator, store: *backend_erased.Store, applied: u
         error.NotFound => return null,
         else => return err,
     };
-    var parsed = try std.json.parseFromSlice(ReplayProgress, alloc, raw, .{});
+    var parsed = try record_reader.parseFromSlice(ReplayProgress, alloc, raw, .{});
     defer parsed.deinit();
     const progress = parsed.value;
     // Completion and cursor cleanup can straddle a crash. An older applied
@@ -1222,7 +1223,7 @@ fn appendEntityCandidateWithResolved(
             .key = try allocator.dupe(u8, rk),
         } else null,
         .resolved_record = resolved_record,
-        .vector_refs = if (parsed.value.object.get("_resolution_vector_refs")) |refs| try std.json.parseFromValueLeaky([]const resolver_lib.VectorReference, allocator, refs, .{ .allocate = .alloc_always }) else &.{},
+        .vector_refs = if (parsed.value.object.get("_resolution_vector_refs")) |refs| try record_reader.parseFromValueLeaky([]const resolver_lib.VectorReference, allocator, refs, .{ .allocate = .alloc_always }) else &.{},
     });
 }
 
@@ -1231,7 +1232,7 @@ fn jsonStringFieldAlloc(a: Allocator, value: []const u8, field_name: []const u8)
     try @import("antfly-json").objectFields(a, value, &.{field_name}, &fields);
     const raw = fields[0] orelse return null;
     if (raw.len == 0 or raw[0] != '"') return null;
-    return std.json.parseFromSliceLeaky(?[]u8, a, raw, .{});
+    return record_reader.parseFromSliceLeaky(?[]u8, a, raw, .{});
 }
 
 pub const CandidateMode = enum { exact_key, prefix, ann };
@@ -2351,11 +2352,7 @@ fn enqueueReresolveBacklogWindowUntil(
             try appendUniqueBorrowedString(gpa, &asset_source_artifacts, cfg.source_artifact);
         }
     }
-    std.mem.sort([]const u8, asset_source_artifacts.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    @import("../sort_strings.zig").sort(asset_source_artifacts.items);
 
     const Collector = struct {
         gpa: std.mem.Allocator,
@@ -3503,11 +3500,7 @@ const MapStore = struct {
             if (std.mem.order(u8, k, upper) != .lt) continue;
             try keys.append(self.alloc, k);
         }
-        std.mem.sort([]const u8, keys.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
+        @import("../sort_strings.zig").sort(keys.items);
         for (keys.items) |k| {
             const value = self.map.get(k) orelse continue;
             try consume(ctx, k, value);

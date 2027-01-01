@@ -8862,10 +8862,12 @@ export interface components {
         /** @description A transient query dependency or read-availability failure that is safe to retry. */
         QueryTemporarilyUnavailableError: {
             /**
-             * @description Stable machine-readable retry classification.
+             * @description Stable machine-readable retry classification. `generator_outbound_overloaded`
+             *     means that local outbound workers were busy before the agent submitted
+             *     any model request. Retry after the delay in `Retry-After`.
              * @enum {string}
              */
-            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "decision_provider_unavailable";
+            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "generator_outbound_overloaded" | "decision_provider_unavailable";
             /** @description Human-readable error summary. */
             message: string;
             /**
@@ -8874,10 +8876,10 @@ export interface components {
              */
             retryable: true;
         };
-        /** @description A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies. */
+        /** @description A stable error for query policy, embeddings, reranking, generation, or decisions. */
         QueryDependencyError: {
             /** @enum {string} */
-            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
+            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "generator_transport_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
             message: string;
             /** @description The index the request named that the table does not declare (`index_not_found` only). */
             index?: string;
@@ -10009,12 +10011,14 @@ export interface components {
              */
             accepted_sequence?: number;
             /**
-             * @description Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+             * @description Published has a matching manifest and can include failed pages. Pending awaits publication. Failed means the accepted request ended without publishing its target. The previous generation remains available for inspection or guarded repair. Superseded means the configured producer changed or a newer source revision replaced a pending model input. Unverified means a legacy target was reached without a matching receipt.
              * @enum {string}
              */
-            status: "pending" | "published" | "superseded" | "unverified";
+            status: "pending" | "published" | "superseded" | "unverified" | "failed";
             worker?: components["schemas"]["DocumentArtifactReprocessWorker"];
             last_retry?: components["schemas"]["DocumentArtifactReprocessRetry"];
+            /** @description Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests. */
+            error_code?: string;
         };
         /** @description Most recent durable deferral for this accepted extraction attempt, retained independently of publication status. This is a historical observation and does not imply the attempt is still waiting. */
         DocumentArtifactReprocessRetry: {
@@ -10686,9 +10690,9 @@ export interface components {
             role?: "reader" | "recovery" | "detector" | "captioner" | "generator" | "extractor" | "classifier" | "reviewer" | "transcriber";
             /** @description Existing provider for this role. */
             provider: string;
-            /** @description Provider model ID. An Antfly registry model requires a revision or an inline @ pin. */
+            /** @description Provider model ID. An Antfly registry model accepts an optional inline @ pin. */
             model: string;
-            /** @description Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision. */
+            /** @description Optional registry or hosted caption deployment revision. Omit when the ID includes a version. */
             revision?: string;
             reprocess?: components["schemas"]["ModelReprocessOptions"];
         };
@@ -12079,6 +12083,8 @@ export interface components {
         TableStatus: components["schemas"]["Table"] & {
             /** @description Immutable physical table identity, preserved by catalog renames. */
             table_id?: string;
+            /** @description False while a distributed table awaits its initial statement timeline. Omitted for tables without this requirement. */
+            statement_ready?: boolean;
             storage_status: components["schemas"]["StorageStatus"];
             /** @description Table-level generated artifact enrichments registered outside a specific index. */
             artifact_enrichments?: components["schemas"]["EnrichmentConfig"][];
@@ -12765,6 +12771,15 @@ export interface components {
              * @enum {string}
              */
             status?: "committed" | "committed_pending" | "committed_repair_required";
+            /**
+             * @description Optional opaque commit revision for a distributed proposal with
+             *     asynchronous participant delivery. Pass this value as
+             *     consistency.minimum_revision_token with mode at_least on the same
+             *     table to wait for visibility. A committed_pending response is a
+             *     durable decision even when the token is absent. Do not resubmit
+             *     the write. The token retains no snapshot and grants no access.
+             */
+            revision_token?: string;
             /** @description Number of documents successfully inserted */
             inserted?: number;
             /** @description Number of documents successfully deleted */
@@ -13256,6 +13271,8 @@ export interface components {
              *     paths resolve beneath the connection root.
              */
             connection: string;
+            /** @description SHA-256 of the exact independent table manifest. Excludes cohorts and native restores. */
+            table_manifest_sha256?: string;
         };
         /**
          * @description Native cluster backups pin a common transaction cut across a dependency-complete
@@ -13512,6 +13529,8 @@ export interface components {
             manifest_mldsa_key_sha256?: string;
             /** @description SHA-256 of the pinned SLH-DSA-SHA2-256s public key. */
             manifest_slhdsa_key_sha256?: string;
+            /** @description SHA-256 of the independent table manifest pinned at restore admission. */
+            table_manifest_sha256?: string;
         };
         RestoreJobList: {
             jobs: components["schemas"]["RestoreJob"][];
@@ -15406,6 +15425,7 @@ export interface components {
              *     }
              */
             full_text_search?: components["schemas"]["RawQuery"];
+            consistency?: components["schemas"]["SearchReadRequirement"];
             /**
              * @description Full-text index used by `full_text_search` and by scoring text clauses in `query`.
              *     Use this to query a named document- or artifact-backed full-text index. The selected
@@ -16962,6 +16982,12 @@ export interface components {
             next_source_cursor?: string;
             /** @description Opaque snapshot to echo with ordered pagination. Native tokens retain the complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and recipe. Unavailable retained generations return 409. */
             remote_snapshot?: string;
+            consistency?: components["schemas"]["SearchReadObservation"];
+            freshness?: components["schemas"]["SearchReadFreshness"];
+            /** @description Opaque lower bound for subsequent reads on this table. Does not pin storage. A change in revision domain can invalidate the token. */
+            revision_token?: string;
+            /** @description Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier. */
+            shard_reads?: components["schemas"]["SearchShardRead"][];
             /** @description True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before. */
             live_read?: boolean;
             /** @description Function evaluation scope, population, usage, and scoped aggregations. */
@@ -16996,6 +17022,40 @@ export interface components {
             error?: string;
             /** @description Which table this result came from */
             table?: string;
+        };
+        SearchReadRequirement: {
+            /** @enum {string} */
+            mode: "published" | "at_least" | "snapshot";
+            /**
+             * Format: uint64
+             * @description Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
+             */
+            minimum_revision?: number;
+            /** @description Opaque revision_token returned by a query or batch on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions. */
+            minimum_revision_token?: string;
+        };
+        SearchShardRead: {
+            /** Format: uint64 */
+            group_id: number;
+            consistency: components["schemas"]["SearchReadObservation"];
+            freshness: components["schemas"]["SearchReadFreshness"];
+        };
+        SearchReadFreshness: {
+            /** Format: uint64 */
+            target_revision: number;
+            caught_up: boolean;
+        };
+        SearchReadObservation: {
+            mode: string;
+            /** Format: uint64 */
+            read_revision: number;
+            /** @description Opaque identity of a composite read frontier. Never a bearer credential. */
+            revision_token?: string;
+            index?: string;
+            /** @description Public retrieval projection observed by this query. */
+            config?: {
+                [key: string]: unknown;
+            };
         };
         /** @description Result of a canonical query operation. */
         QueryResult: components["schemas"]["QueryResultBase"] & {
@@ -19686,7 +19746,7 @@ export interface components {
              * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
              */
             max_encoded_bytes_per_attachment?: number;
-            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
+            /** @description Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
             max_ocr_recovery_regions?: number;
         };
         /** @description Independent generated visual evidence for PDF pages. Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each artifact independently after creation. */
@@ -19731,22 +19791,22 @@ export interface components {
              * @enum {string}
              */
             caption_format?: "grounding" | "regions" | "page";
-            /** @description Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead. */
+            /** @description Optional external deployment revision. Antfly selectors accept an optional inline revision. */
             caption_revision?: string;
             /** @description Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts. */
             prompt?: string;
             render?: components["schemas"]["DocumentExtractionRenderConfig"];
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
-            /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
+            /** @description Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
-            /** @description Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
+            /** @description Optional Antfly vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
             recovery_generator?: components["schemas"]["AntflyGeneratorConfig"];
             detector?: components["schemas"]["DocumentExtractionReaderConfig"];
             /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
             content_aware?: boolean;
-            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review. */
+            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires an Antfly reader. Disagreements require review. */
             preserve_from?: string;
-            /** @description Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
+            /** @description Frozen PDF producers used only to flag literal disagreements during grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
             compare_with?: string[];
             recovery_render?: components["schemas"]["DocumentExtractionRenderConfig"];
         };
@@ -34449,6 +34509,22 @@ export interface components {
              * @example 32
              */
             max_concurrent_requests?: number;
+            /**
+             * @description Maximum active agent model calls per API server. Omitting this or
+             *     setting it to zero selects four calls per available CPU, bounded
+             *     by the outbound worker budget.
+             *     Set a lower value for a constrained upstream. Provider rate limits
+             *     and the overall query admission budget still apply.
+             */
+            max_concurrent_generations?: number;
+            /**
+             * @description Maximum additional agent model calls waiting for a generation slot.
+             *     Omit to cover the remaining query budget, with at least one wave
+             *     of active calls. Zero disables waiting. Queue time counts against
+             *     the original deadline. Unsent overflow returns retryable HTTP 503
+             *     with Retry-After before response streaming starts.
+             */
+            max_queued_generations?: number;
         };
         /** @description Operator-owned ceilings shared by all named graph operations in one admitted query. Public requests cannot raise these values. Explored work, scanned anchors, and exact-distinct capacity are request-consumptive; intermediate and retained-state ceilings bound simultaneously live state. */
         GraphExecutionConfig: {
@@ -35250,7 +35326,7 @@ export interface components {
                 "application/json": components["schemas"]["QueryDependencyError"];
             };
         };
-        /** @description A query embedding or reranking provider returned an unusable response */
+        /** @description A query provider returned an unusable response or the connection to the generator failed. A generator transport failure does not establish whether the provider processed the request. */
         QueryBadGateway: {
             headers: {
                 [name: string]: unknown;
@@ -38293,6 +38369,15 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            /** @description The generator connection failed or the generator returned an unusable response. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryDependencyError"] | components["schemas"]["Error"];
+                };
+            };
             503: components["responses"]["AgentTemporarilyUnavailable"];
         };
     };
@@ -39413,6 +39498,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {
@@ -42283,6 +42381,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {

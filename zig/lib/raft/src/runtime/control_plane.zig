@@ -56,6 +56,7 @@ pub fn apply(host: *multi_raft_mod.MultiRaft, command: HostCommand) !void {
         .remove_replica => |group_id| try host.removeReplica(group_id),
         .add_group => |cfg| try host.addGroup(cfg),
         .remove_group => |group_id| {
+            if (host.applyBusy(group_id)) return error.ApplyInFlight;
             if (!host.removeGroup(group_id)) return error.UnknownGroup;
         },
         .quiesce_group => |group_id| try host.quiesceGroup(group_id),

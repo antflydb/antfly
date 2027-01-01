@@ -17,6 +17,7 @@
 //! This planner deliberately does not discover owners by scanning tables, nor
 //! does it commit independently of the caller's metadata write transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const native_indexes = @import("native_indexes.zig");
 const A = std.mem.Allocator;
 pub const constraint_naming = @import("constraint_names.zig");
@@ -458,7 +459,7 @@ pub const TableCut = struct {
         const schema: Names = if (definition.schema_json.len == 0)
             .{}
         else
-            std.json.parseFromSliceLeaky(Names, scratch.allocator(), definition.schema_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            record_reader.parseFromSliceLeaky(Names, scratch.allocator(), definition.schema_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidCatalogRecord,
             };

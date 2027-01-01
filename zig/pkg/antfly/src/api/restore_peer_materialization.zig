@@ -115,7 +115,7 @@ pub fn step(alloc: std.mem.Allocator, io: std.Io, source: contract.Source, scope
     }
     if (receipt.next != receipt.total) return .{ .complete = false, .next_offset = receipt.next };
     if (size != try artifact.physicalSize(receipt.total)) return error.InvalidRestoreSourceCheckpoint;
-    const verified = try @import("antfly_local_sources").storage_portable_source_verifier.stepReader(alloc, &reader, root, scope.digest(), descriptor.certificate, cancellation, .{ .bytes = @min(byte_budget, transfer.max_chunk_bytes) }, if (artifact.cipher) |*cipher| cipher else null);
+    const verified = try @import("antfly_local_sources").storage_portable_source_verifier.stepReader(alloc, &reader, root, scope.digest(), descriptor.certificate, cancellation, .{ .bytes = @min(byte_budget, transfer.max_chunk_bytes) }, artifact.verifierKey());
     if (!verified.complete) return .{ .complete = false, .next_offset = receipt.next };
     return .{ .complete = try @import("restore_materialization.zig").stepPortableDecoder(alloc, io, reader, source.artifact, scope, owner_range, root, protection, cancellation), .next_offset = receipt.next };
 }

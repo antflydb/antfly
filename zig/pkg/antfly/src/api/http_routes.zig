@@ -170,6 +170,10 @@ pub fn isPrivacyFindingsPath(path: []const u8) bool {
     return tablePathWithSuffix(path, "/privacy/findings", false);
 }
 
+pub fn isRelationalRowsQueryPath(path: []const u8) bool {
+    return tablePathWithSuffix(path, Routes.relational_rows_query_suffix, false);
+}
+
 pub fn isDependencyImpactPath(path: []const u8) bool {
     return tablePathWithSuffix(path, "/dependencies/impact", false);
 }
@@ -356,10 +360,9 @@ pub const Routes = struct {
     pub const internal_capabilities = "/internal/v1/capabilities";
     pub const batch_suffix = "/batch";
     pub const routed_batch_suffix = "/batch-routed-v1";
-    pub const identified_batch_suffix = "/batch-identified-v1";
+    pub const identified_batch_suffix = "/batch-identified-v2";
     pub const windowed_batch_suffix = "/batch-windowed-v1";
     pub const windowed_batch_key_suffix = "/batch-window-key-v1";
-    pub const graph_request_claim_suffix = "/graph-request-claim-v1";
     pub const source_plan_control_suffix = "/source-plan/control-v1";
     pub const source_plan_observe_suffix = "/source-plan/observe-v1";
     pub const source_scope_control_suffix = "/source-scope/control-v1";
@@ -416,6 +419,7 @@ pub const Routes = struct {
     pub const txn_begin_suffix = "/txn-begin";
     pub const txn_prepare_suffix = "/txn-prepare";
     pub const txn_resolve_suffix = "/txn-resolve";
+    pub const statement_install_suffix = "/statement-install";
     pub const txn_status_suffix = "/txn-status";
     pub const online_merge_io_suffix = "/online-merge-io";
     pub const txn_acknowledge_suffix = "/txn-acknowledge";
@@ -431,6 +435,7 @@ pub const Routes = struct {
     pub const indexes_marker = "/indexes/";
     pub const graph_metrics_marker = "/graph-metrics/";
     pub const documents_suffix = "/documents";
+    pub const relational_rows_query_suffix = "/rows/query";
     pub const artifacts_suffix = "/artifacts";
     pub const artifact_repair_suffix = "/repair/issues";
     pub const artifact_repair_run_suffix = "/repair/run";
@@ -816,7 +821,7 @@ pub const Routes = struct {
     }
 
     pub fn matchRelationalRowsQuery(path: []const u8) ?TableScan {
-        return matchRelationalRowsPath(path, "/rows/query");
+        return matchRelationalRowsPath(path, relational_rows_query_suffix);
     }
 
     pub fn matchRelationalRowsMutation(path: []const u8) ?TableScan {
@@ -1596,6 +1601,16 @@ pub const Routes = struct {
         const group = parseGroupPrefix(path) orelse return null;
         const rest = group.rest;
         const table_name = tableOperationName(rest, txn_resolve_suffix) orelse return null;
+        return .{ .group_id = group.group_id, .table_name = table_name };
+    }
+
+    pub fn matchGroupStatementInstall(path: []const u8) ?GroupTxnStatus {
+        const group = parseGroupPrefix(path) orelse return null;
+        const rest = group.rest;
+        if (!std.mem.startsWith(u8, rest, tables_prefix)) return null;
+        if (!std.mem.endsWith(u8, rest, statement_install_suffix)) return null;
+        const table_name = rest[tables_prefix.len .. rest.len - statement_install_suffix.len];
+        if (table_name.len == 0 or std.mem.indexOfScalar(u8, table_name, '/') != null) return null;
         return .{ .group_id = group.group_id, .table_name = table_name };
     }
 

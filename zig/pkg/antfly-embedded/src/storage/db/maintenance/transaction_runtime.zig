@@ -58,7 +58,9 @@ fn runRecoveryPageWithConfig(
 
     var admitted: usize = 0;
     for (page.items) |txn| {
-        if (txn.status == .pending) {
+        // Only the replicated owner may resolve timeline debt. The common
+        // recovery scan below counts this item as deferred.
+        if (txn.timeline_recovery != .legacy or txn.status == .pending) {
             page.items[admitted] = txn;
             admitted += 1;
             continue;
@@ -121,6 +123,12 @@ pub const Runtime = struct {
         }
         return self.local.?.deinit();
     }
+    pub fn notifyDelivery(self: *Runtime, id: transactions_mod.TxnId) void {
+        const runtime = self.external orelse return;
+        const notify = runtime.vtable.notify_delivery orelse return;
+        notify(runtime.ptr, id);
+    }
+
     pub fn start(self: *Runtime) anyerror!void {
         if (self.external) |runtime| return try runtime.vtable.start(runtime.ptr);
         return try self.local.?.start();

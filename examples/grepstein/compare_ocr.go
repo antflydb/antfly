@@ -56,6 +56,7 @@ type ocrInventory struct {
 	Pages       []int               `json:"ocr_failed_page_numbers"`
 }
 
+var terminalCode = regexp.MustCompile(`^[a-zA-Z0-9_]{1,96}$`)
 var pdfDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var pipelineUnitsName = regexp.MustCompile(`^document_units_[a-z][a-z0-9_]{0,47}$`)
 
@@ -92,7 +93,7 @@ func (s ocrSnapshot) readInventory(historical bool) (ocrInventory, error) {
 // Historical evidence describes visible failures only. Never use this
 // relaxation for qualification or to verify the result of a retry.
 func (s ocrSnapshot) baseline() (ocrInventory, error) {
-	if s.Refresh != nil && s.Refresh.Status == "unverified" && s.Refresh.Requested > 0 && s.Generation >= s.Refresh.Requested {
+	if s.Refresh.rejected(s.Generation) || (s.Refresh != nil && s.Refresh.Status == "unverified" && s.Refresh.Requested > 0 && s.Generation >= s.Refresh.Requested) {
 		s.Refresh = nil
 	}
 	return s.readInventory(true)

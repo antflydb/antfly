@@ -17,6 +17,7 @@
 //! supplies the authorized replacement and independently observed leader cut.
 //! Only the temporary authenticated channel can supply the missing log suffix.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const engine = @import("raft_engine");
 const raft = engine.core;
 const wire = @import("../raft/transport/managed_cohort.zig");
@@ -754,7 +755,7 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
         const serialized = try std.json.Stringify.valueAlloc(a, authorization, .{});
         defer a.free(serialized);
         try t.expect(serialized.len < managed.IncomingAuthorization.max_bytes);
-        const decoded = try std.json.parseFromSlice(managed.IncomingAuthorization, a, serialized, .{});
+        const decoded = try record_reader.parseFromSlice(managed.IncomingAuthorization, a, serialized, .{});
         defer decoded.deinit();
         const input: managed.Replica.IncomingInput = .{
             .authorization = &decoded.value,
@@ -1215,7 +1216,7 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             try t.expect(transfer_bytes.len <= bridge.Recipient.max_bytes);
             for ([_][]const u8{ secret, fields_path, recipient_path, "replacement", "base_uri", "operator_secret" }) |sensitive|
                 try t.expect(std.mem.indexOf(u8, transfer_bytes, sensitive) == null);
-            const unpacked = try std.json.parseFromSlice(bridge.Recipient, a, transfer_bytes, .{});
+            const unpacked = try record_reader.parseFromSlice(bridge.Recipient, a, transfer_bytes, .{});
             defer unpacked.deinit();
             const destination = &unpacked.value;
             var wrong_recipient = destination.*;

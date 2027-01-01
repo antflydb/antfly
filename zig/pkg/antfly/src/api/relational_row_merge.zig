@@ -17,13 +17,14 @@
 //! primary-range concatenation is never valid for a secondary ordered index.
 //! Keeps only the best K rows, plus one incoming line. No retained cursors.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cursor = @import("antfly_local_sources").storage_db_relational_row_cursor;
 const Allocator = std.mem.Allocator;
 const max_bytes = 16 * 1024 * 1024;
 
 pub fn isIndexQuery(alloc: Allocator, json: []const u8) !bool {
     if (json.len == 0) return false;
-    var parsed = try std.json.parseFromSlice(struct { index: ?[]const u8 = null }, alloc, json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { index: ?[]const u8 = null }, alloc, json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return parsed.value.index != null;
 }
@@ -95,7 +96,7 @@ pub const Merger = struct {
 
     fn addLine(self: *Merger, line: []const u8) !void {
         if (line.len == 0 or self.group_rows >= self.limit) return error.InvalidRemoteResponse;
-        var parsed = std.json.parseFromSlice(struct { cursor: []const u8, schema_version: u32 }, self.alloc, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(struct { cursor: []const u8, schema_version: u32 }, self.alloc, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidRemoteResponse,
         };

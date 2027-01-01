@@ -19,6 +19,7 @@
 //! retained or collectible before destructive cleanup runs.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const artifact_ref = @import("antfly_local_sources").serverless_manifest_artifact_ref;
 const base_source = @import("antfly_local_sources").serverless_manifest_base_source;
@@ -204,7 +205,7 @@ fn appendUnique(
 }
 
 fn sortStrings(items: [][]u8) void {
-    std.mem.sort([]u8, items, {}, struct {
+    stable_sort.sort([]u8, items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }

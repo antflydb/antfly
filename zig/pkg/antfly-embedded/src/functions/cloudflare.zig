@@ -15,13 +15,14 @@
 
 //! Workers AI native decision payload, shared by SQL and enrichment deciders.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const d = @import("decisions.zig");
 const cf = @import("antfly_decisions").cloudflare;
 const image = @import("antfly_image");
 
 pub fn request(a: std.mem.Allocator, cfg: d.DeciderConfig, input: d.Input, questions: d.Json) !d.WirePayload {
     const initial = try d.wireRequest(a, cfg, if (input == .text) input.text else "visual evidence", questions);
-    var payload = try std.json.parseFromSliceLeaky(d.Json, a, initial, .{});
+    var payload = try record_reader.parseFromSliceLeaky(d.Json, a, initial, .{});
     var images: std.array_list.Managed(d.Json) = .init(a);
     var messages: std.array_list.Managed(d.Json) = .init(a);
     var total: usize = 0;

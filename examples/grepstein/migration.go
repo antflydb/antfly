@@ -45,6 +45,24 @@ func pinnedReader(model string) bool {
 	return m != nil && m[1] != "." && m[1] != ".." && m[2] != "." && m[2] != ".."
 }
 
+var antflyModelName = regexp.MustCompile("^[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*$")
+
+func validAntflyModel(model string) bool {
+	if strings.Contains(model, "@") {
+		return pinnedReader(model)
+	}
+	name := strings.TrimPrefix(model, "hf:")
+	if len(model) > 256 || !antflyModelName.MatchString(name) || strings.Contains(name, "..") || strings.HasPrefix(name, "connections/") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "." || strings.HasPrefix(part, ":") || strings.HasSuffix(part, ":") || strings.Contains(part, "::") {
+			return false
+		}
+	}
+	return true
+}
+
 var errMigrationSourcePending = errors.New("source index publication pending")
 
 var originalPipeline = corpusPipeline{corpusUnits, corpusChunks, corpusTextIndex, corpusUnitsIndex}
@@ -68,8 +86,8 @@ func visualPipeline(index string) (corpusPipeline, error) {
 	return p, nil
 }
 
-// Resolve reuse to a concrete immutable reference before registering the
-// producer. A later OCR migration cannot silently change caption provenance.
+// Copy the selector as supplied, including any explicit revision. A later
+// replacement of the OCR recipe cannot change this caption recipe.
 func configureCaptions(units map[string]any, model, recovery, inference, secret, executor, format, providerName, revision string, tokens int) error {
 	if tokens < 1 || tokens > 8192 {
 		return fmt.Errorf("caption tokens must be in 1..8192")
@@ -83,7 +101,7 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 		ocr, _ := config["ocr"].(map[string]any)
 		reader, _ := ocr["reader"].(map[string]any)
 		if reader["provider"] != "antfly" {
-			return fmt.Errorf("primary requires a pinned Antfly reader")
+			return fmt.Errorf("primary requires an Antfly reader")
 		}
 		if reader["api_url"] != nil || reader["url"] != nil {
 			if inference == "" {
@@ -110,15 +128,15 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 		return fmt.Errorf("unsupported caption format for %s", executor)
 	}
 	if providerName == "antfly" {
-		if revision != "" || !pinnedReader(model) {
-			return fmt.Errorf("provide a pinned caption model or resolve primary/recovery")
+		if revision != "" || !validAntflyModel(model) {
+			return fmt.Errorf("provide an Antfly caption model or resolve primary/recovery")
 		}
 	} else {
 		if inference != "" || secret != "" {
 			return fmt.Errorf("Antfly inference routing options cannot be used with external providers")
 		}
 		if !validCaptionIdentity(providerName+"/"+model, revision) || model == "" {
-			return fmt.Errorf("external captioning requires a model and --caption-revision")
+			return fmt.Errorf("invalid external caption model or deployment revision")
 		}
 		// The server validates task capabilities and provider-specific settings.
 		valid := oapi.GeneratorProvider(providerName).Valid()
@@ -188,18 +206,15 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	coverage := f.String("coverage", "complete", "PDF publication policy (complete or available)")
 	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, build, attach, validate, promote or restore")
 	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
-	caption := f.String("caption-model", "", "For captions_<version>, primary, recovery or pinned model")
+	caption := f.String("caption-model", "", "For captions_<version>, primary, recovery or model")
 	executor := f.String("caption-executor", "", "reader or generator (direct models default to generator)")
 	format := f.String("caption-format", "", "grounding, regions or page")
 	provider := f.String("caption-provider", "antfly", "Caption provider")
-	revision := f.String("caption-revision", "", "External deployment revision")
+	revision := f.String("caption-revision", "", "Optional external deployment revision")
 	tokens := f.Int("caption-tokens", 1024, "Caption output budget per page")
-	contentAware := f.Bool("content-aware", false, "Use native content-aware OCR routing for a new PDF stage")
+	var options corpusIndexOptions
+	reader := options.bindReaderFlags(f)
 	preserve := f.String("preserve-from", "", "Explicitly retain v1 as a fallback during grounded migration")
-	grounding := f.Bool("grounding", false, "Request grounded literal text and separate descriptions")
-	detector := f.String("detector-model", "", "Pinned Antfly detector for a new PDF stage")
-	reader := f.String("reader-config", "", "Primary reader configuration")
-	recovery := f.String("recovery-model", "", "Pinned alternate OCR reader")
 	connection := f.String("source-connection", "", "Source connection")
 	inference := f.String("inference-url", "", "Inference endpoint")
 	secret := f.String("inference-secret", "", "Server secret reference name")
@@ -219,11 +234,15 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	var errFlag error
 	f.Visit(func(option *flag.Flag) {
 		switch option.Name {
+		case "recovery-model":
+			if *action != "stage" || !validAntflyModel(options.RecoveryModel) {
+				errFlag = fmt.Errorf("--recovery-model requires stage and an Antfly reader")
+			}
 		case "grounding", "content-aware", "detector-model", "preserve-from":
 			if *action != "stage" || strings.HasPrefix(*suffix, "captions_") {
 				errFlag = fmt.Errorf("--%s requires a literal PDF stage", option.Name)
-			} else if option.Name == "detector-model" && !pinnedReader(*detector) {
-				errFlag = fmt.Errorf("--detector-model requires a pinned Antfly detector")
+			} else if option.Name == "detector-model" && !validAntflyModel(options.DetectorModel) {
+				errFlag = fmt.Errorf("--detector-model requires an Antfly detector")
 			}
 		case "batch-size", "from-key", "to-key":
 			if *action != "start" {
@@ -355,20 +374,19 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	var result json.RawMessage
 	switch *action {
 	case "stage":
-		if !p.visual() && (*reader == "" || *recovery == "") {
-			return fmt.Errorf("stage requires --reader-config and --recovery-model")
+		if !p.visual() && *reader == "" {
+			return fmt.Errorf("stage requires --reader-config")
 		}
 		var reference corpusPipeline
 		if *preserve != "" {
 			reference, err = selectPipeline(*preserve)
-			if err != nil || reference != originalPipeline || reference == p || !*grounding {
+			if err != nil || reference != originalPipeline || reference == p || !options.Grounding {
 				return fmt.Errorf("--preserve-from only supports v1 as a separate fallback with --grounding")
 			}
 		}
 		var comparisons []string
-		detail := p.units == correctedUnits
-		if detail {
-			if !*grounding {
+		if p.units == correctedUnits {
+			if !options.Grounding {
 				return fmt.Errorf("v3_preserved requires --grounding")
 			}
 			// Neither frozen transcript is ground truth. Automatic retention
@@ -378,21 +396,24 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 			}
 			comparisons = append(comparisons, secondaryUnits)
 		}
-		primary, alternate := *reader, *recovery
+		primary, alternate := *reader, options.RecoveryModel
 		if p.visual() {
-			alternate = ""
+			options.RecoveryModel = ""
 			if *caption != "primary" {
 				primary = ""
 			}
 		}
-		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, CompareWith: comparisons, RecoveryDetail: detail})
+		options.InferenceSecret, options.SourceConnection = *secret, *connection
+		options.PreserveFrom, options.CompareWith = reference.units, comparisons
+		options.RecoveryDetail = p.units == correctedUnits
+		indexes, e := corpusIndexes("", "", *inference, primary, false, false, options)
 		if e != nil {
 			return e
 		}
 		defs := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)
 		units, chunks := defs[0].(map[string]any), defs[1].(map[string]any)
 		if p.visual() {
-			if e = configureCaptions(units, *caption, *recovery, *inference, *secret, *executor, *format, *provider, *revision, *tokens); e != nil {
+			if e = configureCaptions(units, *caption, alternate, *inference, *secret, *executor, *format, *provider, *revision, *tokens); e != nil {
 				return e
 			}
 		}
@@ -710,7 +731,19 @@ func pipelineTextIndex(raw []byte, artifact string) bool {
 }
 
 func validCaptionIdentity(model, revision string) bool {
-	if len(model)+len(revision)+1 > 512 || model == "" || strings.ContainsAny(model, "@ \t\n\r") || len(revision) != 40 && len(revision) != 64 {
+	if model == "" || len(model) > 512 {
+		return false
+	}
+	for i := range len(model) {
+		if model[i] <= ' ' || model[i] == 0x7f || model[i] == '@' {
+			return false
+		}
+	}
+	if revision == "" {
+		return true
+	}
+	// Only a pinned identity includes the separator in the byte budget.
+	if (len(revision) != 40 && len(revision) != 64) || len(model)+1+len(revision) > 512 {
 		return false
 	}
 	for _, c := range revision {

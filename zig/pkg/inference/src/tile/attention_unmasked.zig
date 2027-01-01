@@ -128,6 +128,16 @@ pub fn tilesLongF16Kv(comptime head_dim: u32) attention.Attention {
     return d;
 }
 
+/// `tilesLongF16Kv` writing its output rows as BF16 (each value rounded to
+/// nearest even as `__float2bfloat16_rn` rounds it), the rows a BF16
+/// projection reads next, without the F32 rows and their staging pass.
+pub fn tilesLongF16KvBf16Out(comptime head_dim: u32) attention.Attention {
+    var d = tilesLongF16Kv(head_dim);
+    d.name = @import("std").fmt.comptimePrint("antfly_attention_tiles_long_f16kv_bf16out_d{d}_token_major", .{head_dim});
+    d.storage.out = .bf16;
+    return d;
+}
+
 pub const tile_long_f16kv_widths = [_]u32{64};
 
 pub const tile_long_widths = [_]u32{ 64, 72 };
@@ -152,6 +162,8 @@ pub const tiles_source = blk: {
     for (tile_long_f16kv_widths) |w| {
         const desc = tilesLongF16Kv(w);
         s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
+        const narrow = tilesLongF16KvBf16Out(w);
+        s = s ++ "// native-program:entry " ++ narrow.name ++ "\n" ++ tile.attention_gpu.renderKernel(narrow, .cuda);
     }
     break :blk s;
 };

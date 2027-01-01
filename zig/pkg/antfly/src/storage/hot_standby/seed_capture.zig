@@ -35,6 +35,8 @@
 //! generation must be requested. No partial directory is ever published.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Crc32 = @import("antfly_hash").Crc32;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -271,7 +273,7 @@ pub fn prunePublishedGenerations(
         else => return err,
     };
     defer alloc.free(local_json);
-    var local = std.json.parseFromSlice(CaptureReceipt, alloc, local_json, .{ .ignore_unknown_fields = false }) catch
+    var local = record_reader.parseFromSlice(CaptureReceipt, alloc, local_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidCaptureReceipt;
     defer local.deinit();
     try validatePublishedGCReceipt(local.value, request);
@@ -293,7 +295,7 @@ pub fn prunePublishedGenerations(
         .binding = captureReceiptBinding(local.value),
     }, request.artifact_limits);
     defer verified.deinit(alloc);
-    var remote = std.json.parseFromSlice(seed_artifact.Receipt, alloc, verified.receipt_json, .{ .ignore_unknown_fields = false }) catch
+    var remote = record_reader.parseFromSlice(seed_artifact.Receipt, alloc, verified.receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidArtifactReceipt;
     defer remote.deinit();
     try validateRemoteAgainstCapture(remote.value, local.value, local_json);
@@ -565,7 +567,7 @@ fn createSnapshot(
     }
     if (sources.items.len == 0) return error.EmptyCapture;
     if (sources.items.len > request.limits.max_files) return error.TooManyCaptureFiles;
-    std.mem.sort(OwnedSource, sources.items, {}, sourceLessThan);
+    stable_sort.sort(OwnedSource, sources.items, {}, sourceLessThan);
     for (sources.items, 0..) |source, index| {
         try backup_manifest.validatePath(source.artifact_path);
         if (!validation.isNormalizedPath(source.artifact_path) or std.fs.path.isAbsolute(source.artifact_path)) return error.InvalidArtifactPath;
@@ -721,7 +723,7 @@ fn verifySnapshot(alloc: Allocator, io: std.Io, request: CaptureRequest, root: [
     defer alloc.free(snapshot_path);
     const raw = try readFileAlloc(io, alloc, snapshot_path, request.limits.max_receipt_bytes);
     defer alloc.free(raw);
-    var parsed = std.json.parseFromSlice(SnapshotReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
+    var parsed = record_reader.parseFromSlice(SnapshotReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
     defer parsed.deinit();
     try validateSnapshotReceipt(parsed.value, request, plan_hex);
     if (parsed.value.manifest_sha256.len != Sha256.digest_length * 2) return error.InvalidCaptureReceipt;
@@ -768,7 +770,7 @@ fn openPublished(
     defer alloc.free(complete_path);
     const complete_json = try readFileAlloc(io, alloc, complete_path, request.limits.max_receipt_bytes);
     errdefer alloc.free(complete_json);
-    var parsed = std.json.parseFromSlice(CaptureReceipt, alloc, complete_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
+    var parsed = record_reader.parseFromSlice(CaptureReceipt, alloc, complete_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
     defer parsed.deinit();
     try validateCompleteReceipt(parsed.value, request, plan_hex);
 
@@ -1077,7 +1079,7 @@ fn hashInt(hash: *Sha256, value: u16) void {
 }
 
 fn parsePrepared(alloc: Allocator, raw: []const u8, request: CaptureRequest, plan_hex: []const u8) !PreparedReceipt {
-    var parsed = std.json.parseFromSlice(PreparedReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
+    var parsed = record_reader.parseFromSlice(PreparedReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
     defer parsed.deinit();
     const value = parsed.value;
     if (value.format_version != captureReceiptFormatVersion(request) or
@@ -1133,7 +1135,7 @@ fn validateCompleteReceipt(value: CaptureReceipt, request: CaptureRequest, plan_
 }
 
 fn validateAbortedReceipt(alloc: Allocator, raw: []const u8, request: CaptureRequest, plan_hex: []const u8) !void {
-    var parsed = std.json.parseFromSlice(AbortedReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
+    var parsed = record_reader.parseFromSlice(AbortedReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return error.InvalidCaptureReceipt;
     defer parsed.deinit();
     const value = parsed.value;
     if (value.format_version != captureReceiptFormatVersion(request) or

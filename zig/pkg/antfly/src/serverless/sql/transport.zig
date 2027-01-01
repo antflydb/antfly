@@ -16,6 +16,7 @@
 //! Native task dispatch over the existing signed node-to-node HTTP transport.
 //! Worker URLs are supplied by trusted deployment discovery, never by a plan.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = local.common_http_http_common;
 const auth = @import("../../api/internal_service_auth.zig");
@@ -144,7 +145,7 @@ pub const Client = struct {
     fn controlAdmitted(self: *Client, index: usize, path: []const u8, body: []const u8, context: Context, admission: Routing.Admission, reserve_peer: bool) !http.HttpResponse {
         if (admission.kind == .probe) {
             const probe_body = if (std.mem.eql(u8, path, submit_path)) blk: {
-                const parsed = try std.json.parseFromSlice(struct { tenant: plan.Digest, expires_ms: u64 }, self.a, body, .{ .ignore_unknown_fields = true });
+                const parsed = try record_reader.parseFromSlice(struct { tenant: plan.Digest, expires_ms: u64 }, self.a, body, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 break :blk try std.json.Stringify.valueAlloc(self.a, QueryRequest{ .tenant = parsed.value.tenant, .query = .{ .id = local.serverless_external_source_mod.lake_catalog.types.digestHex(body), .expires_ms = parsed.value.expires_ms } }, .{});
             } else try self.a.dupe(u8, body);
@@ -185,7 +186,7 @@ pub const Client = struct {
         const identity = if (std.mem.eql(u8, path, submit_path))
             local.serverless_external_source_mod.lake_catalog.types.digestHex(body)
         else blk: {
-            const parsed = try std.json.parseFromSlice(QueryRequest, a, body, .{});
+            const parsed = try record_reader.parseFromSlice(QueryRequest, a, body, .{});
             defer parsed.deinit();
             break :blk parsed.value.query.id;
         };
@@ -230,7 +231,7 @@ pub const Client = struct {
         defer self.a.free(bytes);
         var response_ = try self.queryCall(submit_path, bytes, context);
         defer response_.deinit(self.a);
-        var parsed = try std.json.parseFromSlice(struct { query: @import("state.zig").Query }, self.a, response_.body, .{});
+        var parsed = try record_reader.parseFromSlice(struct { query: @import("state.zig").Query }, self.a, response_.body, .{});
         defer parsed.deinit();
         const expected = try specification.digest(self.a);
         if (!std.mem.eql(u8, &expected, &parsed.value.query.id) or parsed.value.query.expires_ms != specification.expires_ms) return error.InvalidSqlDistributedPlan;
@@ -241,7 +242,7 @@ pub const Client = struct {
         defer self.a.free(bytes);
         var response_ = try self.queryCall(turn_path, bytes, context);
         defer response_.deinit(self.a);
-        var parsed = try std.json.parseFromSlice(struct { complete: bool }, self.a, response_.body, .{});
+        var parsed = try record_reader.parseFromSlice(struct { complete: bool }, self.a, response_.body, .{});
         defer parsed.deinit();
         return parsed.value.complete;
     }
@@ -256,7 +257,7 @@ pub const Client = struct {
         defer self.a.free(bytes);
         var response_ = try self.queryCall(result_path, bytes, context);
         defer response_.deinit(self.a);
-        return std.json.parseFromSliceLeaky(?runtime.Result, a, response_.body, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(?runtime.Result, a, response_.body, .{ .allocate = .alloc_always });
     }
     fn send(self: *Client, ticket: plan.Ticket, context: Context, failure: *?anyerror) void {
         self.execute(ticket, context) catch |err| {
@@ -346,12 +347,12 @@ pub fn control(factory: runtime.Factory, a: A, scratch: A, path: []const u8, bod
     try context.ensureActive();
     if (body.len > (if (std.mem.eql(u8, path, submit_path)) @as(usize, 1024 * 1024) else 1024)) return Server.response(a, 413, "{}");
     if (std.mem.eql(u8, path, submit_path)) {
-        const input = std.json.parseFromSliceLeaky(plan.Plan, scratch, body, .{}) catch return Server.response(a, 400, "{}");
+        const input = record_reader.parseFromSliceLeaky(plan.Plan, scratch, body, .{}) catch return Server.response(a, 400, "{}");
         const service = try factory.open(factory.ptr, scratch, input.tenant, context);
         const query = try service.submit(input);
         return Server.json(a, .{ .query = query });
     }
-    const input = std.json.parseFromSliceLeaky(QueryRequest, scratch, body, .{}) catch return Server.response(a, 400, "{}");
+    const input = record_reader.parseFromSliceLeaky(QueryRequest, scratch, body, .{}) catch return Server.response(a, 400, "{}");
     const service = try factory.open(factory.ptr, scratch, input.tenant, context);
     if (std.mem.eql(u8, path, cancel_path)) {
         try service.requestCancel(input.query);
@@ -406,7 +407,7 @@ pub const Server = struct {
     fn execute(self: Server, a: A, scratch: A, path: []const u8, body: []const u8, context: Context) !http.HttpResponse {
         try context.ensureActive();
         if (std.mem.eql(u8, path, task_path)) {
-            const input = std.json.parseFromSliceLeaky(plan.Ticket, scratch, body, .{}) catch return response(a, 400, "{}");
+            const input = record_reader.parseFromSliceLeaky(plan.Ticket, scratch, body, .{}) catch return response(a, 400, "{}");
             const service = try self.factory.open(self.factory.ptr, scratch, input.tenant, context);
             service.execute(input) catch |err| {
                 if (runtime.retiredTaskDelivery(err)) return response(a, 204, "");

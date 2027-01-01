@@ -17,6 +17,7 @@
 //! active point index is only an address: every use rejoins this full immutable
 //! body, its signed owner receipts and current authoritative catalog heads.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const capture = local.system_catalog_logical_replication_capture;
 const publisher = local.system_catalog_logical_replication_publisher;
@@ -539,7 +540,7 @@ fn lookupInstalled(a: A, txn: anytype, group: u64, table: u64, owner: u64, cache
     var buffer: [256]u8 = undefined;
     const raw = (try get(txn, try installedKey(&buffer, group, table, owner))) orelse return null;
     if (raw.len > 1024) return error.InvalidLogicalCaptureControl;
-    const value = try std.json.parseFromSliceLeaky(Reference, a, raw, .{});
+    const value = try record_reader.parseFromSliceLeaky(Reference, a, raw, .{});
     try value.validate();
     const address: Address = .{ .owner = value.owner, .operation = value.operation_id };
     const entry = try cache.getOrPut(a, address);
@@ -586,7 +587,7 @@ pub fn read(a: A, reader: anytype, group: u64, address: Address) !?Journal {
     var buffer: [256]u8 = undefined;
     const bytes = (try get(reader, try operationKey(&buffer, group, address))) orelse return null;
     if (bytes.len > max_bytes) return error.InvalidLogicalCaptureControl;
-    const journal = try std.json.parseFromSliceLeaky(Journal, a, bytes, .{ .allocate = .alloc_always });
+    const journal = try record_reader.parseFromSliceLeaky(Journal, a, bytes, .{ .allocate = .alloc_always });
     try journal.validate(a);
     if (journal.scope().realm.group_id != group or !std.meta.eql(journal.address(), address)) return error.LogicalCaptureControlChanged;
     return journal;

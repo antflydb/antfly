@@ -16,6 +16,8 @@
 //! Capture the exact executable declarations of a table-trigger statement.
 //! Metadata lookup belongs here, before serialized native row application.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const manifest = catalog.trigger_manifest;
@@ -88,12 +90,12 @@ pub fn capture(root: *execution.Adapter, a: A, table: catalog.Table, validator: 
         }
         try catalog.routines.procedures.captureTriggerFunctions(body, frame.frame);
     }
-    std.mem.sort(manifest.Routine, captured.declarations.items, {}, struct {
+    stable_sort.sort(manifest.Routine, captured.declarations.items, {}, struct {
         fn less(_: void, x: manifest.Routine, y: manifest.Routine) bool {
             return x.record.id < y.record.id;
         }
     }.less);
-    std.mem.sort(manifest.Lookup, captured.lookups.items, {}, struct {
+    stable_sort.sort(manifest.Lookup, captured.lookups.items, {}, struct {
         fn less(_: void, x: manifest.Lookup, y: manifest.Lookup) bool {
             const order = std.mem.order(u8, x.name, y.name);
             return order == .lt or (order == .eq and x.routine_id < y.routine_id);
@@ -101,5 +103,5 @@ pub fn capture(root: *execution.Adapter, a: A, table: catalog.Table, validator: 
     }.less);
     const result: manifest.Manifest = .{ .metadata_incarnation = state.metadata_incarnation, .catalog_revision = captured.revision orelse return error.CatalogGenerationChanged, .table = .{ .id = table.id, .schema_version = table.schema_version, .schema_digest = digest, .attachment_generation = state.generation, .attachment_digest = try manifest.attachmentDigest(state) }, .attachments = state, .routines = captured.declarations.items, .lookups = captured.lookups.items, .clock = clock };
     const encoded = try result.encode(temporary);
-    return std.json.parseFromSliceLeaky(manifest.Manifest, a, encoded, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(manifest.Manifest, a, encoded, .{ .allocate = .alloc_always });
 }

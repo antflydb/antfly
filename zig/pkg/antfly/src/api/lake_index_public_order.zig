@@ -18,6 +18,7 @@
 //! Snapshot-bound public digests are computed once; retained row pages remain
 //! reusable when a new snapshot changes the digest permutation of the files.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const ordered = @import("lake_index_ordered_rows.zig");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
@@ -471,7 +472,7 @@ pub const Cursor = struct {
                 return std.mem.order(u8, &order.digests.get(x).?, &order.digests.get(y).?) == .lt;
             }
         };
-        std.mem.sort(u32, files.items, Order{ .digests = &self.group_digests }, Order.less);
+        stable_sort.sort(u32, files.items, Order{ .digests = &self.group_digests }, Order.less);
         return files.toOwnedSlice(a);
     }
     fn prepareDigests(self: *Cursor, a: A) !void {

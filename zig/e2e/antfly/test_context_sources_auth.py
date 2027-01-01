@@ -62,6 +62,7 @@ from test_context_sources import (  # noqa: F401 - pytest fixtures
     _statement_from_row,
     echo_generator,
 )
+from test_tenant_failover import _quepaxa_case, tenant_cluster  # noqa: F401 - pytest fixture
 
 NUM_SHARDS = 3
 
@@ -82,7 +83,7 @@ class _EncryptedArtifactApi(AuthApi):
         return result
 
 
-class _QuePaxaArtifactApi(_EncryptedArtifactApi):
+class _ReplicatedArtifactApi(_EncryptedArtifactApi):
     def __init__(self, cluster):
         super().__init__(cluster, api_url=cluster.data_api_urls[0])
 
@@ -184,9 +185,10 @@ class _ProjectionTable:
     def __init__(self, api, name, shards, populated):
         self.api = api
         self.name = name
+        self.shards = shards
         self.populated = populated
         definition = {"num_shards": shards}
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             api.create_table(name, definition, empty=not populated)
         else:
             assert not populated
@@ -201,24 +203,69 @@ class _ProjectionTable:
         if not self.populated:
             return
 
+        last = None
+
         def ready():
-            response = self.api.request_raw(
+            nonlocal last
+            last = self.api.request_raw(
                 "GET", f"/tables/{self.name}/indexes/{index}", timeout=10
             )
-            if response.status_code == 503:
+            if last.status_code == 503:
                 return False
-            response.raise_for_status()
-            return ready_index_status(response.json(), until="queryable") is not None
+            last.raise_for_status()
+            info = last.json()
+            if ready_index_status(info, until="queryable") is None:
+                return False
+            if payload["type"] != "embeddings":
+                return True
+            # A partial vector snapshot can serve an empty result before its
+            # producers have accounted for the title-only probe on each shard.
+            status = ready_index_status(info, until="complete")
+            return status is not None and _probe_coverage_complete(status, self.shards)
 
         # Require each projection to serve before another catalog update
         # or foreground write can wake a stalled worker.
         if not _wait_until(ready, timeout=60, interval=0.5):
-            progress = _projection_status(self.api, self.name, index)
-            pytest.fail(f"projection {index} did not become queryable: {progress}")
+            progress = _projection_status(self.api, self.name, index, response=last)
+            pytest.fail(f"projection {index} did not finish backfill: {progress}")
+
+
+def _probe_coverage_complete(status, shards):
+    # The shared status reader also accepts immutable deployments without
+    # revision receipts. These mounted projections always carry both.
+    if any(
+        type(status.get(field)) is not int
+        for field in ("published_revision", "target_revision")
+    ):
+        return False
+    if (
+        type(status.get("searchable_vectors")) is not int
+        or status["searchable_vectors"] != 0
+    ):
+        return False
+    coverage = status.get("coverage")
+    if not isinstance(coverage, dict) or coverage.get("policy") != "partial":
+        return False
+    if (
+        coverage.get("healthy") is not True
+        or coverage.get("observation_complete") is not True
+    ):
+        return False
+    expected = {
+        "source_total": shards,
+        "covered": shards,
+        "skipped": shards,
+        "produced": 0,
+        "terminal_failed": 0,
+        "pending": 0,
+    }
+    return all(
+        type(coverage.get(k)) is int and coverage[k] == v for k, v in expected.items()
+    )
 
 
 def _restart_artifact_cluster(api):
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         api.restart()
     else:
         api._server.restart()
@@ -244,9 +291,9 @@ def _setup_unavailable(response):
     return None
 
 
-def _public_graph_control(read, *, cold=False, initial=False):
-    # Registration can precede distributed read readiness. Initial manual
-    # edge backfill has a different transient. Neither applies to warm reads.
+def _public_projection_control(read, *, cold=False, initial=False):
+    # Registration can precede distributed read readiness. Initial index
+    # backfill has a different transient. Neither applies to warm reads.
     assert not (cold and initial)
     pending = "index_rebuilding" if initial else "distributed_query_unavailable"
 
@@ -258,7 +305,7 @@ def _public_graph_control(read, *, cold=False, initial=False):
         return response
 
     response = _wait_until(probe, timeout=30) if cold or initial else probe()
-    assert response is not None, f"public graph control unavailable: {pending}"
+    assert response is not None, f"public projection control unavailable: {pending}"
     return response
 
 
@@ -283,7 +330,7 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
     unavailable.json.return_value = pending
     success = Mock(status_code=200)
     read = Mock(side_effect=[unavailable, success])
-    assert _public_graph_control(read, **{phase: True}) is success
+    assert _public_projection_control(read, **{phase: True}) is success
     for wait, status, body in (
         (False, 503, pending),
         (True, 503, other),
@@ -296,13 +343,16 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
         failure.json.return_value = body
         read = Mock(side_effect=[failure, success])
         with pytest.raises(AssertionError):
-            _public_graph_control(read, **{phase: wait})
+            _public_projection_control(read, **{phase: wait})
         read.assert_called_once_with()
 
 
-def _projection_status(api, table, index):
+def _projection_status(api, table, index, *, response=None):
     # Do not dump protected documents, credentials or worker logs on timeout.
-    response = api.request_raw("GET", f"/tables/{table}/indexes/{index}", timeout=10)
+    if response is None:
+        response = api.request_raw(
+            "GET", f"/tables/{table}/indexes/{index}", timeout=10
+        )
     if response.status_code != 200:
         return {"http_status": response.status_code}
     status = response.json().get("status") or {}
@@ -312,16 +362,61 @@ def _projection_status(api, table, index):
             "reported_groups",
             "expected_groups",
             "rebuilding",
-            "backfill_state",
-            "index_repair_status",
+            "published_revision",
+            "target_revision",
             "replay_applied_sequence",
             "replay_target_sequence",
             "total_indexed",
+            "searchable_vectors",
             "edge_count",
         )
+        if type(status.get(field)) in (int, bool)
     }
+    for field, allowed in (
+        ("backfill_state", ("ready", "running", "retrying", "failed", "degraded")),
+        ("index_repair_status", ("rebuilding", "waiting", "paused", "failed")),
+        ("readiness_state", ("pending", "queryable_partial", "ready", "failed")),
+    ):
+        if status.get(field) in allowed:
+            progress[field] = status[field]
+    # Only the service's milestone vocabulary may leave the protected cluster.
+    for field in ("queryable", "complete"):
+        milestone = (status.get("milestones") or {}).get(field) or {}
+        if type(milestone.get("reached")) is bool:
+            progress[field] = milestone["reached"]
+        blockers = milestone.get("blockers")
+        if isinstance(blockers, list):
+            progress[f"{field}_blockers"] = [
+                name
+                for name in (
+                    "failure",
+                    "runtime_observation",
+                    "shard_observation",
+                    "target_observation",
+                    "incarnation",
+                    "repair",
+                    "source_coverage",
+                    "replay",
+                    "publication",
+                )
+                if name in blockers
+            ]
     for section, keys in (
-        ("coverage", ("produced", "skipped", "terminal_failed", "pending")),
+        (
+            "coverage",
+            (
+                "source_total",
+                "covered",
+                "produced",
+                "skipped",
+                "terminal_failed",
+                "pending",
+                "healthy",
+                "observation_complete",
+                "config_mismatch_group_count",
+            ),
+        ),
+        ("publication", ("target_vectors", "searchable_vectors", "complete")),
         (
             "enrichment_runtime",
             (
@@ -336,12 +431,94 @@ def _projection_status(api, table, index):
         progress[section] = {
             k: summary[k] for k in keys if type(summary.get(k)) in (int, bool)
         }
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         # Only report known runtime categories, never log text or row keys.
         progress["worker_errors"] = [
             _worker_error_counts(path) for path in api._server.data_log_paths
         ]
     return progress
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+def test_populated_projection_waits_for_all_skips_before_next_index(sparse):
+    from unittest.mock import Mock, patch
+
+    api = Mock(spec=_ReplicatedArtifactApi)
+    api._server = Mock(data_log_paths=())
+    table = _ProjectionTable(api, "outputs", NUM_SHARDS, populated=True)
+    coverage = dict(
+        policy="partial",
+        healthy=True,
+        observation_complete=True,
+        source_total=3,
+        skipped=3,
+        covered=3,
+        produced=0,
+        terminal_failed=0,
+        pending=0,
+    )
+    reached = {"reached": True, "blockers": []}
+    status = dict(
+        coverage=coverage,
+        readiness_state="ready",
+        pending_reasons=[],
+        published_revision=48,
+        target_revision=48,
+        searchable_vectors=0,
+        milestones={"queryable": reached, "complete": reached},
+    )
+    pending = dict(
+        status,
+        readiness_state="queryable_partial",
+        milestones=dict(
+            status["milestones"],
+            complete={
+                "reached": False,
+                "blockers": ["replay", "publication", "private-key"],
+            },
+        ),
+        backfill_state="private-value",
+        edge_count="private-row",
+    )
+    response = api.request_raw.return_value
+    response.status_code = 200
+
+    def poll(probe, *, timeout, interval):
+        assert (timeout, interval) == (60, 0.5)
+        for observation in (
+            pending,
+            dict(status, published_revision=45),
+            dict(status, published_revision=None, target_revision=None),
+            dict(status, searchable_vectors=1),
+            dict(status, coverage=dict(coverage, skipped=2, covered=2, pending=1)),
+            dict(status, coverage=dict(coverage, source_total=2, skipped=2, covered=2)),
+            dict(status, coverage=dict(coverage, terminal_failed=1)),
+            dict(status, coverage=dict(coverage, produced=False)),
+            dict(status, coverage=dict(coverage, observation_complete=False)),
+        ):
+            response.json.return_value = {"status": observation}
+            assert not probe()
+        response.json.return_value = {"status": status}
+        return probe()
+
+    payload = {"type": "embeddings", "sparse": sparse}
+    with patch(__name__ + "._wait_until", side_effect=poll):
+        table.create_index("seed", payload)
+    api.post.assert_called_once_with(
+        "/tables/outputs/indexes/seed", dict(payload, coverage_policy="partial")
+    )
+    assert "coverage_policy" not in payload
+
+    response.json.return_value = {"status": pending}
+    api.request_raw.reset_mock()
+    with patch(__name__ + "._wait_until", side_effect=lambda probe, **_: probe()):
+        with pytest.raises(pytest.fail.Exception) as failure:
+            table.create_index("seed", payload)
+    api.request_raw.assert_called_once()
+    diagnostic = str(failure.value)
+    assert "complete_blockers" in diagnostic
+    assert "replay" in diagnostic and "publication" in diagnostic
+    assert "private-" not in diagnostic
 
 
 def _worker_error_counts(path):
@@ -350,6 +527,12 @@ def _worker_error_counts(path):
         "ArtifactDependencyFailed",
         "ArtifactPublicationPending",
         "EnrichmentSourceChanged",
+        "ContextDependencyNotOwner",
+        "ContextSourcesUnsupportedInOrderedPublication",
+        "SqlStatementReadUnavailable",
+        "SqlWriteCapacityUnavailable",
+        "DeadlineExceeded",
+        "ReadUnavailable",
         "StorageKernelFailure",
         "StorageReadTemporarilyUnavailable",
         "NotLeader",
@@ -358,7 +541,18 @@ def _worker_error_counts(path):
     counts = {}
     with path.open("rb") as stream:
         for line in stream:
-            if b"QuePaxa follower stopped group=" in line:
+            if b"public artifact enrichment local apply failed " in line:
+                category = "apply_failed"
+            elif (
+                b"public artifact enrichment structural reconcile enqueue failed "
+                in line
+            ):
+                category = "reconcile_failed"
+            elif b"structural reconcile requires action " in line:
+                category = "reconcile_stopped"
+            elif b"structural reconcile deferred " in line:
+                category = "reconcile_deferred"
+            elif b"QuePaxa follower stopped group=" in line:
                 category = "follower_stopped"
             elif b"err=ApplicationRecoveryRequired" in line:
                 category = "recovery_required"
@@ -368,7 +562,9 @@ def _worker_error_counts(path):
                     if b"catalog_matches=false" in line
                     else "plan_mismatch"
                 )
-            elif b"enrichment " in line and (b"failure" in line or b"failed" in line):
+            elif b"context source capture deferred " in line or (
+                b"enrichment " in line and (b"failure" in line or b"failed" in line)
+            ):
                 code = line.rstrip().rsplit(b": ", 1)[-1]
                 category = next(
                     (name for name in categories if name.encode() == code), "other"
@@ -392,6 +588,13 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         b"warning: enrichment request failed index=private: ArtifactCatalogDrift\n"
         b"warning: enrichment request failed index=private: private-value\xff\n"
         b"warning: unrelated request failed: WriterLocked\n"
+        b"error: public artifact enrichment local apply failed table=private artifact=private err=private\n"
+        b"warning: public artifact enrichment structural reconcile enqueue failed table=private\n"
+        b"error: structural reconcile requires action table=private err=private\n"
+        b"warning: structural reconcile deferred table=private failures=1 err=private\n"
+        b"warning: context source capture deferred artifact=private doc_key_bytes=5: SqlStatementReadUnavailable\n"
+        b"warning: context source capture deferred artifact=private doc_key_bytes=5: private-input\n"
+        b"warning: context source capture deferred artifact=private doc_key_bytes=5: ContextDependencyNotOwner\n"
         b"warning: QuePaxa follower stopped group=1 voter=5 source=4 err=private\n"
         b"warning: background durable job failed owner=1 err=ApplicationRecoveryRequired\n"
         b"warning: enrichment request failed index=private: ArtifactDependencyFailed\n"
@@ -407,12 +610,18 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         "ArtifactDependencyFailed": 1,
         "catalog_mismatch": 1,
         "plan_mismatch": 1,
-        "other": 1,
+        "SqlStatementReadUnavailable": 1,
+        "ContextDependencyNotOwner": 1,
+        "apply_failed": 1,
+        "reconcile_failed": 1,
+        "reconcile_stopped": 1,
+        "reconcile_deferred": 1,
+        "other": 2,
     }
 
 
 def _artifact_metadata(api):
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         snapshot = api._server.metadata_snapshot_response(0, request_timeout_s=5)
     else:
         snapshot = requests.get(
@@ -508,7 +717,7 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
             protect_quepaxa_replica=True,
         )
         try:
-            api = _QuePaxaArtifactApi(cluster)
+            api = _ReplicatedArtifactApi(cluster)
             yield api
             groups = _wait_until(api.audit_groups, timeout=30)
             assert groups, "metadata voters did not agree on groups for storage audit"
@@ -663,6 +872,70 @@ def _artifact_projection_evidence(owner_url: str, key: str, name: str) -> dict |
     return evidence
 
 
+def _publication_progress(api, owner_url, key, name):
+    """Report counts and closed status tags without source text or request logs."""
+    server = api._server
+    if isinstance(server, SplitAuthServer):
+        paths = (server._server.data_log_path,)
+    else:
+        paths = getattr(server, "data_log_paths", ())
+    report = {
+        "worker_errors": [_worker_error_counts(path) for path in paths if path.exists()]
+    }
+    try:
+        evidence = _artifact_projection_evidence(owner_url, key, name)
+    except (requests.RequestException, AssertionError, ValueError) as exc:
+        return {**report, "owner": type(exc).__name__}
+    if not isinstance(evidence, dict):
+        return {**report, "owner": "unavailable"}
+    bound = evidence.get("bound")
+    if not isinstance(bound, dict):
+        return {**report, "owner": "absent" if "absent" in evidence else "unavailable"}
+    try:
+        manifest = json.loads(bound["manifest"])
+        return {
+            **report,
+            "owner": "bound",
+            "inputs": len(manifest.get("inputs", [])),
+            "queries": len(manifest.get("queries", [])),
+            "complete": sum(
+                query.get("complete") is True for query in manifest.get("queries", [])
+            ),
+        }
+    except (AttributeError, ValueError, KeyError, TypeError):
+        return {**report, "owner": "invalid_manifest"}
+
+
+def test_publication_progress_exposes_only_closed_status_and_counts(monkeypatch):
+    private = "private-input"
+    api = type("API", (), {"_server": object()})()
+    bound = {
+        "manifest": json.dumps(
+            {
+                "inputs": [private],
+                "queries": [{"complete": True, "source": private}, {"complete": False}],
+            }
+        )
+    }
+    evidence = {"bound": bound, "secret": private}
+    monkeypatch.setitem(globals(), "_artifact_projection_evidence", lambda *_: evidence)
+
+    def observe():
+        return _publication_progress(api, private, private, private)
+
+    assert observe() == {
+        "worker_errors": [],
+        "owner": "bound",
+        "inputs": 1,
+        "queries": 2,
+        "complete": 1,
+    }
+    bound["manifest"] = private
+    assert observe() == {"worker_errors": [], "owner": "invalid_manifest"}
+    evidence.clear()
+    assert observe() == {"worker_errors": [], "owner": "unavailable"}
+
+
 def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict | None:
     evidence = _artifact_projection_evidence(owner_url, key, name)
     if not isinstance(evidence, dict) or "bound" not in evidence:
@@ -735,6 +1008,7 @@ def test_context_asset_point_projection_requires_source_access(
         },
     )
     path = "/tables/proof_outputs/documents/out%3A1?fields=body,_artifacts"
+    output_id = api.get("/tables/proof_outputs")["table_id"]
     # Exercise the new publication triggered by a source update.
     api.batch_write(
         "proof_sources",
@@ -746,7 +1020,9 @@ def test_context_asset_point_projection_requires_source_access(
         asset = api.get(path).get("_artifacts", {}).get("brief")
         return asset if asset and "Updated protected source" in str(asset) else None
 
-    assert _wait_until(verified, timeout=60), api.get(path)
+    assert _wait_until(verified, timeout=60), _publication_progress(
+        api, _artifact_owner_url(api, output_id, "out:1"), "out:1", "brief"
+    )
     partial_path = path + ".brief.value"
     partial = api.get(partial_path)
     assert "Updated protected source" in str(partial["_artifacts"]["brief"]["value"])
@@ -809,7 +1085,6 @@ def test_context_asset_point_projection_requires_source_access(
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     source_id = api.get("/tables/proof_sources")["table_id"]
-    output_id = api.get("/tables/proof_outputs")["table_id"]
     audience_url = _artifact_owner_url(api, output_id, "out:1")
 
     def original_audience_recorded():
@@ -835,7 +1110,11 @@ def test_context_asset_point_projection_requires_source_access(
         if evidence.status_code == 503:
             return None
         assert evidence.status_code == 200, evidence.text
-        return f"srv:{source_id}" in evidence.json()
+        # Publication evidence includes the coverage tag. Capture separately
+        # exposes the inherited source identities without that tag.
+        audience = evidence.json()
+        assert isinstance(audience, list)
+        return f"covered:v1:srv:{source_id}" in audience
 
     assert _wait_until(original_audience_recorded, timeout=60, interval=1)
     capture_params = _artifact_capture_params("out:1", "brief")
@@ -1269,7 +1548,9 @@ def test_artifact_row_filter_checks_bound_source_image(
             statement = _statement(api, "row_outputs", key, "brief")
             return statement if statement and marker in statement else None
 
-        assert _wait_until(accepted, timeout=30), marker
+        assert _wait_until(accepted, timeout=30), _publication_progress(
+            api, owner_url, key, "brief"
+        )
         manifest = _artifact_row_manifest(owner_url, key, "brief")
         if manifest and any(
             row["key"] == "source:1" and row.get("row_digest")
@@ -1393,12 +1674,12 @@ def test_artifact_row_filter_checks_bound_source_image(
 
     def replace_source(layout):
         payload = {"inserts": {"source:1": {**source, "layout": layout}}}
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             # Fence the replicated source projection before testing the
             # first authorized read of the still-bound output.
             payload["sync_level"] = "full_index"
         api.batch_write("row_sources", payload)
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             current = api.get(
                 "/tables/row_sources/documents/source%3A1?read_consistency=read_index"
             )
@@ -1643,7 +1924,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
 
     def create_ranked_table(name, index, field):
         definition = {"type": "full_text", "field": field}
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             # An uncertain create can only be reconciled against observable
             # table options. Admit the physical index separately.
             _ProjectionTable(api, name, 1, False).create_index(index, definition)
@@ -2442,6 +2723,12 @@ def _record_revocation(request, step, *responses):
 def _assert_query_withheld(response, markers, statuses=(403,)):
     """Even a partial page, a profile or an empty SSE frame is a release."""
     assert response.status_code in statuses, response.status_code
+    if response.status_code in (401, 403):
+        # The denial replaces a buffered success or overload in its entirety.
+        # Never print the original headers, which may identify a private job.
+        assert not {"location", "retry-after"}.intersection(
+            name.lower() for name in response.headers
+        )
     content = response.text
     for marker in (
         '"responses"',
@@ -2476,6 +2763,19 @@ def test_default_text_rechecks_generated_chunk_source_grants(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("text_inputs", {"num_shards": 1})
     output = _ProjectionTable(api, "text_outputs", 1, populated=False)
+    # Leave a real tombstone in this shard's ordinal domain before attaching
+    # any producers. An exclusion-only query must not revive the deleted row
+    # when it starts from all visible documents.
+    api.batch_write(
+        "text_outputs",
+        {
+            "inserts": {"retired": {"text": "inland", "title": secrets.token_hex(24)}},
+            "sync_level": "full_index",
+        },
+    )
+    api.batch_write(
+        "text_outputs", {"deletes": ["retired"], "sync_level": "full_index"}
+    )
     private = "celadon " + secrets.token_hex(20)
     api.batch_write(
         "text_inputs",
@@ -2556,13 +2856,14 @@ def test_default_text_rechecks_generated_chunk_source_grants(
         assert response.status_code == 200, response.status_code
         return bool(response.json()["responses"][0]["hits"]["hits"])
 
-    def filter_count(step, value, allowed):
+    def filter_count(step, value, allowed, *, exclude=False):
         # A filter-only request searches the mixed default index. Member
         # predicates use the stored parent, which supports an exact term
         # but cannot run the analyzed match produced by a query string.
+        predicate = "exclusion_query" if exclude else "filter_query"
         response = read(
             {
-                "filter_query": {"term": {"path": "/text", "value": value}},
+                predicate: {"term": {"path": "/text", "value": value}},
                 "count": True,
                 "limit": 0,
                 "fields": [],
@@ -2590,7 +2891,7 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             ):
                 code = "unexpected_response"
             pytest.fail(
-                f"{step} filter-only count expected HTTP {expected}, "
+                f"{step} {predicate} count expected HTTP {expected}, "
                 f"received {response.status_code} ({code})"
             )
         return response
@@ -2631,15 +2932,42 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             }
             counted = total.json()["responses"][0]["hits"]
             assert counted["hits"] == [] and counted["total"]["value"] == 1
-        filtered = filter_count(step, "coast", allowed)
-        if allowed:
-            # One primary and its opted-in passage share the visible parent.
-            # The independently indexed public chunk must not be counted.
+        ordered = read(
+            {
+                "filter_query": {"term": {"path": "/text", "value": "coast"}},
+                "order_by": [{"field": "_id"}],
+                "limit": 2,
+                "fields": [],
+            }
+        )
+        # One primary and its opted-in passage share the same parent.
+        # Both zero and nonzero exclusion-only counts require its source
+        # grant, even without a ranking query or any document projection.
+        for exclude, value, expected in (
+            (False, "coast", 2),
+            (True, "coast", 0),
+            (True, "missing", 2),
+        ):
+            filtered = filter_count(step, value, allowed, exclude=exclude)
+            responses.append(filtered)
+            if not allowed:
+                _assert_query_withheld(
+                    filtered, (private, "celadon", "af1:chunk:", "public owner")
+                )
+                continue
             counted = filtered.json()["responses"][0]["hits"]
-            assert counted["hits"] == [] and counted["total"]["value"] == 2
-        else:
-            _assert_query_withheld(filtered, (private, "celadon", "public owner"))
-        _record_revocation(request, step, *responses, filtered)
+            assert counted["hits"] == [] and counted["total"]["value"] == expected
+            if not exclude:
+                assert ordered.status_code == 200, ordered.status_code
+                visible = ordered.json()["responses"][0]["hits"]
+                assert visible["total"] == counted["total"]
+                passage = "af1:chunk:" + _artifact_identity("owner", "passages") + ":0"
+                assert [hit["_id"] for hit in visible["hits"]] == [passage, "owner"]
+        if not allowed:
+            _assert_query_withheld(
+                ordered, (private, "celadon", "af1:chunk:", "public owner")
+            )
+        _record_revocation(request, step, *responses)
 
     assert _wait_until(lambda: all(published(query) for query in (public, *pages)))
     check("default-text-initial", True)
@@ -2871,6 +3199,19 @@ def _check_compacted_answer(
     return response
 
 
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("name", ["Location", "retry-AFTER"])
+def test_query_denial_discards_success_and_retry_headers(status, name):
+    response = requests.Response()
+    response.status_code = status
+    response._content = b'{"error":"forbidden"}'
+    response.headers["Content-Type"] = "application/json"
+    _assert_query_withheld(response, (), (status,))
+    response.headers[name] = "/jobs/private" if name == "Location" else "1"
+    with pytest.raises(AssertionError):
+        _assert_query_withheld(response, (), (status,))
+
+
 def test_summary_revocation_rejects_partial_delivery_and_unavailable_responses():
     from types import SimpleNamespace
 
@@ -3018,6 +3359,162 @@ def _check_compacted_vector_roles(api, embedder, reranker, ranking, request):
     finally:
         embedder.before_reply = original
         generator.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_semantic_template_rechecks_grant_before_each_fetch(
+    request, hierarchy_auth_api, progressive_openai_embedder
+):
+    from test_sparse import _TextServer
+
+    api = hierarchy_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    table = "template_docs"
+    reader = "template_reader"
+    api.create_table(table, {"num_shards": 1})
+    create_index_with_retry(
+        api,
+        table,
+        "semantic",
+        {
+            "type": "embeddings",
+            "field": "body",
+            "dimension": 3,
+            "embedder": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": progressive_openai_embedder.url,
+            },
+        },
+    )
+    marker = "protected alpha document"
+    api.batch_write(
+        table,
+        {"inserts": {"doc:a": {"body": marker}}, "sync_level": "full_index"},
+    )
+    _create_user(api, reader, [(table, "read")])
+    policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    changed = Future()
+    downloads = []
+    embeddings = []
+
+    def withdraw_and_restore(path):
+        downloads.append(path)
+        if len(downloads) != 1:
+            return
+        try:
+            api.put(policy, {"term": {"org": "unavailable"}})
+            removed = api.request_raw("DELETE", policy)
+            assert removed.status_code in (200, 204), removed.status_code
+        except Exception as exc:
+            changed.set_exception(exc)
+        else:
+            changed.set_result(None)
+
+    text = _TextServer(
+        {
+            "/first": (200, "text/plain", "alpha probe"),
+            "/next": (200, "text/plain", "template continuation"),
+        },
+        before_reply=withdraw_and_restore,
+    )
+    previous = progressive_openai_embedder.before_reply
+    progressive_openai_embedder.before_reply = lambda inputs: embeddings.extend(
+        item for item in inputs if "alpha probe" in item
+    )
+
+    def submit():
+        return requests.post(
+            api.url + f"/tables/{table}/query",
+            auth=(reader, reader),
+            json={
+                "semantic_search": text.url + "/first",
+                "embedding_template": '{{remoteText url=this}} {{remoteText url="'
+                + text.url
+                + '/next"}}',
+                "indexes": ["semantic"],
+                "limit": 1,
+            },
+            timeout=30,
+        )
+
+    try:
+        blocked = submit()
+        assert changed.done(), blocked.status_code
+        changed.result()
+        _assert_query_withheld(blocked, (marker, "doc:a"))
+        assert downloads == ["/first"]
+        assert not embeddings
+
+        # A fresh admission can use both inputs under the restored policy.
+        accepted = submit()
+        assert accepted.status_code == 200, accepted.status_code
+        assert downloads == ["/first", "/first", "/next"]
+        assert len(embeddings) == 1 and "template continuation" in embeddings[0]
+        assert accepted.json()["responses"][0]["hits"]["hits"][0]["_id"] == "doc:a"
+        _record_revocation(request, "template-fetch", blocked, accepted)
+    finally:
+        progressive_openai_embedder.before_reply = previous
+        text.stop()
+
+
+def _check_embedding_retry_revocation(
+    api, embedder, reranker, path, query, reader, filter_path, markers
+):
+    # Only this query uses the probe text. The fixture's background enrichment
+    # calls remain successful, including during the transient reply.
+    probe = "protected vector retry revision probe"
+    payload = {**query, "semantic_search": probe}
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    changed = Future()
+    calls = []
+    before = reranker.requests_received
+    phase = "withdrawn"
+
+    def reply(inputs):
+        if probe not in inputs:
+            return None
+        calls.append(phase)
+        if calls.count(phase) != 1:
+            return None
+        if phase == "withdrawn":
+            try:
+                api.put(filter_path, {"term": {"org": "unavailable"}})
+                removed = api.request_raw("DELETE", filter_path)
+                assert removed.status_code in (200, 204), removed.status_code
+            except Exception as exc:
+                changed.set_exception(exc)
+            else:
+                changed.set_result(None)
+        return 503
+
+    def submit():
+        return requests.post(
+            api.url + path, auth=(reader, reader), json=payload, timeout=30
+        )
+
+    previous = embedder.before_reply
+    embedder.before_reply = reply
+    try:
+        blocked = submit()
+        assert changed.done(), blocked.status_code
+        changed.result()
+        _assert_query_withheld(blocked, markers)
+        assert calls == ["withdrawn"]
+        assert reranker.requests_received == before
+
+        # The same input on fresh admission must actually retry the 503.
+        # Neither a cached result nor a non-retrying provider proves this.
+        phase = "fresh"
+        allowed = submit()
+        assert calls == ["withdrawn", "fresh", "fresh"]
+        assert allowed.status_code == 200, allowed.status_code
+        fresh = allowed.json()["responses"][0]
+        assert fresh["profile"]["reranker"]["documents_reranked"] > 0
+        assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated"
+        assert reranker.requests_received > before
+    finally:
+        embedder.before_reply = previous
 
 
 def _check_embedding_role_revocation(
@@ -3326,6 +3823,12 @@ def test_artifact_vector_search_requires_source_access(
         "indexes": ["public_vectors", "lexical"],
         "limit": 5,
     }
+    public_projection = {
+        "embeddings": {"public_vectors": [1.0, 0.0, 0.0]},
+        "indexes": ["public_vectors"],
+        "fields": ["body", "_embeddings.public_dense"],
+        "limit": 5,
+    }
     # Parent buckets disclose membership in the protected chunk window,
     # including when a public vector also contributes to the ranking.
     facets = {"owners": {"type": "terms", "field": "_parent_doc_key", "size": 10}}
@@ -3463,10 +3966,11 @@ def test_artifact_vector_search_requires_source_access(
         assert combined["body"] == "public owner", combined
         assert combined["_embeddings"]["public_dense"], combined
         assert "public_dense" in combined["_artifacts"], combined
-        assert api.get(path + "_embeddings.public_dense") == {
+        expected = {
             "body": "public owner",
             "_embeddings": {"public_dense": combined["_embeddings"]["public_dense"]},
         }
+        assert api.get(path + "_embeddings.public_dense") == expected
         # Seed export includes the actual per-chunk vectors.
         seed = api.get(seed_path)
         if allowed:
@@ -3491,13 +3995,23 @@ def test_artifact_vector_search_requires_source_access(
                     assert "Protected vector input" in json.dumps(result[field]), result
             if not allowed:
                 assert named == {"body": "public owner"}, named
+        return expected
+
+    def assert_named_vector(expected):
+        # The index name and the selected producer differ. Only the named
+        # whole-document projection can accompany this ranked result.
+        response = api.request_raw("POST", query_path, json=public_projection)
+        assert response.status_code == 200, response.status_code
+        (hit,) = response.json()["responses"][0]["hits"]["hits"]
+        assert hit["_id"] == "generated"
+        assert hit["_source"] == expected
 
     def assert_search_denied(*, cold=False):
         # Registration and a point lookup can both precede distributed
         # index readiness. Only the first public control may wait, and
         # only before the reranker has received a request.
         phase = "cold" if cold else "warm"
-        can_wait = cold and isinstance(api, _QuePaxaArtifactApi)
+        can_wait = cold and isinstance(api, _ReplicatedArtifactApi)
         pending = {}
         before = inference_reranker_server.requests_received
         public_parent = {**parent_rerank, "reranker": reranked["reranker"]}
@@ -3527,7 +4041,7 @@ def test_artifact_vector_search_requires_source_access(
             public_ready()
         assert inference_reranker_server.requests_received > before
         before = inference_reranker_server.requests_received
-        assert_projections(allowed=False)
+        assert_named_vector(assert_projections(allowed=False))
         similar = {
             "query": {
                 "bool": {
@@ -3554,6 +4068,7 @@ def test_artifact_vector_search_requires_source_access(
             hybrid,
             hybrid_count,
             similar,
+            {**public_projection, "fields": ["body", "_embeddings.dense"]},
             *nested,
             *aggregated,
             reranked,
@@ -3577,7 +4092,7 @@ def test_artifact_vector_search_requires_source_access(
         assert statement.startswith(generated_marker)
         if isinstance(api, _EncryptedArtifactApi):
             api.markers.add(generated_marker.encode())
-        assert_projections(allowed=True)
+        public_fields = assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
         for query in sparse_queries:
             ranked_sparse = _wait_until(lambda: vector_ready(query), timeout=20)
@@ -3596,6 +4111,7 @@ def test_artifact_vector_search_requires_source_access(
                 "hits"
             ]
             assert total["hits"] == [] and total["total"]["value"] > 0, total
+        assert_named_vector(public_fields)
         for query in aggregated:
             result = api.post(query_path, query)["responses"][0]
             buckets = result["aggregations"]["owners"].get("buckets", [])
@@ -3627,8 +4143,20 @@ def test_artifact_vector_search_requires_source_access(
         else:
             assert total == hybrid_hits["total"]
         assert combined_count["hits"] == []
-        for query in (ordinary, *nested):
-            assert vector_ready(query), (query, api.post(query_path, query))
+        if populated:
+            # Dense publication and source grouping have separate cuts. Use
+            # only public text to observe the first grouped cut. No protected
+            # field, model call or revision-sensitive query is replayed here.
+            before = inference_reranker_server.requests_received
+            control = ranked(parent_rerank["hierarchy"])
+            response = _public_projection_control(
+                lambda: api.request_raw("POST", query_path, json=control),
+                initial=True,
+            )
+            assert has_generated_parent(response.json()["responses"][0]["hits"])
+            assert inference_reranker_server.requests_received == before
+        for index, query in enumerate((ordinary, *nested)):
+            assert vector_ready(query), (index, vector_observations)
         counted = api.post(query_path, count)
         count_hits = counted["responses"][0]["hits"]
         current = vector_ready(search)
@@ -3714,6 +4242,16 @@ def test_artifact_vector_search_requires_source_access(
         downstream_reranker=inference_reranker_server,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _check_embedding_retry_revocation(
+        api,
+        progressive_openai_embedder,
+        inference_reranker_server,
+        query_path,
+        embedding_query,
+        "vector_reader",
+        filter_path,
+        markers,
+    )
     _record_revocation(request, "embedding-regrant", blocked)
 
     fresh, blocked = _check_model_revision(
@@ -4143,7 +4681,7 @@ def _check_statement_artifact_withdrawal(
     assert primary.status_code == 200 and primary.json()["title"] == "Alpha Silver"
     denied = issuer.request_raw("GET", f"/tables/memberships{path}", headers=bearer)
     assert denied.status_code == 404
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         log = api._server.data_log_paths[worker]
         reason = (
             "Forbidden"
@@ -4327,7 +4865,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     )
     issuer = api
     prefix = "person:"
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         cluster = api._server
         worker, prefix, worker_generation = _statement_recipient(cluster, 0)
         # Prefer the normal gateway. If it owns every range, issue from
@@ -4387,7 +4925,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         assert registered["context_sources"]["orgs"]["reason"] == language
 
     _as(issuer, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         remote = AuthApi(cluster.data_api_urls[worker], cluster)
         with remote.s:
             _as(remote, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -4395,7 +4933,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         assert absent.status_code == 404
 
     listeners = [api]
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         assert len(cluster.data_api_urls) == len(set(cluster.data_api_urls)) == 3
         for url in cluster.data_api_urls[1:]:
             listener = AuthApi(url, cluster)
@@ -4456,7 +4994,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
             matched = sum(expected in item for item in prompts)
             forbidden = sum(denied in item or "Beta" in item for item in prompts)
             workers = []
-            if isinstance(api, _QuePaxaArtifactApi):
+            if isinstance(api, _ReplicatedArtifactApi):
                 worker_generation()
                 workers = [
                     _worker_error_counts(path) for path in cluster.data_log_paths
@@ -4471,22 +5009,22 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         _check_statement_readers(readers, key, expected_key, expected)
 
     check(prefix + "1", "Alpha Gold", "Alpha Silver")
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         worker_generation()
     issuer.put(policy, {"term": {"tier": "silver"}})
     _restart_artifact_cluster(api)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         worker, prefix, worker_generation = _statement_recipient(cluster, issuer_index)
     check(prefix + "2", "Alpha Silver", "Alpha Gold")
     _check_statement_artifact_withdrawal(
         api,
         issuer,
         key,
-        worker if isinstance(api, _QuePaxaArtifactApi) else None,
+        worker if isinstance(api, _ReplicatedArtifactApi) else None,
         prefix + "projection",
         echo_generator,
     )
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         generation = worker_generation()
         _check_statement_key_withdrawal(
             api,
@@ -4836,13 +5374,198 @@ def test_encrypted_write_during_producer_backfill(
     check()
 
 
+def _backfill_dependencies(owner, key, name):
+    """Inspect registration and publication counters only after the read failed."""
+    try:
+        result = _artifact_owner_read(
+            owner, {"op": "dependencies", "key": key, "names": [name]}
+        )
+    except (requests.RequestException, AssertionError, ValueError):
+        return {"state": "unavailable"}
+    if not isinstance(result, dict) or not isinstance(result.get("report"), dict):
+        return {"state": "unavailable"}
+    report = result["report"]
+    status = {
+        k: result[k]
+        for k in ("inbox_pending", "has_row_evidence")
+        if type(result.get(k)) is bool
+    }
+    if "freshness" in report and report["freshness"] is None:
+        return status | {"state": "unregistered"}
+    fresh = report.get("freshness")
+    if not isinstance(fresh, dict):
+        return status | {"state": "unavailable"}
+    state = fresh.get("state")
+    status["state"] = (
+        state
+        if state in ("current", "unverified", "pending", "stale", "failed")
+        else "unknown"
+    )
+    rebuild = fresh.get("rebuild")
+    if isinstance(rebuild, dict) and rebuild.get("state") in (
+        "queued",
+        "manual",
+        "idle",
+        "failed",
+    ):
+        status["rebuild"] = rebuild["state"]
+    for field in ("version", "generation", "published_generation", "subscriptions"):
+        value = (report if field == "subscriptions" else fresh).get(field)
+        if type(value) is int and 0 <= value < 2**64:
+            status[field] = value
+    return status
+
+
+def _check_policy_projection(api, table_id, key, name, generator):
+    """Wait for a declared producer, never for authorization to change."""
+    import time
+    from collections import Counter
+
+    deadline = time.monotonic() + 60
+    states = Counter()
+    path = f"/tables/people/documents/{quote(key, safe='')}?fields=_artifacts.{name}"
+
+    def observe():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        response = api.request_raw("GET", path, timeout=min(30, remaining))
+        if pending := _setup_unavailable(response):
+            states[pending] += 1
+            return None
+        if response.status_code != 200:
+            pytest.fail(f"{name} projection returned HTTP {response.status_code}")
+        statement = _statement_from_row(response.json(), name)
+        if statement is None:
+            states["unpublished"] += 1
+            return None
+        if (
+            not isinstance(statement, str)
+            or "Acme Gold" not in statement
+            or "Acme Silver" in statement
+        ):
+            pytest.fail(f"{name} violated the source row policy")
+        return True
+
+    if not _wait_until(observe, timeout=60):
+        owner = _artifact_owner_url(api, table_id, key)
+        progress = _publication_progress(api, owner, key, name)
+        progress["dependency"] = _backfill_dependencies(owner, key, name)
+        pytest.fail(
+            f"{name} backfill stalled reads={dict(states)} owner_progress={progress} "
+            f"provider_inputs={len(generator.inputs)} provider_errors={len(generator.errors)}"
+        )
+    if generator.errors or any("Acme Silver" in text for text in generator.inputs):
+        pytest.fail(f"{name} generated invalid or unauthorized input")
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 500, 503])
+def test_projection_backfill_stops_at_first_denial_or_unrecognized_error(status):
+    from unittest.mock import Mock
+
+    api = Mock()
+    api.request_raw.return_value.status_code = status
+    api.request_raw.return_value.json.return_value = {"message": "private-row"}
+    with pytest.raises(pytest.fail.Exception, match=f"HTTP {status}") as error:
+        _check_policy_projection(api, 1, "private-row", "brief", Mock())
+    api.request_raw.assert_called_once()
+    assert "private-row" not in str(error.value)
+
+
+@pytest.mark.parametrize("mode", ["ready", "stalled", "denied-input", "denied-output"])
+def test_projection_backfill_observes_only_current_authorized_publication(
+    monkeypatch, mode
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    private = "private-row"
+    pending = Mock(status_code=503)
+    pending.json.return_value = {
+        "code": "storage_read_temporarily_unavailable",
+        "message": "storage read temporarily unavailable",
+        "retryable": True,
+    }
+    waiting = Mock(status_code=200)
+    waiting.json.return_value = {"_artifacts": {}}
+    published = Mock(status_code=200)
+    content = "Acme Silver" if mode == "denied-output" else "Acme Gold"
+    published.json.return_value = {
+        "_artifacts": {"brief": {"value": {"statement": content + private}}}
+    }
+    generator = SimpleNamespace(
+        inputs=["Acme Silver" + private] if mode == "denied-input" else [], errors=[]
+    )
+    api = Mock()
+    api.request_raw.side_effect = [pending, waiting, published]
+
+    def poll(probe, *, timeout):
+        assert timeout == 60 and probe() is None and probe() is None
+        return None if mode == "stalled" else probe()
+
+    monkeypatch.setitem(globals(), "_wait_until", poll)
+    monkeypatch.setitem(globals(), "_artifact_owner_url", lambda *_: private)
+    monkeypatch.setitem(
+        globals(), "_publication_progress", lambda *_: {"owner": "absent"}
+    )
+    report = {
+        "inbox_pending": True,
+        "has_row_evidence": private,
+        "report": {
+            "subscriptions": 1,
+            "versions": [private],
+            "freshness": {
+                "state": "pending",
+                "generation": 7,
+                "published_generation": False,
+                "version": private,
+                "rebuild": {"state": "queued", "error": private},
+                "reasons": [private],
+            },
+        },
+    }
+    monkeypatch.setitem(globals(), "_artifact_owner_read", lambda *_: report)
+    if mode == "ready":
+        _check_policy_projection(api, 1, private, "brief", generator)
+        assert api.request_raw.call_count == 3
+        return
+    with pytest.raises(pytest.fail.Exception) as error:
+        _check_policy_projection(api, 1, private, "brief", generator)
+    message = str(error.value)
+    assert private not in message and "Acme Silver" not in message
+    if mode == "stalled":
+        assert "storage_read_temporarily_unavailable" in message
+        assert "unpublished" in message and "absent" in message
+        assert "pending" in message and "queued" in message
+        assert "generation" in message and "published_generation" not in message
+    else:
+        assert "stalled" not in message
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @_replicated_artifact_backends
 def test_context_sources_honor_auth_and_row_policies(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
-    api = derived_artifact_auth_api
+    _exercise_source_policies(derived_artifact_auth_api, echo_generator)
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    ["raft-protected", _quepaxa_case("quepaxa-protected")],
+    indirect=True,
+)
+def test_protected_voter_artifact_policies(
+    tenant_cluster,  # noqa: F811 - imported pytest fixtures
+    echo_generator,  # noqa: F811
+):
+    # The disk-audit variants above have different deployment shapes.
+    # Use three metadata and three data voters on each side here.
+    _exercise_source_policies(_ReplicatedArtifactApi(tenant_cluster), echo_generator)
+
+
+def _exercise_source_policies(api, generator):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     _ProjectionTable(api, "orgs", NUM_SHARDS, populated=False)
     _ProjectionTable(api, "people", NUM_SHARDS, populated=False)
@@ -4885,7 +5608,7 @@ def test_context_sources_honor_auth_and_row_policies(
     _as(api, "writer", "writer")
     registered = api.put(
         "/tables/people/artifacts/brief/enrichment",
-        _enrichment(echo_generator, peers),
+        _enrichment(generator, peers),
     )
     assert registered["context_sources"]["peers"] == {
         "kind": "query",
@@ -4898,7 +5621,7 @@ def test_context_sources_honor_auth_and_row_policies(
         "PUT",
         "/tables/people/artifacts/org_card/enrichment",
         json=_enrichment(
-            echo_generator,
+            generator,
             {
                 "org": {
                     "document": {"table": "orgs", "key_from": "/org_key"},
@@ -4924,29 +5647,13 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    def gold_brief():
-        statement = _statement(api, "people", "person:1", "brief")
-        return statement if statement and "Acme Gold" in statement else None
-
-    brief = _wait_until(gold_brief, timeout=60)
-    assert brief is not None, _statement(api, "people", "person:1", "brief")
+    _check_policy_projection(api, people_id, "person:1", "brief", generator)
     assert _artifact_row_manifest(owner_url, "person:1", "brief") is not None
-    assert "Acme Silver" not in brief, brief
-    assert not echo_generator.errors, echo_generator.errors
-    assert not any("Acme Silver" in value for value in echo_generator.inputs)
 
-    # Registering another producer triggers a structural reconciliation.
-    # Require the new producer to honor the declarer's permissions on an
-    # existing row before exercising a foreground write with the new layout.
+    # Existing rows must gain each producer under its own declarer's policy
+    # before a foreground write exercises the new layout.
     def check_backfill(name):
-        value = _wait_until(
-            lambda: _statement(api, "people", "person:1", name), timeout=60
-        )
-        assert value and "Acme Gold" in value and "Acme Silver" not in value, (
-            name,
-            value,
-            api._server.debug_logs(),
-        )
+        _check_policy_projection(api, people_id, "person:1", name, generator)
 
     # A Cypher source runs as its declarer too: graph execution applies the
     # writer's row policy, so the silver org is never a member.
@@ -4958,7 +5665,7 @@ def test_context_sources_honor_auth_and_row_policies(
     registered = api.put(
         "/tables/people/artifacts/org_card/enrichment",
         _enrichment(
-            echo_generator,
+            generator,
             {
                 "orgs": {
                     "query": {
@@ -4989,14 +5696,7 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    def gold_card():
-        statement = _statement(api, "people", "person:2", "org_card")
-        return statement if statement and "Acme Gold" in statement else None
-
-    card = _wait_until(gold_card, timeout=60)
-    assert card is not None, _statement(api, "people", "person:2", "org_card")
-    assert "Acme Silver" not in card, card
-    assert not echo_generator.errors, echo_generator.errors
+    _check_policy_projection(api, people_id, "person:2", "org_card", generator)
 
     # So does a SQL source: the writer's row policy on `orgs` applies to
     # the statement, so the silver org's `_id` is never returned.
@@ -5004,7 +5704,7 @@ def test_context_sources_honor_auth_and_row_policies(
     registered = api.put(
         "/tables/people/artifacts/org_rows/enrichment",
         _enrichment(
-            echo_generator,
+            generator,
             {
                 "orgs": {
                     "query": {
@@ -5027,14 +5727,7 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    def gold_rows():
-        statement = _statement(api, "people", "person:3", "org_rows")
-        return statement if statement and "Acme Gold" in statement else None
-
-    rows = _wait_until(gold_rows, timeout=60)
-    assert rows is not None, _statement(api, "people", "person:3", "org_rows")
-    assert "Acme Silver" not in rows, rows
-    assert not echo_generator.errors, echo_generator.errors
+    _check_policy_projection(api, people_id, "person:3", "org_rows", generator)
 
     def current_deps():
         response = api.request_raw(
@@ -5081,7 +5774,7 @@ def test_context_sources_honor_auth_and_row_policies(
     api.put(
         "/tables/people/artifacts/missing_card/enrichment",
         _enrichment(
-            echo_generator,
+            generator,
             {
                 "org": {
                     "document": {"table": "orgs", "key_from": "/org_key"},
@@ -5769,6 +6462,22 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     ranked_manual = {**search, **manual_public}
     count = {**search, "count": True, "limit": 0}
 
+    def assert_manual_projection(result):
+        # The generated hit has kind and statement, but no body. Highlighting
+        # the statement must leave the body-only projection empty.
+        (hit,) = result["hits"]["hits"]
+        assert hit["_source"] == {}
+        assert set(hit["_highlights"]) == {"statement"}
+        outside = {key: value for key, value in hit.items() if key != "_highlights"}
+        assert "classified" not in json.dumps(outside).lower()
+        graphs = result["graph_results"]
+        assert set(graphs) == {"walk"}
+        (target,) = graphs["walk"]["nodes"]
+        assert target["document"] == {"body": "public target"}
+        graph_json = json.dumps(graphs).lower()
+        for marker in ("classified", '"statement"', '"_artifacts"'):
+            assert marker not in graph_json
+
     reachable = {
         "query": {
             "bool": {
@@ -5818,11 +6527,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     edge_observations = {}
 
-    def edge_published():
+    def edge_published(initial):
         response = api.request_raw("POST", query_path, json=reachable)
         code = response.status_code
         edge_observations[code] = edge_observations.get(code, 0) + 1
-        if response.status_code == 503:
+        if initial and _setup_unavailable(response) == "index_rebuilding":
             return None
         assert response.status_code == 200, response.text
         return response.json()["responses"][0]["hits"]["hits"]
@@ -5832,13 +6541,20 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert "classified comet" in str(api.get(path)["_artifacts"]["brief"])
         # Graph contributors publish asynchronously after the generator responds.
         edge_observations.clear()
-        hits = _wait_until(edge_published, timeout=30)
+        hits = _wait_until(lambda: edge_published(initial), timeout=30)
         assert hits, (
             edge_observations,
             _projection_status(api, "edge_outputs", "relations"),
         )
         assert {hit["_id"] for hit in hits} == {"fact"}
-        walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
+        # A reachable hit proves the edge was published. A traversal can
+        # still need a backfilling reader on another range. Only the first
+        # populated traversal may wait for that exact readiness response.
+        traversal = _public_projection_control(
+            lambda: api.request_raw("POST", query_path, json=graph, timeout=10),
+            initial=initial,
+        )
+        walk = traversal.json()["responses"][0]["graph_results"]["walk"]
         assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
         filtered = api.post(query_path, stored_walk)["responses"][0]["graph_results"]
         assert [node["key"] for node in filtered["walk"]["nodes"]] == ["fact"]
@@ -5851,7 +6567,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             if initial and projection is manual_public:
                 # The generated relations graph can be ready before the
                 # separate manual edge index has finished backfilling.
-                result = _public_graph_control(
+                result = _public_projection_control(
                     lambda: api.request_raw("POST", query_path, json=manual_public),
                     initial=True,
                 ).json()
@@ -5913,6 +6629,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         for query in (ranked_walk, ranked_manual):
             combined = api.post(query_path, query)
             _assert_artifact_highlight(combined, "origin", "brief", "classified")
+            if query is ranked_manual:
+                assert_manual_projection(combined["responses"][0])
             walk = combined["responses"][0]["graph_results"]["walk"]
             assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
         result = api.post(query_path, fused)["responses"][0]
@@ -5931,7 +6649,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         else:
             api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
 
-        response = _public_graph_control(
+        response = _public_projection_control(
             lambda: api.request_raw("POST", query_path, json=manual_public, timeout=10),
             cold=cold,
         )
@@ -6153,6 +6871,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             _assert_artifact_highlight(
                 {"responses": [fresh]}, "origin", "brief", "classified"
             )
+            assert_manual_projection(fresh)
         else:
             assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
         assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
@@ -6409,7 +7128,7 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     api.put(policy, {"term": {"org": "beta"}})
     denied_anchor(inherited)
     denied_anchor(limited)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         api.restart()
         denied_anchor(limited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -6643,7 +7362,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
 
     def check(allowed, *, cold=False):
         _as(api, reader, reader)
-        public = _public_graph_control(lambda: walk(["body"]), cold=cold)
+        public = _public_projection_control(lambda: walk(["body"]), cold=cold)
         assert "public destination" in public.text and marker not in public.text, (
             public.text
         )
@@ -6797,7 +7516,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     junction(True)
     check_key(False)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         # The producer may still rebuild while this reader has no source
         # grant. Require the recovered notice path to replace the old
         # publication before testing both forms of access again.
@@ -6909,7 +7628,7 @@ def test_implicit_asset_rechecks_generated_answer_grants(
 def _retrieval_ingress(api):
     # Basic accounts and their policies belong to the serving listener.
     # Write the source through voter 4, then exercise voter 5's reader.
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         ingress = AuthApi(api._server.data_api_urls[1], api._server)
         _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
         return ingress
@@ -7281,7 +8000,7 @@ def _exercise_retrieval_revocation(
         },
     )
     if ranked:
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             # Observe the replicated statement at the second ingress before
             # checking the independent local full-text projection.
             assert _wait_until(
@@ -7309,7 +8028,7 @@ def _exercise_retrieval_revocation(
             return hits
 
         hits = _wait_until(published)
-        if not hits and isinstance(api, _QuePaxaArtifactApi):
+        if not hits and isinstance(api, _ReplicatedArtifactApi):
             import re
 
             # Keep source rows, prompts and credentials out of test diagnostics.

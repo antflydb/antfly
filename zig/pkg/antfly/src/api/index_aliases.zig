@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const catalog = local.api_index_metadata.aliases;
 const metadata = @import("../metadata/table_manager.zig");
@@ -29,7 +31,7 @@ pub fn executeObserved(server: anytype, a: A, table: []const u8, name: []const u
     defer arena.deinit();
     const scratch = arena.allocator();
     const before = (try server.loadOwnedTableRecord(scratch, table)) orelse return error.TableNotFound;
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, before.indexes_json, .{});
+    const root = try ant_json.parseFromSliceLeaky(std.json.Value, scratch, before.indexes_json, .{});
     if (body == null) {
         const aliases = root.object.get(catalog.key) orelse return error.IndexAliasNotFound;
         const resource = aliases.object.get(name) orelse return error.IndexAliasNotFound;
@@ -38,7 +40,7 @@ pub fn executeObserved(server: anytype, a: A, table: []const u8, name: []const u
         if (etag) |out| out.* = try catalog.catalogResourceEtag(a, root, resource);
         return response;
     }
-    const request = std.json.parseFromSliceLeaky(catalog.Request, scratch, body.?, .{ .allocate = .alloc_always }) catch return error.InvalidIndexAliasRequest;
+    const request = record_reader.parseFromSliceLeaky(catalog.Request, scratch, body.?, .{ .allocate = .alloc_always }) catch return error.InvalidIndexAliasRequest;
     if (try catalog.replay(scratch, root, name, request)) |committed| {
         const response = try std.json.Stringify.valueAlloc(a, committed, .{});
         errdefer a.free(response);
@@ -52,7 +54,7 @@ pub fn executeObserved(server: anytype, a: A, table: []const u8, name: []const u
     var readiness: std.json.Value = .null;
     {
         const status_bytes = try server.indexAliasTargetResource(scratch, before, request.index, context);
-        const status = try std.json.parseFromSliceLeaky(std.json.Value, scratch, status_bytes, .{});
+        const status = try ant_json.parseFromSliceLeaky(std.json.Value, scratch, status_bytes, .{});
         const aggregate = status.object.get("status") orelse return error.IndexAliasTargetNotReady;
         readiness = try aliasReadiness(scratch, aggregate);
         // Runtime status was collected separately; reject if its catalog cut
@@ -71,7 +73,7 @@ pub fn executeObserved(server: anytype, a: A, table: []const u8, name: []const u
         try @import("antfly_platform").entropy.fill(io_impl.io(), &nonce);
         next = try catalog.renewRestoreEpoch(scratch, next, &std.fmt.bytesToHex(nonce, .lower));
     }
-    const updated = try std.json.parseFromSliceLeaky(std.json.Value, scratch, next, .{});
+    const updated = try ant_json.parseFromSliceLeaky(std.json.Value, scratch, next, .{});
     // Allocate the success observation before entering the commit boundary.
     const response = try std.json.Stringify.valueAlloc(a, updated.object.get(catalog.key).?.object.get(name).?, .{});
     errdefer a.free(response);
@@ -262,4 +264,84 @@ test "index alias producer updates cannot bypass surviving consumer fences throu
     replacement.indexes_json = next;
     try std.testing.expectError(error.IndexReferencedByAlias, manager.upsertTable(replacement));
     try std.testing.expectEqualStrings(before.indexes_json, manager.tables.get(42).?.indexes_json);
+}
+
+test "index alias admission fences transitive group identity on retained graph inputs" {
+    const a = std.testing.allocator;
+    const inputs =
+        \\{"facts":{"type":"graph","_index_incarnation":4,"source":{"artifact":"edges"},
+        \\ "enrichments":[{"name":"edges","kind":"asset","source_artifact_name":"summary"}]},
+        \\ "enrichments":[
+        \\ {"kind":"group","name":"A","source":{"group_by":"thread","order_by":"seq","field":"body"}},
+        \\ {"kind":"group","name":"B","source":{"group_by":"thread","order_by":"seq","field":"body"}},
+    ;
+    const first = inputs ++
+        \\{"kind":"asset","name":"summary","source_artifact_name":"A"}]}
+    ;
+    const second = inputs ++
+        \\{"kind":"asset","name":"summary","source_artifact_name":"B"}]}
+    ;
+    const ordinary = inputs ++
+        \\{"kind":"asset","name":"summary","field":"body"}]}
+    ;
+    try std.testing.expectError(error.EnrichmentInUse, catalog.validateSourceMutation(a, first, second));
+    try std.testing.expectError(error.EnrichmentInUse, catalog.validateSourceMutation(a, first, ordinary));
+    try std.testing.expectError(error.EnrichmentInUse, catalog.validateSourceMutation(a, ordinary, first));
+    try catalog.validateSourceMutation(a, first, inputs ++
+        \\{"kind":"asset","name":"summary","source_artifact_name":"A","execution":{"batch_items":4}}]}
+    );
+    try catalog.validateSourceMutation(a, ordinary, inputs ++
+        \\{"kind":"asset","name":"summary","field":"title"}]}
+    );
+    try catalog.validateSourceMutation(a, first, "{}");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var fresh = try std.json.parseFromSliceLeaky(std.json.Value, scratch, second, .{});
+    try fresh.object.getPtr("facts").?.object.put(scratch, "_index_incarnation", .{ .integer = 5 });
+    try catalog.validateSourceMutation(a, first, try std.json.Stringify.valueAlloc(scratch, fresh, .{}));
+}
+
+test "index alias admission binds grouped inputs across storage layouts and default text" {
+    const a = std.testing.allocator;
+    const original =
+        \\,"enrichments":[{"kind":"group","name":"A","source":{"group_by":"thread","order_by":"seq","field":"body"}},
+        \\{"kind":"embedding","name":"vectors","source_artifact_name":"A","expected_dims":4},
+        \\{"kind":"asset","name":"summary","source_artifact_name":"A","full_text_index":true}]}
+    ;
+    const changed =
+        \\,"enrichments":[{"kind":"group","name":"A","source":{"group_\u0062y":"topic","order_by":"seq","field":"body"}},
+        \\{"kind":"embedding","name":"vectors","source_artifact_name":"A","expected_dims":4},
+        \\{"kind":"asset","name":"summary","source_artifact_name":"A","full_text_index":true}]}
+    ;
+    const stored =
+        \\{"indexes":[{"name":"mixed","type":"graph","config":{"_coverage_incarnation":2,"sources":[{"artifact":"direct"},{"artifact":"summary"}]}}]
+    ;
+    const current =
+        \\{"mixed":{"type":"graph","_index_incarnation":2,"sources":[{"artifact":"direct"},{"artifact":"summary"}]}
+    ;
+    try std.testing.expectError(error.EnrichmentInUse, catalog.validateSourceMutation(a, stored ++ original, current ++ changed));
+    try catalog.validateSourceMutation(a, stored ++ original, current ++ original);
+    inline for (.{
+        \\{"text":{"type":"full_text"}
+        ,
+        \\{"text":{"type":"full_text","artifact_name":"summary"}
+        ,
+        \\{"vector":{"type":"embeddings","embedding_name":"vectors"}
+        ,
+        \\{"indexes":[{"name":"vector","type":"embeddings","config":{"field":"embedding","dims":4,"generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"vectors"}}}]
+        ,
+        \\{"indexes":[{"name":"vectors","type":"embeddings","config":{"field":"embedding","dims":4,"generator":{"kind":"dense_embedding","source_field":"body"}}}]
+    }) |index| {
+        try std.testing.expectError(error.EnrichmentInUse, catalog.validateSourceMutation(a, index ++ original, index ++ changed));
+    }
+    inline for (.{
+        \\{"text":{"type":"full_text","sources":[{"artifact":"body"}]}
+        ,
+        \\{"vectors":{"type":"embeddings","field":"array","dimension":4,"coverage_policy":"strict"}
+        ,
+        \\{"indexes":[{"name":"vectors","type":"embeddings","config":{"field":"embedding","dims":4,"external":true,"embedding_name":"vectors"}}]
+    }) |unrelated| {
+        try catalog.validateSourceMutation(a, unrelated ++ original, unrelated ++ changed);
+    }
 }

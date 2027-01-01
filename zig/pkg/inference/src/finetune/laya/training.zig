@@ -559,7 +559,7 @@ pub fn step(a: std.mem.Allocator, program: *Program, trainer: *controller.Traine
     // not invalidate these outputs. No optimizer mutation occurs with a tape live.
     binding.deinit();
     bound = false;
-    const outcome = if (trainer.execution == .native) blk: {
+    const outcome = if (!trainer.execution.isResident()) blk: {
         const gradients = try scratch.alloc(controller.Gradient, program.wrt.len);
         for (program.wrt, backward.outputs[0..program.wrt.len], gradients) |id, output, *gradient| gradient.* = .{ .name = program.graph.parameterName(program.graph.node(id)), .values = try cb.toFloat32(output, scratch) };
         break :blk try trainer.submit(trainer.identity(), loss.loss, gradients, null);

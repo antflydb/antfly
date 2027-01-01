@@ -16,6 +16,7 @@
 //! Pinned published facts plus the canonical bounded WAL overlay. Heap-stable
 //! ownership keeps the facts reader's session and budget pointers valid.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const A = std.mem.Allocator;
 const runtime = @import("runtime.zig");
 const facts = @import("document_facts_reader.zig");
@@ -260,7 +261,7 @@ pub const Session = struct {
             errdefer self.alloc.free(id);
             try candidates.append(self.alloc, .{ .doc_id = id, .score = hit.score });
         }
-        std.mem.sort(indexed.ScoredDoc, candidates.items, {}, struct {
+        stable_sort.sort(indexed.ScoredDoc, candidates.items, {}, struct {
             fn less(_: void, l: indexed.ScoredDoc, r: indexed.ScoredDoc) bool {
                 return if (l.score != r.score) l.score > r.score else std.mem.order(u8, l.doc_id, r.doc_id) == .lt;
             }

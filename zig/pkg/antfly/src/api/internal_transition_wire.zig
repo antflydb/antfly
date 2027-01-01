@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const metadata_mod = @import("../metadata/domain.zig");
 const metadata_transition_state = @import("../metadata/transition_state.zig");
 
@@ -58,7 +59,7 @@ fn requiredTransitionGroupId(value: ?u64) !u64 {
 }
 
 pub fn parseSplitTransitionRecord(alloc: std.mem.Allocator, body: []const u8) !metadata_transition_state.SplitTransitionRecord {
-    var parsed = try std.json.parseFromSlice(metadata_transition_state.SplitTransitionRecord, alloc, body, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(metadata_transition_state.SplitTransitionRecord, alloc, body, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.transition_id == 0 or parsed.value.attempt_epoch == 0 or
         parsed.value.source_group_id == 0 or parsed.value.destination_group_id == 0)
@@ -96,7 +97,7 @@ pub fn parseSplitTransitionRecord(alloc: std.mem.Allocator, body: []const u8) !m
 }
 
 pub fn parseMergeTransitionRecord(alloc: std.mem.Allocator, body: []const u8) !metadata_transition_state.MergeTransitionRecord {
-    var parsed = try std.json.parseFromSlice(metadata_transition_state.MergeTransitionRecord, alloc, body, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(metadata_transition_state.MergeTransitionRecord, alloc, body, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.transition_id == 0 or parsed.value.donor_group_id == 0 or
         parsed.value.receiver_group_id == 0)
@@ -124,7 +125,7 @@ pub fn parseMergeTransitionRecord(alloc: std.mem.Allocator, body: []const u8) !m
 }
 
 pub fn parseTransitionAction(alloc: std.mem.Allocator, body: []const u8) !metadata_mod.TransitionAction {
-    var parsed = try std.json.parseFromSlice(EncodedTransitionAction, alloc, body, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(EncodedTransitionAction, alloc, body, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     switch (parsed.value.kind) {
         .prepare_split_source,

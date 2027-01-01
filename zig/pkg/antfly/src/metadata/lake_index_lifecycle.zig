@@ -17,6 +17,7 @@
 //! table definition, but updated by the same metadata transaction as publish
 //! and DROP. Reader traffic never changes a builder's definition CAS fence.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const catalog = @import("antfly_local_sources").metadata_lake_index_catalog;
 const A = std.mem.Allocator;
 pub const source_admission = @import("lake_source_admission.zig");
@@ -615,7 +616,7 @@ pub const Mutation = union(enum) {
 };
 pub fn parse(a: A, bytes: []const u8) !State {
     if (bytes.len > max_bytes) return error.InvalidLakeIndexLifecycle;
-    const state = try std.json.parseFromSliceLeaky(State, a, if (bytes.len == 0) "{}" else bytes, .{ .allocate = .alloc_always });
+    const state = try record_reader.parseFromSliceLeaky(State, a, if (bytes.len == 0) "{}" else bytes, .{ .allocate = .alloc_always });
     try state.validate();
     return state;
 }

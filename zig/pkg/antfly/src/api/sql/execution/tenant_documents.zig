@@ -16,6 +16,7 @@
 //! The public document profile is a separate dispatcher. No rejected or
 //! unsupported operation can fall through to an unrestricted route.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const helpers = @import("../../http_route_helpers.zig");
@@ -27,7 +28,8 @@ const adaptive = @import("tenant_adaptive.zig");
 const grants = @import("tenant_grant.zig");
 const quota = @import("tenant_quota.zig");
 const profile = local.common_config.TenantProfile;
-const scope = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
+const authority = @import("../../../usermgr/mod.zig").row_policy_authority;
+const scope = authority.tenant_scope;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Json = std.json.Value;
@@ -60,6 +62,17 @@ pub const Route = struct {
     }
     pub fn sqlWrite(self: Route) bool {
         return self.op == .insert or self.op == .update or self.op == .delete;
+    }
+
+    /// Set DML and the point fast path both observe the visible preimage.
+    /// Only the SQL planner can create these operations.
+    pub fn sqlRequirement(self: Route) !authority.MutationRequirement {
+        return switch (self.op) {
+            .insert => .insert_select,
+            .update => .update_select,
+            .delete => .delete_select,
+            else => error.Forbidden,
+        };
     }
 };
 pub const Response = struct {
@@ -107,6 +120,17 @@ pub const Access = struct {
     grant: grants.Cut,
     filter: ?S,
     owner_pin: ?@import("tenant_routing.zig").Pin = null,
+
+    /// Signing can replace the proof captured earlier in the SQL session.
+    /// Keep its database and admission time together through prepare and replay.
+    pub fn bindWriteProof(self: *const Access, a: A, target: *local.api_distributed_txn_contract.TableCommitRequest, purpose: authority.Purpose) !void {
+        const database = "default";
+        if (!std.mem.eql(u8, target.table_name, self.table.physical_name)) return error.Forbidden;
+        const admission = try self.server.rowPolicyWriteAdmission(a, self.context, self.table.id, self.table.physical_name, database, self.table.schema_version, purpose) orelse return error.Forbidden;
+        target.row_policy_principal_proof = admission.proof;
+        target.row_policy_database = database;
+        target.row_policy_admitted_at_seconds = admission.admitted_at_seconds;
+    }
 
     /// Temporary pages must be reclaimable between reads while sharing
     /// admission with the request's retained rows and commit buffers.
@@ -350,7 +374,7 @@ pub const Stream = struct {
         var stream: Stream = .{ .name = name, .prefix = prefix, .head = key };
         if (try read(x, name, key)) |doc| {
             if (doc.version == 0) return error.Forbidden;
-            stream.state = try std.json.parseFromSliceLeaky(log.Head, x.a, doc.json, .{});
+            stream.state = try record_reader.parseFromSliceLeaky(log.Head, x.a, doc.json, .{});
             if (stream.state.sequence == 0) return error.Forbidden;
             stream.digest = doc.expected_content_digest orelse return error.Forbidden;
             stream.version = doc.version;
@@ -377,6 +401,7 @@ pub fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch 
     var data: Batch = .{};
     var doc: Json = .{ .object = .empty };
     guard.* = .{ .key = req.key, .expected_version = 0, .unique_absence = req.op == .insert };
+    if (req.sqlWrite()) guard.row_policy_requirement = try req.sqlRequirement();
     if (req.op != .insert) {
         const row = (try x.server.lookupVisibleDocument(x.a, x.server.table_reads orelse return error.ReadUnavailable, x.table.physical_name, req.key, .{
             .row_policy_principal_proof = x.proof,
@@ -457,7 +482,7 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
             (req.attempt orelse return error.Forbidden).record.input.keys
         else page: {
             if (!x.entry.search_index) return error.Forbidden;
-            const page = std.json.parseFromSliceLeaky(struct { keys: []const S }, x.a, body, .{}) catch return error.InvalidQueryRequest;
+            const page = record_reader.parseFromSliceLeaky(struct { keys: []const S }, x.a, body, .{}) catch return error.InvalidQueryRequest;
             break :page page.keys;
         };
         if (keys.len == 0 or keys.len > 128) return error.InvalidQueryRequest;
@@ -466,7 +491,7 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
         var items = try loadGuarded(x, req.table, keys, observed);
         if (req.op == .transform) try jobs.transform(x, req.attempt.?, &items);
         break :blk items;
-    } else std.json.parseFromSliceLeaky(Batch, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    } else record_reader.parseFromSliceLeaky(Batch, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
     return commitBatch(x, cuts, adapter, req, data, guards, try Stream.open(x), &.{});
 }
 
@@ -524,10 +549,15 @@ pub const Control = struct {
     pub fn commitControl(self: Control, a: A, server: *Server, context: Context, name: S) !void {
         if (!try self.compareAndCommit(a, server, context, name)) return error.VersionConflict;
     }
+    // This private control table and the authorized document owner
+    // participate in one ordinary transaction. Neither is a CDC producer.
+    pub fn participant(self: Control, name: S) local.api_distributed_txn_contract.TableCommitRequest {
+        return .{ .source_producer = .ordinary, .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items };
+    }
     fn compareAndCommit(self: Control, a: A, server: *Server, context: Context, name: S) !bool {
         try context.ensureActive();
         const writer = server.table_writes orelse return error.ReadUnavailable;
-        const result = try writer.commitTransactionWithCancellation(a, &.{.{ .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, context.cancellation) orelse return error.ReadUnavailable;
+        const result = try writer.commitTransactionWithCancellation(a, &.{self.participant(name)}, .write, context.cancellation) orelse return error.ReadUnavailable;
         return switch (result) {
             .conflict => false,
             .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) error.ReadUnavailable else true,
@@ -553,7 +583,7 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     const result = try writer.commitTransactionWithCancellation(x.a, &.{
         target,
-        .{ .table_name = stream.name, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items },
+        tx.participant(stream.name),
     }, .write, x.context.cancellation) orelse return error.ReadUnavailable;
     const commit = switch (result) {
         .conflict => |conflict| {
@@ -574,6 +604,53 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
 // The caller owns publication. Build one guarded data participant and
 // append the corresponding private stream, log and posting mutations.
 pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) !local.api_distributed_txn_contract.TableCommitRequest {
+    const purpose = try writerPurpose(cuts, x.table.id, if (req.sqlWrite() or req.op == .transaction) .sql_dml else .document);
+    const writes = try stageChanges(x, cuts, req, data, stream, prepared, tx);
+    var target: local.api_distributed_txn_contract.TableCommitRequest = .{
+        .source_producer = .ordinary,
+        .table_name = x.table.physical_name,
+        .schema_version = x.table.schema_version,
+        .writes = if (req.op == .reindex) &.{} else writes,
+        .deletes = data.deletes,
+        .predicates = guards,
+    };
+    try x.bindWriteProof(x.a, &target, purpose);
+    return target;
+}
+
+/// The permanent barrier applies to every SQL entry point, even after the
+/// migration is complete. Never grant SQL intent to a raw document batch.
+pub fn writerPurpose(cuts: *const sql.Adapter.TenantPolicies, id: u64, origin: enum { sql_dml, document }) !authority.Purpose {
+    const cut = cuts.cuts.get(id) orelse return error.Forbidden;
+    return switch (cut.writer_version) {
+        0 => if (origin == .sql_dml) .sql_write else .ordinary,
+        1 => if (origin == .sql_dml) .tenant_sql_v1 else error.Forbidden,
+        else => error.Forbidden,
+    };
+}
+
+test "mounted SQL writer barrier uses the recorded policy cut and refuses untyped mutations" {
+    const a = std.testing.allocator;
+    var cuts: sql.Adapter.TenantPolicies = .{ .allocator = a };
+    defer cuts.cuts.deinit(a);
+    for ([_]u8{ 0, 1, 2 }) |version| {
+        try cuts.record(version, .{ .generation = 4, .epoch = 7, .schema = 3, .writer_version = version });
+    }
+    try std.testing.expectEqual(.ordinary, try writerPurpose(&cuts, 0, .document));
+    try std.testing.expectEqual(.sql_write, try writerPurpose(&cuts, 0, .sql_dml));
+    try std.testing.expectEqual(.tenant_sql_v1, try writerPurpose(&cuts, 1, .sql_dml));
+    try std.testing.expectError(error.Forbidden, writerPurpose(&cuts, 1, .document));
+    try std.testing.expectError(error.Forbidden, writerPurpose(&cuts, 2, .sql_dml));
+    try std.testing.expectError(error.Forbidden, writerPurpose(&cuts, 3, .sql_dml));
+    for ([_]Operation{ .insert, .update, .delete }, [_]authority.MutationRequirement{ .insert_select, .update_select, .delete_select }) |op, expected| {
+        try std.testing.expectEqual(expected, try (Route{ .op = op, .table = "docs" }).sqlRequirement());
+    }
+    try std.testing.expectError(error.Forbidden, (Route{ .op = .batch, .table = "docs" }).sqlRequirement());
+}
+
+/// A block already owns its final row images and predicates. Stage the
+/// corresponding private changes without issuing a second unused proof.
+pub fn stageChanges(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Route, data: Batch, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) ![]const local.storage_db_types.BatchWrite {
     if (data.inserts != .object) return error.InvalidQueryRequest;
     const n = data.inserts.object.count();
     const limit: usize = if (req.program != null or req.op == .transaction) sql_mutation_limit else event_keys;
@@ -631,8 +708,7 @@ pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Rou
         head.search = try adaptive.prepare(x, stream, tx, data, seq, try wholeTenant(x, cuts));
     } else if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
     try tx.writes.append(x.a, .{ .key = stream.head, .value = try std.json.Stringify.valueAlloc(x.a, head, .{ .emit_null_optional_fields = false }) });
-    const proof = try x.server.rowPolicyWriteProofForPurpose(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, if (req.program != null or req.op == .transaction) .sql_write else .ordinary) orelse return error.Forbidden;
-    return .{ .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) };
+    return writes;
 }
 
 const Poll = struct {
@@ -658,12 +734,13 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
         std.log.warn("tenant checkpoint read failed err={s}", .{@errorName(err)});
         return err;
     };
-    const pos = if (prior) |doc| (try std.json.parseFromSliceLeaky(struct { cursor: u64 }, x.a, doc.json, .{})).cursor else stream.state.durable_from.? - 1;
+    const pos = if (prior) |doc| (try record_reader.parseFromSliceLeaky(struct { cursor: u64 }, x.a, doc.json, .{})).cursor else stream.state.durable_from.? - 1;
     const ack = poll.ack orelse return pos;
     try ack.validate(stamp.*.?, pos, stream.state.sequence);
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     try x.grant.recheck(try grants.capture(x.a, x.server, x.caller.*, x.context));
     const result = try writer.commitTransactionWithCancellation(x.a, &.{.{
+        .source_producer = .ordinary,
         .table_name = stream.name,
         .writes = &.{.{ .key = key, .value = try std.json.Stringify.valueAlloc(x.a, .{ .cursor = ack.through }, .{}) }},
         .predicates = &.{
@@ -679,7 +756,7 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
 }
 
 fn changes(x: Access, body: S) !Response {
-    const poll = std.json.parseFromSliceLeaky(Poll, x.a, body, .{}) catch return error.InvalidQueryRequest;
+    const poll = record_reader.parseFromSliceLeaky(Poll, x.a, body, .{}) catch return error.InvalidQueryRequest;
     if (poll.limit == 0 or poll.limit > 32 or (poll.job == null and poll.ack != null)) return error.InvalidQueryRequest;
     const stream = try Stream.open(x);
     var stamp: ?S = null;
@@ -689,7 +766,7 @@ fn changes(x: Access, body: S) !Response {
     while (poll.ack == null and pos < stream.state.sequence and events.items.len < poll.limit) {
         pos += 1;
         const doc = try Stream.read(x, stream.name, try stream.state.slot(x.a, stream.prefix, pos)) orelse return error.CursorExpired;
-        const event = try std.json.parseFromSliceLeaky(Stream.Event, x.a, doc.json, .{});
+        const event = try record_reader.parseFromSliceLeaky(Stream.Event, x.a, doc.json, .{});
         if (event.sequence != pos or event.keys.len + (if (event.deleted) |ids| ids.len else 0) > event_keys) return error.CursorExpired;
         var keys: std.ArrayList(S) = .empty;
         var images: Json = .{ .object = .empty };

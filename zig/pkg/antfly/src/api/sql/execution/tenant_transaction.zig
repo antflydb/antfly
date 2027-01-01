@@ -16,6 +16,7 @@
 //! A bounded set of point statements with a durable, grant-bound receipt.
 //! Every key is touched once. No uncommitted image leaves the operation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const Adapter = @import("execution.zig").Adapter;
@@ -59,7 +60,7 @@ const ReceiptProbe = struct {
     pub fn read(self: ReceiptProbe) !?Receipt {
         const prior = (docs.Stream.read(self.access, self.control, self.key) catch |err|
             return local.sql_errors.catalogReadError(err)) orelse return null;
-        return try std.json.parseFromSliceLeaky(Receipt, self.access.a, prior.json, .{});
+        return try record_reader.parseFromSliceLeaky(Receipt, self.access.a, prior.json, .{});
     }
 
     pub fn pause(self: ReceiptProbe, delay_ms: u32) !void {
@@ -73,7 +74,7 @@ const ReceiptProbe = struct {
 pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, anchor: S, body: S) !docs.Response {
     try authorize(x, anchor);
     const a = x.a;
-    const input = std.json.parseFromSliceLeaky(Payload, a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    const input = record_reader.parseFromSliceLeaky(Payload, a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
     const limits = (x.server.tenantProfile() orelse return error.Forbidden).transaction_limits;
     comptime std.debug.assert(@TypeOf(limits).max_statements <= docs.sql_mutation_limit);
     if (input.id.len == 0 or input.id.len > 64 or input.statements.len == 0 or input.statements.len > limits.statements) return error.InvalidQueryRequest;
@@ -150,12 +151,6 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         const part = parts.getPtr(plan.route.table).?;
         var guard: docs.Predicate = undefined;
         const one = (try docs.pointMutation(part.x, plan.route, plan.body, &guard)) orelse return error.VersionConflict;
-        guard.row_policy_requirement = switch (plan.route.op) {
-            .insert => .insert_select,
-            .update => .update_select,
-            .delete => .delete_select,
-            else => unreachable,
-        };
         try part.guards.append(a, guard);
         if (plan.route.op == .delete) {
             try part.deletes.append(a, plan.route.key);
@@ -171,7 +166,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         try @import("tenant_replica.zig").admit(part.x, stream, &tx);
         request.* = try docs.prepareParticipant(part.x, cuts, .{ .table = part.name, .op = .transaction }, part.batch, part.guards.items, stream, &.{}, &tx);
     }
-    requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items };
+    requests[parts.count()] = tx.participant(control);
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         // The participant predicates, receipt key and stream fragment guards

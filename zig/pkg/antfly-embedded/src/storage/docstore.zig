@@ -290,13 +290,8 @@ fn upgradeLegacyReplayJournal(txn: anytype, keep_base_layout: bool) !void {
     }
 }
 
-/// Whether this store's appends keep the base revision's layout (every hint
-/// lane, the base `next_sequence` key): every backend whose readers use
-/// per-hint lanes. This selects the lane layout independently of the
-/// credit ledger encoding.
-fn keepsBaseReplayLayout(txn: anytype) bool {
-    const owner = txn.owner orelse return true;
-    return !owner.sharedReplayLane();
+pub fn replayCreditUpperBound(payload_len: usize, hint_payload_len: usize, lanes: u64) u64 {
+    return internal_keys.replay_key_len + payload_len + lanes * (internal_keys.replay_key_len + hint_payload_len);
 }
 
 fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []const u8) !void {
@@ -308,7 +303,10 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     // A journal the base revision initialized is upgraded in this append's
     // own transaction (open normally already did it), before its
     // `next_sequence` is read from the current key; a fresh one is stamped.
-    const keep_base_layout = keepsBaseReplayLayout(txn);
+    // A native transaction and a write batch have different ownership
+    // fields but use the same on-disk lanes and journal credit ledger.
+    const store = if (@TypeOf(txn) == *DocStore.Txn) txn.columnar_owner else txn.owner;
+    const keep_base_layout = if (store) |owner| !owner.sharedReplayLane() else true;
     const journal_state = try replay_journal_format.state(txn);
     if (journal_state == .legacy) try upgradeLegacyReplayJournal(txn, keep_base_layout);
     const already_initialized = journal_state != .absent;
@@ -350,17 +348,16 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     defer input.deinit(alloc);
     const mask_all = input.mask;
     const mask = if (keep_base_layout) mask_all else 0;
-    const hint_bytes = internal_keys.replay_key_len + (if (keep_base_layout) input.bytes.len else 0);
-    const upper_bound_charge: u64 = internal_keys.replay_key_len + payload.len + @as(u64, @popCount(mask_all)) * hint_bytes;
+    const upper_bound_charge = replayCreditUpperBound(payload.len, if (keep_base_layout) input.bytes.len else 0, @popCount(mask_all));
     // Loaded once here for the admission check and reused below for the
     // final charge instead of a second `txn.get` of the same key: nothing
     // in between writes `journal_credit_ledger_key` (the puts above are to
     // unrelated replay-journal keys), so the bytes read here are still
     // exactly what a second read would return.
     var reserved_ledger: ?internal_keys.JournalCreditLedger = null;
-    if (txn.owner) |owner| {
+    if (store) |owner| {
         const ledger = try loadJournalCreditLedger(txn);
-        const admissible = owner.journal_credit_capacity_bytes -| owner.journal_credit_progress_reserve_bytes;
+        const admissible = owner.replayCreditCapacity();
         if (upper_bound_charge > admissible -| ledger.bytes) return error.JournalCreditCapacityExceeded;
         reserved_ledger = ledger;
     }
@@ -402,7 +399,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
         var projection = change_journal_mod.LaneProjection.init(alloc, input.bytes) catch |err| {
             if (err == error.OutOfMemory) return err;
             try writeOriginalReplayHintEntries(txn, sequence, mask, input.bytes);
-            charged_bytes += @as(u64, @popCount(mask)) * hint_bytes;
+            charged_bytes = upper_bound_charge;
             charged_records += @popCount(mask);
             break :write_hints;
         };
@@ -422,7 +419,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
         }
     }
 
-    if (txn.owner != null) {
+    if (store != null) {
         var ledger = reserved_ledger.?;
         ledger = ledger.charged(charged_bytes, charged_records);
         if (keep_base_layout) {
@@ -738,7 +735,7 @@ pub const DocStore = struct {
     // substantially cheaper than taking DB's global apply lock on hot reads.
     // The high bit closes admission and the remaining bits count admitted
     // transactions. Packing both into one atomic makes reader admission versus
-    // publication closure a single indivisible transition.
+    // publication or teardown a single indivisible transition.
     portable_import_reader_state: std.atomic.Value(usize) = .init(0),
     // WS5: owner-queued journal retirement. `retirement_queue` is the
     // foreground-raised watermark; `active_consumer_hint_mask` gates which
@@ -821,6 +818,11 @@ pub const DocStore = struct {
         graph_retirements_maybe: ?bool = null,
         columnar_owner: ?*DocStore = null,
 
+        /// Compare live owners, not persistent IDs which survive restore.
+        pub fn belongsTo(self: *const Txn, owner: *const DocStore) bool {
+            return self.read != null and self.portable_import_reader_owner == owner;
+        }
+
         /// Fork an immutable runtime read at the same visibility cut. Each
         /// fork has independent cursor scratch while the erased backend pins
         /// the original snapshot until its last child closes. Pin the
@@ -835,10 +837,14 @@ pub const DocStore = struct {
             errdefer owner.releasePortableImportReader();
             var fork = try parent.forkRead();
             errdefer fork.abort();
-            const payload = if (self.payload_session) |session|
-                try artifact_payload.Session.create(self.alloc, session.store)
-            else
-                null;
+            // A migration may have changed the live policy since admission.
+            // Inherit the pinned settings, with a private decoding arena.
+            const payload = if (self.payload_session) |session| blk: {
+                const child = try artifact_payload.Session.create(self.alloc, session.store);
+                child.capture_inline = session.capture_inline;
+                child.migration_allowance = session.migration_allowance;
+                break :blk child;
+            } else null;
             return .{
                 .alloc = self.alloc,
                 .read = fork,
@@ -847,11 +853,65 @@ pub const DocStore = struct {
             };
         }
 
+        /// Parallel statement readers share the MVCC cut and the backing
+        /// payload store, but must not share the payload decoding arena.
+        pub fn forkStatementRead(self: *Txn) !Txn {
+            return self.forkRead();
+        }
+
         /// Preserve the immutable visibility cut through the erased Store
         /// adapter too. The returned handle retains its payload session and
         /// import-reader admission independently; it may outlive this handle.
         pub fn forkBorrowedRead(self: *Txn) !Txn {
             return self.forkRead();
+        }
+
+        /// Compatibility view for read operators that take a store and open
+        /// independent cursors or probes. Every open forks this native read.
+        /// Keep this transaction at a stable address until the view is closed
+        /// and end all child reads before closing the view.
+        pub fn borrowStatementStore(self: *Txn) !DocStore {
+            const parent = if (self.read) |*handle| handle else return error.ReadSnapshotForkUnsupported;
+            const owner = self.portable_import_reader_owner orelse return error.ReadSnapshotForkUnsupported;
+            if (parent.vtable.fork_read == null or owner.backendCapabilities().read_snapshots != .snapshot)
+                return error.ReadSnapshotForkUnsupported;
+            const View = struct {
+                fn releaseView(_: Allocator, _: *anyopaque) void {}
+                fn viewCapabilities(_: *anyopaque) backend_types.Capabilities {
+                    return .{ .write_batches = .none };
+                }
+                fn forkView(_: Allocator, ptr: *anyopaque) anyerror!backend_erased.ReadTxn {
+                    const source: *backend_erased.ReadTxn = @ptrCast(@alignCast(ptr));
+                    return source.forkRead();
+                }
+                fn denyWrite(_: Allocator, _: *anyopaque) anyerror!backend_erased.WriteTxn {
+                    return error.ReadOnly;
+                }
+                fn denyBatch(_: Allocator, _: *anyopaque) anyerror!backend_erased.Batch {
+                    return error.ReadOnly;
+                }
+                // The erased probe and current-scan fallbacks use begin_read.
+                const operations: backend_erased.Store.VTable = .{
+                    .deinit = releaseView,
+                    .capabilities = viewCapabilities,
+                    .begin_read = forkView,
+                    .begin_write = denyWrite,
+                    .begin_batch = denyBatch,
+                };
+            };
+            return .{
+                .alloc = self.alloc,
+                .native_relation_pin = owner.native_relation_pin,
+                .row_heap_active = .init(owner.row_heap_active.load(.acquire)),
+                .payload_store = if (self.payload_session) |session| session.store else null,
+                .payload_capture_inline = if (self.payload_session) |session| session.capture_inline else false,
+                .payload_migration_allowance = if (self.payload_session) |session| session.migration_allowance else null,
+                .runtime_store = .{ .allocator = self.alloc, .ptr = parent, .vtable = &View.operations },
+                .owns_runtime_store = false,
+                .owned_lsm_backend = null,
+                .replay_index_state = .init(replay_index_unknown),
+                .next_replay_sequence_cached = .init(0),
+            };
         }
 
         pub const CursorAdapter = backend_erased.Cursor;
@@ -876,12 +936,15 @@ pub const DocStore = struct {
             self.document_revisions.deinit(self.alloc);
             const reader_owner = self.portable_import_reader_owner;
             const heap_epoch = self.row_heap_probe_epoch;
-            const payload_session = self.payload_session;
-            defer if (payload_session) |session| session.release();
-
-            if (self.write) |*write| {
-                write.abort();
-            } else if (self.current_scan) |*current_scan| {
+            // This is the store's last reference for this transaction. Keep
+            // it through backend abort, row-heap cleanup and payload release.
+            defer if (reader_owner) |owner| owner.releasePortableImportReader();
+            // Resolve writer ownership before reporting uncommitted payloads.
+            // Readers release their payload arena while the physical snapshot
+            // still pins its key, just as a payload cursor does.
+            if (self.write) |*write| write.abort();
+            if (self.payload_session) |session| session.release();
+            if (self.current_scan) |*current_scan| {
                 current_scan.abort();
             } else if (self.probe) |*probe| {
                 probe.abort();
@@ -889,10 +952,7 @@ pub const DocStore = struct {
                 read.abort();
             }
             self.* = undefined;
-            if (reader_owner) |owner| {
-                if (heap_epoch) |epoch| owner.releaseRowHeapProbe(epoch);
-                owner.releasePortableImportReader();
-            }
+            if (heap_epoch) |epoch| reader_owner.?.releaseRowHeapProbe(epoch);
         }
 
         pub fn commit(self: *Txn) !void {
@@ -1198,6 +1258,22 @@ pub const DocStore = struct {
             stats.primary_lookup_ns += primary_done -| started;
             stats.payload_consume_ns += platform_time.monotonicNs() -| primary_done;
             return stats;
+        }
+
+        /// Requires the owner's exclusive apply admission. Read the durable
+        /// cursor through this transaction, respecting outstanding reservations
+        /// without making a reservation during a rollback-only preflight.
+        pub fn nextReplaySequence(self: *Txn) !u64 {
+            const owner = self.columnar_owner orelse return error.ReadOnly;
+            return @max(1, try replayCreditNextSequence(self), owner.next_replay_sequence_cached.load(.acquire));
+        }
+
+        /// Stage a replay record atomically with the caller's native writes.
+        /// The owner publishes the high water mark with observeExternalReplayCommit
+        /// only after commit and after installing its matching in-memory range.
+        pub fn stageReplayOpaque(self: *Txn, sequence: u64, payload: []const u8) !void {
+            if (self.write == null or self.columnar_owner == null) return error.ReadOnly;
+            try writeReplayEntries(self.alloc, self, sequence, payload);
         }
 
         pub fn put(self: *Txn, key: []const u8, value: []const u8) anyerror!void {
@@ -2046,6 +2122,7 @@ pub const DocStore = struct {
     }
 
     pub fn close(self: *DocStore) void {
+        self.drainReadersForClose(self.runtime_store.write_gate_io orelse payloadPolicyIo());
         self.source_certificates.deinit(self.alloc);
         if (self.owns_runtime_store) self.runtime_store.deinit();
         if (self.owned_lsm_backend) |*backend| backend.close();
@@ -2057,6 +2134,11 @@ pub const DocStore = struct {
     }
 
     /// See `backend_types.Capabilities.shared_replay_lane`.
+    pub fn supportsVersionedProjection(self: *DocStore) bool {
+        const caps = self.backendCapabilities();
+        return caps.read_snapshots == .snapshot and caps.write_batches == .atomic;
+    }
+
     pub fn sharedReplayLane(self: *DocStore) bool {
         return self.backendCapabilities().shared_replay_lane;
     }
@@ -2092,9 +2174,11 @@ pub const DocStore = struct {
         arena: std.heap.ArenaAllocator,
 
         pub fn close(self: *@This()) void {
-            self.physical.close();
+            // Closing the physical cursor may drain the final snapshot
+            // dependency. Finish using its allocator and payload source first.
             self.arena.deinit();
             if (self.session) |session| session.release();
+            self.physical.close();
         }
         fn resolve(self: *@This(), entry: ?backend_erased.Entry, reverse: bool) !?backend_erased.Entry {
             _ = self.arena.reset(.retain_capacity);
@@ -2139,6 +2223,9 @@ pub const DocStore = struct {
         }
         pub fn setUpperBound(self: *@This(), upper: ?[]const u8) void {
             self.physical.setUpperBound(upper);
+        }
+        pub fn boundPersistedRunBlockResidency(self: *@This()) void {
+            self.physical.boundPersistedRunBlockResidency();
         }
         pub fn setKeysOnly(self: *@This()) void {
             self.keys_only = true;
@@ -2321,6 +2408,17 @@ pub const DocStore = struct {
         return try self.createPayloadSession();
     }
 
+    /// Capture a local physical root only after logical read admission.
+    /// Its existing lifetime covers all descendants, even if the statement
+    /// token expires while a fork or a cursor is still being drained.
+    pub fn beginStatementRead(self: *DocStore, db: anytype, admission: backend_types.Namespace.BlockCacheAdmission) !Txn {
+        if (db.core.store != self) return error.PreparedGenerationChanged;
+        var txn = try self.beginReadTxnWithBlockCacheAdmission(admission);
+        errdefer txn.abort();
+        try txn.read.?.bindSnapshot(.capture(db));
+        return txn;
+    }
+
     pub fn beginReadTxn(self: *DocStore) !Txn {
         return try self.beginReadTxnWithBlockCacheAdmission(.retain);
     }
@@ -2334,9 +2432,9 @@ pub const DocStore = struct {
         self: *DocStore,
         admission: backend_types.Namespace.BlockCacheAdmission,
     ) !Txn {
-        self.revalidateAdoptedState();
         try self.acquirePortableImportReader();
         errdefer self.releasePortableImportReader();
+        self.revalidateAdoptedState();
         var txn = try self.beginReadTxnUncheckedWithBlockCacheAdmission(admission);
         txn.portable_import_reader_owner = self;
         return txn;
@@ -2396,9 +2494,9 @@ pub const DocStore = struct {
         self: *DocStore,
         admission: backend_types.Namespace.BlockCacheAdmission,
     ) !Txn {
-        self.revalidateAdoptedState();
         try self.acquirePortableImportReader();
         errdefer self.releasePortableImportReader();
+        self.revalidateAdoptedState();
         self.lockPayloadPolicy();
         defer self.unlockPayloadPolicy();
         const heap_epoch: ?u64 = if (self.row_heap_active.load(.acquire)) try self.row_heap_epochs.acquire() else null;
@@ -2438,9 +2536,11 @@ pub const DocStore = struct {
     /// narrow the mutable snapshot to this lane; callers may retain the
     /// transaction and cursor while consuming several bounded replay chunks.
     pub fn beginReplayLaneScanTxn(self: *DocStore, kind_ordinal: u8, from_sequence: u64) !Txn {
-        if (!(try self.hasReplayEntries())) return error.ReplayIndexUnavailable;
         try self.acquirePortableImportReader();
         errdefer self.releasePortableImportReader();
+        // Keep the replay-index observation and its lane scan on one side
+        // of a primary replacement, including when the observation is cached.
+        if (!(try self.hasReplayEntries())) return error.ReplayIndexUnavailable;
         self.lockPayloadPolicy();
         defer self.unlockPayloadPolicy();
         const payload_session = try self.createPayloadSession();
@@ -3144,11 +3244,26 @@ pub const DocStore = struct {
             ) orelse break;
         }
         self.source_certificates.beginReplacement();
+        self.waitForReaders(io);
+    }
+
+    /// The owner has stopped writers and publishers. Reuse the publication
+    /// fence permanently, including on a failed import that requires recovery.
+    /// DB teardown calls this with its executor before destroying indexes;
+    /// close also covers standalone stores and is idempotent at this fence.
+    pub fn drainReadersForClose(self: *DocStore, io: std.Io) void {
+        _ = self.portable_import_reader_state.fetchOr(portable_import_publication_bit, .acq_rel);
+        self.waitForReaders(io);
+    }
+
+    fn waitForReaders(self: *DocStore, io: std.Io) void {
+        if (self.portable_import_reader_state.load(.acquire) & portable_import_reader_count_mask == 0) return;
+        // Cancellation must not turn our only scheduler's yield into an
+        // immediate error loop with the last reader still queued behind it.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
         while (self.portable_import_reader_state.load(.acquire) & portable_import_reader_count_mask != 0) {
-            // Publication is rare, but an admitted reader may be an std.Io
-            // fiber. Yield through that same scheduler rather than blocking an
-            // executor thread while the reader drains.
-            io.sleep(.fromNanoseconds(1), .awake) catch {};
+            io.sleep(.fromMicroseconds(100), .awake) catch std.atomic.spinLoopHint();
         }
     }
 
@@ -3229,7 +3344,7 @@ pub const DocStore = struct {
 
     pub const GraphReclamationAuthority = ?struct {
         publication: @import("db/artifact_publication.zig").Authority,
-        intent: ?@import("db/artifact_reconcile_intent.zig").Context,
+        withdrawal: @import("db/artifact_inventory.zig").GraphWithdrawal,
     };
 
     fn graphReclamationAuthority(txn: anytype, alloc: Allocator, name: []const u8, tombstone: []const u8) !GraphReclamationAuthority {
@@ -3240,7 +3355,7 @@ pub const DocStore = struct {
         const generation = try internal_keys.indexArtifactCleanupCoverageGeneration(tombstone);
         return .{
             .publication = active,
-            .intent = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
+            .withdrawal = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
         };
     }
 
@@ -3368,6 +3483,21 @@ pub const DocStore = struct {
         return mask;
     }
 
+    /// Ordered metadata is redelivered by Raft. Do not run the foreground
+    /// WriterLocked sleep loop under the shared Raft driver.
+    pub fn tryPutOrderedMarkers(self: *DocStore, markers: []const KVPair) !void {
+        return self.tryPutOrderedBatch(markers, &.{});
+    }
+
+    /// Consensus owns redelivery. Acquire admission before WAL and use the
+    /// same publication reservation for inserts, updates and deletions.
+    pub fn tryPutOrderedBatch(self: *DocStore, writes: []const KVPair, deletes: []const []const u8) !void {
+        self.putBatchWithReplayOnceWithOptions(writes, deletes, null, .{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true }) catch |err| switch (err) {
+            error.WriterLocked => return error.RaftApplyWriterUnavailable,
+            else => return err,
+        };
+    }
+
     fn putBatchWithReplayOnceWithOptions(
         self: *DocStore,
         writes: []const KVPair,
@@ -3469,7 +3599,7 @@ pub const DocStore = struct {
         defer inputs.keys.deinit(scratch);
         const image = try self.previewDagPublication(scratch, command, transaction, budget, &inputs);
         const digests = try scratch.dupe([32]u8, inputs.keys.keys());
-        std.mem.sort([32]u8, digests, {}, PublicationInputReads.lessThan);
+        @import("sort_strings.zig").sortDigests(digests);
         return .{ .image = image, .inputs = digests };
     }
 
@@ -3494,10 +3624,6 @@ pub const DocStore = struct {
             try self.budget.consume(.requests, 1);
             try self.budget.consume(.bytes, key.len + @sizeOf([32]u8));
             try self.keys.put(self.alloc, digest, {});
-        }
-
-        fn lessThan(_: void, a: [32]u8, b: [32]u8) bool {
-            return std.mem.order(u8, &a, &b) == .lt;
         }
     };
 
@@ -3947,8 +4073,15 @@ pub const DocStore = struct {
         if (from_sequence >= through) return false;
         var txn = try self.beginReadTxn();
         defer txn.abort();
-        if (!(try replay_journal_format.state(&txn)).isCurrent()) return null;
-        if (try replay_journal_format.baseWroteSince(&txn)) return null;
+        return replayHintRecordBetweenAtCut(&txn, hint, from_sequence, through);
+    }
+
+    /// Check only the journal owned by this statement. Unknown coverage
+    /// cannot certify a reader, even when a newer store view has caught up.
+    pub fn replayHintRecordBetweenAtCut(txn: *Txn, hint: change_journal_mod.TargetHint, from_sequence: u64, through: u64) !?bool {
+        if (from_sequence >= through) return false;
+        if (!(try replay_journal_format.state(txn)).isCurrent()) return null;
+        if (try replay_journal_format.baseWroteSince(txn)) return null;
         const floor_raw = txn.get(internal_keys.replay_hint_index_floor_key[0..]) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
@@ -4118,8 +4251,22 @@ pub const DocStore = struct {
     }
 
     pub fn ensureReplayNextSequenceAtLeast(self: *DocStore, next_sequence: u64) !void {
-        const desired_next = @max(next_sequence, @as(u64, 1));
-        if (self.ensureCommittedReplayNextCached(1) >= desired_next) return;
+        if (next_sequence <= 1) return;
+        // Range rewrites replace physical runs underneath the live handle.
+        // A cached commit can outlive the journal keys that described it.
+        // Confirm the floor on a native read, including on read-only opens.
+        // A process-local reservation is never evidence of a durable cut.
+        self.revalidateAdoptedState();
+        const desired_next = next_sequence;
+        {
+            var read = try self.beginReadTxn();
+            defer read.abort();
+            const persisted = try replayCreditNextSequence(&read);
+            if (persisted >= desired_next) {
+                self.observeCommittedReplaySequence(persisted - 1);
+                return;
+            }
+        }
 
         var next_raw: [8]u8 = undefined;
         std.mem.writeInt(u64, &next_raw, desired_next, .little);
@@ -4412,6 +4559,10 @@ pub const DocStore = struct {
         self.extra_consumer_progress_fn = fn_;
     }
 
+    pub fn replayCreditCapacity(self: *const DocStore) u64 {
+        return self.journal_credit_capacity_bytes -| self.journal_credit_progress_reserve_bytes;
+    }
+
     pub fn setJournalCreditPolicy(self: *DocStore, capacity_bytes: u64, progress_reserve_bytes: u64) void {
         self.journal_credit_capacity_bytes = capacity_bytes;
         self.journal_credit_progress_reserve_bytes = progress_reserve_bytes;
@@ -4437,12 +4588,8 @@ pub const DocStore = struct {
     /// historical unclamped behavior for a store with no such consumers.
     pub fn serviceRetirement(self: *DocStore, alloc: Allocator, is_owner: bool, budget: replay_chunks.RetirementBudget) !replay_chunks.RetirementStats {
         if (!is_owner) return error.RetirementRequiresOwner;
-        const requested = self.retirement_queue.requested();
-        var safe_ceiling = try apply_state.minAppliedSequenceAcrossAllConsumers(alloc, self);
-        if (self.extra_consumer_progress_fn) |fn_| {
-            safe_ceiling = @min(safe_ceiling, try fn_(self.extra_consumer_progress_ctx.?, alloc));
-        }
-        return try self.retireReplaySlice(alloc, replay_chunks.clampRetireTarget(requested, safe_ceiling), budget);
+        const target = try self.retirement_queue.captureTarget(alloc, self, .inclusive) orelse return .{ .done = false };
+        return try self.retireReplaySlice(alloc, target, budget);
     }
 
     const ReplayRetirementPlan = struct {
@@ -5730,6 +5877,125 @@ test "docstore committed history consumer epochs fence stale cursors and protect
     const value = try store.get(alloc, row);
     defer alloc.free(value);
     try std.testing.expectEqualStrings("event", value);
+}
+
+test "docstore statement timeline retains debt and decisions across abort and reopen" {
+    const receipts = @import("db/apply_receipts.zig");
+    const owner_state = receipts.visibility;
+    const timeline = @import("statement_timeline.zig");
+    const T = timeline.Time;
+    const owner = owner_state.Owner{ .lineage = @splat(1), .incarnation = @splat(2) };
+    const Harness = struct {
+        fn entry(n: u64) owner_state.Entry {
+            return .{ .owner = owner, .term = 3, .index = n, .predecessor = n - 1 };
+        }
+        fn apply(store: *DocStore, n: u64, command: owner_state.Command) !void {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try std.testing.expectEqual(receipts.OrderedApplyDisposition.apply, try receipts.stageVisibility(&txn, entry(n), command));
+            try txn.commit();
+        }
+        fn rejected(store: *DocStore, n: u64, command: owner_state.Command, expected: anyerror) !void {
+            var txn = try store.beginWriteTxn();
+            defer txn.abort();
+            try std.testing.expectError(expected, receipts.stageVisibility(&txn, entry(n), command));
+        }
+        fn check(txn: *DocStore.Txn, index: u64, debt: ?T, expected: T) !void {
+            const history = [_]timeline.Interval{.{ .since = T.tick(1), .upper = try T.tick(6).next() }};
+            const marker = (try receipts.readOrderedApplyReceiptTxn(txn)).?;
+            try std.testing.expectEqual(index, marker.index);
+            const observed = try owner_state.component(txn, owner, marker, &history);
+            try std.testing.expectEqual(debt, observed.unresolved_min);
+            var scratch: [1]usize = undefined;
+            try std.testing.expectEqual(@as(?T, expected), try timeline.select(&.{observed}, T.tick(1), &scratch));
+        }
+    };
+    const id: [16]u8 = @splat(10);
+    const other: [16]u8 = @splat(11);
+    const baseline = T.tick(1);
+    const vote = try baseline.next();
+    const later = try vote.next();
+    const resolution = owner_state.Command{ .resolve = .{ .id = id, .commit = T.tick(3) } };
+    var path_buf: [256]u8 = undefined;
+    const path = tmpPath(&path_buf);
+    defer cleanupTmp(path);
+    {
+        var store = try DocStore.open(std.testing.allocator, path, .{});
+        defer store.close();
+        try Harness.apply(&store, 1, .{ .baseline = baseline });
+        try Harness.apply(&store, 2, .{ .prepare = .{ .id = id, .vote = .{ .physical = 1, .proposed = vote, .dependency = baseline } } });
+        try Harness.apply(&store, 3, .{ .prepare = .{ .id = other, .vote = .{ .physical = 1, .proposed = later, .dependency = baseline } } });
+        try Harness.apply(&store, 4, .{ .commit = .{ .physical = 2, .proposed = T.tick(2), .dependency = baseline } });
+        {
+            var pinned = try store.beginReadTxn();
+            defer pinned.abort();
+            var span: [1]timeline.Interval = undefined;
+            const cut = try owner_state.primary(&pinned, owner, &span);
+            try std.testing.expectEqual(T.tick(2), cut.closed);
+            try std.testing.expectEqual(4, cut.close_position);
+            try std.testing.expectEqual(vote, cut.unresolved_min.?);
+            try std.testing.expectEqual(0, cut.history.len);
+        }
+        try Harness.apply(&store, 5, .{ .close = T.tick(6) });
+        try Harness.rejected(&store, 6, .{ .commit = .{ .physical = 1, .proposed = T.tick(5), .dependency = baseline } }, error.StaleTimelineAssignment);
+        try Harness.rejected(&store, 6, .{ .resolve = .{ .id = id, .commit = baseline } }, error.InvalidTimelineDecision);
+        try Harness.rejected(&store, 6, .{ .close = T.tick(5) }, error.StaleTimelineClose);
+        {
+            // Losing the smallest key cannot advance safety to vote two.
+            var damaged = try store.beginWriteTxn();
+            defer damaged.abort();
+            const family = internal_keys.globalReplayPrefix(.statement_timeline);
+            var encoded: [16]u8 = undefined;
+            std.mem.writeInt(u128, &encoded, @backingInt(vote), .big);
+            try damaged.delete(&(family ++ [_]u8{2} ++ encoded ++ id));
+            try std.testing.expectError(error.InvalidTimelineRecord, owner_state.component(&damaged, owner, .{ .term = 3, .index = 5 }, &.{}));
+        }
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        _ = try receipts.stageVisibility(&txn, Harness.entry(6), resolution);
+        try txn.put("row", "aborted");
+    }
+    {
+        var store = try DocStore.open(std.testing.allocator, path, .{});
+        defer store.close();
+        {
+            var before = try store.beginReadTxn();
+            defer before.abort();
+            try Harness.check(&before, 5, vote, baseline);
+            try std.testing.expectError(error.NotFound, before.get("row"));
+            var wrong = owner;
+            wrong.incarnation = @splat(9);
+            try std.testing.expectError(error.IncompatibleTimeline, owner_state.component(&before, wrong, .{ .term = 3, .index = 5 }, &.{}));
+            try std.testing.expectError(error.CloseNotApplied, owner_state.component(&before, owner, .{ .term = 3, .index = 4 }, &.{}));
+        }
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try std.testing.expectEqual(receipts.OrderedApplyDisposition.apply, try receipts.stageVisibility(&txn, Harness.entry(6), resolution));
+        try txn.put("row", "committed");
+        try txn.commit();
+    }
+    {
+        var store = try DocStore.open(std.testing.allocator, path, .{});
+        defer store.close();
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try Harness.check(&read, 6, later, vote);
+            try std.testing.expectEqualStrings("committed", try read.get("row"));
+        }
+        {
+            var dup = try store.beginWriteTxn();
+            defer dup.abort();
+            try std.testing.expectEqual(receipts.OrderedApplyDisposition.already_applied, try receipts.stageVisibility(&dup, Harness.entry(6), resolution));
+            var foreign = Harness.entry(6);
+            foreign.owner.lineage = @splat(55);
+            try std.testing.expectError(error.IncompatibleTimeline, receipts.stageVisibility(&dup, foreign, resolution));
+        }
+        try Harness.apply(&store, 7, .{ .resolve = .{ .id = other, .commit = null } });
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try Harness.check(&read, 7, null, T.tick(6));
+    }
 }
 
 test "docstore put/get/delete" {
@@ -7513,6 +7779,49 @@ test "docstore indexes replay rows by hint and truncates them" {
     try std.testing.expectEqual(@as(usize, 0), after.len);
 }
 
+test "WS5 DocStore serviceRetirement keeps the first unapplied entry for every consumer" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = tmpPath(&path_buf);
+    defer cleanupTmp(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+
+    inline for (.{ 1, 2, 3 }) |sequence| {
+        const payload = try change_journal_mod.encodeRecord(alloc, .{
+            .sequence = sequence,
+            .changed_doc_keys = &.{"doc"},
+            .target_hints = &.{.graph},
+        });
+        defer alloc.free(payload);
+        try store.putBatchWithReplay(null, &.{.{ .key = "doc", .value = "value" }}, &.{}, .{ .sequence = sequence, .payload = payload });
+    }
+    const Pin = struct {
+        fn firstRequired(raw: *anyopaque, _: Allocator) anyerror!u64 {
+            const ptr: *const u64 = @ptrCast(@alignCast(raw));
+            return ptr.*;
+        }
+    };
+    var first_required: u64 = 1;
+    store.setExtraConsumerProgressProvider(&first_required, Pin.firstRequired);
+    try apply_state.contributeProgress(alloc, &store, &.{.{ .consumer = "graph", .sequence = 1 }}, &.{});
+    store.requestRetirement(3);
+    try std.testing.expect((try store.serviceRetirement(alloc, true, .{})).no_op);
+    first_required = 3;
+    try std.testing.expectEqual(1, (try store.serviceRetirement(alloc, true, .{})).retired_through);
+    try apply_state.contributeProgress(alloc, &store, &.{.{ .consumer = "graph", .sequence = 3 }}, &.{});
+    try std.testing.expectEqual(2, (try store.serviceRetirement(alloc, true, .{})).retired_through);
+    const remaining = try store.iterateReplayFrom(alloc, 1);
+    defer {
+        for (remaining) |*entry| entry.deinit(alloc);
+        alloc.free(remaining);
+    }
+    try std.testing.expectEqual(1, remaining.len);
+    try std.testing.expectEqual(3, remaining[0].sequence);
+    store.setExtraConsumerProgressProvider(null, null);
+    try std.testing.expectEqual(3, (try store.serviceRetirement(alloc, true, .{})).retired_through);
+}
+
 test "WS5 DocStore serviceRetirement retires every lane in one commit and refuses non-owners" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
@@ -9163,6 +9472,138 @@ test "primary scan skips external resolution on heap cursors without weakening l
     try std.testing.expectError(error.VectorMigrationReadEpochChanged, logical.seekAtOrAfter(key));
 }
 
+test "docstore read and statement forks each retain one private session with the pinned payload policy" {
+    const Payload = struct {
+        data: []const u8,
+        owner: *DocStore,
+        readers: @import("snapshot_retention.zig").Readers = .init(0),
+        retains: usize = 0,
+        releases: usize = 0,
+        released_after_drain: bool = false,
+
+        fn retain(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.retains += 1;
+        }
+        fn release(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.releases += 1;
+            if (self.owner.portable_import_reader_state.load(.acquire) & DocStore.portable_import_reader_count_mask == 0 or
+                self.readers.load(.acquire) == 0)
+                self.released_after_drain = true;
+        }
+        fn prepare(_: *anyopaque, _: []const artifact_payload.Prepared) !void {
+            unreachable;
+        }
+        fn resolve(raw: *anyopaque, a: Allocator, _: []const u8, _: artifact_payload.Reference) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return a.dupe(u8, self.data);
+        }
+    };
+    const alloc = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "dense");
+    defer alloc.free(key);
+    const artifact = try @import("db/enrichment/artifact_codec.zig").encodeDenseEmbeddingAlloc(alloc, 99, &.{ 1, 0 });
+    defer alloc.free(artifact);
+    const reference = try artifact_payload.Reference.forArtifact(key, artifact);
+    try store.put(key, &reference.encode());
+    var payload = Payload{ .data = artifact, .owner = &store };
+    store.configurePayloadPolicy(.{ .ptr = &payload, .vtable = &.{ .retain = Payload.retain, .release = Payload.release, .prepare = Payload.prepare, .resolve = Payload.resolve } }, true, 4096);
+    {
+        var statement = blk: {
+            var parent = try store.beginReadTxn();
+            defer parent.abort();
+            try parent.read.?.bindSnapshot(.acquire(&payload.readers));
+            store.configurePayloadPolicy(null, false, null);
+            var page = try parent.forkRead();
+            defer page.abort();
+            var child = try page.forkStatementRead();
+            errdefer child.abort();
+            try std.testing.expectEqual(3, payload.retains);
+            try std.testing.expectEqual(0, payload.releases);
+            try std.testing.expect(page.payload_session.? != parent.payload_session.?);
+            try std.testing.expect(child.payload_session.? != page.payload_session.?);
+            try std.testing.expect(child.payload_session.? != parent.payload_session.?);
+            break :blk child;
+        };
+        defer statement.abort();
+        try std.testing.expectEqual(2, payload.releases);
+        try std.testing.expect(statement.payload_session.?.capture_inline);
+        try std.testing.expectEqual(@as(?u64, 4096), statement.payload_session.?.migration_allowance);
+        try std.testing.expectEqualSlices(u8, artifact, try statement.get(key));
+    }
+    try std.testing.expectEqual(payload.retains, payload.releases);
+    try std.testing.expect(!payload.released_after_drain);
+    try std.testing.expectEqual(0, payload.readers.load(.acquire));
+}
+
+test "docstore close drains the final statement fork and row heap probe before releasing storage" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Drainer = struct {
+        store: *DocStore,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.store.drainReadersForClose(std.testing.io);
+            self.done.store(true, .release);
+        }
+
+        fn expectClosed(result: anyerror!DocStore.Txn) !void {
+            if (result) |txn| {
+                var admitted = txn;
+                admitted.abort();
+                return error.UnexpectedReaderAdmission;
+            } else |err| try std.testing.expectEqual(error.PortableImportPublicationInProgress, err);
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    try store.put("doc", "held");
+    store.row_heap_active.store(true, .release);
+    var readers: @import("snapshot_retention.zig").Readers = .init(0);
+    var drainer = Drainer{ .store = &store };
+    {
+        var thread: ?std.Thread = null;
+        defer if (thread) |worker| worker.join();
+        var probe = try store.beginProbeTxn();
+        defer probe.abort();
+        {
+            var child = blk: {
+                var root = try store.beginReadTxn();
+                defer root.abort();
+                try root.read.?.bindSnapshot(.acquire(&readers));
+                break :blk try root.forkStatementRead();
+            };
+            defer child.abort();
+            thread = try std.Thread.spawn(.{}, Drainer.run, .{&drainer});
+            const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+            while (!store.portableImportPublicationInProgress() and platform_time.monotonicNs() < deadline)
+                platform_time.yieldNow();
+            try std.testing.expect(store.portableImportPublicationInProgress());
+            try Drainer.expectClosed(store.beginReadTxn());
+            try Drainer.expectClosed(store.beginProbeTxn());
+            try Drainer.expectClosed(store.beginCurrentScanTxn());
+            store.replay_index_state.store(DocStore.replay_index_missing, .monotonic);
+            try Drainer.expectClosed(store.beginReplayLaneScanTxn(0, 0));
+            try Drainer.expectClosed(child.forkRead());
+            try std.testing.expectEqualStrings("held", try child.get("doc"));
+            try std.testing.expectEqual(1, readers.load(.acquire));
+            try std.testing.expect(!drainer.done.load(.acquire));
+        }
+        try std.testing.expectEqual(0, readers.load(.acquire));
+        try std.testing.expect(!drainer.done.load(.acquire));
+        try std.testing.expectEqualStrings("held", try probe.get("doc"));
+    }
+    try std.testing.expect(drainer.done.load(.acquire));
+}
+
 test "docstore scoped owned batches pin one generation and release external payloads" {
     var budget = @import("test_allocator.zig").BoundedAllocator.init(std.heap.page_allocator, std.math.maxInt(usize));
     defer std.debug.assert(budget.deinit() == 0);
@@ -9203,11 +9644,7 @@ test "docstore scoped owned batches pin one generation and release external payl
     const before = backend.snapshotReadStats();
     for (0..128) |_| {
         var keys = [_][]const u8{ "a", "absent", key };
-        std.mem.sort([]const u8, &keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("sort_strings.zig").sort(&keys);
         var values: [3]?[]u8 = undefined;
         try txn.getManySortedOwnedScoped(alloc, &keys, &values);
         defer for (values) |value| if (value) |bytes| alloc.free(bytes);
@@ -9852,6 +10289,53 @@ test "docstore row heap placement preserves pinned rows batches logical cursors 
     var raw = try store.runtime_store.beginRead();
     defer raw.abort();
     try std.testing.expectError(error.NotFound, raw.get(&ref.physicalKey()));
+}
+
+test "docstore row heap cursors keep the fork and its single storage dependency after the facade is reused" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    const key = try internal_keys.documentKeyAlloc(a, "held");
+    defer a.free(key);
+    try store.put(key, "old");
+    {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        _ = try write.relocatePhysicalRow(key, @splat(1), 0);
+        try write.commit();
+    }
+    var readers: @import("snapshot_retention.zig").Readers = .init(0);
+    var scan = blk: {
+        var root = try store.beginReadTxn();
+        defer root.abort();
+        try root.read.?.bindSnapshot(.acquire(&readers));
+        break :blk try root.forkRead();
+    };
+    var open = true;
+    defer if (open) scan.abort();
+    {
+        var logical = try scan.openCursor();
+        defer logical.close();
+        {
+            var physical = try scan.openPhysicalCursorAdapter();
+            defer physical.close();
+            scan.abort();
+            open = false;
+            try std.testing.expectEqual(1, readers.load(.acquire));
+            try store.put(key, "new");
+            try std.testing.expectEqual(1, (try store.collectRowHeap(1)).rows);
+            // Reuse the same transaction slot for a cut with no old body.
+            scan = try store.beginReadTxn();
+            open = true;
+            try std.testing.expectEqualStrings("new", try scan.get(key));
+            try std.testing.expectEqualStrings("old", (try physical.seekAtOrAfter(key)).?.value);
+        }
+        try std.testing.expectEqual(1, readers.load(.acquire));
+        try std.testing.expectEqualStrings("old", (try logical.seekAtOrAfter(key)).?.value);
+    }
+    try std.testing.expectEqual(0, readers.load(.acquire));
 }
 
 test "docstore row heap LSM restart keeps physical order atomic progress and logical revision" {

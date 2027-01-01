@@ -17,6 +17,7 @@
 //! Never replace the read policy of a protected source. If the operator's
 //! view might be partial, a missing key cannot authorize a tombstone.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const policies = local.system_catalog_policies;
 const http = @import("../../http_server.zig");
@@ -54,14 +55,14 @@ pub fn inspect(a: std.mem.Allocator, server: *http.ApiHttpServer, who: http.Auth
     ctx.setting_read_principal = who.username;
     const targets = [_]domain.Target{.{ .database = "default", .namespace = "public", .table = table }};
     const bytes = try server.source.systemCatalog(a, ctx, .{ .resolve_many = .{ .targets = &targets, .include_query_definitions = true } });
-    const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
+    const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
     if (resolved.tables.len != 1) return error.Forbidden;
     const binding = resolved.tables[0] orelse return error.Forbidden;
     if (binding.table_id != id or binding.native_service != null or binding.sql_persistence != null) return error.Forbidden;
     const definition = binding.query_definition orelse return error.Forbidden;
     const schema = try server.sql_schema_cache.resolve(server.sqlPlanCacheIo(), a, definition.schema_json, id, binding.name);
     if (schema.storage_mode != .document) return error.Forbidden;
-    const state = try std.json.parseFromSliceLeaky(domain.State, a, try server.source.systemCatalog(a, ctx, .snapshot), .{});
+    const state = try record_reader.parseFromSliceLeaky(domain.State, a, try server.source.systemCatalog(a, ctx, .snapshot), .{});
     if (state.revision != resolved.revision) return error.CatalogGenerationChanged;
     var definitions: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     var staged = false;
@@ -78,7 +79,7 @@ pub fn inspect(a: std.mem.Allocator, server: *http.ApiHttpServer, who: http.Auth
             else => return error.Forbidden,
         }
         const serving = try server.source.systemCatalog(a, ctx, .{ .policy_snapshot = .{ .table_id = id, .principal = who.username, .database = "default" } });
-        const snap = try std.json.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
+        const snap = try record_reader.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
         if (snap.table_id != id or snap.schema_version != schema.schema_version or snap.policy_generation != pub_state.generation or snap.catalog_epoch != pub_state.catalog_epoch or snap.records.len != definitions.count()) return error.Forbidden;
         var full_read = false;
         var filtered = (try http.resolveEffectiveRowFilterJson(a, who, table)) != null;
