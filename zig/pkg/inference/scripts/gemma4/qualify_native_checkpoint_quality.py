@@ -265,6 +265,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--backend", choices=["cuda", "metal"], default="cuda")
     args = parser.parse_args()
     if args.quality_profile == "bounded" and args.size is None:
         parser.error("bounded qualification requires --size")
@@ -292,6 +293,7 @@ def main():
         "scope": "Public API/SDK quality with explicit unchanged fallback; excludes sustained and latency sampling gates",
         "server_kind": args.server_kind,
         "encoding": args.encoding,
+        "backend": args.backend,
         "quality_profile": args.quality_profile,
         "size": args.size,
         "source": git_provenance(ROOT),
@@ -324,8 +326,11 @@ def main():
 
             def attest(response):
                 if response.status_code == 200:
-                    if response.headers.get("x-antfly-inference-backend") != "cuda":
-                        raise AssertionError("missing CUDA backend")
+                    if (
+                        response.headers.get("x-antfly-inference-backend")
+                        != args.backend
+                    ):
+                        raise AssertionError(f"missing {args.backend} backend")
                     if (
                         int(response.headers.get("x-antfly-inference-pid", "0"))
                         != record["worker_pid"]
