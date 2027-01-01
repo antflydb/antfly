@@ -16,6 +16,7 @@ from threading import Barrier, Event
 from unittest.mock import Mock, patch
 from unittest.mock import call as expected_call
 
+from archive_hosted_comparison import export, replay
 from hosted_catalog_recovery import (
     CatalogFaultCut,
     ColdReader,
@@ -29,8 +30,8 @@ from hosted_catalog_recovery import (
     assert_storage_error_transport,
     catalog_sequence_identities,
     check_counter_history,
-    crash_payload,
     check_unconfirmed_sequence,
+    crash_payload,
     create_mixed_catalog_objects,
     drive_wal_fault,
     journal_counters,
@@ -42,9 +43,9 @@ from hosted_catalog_recovery import (
     read_cold_receipt,
     read_mixed_document,
     recovery_snapshot,
+    request,
     restart_catalog_majority,
     stop_catalog_writer,
-    request,
     submit_relocation_transaction,
     verify_relocated_transactions,
     write_failure_evidence,
@@ -53,6 +54,7 @@ from hosted_failover_comparison import (
     PROFILES,
     arguments,
     catalog_totals,
+    digest,
     retained_storage,
     trial_medians,
     trial_metrics,
@@ -449,6 +451,107 @@ class WalPressureTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.drive()
         self.json_request.assert_called_once()
+
+
+class MatchedArchiveTests(unittest.TestCase):
+    def setUp(self):
+        path = (
+            Path(__file__).parent
+            / "results"
+            / "hosted-matched-2027-01-01-release-macos-arm64.jsonl"
+        )
+        self.trials = [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_verified_replay_covers_both_orders_and_cold_recovery(self):
+        result = replay(self.trials)
+        self.assertEqual(set(result["trial_medians"]), set(PROFILES))
+        for engines in result["trial_medians"].values():
+            self.assertEqual(set(engines), {"raft", "quepaxa"})
+        self.assertFalse(result["trace_append_sync"])
+        self.assertEqual(
+            result["catalog_totals"]["catalog_concurrent"]["raft"]["count"], 128
+        )
+
+    def test_rejects_missing_repeated_or_reordered_trials(self):
+        for records in (
+            [],
+            self.trials[:-1],
+            self.trials + self.trials[:1],
+            [self.trials[1], self.trials[0], *self.trials[2:]],
+        ):
+            with self.assertRaises(ValueError):
+                replay(records)
+
+    def test_rejects_mixed_builds_and_instrumented_baselines(self):
+        one = self.trials[1]
+        for changed in (
+            dict(binary_sha256="0" * 64),
+            dict(cooldown_seconds=one["cooldown_seconds"] + 1),
+            dict(trace_append_sync=True),
+            dict(arguments=one["arguments"][:-1]),
+        ):
+            with self.assertRaises(ValueError):
+                replay([self.trials[0], one | changed, *self.trials[2:]])
+        one["observations"][0]["voter_resources"]["cluster"]["append_sync_calls"] = 1
+        with self.assertRaisesRegex(ValueError, "Instrumented"):
+            replay(self.trials)
+
+    def test_export_rejects_changed_executable_log_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            binary = directory / "antfly"
+            binary.write_bytes(b"fixture")
+            sha = digest(binary)
+            trials = []
+            for row in self.trials:
+                row["binary_sha256"] = sha
+                trials.append(
+                    {
+                        "label": row["label"],
+                        "command": arguments(binary, row["engine"], row["profile"], 75),
+                        "observations": row["observations"],
+                        "cooldown_seconds": row["cooldown_seconds"],
+                        "retained_storage": row["retained_storage"],
+                    }
+                )
+                log = directory / f"{row['label']}.log"
+                log.write_text(
+                    "".join(json.dumps(item) + "\n" for item in row["observations"])
+                )
+            report = replay(self.trials) | {"trials": trials}
+            path = directory / "comparison.json"
+            path.write_text(json.dumps(report))
+
+            def run():
+                return export(directory, binary, report["commit"], 75)
+
+            self.assertEqual(run(), self.trials)
+            report["trial_medians"]["steady"]["raft"]["sampled_cpu_s"] += 1
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "trial_medians"):
+                run()
+            log.write_text("")
+            with self.assertRaisesRegex(ValueError, "Log does not match"):
+                run()
+            binary.write_bytes(b"replacement")
+            with self.assertRaisesRegex(ValueError, "different executable"):
+                run()
+
+    def test_rejects_partial_storage_and_unrecovered_writes(self):
+        trial = self.trials[-1]
+        storage = trial["retained_storage"]["metadata"]
+        storage["total_bytes"] += 1
+        with self.assertRaisesRegex(ValueError, "storage"):
+            replay(self.trials)
+        storage["total_bytes"] -= 1
+        cold = next(
+            row
+            for row in trial["observations"]
+            if row["phase"] == "public_voter_crash_cold_verification"
+        )
+        cold["acknowledged_recovered"] -= 1
+        with self.assertRaisesRegex(ValueError, "Incomplete recovery"):
+            replay(self.trials)
 
 
 class ComparisonTests(unittest.TestCase):

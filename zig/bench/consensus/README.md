@@ -27,6 +27,7 @@ for workload details and remaining release checks.
 | [Public API and recovery](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json) | Both engines passed the same 137 workflows on December 24. | Stripped Debug builds |
 | [Rolling restarts](#rolling-restarts-of-the-distributed-servers) | Each build passed 34 cases, including four rolling upgrades. | Development builds within the first release series |
 | [Disk exhaustion](#a-full-disk-on-a-data-voter) | Both engines recovered acknowledged data after the table store filled. QuePaxa also recovered from data WAL and catalog exhaustion. | Capacity-limited APFS images |
+| [Matched release comparison](#matched-release-trials-on-january-1) | All 28 trials on both engines passed cold verification, including the shared counter and concurrent catalog changes during failover. | Two rounds per workload on a shared host |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
 In a [matched comparison](hosted_failover_comparison.py), both engines run
@@ -92,6 +93,116 @@ ANTFLY_E2E_ROLLING_TARGET_BIN="$PWD/zig-out/bin/release-1506/antfly" \
 ANTFLY_E2E_QUEPAXA=1 e2e/antfly/.venv/bin/python -m pytest \
   -o junit_family=xunit1 --junitxml=.zig-cache/rolling1516.xml \
   e2e/antfly/test_replication_recovery.py -k rolling_restarts
+```
+
+### Matched release trials on January 1
+
+All [28 trials](results/hosted-matched-2027-01-01-release-macos-arm64.jsonl) passed
+cold recovery on the shared macOS arm64 host. With 16 clients updating one
+counter, QuePaxa completed 1,070 and 862 mixed operations/s. Raft completed
+173 and 187. QuePaxa used more peak memory in all seven workloads and had
+higher read p99s on separate counters, concurrent DDL and metadata loss
+with one DDL client. Host utilization ranged from 59.3% to 96.6%. With
+two samples per configuration and unrelated load, the rates describe
+this run only.
+
+Both roles ran the same stripped ReleaseFast binary from
+[`28185093af`](https://github.com/antflydb/antfly/tree/28185093af8e5de43b72e1e20fe0eda17f5c3f7f)
+with local inference disabled and append sync tracing off. The binary's
+SHA-256 was `471e5516c8b9086a318522b7eff6aa7802737a984d55307c8e235bf35af7897f`.
+Each trial started three metadata and three data voters on one engine.
+The [driver](hosted_failover_comparison.py) used the default full-text
+index, `write` acknowledgements, `read_index` reads and a write admission
+limit of 32. Raft ran first in round one and QuePaxa in round two. Every
+trial had a 65-second cooldown before setup.
+
+Each client ran 75 update/read pairs. Row lifecycle added an insert, read,
+delete and absence check per pair. One catalog client created 16 sequences
+or four concurrent clients created 64. In the data voter crash case,
+clients instead inserted distinct documents during failover and read
+them back. That row reports acknowledged inserts/s and insert p99.
+Other rows report all data operations/s and update p99. The read p99
+covers strong reads. Creates/s measures only catalog work.
+
+R1 and R2 are individual rates. Remaining performance columns show the
+median of two trial statistics, including the per-trial p99s. CPU is
+sampled voter CPU time in seconds. Peak is the simultaneous voter RSS.
+Disk counts allocated blocks retained after shutdown in MiB. Busy
+includes the rest of the host.
+
+| Workload | Engine | Data/s R1 | Data/s R2 | Write p99 ms | Read p99 ms | Creates/s | Create p99 ms | CPU s | Peak MiB | Disk MiB | Busy % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Separate counters | Raft | 219.6 | 186.4 | 816.2 | 49.0 | 73.5 | 37.3 | 46.9 | 1416.0 | 40.3 | 93.8 |
+| Separate counters | QuePaxa | 659.5 | 1015.1 | 67.8 | 141.6 | 160.4 | 15.0 | 11.2 | 1862.1 | 18.2 | 81.1 |
+| Row lifecycle | Raft | 183.1 | 160.3 | 3232.1 | 80.8 | 63.9 | 40.9 | 126.9 | 1626.9 | 62.4 | 73.6 |
+| Row lifecycle | QuePaxa | 975.9 | 649.0 | 64.5 | 45.7 | 100.3 | 23.0 | 33.0 | 1988.5 | 40.5 | 89.4 |
+| Shared counter | Raft | 172.6 | 186.7 | 1410.2 | 46.4 | 89.9 | 21.4 | 49.4 | 1442.7 | 45.2 | 71.5 |
+| Shared counter | QuePaxa | 1070.4 | 861.8 | 57.7 | 33.8 | 150.1 | 17.0 | 11.0 | 1956.1 | 17.7 | 80.1 |
+| Concurrent DDL | Raft | 270.2 | 266.6 | 666.0 | 41.4 | 204.1 | 58.5 | 43.5 | 1433.4 | 40.6 | 84.3 |
+| Concurrent DDL | QuePaxa | 914.7 | 739.9 | 199.8 | 47.8 | 204.3 | 72.4 | 11.8 | 1888.1 | 18.8 | 86.1 |
+| Metadata voter stopped | Raft | 186.1 | 180.9 | 4162.7 | 32.0 | 3.7 | 4198.7 | 39.8 | 1277.7 | 40.7 | 74.1 |
+| Metadata voter stopped | QuePaxa | 753.6 | 810.0 | 79.8 | 52.1 | 109.8 | 17.5 | 11.5 | 1605.0 | 18.1 | 83.0 |
+| DDL, metadata voter stopped | Raft | 186.7 | 173.9 | 2948.2 | 48.5 | 14.8 | 4070.7 | 40.5 | 1274.3 | 40.0 | 78.2 |
+| DDL, metadata voter stopped | QuePaxa | 739.9 | 626.7 | 222.7 | 43.7 | 163.0 | 86.9 | 12.3 | 1734.3 | 18.8 | 83.7 |
+| Data voter stopped | Raft | 134.2 | 109.2 | 221.2 | 4174.2 | — | — | 26.3 | 1313.4 | 28.3 | 67.8 |
+| Data voter stopped | QuePaxa | 292.4 | 395.1 | 140.2 | 41.8 | — | — | 11.2 | 1666.9 | 14.3 | 80.5 |
+
+| Workload | Engine | Insert p99 ms | Read after insert p99 ms | Delete p99 ms | Read after delete p99 ms | Longest write gap ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Row lifecycle | Raft | 238.1 | 83.1 | 231.3 | 75.4 | 1493.6 |
+| Row lifecycle | QuePaxa | 63.7 | 41.9 | 56.8 | 41.8 | 90.8 |
+
+Gaps measure the longest interval between acknowledgements. New write
+and new DDL measure elapsed time from voter loss to the first success
+dispatched after the fault. A completion already in flight can shorten
+the gap without proving fresh work was admitted. Unconfirmed DDL counts
+both rounds.
+
+| Workload | Engine | Write gap ms | New write ms | DDL gap ms | New DDL ms | Unconfirmed DDL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Metadata voter stopped | Raft | 4053.4 | 4106.8 | 4210.4 | 4207.0 | 0 |
+| Metadata voter stopped | QuePaxa | 99.7 | 58.9 | 21.4 | 19.9 | 0 |
+| DDL, metadata voter stopped | Raft | 4023.4 | 4125.9 | 4028.1 | 4043.5 | 0 |
+| DDL, metadata voter stopped | QuePaxa | 76.4 | 283.9 | 38.8 | 57.3 | 0 |
+| Data voter stopped | Raft | 4285.3 | 4285.2 | — | — | — |
+| Data voter stopped | QuePaxa | 142.3 | 22.8 | — | — | — |
+
+Cold majorities verified 28,800 increments and 768 catalog receipts
+across both engines. In the four data voter crashes, cold verification
+found all 4,776 acknowledged documents. Of 24 inserts with unknown
+outcomes at the fault, one was present after restart. A missing reply
+cannot authorize an unguarded replay. During the second Raft crash,
+12 strong read attempts retried after storage became unavailable.
+
+| Fault | Engine | In flight | Rejected in flight | Unknown in flight | Unconfirmed after dispatch on survivor | Confirmed and recovered | Unconfirmed found cold | Unconfirmed absent cold |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Data voter stopped | Raft | 18 | 0 | 18 | 0 | 2382 | 1 | 17 |
+| Data voter stopped | QuePaxa | 10 | 0 | 6 | 0 | 2394 | 0 | 6 |
+
+The [archive verifier](archive_hosted_comparison.py) replays the live
+checks and regenerates the aggregate statistics. It checks both trial
+orders, executable identity, workload arguments, voter counts, storage
+measurements and cold results. To inspect the recorded evidence from
+the `zig` directory, run this command with Python 3.11 or newer.
+
+```sh
+python3 bench/consensus/archive_hosted_comparison.py \
+  bench/consensus/results/hosted-matched-2027-01-01-release-macos-arm64.jsonl
+```
+
+For a fresh comparison, use an unused output directory and a single
+combined server executable for both roles. The export compares each raw
+trial log with the report and verifies the executable digest before
+writing the portable archive.
+
+```sh
+uv run --offline --no-project --with psutil --with pytest python -u \
+  bench/consensus/hosted_failover_comparison.py zig-out/bin/antfly \
+  bench/consensus/results/matched-run --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+python3 bench/consensus/archive_hosted_comparison.py \
+  bench/consensus/results/matched-run.jsonl \
+  --from-comparison bench/consensus/results/matched-run \
+  --binary zig-out/bin/antfly --commit "$(git rev-parse HEAD)"
 ```
 
 ### Matched release trials on December 26

@@ -2034,6 +2034,17 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### Matched data and metadata failover
+
+The [January 1 comparison](../../bench/consensus/README.md#matched-release-trials-on-january-1)
+verified 28 trials with the same ReleaseFast server on all six voters.
+After one data voter stopped, QuePaxa acknowledged a fresh insert in
+19 and 26 ms. Raft took 3.54 and 5.03 s. Both engines recovered every
+acknowledged insert. One Raft insert with no definitive response was
+present after restart. The [observations](../../bench/consensus/results/hosted-matched-2027-01-01-release-macos-arm64.jsonl)
+separate interrupted writes from fresh dispatches on surviving voters.
+These shared-host runs leave deployment-scale performance open.
+
 ### Recovery with an active full-text index
 
 [The five-voter repair test](../../bench/consensus/hosted_catalog_recovery.py)

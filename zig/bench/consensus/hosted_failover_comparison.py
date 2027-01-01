@@ -477,6 +477,44 @@ def catalog_totals(samples):
     }
 
 
+class TrialSummary:
+    """Apply identical checks and aggregates to live and archived observations."""
+
+    def __init__(self):
+        self.metrics = {}
+        self.catalogs = {}
+
+    def add(
+        self, label, profile, engine, rows, storage, pairs, payload=0, *, trace=False
+    ):
+        measured = verify(rows, engine, profile, pairs, payload)
+        if trace:
+            verify_append_sync(measured["voter_resources"], profile)
+        self.metrics.setdefault(profile, {}).setdefault(engine, []).append(
+            trial_metrics(profile, measured, storage)
+        )
+        if profile != "public_voter_crash":
+            self.catalogs.setdefault(profile, {}).setdefault(engine, []).append(
+                (label, measured["catalog_creates"])
+            )
+
+    def report(self):
+        return {
+            "trial_medians": {
+                profile: {
+                    engine: trial_medians(rows) for engine, rows in engines.items()
+                }
+                for profile, engines in self.metrics.items()
+            },
+            "catalog_totals": {
+                profile: {
+                    engine: catalog_totals(rows) for engine, rows in engines.items()
+                }
+                for profile, engines in self.catalogs.items()
+            },
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -525,12 +563,7 @@ def main():
     output = options.output.resolve()
     output.mkdir(parents=True)
     trials = []
-    metrics = {profile: {"raft": [], "quepaxa": []} for profile in profiles}
-    catalogs = {
-        profile: {"raft": [], "quepaxa": []}
-        for profile in profiles
-        if profile != "public_voter_crash"
-    }
+    summary = TrialSummary()
     for repeat in range(options.rounds):
         engines = ("raft", "quepaxa") if repeat % 2 == 0 else ("quepaxa", "raft")
         for profile in profiles:
@@ -568,21 +601,15 @@ def main():
                     for line in log.read_text().splitlines()
                     if line.startswith("{")
                 ]
-                measured = verify(
-                    rows,
-                    engine,
+                summary.add(
+                    label,
                     profile,
+                    engine,
+                    rows,
+                    storage,
                     options.pairs_per_client,
                     options.crash_payload_bytes,
-                )
-                if options.trace_append_sync:
-                    verify_append_sync(measured["voter_resources"], profile)
-                if profile in catalogs:
-                    catalogs[profile][engine].append(
-                        (label, measured["catalog_creates"])
-                    )
-                metrics[profile][engine].append(
-                    trial_metrics(profile, measured, storage)
+                    trace=options.trace_append_sync,
                 )
                 trials.append(
                     {
@@ -594,23 +621,12 @@ def main():
                     }
                 )
     # Publish a comparison only when every pair passed cold verification.
-    summary = {
-        profile: {engine: trial_medians(samples) for engine, samples in engines.items()}
-        for profile, engines in metrics.items()
-    }
     (output / "comparison.json").write_text(
         json.dumps(
             {
                 "binary_sha256": expected,
                 "trace_append_sync": options.trace_append_sync,
-                "trial_medians": summary,
-                "catalog_totals": {
-                    profile: {
-                        engine: catalog_totals(samples)
-                        for engine, samples in engines.items()
-                    }
-                    for profile, engines in catalogs.items()
-                },
+                **summary.report(),
                 "trials": trials,
             },
             indent=2,
