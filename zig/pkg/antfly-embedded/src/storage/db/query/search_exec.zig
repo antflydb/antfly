@@ -14615,6 +14615,7 @@ fn patternFilterValueToSearchQuery(
         return try scalarTermFilterToSearchQuery(alloc, term, text_analysis, runtime_schema);
     }
     if (value.object.get("terms")) |terms| {
+        if (try numericTermsFilterToSearchQuery(alloc, terms, runtime_schema)) |query| return query;
         const field_terms = try singleFieldTerms(alloc, terms);
         const exact_field = try exactTermFilterFieldAlloc(alloc, field_terms.field, text_analysis, runtime_schema);
         const should = try alloc.alloc(search_mod.SearchQuery, field_terms.terms.len);
@@ -15164,10 +15165,8 @@ fn scalarTermFilterToSearchQuery(
         .term = value.string,
     } };
     const mapping = runtime_schema_mod.resolveDeclaredFieldType(runtime_schema orelse return error.InvalidArgument, field) orelse return error.InvalidArgument;
-    if (mapping.field_type == .numeric and (value == .integer or value == .float or value == .number_string)) {
-        const number = try jsonOptionalF64Strict(value);
-        // f64 indexes cannot distinguish neighboring large integer keys.
-        if (!std.math.isFinite(number.?) or @abs(number.?) >= 9007199254740992.0) return error.InvalidArgument;
+    if (mapping.field_type == .numeric) {
+        const number = exactNumericTermPoint(value) orelse return error.InvalidArgument;
         return .{ .numeric_range = .{ .field = field, .min = number, .max = number, .inclusive_min = true, .inclusive_max = true } };
     }
     if (mapping.field_type == .boolean and value == .bool) return .{ .bool_field = .{ .field = field, .value = value.bool } };
@@ -15221,6 +15220,46 @@ fn patternFilterValueHasRole(value: std.json.Value) bool {
         },
         else => false,
     };
+}
+
+/// Lower numbers on a mapped numeric field to points, which compile into one
+/// doc-value scan. Any other list keeps the exact-text comparison.
+fn numericTermsFilterToSearchQuery(
+    alloc: Allocator,
+    terms: std.json.Value,
+    runtime_schema: ?runtime_schema_mod.TableSchema,
+) !?search_mod.SearchQuery {
+    const schema = runtime_schema orelse return null;
+    if (terms != .object) return null;
+    const field, const values = blk: {
+        if (terms.object.get("field") orelse terms.object.get("path")) |field| {
+            break :blk .{ jsonString(field) orelse return null, terms.object.get("values") orelse terms.object.get("terms") orelse return null };
+        }
+        if (terms.object.count() != 1) return null;
+        var it = terms.object.iterator();
+        const entry = it.next().?;
+        break :blk .{ entry.key_ptr.*, entry.value_ptr.* };
+    };
+    if (values != .array or values.array.items.len == 0) return null;
+    const mapping = runtime_schema_mod.resolveDeclaredFieldType(schema, field) orelse return null;
+    if (mapping.field_type != .numeric) return null;
+    for (values.array.items) |value| {
+        if (exactNumericTermPoint(value) == null) return null;
+    }
+    const should = try alloc.alloc(search_mod.SearchQuery, values.array.items.len);
+    for (values.array.items, should) |value, *query| {
+        const number = exactNumericTermPoint(value).?;
+        query.* = .{ .numeric_range = .{ .field = field, .min = number, .max = number, .inclusive_min = true, .inclusive_max = true } };
+    }
+    return .{ .bool_query = .{ .should = should, .min_should = 1 } };
+}
+
+fn exactNumericTermPoint(value: std.json.Value) ?f64 {
+    if (value != .integer and value != .float and value != .number_string) return null;
+    const number = (jsonOptionalF64Strict(value) catch return null) orelse return null;
+    // f64 indexes cannot distinguish neighboring large integer keys.
+    if (!std.math.isFinite(number) or @abs(number) >= 9007199254740992.0) return null;
+    return number;
 }
 
 fn exactTermFilterFieldAlloc(
@@ -46093,6 +46132,61 @@ test "optional numeric range disjunction compiles one scan and preserves scoped 
     var mixed_limited = try mixed.executeWithinScope(a, &snapshot.segments[0], 0, &scope, .{});
     defer mixed_limited.deinit();
     try std.testing.expect(mixed_limited.cardinality() == 2 and mixed_limited.contains(1) and mixed_limited.contains(2));
+}
+
+test "optional numeric range terms list compiles one doc value scan" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{.{ .field = "rank", .source_field = "rank", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "a", .value = "{\"rank\":1}" },
+        .{ .key = "gap", .value = "{\"rank\":2}" },
+        .{ .key = "b", .value = "{\"rank\":3.5}" },
+        .{ .key = "missing", .value = "{\"body\":\"page\"}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+
+    for ([_][]const u8{
+        \\{"terms":{"rank":[3.5,1,7,1]}}
+        ,
+        \\{"terms":{"field":"rank","values":[3.5,1,7,1]}}
+        ,
+        \\{"terms":{"path":"rank","terms":[3.5,1,7,1]}}
+        ,
+    }) |raw| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{});
+        const query = try patternFilterValueToSearchQuery(scratch, parsed, .{}, schema);
+        try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+        const compiled = try search_mod.searchQueryToFilterArena(scratch, query);
+        try std.testing.expectEqual(@as(usize, 1), compiled.bool_filter.should.len);
+        const hits = try snapshot.executeFilter(a, compiled);
+        defer a.free(hits);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, hits);
+    }
+
+    // One value without an exact point keeps the whole list on exact text.
+    for ([_][]const u8{
+        \\{"terms":{"rank":[1,"2"]}}
+        ,
+        \\{"terms":{"rank":[1,9007199254740993]}}
+        ,
+        \\{"terms":{"unmapped":[1,2]}}
+        ,
+    }) |raw| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{});
+        const query = try patternFilterValueToSearchQuery(scratch, parsed, .{}, schema);
+        try std.testing.expectEqual(@as(usize, 2), query.bool_query.should.len);
+        try std.testing.expect(query.bool_query.should[0] == .term and query.bool_query.should[1] == .term);
+    }
 }
 
 test "cold numeric range proof contention preserves filtered ANN eligibility" {
