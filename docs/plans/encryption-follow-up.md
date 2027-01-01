@@ -50,6 +50,16 @@ and revocation. The CLI below predates those changes.
 | SQL owners on CLI `83bf18629f8b` | All 33 passed together on encrypted APFS in 1,479.31 s. This includes 28 boot and foreign-key cases and five restore-successor cases. | Report `6c66c72cba10` |
 | Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
 
+On library `36a9519d03b5` all 18 managed SQL queries passed on a
+temporary encrypted APFS volume (Debug, no timing samples, report
+`7509e1b5beda`). With 257 rows of 512 private bytes each, the public
+join opened five cells on the filtered input and none on the sparse
+input. The private join opened 257 on each input. Granting index access
+reduced examined records from 257 to two with the same two decrypted
+cells. The shared private producer opened 257 cells across two references,
+compared with 514 for two independent scans. The 32 benchmark tests
+include redistribution of work between scans with an unchanged total.
+
 The native run on CLI `83bf18629f8b` completed 1,705 build steps and
 43 retrieval steps (log `9b0e1d28a3ab`). The 150 component summaries
 recorded 9,863 passes, 13 skips and no failures or leaks. Components

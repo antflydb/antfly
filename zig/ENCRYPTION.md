@@ -9655,10 +9655,16 @@ python3 scripts/bench/managed_sql_encryption.py \
 `--check` verifies results and counters without recording latency. The
 harness repeats a selective predicate with and without an index grant,
 checks a miss and a public top-K, then runs public and protected joins
-and a grouped private expression. A count and a sum sharing a public
-filter must open one cell per matching row. A miss must open zero and
-return a count of zero. Counting a materialized producer without reading
-any of its columns must keep its row count and open zero private cells.
+and a grouped private expression. Each entry in `decrypted_cells_per_scan`
+corresponds to an entry in `paths`. For the public join, the sparse
+partner lookup must open zero private cells. For the private equality
+join each scan must open exactly one cell per input row. The checks
+allow the planner to reorder the inputs.
+
+A count and a sum sharing a public filter must open one cell per
+matching row. A miss must open zero cells and return a count of zero.
+Counting a materialized producer without reading any of its columns must
+keep its row count and open zero private cells.
 Two pairs of set queries return identical
 aggregates using public lengths or measured private lengths. With two
 independent scans the private case must open two cells per input row.
