@@ -283,6 +283,12 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         if (unit == .api_kernel and strip and optimize == .debug and
             target.result.cpu.arch == .aarch64 and target.result.os.tag == .linux)
             role_artifact.link_function_sections = true;
+        // The shared-owner audit checks private implementations in every
+        // archive, including consumers. Stripped ELF drops local symbols
+        // but preserves the names of per-function input sections.
+        if (strip and optimize == .debug and target.result.os.tag == .linux and
+            production_antfly_imports.shared_lake_execution and production_antfly_imports.image_native_contract != null)
+            role_artifact.link_function_sections = true;
         if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
             runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-api-bitcode", runtime_memory.api_bitcode_max_rss);
         } else if (unit == .storage_kernel and production_antfly_imports.linux_cpu_debug_archives and !strip) {

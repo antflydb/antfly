@@ -17,7 +17,8 @@
 """Reject raw media codecs and migrated lake builders in consumer archives.
 
 Run against installed Debug archives built with both ownership options.
-Use the archive's defined symbols, which are independent of DWARF data.
+Use defined symbols for ABI endpoints and named executable input sections
+for private implementations stripped from ELF symbol tables.
 The owner must expose every expected codec family and the lake builders.
 The tiny pre-existing chunker PNG encoder is an explicit separate exception.
 """
@@ -27,6 +28,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 ZIG = Path(__file__).resolve().parents[1]
@@ -58,6 +60,11 @@ PDF = re.compile(r"^(?:reader\.Reader\.|render\.)")
 LAKE_BUILD = re.compile(
     r"lake_execution_build_impl\.|lake_index_publication_builders\.|lake_index_native_(?:text|sparse|dense|rows)\.build(?:Incremental)?\b|lake_index_native_aggregates\.build(?:Indexed|Incremental|WithReuse)?\b"
 )
+ELF_TEXT = re.compile(
+    r"^\s*\[\s*\d+\]\s+\.text\.(.+?)\s+PROGBITS\s+"
+    r"[\da-fA-F]+\s+[\da-fA-F]+\s+([\da-fA-F]+)\s+[\da-fA-F]+\s+"
+    r"([A-Za-z]+)\s+\d+\s+\d+\s+\d+\s*$"
+)
 
 
 def digest(path):
@@ -75,7 +82,11 @@ def definitions(output):
         if not match:
             continue
         address, kind, name = match.groups()
-        if kind == "U" or (address is None and kind in ("w", "v")):
+        if address is None or kind not in ("T", "t", "W", "w"):
+            continue
+        # nm -a can also list section symbols. Their size and executable
+        # flags must be checked independently before using their names.
+        if name.startswith("."):
             continue
         # Mach-O prepends one underscore to defined linker symbols.
         if name.startswith("l_"):
@@ -85,6 +96,76 @@ def definitions(output):
             name = name[1:]
         result.add(name)
     return result
+
+
+def archive_format(path):
+    """Identify the target from ar members, including cross-built archives."""
+    formats = set()
+    length = path.stat().st_size
+    with path.open("rb") as archive:
+        if archive.read(8) != b"!<arch>\n":
+            raise RuntimeError(f"invalid archive: {path}")
+        while header := archive.read(60):
+            if header[58:] != b"\x60\n" or not header[48:58].strip().isdigit():
+                raise RuntimeError(f"invalid ar member header: {path}")
+            size = int(header[48:58])
+            end = archive.tell() + size
+            if end > length:
+                raise RuntimeError(f"truncated ar member: {path}")
+            name = header[:16].rstrip()
+            # BSD ar stores extended names at the start of the payload.
+            if name.startswith(b"#1/"):
+                if not name[3:].isdigit() or int(name[3:]) > size:
+                    raise RuntimeError(f"invalid ar member name: {path}")
+                name = archive.read(int(name[3:])).rstrip(b"\0")
+            if name not in (b"/", b"//", b"/SYM64/") and not name.startswith(
+                b"__.SYMDEF"
+            ):
+                if end - archive.tell() < 4:
+                    raise RuntimeError(f"truncated archive object: {path}")
+                magic = archive.read(4)
+                if magic == b"\x7fELF":
+                    formats.add("elf")
+                elif magic == b"\xcf\xfa\xed\xfe":
+                    formats.add("macho")
+                else:
+                    raise RuntimeError(f"unsupported archive object: {path}")
+            archive.seek(end + size % 2)
+    if len(formats) != 1:
+        raise RuntimeError(f"empty or mixed-format archive: {path}")
+    return formats.pop()
+
+
+def elf_functions(lines):
+    """Read nonempty allocated executable sections from readelf -W -S."""
+    functions = set()
+    for line in lines:
+        match = ELF_TEXT.match(line)
+        if not match:
+            continue
+        name, size, flags = match.groups()
+        if int(size, 16) and "A" in flags and "X" in flags:
+            # LLVM private labels can carry a compilation-local numeric ID.
+            functions.add(re.sub(r"\.\d+$", "", name.removeprefix(".L")))
+    return functions
+
+
+def archive_inventory(path):
+    object_format = archive_format(path)
+    nm = shutil.which("llvm-nm") or "nm"
+    symbols = definitions(subprocess.check_output([nm, "-a", str(path)], text=True))
+    functions = set()
+    if object_format == "elf":
+        readelf = shutil.which("readelf") or "llvm-readelf"
+        with subprocess.Popen(
+            [readelf, "-W", "-S", str(path)], stdout=subprocess.PIPE, text=True
+        ) as proc:
+            functions = elf_functions(proc.stdout)
+        if proc.returncode or not any("." in name for name in functions):
+            raise RuntimeError(f"missing named ELF implementation sections: {path}")
+    inventory = classify(symbols, functions)
+    inventory.update(object_format=object_format, elf_functions=len(functions))
+    return inventory
 
 
 def endpoints():
@@ -114,18 +195,21 @@ def endpoints():
     return expected
 
 
-def classify(symbols):
+def classify(symbols, functions=frozenset()):
+    implementations = symbols | functions
     return {
         "raw_media": sorted(
             value
-            for value in symbols
+            for value in implementations
             if (RAW.search(value) and value not in CHUNKER) or PDF.search(value)
         ),
-        "chunker_png": sorted(symbols & CHUNKER),
-        "lake_builders": sorted(value for value in symbols if LAKE_BUILD.search(value)),
+        "chunker_png": sorted(implementations & CHUNKER),
+        "lake_builders": sorted(
+            value for value in implementations if LAKE_BUILD.search(value)
+        ),
         "qualification_io": sorted(
             value
-            for value in symbols
+            for value in implementations
             if "runtime_io_abi.dispatchSwitchForQualification" in value
         ),
         "endpoints": sorted(
@@ -195,7 +279,7 @@ def main():
     args = parser.parse_args()
     report = {
         "format_version": 1,
-        "scope": "defined Debug archive symbols; no installed binary size claim",
+        "scope": "defined Debug archive symbols and named executable sections",
         "local_inference": args.local_inference,
         "passed": False,
         "archives": {},
@@ -204,14 +288,7 @@ def main():
     try:
         paths = archive_paths(args.archive_dir, local_inference=args.local_inference)
         for owner, path in paths.items():
-            output = subprocess.run(
-                ["nm", "-a", str(path)],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=True,
-            ).stdout
-            inventory = classify(definitions(output))
+            inventory = archive_inventory(path)
             inventory.update(
                 path=str(path), sha256=digest(path), bytes=path.stat().st_size
             )
