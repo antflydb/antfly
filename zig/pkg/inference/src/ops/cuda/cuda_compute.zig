@@ -21106,9 +21106,28 @@ fn trainingAccumulateF32Op(ctx: *anyopaque, accum_ct: CT, grad_ct: CT, elem_coun
     try self.kernels.launchTrainingAccumulateF32(&self.ctx, accum.buffer, grad.buffer, elem_count, scale, first);
 }
 
-fn trainingAdamWManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBatchInput, opts: ops.TrainingAdamWBatchOptions) anyerror!void {
+/// A fresh mutable f32 buffer; its contents are whatever the allocator
+/// left there.
+fn trainingFreshF32Op(ctx: *anyopaque, shape_i32: []const i32) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    for (inputs) |input| {
+    var elem_count: usize = 1;
+    const shape = try self.allocator.alloc(i64, shape_i32.len);
+    errdefer self.allocator.free(shape);
+    for (shape_i32, 0..) |dim, idx| {
+        if (dim < 0) return error.InvalidShape;
+        shape[idx] = dim;
+        elem_count = try checkedMul(elem_count, @intCast(dim));
+    }
+    var device = try allocDeviceBuffer(self, elem_count * @sizeOf(f32));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    return createTensor(self, device, shape, elem_count);
+}
+
+fn trainingAdamWManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const opts = request.options;
+    for (0..request.len()) |index| {
+        const input = request.item(index);
         const weight = tensorFromCt(input.weight);
         const grad = tensorFromCt(input.grad);
         const m = tensorFromCt(input.m);
@@ -21144,18 +21163,18 @@ fn trainingAdamWManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBatc
     }
 }
 
-fn trainingSumSquaresManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingSumSquaresInput) anyerror!f32 {
-    if (inputs.len == 0) return 0.0;
+fn trainingSumSquaresManyF32Op(ctx: *anyopaque, request: *const ops.TrainingSumSquaresManyRequest) anyerror!f32 {
+    if (request.tensors.len == 0) return 0.0;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const scalar_shape = [_]i32{1};
     const output = try trainingZeroF32Op(ctx, 1, &scalar_shape);
     defer freeTensor(ctx, output);
     const output_tensor = tensorFromCt(output);
-    for (inputs) |input| {
-        const tensor = tensorFromCt(input.tensor);
+    for (request.tensors, request.elem_counts) |input_tensor, elem_count| {
+        const tensor = tensorFromCt(input_tensor);
         try ensureF32(tensor);
-        if (input.elem_count != tensor.elem_count) return error.InvalidShape;
-        try self.kernels.launchTrainingSumSquaresF32(&self.ctx, output_tensor.buffer, tensor.buffer, input.elem_count);
+        if (elem_count != tensor.elem_count) return error.InvalidShape;
+        try self.kernels.launchTrainingSumSquaresF32(&self.ctx, output_tensor.buffer, tensor.buffer, elem_count);
     }
     const host = try toFloat32Op(ctx, output, self.allocator);
     defer self.allocator.free(host);
@@ -36436,6 +36455,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .listwiseLossGradient = &resident_structured.listwiseLossGradient,
     .trainingOverwriteF32 = &trainingOverwriteF32Op,
     .trainingZeroF32 = &trainingZeroF32Op,
+    .trainingFreshF32 = &trainingFreshF32Op,
     .trainingAccumulateF32 = &trainingAccumulateF32Op,
     .trainingAdamWManyF32 = &resident_structured.trainingAdamWManyF32,
     .trainingSumSquaresManyF32 = &trainingSumSquaresManyF32Op,

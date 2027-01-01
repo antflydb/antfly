@@ -686,7 +686,8 @@ pub fn prepare(a: Allocator, cb: *const ops.ComputeBackend, state: State, reques
     // with no snapshot copies; the PyTorch parity profiles keep the general
     // path. The norm of the new accumulators also proves every incoming
     // gradient finite, so incoming tensors need no separate validation.
-    const fused = pending.backend.vtable.trainingAccumulateIntoManyF32 != null and
+    const fused = pending.backend.vtable.trainingFreshF32 != null and
+        pending.backend.vtable.trainingAccumulateIntoManyF32 != null and
         pending.backend.vtable.trainingAdamWIntoManyF32 != null and state.pytorch_clip_order == null and
         for (state.groups) |group| {
             if (group.pytorch_fused != null) break false;
@@ -736,20 +737,35 @@ pub fn prepare(a: Allocator, cb: *const ops.ComputeBackend, state: State, reques
         else
             1;
         if (fused) {
-            const inputs = try scratch.alloc(ops.TrainingAccumulateIntoInput, pending.replacements.len);
-            defer scratch.free(inputs);
-            const outputs = try scratch.alloc(CT, pending.replacements.len);
+            const n = pending.replacements.len;
+            const previous = try scratch.alloc(?CT, n);
+            defer scratch.free(previous);
+            const grads = try scratch.alloc(?CT, n);
+            defer scratch.free(grads);
+            const outputs = try scratch.alloc(CT, n);
             defer scratch.free(outputs);
-            for (pending.replacements, inputs) |replacement, *input| {
+            const counts = try scratch.alloc(usize, n);
+            defer scratch.free(counts);
+            for (pending.replacements, previous, grads, outputs, counts) |*replacement, *prior, *gradient, *output, *count| {
                 const slot = state.slots[replacement.slot];
-                const gradient: ?CT = if (incoming(request, replacement.slot)) |g| switch (g.value) {
+                gradient.* = if (incoming(request, replacement.slot)) |g| switch (g.value) {
                     .tensor => |tensor| tensor,
                     .zero => null,
                 } else null;
-                input.* = .{ .previous = if (slot.present) slot.grad_accum else null, .grad = gradient, .shape = slot.shape, .elem_count = try elements(slot, limits) };
+                prior.* = if (slot.present) slot.grad_accum else null;
+                count.* = try elements(slot, limits);
+                // Owned by the replacement from here: a failure frees it.
+                output.* = try pending.backend.trainingFreshF32(slot.shape);
+                replacement.grad_accum = output.*;
             }
-            try pending.backend.trainingAccumulateIntoManyF32(inputs, divisor, renormalize, outputs);
-            for (pending.replacements, outputs) |*replacement, output| replacement.grad_accum = output;
+            try pending.backend.trainingAccumulateIntoManyF32(&.{
+                .previous = previous,
+                .grads = grads,
+                .outputs = outputs,
+                .elem_counts = counts,
+                .divisor = divisor,
+                .renormalize = renormalize,
+            });
         }
         const divisor_tensor = if (fused) null else try scalar(pending, divisor, limits);
         defer if (divisor_tensor) |tensor| pending.backend.free(tensor);
@@ -847,38 +863,51 @@ pub fn prepare(a: Allocator, cb: *const ops.ComputeBackend, state: State, reques
                 var used: usize = 0;
                 for (pending.replacements) |replacement| used += @intFromBool(state.slots[replacement.slot].group == group_id);
                 if (used == 0) continue;
-                const inputs = try scratch.alloc(ops.TrainingAdamWBatchInput, used);
-                defer scratch.free(inputs);
-                const shapes = try scratch.alloc([]const i32, used);
-                defer scratch.free(shapes);
-                const outputs = try scratch.alloc(ops.TrainingAdamWOutputs, used);
-                defer scratch.free(outputs);
-                const owners = try scratch.alloc(usize, used);
-                defer scratch.free(owners);
+                // Weight, gradient, m, v, then the three outputs.
+                const tensors = try scratch.alloc(CT, 7 * used);
+                defer scratch.free(tensors);
+                const counts = try scratch.alloc(usize, used);
+                defer scratch.free(counts);
+                const corrections = try scratch.alloc(f32, 2 * used);
+                defer scratch.free(corrections);
+                const n = used;
                 used = 0;
-                for (pending.replacements, 0..) |replacement, index| {
+                for (pending.replacements) |*replacement| {
                     const slot = state.slots[replacement.slot];
                     if (slot.group != group_id) continue;
                     const t: f32 = @floatFromInt(replacement.adam_step);
-                    inputs[used] = .{ .weight = slot.weight, .grad = replacement.grad_accum.?, .m = slot.m, .v = slot.v, .elem_count = try elements(slot, limits), .adam_step = replacement.adam_step, .bias_correction1 = 1 - std.math.pow(f32, group.optimizer.beta1, t), .bias_correction2 = 1 - std.math.pow(f32, group.optimizer.beta2, t) };
-                    shapes[used] = slot.shape;
-                    owners[used] = index;
+                    // Owned by the replacement from here: a failure frees them.
+                    replacement.weight = try pending.backend.trainingFreshF32(slot.shape);
+                    replacement.m = try pending.backend.trainingFreshF32(slot.shape);
+                    replacement.v = try pending.backend.trainingFreshF32(slot.shape);
+                    for ([_]CT{ slot.weight, replacement.grad_accum.?, slot.m, slot.v, replacement.weight.?, replacement.m.?, replacement.v.? }, 0..) |tensor, k| tensors[k * n + used] = tensor;
+                    counts[used] = try elements(slot, limits);
+                    corrections[used] = 1 - std.math.pow(f32, group.optimizer.beta1, t);
+                    corrections[n + used] = 1 - std.math.pow(f32, group.optimizer.beta2, t);
                     used += 1;
                 }
                 try pending.backend.checkExecutionControl();
-                try pending.backend.trainingAdamWIntoManyF32(inputs, shapes, .{
-                    .lr = group.schedule.lr(@intCast(state.identity.optimizer_step)),
-                    .beta1 = group.optimizer.beta1,
-                    .beta2 = group.optimizer.beta2,
-                    .eps = group.optimizer.eps,
-                    .weight_decay = group.optimizer.weight_decay,
-                    .grad_scale = clip,
-                }, outputs, adam_flag.?);
-                for (outputs, owners) |output, index| {
-                    pending.replacements[index].weight = output.weight;
-                    pending.replacements[index].m = output.m;
-                    pending.replacements[index].v = output.v;
-                }
+                try pending.backend.trainingAdamWIntoManyF32(&.{
+                    .weights = tensors[0..n],
+                    .grads = tensors[n .. 2 * n],
+                    .m = tensors[2 * n .. 3 * n],
+                    .v = tensors[3 * n .. 4 * n],
+                    .elem_counts = counts,
+                    .bias_correction1 = corrections[0..n],
+                    .bias_correction2 = corrections[n..],
+                    .options = .{
+                        .lr = group.schedule.lr(@intCast(state.identity.optimizer_step)),
+                        .beta1 = group.optimizer.beta1,
+                        .beta2 = group.optimizer.beta2,
+                        .eps = group.optimizer.eps,
+                        .weight_decay = group.optimizer.weight_decay,
+                        .grad_scale = clip,
+                    },
+                    .weight_out = tensors[4 * n .. 5 * n],
+                    .m_out = tensors[5 * n .. 6 * n],
+                    .v_out = tensors[6 * n .. 7 * n],
+                    .flag = adam_flag.?,
+                });
             };
             const clip_tensor = if (fused) null else try scalar(pending, clip, limits);
             defer if (clip_tensor) |tensor| pending.backend.free(tensor);
@@ -950,7 +979,9 @@ fn adamBatch(pending: *Pending, values: []const ops.TrainingAdamWBatchInput, gro
     if (values.len == 0) return;
     std.debug.assert(values.len <= batch_capacity);
     try pending.backend.checkExecutionControl();
-    try pending.backend.trainingAdamWManyF32(values, .{
+    var columns = try ops.TrainingAdamWColumns.init(pending.budget.allocator(), values);
+    defer columns.deinit();
+    try pending.backend.trainingAdamWManyF32(&columns.request(.{
         .lr = if (group.pytorch_fused) |profile| @floatCast(profile.schedule.lr(@intCast(step))) else group.schedule.lr(@intCast(step)),
         .beta1 = group.optimizer.beta1,
         .beta2 = group.optimizer.beta2,
@@ -958,7 +989,7 @@ fn adamBatch(pending: *Pending, values: []const ops.TrainingAdamWBatchInput, gro
         .weight_decay = group.optimizer.weight_decay,
         .grad_scale = 1,
         .pytorch_fused = if (group.pytorch_fused) |profile| .{ .lr = profile.schedule.lr(@intCast(step)), .optimizer = profile.optimizer } else null,
-    });
+    }));
     try pending.backend.checkExecutionControl();
 }
 
