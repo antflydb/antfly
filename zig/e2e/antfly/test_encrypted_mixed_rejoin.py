@@ -54,11 +54,36 @@ def _interrupt_journal_publication(primary):
     # The read-only collector must reject this cut and leave cleanup to
     # the writer reopening the independently protected journal.
     generations = backups.directory_envelope_members(primary)[2]
-    with pytest.raises(ValueError, match="unexpected change journal member") as error:
+    assert staged.keys() <= generations.keys()
+    with pytest.raises(ValueError) as error:
         list(secondary_members(generations, {primary: {}}, {journal}))
-    assert any(str(error.value).endswith(str(path)) for path in staged)
+    assert str(error.value) in {
+        f"unfinished secondary index publication: {path}" for path in staged
+    }
+    assert current.read_bytes() == data
     assert all(path.read_bytes() == payload for path, payload in staged.items())
     return staged
+
+
+def test_interrupted_journal_publication_preserves_both_writes(tmp_path):
+    primary = tmp_path.resolve() / "table-db"
+    journal = primary / "change_journal"
+    wal = journal / "wal"
+    wal.mkdir(parents=True)
+    for path in (
+        primary / "directory.key",
+        journal / "directory.key",
+        journal / "manifest.bin",
+    ):
+        path.write_bytes(b"enrolled")
+    (journal / "wal.protection").write_bytes(bytes(64))
+    data = bytes(16) + struct.pack("<Q", 1) + bytes(44)
+    (wal / "index").write_bytes(data)
+    staged = _interrupt_journal_publication(primary)
+    assert staged == {
+        wal / "index.tmp-87123": data[: len(data) // 2],
+        wal / "index.tmp-87124": data,
+    }
 
 
 @e2e_resource("antfly_process")
@@ -1005,6 +1030,7 @@ def test_mixed_rejoin_mounts_verified_consensus_keys(
         cli_binary=tmp_path / "antfly",
         data_volumes=[tmp_path] * 3,
         data_node_ids=(4, 5, 6),
+        additional_data_ports={},
         data_procs=[Mock(), Mock(), Mock(poll=Mock(return_value=-9))],
         _data_volume=lambda node: tmp_path,
         voter_primary_keyrings={},
@@ -1041,8 +1067,15 @@ def test_mixed_rejoin_mounts_verified_consensus_keys(
                 name if rotated else "test",
             )
         (wal / "wal.protection").touch()
+        if backend == "quepaxa":
+            from blake3 import blake3
+
+            # Exercise the membership-selected cursor and generation recheck.
+            payload = b"QPC6" + struct.pack("<QQQ", 42, 1, 11) + bytes([11]) * 32
+            (wal.parent / "quepaxa-applied.v1").write_bytes(
+                payload + blake3(payload).digest()
+            )
     monkeypatch.setattr(backups, "_assert_table_workspace", Mock())
-    monkeypatch.setattr(backups, "_quepaxa_application", Mock(return_value=1))
     monkeypatch.setattr(
         backups,
         "_verify_directory_key",
