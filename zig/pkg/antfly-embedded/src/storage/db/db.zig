@@ -166199,6 +166199,18 @@ test "logical query primary lexical planning takes one analysis lease" {
             completed = true;
         }
 
+        // The executor asks about chunks immediately after pinning the
+        // local analyzer, before it resolves a structured document filter.
+        fn enqueueDuringSearch(ctx: ?*anyopaque, a: Allocator, name: ?[]const u8) !bool {
+            const text = (try DB.textIndexEntryCallback(ctx, name)) orelse return error.IndexNotFound;
+            try queue(text);
+            return DB.textIndexIsChunkBackedCallback(ctx, a, name);
+        }
+
+        fn returnHits(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, hits: types.SearchResult, _: bool) !types.SearchResult {
+            return hits;
+        }
+
         fn queue(text: *index_manager_mod.IndexManager.TextIndex) anyerror!void {
             thread = try std.Thread.spawn(.{}, writer, .{text});
             for (0..500) |_| {
@@ -166231,6 +166243,41 @@ test "logical query primary lexical planning takes one analysis lease" {
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expectEqualStrings("final", result.hits[0].id);
+
+    // An unsorted public doc_id query lowers to match_all plus a filter.
+    // Queue replay after ranking pins the analyzer. Re-entering normal read
+    // admission from either filter would block until the writer times out.
+    const search_before = entry.analysis_mutex.snapshot().shared_lock_calls;
+    {
+        Schedule.completed = false;
+        defer if (Schedule.thread) |thread| {
+            thread.join();
+            Schedule.thread = null;
+        };
+        var filtered = try db_query_search.searchTextQuery(alloc, .{
+            .index_name = "text",
+            .primary_text_index_name = "text",
+            .filter_query_json = "{\"doc_id\":{\"ids\":[\"final\",\"missing\"]}}",
+            .exclusion_query_json = "{\"doc_id\":{\"ids\":[\"other\"]}}",
+            .include_stored = false,
+            .limit = 2,
+        }, .{ .match_all = {} }, .{
+            .ctx = &db,
+            .text_index_entry = DB.textIndexEntryCallback,
+            .text_index_is_chunk_backed = Schedule.enqueueDuringSearch,
+            .search_match_all = DB.searchMatchAllCallback,
+            .project_stored_search = DB.projectStoredBytesForSearchCallback,
+            .load_stored = loadStoredSearchDocumentCallback,
+            .resolve_doc_set_doc_ids = DB.resolveDocSetDocIdsCallback,
+            .resolve_doc_ids_to_doc_set = DB.resolveDocIdsToDocSetCallback,
+            .postprocess = Schedule.returnHits,
+        });
+        defer filtered.deinit();
+        try std.testing.expectEqual(@as(usize, 1), filtered.hits.len);
+        try std.testing.expectEqualStrings("final", filtered.hits[0].id);
+    }
+    try std.testing.expect(Schedule.completed);
+    try std.testing.expectEqual(search_before + 1, entry.analysis_mutex.snapshot().shared_lock_calls);
 }
 
 test "logical query primary sorted discovery sees a final write before text replay" {

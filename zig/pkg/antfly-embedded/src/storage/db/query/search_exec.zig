@@ -2275,6 +2275,18 @@ pub const StructuredFilterResolverExecutor = struct {
     control: query_mod.ExecutionControl = .{},
     apply_live_all_docs: bool = false,
     identity_read_generation: ?u64 = null,
+    /// A local text search pins this entry's analysis for its entire snapshot.
+    /// Re-entering reader admission after a mapper writer queues would wait
+    /// for that writer while still holding the lease it needs to proceed.
+    pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null,
+
+    fn lockAnalysis(self: @This(), entry: *index_manager_mod.IndexManager.TextIndex) void {
+        if (self.pinned_analysis == entry) {
+            entry.analysis_mutex.retainShared();
+        } else {
+            entry.lockAnalysisShared();
+        }
+    }
 };
 
 pub fn resolveStructuredDocFilterForComposedAlloc(
@@ -2480,7 +2492,7 @@ pub fn resolveStructuredTextDocNumFilterForComposedAlloc(
         false;
     if (!all_visible) return null;
 
-    filter_entry.lockAnalysisShared();
+    active_executor.lockAnalysis(filter_entry);
     defer filter_entry.unlockAnalysisShared();
     const snapshot = filter_entry.persistent.acquireSnapshot();
     var out = ResolvedTextDocNumFilter{ .source = .{ .entry = filter_entry, .snapshot = snapshot } };
@@ -3105,7 +3117,7 @@ fn collectFullTextResolvedDocSetAlloc(
     text_query: types.TextQuery,
 ) !?doc_set.ResolvedDocSet {
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -11921,7 +11933,7 @@ pub fn graphIndexedPredicateAlloc(
     const control = query_mod.ExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     try control.check();
     const entry = (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) orelse return error.UnsupportedQueryRequest;
-    entry.lockAnalysisShared();
+    executor.lockAnalysis(entry);
     defer entry.unlockAnalysisShared();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -12430,7 +12442,7 @@ fn collectStructuredFilterResolvedDocSetAlloc(
     if (patternFilterValueHasRole(parsed)) return null;
     const has_match = try patternFilterContainsMatch(parsed, 0);
     if (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) |text_entry| {
-        text_entry.lockAnalysisShared();
+        executor.lockAnalysis(text_entry);
         defer text_entry.unlockAnalysisShared();
         const query = patternFilterValueToSearchQuery(scratch, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch null;
         if (query) |search_query| {
@@ -13487,7 +13499,7 @@ fn collectStructuredFilterDocIdsAlloc(
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -17314,12 +17326,14 @@ fn searchTextQueryScoped(
     const collect_score_timing = bench_query_profile or collect_score_profile;
     const total_start_ns = if (bench_query_profile or collect_score_profile) platform_time.monotonicNs() else 0;
     const filter_source = if (resolvedTextDocNumFilterFromRequest(effective_req)) |filter| filter.source else null;
+    var pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null;
     var text_source = (if (executor.acquire_text_source) |acquire|
         try acquire(executor.ctx, effective_req.index_name)
     else local_source: {
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
         if (filter_source) |pin| if (pin.entry != entry) return error.InvalidQueryRequest;
         entry.lockAnalysisShared();
+        pinned_analysis = entry;
         break :local_source @as(?PinnedTextSource, .{
             .snapshot = if (filter_source) |pin| pin.snapshot.retain() else entry.persistent.acquireSnapshot(),
             .name = entry.config.name,
@@ -17520,6 +17534,7 @@ fn searchTextQueryScoped(
         .load_stored = executor.load_stored,
         .load_many_stored_values = executor.load_many_stored_values,
         .ctx = executor.ctx,
+        .pinned_analysis = pinned_analysis,
         .text_index_entry = executor.text_index_entry,
         .exact_doc_id_filters = executor.exact_doc_id_filters,
         .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
@@ -17553,6 +17568,7 @@ fn searchTextQueryScoped(
     } else if (if (resolved_ordinal_filter_handled or shared_legacy) null else resolvedDocFilterFromRequest(effective_req)) |filter| {
         try applyResolvedDocFilterToTextDocNumsAlloc(alloc, snapshot, &native_constraints, filter, .{
             .ctx = executor.ctx,
+            .pinned_analysis = pinned_analysis,
             .text_index_entry = executor.text_index_entry,
             .exact_doc_id_filters = executor.exact_doc_id_filters,
             .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
@@ -35521,6 +35537,10 @@ test "text ordered query rejects unresolved stored pattern filters" {
     try std.testing.expectEqualStrings("missing_native_filter_coverage", diagnostic.reason);
     try std.testing.expectEqualStrings("filter_query_json_unresolved", diagnostic.detail);
     try std.testing.expectEqual(@as(usize, 0), harness.postprocess_count);
+    // A queued mapper writer would block a second admission on this entry.
+    try std.testing.expectEqual(@as(u64, 1), text_entry.analysis_mutex.snapshot().shared_lock_calls);
+    try std.testing.expect(text_entry.analysis_mutex.tryLockExclusive());
+    text_entry.analysis_mutex.unlockExclusive();
 }
 
 test "text field sort uses sorted segment membership path when index sort matches" {
