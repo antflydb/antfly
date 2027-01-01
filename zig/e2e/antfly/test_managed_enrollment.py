@@ -55,7 +55,13 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
-from helpers import retryable_precommit_read, wait_until
+from helpers import (
+    ddl_publication_pending,
+    ddl_statement_not_applied,
+    ddl_topology_pending,
+    retryable_precommit_read,
+    wait_until,
+)
 from helpers import write_private_fixture as _write_private_json
 from managed_rotation_retention import (
     audit_selected_generation,
@@ -1451,16 +1457,41 @@ def _binary_hex(value: str | list[int]) -> str:
     return (value.encode() if isinstance(value, str) else bytes(value)).hex()
 
 
+def _idle_managed_refusal(connection, error):
+    """Allow only a bare retry flag, without receipts or conflicting outcomes."""
+    from recovery.evidence import unique_fields
+
+    psycopg = pytest.importorskip("psycopg")
+    if (
+        not connection.autocommit
+        or connection.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+    ):
+        return {}
+    try:
+        detail = json.loads(
+            error.diag.message_detail or "{}", object_pairs_hook=unique_fields
+        )
+    except ValueError:
+        return {}
+    if (
+        not isinstance(detail, dict)
+        or detail.keys() != {"retryable"}
+        or detail["retryable"] is not True
+    ):
+        return {}
+    return {
+        "code": error.sqlstate,
+        "message": error.diag.message_primary,
+        "retryable": True,
+        "transaction_status": "idle",
+    }
+
+
 def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
+    from recovery.evidence import unique_fields
+
     psycopg = pytest.importorskip("psycopg")
     assert conn.autocommit
-    preadmission_messages = (
-        "The metadata group could not admit the SQL command. No SQL statement was executed.",
-        "The relation catalog publication is not ready to authorize this DDL. "
-        "No schema change was admitted.",
-        "The metadata cluster is not yet ready for coordinated catalog publication. "
-        "No schema change was admitted.",
-    )
     last_rejection = None
 
     def reserve():
@@ -1471,31 +1502,27 @@ def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
             psycopg.errors.TooManyConnections,
             psycopg.errors.LockNotAvailable,
         ) as error:
-            # Other 55P03 errors report lock contention without saying
-            # whether this enrollment took effect. Require the exact proof
-            # of rejection in addition to the retry flag.
-            primary = error.diag.message_primary or ""
-            if isinstance(error, psycopg.errors.LockNotAvailable):
-                refusal = "The database was busy with competing work; the statement was not applied."
-                rejected = primary in (
-                    refusal,
-                    refusal + " Retry the complete statement after a bounded delay.",
+            # A retryable catalog read or an arbitrary lock error does not
+            # prove this DDL was refused. Match the complete public diagnostic.
+            diagnostic = _idle_managed_refusal(conn, error)
+            if not (
+                ddl_statement_not_applied(diagnostic)
+                or ddl_publication_pending(diagnostic)
+                or ddl_topology_pending(diagnostic)
+                or (
+                    diagnostic.get("code") == "53300"
+                    and diagnostic.get("message")
+                    == "The metadata group could not admit the SQL command. "
+                    "No SQL statement was executed. Retry after a bounded delay."
                 )
-            else:
-                rejected = primary.startswith(preadmission_messages)
-            detail = json.loads(error.diag.message_detail or "{}")
-            if (
-                conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
-                or not rejected
-                or not isinstance(detail, dict)
-                or detail.keys() != {"retryable"}
-                or detail["retryable"] is not True
             ):
                 raise
             last_rejection = str(error)
             return None
         except psycopg.errors.ObjectNotInPrerequisiteState as pending:
-            receipt = json.loads(pending.diag.message_detail)
+            receipt = json.loads(
+                pending.diag.message_detail, object_pairs_hook=unique_fields
+            )
             assert receipt["state"] == "pending"
             assert receipt["idempotency_key"] == enrollment_id
             return receipt
@@ -1514,10 +1541,21 @@ def test_managed_enrollment_retries_only_a_proven_prefix_refusal():
         def diag(self):
             return Mock(message_primary=str(self), message_detail='{"retryable":true}')
 
+    class Refused(psycopg.errors.TooManyConnections):
+        def __init__(self, message, detail='{"retryable":true}'):
+            super().__init__(message)
+            self._diagnostic = Mock(message_primary=message, message_detail=detail)
+
+        @property
+        def diag(self):
+            return self._diagnostic
+
     class Pending(psycopg.errors.ObjectNotInPrerequisiteState):
         @property
         def diag(self):
-            return Mock(message_detail='{"state":"pending","idempotency_key":"p"}')
+            return Mock(
+                message_detail=str(self) or '{"state":"pending","idempotency_key":"p"}'
+            )
 
     rejected = Busy(
         "The database was busy with competing work; the statement was not applied."
@@ -1525,14 +1563,38 @@ def test_managed_enrollment_retries_only_a_proven_prefix_refusal():
     )
     conn = Mock(autocommit=True)
     conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
-    conn.execute.side_effect = [rejected, Pending()]
-    receipt = _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
-    assert receipt["idempotency_key"] == "p"
-    assert [call.args for call in conn.execute.call_args_list] == [
-        ("CREATE TABLE t",)
-    ] * 2
+    command = (
+        "The metadata group could not admit the SQL command. "
+        "No SQL statement was executed. Retry after a bounded delay."
+    )
+    catalog = (
+        "The relation catalog publication is not ready to authorize this DDL. "
+        "No schema change was admitted. Wait for catalog publication, "
+        "then retry the complete DDL."
+    )
+    topology = (
+        "The metadata cluster is not yet ready for coordinated catalog publication. "
+        "No schema change was admitted. Upgrade all metadata voters and learners, "
+        "then retry the complete DDL."
+    )
+    for refusal in (rejected, Refused(command), Refused(catalog), Refused(topology)):
+        conn.reset_mock()
+        conn.execute.side_effect = [refusal, Pending()]
+        receipt = _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
+        assert receipt["idempotency_key"] == "p"
+        assert conn.execute.call_args_list == [call("CREATE TABLE t")] * 2
 
     for failure in (
+        Refused(command + " Reconcile the original submission."),
+        Refused(catalog.partition(" Wait")[0]),
+        Refused(topology + " A prior submission remains unresolved."),
+        Refused("A consistent SQL statement read is temporarily unavailable."),
+        Refused(command, '{"retryable":false,"retryable":true}'),
+        Refused(command, '{"retryable":true,"transaction_id":"pending"}'),
+        Refused(command, '{"retryable":1}'),
+        Refused(command, "truncated"),
+        Refused(str(rejected)),
+        Busy(command),
         Busy("The database resource is temporarily locked."),
         Busy(str(rejected) + " A prior submission remains unresolved."),
         psycopg.errors.StatementCompletionUnknown(),
@@ -1542,6 +1604,13 @@ def test_managed_enrollment_retries_only_a_proven_prefix_refusal():
         with pytest.raises(type(failure)):
             _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
         conn.execute.assert_called_once()
+    conn.reset_mock()
+    conn.execute.side_effect = Pending(
+        '{"state":"pending","idempotency_key":"other","idempotency_key":"p"}'
+    )
+    with pytest.raises(ValueError, match="repeated JSON field"):
+        _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
+    conn.execute.assert_called_once()
     conn.reset_mock()
     conn.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
     conn.execute.side_effect = rejected
@@ -2080,24 +2149,7 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
 
 
 def _idle_managed_read_refusal(connection, error):
-    psycopg = pytest.importorskip("psycopg")
-    try:
-        detail = json.loads(error.diag.message_detail or "{}")
-    except ValueError:
-        return False
-    return (
-        connection.autocommit
-        and connection.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
-        and detail == {"retryable": True}
-        and retryable_precommit_read(
-            {
-                **detail,
-                "code": error.sqlstate,
-                "message": error.diag.message_primary,
-                "transaction_status": "idle",
-            }
-        )
-    )
+    return retryable_precommit_read(_idle_managed_refusal(connection, error))
 
 
 def _execute_after_read_refusal(connection, statement, *args, **kwargs):
@@ -2150,6 +2202,7 @@ def test_prepared_managed_point_preserves_uncertain_outcomes(monkeypatch, prepar
         Refused(detail='{"retryable":true,"transaction_id":"pending"}'),
         Refused(detail='{"retryable":true,"ddl_receipt":"pending"}'),
         Refused(detail='{"retryable":1}'),
+        Refused(detail='{"retryable":false,"retryable":true}'),
         Refused(detail='{"retryable":false}'),
         Refused(detail="truncated"),
         psycopg.errors.StatementCompletionUnknown(),
