@@ -3620,6 +3620,25 @@ def test_safe_filter_and_unwind_lineage_keep_moments_compressed(graph_db):
         assert result["rows"][0][0]["value"] == pytest.approx(expected, rel=1e-13)
 
 
+def test_sql_materialized_path_average_preserves_live_ordinals(graph_db):
+    db = graph_db
+    populate_layered_graph(db, layers=6)
+    db.cypher_json("g", {"query": "MATCH (a:D),(b:D) WHERE b.score=a.score+2 CREATE (a)-[:R]->(b)"})
+    # The six layers have 2, 6, 16, 44, 120 and 328 paths from the start.
+    # Their respective hop totals are 2, 10, 40, 144, 488 and 1592.
+    expected = [[numeric(3 * 2276 / 516)]]
+    for columns in (
+        "b.score AS depth,length(p) AS hops,2*length(p) AS twice",
+        "length(p) AS hops,b.score AS depth,2*length(p) AS twice",
+    ):
+        relation = f"GRAPH_TABLE(g MATCH p=(s IS D)-[rs IS R*]->(b IS D) WHERE s.id='start' COLUMNS({columns})) q"
+        assert db.sql(f"SELECT count(*),sum(hops),sum(twice) FROM {relation}")["rows"] == [["516", "2276", "4552"]]
+        # Keep AVG alone. A second reducer can change the negotiated capture.
+        assert db.sql(f"SELECT avg(hops+twice) FROM {relation}")["rows"] == expected
+        query = f"WITH t AS MATERIALIZED (SELECT * FROM {relation}) SELECT avg(hops+twice) FROM t"
+        assert db.sql(query)["rows"] == expected
+
+
 def test_sql_shared_path_marginal_certificates_preserve_correlations(graph_db):
     db = graph_db
     populate_layered_graph(db, layers=6)
@@ -3656,8 +3675,12 @@ def test_sql_shared_path_marginal_certificates_preserve_correlations(graph_db):
         db.sql(
             f"WITH t AS (SELECT hops,twice,(hops+9223372036854775807)-9223372036854775807 AS n FROM {relation}) SELECT avg(n+twice) FROM t"
         )
+    # Pruning can discard an unused expression. Reading that same slot must
+    # retain its inputs and surface the original arithmetic error.
+    cte = f"WITH t AS (SELECT hops,twice,1/(hops-2) AS quotient FROM {relation})"
+    assert db.sql(f"{cte} SELECT avg(hops+twice) FROM t")["rows"] == [[numeric(3 * 2276 / 516)]]
     with pytest.raises(SQLStateError, match="22012"):
-        db.sql(f"WITH t AS (SELECT hops,twice,1/(hops-2) AS unused FROM {relation}) SELECT avg(hops+twice) FROM t")
+        db.sql(f"{cte} SELECT avg(hops+twice+quotient) FROM t")
 
 
 def test_independent_linear_reductions_use_first_moments(graph_db):

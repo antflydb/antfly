@@ -184,24 +184,12 @@ const Replay = @import("replay_rows.zig").Replay;
 
 const costs = @import("cost_model.zig");
 
-/// A materialized CTE replays its producer's positional layout. Its aliases
-/// share the union of their demand, including sorting inputs, while discarded
-/// expressions occupy NULL slots and consume no private payload bytes.
-fn retainedDemand(node: *const binding.Node) ?[]const bool {
-    const owner = if (node.operation == .materialized_ref) node.operation.materialized_ref else node;
-    return switch (owner.operation) {
-        .scan => |scan| scan.demanded,
-        .query => |query| query.output_needed,
-        else => null,
-    };
-}
-
 /// Compute demand per alias. Opening fewer columns never narrows the
 /// authorization revision or makes a derived dynamic filter public.
 pub fn scanProtection(node: *const binding.Node, scans: []const catalog.StatementScan) costs.Protection {
     const scan = node.operation.scan;
     var physical = costs.Protection.fromTable(scans[scan.index].table);
-    const demanded = retainedDemand(node) orelse return physical;
+    const demanded = node.retainedDemand() orelse return physical;
     physical.private_cells = 0;
     for (node.columns, demanded) |column, required| {
         if (required and column.private_sources != 0) physical.private_cells += 1;
@@ -401,6 +389,10 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d FULL JOIN dim x ON d.v=x.v", .sum = "200", .count = "102" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d WHERE d.v IN(SELECT v FROM dim)", .sum = "200", .count = "100" },
             .{ .sql = "WITH cached AS MATERIALIZED(SELECT v FROM docs) SELECT sum(v),count(*) FROM cached", .sum = "200", .count = "100" },
+            // Uncompressed replay would exceed the ten-row scan budget. A
+            // reader cannot force a dead expression or prune another alias.
+            .{ .sql = "WITH cached AS MATERIALIZED(SELECT 1/(v-2) AS unused,v FROM docs) SELECT sum(v),count(*) FROM cached", .sum = "200", .count = "100" },
+            .{ .sql = "WITH cached AS MATERIALIZED(SELECT v,1/(v-2) AS unused,v+1 AS other FROM docs) SELECT sum(d.n),count(*) FROM (SELECT v AS n FROM cached UNION ALL SELECT other AS n FROM cached) d", .sum = "500", .count = "200" },
             .{ .sql = "WITH cached AS MATERIALIZED(SELECT v FROM docs) SELECT sum(v),count(*) FROM (SELECT v FROM cached UNION ALL SELECT v FROM cached) d", .sum = "400", .count = "200" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d JOIN docs x ON d.v=x.v", .sum = "20000", .count = "10000" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d FULL JOIN docs x ON d.v=x.v AND d.v=3", .sum = "200", .count = "200" },
@@ -1467,9 +1459,10 @@ fn Engine(comptime Context: type) type {
             const memory_bytes = if (self.context.spill != null) self.context.limits.retained_bytes / 16 else self.context.limits.retained_bytes;
             const replay = try Replay.create(self.context.alloc, node.columns.len, memory_bytes, self.context.spill);
             errdefer replay.deinit();
-            const fields = try self.context.arena.alloc([]const u8, node.columns.len);
-            for (node.columns, fields) |column, *field| field.* = column.internal;
-            const plan = if (mask == 0 and WeightedReader.Plan.replayOrderSafe(node, 0)) try WeightedReader.Plan.init(self.context.arena, node, &.{.{ .fields = fields, .multiplicity = .exact }}, self.cursors) else null;
+            const plan = if (mask == 0 and WeightedReader.Plan.replayOrderSafe(node, 0)) blk: {
+                const request = try WeightedReader.Plan.replayRequest(self.context.arena, node);
+                break :blk try WeightedReader.Plan.init(self.context.arena, node, &.{request}, self.cursors);
+            } else null;
             if (plan != null and WeightedReader.hasProducer(self, plan.?)) {
                 const producer = try self.context.alloc.create(WeightedReplayProducer);
                 errdefer self.context.alloc.destroy(producer);
@@ -1589,7 +1582,7 @@ fn Engine(comptime Context: type) type {
         fn rowWidth(self: *Self, node: *const binding.Node, protection: costs.Protection) u64 {
             var width: u64 = 0;
             var private_bytes: u64 = 0;
-            const demand = retainedDemand(node);
+            const demand = node.retainedDemand();
             for (node.columns, 0..) |column, i| {
                 if (demand) |required| if (!required[i]) continue;
                 const statistics = self.columnStatistics(node, i);
@@ -1613,7 +1606,7 @@ fn Engine(comptime Context: type) type {
                 // A computed value retains private bytes but carries no
                 // additional authenticated frame after the physical scan.
                 var private_cells: u64 = 0;
-                const demand = retainedDemand(node);
+                const demand = node.retainedDemand();
                 for (node.columns, 0..) |column, i| {
                     if (demand) |required| if (!required[i]) continue;
                     if (column.private_sources != 0) private_cells += 1;
@@ -5367,6 +5360,30 @@ test "SQL managed hash join costs live grouped ordering slots through shared CTE
         if (case.shared) {
             try std.testing.expect(join.right.operation.materialized_ref == producer);
             try std.testing.expectEqual(estimate.width, owner.engine.buildInput(join.right).width);
+        }
+    }
+}
+
+test "SQL integer AVG keeps protected expression inputs through mixed joins and replay" {
+    const a = std.testing.allocator;
+    const sql =
+        \\WITH cached AS MATERIALIZED (
+        \\    SELECT v, 1/(v-2) AS unused, length(k) AS n FROM reports
+        \\)
+        \\SELECT avg(CAST(x.v+x.n AS BIGINT)),sum(x.v+x.n),count(x.n)
+        \\FROM cached x JOIN codes y ON x.v=y.v
+    ;
+    var compiled = try @import("compiler.zig").compile(a, sql, .{});
+    defer compiled.deinit();
+    for ([_]u32{ 1, 4 }) |page| {
+        var fixture: MixedJoinFixture = .{};
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = page });
+        defer result.deinit();
+        // k is private and NULL at v=2. The other inputs are 3, 4 and 6.
+        try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+        try std.testing.expectEqual(@as(usize, 3), result.output.rows[0].len);
+        for (result.output.rows[0], [_][]const u8{ "4.3333333333333333", "13", "3" }) |cell, expected| {
+            try std.testing.expectEqualStrings(expected, cell.string);
         }
     }
 }

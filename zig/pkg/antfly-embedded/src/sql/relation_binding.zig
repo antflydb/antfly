@@ -153,6 +153,17 @@ pub const Node = struct {
         return self.security_barrier or self.row_filter != null;
     }
 
+    /// A materialized producer shares the union of its readers' demand.
+    /// Discarded expressions keep their ordinal and replay as NULL.
+    pub fn retainedDemand(self: *const Node) ?[]const bool {
+        const owner = if (self.operation == .materialized_ref) self.operation.materialized_ref else self;
+        return switch (owner.operation) {
+            .scan => |scan| scan.demanded,
+            .query => |query| query.output_needed,
+            else => null,
+        };
+    }
+
     /// A bound ownership property, not a row estimate. Captured producers may
     /// never be restarted against an exhausted native statement cursor.
     pub const ReplayPolicy = enum {
