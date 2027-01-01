@@ -59,6 +59,7 @@ from recovery.evidence import (
     validate_data_root,
 )
 from recovery.generations import current_generations, recovery_generation
+from recovery.index_controls import require_settled_index_publication
 from recovery.retained_inventory import (
     RESTORE_SOURCE,
     directory_envelope_members,
@@ -242,7 +243,8 @@ def targets(
             continue
         expected = {directory / "directory.key"}
         scope = directory
-        if directory.name not in ("api-transaction-sessions", DATA_JOBS):
+        table_group = directory.name not in ("api-transaction-sessions", DATA_JOBS)
+        if table_group:
             expected.add(directory / "change_journal" / "directory.key")
             scope = directory.parent
             snapshot = directory_envelope_members(
@@ -269,11 +271,19 @@ def targets(
             snapshot = directory_envelope_members(directory)
         if snapshots is not None:
             snapshots[scope] = snapshot
-        envelopes, required, _, _ = snapshot
+        envelopes, required, generations, _ = snapshot
         require(
             required <= envelopes and envelopes == expected,
             "unexpected directory envelope coverage",
         )
+        if table_group:
+            # Reuse this group's pinned walk before planning or resuming any
+            # writes. Full inventory still requires the verified successor.
+            primaries = {
+                key.parent for key in envelopes if key.parent.name != "change_journal"
+            }
+            for path in generations:
+                require_settled_index_publication(path, primaries)
     return selected
 
 
@@ -937,6 +947,7 @@ if __name__ == "__main__":
                 "active vector WAL needs writer recovery",
                 "retained WAL needs independent commit evidence",
                 "missing vector checkpoint member",
+                "unfinished vector publication",
                 "unfinished secondary index publication",
             ):
                 if str(exc).startswith(diagnostic + ":"):
