@@ -950,6 +950,7 @@ def _raft_tls_proxy(
     *,
     snapshot_log=False,
     peer_log=False,
+    cohort_log=False,
     idle_timeout_s=15,
 ):
     config, log = directory / "raft.cfg", directory / "raft.log"
@@ -967,6 +968,20 @@ def _raft_tls_proxy(
         request_logging = (
             "    log-format '%ci:%cp %ft %ST %[ssl_fc_protocol] %[ssl_fc_curve] "
             '%[ssl_fc_cipher] "%HM %HP %HV"\'\n'
+        )
+    if cohort_log:
+        assert not (snapshot_log or peer_log)
+        # Each TLS listener owns one counter. Record an acknowledgement at
+        # response time, then include the cumulative count in every record
+        # so one missing access line cannot erase a successful approval.
+        request_logging = (
+            "    stick-table type integer size 1 store gpc0\n"
+            "    http-request track-sc0 int(1)\n"
+            "    http-request set-var(txn.approval) bool(true) if { method POST } "
+            "{ path -m str /raft/v2/managed-cohort/checkpoint-activation }\n"
+            "    http-response sc-inc-gpc0(0) if { var(txn.approval) -m bool } { status 200 }\n"
+            "    log-format '%ci:%cp [%tr] %ft %b/%s %TR/%Tw/%Tc/%Tr/%Ta %ST "
+            'approvals=%[sc0_get_gpc0] "%HM %HP %HV"\'\n'
         )
     config.write_text(
         "global\n"

@@ -2455,6 +2455,73 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "private" not in result and "PreviousError" not in result
 
 
+def _cohort_responses(path, offset):
+    """Read complete responses. Keep an unfinished line for the next poll."""
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            if not line.endswith(b"\n"):
+                break
+            offset += len(line)
+            fields = line.split(None, 6)
+            if len(fields) == 7 and re.fullmatch(rb"[0-9]{3}", fields[5]):
+                yield offset, fields[2], int(fields[5]), fields[6]
+
+
+class _CheckpointApproval:
+    """Observe a new successful activation response on one TLS listener."""
+
+    def __init__(self, path, voter):
+        self.path = path
+        self.listener = f"peer{voter - 4}~".encode()
+        self.offset = 0
+        self.total = 0
+        self._read()
+        self.before = self.total
+
+    def _read(self):
+        for self.offset, listener, _, detail in _cohort_responses(
+            self.path, self.offset
+        ):
+            if listener != self.listener:
+                continue
+            count = re.match(rb"approvals=([0-9]+) ", detail)
+            if count:
+                # Concurrent transactions may finish logging out of order.
+                self.total = max(self.total, int(count[1]))
+
+    def advanced(self):
+        self._read()
+        return self.total > self.before
+
+
+def test_checkpoint_approval_requires_a_fresh_counter_on_the_expected_listener(
+    tmp_path,
+):
+    path = tmp_path / "cohort.log"
+
+    def sample(listener, count):
+        return (
+            f"client [time] {listener} server timers 202 approvals={count} "
+            '"POST /raft/v2/managed-cohort/batch HTTP/1.1"\n'
+        ).encode()
+
+    path.write_bytes(sample("peer2~", 1))
+    previous = _CheckpointApproval(path, 6)
+    with path.open("ab") as log:
+        log.write(sample("peer2~", 0) + sample("peer2~", 1))
+        log.write(sample("peer1~", 2) + sample("peer2", 2))
+        log.write(sample("peer2~", "2invalid"))
+        log.write(sample("peer2~", 2)[:-1])
+    assert not previous.advanced()
+    # Even if the activation line was omitted the next complete record
+    # carries the proxy's successful response count for this listener.
+    with path.open("ab") as log:
+        log.write(b"\n")
+    assert previous.advanced()
+    assert not _CheckpointApproval(path, 6).advanced()
+
+
 class _CheckpointTraffic:
     """Follow complete HAProxy records without retaining URLs, tokens or row data."""
 
@@ -2475,22 +2542,16 @@ class _CheckpointTraffic:
         self.counts = Counter()
 
     def transferred(self):
-        with self.path.open("rb") as stream:
-            stream.seek(self.offset)
-            for line in stream:
-                if not line.endswith(b"\n"):
+        for self.offset, peer, status, detail in _cohort_responses(
+            self.path, self.offset
+        ):
+            listener = self.listeners.get(peer)
+            if listener is None:
+                continue
+            for name, route in self._routes:
+                if route in detail:
+                    self.counts[listener, name, status] += 1
                     break
-                self.offset += len(line)
-                fields = line.split(None, 6)
-                if len(fields) < 7 or not re.fullmatch(rb"[0-9]{3}", fields[5]):
-                    continue
-                listener = self.listeners.get(fields[2])
-                if listener is None:
-                    continue
-                for name, route in self._routes:
-                    if route in fields[6]:
-                        self.counts[listener, name, int(fields[5])] += 1
-                        break
         return self.counts["voter", "offer", 202] > 0 and any(
             role == "donor" and phase == "fetch" and 200 <= code < 300
             for role, phase, code in self.counts
@@ -2981,16 +3042,6 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert term and term > 0, self.debug_logs()
             return term
 
-        def approved(offset, voter):
-            with self.cohort_tls_log.open("rb") as stream:
-                stream.seek(offset)
-                return any(
-                    f" peer{voter - 4}~ ".encode() in line
-                    and b'"POST /raft/v2/managed-cohort/checkpoint-activation ' in line
-                    and line.split()[5] == b"200"
-                    for line in stream
-                )
-
         # Approval collection walks ascending node IDs and requires every
         # voter. Gate the last remote voter until another one has signed,
         # then suspend the leader before returning the held voter to service.
@@ -2998,23 +3049,23 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         first, last = sorted(set(self.data_node_ids) - {leader})
         with ExitStack() as election:
             with pause(last):
-                offset = self.cohort_tls_log.stat().st_size
+                initial = _CheckpointApproval(self.cohort_tls_log, first)
                 term = collecting(leader)
-                assert wait_until(
-                    lambda: approved(offset, first), timeout_s=30, interval_s=0.25
-                ), self.debug_logs()
+                assert wait_until(initial.advanced, timeout_s=30, interval_s=0.25), (
+                    self.debug_logs()
+                )
                 election.enter_context(pause(leader))
             successor = self.checkpoint_data_leader(
                 group, offline=leader, after_term=term
             )
-            offset = self.cohort_tls_log.stat().st_size
+            previous = _CheckpointApproval(self.cohort_tls_log, leader)
             assert collecting(successor) > term, self.debug_logs()
 
         active = self.wait_for_checkpoint_policy(request)
         # The previous leader must now return its own remote approval.
-        assert wait_until(
-            lambda: approved(offset, leader), timeout_s=15, interval_s=0.25
-        ), self.debug_logs()
+        assert wait_until(previous.advanced, timeout_s=15, interval_s=0.25), (
+            self.debug_logs()
+        )
         return active
 
     def request_checkpoint_rollout(self, request: dict) -> requests.Response | None:
@@ -6593,6 +6644,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
                     lambda start: self.port_reservations.handoff_to(
                         data_proxy_ports, start
                     ),
+                    cohort_log=True,
                 )
             )
             proxy_ports = (*control_ports, *metadata_ports)
