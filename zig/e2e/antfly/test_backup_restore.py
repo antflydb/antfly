@@ -11881,6 +11881,10 @@ def test_handoff_audits_all_recovered_index_writers(tmp_path, scenario, outcome,
     target = SimpleNamespace(
         data_node_ids=nodes, data_procs=writers, _data_volume=lambda node: tmp_path
     )
+    target.root = tmp_path
+    log = target.root / f"data-{follower}.log"
+    warning = b"warning: encrypted index WAL publication deferred during close err="
+    log.write_bytes(warning + b"Canceled\n")
     envelopes = {}
     primaries = {}
     for node, writer in zip(nodes, writers, strict=True):
@@ -11898,6 +11902,9 @@ def test_handoff_audits_all_recovered_index_writers(tmp_path, scenario, outcome,
         assert timeout > 0
         for writer in writers:
             writer.send_signal.assert_called_once_with(signal.SIGTERM)
+        if scenario == "pending":
+            with log.open("ab") as stream:
+                stream.write(warning + b"IndexApplyBusy\n" + warning + b"private\n")
         if scenario == "swapped":
             (primaries[follower] / "directory.key").write_bytes(b"other")
         if scenario == "cleartext":
@@ -11953,10 +11960,13 @@ def test_handoff_audits_all_recovered_index_writers(tmp_path, scenario, outcome,
         (report,) = failure.value.args[0][2]
         assert report["voter"] == follower and report["group"] == 11
         assert (
-            report["file"] == "vector" and report["active"] == report["generation"] == 1
+            report["file"] == "exact_vector"
+            and report["active"] == report["generation"] == 1
         )
         assert report["committed_bytes"] == 7 and report["size"] == 12
         assert report["checkpoint_at_eof"] is False
+        assert failure.value.args[0][3] == {follower: {"IndexApplyBusy": 1, "other": 1}}
+        assert "private" not in str(failure.value)
         assert str(tmp_path) not in str(failure.value)
     audited = scenario in {"recovered", "temporary", "pending"}
     assert indexes.audit.call_count == int(audited)

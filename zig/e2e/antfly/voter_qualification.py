@@ -47,7 +47,12 @@ from encryption_qualification import (
     assert_index_rows,
     range_rows,
 )
-from recovery_files import contains_marker, file_sha256
+from recovery_files import (
+    contains_marker,
+    file_sha256,
+    log_positions,
+    recent_log_blocks,
+)
 from replica_operation import ReplicaOperation, _WORKER
 from retained_root import qualify_directory_inventory
 from retained_statement_qualification import voter_statement
@@ -363,8 +368,36 @@ def audit_recovered_indexes(target, groups, indexes, markers, envelopes):
     drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes)
 
 
+def _wal_close_events(logs, positions):
+    # Only this drain interval, and only the engine's bounded error tags.
+    causes = {
+        b"IndexApplyBusy",
+        b"PostingStoreRequiresReopen",
+        b"VectorBlockStoreRequiresReopen",
+        b"StorageBusy",
+        b"Canceled",
+        b"DeadlineExceeded",
+        b"OutOfMemory",
+        b"NoSpaceLeft",
+        b"DiskQuota",
+    }
+    events = {}
+    prefix = b"encrypted index WAL publication deferred during close err="
+    for path, block in recent_log_blocks(positions):
+        counts = Counter()
+        for line in block.splitlines():
+            _, found, cause = line.rpartition(prefix)
+            if found:
+                counts[cause.decode("ascii") if cause in causes else "other"] += 1
+        if counts:
+            events[logs[path]] = dict(counts)
+    return events
+
+
 def _pending_wal_report(pending, notes):
     """Describe the missing publication without paths, document keys or index names."""
+    from recovery.index_controls import INDEX_DIRECTORIES
+
     rows = []
     for wal in sorted(pending)[:6]:
         note = notes.get(wal, {})
@@ -373,7 +406,7 @@ def _pending_wal_report(pending, notes):
             dict(
                 voter=note.get("voter"),
                 group=note.get("group"),
-                file={".afpw": "posting", ".afvw": "vector"}.get(wal.suffix, "other"),
+                file=INDEX_DIRECTORIES.get(wal.parent.name, "other"),
                 generation=note.get("generation"),
                 size=note.get("size"),
                 active=active.get("generation"),
@@ -397,6 +430,8 @@ def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=
         envelopes = {}
     for path, digest in envelopes.items():
         assert file_sha256(path) == digest, path
+    logs = {target.root / f"data-{node}.log": node for node in nodes}
+    positions = tuple(log_positions(logs))
     drain_index_writers(nodes, tuple(owners.values()))
 
     # Audit the actual stopped files. A successful close alone does not
@@ -411,6 +446,7 @@ def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=
         "uncommitted vector WALs after drain",
         len(pending),
         _pending_wal_report(pending, notes),
+        _wal_close_events(logs, positions),
     )
 
 
