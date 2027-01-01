@@ -2799,6 +2799,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
         "CLOUDSDK_AUTH_ACCESS_TOKEN",
         "ANTFLY_KMS_TEST_TLS_CERT",
         "PYTEST_ADDOPTS",
+        "PYTHONOPTIMIZE",
         "ANTFLY_TOKEN",
     }
     for key in ambient:
@@ -3416,6 +3417,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     monkeypatch.setenv("ANTFLY_PRE_FIELD_ROLES_BIN", "ambient")
     monkeypatch.setenv("AWS_PROFILE", "ambient")
     monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
+    monkeypatch.setenv("PYTHONOPTIMIZE", "2")
     monkeypatch.setenv("ANTFLY_MANAGED_RAFT_TEST_BIN", "ambient")
     monkeypatch.setenv("ANTFLY_MANAGED_WIDE_JOIN", "ambient")
     monkeypatch.setenv("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "ambient")
@@ -3446,6 +3448,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "ANTFLY_PRE_FIELD_ROLES_BIN",
             "AWS_PROFILE",
             "PYTEST_ADDOPTS",
+            "PYTHONOPTIMIZE",
             "ANTFLY_RELEASED_LAKE_BIN",
         }.intersection(env)
         assert env.get("ANTFLY_S3_TEST_TLS_PROXY") == (

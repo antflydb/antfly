@@ -3376,6 +3376,9 @@ def local_environment(tools, required):
             )
         )
     }
+    # Pytest only rewrites assertions in some modules. Keep assertions in
+    # imported recovery and volume helpers active in every child interpreter.
+    env.pop("PYTHONOPTIMIZE", None)
     for name, setting in required:
         executable = shutil.which(os.environ.get(setting, name) if setting else name)
         if not executable:
