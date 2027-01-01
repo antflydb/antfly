@@ -87,6 +87,23 @@ A mounted volume alone cannot establish recovery. The [release check](../scripts
 also requires migration, controller takeover and standby checks to use
 the same filesystem profile, kernel and architecture.
 
+#### What a retained-reader check proves
+
+The [migration contract](../scripts/recovery/encryption_qualification.py)
+pairs client observations with separate engine tests. Check both kinds
+of evidence on the same binary.
+
+| Mode | Observation on a live cluster | Check inside the storage owner |
+| --- | --- | --- |
+| Raft | A statement on a surviving voter keeps its original rows during peer rewrap and rejoin. A fresh read and a read after release agree on the new rows. | [Snapshot installation](pkg/antfly/src/storage/kernel_owner_test.zig) publishes distinct primary and journal identities. The donor remains pinned until all its outstanding borrows drain. |
+| QuePaxa | The same statement checks apply during rewrap and rejoin. The replacement also resumes an interrupted learner transfer. | [Interrupted enrollment](pkg/antfly/src/storage/kernel_owner_test.zig) preserves the encrypted donor view while the new owner authenticates its checkpoint. |
+| Hot standby | A continuation survives replay and rewrap. The former primary, promoted writer and cold reopened writer all refuse the old continuation after the switch. | [Promotion](pkg/antfly/src/api/standby_reader_test.zig) keeps the old image and key available to outstanding borrows. Collection waits for the last borrow and the old runtime to close. |
+
+Revocation blocks delivery even when the owner has materialized a page.
+Expiry and cancellation can leave an in-use borrow pending cleanup.
+A zero reader count alone cannot authorize key retirement. The retained
+files and every independent copy still need to be reconciled.
+
 ### Verify statement proof paging
 
 The release gate runs the [page boundary fixture](e2e/antfly/test_encrypted_statement_pages.py)

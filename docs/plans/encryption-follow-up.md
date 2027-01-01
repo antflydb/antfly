@@ -26,6 +26,24 @@ The dated entries below record observations on specific builds. The
 
 ### Current follow-up checks
 
+The latest stripped Debug package includes CLI `a2a7bdd03438` and
+library `36a9519d03b5`.
+All 7,344 native input hashes matched the worktree at `0280b18f2d`
+(manifest `56033f3f3e87`). The three focused builds completed
+277, 45 and 43 steps. All 830 tests passed. The verifier found
+all 19 selected results, including the six handoff tests and the buffered
+response test (log `1542deb70b01`). Both v0.3.12 Lite upgrades passed
+on this CLI with two verified APFS remounts in 20.60 s (report
+`548ced10cca9`).
+
+The architecture, lifecycle and recovery suite passed 9,563 tests
+on this package in 786.30 s (log `a68e96535b45`). It used the
+300-check inventory and ran the managed SQL accounting tests, storage
+policy, voter handoff, release and authorization guards. Separate schema
+runs passed eight plan tests and eleven checkpoint tests (log
+`6a1e7bad4767`). The release gate still requires a native log with all
+mandatory checks and ten live drills on one candidate.
+
 The release verifier requires 300 named checks. Eight
 [checkpoint handoff checks](../../scripts/recovery/encryption_qualification.py)
 cover the distinction between a decoder and a durable marker, QuePaxa
@@ -73,7 +91,10 @@ The native run on CLI `83bf18629f8b` completed 1,705 build steps and
 recorded 9,863 passes, 13 skips and no failures or leaks. Components
 overlap. The log includes 293 of the 300 required names. Six storage
 handoff checks and the buffered delivery case need a fresh run on the
-updated sources. This log cannot qualify the newer build.
+updated sources. This log cannot qualify the newer build. The independent
+[reader checks](../../zig/ENCRYPTION.md#what-a-retained-reader-check-proves)
+passed for all three modes on this earlier package. Both 4,096-range
+proof cases used 64 pages and the largest wire page was 462,083 bytes.
 
 The encrypted QuePaxa document transfer on that CLI timed out during
 decrypted verification after the public read pass. The six unanswered
