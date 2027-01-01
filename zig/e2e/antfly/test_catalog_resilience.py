@@ -35,6 +35,7 @@ from catalog_mutations import mutate_owned_resource
 from catalog_readiness import wait_for_catalog_protocol
 from conftest import DEFAULT_ANTFLY_BIN, internal_service_headers
 from e2e_scheduler import e2e_resource
+from helpers import wait_until
 from test_scaling import MultiNodeScalingCluster, _insert_docs
 
 both_catalog_backends = pytest.mark.parametrize(
@@ -106,6 +107,33 @@ def require_success(response):
         dict(response.headers),
         response.text,
     )
+
+
+def public_data_nodes(cluster):
+    response = requests.get(cluster.data_api_urls[0] + "/cluster", timeout=10)
+    response.raise_for_status()
+    return response.json()["data"]["nodes"]
+
+
+def assert_report_capacity(cluster, expected):
+    # The gateway caches admin snapshots. Allow it to catch up after activation,
+    # but never poll past an early publication of the new report header.
+    def read_capacity():
+        matches = [
+            node for node in public_data_nodes(cluster) if node["data_id"] == 1000
+        ]
+        if not matches:
+            return None
+        (node,) = matches
+        return node["capacity_bytes"]
+
+    observed = wait_until(
+        read_capacity,
+        interval_s=0.1,
+        timeout_s=15,
+        ready_when=lambda value: value is not None and (value != 0 or expected == 0),
+    )
+    assert observed == expected
 
 
 def register_reporter(cluster, groups, snapshot=None):
@@ -377,6 +405,7 @@ def test_sparse_embedding_activity_keeps_the_report_cursor(
         "group_statuses": [],
         "runtime_statuses": [],
         "embedding_activity_sequence": 2,
+        "capacity_bytes": 1 << 20,
     }
 
     def post_sample(sequence, computed, **coverage):
@@ -421,6 +450,7 @@ def test_sparse_embedding_activity_keeps_the_report_cursor(
     post_sample(1, 99)
     post_sample(3, 99, coverage_generation=99)
     assert activity() == 7
+    assert_report_capacity(cluster, 0)
 
     # A durable update with the same base must still apply. The transient
     # samples did not spend its sequence or change the covering report.
@@ -431,7 +461,7 @@ def test_sparse_embedding_activity_keeps_the_report_cursor(
     )
     cursor = durable.json()
     assert cursor["sequence"] == 2
-
+    assert_report_capacity(cluster, patch["capacity_bytes"])
     if cluster.backend == "quepaxa":
         offline = tuple(i for i in range(3) if i != reporter)
         for i in offline:
@@ -445,6 +475,7 @@ def test_sparse_embedding_activity_keeps_the_report_cursor(
         cluster.metadata_procs[reporter].wait(timeout=10)
         cluster.restart_crashed_node(metadata=True, index=reporter)
         assert activity() == 0
+    assert_report_capacity(cluster, patch["capacity_bytes"])
 
 
 def test_telemetry_batches_do_not_issue_raft_read_barriers(catalog_cluster):
@@ -507,6 +538,7 @@ def test_report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_in
     stored["group_statuses"] = stored["group_statuses"][:-2]
     stored["runtime_statuses"] = stored["runtime_statuses"][:-2]
     stored["group_statuses"][0]["raft_term"] = 99
+    report = {**report, "capacity_bytes": 1 << 20}
     manifest, chunks = plan_baseline(report, stored, 2)
     voter, progress, _ = post_baseline(c, manifest)
     assert progress["next_chunk"] == 0
@@ -519,6 +551,7 @@ def test_report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_in
     visible = next(item for item in before["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 130
     assert visible["group_statuses"][0]["raft_term"] == 1
+    assert_report_capacity(c, 0)
     survivors = tuple(i for i in range(len(c.metadata_procs)) if i != voter)
     c.restart_cold_majority(metadata=True, voters=survivors)
     if c.backend == "raft":
@@ -527,6 +560,7 @@ def test_report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_in
     assert progress["next_chunk"] == 1
     _, repeated, _ = post_baseline(c, first)
     assert repeated == progress
+    assert_report_capacity(c, 0)
     for index in range(progress["next_chunk"], len(chunks)):
         _, progress, _ = post_baseline(
             c,
@@ -545,6 +579,7 @@ def test_report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_in
     visible = next(item for item in after["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 128
     assert visible["group_statuses"][0]["raft_term"] == 99
+    assert_report_capacity(c, report["capacity_bytes"])
     patch = {
         **report,
         "group_statuses": [{"group_id": 100000, "raft_term": 100}],
@@ -576,6 +611,7 @@ def test_report_baseline_fragments_large_group_and_batches_neighbors(
     stored["runtime_statuses"][0]["indexes"] = [
         {**copy.deepcopy(template), "name": f"dense_{i}"} for i in range(1200)
     ]
+    report = {**report, "capacity_bytes": 1 << 20}
     manifest, chunks = plan_baseline(report, stored, 2)
     assert "$fragment" in chunks[0]
     _, progress, _ = post_baseline(c, manifest)
@@ -595,11 +631,13 @@ def test_report_baseline_fragments_large_group_and_batches_neighbors(
                 item for item in before["stores"] if item["store_id"] == 1000
             )
             assert len(visible["runtime_statuses"][0]["indexes"]) == 1
+            assert_report_capacity(c, 0)
     assert "fragment" in actions and "batch" in actions
     after, _ = read_pages(c, voter, retry_admission=True, control=False)
     visible = next(item for item in after["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 260
     assert len(visible["runtime_statuses"][0]["indexes"]) == 1200
+    assert_report_capacity(c, report["capacity_bytes"])
     assert all(proc.poll() is None for proc in c.data_procs)
 
 
@@ -638,6 +676,9 @@ def test_schema_progress_batches_validate_apply_and_replay(catalog_cluster):
     snapshot, _ = read_pages(c, leader, control=True, retry_admission=True)
     observed = [r for r in snapshot["schema_progresses"] if r["node_id"] == 1000]
     assert sorted(observed, key=lambda r: r["table_id"]) == records
+    # A progress assertion cannot enroll its sender as a data node.
+    nodes = public_data_nodes(c)
+    assert nodes and all(node["node_id"] != 1000 for node in nodes)
 
 
 @both_catalog_backends

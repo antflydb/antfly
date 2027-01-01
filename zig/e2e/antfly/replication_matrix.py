@@ -143,6 +143,17 @@ _RECOVERY_CASES = (
 )
 RECOVERY_ROLES = {
     # A successful setup request alone cannot qualify a recovery workflow.
+    **{
+        "test_catalog_resilience.py::test_" + case + "[{engine}]": {
+            "data": ("GET /db/v1/cluster",),
+        }
+        for case in (
+            "report_baseline_fragments_large_group_and_batches_neighbors",
+            "report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_invisible",
+            "schema_progress_batches_validate_apply_and_replay",
+            "sparse_embedding_activity_keeps_the_report_cursor",
+        )
+    },
     "test_context_sources_auth.py::test_protected_voter_artifact_policies[{engine}-protected]": {
         "data": (
             _BATCH,
