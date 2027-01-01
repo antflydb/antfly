@@ -1174,15 +1174,17 @@ pub const Runtime = struct {
         defer if (options.stats) |stats| {
             if (cleanup_started) |started| stats.cleanup_ns = mtpProfileElapsedNs(true, self.context.io, started);
         };
-        const owner = Receiver.of(self.context.backend) orelse return error.UnsupportedCompactionQueryModel;
-        if (self.context.model.family != .gemma or !self.context.model.usesGemma4Channels()) return error.UnsupportedCompactionQueryModel;
+        const backend_kind = self.context.backend.kind();
+        if ((backend_kind != .cuda and backend_kind != .metal) or self.context.model.family != .gemma or
+            !self.context.model.usesGemma4Channels()) return error.UnsupportedCompactionQueryModel;
         if (self.context.routes.graph_runtime or
             self.context.routes.compiled_partition or self.context.routes.draft or self.context.routes.prompt_cache)
             return error.UnsupportedCompactionQueryRoute;
         const receiver = if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) else null;
         // The exact repeat modes select CUDA's repeat attention kernels. On
         // Metal the repeat pass runs the ordinary chunked prompt attention.
-        const repeat_kernels = options.repeat_mode != .reference and owner == .cuda;
+        const repeat_kernels = options.repeat_mode != .reference and backend_kind == .cuda;
+        if (repeat_kernels and receiver == null) return error.UnsupportedCompactionQueryRoute;
         // Graph and pinned-temporary state belongs to the live request. Never
         // reset it or accidentally capture pointers to short-lived shadow KV.
         // A forward reaches a capture probe only when it prefers a graph
