@@ -1062,27 +1062,28 @@ to host features with a warning. Parakeet plans are off when section
 profiling is on.
 
 On Metal a guided Parakeet encoder forward is one segment. Three things
-ended it before, each with a switch that restores the old calls:
+ended it before:
 
 - The relative-position scores returned a struct with an optional mass
   tensor, which a plan cannot defer. `relativeScoreProbabilitiesF32` returns
   the probabilities alone (`ANTFLY_RELATIVE_SCORE_PROBABILITIES=0`).
 - `relu` on the subsampling stage's four-dimensional images read them back
-  to the host. The stage applies it to a `[channels, height * width]` view
-  (`ANTFLY_PARAKEET_FLAT_RELU=0`).
+  to the host. The stage applies it to a `[channels, height * width]` view.
 - The two 1x1 convolutions ran in the general convolution kernel, one
   thread per output. Where the backend trait `pointwise_conv_as_linear` is
-  set they are a linear over `[height * width, channels]` rows
-  (`ANTFLY_PARAKEET_POINTWISE_LINEAR=0`).
+  set they are a linear over `[height * width, channels]` rows.
 
 A plan is recorded per window length, and served windows are cut at pauses,
 so most requests record one. `ensureDeviceResident` answers by where a
 tensor lives, which a plan never predicts: a recording forward asked the
 backend at each of some 345 calls and ended a segment every time. The
-encoder now calls `residentInput`, which always answers a tensor (the
+encoder calls `residentInput`, which always answers a tensor (the
 resident copy, or a second handle to the same one) and is recorded like any
 other operator. A recording forward is then a handful of segments, about
-the cost of a guided one (`ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0`).
+the cost of a guided one. The switches that restored the old calls for the
+last three went with the move to the shared conformer block
+(`architectures/conformer_ops.zig`, see "Audio encoders on one conformer
+block").
 
 Decoding runs as planned device iterations on a backend of its own (on
 Metal a second store and command queue over the decoder weights, the
@@ -1601,6 +1602,7 @@ tools by their former commands:
 | `diffusiongemma-ops <dir> <prompt> ...` | `diffusion_gemma generate --model <dir> <prompt> ...` |
 | `a4b-pack <dir> ...` (also `antfly inference a4b-pack`) | `gpt pack --model <dir> ...` |
 | `extract` / `transcribe` / `generate` for one model | `gliner extract`, `whisper transcribe`, `parakeet transcribe`, `gpt generate` |
+| `antfly-inference diarize --model <dir> ...` (shipped CLI only) | also `parakeet diarize --model <dir> ...` (Nemotron 3 and Sortformer, built with the `parakeet` family) |
 | `antfly inference quant-kernel-codegen ...` | Retired; `zig build tile-kernel-codegen -- ...` is the one kernel generator, and the WebGPU quant fixtures are `antfly-inference-dev wgsl-quant-fixtures <path>` |
 | `antfly inference bench-cuda ...` | `antfly-inference-dev bench-cuda ...` (architecture independent, in every dev build) |
 | `antfly inference metal-info` | `antfly-inference-dev metal-info` (architecture independent, in every dev build) |
@@ -21647,6 +21649,218 @@ What is not done:
   regions (`decoder` runtime, `replay`, `speculative`, `audio_execution`,
   `relative_boundary`) stay fallbacks.
 
+## Audio encoders on one conformer block, 2026-12-28
+
+The audio encoders are moving onto shared, mechanism-named blocks under
+plan execution (#2106):
+
+- one log-mel op family configured per model;
+- one conformer block (`architectures/conformer_ops.zig`);
+- the Whisper, Nemotron 3 and CLAP transformer encoders on the vision
+  block's shared pre-norm layer;
+- CLAP's shifted windows as one windowed-attention mechanism shared with
+  vision.
+
+Order: Parakeet and Sortformer, then the Nemotron 3 diarizer, Gemma 4 and
+EmbeddingGemma 2 audio (both the USM conformer), Whisper's encoder and
+CLAP.
+
+Where the encoders stood, read from the code:
+
+- **Parakeet and Sortformer.** ComputeBackend ops, planned through their
+  models' `plan.Session`.
+- **Nemotron 3.** Its rotary pre-norm transformer encoder, also ops and
+  planned.
+- **Gemma 4 and EmbeddingGemma 2 audio.** No plan anywhere. They run as
+  eager `AudioLayer` and `GroupedAudioBlock` calls, recorded backend tapes
+  (`audioExecution`, `audio_schedule.zig`), the CUDA projector graph, and
+  Metal grouped and pipelined frames.
+- **Whisper's encoder.** Eager inside a Metal frame; only its decoder is
+  planned.
+- **CLAP.** On the host, in hand-built graphs (`clap_graph.zig`) or on the
+  resident path.
+- **Front ends.** Five of them:
+  - NeMo's on the host;
+  - NeMo's on the device (`pipelines/log_mel_graph.zig`, planned);
+  - Whisper's;
+  - CLAP's;
+  - Gemma's host, sparse and device routes.
+
+### Parakeet and Sortformer on the shared block
+
+`conformer_ops.zig` holds the encoder that `architectures/parakeet.zig`
+carried:
+
+- the dense and depthwise-separable subsampling stack;
+- the macaron blocks;
+- Transformer-XL relative attention, with three backend routes: fused,
+  score tiles with an online softmax, and dense with a bias;
+- the GLU and the depthwise conv, with its batch norm folded into the taps;
+- `PositionCache`, `ConvolutionCache` and the section clock.
+
+A model passes its geometry as `Config` and its checkpoint's tensor names
+as a `Names` table. Parakeet's file keeps the `transformers` name table and
+thin wrappers (2,632 to 1,362 lines). The arithmetic and the order of
+backend calls did not change.
+
+Other changes in this step:
+
+- **Sortformer's step caches.** Sortformer's planned steps called the
+  encoder without caches, so every step:
+  - folded the batch norms again, through weight readbacks (`toFloat32`
+    inside the planned step);
+  - rebuilt the sinusoid table;
+  - never engaged Metal's layer frames, which need a ready convolution
+    cache.
+
+  The diarizer model now keeps an eager and a planned cache set. It warms
+  the planned one outside the plan before a step runs, as Parakeet does.
+- **Three route switches removed.** `ANTFLY_PARAKEET_DEFERRED_RESIDENCY`,
+  `ANTFLY_PARAKEET_FLAT_RELU` and `ANTFLY_PARAKEET_POINTWISE_LINEAR` each
+  only kept its default.
+- **A deadlock in long calls, fixed.** A Parakeet call with no decoder lane
+  and more windows than the 64-entry decode queue waited forever in
+  `submitDecode`. Any direct or CLI call over about 32 min in 30 s windows
+  hit it, base included. A full queue now decodes its oldest batch in the
+  caller.
+- **Stacked sequences without the position cache.** When the position
+  cache cannot hold a batch, each layer projects the table over the longest
+  sequence once and the shorter ones read its center rows, as they would
+  from the cache, instead of failing with `UnsupportedOperation`.
+
+Metal, stinkbug (M4 Max, 36 GB):
+
+- Build: pruned dev CLI (`-Ddev-architectures=parakeet`), ReleaseFast,
+  `-Dstrip=true`.
+- Base: 35ac76e8d1 with the `parakeet diarize` subcommand.
+- Clips: LibriSpeech test-clean joins, transcribed in fixed 30 s windows
+  (`--max-chunk-seconds 30`).
+- Timing: medians of warm repeats over three processes of three, base and
+  new interleaved. Every row is the planned path.
+
+| Parakeet | Encoder, base / new (ms) | Transcription, base / new (ms) | Peak footprint, base / new (MiB) | Text and tokens equal | WER |
+|---|---|---|---|---|---|
+| 5 s | 18.44 / 18.51 | 24.47 / 24.53 | 2,777 / 2,778 | yes | 0 |
+| 30 s | 69.22 / 69.32 | 99.17 / 99.50 | 3,137 / 3,137 | yes | 2.33 |
+| 180 s | 1,179.6 / 1,180.9 | 396.0 / 396.6 | 3,318 / 3,315 | yes | 3.16 |
+| 600 s | 2,797.7 / 2,795.9 | 1,424.0 / 1,422.9 | 3,553 / 3,553 | yes | 14.02 |
+| 1,800 s | 5,461 / 5,459 | 4,318.7 / 4,318.5 | 3,817–3,867 / 3,817–3,911 | yes | 10.48 |
+| 3,600 s | deadlock / 9,717 | – / 9,673 | – / 4,406 | – | 8.36 |
+
+How to read the table:
+
+- The encoder column sums the per-window encoder times, which overlap the
+  decode.
+- The 1,800 s footprints are the ranges of the three processes.
+- The word error past 30 s comes from the fixed cuts, not from the model.
+  - The served path cuts windows at pauses, and measured 1.7% at 595 s and
+    1.8% at 1,798 s ("Parakeet and the Nemotron 3 diarizer at depth on
+    Metal").
+  - PyTorch's reference cut into fixed 30 s chunks measured 14.0% at
+    595 s, the same as this row; in one pass it measured 1.1%.
+  - Only the model CLI's direct call cuts at fixed lengths.
+
+Nemotron 3 diarization on the same host:
+
+- Times are warm `diarize` medians in ms.
+- Segments are identical between base and new on every clip.
+- Peak footprint is 602 to 610 MiB in both arms.
+
+| Recording | Base | New |
+|---|---|---|
+| 2 speakers, 180 s | 162.8 | 163.3 |
+| 4 speakers, 180 s | 164.7 | 164.6 |
+| 600 s | 567.5 | 567.4 |
+| 3,600 s | 3,412 | 3,416 |
+
+Tests: the Debug plan test binary (`install-test-plan`) ran on stinkbug
+with `ANTFLY_PARAKEET_MODEL_DIR` and `ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR`
+set. 136 passed, 12 skipped, 0 failed. It covers:
+
+- the `conformer_ops` tests;
+- Parakeet's plan against native eager (hidden max |diff| 4.5e-6);
+- the plan encoder against eager transcription;
+- the batched encoder;
+- concurrent callers;
+- the device TDT decoder;
+- the new long-call test;
+- the diarization plan, raw-audio, accelerated-backend and streamed tests.
+
+The Sortformer step test needs `ANTFLY_SORTFORMER_MODEL_DIR`, and only the
+GB10 has that checkpoint.
+
+CUDA, glowworm (GB10):
+
+- Build: the pruned ReleaseFast dev CLI (`-Ddev-architectures=whisper,parakeet`,
+  `-Dcuda=true`).
+- Bases: the shared 35ac76e8d1 baseline for Parakeet; 35ac76e8d1 with
+  `parakeet diarize` for the diarizers.
+- Timing: warm medians of two rounds, each run after a quiet-GPU wait.
+
+Parakeet, transcription ms, base / new. Transcripts and tokens are
+identical on every clip, and maximum RSS is 2,949 MiB in both arms.
+
+| Clip | Base | New |
+|---|---|---|
+| 5 s | 43.5 | 42.6 |
+| 30 s | 116.2 | 116.3 |
+| 180 s | 447.5 | 447.6 |
+| 600 s | 1,658 (second round) | 1,640 (second round) |
+| 3,600 s | deadlock | 10,628 |
+
+At 600 s the pooled medians were 1,815 base and 1,637 new. That 10% gap
+is noise. The base process of the first round ran every repeat slower
+(1,970 to 2,075 ms), even though the GPU was quiet when it started. The
+second round's base process took 1,639 to 1,718 ms, level with the new
+arm's 1,613 to 1,691 ms.
+
+Diarization, ms, base / new. Segments are identical on every clip.
+
+| Recording | Nemotron 3 | Sortformer |
+|---|---|---|
+| 2 speakers, 180 s | 129.8 / 129.1 | 820 / 797 |
+| 4 speakers, 180 s | 129.6 / 131.5 | 832 / 797 |
+| 600 s | 438 / 426 | 2,928 / 2,802 |
+| 3,600 s | 2,619 / 2,584 | 17,952 / 17,246 |
+
+Sortformer, where the step caches apply, is 3 to 4% faster on every clip.
+Peak RSS is 688 MiB for Nemotron 3 and 761 MiB for Sortformer, the same in
+both arms.
+
+The first CUDA plan-test run exposed a divergence in the Sortformer step
+test. The outputs were equal, but the plan diverged twice. A 96-row step
+after a 48-row one grew the planned position cache, so the plan recorded
+for 48 rows no longer matched. Served streams grow the same way as the
+speaker cache fills. The planned step now warms its caches for the longest
+step of any profile (`Config.maxStepRows`).
+
+Builds that link no system BLAS, such as the GB10's, computed Whisper's
+log-mel with a per-frame Bluestein FFT on one thread. That took 5.6 ms of a
+38 ms whisper-tiny request at 9.6 s, and 14 ms of 86 ms at 29 s; on Metal,
+with Accelerate, it takes 1 to 2 ms. It now takes the same dense DFT and
+filterbank products on `inference_linalg`'s GEMM, in fixed 256-row blocks
+(that GEMM rounds differently by row count, so without blocks skipping
+silent frames changed values; the CUDA plan tests caught it). Measured,
+before the blocks, on the GB10 with
+pruned ReleaseFast whisper dev CLIs (whisper-tiny, host mel, two
+interleaved rounds, medians), mel went from 4.85 to 3.39 ms on a 9.6 s
+clip and from 13.13 to 7.6 ms on a 29.4 s clip. That is still 3 to 4 times
+the M4 Max's 1.1 to 2.0 ms; the planned device front end is the remaining
+step.
+
+Not done:
+
+- Whisper's log-mel on the device (the planned front end), which is what
+  closes the remaining host gap on the GB10.
+- `--max-chunk-seconds 60` on the 60 min clip failed with
+  `UnsupportedOperation` in both timed arms, which predate the
+  stacked-positions change; not timed again since.
+- The model CLI's direct call still cuts at fixed lengths. Cutting at
+  pauses as the served path does would bring its word error in line.
+- The remaining encoders, in the order above.
+- Length-bucketed plan bounds, with masked keys and zeroed padding, as their
+  own measured step against NeMo.
+
 ## Parakeet dictionary biasing on the planned TDT decoder: design, 2026-12-30
 
 `architectures/parakeet.zig:tdtGreedy` is the last non-plan Parakeet
@@ -26089,8 +26303,8 @@ served 128 rows and more); its 1.7 ms is run-to-run spread. Device
 memory is now 2.6% under llama.cpp.
 
 E2B and E4B don't take the A4B switch (`q4_0I8TilesMinRows` was 2 for
-them already); their bit-for-bit comparison with the previous build is
-still running (below).
+them already); their logits equal the previous build's bit for bit
+(below).
 
 ### A4B images: sliding-layer image attention is settled
 
@@ -26148,11 +26362,129 @@ The same 16 short prompts, 256 positions:
 |---|---|---|---|---|
 | E2B | int8 tiles (default) | 0.04459 | 0.0190 | 245/256 |
 | E2B | llama.cpp | 0.04368 | 0.0185 | 245/256 |
+| E4B | int8 tiles (default) | 0.04413 | 0.0176 | 243/256 |
+| E4B | llama.cpp | 0.04421 | 0.0178 | 238/256 |
 
-E2B's tiles are as close to the oracle as llama.cpp, with the same top-1
-count. Still running: E4B, the vendor-GEMM arm
-(`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) for both, and the previous
-build's tiles arm for the bit-for-bit check.
+| Paired difference | TVD, 95% interval | KL, 95% interval | prompts worse |
+|---|---|---|---|
+| E2B tiles − llama.cpp | +0.00091 [−0.00070, +0.00240] | +0.0005 [−0.0012, +0.0020] | 11/16 |
+| E4B tiles − llama.cpp | −0.00008 [−0.00122, +0.00106] | −0.0002 [−0.0010, +0.0005] | 7/16 |
+
+Both models' tiles are as close to the oracle as llama.cpp; E4B has five
+more top-1 agreements. The previous build's tiles arm and this head's give
+identical files at all 257 logit dumps a model (`cmp`, E2B and E4B), so
+removing the A4B tensor-core route left E2B and E4B untouched. The planned
+"vendor GEMM" arm (`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) was also
+bit-identical to the default: that variable is no longer read (the field
+`q4_0_i8_tiles` has no runtime switch; its stale comment is fixed), so
+there is no vendor-GEMM arm to compare on these models.
+
+### A4B on Metal: one routed-expert schedule for both residencies
+
+Branch `plan-2106-gemma-cuda`. stinkbug (M4 Max), ReleaseFast pruned
+`gpt` dev CLI. Before is the branch's base (`ed88258e9b`).
+
+**What differed.** The resident lane (every expert resident, the
+whole-GGUF mapped buffer) and the streamed lane (2 GB budget, 8 host
+expert slots) gave different prefill logits (the 13th prompt's max
+difference 0.026) and different greedy tokens on 4 of 18 prompts at 256
+tokens. At the divergences the BF16 oracle preferred the resident token
+3 times in 4, so resident arithmetic is the reference. Verified cause: the
+whole routed-expert schedule was keyed on residency, not on what the
+model runs.
+
+- `antfly_metal_resident_experts_for`, `ANTFLY_METAL_A4B_SCHEDULE` and
+  `ANTFLY_METAL_PARALLEL_ROW_NORMS` (metal_kernels.m) and
+  `residentExpertsFeatureEnabled` / `resident_experts.featureFor`
+  (metal_compute.zig, gpt.zig) turned on these only for the resident
+  lane: the pair GEMV at nr4/nsg2, pair-activation fusion, the Q4_0 mmv
+  NR4_NSG4 default, route select (threadgroup and register), the
+  specialized id kernels, the fused expert gate/up + down + reduce, the
+  parallel (SIMD4) norms and triple/post fusions, the head norm-RoPE
+  fusion, `argmax_tg`, the vocabulary head's nr4/nsg1, the routed tail16
+  tiles, and the aligned Q4_0 prefill tiles (keyed on the mapped model
+  buffer).
+- `resolveA4bMappedMoeRoute` and `a4bConfigAllowsPreparedResidentMoe`
+  declined device routes unless `residency_mode == .resident` and every
+  expert had a slot, and `antfly_metal_use_grouped_q4_routed_prefill`
+  sent streamed prompts to the generic `route_group` expert GEMMs.
+- The token's single serial encoder (barrier suppression and the layer
+  compute scope) was also resident-only.
+
+On Metal the streamed lane's packed expert banks are already no-copy
+mappings of the whole `[128 × rows × cols]` tensor, not slot copies. So the
+resident kernels read them as they are, with real expert ids and no slot
+remap (the opt-in slot arena is unused in production).
+
+**Fix.** The schedule is keyed on the mechanism: the model runs a shared
+FFN beside routed experts. The runtime flag is
+`antfly_metal_decode_runtime_set_routed_experts_shared_ffn`, set for any
+resolved A4B configuration. `MetalCompute.routedExpertsSharedFfn` is the
+Zig side, and gpt.zig uses `hasQualifiedA4bDecoder`. Residency now picks
+only memory: the model-wide mapped buffer, frame scratch retention and
+residency requests. The dead layer-0 mapped route and its counters are
+gone. Deleted switches: `ANTFLY_A4B_SCHEDULE_OFF`,
+`ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH`,
+`ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH`,
+`ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME` and
+`ANTFLY_INFERENCE_METAL_STREAMED_PREFILL_ROUTES`.
+
+**After.** Both lanes, the new build (`97c5c3264f`), against the base, with the
+same prompts:
+
+| Check | Before | After |
+|---|---|---|
+| Prefill logits, 13th prompt, resident = streamed | differ (max 0.026) | bit-identical |
+| Prefill logits, 3,486-token prompt (896-row chunks) | differ | bit-identical |
+| Prefill logits, invoice image (291 tokens) | differ | bit-identical |
+| Resident prefill logits against the base | | bit-identical (all three) |
+| Greedy ids at 256 tokens, resident = streamed | 14/18 | 14/18 |
+| Resident ids against the base | | 18/18 |
+| E2B / E4B ids, 6 prompts at 64 tokens, against the base | | 6/6 and 6/6 |
+| Streamed prefill, short prompts, median ms | ~320 | ~295 |
+| Decode tok/s, median, resident / streamed | 104.9 / 101.0 | 104.2 / 101.9 |
+
+E2B and E4B decode speed read 10.1 to 11.6 tok/s and 8.4 to 9.1 tok/s
+in every arm, base included. That is far below their known Metal speed,
+so the host was loaded (another tenant's timing holds and builds ran
+alongside) or this CLI route is slow for them. The 3 to 7% spread between
+arms is inside that noise and is not a measured regression. Prefill is now
+one schedule. The streamed prompt still takes about 110 ms longer than the
+resident one with identical kernel counts, which is page-in of the mapped
+expert banks without the resident lane's residency set.
+
+Still not done:
+
+- Greedy decode still parts on the same four prompts, at tokens 141,
+  160, 199 and 33. The decode kernel counters of the two lanes now match
+  (fused gate/up, down and reduce dispatches, route select, pair GEMV
+  variants), and so does the one-encoder token scope (`97c5c3264f`).
+  Prefill logits are bit-identical. What is left is decode-only and was
+  not found. The candidates are the frame scratch retention (resident
+  keeps 512 MB of released scratch; a kernel that reads reused scratch
+  would show up as exactly this) and the streamed route-miss and
+  checkpoint repair around device route select. Finding it needs a
+  per-step decode logits dump, which the CLI does not have.
+- The filtered Metal test of the rewritten route test ("A4B device
+  routes serve both residencies") was queued on stinkbug and had not run
+  at hand-back.
+
+**The streamed server's 5 GB peak.** It did not reproduce. A4B was loaded
+streamed through a preload entry (`residency_mode: "streamed"`,
+`memory_budget_mb: 2048`; `ANTFLY_A4B_RESIDENCY` is CLI-only, and a small
+`--process-memory-budget-mb` refuses requests instead of streaming). The
+`metal_memory` driver phases on the base build gave `phys_footprint`
+after each phase / peak, MB:
+
+| Lane | short | 3,486-token prompt | image | peak |
+|---|---|---|---|---|
+| streamed (preload) | 649 | 781 | 790 | 1,362 |
+| resident | 747 | 1,163 | 1,473 | 1,572 |
+| llama.cpp (2026-12-23) | | 3,065 | | 3,667 |
+
+The served texts of the two lanes matched on all four phases. The 5 GB
+figure came from an earlier build. Nothing in the streamed peak is left to
+cut against the reference.
 
 ### Not done
 
@@ -26637,3 +26969,74 @@ as they are.
 - The A4B short-prompt re-check with the grid rule.
 - The KV growth transient, the E4B head without the proxy, and the
   short-prompt host heap.
+
+## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
+
+Training moves onto plans (`PlanCompute` over `ComputeBackend`) like
+inference. The first step makes the optimizer representable in a plan, so a
+training step can be recorded, deferred and later relaunched as frames.
+
+### What was unsupported and why
+
+Four optimizer entries took slices of structs holding tensors
+(`[]const TrainingAdamWBatchInput`, `[]const TrainingAccumulateIntoInput`,
+`[]const NormInput`) or wrote a mutable `[]CT` of outputs. The plan wrapper
+classifies such a parameter as hidden, so `trainingAdamWManyF32`,
+`trainingAccumulateIntoManyF32`, `trainingAdamWIntoManyF32` and
+`trainingSumSquaresManyF32` were absent from every plan vtable
+(`compute.unsupported_entries`). `trainingAccumulateF32` was representable,
+but with no trait it fell to an ordinary eager call.
+
+### Change
+
+- Each entry takes a `*const` request whose tensors are `[]const CT` (or
+  `[]const ?CT`) and whose other fields are plain values or plain slices:
+  `TrainingAdamWManyRequest`, `TrainingAccumulateIntoManyRequest`,
+  `TrainingAdamWIntoManyRequest` and `TrainingSumSquaresManyRequest` in
+  `ops.zig`. `TrainingAdamWColumns` and the `trainingAdamWManyInputsF32` /
+  `trainingSumSquaresInputsF32` wrappers build them from the old rows.
+- The out-of-place forms write caller-allocated outputs. A new entry,
+  `trainingFreshF32`, allocates a fresh mutable F32 tensor (Metal's
+  `residentFreshF32`, a CUDA device buffer, a native owned buffer). The
+  seeded device transaction allocates its replacements with it and owns them
+  from the moment they exist, so a failed step frees them as before.
+- `plan/traits.zig` marks accumulation, in-place AdamW and both out-of-place
+  forms `.write`: a plan defers them as ordered effects. The sum of squares
+  returns a host scalar and runs eagerly.
+- `graph/tracing_compute.zig` lowers each write by rebinding the written
+  handle to the node computing its new value (the AdamW recipe of
+  `antfly_tile.native_math.AdamW`, the accumulation, and the non-finite flag),
+  so later reads in program order see the update.
+- Native implements every entry except `trainingOverwriteF32`/
+  `trainingZeroF32` as the host reference with the shared AdamW description,
+  so it still reports no device training and the trainers keep their host
+  optimizer there.
+- CUDA, Metal and every caller (seeded device transaction, real-autodiff
+  trainer, Gemmarilla, tests) moved to the requests. No kernel changed.
+
+### Verification
+
+| Check | Backend | Path | Result |
+|---|---|---|---|
+| Entries absent from `unsupported_entries`, writes are `.write` | all | plan | pass (comptime) |
+| Accumulate ×2, AdamW over two parameters, sum of squares; planned vs direct | native | plan vs direct | bit-identical |
+| Same plus `trainingAccumulateIntoManyF32` and `trainingAdamWIntoManyF32` | native | plan vs direct | bit-identical |
+| Same step (CUDA has no out-of-place forms) | CUDA (glowworm GB10) | plan vs direct | bit-identical; writes recorded as segment nodes |
+| Same step | Metal | plan vs direct | not run: the Mac hosts are out of disk |
+| Traced step interpreted on native vs native direct | native | graph lowering | within 1e-6 relative |
+| Filtered CUDA Debug suite: training, optimizer, seeded, AdamW, Gemmarilla, gliner2 | CUDA | both | 418 passed, 88 skipped (Metal and pruned families), 0 failed |
+| `test-gliner2-backend-grad-parity` (device primitives, compiled-device LoRA trainer, AdamW resume) | CUDA | direct | 7 passed, 3 skipped (Metal) |
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true` | Linux | | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | Linux | | 68 builds, 0 failed |
+
+Step time: S0 changes no kernel and no launch count. The only added work is
+building the request columns on the host (a few small allocations per AdamW
+batch), so no trainer should be slower; it was not timed.
+
+### Not done
+
+- Metal: the planned-vs-direct test and `zig build check` on macOS wait for
+  disk on stinkbug.
+- S1 (persistent trainable state pinned across keyed forwards, sticky device
+  loss, finite and clip-norm status) and S2 (the differentiated graph over
+  `PlanCompute`) are next.

@@ -100,6 +100,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
         },
         .parakeet => &.{
             .{ .name = "transcribe", .summary = "<audio> [flags]: Parakeet transcription", .run = parakeetTranscribe },
+            .{ .name = "diarize", .summary = "<audio>... [--backend native|metal|cuda] [--profile NAME] [--format rttm|json|probs] [--output PATH]: Nemotron 3 or Sortformer speaker diarization", .run = parakeetDiarize },
         },
         else => &.{},
     };
@@ -119,6 +120,16 @@ fn parakeetTranscribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Arg
     try argv.append(allocator, args.model);
     try argv.appendSlice(allocator, args.rest);
     try @import("../native_parakeet.zig").transcribeMain(allocator, io, argv.items);
+}
+
+/// The diarizers share the FastConformer and its front end, so they build
+/// with this family.
+fn parakeetDiarize(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ "--model", args.model });
+    try argv.appendSlice(allocator, args.rest);
+    try @import("../native_nemotron3_diarization.zig").diarizeMain(allocator, io, argv.items);
 }
 
 fn usageError(message: []const u8) error{InvalidArguments} {

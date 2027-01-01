@@ -11886,6 +11886,76 @@ test "embeddinggemma2 Metal conformer cohort preserves clip boundaries without a
     try @import("../ops/media_residency_test.zig").onMetal(populateAudioCohortWeights, checkAudioCohort);
 }
 
+/// The USM audio encoder as one ops forward: the subsampler, the conformer
+/// layers through `AudioLayer` and the output projection, with no tape,
+/// frame or storage scope, so a plan can record it.
+fn encodeAudioOpsForward(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, features_list: []const *AudioFeatures) !CT {
+    var subsampled = try audioSubsampleCohort(cb, a, store, cfg, features_list);
+    defer subsampled.deinit(a);
+    var hidden = subsampled.hidden;
+    errdefer cb.free(hidden);
+    var layer_inputs = try AudioLayerInputs.initCached(cb, a, store, cfg, subsampled.valid_mask, subsampled.segments);
+    defer layer_inputs.deinit(cb);
+    const encoded = try runAudioLayers(cb, a, store, cfg, hidden, &layer_inputs, 0, cfg.block_count);
+    cb.free(hidden);
+    hidden = encoded;
+    const output = try audioSourceLinear(cb, a, store, cfg, hidden, "a.pre_encode.out", subsampled.segments, subsampled.seq_len, cfg.audio_hidden, cfg.output_hidden, .row_major, false, true);
+    cb.free(hidden);
+    hidden = undefined;
+    defer cb.free(output);
+    const normed = try audioSourceRms(cb, cfg, output, layer_inputs.ones, subsampled.seq_len, cfg.output_hidden, .contiguous, subsampled.seq_len);
+    defer cb.free(normed);
+    const projection_w = try projectorLinearWeightCt(cb, a, store, "mm.a.input_projection.weight", cfg.output_hidden, cfg.text_hidden);
+    return linearNoBiasRows(cb, normed, projection_w, subsampled.seq_len, cfg.output_hidden, cfg.text_hidden, &.{});
+}
+
+fn checkAudioOpsForwardPlanned(cb: ComputeBackend, reference: ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const cfg = AudioConfig{ .text_hidden = 8, .audio_hidden = 16, .output_hidden = 24, .intermediate_size = 32, .block_count = 4, .head_count = 2, .mel_bins = 8, .conv_channels0 = 4, .conv_channels1 = 2, .layer_norm_eps = 1e-6, .exclude_farthest_key = true };
+    var data: [211 * 8]f32 = undefined;
+    for (&data, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.173);
+    var mask: [211]bool = @splat(true);
+    mask[0] = false;
+    var features = AudioFeatures{ .allocator = a, .data = &data, .resident = null, .mask = &mask, .frames = 211, .mel_bins = 8 };
+
+    var ref_weights = ProjectorWeights.initHuggingFace(&reference, a);
+    defer ref_weights.deinit();
+    const eager = try encodeAudioOpsForward(&reference, a, &ref_weights, cfg, &.{&features});
+    defer reference.free(eager);
+    const expected = try reference.toFloat32(eager, a);
+    defer a.free(expected);
+
+    const plan = try plan_mod.PlanCompute.create(a, cb, .{});
+    defer plan.destroy();
+    const planned_cb = plan.backend();
+    for (0..3) |_| {
+        var weights = ProjectorWeights.initHuggingFace(&planned_cb, a);
+        defer weights.deinit();
+        plan.begin(plan_mod.key("usm-audio", &.{features.frames}));
+        const out = try encodeAudioOpsForward(&planned_cb, a, &weights, cfg, &.{&features});
+        const actual = try planned_cb.toFloat32(out, a);
+        defer a.free(actual);
+        planned_cb.free(out);
+        try plan.end();
+        try std.testing.expectEqual(expected.len, actual.len);
+        var worst: f32 = 0;
+        for (expected, actual) |x, y| worst = @max(worst, @abs(x - y));
+        std.debug.print("usm audio planned forward: max |diff| {d}, {d} segments, {d} guided of {d} forwards, {d} divergences\n", .{ worst, plan.stats.segments, plan.stats.guided_forwards, plan.stats.forwards, plan.stats.divergences });
+        try std.testing.expect(worst < 3e-4);
+    }
+    const breaks = try plan.segmentBreaks(a);
+    defer a.free(breaks);
+    for (breaks) |entry| std.debug.print("usm audio segment break ({s}): {s} x{d}\n", .{ @tagName(cb.kind()), @tagName(entry.op), entry.calls });
+}
+
+test "embeddinggemma2 Metal conformer ops forward runs under a plan" {
+    try @import("../ops/media_residency_test.zig").onMetal(populateAudioCohortWeights, checkAudioOpsForwardPlanned);
+}
+
+test "embeddinggemma2 native conformer ops forward runs under a plan" {
+    try @import("../ops/media_residency_test.zig").onNative(populateAudioCohortWeights, checkAudioOpsForwardPlanned);
+}
+
 test "embeddinggemma2 CUDA audio preparation accepts model-valid clips beyond thirty seconds" {
     try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
