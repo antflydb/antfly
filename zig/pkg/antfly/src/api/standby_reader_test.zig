@@ -115,6 +115,13 @@ fn receiverOptions(key_path: []const u8) ha.OpenOptions {
     };
 }
 
+fn existingReceiverOptions(key_path: []const u8) ha.OpenOptions {
+    var receiver = receiverOptions(key_path);
+    receiver.receive_log_options.wal_options.directory_keyring.?.create_if_missing = false;
+    receiver.progress_wal_options.directory_keyring.?.create_if_missing = false;
+    return receiver;
+}
+
 fn replay(stream: *Primary, receiver: *ha.Standby, destination: *db.DB, lsn: u64) !void {
     var entry = (try stream.log.entryAt(a, lsn)) orelse return error.MissingReplicationEntry;
     defer entry.deinit(a);
@@ -139,6 +146,63 @@ const Promotion = struct {
     table_store: [16]u8,
 };
 
+const Previous = struct {
+    table_store: [16]u8,
+    table_digest: [32]u8,
+    receive_store: [16]u8,
+    progress_store: [16]u8,
+};
+
+fn recoverTable(directory: [:0]const u8, keys: *Keyring, key: []const u8, store: [16]u8) !void {
+    var config = options(keys, null);
+    config.primary_backend.lsm.backend.create_if_missing = false;
+    var reopened = try db.DB.open(a, directory, config);
+    defer reopened.close();
+    try expectKey(&reopened, key, 0);
+    try t.expectEqual(store, reopened.core.primary_store_owner.lsmBackend().?.statementReadStats().?.store_id);
+    try t.expectEqual(2, try reopened.replicationAppliedSequence());
+    var value = (try reopened.lookup(a, "doc:a", .{})) orelse return error.NotFound;
+    defer value.deinit(a);
+    const restored = try std.json.parseFromSlice(std.json.Value, a, value.json, .{});
+    defer restored.deinit();
+    try t.expectEqualStrings("after", restored.value.object.get("body").?.string);
+}
+
+fn recoverRetained(arena: std.mem.Allocator, directory: []const u8, previous: Previous, old: *Keyring, next: *Keyring) !void {
+    // Audit the closed copy before any recovery open can change its files.
+    // Each independently wrapped member must still block a B-only recovery.
+    const members = [_]struct { name: []const u8, owner: []const u8, store: [16]u8, digest: ?[32]u8 = null }{
+        .{ .name = "table-db", .owner = "docs", .store = previous.table_store, .digest = previous.table_digest },
+        .{ .name = "receive", .owner = "receive", .store = previous.receive_store },
+        .{ .name = "progress", .owner = "progress", .store = previous.progress_store },
+    };
+    for (members) |member| {
+        const envelope = try std.fs.path.join(arena, &.{ directory, member.name, local.common_directory_key.basename });
+        const verify = local.common_backup_files.verifyDirectoryKey;
+        try t.expectError(error.Unavailable, verify(a, io, envelope, member.owner, next.path));
+        const bytes = try verify(a, io, envelope, member.owner, old.path);
+        defer a.free(bytes);
+        const report = try std.json.parseFromSlice(struct {
+            store_id: []const u8,
+            sha256: []const u8,
+            key_dependency: local.common_secret_record.KeyDependency.Descriptor,
+        }, a, bytes, .{ .ignore_unknown_fields = true });
+        defer report.deinit();
+        try t.expectEqualStrings(&std.fmt.bytesToHex(member.store, .lower), report.value.store_id);
+        if (member.digest) |digest| try t.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), report.value.sha256);
+        const dependency = report.value.key_dependency;
+        try t.expectEqual(.directory, dependency.role);
+        try t.expectEqualStrings(member.owner, dependency.member);
+        try t.expectEqualStrings("a", dependency.key_reference);
+        try t.expectEqual(.cold_reopen_and_read, dependency.recovery);
+    }
+    var receiver = try ha.Standby.open(a, (try path(arena, directory, "receive")).ptr, (try path(arena, directory, "progress")).ptr, identity, existingReceiverOptions(old.path));
+    defer receiver.close();
+    try t.expectEqualDeep(identity, receiver.identitySnapshot());
+    try t.expectEqualDeep(ha.Progress{ .received_lsn = 2, .applied_lsn = 2, .safe_read_lsn = 2 }, receiver.currentProgress());
+    try recoverTable(try path(arena, directory, "table-db"), old, "a", previous.table_store);
+}
+
 fn reopenPromotion(arena: std.mem.Allocator, directory: []const u8, key_path: []const u8, expected: Promotion) !void {
     // Require existing encrypted WALs. An empty log created during the
     // verification pass must not count as recovered promotion authority.
@@ -157,9 +221,7 @@ fn reopenPromotion(arena: std.mem.Allocator, directory: []const u8, key_path: []
 
     const log = try path(arena, directory, "receive");
     const progress = try path(arena, directory, "progress");
-    var receiver = receiverOptions(key_path);
-    receiver.receive_log_options.wal_options.directory_keyring.?.create_if_missing = false;
-    receiver.progress_wal_options.directory_keyring.?.create_if_missing = false;
+    const receiver = existingReceiverOptions(key_path);
     const persisted = (try ha.readPersistedIdentity(a, progress.ptr, receiver)) orelse return error.MissingProgress;
     try t.expectEqualDeep(receipt.identity, persisted);
     var standby = try ha.Standby.open(a, log.ptr, progress.ptr, identity, receiver);
@@ -234,7 +296,7 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
     }
     const b_pin = try pin.retain(a, io, root, "gen-b");
     defer b_pin.close(io);
-    const active: Promotion = mounted: {
+    const closed: struct { active: Promotion, previous: Previous } = mounted: {
         const a_pin = try pin.retain(a, io, root, "gen-a");
         defer a_pin.close(io);
         var publisher = try Primary.open(a, (try path(arena, root, "log")).ptr, (try path(arena, root, "slots")).ptr, identity, .{
@@ -395,21 +457,33 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         // A live owner still holds the activation receipt after readers
         // drain. The collector must wait for closure of the runtime as well.
         try collect(root, 0);
-        break :mounted promotion;
+        var inventory = try prior.core.primary_store_owner.lsmBackend().?.directoryKeyInventory(a);
+        defer inventory.deinit(a);
+        break :mounted .{ .active = promotion, .previous = .{
+            .table_store = inventory.store_id,
+            .table_digest = inventory.digest,
+            .receive_store = receiver.receive_log.directory_store_id orelse return error.LsmDirectoryKeyRequired,
+            .progress_store = (try receiver.progress_wal.directoryStoreId()) orelse return error.LsmDirectoryKeyRequired,
+        } };
     };
+    // Copy only after all publishers have closed. Local collection owns
+    // neither this archive nor the decision to retire its wrapping key.
+    var archive = t.tmpDir(.{});
+    defer archive.cleanup();
+    const copy = try path(arena, try archive.dir.realPathFileAlloc(io, ".", arena), "gen-a");
+    var original = try local.api_local_backups.copyNativeDirectoryWithIntegrityUsingIo(a, io, first, copy, .none);
+    defer original.deinit(a);
     try collect(root, 1);
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, first, .{}));
     try t.expectError(error.FileNotFound, tmp.dir.access(io, "generations/gen-a", .{}));
+    var checked = try local.api_local_backups.directoryArtifactIntegrityAlloc(a, io, copy);
+    defer checked.deinit(a);
+    try t.expectEqualDeep(original, checked);
+    try recoverRetained(arena, copy, closed.previous, &old, &next);
+    try archive.dir.deleteTree(io, "gen-a");
+    try t.expectError(error.FileNotFound, archive.dir.access(io, "gen-a", .{}));
     try tmp.dir.deleteFile(io, "a.json");
-    try reopenPromotion(arena, second, next.path, active);
-    var reopened = try db.DB.open(a, next_db, options(&next, null));
-    defer reopened.close();
-    try expectKey(&reopened, "b", 0);
-    try t.expectEqual(active.table_store, reopened.core.primary_store_owner.lsmBackend().?.statementReadStats().?.store_id);
-    try t.expectEqual(2, try reopened.replicationAppliedSequence());
-    var value = (try reopened.lookup(a, "doc:a", .{})) orelse return error.NotFound;
-    defer value.deinit(a);
-    const restored = try std.json.parseFromSlice(std.json.Value, a, value.json, .{});
-    defer restored.deinit();
-    try t.expectEqualStrings("after", restored.value.object.get("body").?.string);
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "a.json", .{}));
+    try reopenPromotion(arena, second, next.path, closed.active);
+    try recoverTable(next_db, &next, "b", closed.active.table_store);
 }
