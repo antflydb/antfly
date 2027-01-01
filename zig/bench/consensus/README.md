@@ -3673,6 +3673,18 @@ on 101, 103 and 104. This recovery check used the macOS arm64 stripped
 Debug binary with SHA-256
 `5752c9e22b60b27a3c99f4021202ef4aeb062c36786c10f364952bb269f11f41`.
 
+On January 1 the 257 MiB interrupted relay passed on a 14 GiB APFS
+volume at `a74d2fe6ef`. One seed write returned HTTP 503 and succeeded
+under its original identity. Voter 104 resumed at byte 83,885,295 of
+308,357,047 for slot 281. Voter 101 served counts two and four after
+45.72 and 42.75 seconds respectively. After 100 went offline, 104
+supplied the checkpoint to 103. Both receivers served 1,028 documents
+and the expected full-text matches after cold restart. Replaying the
+original increments left four and a fresh increment reached five on
+all three remaining voters. The stripped macOS arm64 ReleaseFast
+executable had SHA-256
+`957aac800c930d96ba1a91ae3d439c2d4d43abdd7dd5d8865f403d7b8d18e05f`.
+
 Use `--snapshot-receiver-binary PATH` to change only the receiving
 voter's executable while it is offline. The voter starts on the original
 build and reopens its existing root on the candidate for both live repair
