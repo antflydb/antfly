@@ -64,39 +64,23 @@ pub fn idleChunkCeiling(
         if (@import("gemma4_native_plan.zig").Plan.resolve(config)) |plan|
             return @min(ceiling, plan.geometry.idlePrefillRows());
     }
-    if (backend == .metal and
-        config.family == .gemma and
-        config.hasPle() and
-        config.num_attention_heads == 8 and
-        config.effectiveKVHeads() == 2 and
-        config.headDim() == 256 and
-        config.global_head_dim == 512 and
-        config.sliding_window == 512 and
-        !config.gemma4_mtp_assistant)
-    {
-        // E4B. Activations are bounded by the chunk, not the prompt: the
-        // process peaks at 2,354 MB after a 3,482-token prompt and an image
-        // as 2,048-row chunks, 2,137 as 1,536-row chunks and 1,938 as
-        // 1,024-row chunks, and the long request takes 2,370, 2,397 and
-        // 2,420 ms against 2,416 for llama.cpp's 512-row batches. 1,536
-        // rows is the bound that keeps the request ahead. The
-        // single-request budget still admits the largest affordable chunk
-        // below this.
-        if (config.hidden_size == 2560 and config.num_hidden_layers == 42 and
-            config.intermediate_size == 10240 and config.num_kv_shared_layers == 18 and !config.usesMoe())
-            return @min(ceiling, metalQualifiedIdleRows(1536));
-        return @min(ceiling, 512);
-    }
-    // E2B on Metal takes the bound the CUDA plan uses: 1,776 MB becomes
-    // 1,509 for 14 ms of a 920 ms request, 45 ms ahead of llama.cpp.
-    if (backend == .metal and gemma4E2bGeometry(config))
-        return @min(ceiling, metalQualifiedIdleRows(@import("gemma4_native_plan.zig").Geometry.idle_prefill_rows));
+    // A dense per-layer-embedding decoder with KV-shared layers (E2B, E4B)
+    // holds its widest FFN activation for every chunk row; its chunk is the
+    // most rows (of whole 512-row steps) within `metal_chunk_ffn_elements`.
+    // E4B (FFN 10,240) takes 1,536 rows: after a 3,482-token prompt and an
+    // image the process peaks at 2,354 MB with 2,048-row chunks, 2,137 with
+    // 1,536 and 1,938 with 1,024, and the request takes 2,370, 2,397 and
+    // 2,420 ms against 2,416 for llama.cpp's 512-row batches. E2B (shared
+    // layers' FFN 12,288) takes 1,024: 1,776 MB becomes 1,509 for 14 ms of a
+    // 920 ms request, 45 ms ahead of llama.cpp.
+    if (backend == .metal and metalPleSharedKvDecoder(config))
+        return @min(ceiling, metalQualifiedIdleRows(metalChunkRowsForFfn(config)));
     // Gemma4 E2B CUDA evidence currently selects the fixed 512-row schedule.
     // A forced 2051-row pass triggered a >2 GiB deferred-free drain, while
     // balanced 411-row and 513-row candidates were both slower. Keep the
     // fingerprint-specific winner until a new plan is promoted by paired E2E
     // evidence.
-    if (backend == .cuda and gemma4E2bGeometry(config)) return @min(ceiling, 512);
+    if (backend == .cuda and gemma4CudaE2bGeometry(config)) return @min(ceiling, 512);
     // Resident A4B on Metal: chunks within the grouped device routes (896
     // rows); a 2048-row chunk selects its routes on the host instead.
     if (backend == .metal and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(config)) return @min(ceiling, 896);
@@ -114,8 +98,8 @@ pub fn idleChunkCeiling(
 pub const metal_deep_prompt_tokens: usize = 65536;
 pub const metal_deep_prompt_rows: usize = 512;
 
-/// `idleChunkCeiling` for a known prompt: a deep prompt on a qualified
-/// E2B or E4B geometry on Metal takes `metal_deep_prompt_rows`.
+/// `idleChunkCeiling` for a known prompt: a deep prompt on a dense
+/// per-layer-embedding, KV-shared decoder on Metal takes `metal_deep_prompt_rows`.
 /// `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS` overrides both.
 pub fn idleChunkCeilingForPrompt(
     backend: runtime.kv.pool.BackendKind,
@@ -126,20 +110,24 @@ pub fn idleChunkCeilingForPrompt(
     const ceiling = idleChunkCeiling(backend, config, configured_ceiling);
     if (backend != .metal or prompt_tokens < metal_deep_prompt_tokens) return ceiling;
     if (platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") != null) return ceiling;
-    if (!gemma4E2bGeometry(config) and !gemma4E4bGeometry(config)) return ceiling;
+    if (!metalPleSharedKvDecoder(config)) return ceiling;
     return @min(ceiling, metal_deep_prompt_rows);
 }
 
 /// Whether a model's greedy steps screen its Q6_K head through a Q4_0 copy
-/// by default on Metal (`MetalPolicy.greedy_head_screen`): E4B's geometry,
-/// where the exhaustive head costs 0.59 ms a token (served, 190 tokens,
-/// 11.16 against 11.75 ms, llama.cpp 11.62) for the 330 MB copy. Not E2B:
-/// there the copy is 202 MB of a 886 MB process and the exhaustive head costs
-/// 0.11 ms a token (6.67 against 6.78 ms, llama.cpp 7.12), with the same
-/// tokens. Not the MTP assistant.
+/// by default on Metal (`MetalPolicy.greedy_head_screen`): a dense
+/// per-layer-embedding, KV-shared decoder whose head has at least
+/// `metal_screened_head_elements` weights. E4B's (262,144 x 2,560) costs
+/// 0.59 ms a token exhaustively (served, 190 tokens, 11.16 against 11.75 ms,
+/// llama.cpp 11.62) for the 330 MB copy. E2B's (x 1,536) does not: there the
+/// copy is 202 MB of a 886 MB process and the exhaustive head costs 0.11 ms a
+/// token (6.67 against 6.78 ms, llama.cpp 7.12), with the same tokens.
 pub fn metalGreedyHeadScreenByDefault(config: gpt_arch.Config) bool {
-    return gemma4E4bGeometry(config);
+    const head = @as(u64, config.vocab_size) * config.hidden_size;
+    return metalPleSharedKvDecoder(config) and head >= metal_screened_head_elements;
 }
+
+pub const metal_screened_head_elements: u64 = 1 << 29;
 
 /// Whether a request goes without that copy (`MetalCompute.holdGreedyHeadScreen`):
 /// the prompts that take the 512-row chunks, where the copy would put the
@@ -148,15 +136,24 @@ pub fn metalPromptHoldsGreedyHeadScreen(prompt_tokens: usize) bool {
     return prompt_tokens >= metal_deep_prompt_tokens;
 }
 
-fn gemma4E4bGeometry(config: gpt_arch.Config) bool {
-    return config.family == .gemma and config.hasPle() and config.num_attention_heads == 8 and
-        config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.global_head_dim == 512 and
-        config.sliding_window == 512 and !config.gemma4_mtp_assistant and config.hidden_size == 2560 and
-        config.num_hidden_layers == 42 and config.intermediate_size == 10240 and
-        config.num_kv_shared_layers == 18 and !config.usesMoe();
+/// Gemma 4's dense decoders with per-layer embeddings and KV-shared tail
+/// layers (E2B, E4B): a prompt chunk carries per-layer inputs beside the
+/// FFN activations, and at depth the KV planes are most of the process.
+fn metalPleSharedKvDecoder(config: gpt_arch.Config) bool {
+    return config.family == .gemma and config.hasPle() and !config.usesMoe() and !config.gemma4_mtp_assistant and
+        config.num_kv_shared_layers > 0 and config.num_kv_shared_layers < config.num_hidden_layers;
 }
 
-fn gemma4E2bGeometry(config: gpt_arch.Config) bool {
+/// F32 elements of the widest FFN activation a Metal prefill chunk may hold.
+pub const metal_chunk_ffn_elements: usize = 16 << 20;
+
+fn metalChunkRowsForFfn(config: gpt_arch.Config) usize {
+    const width: usize = @max(@max(config.intermediate_size, config.shared_layer_intermediate_size), 1);
+    return @max(512, metal_chunk_ffn_elements / width / 512 * 512);
+}
+
+/// The CUDA E2B fingerprint the 512-row schedule was measured on.
+fn gemma4CudaE2bGeometry(config: gpt_arch.Config) bool {
     return config.family == .gemma and
         config.hidden_size == 1536 and
         config.num_hidden_layers == 35 and
@@ -3224,7 +3221,7 @@ test "prefill compact Native vocabulary rows match full head at unequal actual q
     try @import("../ops/media_residency_test.zig").onNative(CompiledPrefillFixture.populate, checkBatchLastHeadRows);
 }
 
-test "the greedy head's Q4_0 screen is E2B's and E4B's default and long prompts go without it" {
+test "the greedy head's Q4_0 screen is E4B's default and long prompts go without it" {
     var e4b = gpt_arch.Config{
         .family = .gemma,
         .num_attention_heads = 8,
@@ -3233,6 +3230,7 @@ test "the greedy head's Q4_0 screen is E2B's and E4B's default and long prompts 
         .global_head_dim = 512,
         .sliding_window = 512,
         .ple_hidden_size = 2560,
+        .vocab_size = 262144,
     };
     try std.testing.expect(!metalGreedyHeadScreenByDefault(e4b));
     e4b.hidden_size = 2560;
@@ -3256,14 +3254,20 @@ test "the greedy head's Q4_0 screen is E2B's and E4B's default and long prompts 
         .num_kv_shared_layers = 20,
         .sliding_window = 512,
         .ple_hidden_size = 256,
+        .vocab_size = 262144,
     };
     // E2B scores its head exhaustively: the copy costs more memory than
     // the 0.11 ms a token it saves.
     try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b));
-    // Another Gemma width keeps the exhaustive head.
-    var other = e2b;
-    other.hidden_size = 2816;
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(other));
+    // A wide head screens only on a per-layer-embedding, KV-shared decoder.
+    var wide = e2b;
+    wide.hidden_size = 2816;
+    try std.testing.expect(metalGreedyHeadScreenByDefault(wide));
+    wide.num_kv_shared_layers = 0;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(wide));
+    wide.num_kv_shared_layers = 20;
+    wide.ple_hidden_size = 0;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(wide));
     try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e2b, 2048, metal_deep_prompt_tokens));
     // The hold starts where the 512-row chunks do.
     try std.testing.expect(!metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens - 1));
@@ -3273,7 +3277,7 @@ test "the greedy head's Q4_0 screen is E2B's and E4B's default and long prompts 
     try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens - 1));
 }
 
-test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
+test "idle prefill ceiling bounds the chunk's widest FFN on per-layer-embedding, KV-shared decoders" {
     const gemma4_target = gpt_arch.Config{
         .family = .gemma,
         .num_attention_heads = 8,
@@ -3292,14 +3296,26 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, 31934));
     try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e4b, 4096, 130901));
     try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
+    // Without KV-shared layers the scheduler's ceiling stands.
     try std.testing.expectEqual(
-        @as(usize, 512),
+        @as(usize, 2048),
         idleChunkCeiling(.metal, gemma4_target, 2048),
     );
     try std.testing.expectEqual(
         @as(usize, 64),
         idleChunkCeiling(.metal, gemma4_target, 64),
     );
+    // A narrower FFN takes more rows; a very wide one keeps 512.
+    var narrow = e4b;
+    narrow.intermediate_size = 4096;
+    try std.testing.expectEqual(@as(usize, 4096), idleChunkCeiling(.metal, narrow, 4096));
+    var widest = e4b;
+    widest.shared_layer_intermediate_size = 65536;
+    try std.testing.expectEqual(@as(usize, 512), idleChunkCeiling(.metal, widest, 4096));
+    var moe = e4b;
+    moe.num_local_experts = 128;
+    moe.num_experts_per_tok = 8;
+    try std.testing.expect(idleChunkCeiling(.metal, moe, 4096) != 1536);
     try std.testing.expectEqual(
         @as(usize, 2048),
         idleChunkCeiling(.cuda, gemma4_target, 2048),
