@@ -174,6 +174,45 @@ const Observer = struct {
     }
 };
 
+/// A passage module bypasses the text chain, but it shares the generation
+/// queue and the checkpoint's delivery record. The synchronous caller owns
+/// the control and keeps this lease alive through the last transport attempt.
+pub const ModuleCall = struct {
+    pool: *Pool,
+    lease: Pool.Lease,
+    guard: local.common_provider_limits.GuardedAttempt,
+    delivery: Observer,
+
+    pub fn release(self: *ModuleCall) void {
+        self.lease.release();
+    }
+
+    pub fn networkIo(self: *ModuleCall) std.Io {
+        return self.pool.networkIo();
+    }
+
+    pub fn attemptObserver(self: *ModuleCall) httpx.AttemptObserver {
+        var observer = self.guard.observer();
+        observer.delivery = .{ .context = &self.delivery, .before_send = Observer.beforeSend };
+        return observer;
+    }
+
+    fn revalidate(ptr: *anyopaque) !void {
+        const control: *const generating.ChainControl = @ptrCast(@alignCast(ptr));
+        try control.check();
+    }
+};
+
+pub fn beginModule(self: *@This(), context: RequestContext, authorization: *const generating.ChainControl) !ModuleCall {
+    const lease = self.pool.acquire(context, authorization.*) catch |err| return self.admissionError(err);
+    return .{
+        .pool = self.pool,
+        .lease = lease,
+        .guard = .{ .guard = .{ .ptr = @constCast(authorization), .check = ModuleCall.revalidate }, .quota = null },
+        .delivery = .{ .submitted = &self.submitted, .parent = context.submission },
+    };
+}
+
 pub fn executeChain(
     self: *@This(),
     alloc: std.mem.Allocator,

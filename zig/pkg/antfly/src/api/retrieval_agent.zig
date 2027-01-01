@@ -443,7 +443,7 @@ pub const GenerationRunner = struct {
 
     pub const VTable = struct {
         check: ?*const fn (*anyopaque) anyerror!void = null,
-        memory_module: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]const u8 = null,
+        memory_module: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, generating.ChainControl) anyerror![]const u8 = null,
         execute_chain: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -483,6 +483,25 @@ pub const GenerationRunner = struct {
     pub fn control(self: *const GenerationRunner) agent_context.context.preparation.Control {
         if (self.source.check_fn == null) return .{ .ptr = self.ptr, .check_fn = self.vtable.check };
         return .{ .ptr = @constCast(self), .check_fn = checkPreparation };
+    }
+
+    fn checkModule(context: *const anyopaque) !void {
+        const runner: *const GenerationRunner = @ptrCast(@alignCast(context));
+        try runner.check();
+    }
+
+    /// Borrow the original read grant until the synchronous provider call
+    /// completes, including time spent waiting for a generation slot.
+    pub fn executeMemoryModule(self: GenerationRunner, alloc: std.mem.Allocator, body: []const u8) ![]const u8 {
+        try self.check();
+        const invoke = self.vtable.memory_module orelse return error.MissingGenerationConfig;
+        const bytes = invoke(self.ptr, alloc, body, .{ .context = &self, .check_fn = checkModule }) catch |err| {
+            if (isReadPolicyError(err)) return err;
+            try self.check();
+            return agent_errors.generationError(err);
+        };
+        try self.check();
+        return bytes;
     }
 
     pub fn executeChain(
@@ -538,6 +557,11 @@ const LiveEmitter = struct {
         }
     }
 
+    fn emitMemoryAnswer(self: *LiveEmitter, answer: ?[]const u8, citations: []const metadata_openapi.MemoryModuleCitation) !void {
+        if (answer) |text| try self.emitTextChunks("generation", text);
+        if (citations.len > 0) try self.emitValue("memory_citations", citations);
+    }
+
     fn emitClassification(self: *LiveEmitter, classification: generating_api_openapi.ClassificationTransformationResult) !void {
         try self.emitValue("classification", classification);
         if (classification.reasoning) |reasoning| try self.emitTextChunks("reasoning", reasoning);
@@ -569,6 +593,12 @@ const LiveEmitter = struct {
     }
 
     fn emitStep(self: *LiveEmitter, step: AgentStep) !void {
+        // Module output precedes the generation step in the live stream.
+        if (self.replay_result) |result| {
+            if (result.memory_citations) |citations| {
+                if (std.mem.eql(u8, step.name, "generation")) try self.emitMemoryAnswer(result.generation, citations);
+            }
+        }
         try self.completeStep(try self.startStep(step), step);
     }
 
@@ -681,7 +711,9 @@ const LiveEmitter = struct {
             });
         } else if (std.mem.eql(u8, step.name, "generation")) {
             if (self.replay_result) |result| {
-                if (result.generation) |content| try self.emitTextChunks("generation", content);
+                if (result.memory_citations == null) {
+                    if (result.generation) |content| try self.emitTextChunks("generation", content);
+                }
             }
         }
 
@@ -1886,8 +1918,7 @@ fn executeLowered(
         memory_citations = finding.citations;
         model_used = generator;
         model_usage = .{ .llm_calls = calls + @as(i64, @intFromBool(finding.called)), .resources_retrieved = @intCast(hit_list.items.len) };
-        if (generated_content) |answer| try live.emitTextChunks("generation", answer);
-        if (finding.citations.len > 0) try live.emitValue("memory_citations", finding.citations);
+        try live.emitMemoryAnswer(generated_content, finding.citations);
         try appendStep(arena, &steps_list, &live, .{ .kind = .generation, .name = "generation", .action = if (finding.answer != null) "generated from ranked passages" else "no supported answer", .status = if (finding.answer != null) .success else .skipped });
     } else if (if (!model_directed) generation_cfg else null) |cfg| {
         const exec = generation_runner orelse return error.UnsupportedRetrievalAgentRequest;
@@ -3558,7 +3589,6 @@ fn generateFromPassages(a: std.mem.Allocator, runner: GenerationRunner, cfg: gen
         citations: []const Span = &.{},
     };
     if (hits.len == 0) return .{};
-    const invoke = runner.vtable.memory_module orelse return error.MissingGenerationConfig;
     const passages = try a.alloc(Passage, hits.len);
     for (hits, passages, 0..) |hit, *passage, i| {
         const source = hit._source orelse return error.InvalidRetrievalAgentRequest;
@@ -3572,9 +3602,7 @@ fn generateFromPassages(a: std.mem.Allocator, runner: GenerationRunner, cfg: gen
         .max_tokens = cfg.max_tokens,
         .memory_module = .{ .model = cfg.model, .embedder = cfg.embedder, .passages = passages, .read_mode = cfg.read_mode },
     }, .{ .emit_null_optional_fields = false });
-    try runner.check();
-    const bytes = try invoke(runner.ptr, a, body);
-    try runner.check();
+    const bytes = try runner.executeMemoryModule(a, body);
     const result = try std.json.parseFromSliceLeaky(Result, a, bytes, .{ .ignore_unknown_fields = true });
     if (result.choices.len != 1 or !std.mem.eql(u8, result.memory_diagnostics.model, cfg.model) or !std.mem.eql(u8, result.memory_diagnostics.embedder, cfg.embedder)) return error.InvalidMemoryModuleEvidence;
     const answer = result.choices[0].message.content;
@@ -8800,6 +8828,38 @@ test "retrieval agent revocation stops remote query, tree and web tools before h
     try t.expectEqual(@as(usize, 6), fixture.calls);
 }
 
+test "retrieval agent revocation and cancellation supersede passage provider errors" {
+    const State = struct {
+        stop: anyerror,
+        submitted: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.submitted) return self.stop;
+        }
+
+        fn module(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, authorization: generating.ChainControl) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try authorization.check();
+            self.submitted = true;
+            return error.ConnectionRefused;
+        }
+
+        fn unused(_: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            unreachable;
+        }
+    };
+    for ([_]anyerror{ error.Forbidden, error.RequestDeadlineExceeded, error.Cancelled }) |stop| {
+        var state = State{ .stop = stop };
+        const runner: GenerationRunner = .{
+            .ptr = &state,
+            .vtable = &.{ .execute_chain = State.unused, .check = State.check, .memory_module = State.module },
+        };
+        try std.testing.expectError(stop, runner.executeMemoryModule(std.testing.allocator, "projected"));
+        try std.testing.expect(state.submitted);
+    }
+}
+
 test "retrieval agent revocation takes precedence over failed model and owner calls" {
     const Fixture = struct {
         revoke: bool = false,
@@ -13440,7 +13500,8 @@ test "pipeline memory module projects only the selected field and verifies the o
             return error.GenerationFailed;
         }
 
-        fn module(ptr: *anyopaque, a: std.mem.Allocator, request: []const u8) ![]const u8 {
+        fn module(ptr: *anyopaque, a: std.mem.Allocator, request: []const u8, authorization: generating.ChainControl) ![]const u8 {
+            try authorization.check();
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const body = try std.json.parseFromSliceLeaky(std.json.Value, a, request, .{});
             try std.testing.expectEqualStrings("lab/g", body.object.get("model").?.string);
@@ -13985,4 +14046,67 @@ test "retrieval compaction validates exact structured source identities before d
         }
         try std.testing.expectEqual(@as(usize, if (case.err != null) 0 else 1), fake.generations);
     };
+}
+
+test "retrieval agent revocation between memory answer and citations preserves SSE parity" {
+    const t = std.testing;
+    const a = t.allocator;
+    const source = try parseJsonBody(JsonObject, a, "{\"body\":\"In Berlin\"}");
+    defer source.deinit();
+    const step: AgentStep = .{ .kind = .generation, .name = "generation", .action = "generated from ranked passages", .status = .success };
+    const result: RetrievalAgentResult = .{
+        .status = .completed,
+        .hits = &.{.{ ._id = "doc:a", ._score = 1, ._source = source.value }},
+        .steps = &.{step},
+        .generation = "Berlin",
+        .memory_citations = &.{.{ .hit_index = 0, .field = "body", .start_byte = 3, .end_byte = 9, .text = "Berlin" }},
+    };
+    const buffered = try encodeSse(a, .{}, result);
+    defer a.free(buffered);
+    var transcript = SseTranscript{};
+    defer transcript.bytes.deinit(a);
+    var live = LiveEmitter{
+        .alloc = a,
+        .authorization = .{},
+        .sink = .{ .ptr = &transcript, .emit_json_fn = SseTranscript.emit },
+    };
+    try live.emitMemoryAnswer(result.generation, result.memory_citations.?);
+    try live.emitStep(step);
+    try live.emitDone(result);
+    try t.expectEqualStrings(buffered, transcript.bytes.items);
+    const events = try parseSseEventsAlloc(a, buffered);
+    defer a.free(events);
+    try t.expectEqual(@as(usize, 1), countSseEvents(events, "generation"));
+    try t.expectEqual(@as(usize, 1), countSseEvents(events, "memory_citations"));
+    try t.expectEqualStrings("generation", events[0].event);
+    try t.expectEqualStrings("memory_citations", events[1].event);
+    try t.expectEqualStrings("done", events[events.len - 1].event);
+
+    const Grant = struct {
+        output: *SseTranscript,
+        revoked: *bool,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.revoked.*) return error.Forbidden;
+            // Admit the post-write check for the answer, then revoke before
+            // the next frame can disclose the cited source text.
+            if (self.output.bytes.items.len != 0) self.revoked.* = true;
+        }
+    };
+    for ([_]bool{ false, true }) |replay| {
+        transcript.bytes.clearRetainingCapacity();
+        var revoked = false;
+        const grant: Grant = .{ .output = &transcript, .revoked = &revoked };
+        var emitter = LiveEmitter{
+            .alloc = a,
+            .authorization = .{ .context = &grant, .check_fn = Grant.check },
+            .sink = live.sink,
+            .replay_result = if (replay) result else null,
+        };
+        const sent = if (replay) emitter.emitStep(step) else emitter.emitMemoryAnswer(result.generation, result.memory_citations.?);
+        try t.expectError(error.Forbidden, sent);
+        try t.expectError(error.Forbidden, emitter.emitDone(result));
+        try t.expectEqualStrings("event: generation\ndata: \"Berlin\"\n\n", transcript.bytes.items);
+    }
 }

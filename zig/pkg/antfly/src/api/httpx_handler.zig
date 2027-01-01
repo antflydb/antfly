@@ -1296,27 +1296,10 @@ const AgentGenerationRunner = struct {
         if (runner.admission) |admission| try admission.checkAgent();
     }
 
-    fn generateWithMemoryModule(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]const u8 {
+    fn generateWithMemoryModule(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8, authorization: generating_runtime.ChainControl) ![]const u8 {
         const runner: *@This() = @ptrCast(@alignCast(ptr));
         const server = runner.server orelse return error.MissingGenerationConfig;
-        const connection = if (server.cfg.local_inference_connection_target != null) common_config.local_inference_connection_id else common_config.default_inference_connection_id;
-        const operation = "generate";
-        const owner = try server.inferenceConnectionAdmissionOwner(connection, operation);
-        if (owner == .caller and !server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
-        defer if (owner == .caller) server.releaseInference();
-        const cancellation = if (runner.request_context.cancellation) |token| httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null;
-        var client = httpx.Client.initWithConfig(a, runner.io, .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 }, .equivalent_route = try common_config.provider_transport_route.configured() });
-        defer client.deinit();
-        try check(ptr);
-        var result = try connections_api.invokeInferenceConnectionWithMethod(a, if (owner == .target) null else &client, server.cfg.node_config, server.cfg.local_inference_connection_target, server.cfg.secret_store, connection, operation, body, cancellation, runner.request_context.deadline_ns orelse connections_api.inferenceInvocationDeadlineNs(), .{}, .post);
-        defer result.deinit(a);
-        try check(ptr);
-        return switch (result.status) {
-            200 => try a.dupe(u8, result.body),
-            400, 404, 413 => error.InvalidRetrievalAgentRequest,
-            429, 503 => error.InferenceCapacityUnavailable,
-            else => error.GenerationFailed,
-        };
+        return server.generateFromModule(a, body, &runner.delivery, runner.request_context, authorization, runner.managed_connections);
     }
 
     fn executeChain(
@@ -29897,6 +29880,114 @@ test "httpx agent generation explicit endpoints do not inherit node credentials"
         if (failure) |err| return err;
         try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
     }
+}
+
+test "httpx agent generation binds passage delivery to foreground job and A2A read grants" {
+    const State = struct {
+        calls: usize = 0,
+        denied: bool = false,
+        on_send: enum { answer, revoke, shutdown } = .answer,
+        closing: std.atomic.Value(bool) = .init(false),
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.denied) return error.Forbidden;
+        }
+
+        fn invoke(context: *const inference_connection_abi.InvokeContext) callconv(.c) inference_connection_abi.Status {
+            respond(context) catch |err| return inference_connection_abi.statusFromError(err);
+            return .ok;
+        }
+
+        fn respond(context: *const inference_connection_abi.InvokeContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(context.target_context));
+            try std.testing.expectEqualStrings("generate", context.operation.slice());
+            try std.testing.expectEqualStrings("projected", context.body.slice());
+            try std.testing.expect(!context.cancellation.requested());
+            self.calls += 1;
+            switch (self.on_send) {
+                .answer => {},
+                .revoke => self.denied = true,
+                .shutdown => {
+                    self.closing.store(true, .release);
+                    try std.testing.expect(context.cancellation.requested());
+                },
+            }
+            const body = try context.allocator.asStd().dupe(u8, "answer");
+            context.out_response.* = .{
+                .status = if (self.on_send == .shutdown) 503 else 200,
+                .body = .{ .ptr = body.ptr, .len = body.len },
+            };
+        }
+    };
+
+    const t = std.testing;
+    var state = State{};
+    var source = AuthStatusSource{};
+    var server = ApiHttpServer.init(t.allocator, .{
+        .local_inference_connection_target = .{
+            .capabilities = inference_connection_abi.Capability.streaming_response,
+            .context = &state,
+            .invoke = State.invoke,
+        },
+    }, source.iface(), null, null);
+    defer server.deinit();
+    var foreground = AgentGenerationRunner{
+        .server = &server,
+        .delivery = .{ .pool = &server.generation_pool },
+        .antfly_provider = null,
+        .secret_store = null,
+        .io = t.io,
+        .request_context = .{ .io = t.io, .deadline_ns = null },
+        .inference_api_url = null,
+        .inference_api_key = null,
+    };
+    var job = ApiHttpServer.ServerAgentGenerationRunner{
+        .server = &server,
+        .delivery = .{ .pool = &server.generation_pool },
+        .antfly_provider = null,
+        .secret_store = null,
+        .io = t.io,
+        .inference_api_key = null,
+        .managed_connections = null,
+        .deadline_ns = std.math.maxInt(u64),
+        .closing = &state.closing,
+    };
+    var a2a_runner = job;
+    a2a_runner.closing = null;
+    for ([_]retrieval_agent.GenerationRunner{ foreground.iface(), job.iface(), a2a_runner.iface() }) |base| {
+        var runner = base;
+        runner.source = .{ .context = &state, .check_fn = State.check };
+        const submitted = runner.submitted_since_checkpoint.?;
+        const before = state.calls;
+        state.denied = true;
+        try t.expectError(error.Forbidden, runner.executeMemoryModule(t.allocator, "projected"));
+        try t.expect(!submitted.load(.acquire));
+        try t.expectEqual(before, state.calls);
+
+        state.denied = false;
+        state.on_send = .answer;
+        const answer = try runner.executeMemoryModule(t.allocator, "projected");
+        defer t.allocator.free(answer);
+        try t.expectEqualStrings("answer", answer);
+        try t.expect(submitted.load(.acquire));
+        runner.checkpointSaved();
+        try t.expect(!submitted.load(.acquire));
+
+        state.on_send = .revoke;
+        try t.expectError(error.Forbidden, runner.executeMemoryModule(t.allocator, "projected"));
+        try t.expectEqual(before + 2, state.calls);
+        try t.expect(submitted.load(.acquire));
+        runner.checkpointSaved();
+    }
+    state.denied = false;
+    state.on_send = .shutdown;
+    try t.expectError(error.Cancelled, job.iface().executeMemoryModule(t.allocator, "projected"));
+    try t.expect(job.delivery.submitted.load(.acquire));
+    job.iface().checkpointSaved();
+    try t.expectError(error.Cancelled, job.iface().executeMemoryModule(t.allocator, "projected"));
+    try t.expect(!job.delivery.submitted.load(.acquire));
+    try t.expectEqual(@as(usize, 7), state.calls);
 }
 
 test "httpx agent generation linked providers retain precedence and cancellation" {

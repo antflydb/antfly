@@ -11965,6 +11965,7 @@ pub const ApiHttpServer = struct {
             .retrieval => 5 * std.time.ms_per_min,
         };
         var generation_runner = ServerAgentGenerationRunner{
+            .server = self,
             .delivery = .{ .pool = &self.generation_pool },
             .admission = ManagedReadFence.agent(identity),
             .antfly_provider = self.antfly_provider,
@@ -12171,9 +12172,63 @@ pub const ApiHttpServer = struct {
         }
     };
 
+    /// Both synchronous HTTP and durable server runs submit only projected
+    /// passages, using the same admission, deadline, and delivery proof.
+    pub fn generateFromModule(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        body: []const u8,
+        delivery: *AgentGeneration,
+        context: managed_embedder.RequestContext,
+        authorization: generating_runtime.ChainControl,
+        managed: ?generating_runtime.ManagedConnections,
+    ) ![]const u8 {
+        var call = try delivery.beginModule(context, &authorization);
+        defer call.release();
+        const connection = if (self.cfg.local_inference_connection_target != null) common_config.local_inference_connection_id else common_config.default_inference_connection_id;
+        const operation = "generate";
+        const owner = try self.inferenceConnectionAdmissionOwner(connection, operation);
+        if (owner == .caller and !self.tryAcquireInference()) return error.InferenceCapacityUnavailable;
+        defer if (owner == .caller) self.releaseInference();
+        const cancellation = if (context.cancellation) |token| httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null;
+        var client: ?httpx.Client = if (owner == .target) null else httpx.Client.initWithConfig(alloc, call.networkIo(), .{
+            .keep_alive = false,
+            .retry_policy = .{ .max_retries = 0 },
+            .equivalent_route = try common_config.provider_transport_route.configured(),
+        });
+        defer if (client) |*remote| remote.deinit();
+        // An in-process target can accept bytes immediately. Remote attempts
+        // revalidate again after acquiring transport resources.
+        try authorization.check();
+        var result = try connections_api.invokeInferenceConnectionWithRequest(
+            alloc,
+            if (client) |*remote| remote else null,
+            self.cfg.node_config,
+            self.cfg.local_inference_connection_target,
+            self.cfg.secret_store,
+            connection,
+            operation,
+            body,
+            cancellation,
+            context.deadline_ns orelse connections_api.inferenceInvocationDeadlineNs(),
+            .{},
+            .post,
+            .{ .attempt_observer = call.attemptObserver(), .attribution_principal = if (managed) |scope| scope.principal else null },
+        );
+        defer result.deinit(alloc);
+        try authorization.check();
+        return switch (result.status) {
+            200 => try alloc.dupe(u8, result.body),
+            400, 404, 413 => error.InvalidRetrievalAgentRequest,
+            429, 503 => error.InferenceCapacityUnavailable,
+            else => error.GenerationFailed,
+        };
+    }
+
     /// Generation runner for server-executed agents. `closing` lets durable
     /// job passes stop at the next generation boundary during shutdown.
     pub const ServerAgentGenerationRunner = struct {
+        server: *ApiHttpServer,
         delivery: AgentGeneration,
         admission: ?ManagedReadFence = null,
         antfly_provider: ?managed_embedder.AntflyProvider,
@@ -12187,7 +12242,7 @@ pub const ApiHttpServer = struct {
         pub fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
             return .{
                 .ptr = runner,
-                .vtable = &.{ .execute_chain = executeChain, .check = check },
+                .vtable = &.{ .execute_chain = executeChain, .check = check, .memory_module = generateWithMemoryModule },
                 .submitted_since_checkpoint = &runner.delivery.submitted,
             };
         }
@@ -12198,6 +12253,20 @@ pub const ApiHttpServer = struct {
             if (runner.closing) |closing| if (closing.load(.acquire)) return error.Cancelled;
             if (runner.admission) |admission| try admission.checkAgent();
             if (platform_time.monotonicNs() >= runner.deadline_ns) return error.RequestDeadlineExceeded;
+        }
+
+        fn isClosing(ptr: *const anyopaque) bool {
+            const closing: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            return closing.load(.acquire);
+        }
+
+        fn generateWithMemoryModule(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8, authorization: generating_runtime.ChainControl) ![]const u8 {
+            const runner: *@This() = @ptrCast(@alignCast(ptr));
+            return runner.server.generateFromModule(a, body, &runner.delivery, .{
+                .io = runner.io,
+                .deadline_ns = runner.deadline_ns,
+                .cancellation = if (runner.closing) |closing| .{ .ptr = closing, .is_cancelled_fn = isClosing } else null,
+            }, authorization, runner.managed_connections);
         }
 
         fn executeChain(
@@ -12249,6 +12318,7 @@ pub const ApiHttpServer = struct {
         const RetrievalGenerationRunner = ServerAgentGenerationRunner;
 
         var generation_runner = RetrievalGenerationRunner{
+            .server = self,
             .delivery = .{ .pool = &self.generation_pool },
             .admission = ManagedReadFence.agent(authenticated_identity),
             .antfly_provider = self.antfly_provider,
@@ -12509,6 +12579,7 @@ pub const ApiHttpServer = struct {
         };
 
         var generation_runner = ServerAgentGenerationRunner{
+            .server = self,
             .delivery = .{ .pool = &self.generation_pool },
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
