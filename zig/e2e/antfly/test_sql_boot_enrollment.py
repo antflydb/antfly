@@ -41,7 +41,12 @@ from conftest import (
     resolve_binary_path,
     setting_authority_header,
 )
-from helpers import ddl_publication_pending, ddl_topology_pending, wait_until
+from helpers import (
+    ddl_publication_pending,
+    ddl_topology_pending,
+    local_address_unavailable,
+    wait_until,
+)
 from store_root_fixture import registered_local_incarnation
 from test_backup_restore import _protected_voter, _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
@@ -1664,19 +1669,6 @@ def _public_fk_table_id(writer, name, *, timeout_s=5, replacement=None):
     return table_id
 
 
-def _local_address_unavailable(error):
-    # requests wraps the socket error inside urllib3 exceptions. Follow
-    # the causal chain. A reset, a refused connection or an HTTP response
-    # is not evidence that the local socket could not bind.
-    seen = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if isinstance(error, OSError) and error.errno == errno.EADDRNOTAVAIL:
-            return True
-        error = error.__cause__ or error.__context__
-    return False
-
-
 def _wait_for_fk_read(read, *, timeout_s, request_limit, retry_not_found=False):
     # Only for positive observations. A missed read cannot establish
     # that a voter is fenced or that a write had no effect.
@@ -1691,7 +1683,7 @@ def _wait_for_fk_read(read, *, timeout_s, request_limit, retry_not_found=False):
         except requests.ReadTimeout:
             return None
         except requests.ConnectionError as err:
-            if not _local_address_unavailable(err):
+            if not local_address_unavailable(err):
                 raise
             return None
         return result if time.monotonic() < deadline else None

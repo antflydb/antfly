@@ -51006,8 +51006,16 @@ test "multi-source consumers participate in generation routing and preserve sour
         .config_json = "{\"sources\":[{\"artifact\":\"graph_chunks\",\"format\":\"extraction_relation\"}]}",
     }, "graph_chunks"));
 
-    // Candidate routing is computed before opening the write. If opening
-    // fails, both the producer and its old routing must remain visible.
+    // Default text consumes this producer implicitly. Refuse to detach
+    // the route before attempting to open a catalog writer.
+    try std.testing.expectError(error.EnrichmentInUse, manager.removeEnrichment(&store, .chunk, "unrelated_chunks"));
+    try std.testing.expect(manager.getEnrichment(.chunk, "unrelated_chunks") != null);
+    try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
+
+    // Once the implicit consumer is gone the producer is removable. A
+    // failed catalog write must still preserve its published routing bit.
+    try std.testing.expect(try manager.remove(&store, "default_text"));
+    try std.testing.expect(manager.cached_default_text_members.load(.acquire));
     {
         var runtime = try initRuntimeStore(alloc, &store);
         defer runtime.deinit();
@@ -51021,9 +51029,11 @@ test "multi-source consumers participate in generation routing and preserve sour
         failing.vtable = &vtable;
         try std.testing.expectError(error.OutOfMemory, manager.removeEnrichment(&failing, .chunk, "unrelated_chunks"));
         try std.testing.expect(manager.getEnrichment(.chunk, "unrelated_chunks") != null);
-        try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
+        try std.testing.expect(manager.cached_default_text_members.load(.acquire));
     }
     try std.testing.expect(try manager.removeEnrichment(&store, .chunk, "unrelated_chunks"));
+    try std.testing.expect(!manager.cached_default_text_members.load(.acquire));
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "default_text", .kind = .full_text, .config_json = "{}" }});
     try std.testing.expect(!try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
     try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "selected_text"));
 }

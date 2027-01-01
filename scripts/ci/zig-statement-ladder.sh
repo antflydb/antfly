@@ -103,6 +103,7 @@ if [[ "$stage" == release ]]; then
         "grouped sources production reads the table identity without a writer"
         "producer readiness local receipt migration rejects retargeting a live grouped graph"
         "producer readiness local receipt migration fences implicit text inputs across grouped producer swaps"
+        "multi-source consumers participate in generation routing and preserve source isolation"
         "index alias admission fences transitive group identity on retained graph inputs"
         "index alias admission binds grouped inputs across storage layouts and default text"
         "index alias standalone rejects live graph group replacement before publication"

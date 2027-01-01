@@ -157,7 +157,7 @@ class ArchiveAdapter:
         )
 
     @contextmanager
-    def _lease(self, ctx, data):
+    def _directory_lease(self, ctx):
         """Serialize publication by physical directory, across controller slots."""
         ctx.check()
         fd = os.open(self.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -171,6 +171,14 @@ class ArchiveAdapter:
                 and all(p.resolve(strict=True) == p for p in self.paths.values()),
                 "archive mount changed",
             )
+            ctx.check()
+            yield fd, pin
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def _lease(self, ctx, data):
+        with self._directory_lease(ctx) as (fd, pin):
             binary = pin_executable(self.paths["antfly"])
             source = pin_file(self.paths["archive"])
             self.check_limits(max_bytes=ctx.max_bytes)
@@ -217,10 +225,11 @@ class ArchiveAdapter:
             )
             require(not data or data["binding"] == binding, "archive authority changed")
 
-            def check():
+            def check(*, leased=pin):
                 ctx.check()
                 require(
-                    current_generations((*inputs, pin))
+                    leased == pin
+                    and current_generations((*inputs, pin))
                     and all(
                         p.resolve(strict=True) == p
                         for p in (*self.paths.values(), self.parent)
@@ -239,8 +248,22 @@ class ArchiveAdapter:
                 ),
             )
             check()
-        finally:
-            os.close(fd)
+
+    def _step(self, ctx, data, check, inventory, *, evidence=None):
+        def check_receipt():
+            # A delegated writer may still own the original descriptor.
+            # Reacquire independently after the receipt sync, then compare
+            # the post-write names, generations and retained partials. The
+            # original authority checks need no keyring or payload reads.
+            with self._directory_lease(ctx) as (_, leased):
+                check(leased=leased)
+                require(
+                    self._inventory(ctx, data) == inventory,
+                    "archive inventory changed during receipt sync",
+                )
+                check()
+
+        return Step(data, evidence=evidence, check_receipt=check_receipt)
 
     def _inventory(self, ctx, data):
         """Partial native writes stay private and are never inputs to a retry."""
@@ -390,8 +413,8 @@ class ArchiveAdapter:
 
     def validate(self, ctx, data):
         with self._lease(ctx, data) as (_, check, initial):
-            names, _, _ = self._inventory(ctx, initial)
-            require(not names, "archive destination is not empty")
+            inventory = self._inventory(ctx, initial)
+            require(not inventory[0], "archive destination is not empty")
             archive = self.paths["archive"]
             source = self._read(
                 ctx,
@@ -401,20 +424,21 @@ class ArchiveAdapter:
                 initial["previous"],
                 _file(archive),
             )
-            return Step(dict(initial, source=source))
+            return self._step(ctx, dict(initial, source=source), check, inventory)
 
     def prepare(self, ctx, data):
-        with self._lease(ctx, data):
-            names, _, _ = self._inventory(ctx, data)
-            require(not names, "archive destination already occupied")
+        with self._lease(ctx, data) as (_, check, _):
+            inventory = self._inventory(ctx, data)
+            require(not inventory[0], "archive destination already occupied")
             # Checkpoint the private name before the only native write. A lost
             # reply can retry this name only, never an arbitrary output file.
             stage = f".antfly-{ctx.operation_id}-{secrets.token_hex(16)}.afe"
-            return Step(dict(data, stage=stage))
+            return self._step(ctx, dict(data, stage=stage), check, inventory)
 
     def execute(self, ctx, data):
         with self._lease(ctx, data) as (fd, check, _):
-            names, residual, alias = self._inventory(ctx, data)
+            inventory = self._inventory(ctx, data)
+            names, residual, alias = inventory
             stage = data["stage"]
             require(
                 self.target.name not in names
@@ -461,17 +485,23 @@ class ArchiveAdapter:
                 os.unlink(alias, dir_fd=fd)
             os.fsync(fd)
             if not names or alias:
-                names, _, _ = self._inventory(ctx, dict(data, residual=residual))
-            require(stage in names, "native archive output missing")
+                inventory = self._inventory(ctx, dict(data, residual=residual))
+                names, _, alias = inventory
+            require(
+                stage in names and alias is None, "native archive output incomplete"
+            )
             token = names[stage]
-            return Step(
+            return self._step(
+                ctx,
                 dict(
                     data,
                     candidate=list(token),
                     residual=residual,
                     files=1,
                     bytes=token[2],
-                )
+                ),
+                check,
+                inventory,
             )
 
     def _successor(self, ctx, data, check, token, *, links=1):
@@ -496,15 +526,19 @@ class ArchiveAdapter:
 
     def verify(self, ctx, data):
         with self._lease(ctx, data) as (_, check, _):
-            names, _, _ = self._inventory(ctx, data)
+            inventory = self._inventory(ctx, data)
+            names, _, _ = inventory
             stage = data["stage"]
             require(
                 names == {stage: tuple(data["candidate"])}, "archive candidate changed"
             )
             destination = self._successor(ctx, data, check, names[stage])
             source = data["source"]
-            return Step(
+            return self._step(
+                ctx,
                 data,
+                check,
+                inventory,
                 evidence=dict(
                     source=source,
                     destination=destination,
@@ -556,14 +590,18 @@ class ArchiveAdapter:
                 check()
                 _publish_new_checkpoint(fd, stage, self.target.name)
             os.fsync(fd)
-            published, _, _ = self._inventory(ctx, data)
+            inventory = self._inventory(ctx, data)
+            published, _, _ = inventory
             require(
                 self.target.name in published
                 and published[self.target.name][:-1] == token[:-1],
                 "archive publication not durable",
             )
-            return Step(
+            return self._step(
+                ctx,
                 dict(data, published=list(published[self.target.name])),
+                check,
+                inventory,
                 evidence=dict(sha256=expected, verification_sha256=digest(receipt)),
             )
 
@@ -571,7 +609,8 @@ class ArchiveAdapter:
         # Reopen the published name with the isolated replacement. Neither
         # file is an implicit retirement instruction, even after full rekey.
         with self._lease(ctx, data) as (_, check, _):
-            names, _, _ = self._inventory(ctx, data)
+            inventory = self._inventory(ctx, data)
+            names, _, _ = inventory
             target = self.target.name
             require(
                 names == {target: tuple(data["published"])},
@@ -592,8 +631,11 @@ class ArchiveAdapter:
                 == dict(sha256=successor["sha256"], verification_sha256=digest(proof)),
                 "published archive verification changed",
             )
-            return Step(
+            return self._step(
+                ctx,
                 data,
+                check,
+                inventory,
                 evidence=dict(
                     sha256=successor["sha256"],
                     successor_only=True,
@@ -604,35 +646,18 @@ class ArchiveAdapter:
             )
 
     def cancel(self, ctx, data):
-        retained = {}
-        check_receipt = None
-        if data:
-            with self._lease(ctx, data):
-                inventory = self._inventory(ctx, data)
-                names, partials, alias = inventory
-                require(self.target.name not in names, "archive publication observed")
-                retained = dict(
-                    private_partials=partials,
-                    interrupted_link=alias is not None,
-                    private_staging_retained=bool(names or partials["files"]),
-                )
-
-            def check_receipt():
-                # Reacquire the same directory and key bindings. Check
-                # generations as well as counts, without repeating cleanup.
-                with self._lease(ctx, data):
-                    require(
-                        self._inventory(ctx, data) == inventory,
-                        "archive staging changed during cancellation",
-                    )
-
-        return Step(
-            data,
-            check_receipt=check_receipt,
-            evidence=dict(
-                published=False,
-                key_retirement_authorized=False,
-                source_retired=False,
-                **retained,
-            ),
+        evidence = dict(
+            published=False, key_retirement_authorized=False, source_retired=False
         )
+        if not data:
+            return Step(data, evidence=evidence)
+        with self._lease(ctx, data) as (_, check, _):
+            inventory = self._inventory(ctx, data)
+            names, partials, alias = inventory
+            require(self.target.name not in names, "archive publication observed")
+            evidence.update(
+                private_partials=partials,
+                interrupted_link=alias is not None,
+                private_staging_retained=bool(names or partials["files"]),
+            )
+            return self._step(ctx, data, check, inventory, evidence=evidence)
