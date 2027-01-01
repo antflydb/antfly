@@ -2076,6 +2076,10 @@ const MetadataReceiptConfirmation = struct {
 /// HTTP proposal owners. Only the native lifecycle waits use platform time.
 /// Keep the caller's clock and cancellation active through every turn.
 fn waitForAppliedReceipt(self: anytype, receipt: MetadataProposalReceipt, request: api_operation.RequestContext) !void {
+    return waitForAppliedReceiptWithin(self, receipt, request, linearizable_metadata_read_timeout_ns);
+}
+
+fn waitForAppliedReceiptWithin(self: anytype, receipt: MetadataProposalReceipt, request: api_operation.RequestContext, local_wait_ns: u64) !void {
     self.lockRuntime();
     const tracked_receipt = receiptHost(self).acquireProposalReceipt(
         self.metadata_group_id,
@@ -2099,7 +2103,7 @@ fn waitForAppliedReceipt(self: anytype, receipt: MetadataProposalReceipt, reques
 
     var progress_driver_lease: ?MetadataProposalProgressDriver.Lease = null;
     defer if (progress_driver_lease) |*lease| lease.deinit();
-    const local_deadline_ns = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
+    const local_deadline_ns = platform_time.monotonicNs() +| local_wait_ns;
     const deadline_ns = if (native.deadline_ns) |caller_deadline_ns|
         @min(local_deadline_ns, caller_deadline_ns)
     else
@@ -28827,7 +28831,13 @@ test "metadata http service catalog cache is independent from volatile projectio
     }, leader_status.hard.current_term);
     try std.testing.expectEqual(leader_status.hard.current_term, receipt.term);
     try std.testing.expect(receipt.index > 0);
-    try svc.waitForTransitionApplied(receipt);
+    // Force the local wait to expire with an admitted, unapplied command.
+    // Only the confirmation barrier can drive this single voter forward.
+    const before_confirmation = svc.raft.host.http_host.host.raftStatus(2900) orelse return error.MissingRaftStatus;
+    try std.testing.expect(before_confirmation.applied_index < receipt.index);
+    const prior_reads = svc.metrics().read_index_requests;
+    try waitForAppliedReceiptWithin(&svc, receipt, .{ .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_s }, 0);
+    try std.testing.expectEqual(prior_reads + 1, svc.metrics().read_index_requests);
     const receipt_status = svc.raft.host.http_host.host.raftStatus(2900) orelse return error.MissingRaftStatus;
     try std.testing.expect(receipt_status.applied_index >= receipt.index);
     const receipt_nodes = try svc.listProjectedNodes(std.testing.allocator);
