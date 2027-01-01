@@ -58321,6 +58321,8 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
         // 1) sized to the tiles layout actually built, not max_tiles' worst
         // case. The direct-dispatch timing hooks do not see indirect grids.
         antfly_metal_encoder_timing_note_dispatch(encoder);
+        // Ordered like a direct dispatch on a concurrent planned encoder.
+        antfly_metal_planned_dispatch_fence(encoder);
         [encoder dispatchThreadgroupsWithIndirectBuffer:tiles indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(mm_threads, 1, 1)];
         if (planned_encoder) return 0;
         [encoder endEncoding];
@@ -58358,15 +58360,23 @@ int antfly_metal_decode_runtime_moe_route_reduce_device(
         const BOOL planned_encoder = encoder != nil;
         if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder_for(cb, ANTFLY_METAL_COMPUTE_SOURCE_FFN);
         if (encoder == nil) return -6;
-        antfly_metal_planned_encoder_range accesses[3];
-        if (antfly_metal_planned_range_make(updates, updates_offset, updates_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -7) != 0 ||
-            antfly_metal_planned_range_make(weights, weights_offset, route_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -7) != 0 ||
-            antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -7) != 0 ||
-            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -7) != 0) return -7;
         id<MTLBuffer> ids = ids_handle != NULL ? (__bridge id<MTLBuffer>)ids_handle : weights;
         id<MTLBuffer> scale = scale_handle != NULL ? (__bridge id<MTLBuffer>)scale_handle : weights;
         if (scale_handle != NULL && (ids_offset > ids.length || route_bytes > ids.length - ids_offset ||
             scale_offset > scale.length || expert_count * sizeof(float) > scale.length - scale_offset)) return -4;
+        // The route ids and the expert scale are read too; with resource
+        // barriers an undeclared one would not be ordered after its producer.
+        antfly_metal_planned_encoder_range accesses[5];
+        size_t access_count = 3;
+        if (antfly_metal_planned_range_make(updates, updates_offset, updates_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -7) != 0 ||
+            antfly_metal_planned_range_make(weights, weights_offset, route_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -7) != 0 ||
+            antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -7) != 0) return -7;
+        if (scale_handle != NULL) {
+            if (antfly_metal_planned_range_make(ids, ids_offset, route_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[3], -7) != 0 ||
+                antfly_metal_planned_range_make(scale, scale_offset, expert_count * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[4], -7) != 0) return -7;
+            access_count = 5;
+        }
+        if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, access_count, -7) != 0) return -7;
         if (scale_handle != NULL && !frame_owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, ids) != 0 ||
             antfly_metal_decode_runtime_retain_frame_resource(runtime, scale) != 0)) return -5;
         const antfly_metal_route_reduce_params params = { .rows = (uint32_t)rows, .top_k = (uint32_t)top_k, .dim = (uint32_t)dim, .has_scale = scale_handle != NULL ? 1u : 0u };
@@ -66793,7 +66803,7 @@ int antfly_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         // the first expert dispatch (and after the optional prefetch fence),
         // so a preceding shared/router producer and a following post-MoE
         // consumer cannot race the input, route, scale, or output ranges.
-        antfly_metal_planned_encoder_range external_accesses[5];
+        antfly_metal_planned_encoder_range external_accesses[8];
         size_t external_access_count = 0;
 #define ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(access_buffer, offset, bytes, kind) do { \
             if (antfly_metal_planned_range_make( \
@@ -66817,6 +66827,23 @@ int antfly_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         }
         ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
             output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE);
+        // The expert workspace slots are shared by every routed layer. The
+        // first dispatch writes one of them, so they are declared too: an
+        // operation beside the MoE on the concurrent encoder that touches
+        // them is then ordered by the tracker, not by the fence alone.
+        {
+            static const int workspace_slots[] = {
+                ANTFLY_METAL_GRAPH_PLAN_MOE_GATE_SLOT,
+                ANTFLY_METAL_GRAPH_PLAN_MOE_UP_SLOT,
+                ANTFLY_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT,
+            };
+            for (size_t w = 0; w < sizeof(workspace_slots) / sizeof(workspace_slots[0]); w++) {
+                id<MTLBuffer> slot = runtime->graph_plan_buffers[workspace_slots[w]];
+                if (slot == nil) continue;
+                ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
+                    slot, 0, (size_t)slot.length, ANTFLY_METAL_PLANNED_RANGE_WRITE);
+            }
+        }
 #undef ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS
         if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(
                 runtime, external_accesses, external_access_count, -18) != 0)
