@@ -60,7 +60,7 @@ if [[ "$stage" == release ]]; then
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
-        runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
+        runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test query-contract-test
         common-http-retained-io-test antfly-api-execution-budget-test
         history-control-entry-test changefeed-http-test antfly-usermgr-test
         antfly-storage-owner-test antfly-storage-owner-source-test antfly-storage-hot-standby-test
@@ -296,6 +296,8 @@ if [[ "$stage" == release ]]; then
         "retrieval agent revocation stops remote query, tree and web tools before handoff"
         "retrieval agent revocation takes precedence over failed model and owner calls"
         "httpx agent generation queue releases revoked sources before dispatch"
+        "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant"
+        "api query contract global distance bounds survive worker transport"
         "httpx agent generation queue returns permits on timeout cancellation and shutdown"
         "httpx agent generation never offers replay after a previous model submission"
         "httpx agent generation requires readmission after a producer changes"

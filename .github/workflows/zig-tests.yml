@@ -917,7 +917,7 @@ jobs:
           antfly-native-ranked-hydration-test opaque-read-session-abi-integration-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
-          antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
+          antfly-api-artifact-http-test antfly-resolver-adjudication-api-test query-contract-test
           antfly-storage-contract-bin leann-storage-bench -Dlocal-inference=false -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Verify CLI compilation and catalog checkpoint recovery

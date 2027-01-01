@@ -263,6 +263,16 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         "httpx agent generation never offers replay after a previous model submission",
         "httpx agent generation requires readmission after a producer changes",
     )
+    delivery = (
+        "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant",
+        "api query contract global distance bounds survive worker transport",
+    )
+    for owner in ("antfly-api-artifact-http-test", "query-contract-test"):
+        assert owner in ladder
+        assert owner in workflow
+    for name in delivery:
+        assert name in migration.AUTHORIZATION_TESTS
+        assert f'"{name}"' in ladder
     providers = (
         "retrieval agent revocation while a sink blocks stops further events",
         "retrieval agent revocation stops remote query, tree and web tools before handoff",
@@ -285,7 +295,7 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         assert name in migration.AUTHORIZATION_TESTS
         assert name.startswith(prefixes), name
     assert set(generation) <= set(migration.AUTHORIZATION_TESTS)
-    for name in (close, admission, embedding, *providers, *generation):
+    for name in (close, admission, embedding, *providers, *generation, *delivery):
         incomplete = "".join(row for key, row in checks.items() if key != name)
         with pytest.raises(ValueError, match=name):
             gate.engine_checks(

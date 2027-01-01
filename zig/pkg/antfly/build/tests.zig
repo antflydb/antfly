@@ -4001,6 +4001,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "external lake native released filesystem objects migrate",
         "api http server join partition worker tracks matched right ids",
         "query builder runtime preflight injects mandatory row filter",
+        "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant",
         "artifact graph expansion",
         "api http point lookup retries bounded local readiness races",
         "distributed graph root probe retires resolved keys between shard waves",
