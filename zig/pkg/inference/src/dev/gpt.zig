@@ -50,6 +50,9 @@ const Options = struct {
     prefill_logits_path: ?[]const u8 = null,
     print_token_ids: bool = false,
     print_prompt_token_ids: bool = false,
+    /// `--raw-prompt`: the prompt is the model's input text as given, with
+    /// no chat template or message formatting.
+    raw_prompt: bool = false,
     /// `--f32-activations`: native quantized projections keep F32
     /// activation rows (the reference arm for activation quantization).
     f32_activations: bool = false,
@@ -87,6 +90,8 @@ const Options = struct {
                 result.cache_dtype = args[i];
             } else if (std.mem.eql(u8, arg, "--print-prompt-token-ids")) {
                 result.print_prompt_token_ids = true;
+            } else if (std.mem.eql(u8, arg, "--raw-prompt")) {
+                result.raw_prompt = true;
             } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--audio") or std.mem.eql(u8, arg, "--video")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgument;
@@ -170,6 +175,7 @@ fn servedArguments(
     try argv.appendSlice(allocator, opts.media[0..opts.media_count]);
     try argv.appendSlice(allocator, &.{ "--print-timing", "--print-finish-reason", "--print-token-count" });
     if (common.raw) try argv.append(allocator, "--no-chat-template");
+    if (opts.raw_prompt) try argv.append(allocator, "--raw-prompt");
     if (opts.ignore_eos) try argv.append(allocator, "--ignore-eos");
     if (opts.prefill_chunk_size) |rows| try argv.appendSlice(allocator, &.{ "--prefill-chunk-size", rows });
     if (opts.prefill_logits_path) |path| try argv.appendSlice(allocator, &.{ "--prefill-logits-f32le", path });

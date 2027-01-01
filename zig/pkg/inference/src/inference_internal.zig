@@ -235,6 +235,8 @@ test "transnetv2 shot detection declarations" {
     _ = native_nemotron3_diarization;
     _ = @import("pipelines/log_mel_graph.zig");
     _ = @import("native_parakeet.zig");
+    _ = @import("architectures/conformer_ops.zig");
+    _ = @import("pipelines/audio.zig");
 }
 
 test "plan compute declarations" {

@@ -82,7 +82,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "eval-gemmarilla-span", .summary = "<train.jsonl> <calibration.jsonl> <heldout.jsonl> --encoder DIR [--verified] [--top-k K] [--warmup N]: CUDA extraction, oracle recall and abstention (--model HEAD)", .run = @import("gemmarilla_span.zig").evaluate },
             .{ .name = "eval-gemmarilla", .summary = "<train.jsonl> <heldout.jsonl> [--projection FILE] [--full-reader FILE] [--control-reader FILE] [--decoder DIR] [--max-tokens N] [--counterfactuals] [--span-head DIR --encoder DIR --prompts FILE --task NAME]: paired CUDA reader evaluation (--model reader.safetensors)", .run = @import("gemmarilla_eval.zig").evaluate },
             .{ .name = "train-gemmarilla", .summary = "<examples.jsonl> <output> [--epochs N] [--lr F] [--decoder DIR] [--resume FILE] [--full-reader] [--counterfactual-weight F]: CUDA reader tuning (--model reader.safetensors)", .run = @import("gemmarilla.zig").train },
-            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--image|--audio|--video PATH]... [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
+            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--image|--audio|--video PATH]... [--backend native|metal|cuda] [--max-tokens N] [--raw] [--raw-prompt] [--repeat N] [--ignore-eos] [--print-token-ids] [--print-prompt-token-ids] [--prefill-logits-f32le PATH] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
             .{ .name = "rerank", .summary = "--input <file.json> [--batch B] [--repeat N] [--vary] [--eager|--compare] [--backend native|metal|cuda]: one query (--input repeats) against N documents through a Qwen3 generative reranker", .run = @import("gpt_rerank.zig").rerank },
             .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
             .{ .name = "mtp-pair", .summary = "<draft-model-dir>: GGUF coverage of both models and the Gemma 4 MTP target/assistant compatibility verdict", .run = mtpPair },
@@ -101,6 +101,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
         .parakeet => &.{
             .{ .name = "transcribe", .summary = "<audio> [flags]: Parakeet transcription", .run = parakeetTranscribe },
             .{ .name = "export", .summary = "<f16|q8_0|q4_0|q4_k> [--output PATH]: write model.<FORMAT>.gguf beside the checkpoint", .run = parakeetExport },
+            .{ .name = "diarize", .summary = "<audio>... [--backend native|metal|cuda] [--profile NAME] [--format rttm|json|probs] [--output PATH]: Nemotron 3 or Sortformer speaker diarization", .run = parakeetDiarize },
         },
         else => &.{},
     };
@@ -130,6 +131,16 @@ fn parakeetExport(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
     if (precision == .f32) return usageError("f32 is the checkpoint itself");
     const written = try native_parakeet.exportVariant(allocator, io, args.model, precision, if (args.rest.len == 3) args.rest[2] else null);
     allocator.free(written);
+}
+
+/// The diarizers share the FastConformer and its front end, so they build
+/// with this family.
+fn parakeetDiarize(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ "--model", args.model });
+    try argv.appendSlice(allocator, args.rest);
+    try @import("../native_nemotron3_diarization.zig").diarizeMain(allocator, io, argv.items);
 }
 
 fn usageError(message: []const u8) error{InvalidArguments} {

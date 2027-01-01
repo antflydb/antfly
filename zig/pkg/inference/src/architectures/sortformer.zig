@@ -230,7 +230,30 @@ pub fn embedTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, conf
 /// look-back, chunk and look-ahead). Returns speaker logits
 /// `[rows * subsampling_factor, num_speakers]`, each frame's repeated per
 /// sub-frame, on the host. Caller frees.
-pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, embeds: []const f32, rows: usize) ![]f32 {
+/// The FastConformer's checkpoint-only state between steps: projected
+/// relative positions and folded depthwise convolutions, on the backend that
+/// runs the steps.
+pub const Caches = struct {
+    positions: parakeet.PositionCache,
+    convolutions: parakeet.ConvolutionCache,
+
+    pub fn init(allocator: std.mem.Allocator) Caches {
+        return .{ .positions = .{ .allocator = allocator }, .convolutions = .{ .owner_allocator = allocator } };
+    }
+
+    pub fn deinit(self: *Caches, cb: *const ComputeBackend, allocator: std.mem.Allocator) void {
+        self.convolutions.deinit(cb, allocator);
+        self.positions.deinit(cb);
+    }
+};
+
+/// Fill `caches` for steps of up to `rows` embedded frames, so a step makes
+/// the same backend calls on its first run as on every later one.
+pub fn warmCaches(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, rows: usize, caches: *Caches) !void {
+    try parakeet.warmEncoderCaches(cb, allocator, fastConformer(config), rows, &caches.positions, &caches.convolutions);
+}
+
+pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, embeds: []const f32, rows: usize, caches: ?*Caches) ![]f32 {
     const d: usize = config.hidden_size;
     if (rows == 0 or embeds.len != rows * d) return error.InvalidInputShape;
     var w = Weights{ .cb = cb };
@@ -244,7 +267,7 @@ pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
     // The first conformer block reads the step input several times; move it
     // to the device once.
     const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(scaled, &.{ @intCast(rows), @intCast(d) }));
-    const encoded = try parakeet.encodeLayers(cb, allocator, fastConformer(config), input, rows);
+    const encoded = try parakeet.encodeLayers(cb, allocator, fastConformer(config), input, rows, if (caches) |value| &value.positions else null, if (caches) |value| &value.convolutions else null);
     defer cb.free(encoded);
 
     const h: usize = config.head_hidden_size;

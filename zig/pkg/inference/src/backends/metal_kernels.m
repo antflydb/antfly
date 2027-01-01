@@ -285,13 +285,19 @@ static __attribute__((always_inline)) inline void antfly_metal_observe_dispatch(
         threads.width, threads.height, threads.depth, antfly_metal_binding_overflow);
 }
 
+// Orders a dispatch on a concurrent planned encoder that its operation did
+// not declare accesses for; defined with the planned range tracker.
+static void antfly_metal_planned_dispatch_fence(id<MTLComputeCommandEncoder> encoder);
+
 static __attribute__((always_inline)) inline void antfly_metal_dispatch_threads(id<MTLComputeCommandEncoder> encoder, MTLSize grid, MTLSize threads) {
     antfly_metal_observe(0);
+    antfly_metal_planned_dispatch_fence(encoder);
     [encoder dispatchThreads:grid threadsPerThreadgroup:threads];
     antfly_metal_observe_dispatch(encoder, grid, threads, 0);
 }
 static __attribute__((always_inline)) inline void antfly_metal_dispatch_threadgroups(id<MTLComputeCommandEncoder> encoder, MTLSize groups, MTLSize threads) {
     antfly_metal_observe(0);
+    antfly_metal_planned_dispatch_fence(encoder);
     [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
     antfly_metal_observe_dispatch(encoder, groups, threads, 1);
 }
@@ -2177,7 +2183,6 @@ typedef struct antfly_metal_decode_runtime {
     BOOL apple_simdgroup_device;
     antfly_metal_q6_screen q6_screen;
     BOOL tiled_projection_initialized;
-    BOOL tiled_projection_trial_reported;
     id<MTLComputePipelineState> tiled_input_pack, tiled_projection;
     id<MTLBuffer> tiled_input;
     // Head-width-512 prefill reads K/V rows at the contiguous base when a
@@ -2205,6 +2210,11 @@ typedef struct antfly_metal_decode_runtime {
     // without changing another model loaded in the same process.
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
+    // On a concurrent planned encoder: the operation that just declared its
+    // accesses may issue its first dispatch unfenced, and a dispatch issued
+    // without declared accesses leaves the next dispatch to wait for it.
+    BOOL planned_dispatch_declared;
+    BOOL planned_dispatch_fence_pending;
     BOOL grouped_flash_prefill;
     /// A loaded model whose release evidence covers the chunked flash
     /// prefill (`antfly_metal_configure_prefill_sg`) takes it without the
@@ -2698,6 +2708,8 @@ typedef struct antfly_metal_decode_runtime {
     uint64_t active_frame_planned_compute_scope_count;
     uint64_t active_frame_planned_barrier_count;
     uint64_t active_frame_planned_global_barrier_count;
+    uint64_t active_frame_planned_declared_dispatches;
+    uint64_t active_frame_planned_undeclared_dispatches;
     uint64_t active_frame_planned_resource_barrier_count;
     uint64_t active_frame_planned_barrier_resource_count;
     uint64_t active_frame_planned_access_prepare_calls;
@@ -4670,6 +4682,19 @@ static void antfly_metal_apply_resident_experts_policy(antfly_metal_decode_runti
     }
     runtime->a4b_concurrent_hazard_requested =
         ANTFLY_METAL_A4B_SCHEDULE(runtime, "concurrent_hazard");
+    // A runtime whose routed experts are resident encodes planned frames on
+    // the concurrent encoder: the shared FFN and the routed experts branch
+    // from the same input, so its frames have independent work to overlap
+    // (A4B, served, M4 Max, 2026-12-31, the same tokens: the 194-token first
+    // token 204.4 to 201.3 ms, decode after it 10.05 to 9.88 ms a token).
+    // Dense frames are a dependency chain, and there the encoder's barriers
+    // cost 5 to 7% of a decode token (E2B, E4B), so other runtimes stay
+    // serial. Dispatches that declare no accesses are fenced
+    // (`antfly_metal_planned_dispatch_fence`). The dispatch type changes
+    // only at a frame boundary.
+    if (runtime->active_frame_cb == nil && runtime->submitted_frame_cb == nil)
+        runtime->concurrent_planned_dispatch_force_enabled =
+            runtime->resident_experts && !antfly_metal_a4b_schedule_off("concurrent_hazard");
     antfly_metal_refresh_concurrent_planned_dispatch_policy(runtime);
 }
 
@@ -25695,20 +25720,30 @@ static NSString *antfly_metal_shader_source(void) {
            "            for (uint i = lane; i < 8u * SLICE; i += 32u) { const uint r = i / SLICE; const uint d = i - r * SLICE; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d0 + d] = so[i] / lr; } }\n"
            "        }\n"
            "    }\n"
-           "}kernel void antfly_prefill_attention_sg8_hd64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<64u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "}kernel void antfly_prefill_attention_sg8_hd64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 grid_group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 31u) / 32u;\n"
+           "    const uint group = grid_group.x + grid_group.y * tiles;\n"
+           "    antfly_prefill_attention_sg8<64u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_sg8_hd96(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<96u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_sg8_hd96(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 grid_group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 31u) / 32u;\n"
+           "    const uint group = grid_group.x + grid_group.y * tiles;\n"
+           "    antfly_prefill_attention_sg8<96u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_sg8_hd128(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<128u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_sg8_hd128(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 grid_group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 31u) / 32u;\n"
+           "    const uint group = grid_group.x + grid_group.y * tiles;\n"
+           "    antfly_prefill_attention_sg8<128u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_dsplit_hd256(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_dsplit<256u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_dsplit_hd256(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 grid_group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 7u) / 8u;\n"
+           "    const uint group = grid_group.x + grid_group.y * tiles;\n"
+           "    antfly_prefill_attention_dsplit<256u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_dsplit_hd512(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_dsplit_hd512(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 grid_group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 7u) / 8u;\n"
+           "    const uint group = grid_group.x + grid_group.y * tiles;\n"
+           "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
            // tile-codegen:end attention.prefill_sg8 family
            // tile-codegen:begin attention.metal_paged_compatibility family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -28450,6 +28485,8 @@ static void antfly_metal_decode_runtime_reset_planned_access_profile(antfly_meta
     runtime->active_frame_planned_access_barriers = 0;
     runtime->active_frame_planned_access_nanos = 0;
     runtime->active_frame_planned_global_barrier_count = 0;
+    runtime->active_frame_planned_declared_dispatches = 0;
+    runtime->active_frame_planned_undeclared_dispatches = 0;
     runtime->active_frame_planned_resource_barrier_count = 0;
     runtime->active_frame_planned_barrier_resource_count = 0;
 }
@@ -28462,7 +28499,7 @@ static void antfly_metal_decode_runtime_print_planned_access_profile(antfly_meta
     const double avg_us = (double)runtime->active_frame_planned_access_nanos / (double)calls / 1000.0;
     fprintf(
         stderr,
-        "metal_planned_access_profile: calls=%llu:accesses=%llu:range_scans=%llu:conflicts=%llu:raw=%llu:war=%llu:waw=%llu:capacity_flushes=%llu:barriers=%llu:global_barriers=%llu:resource_barriers=%llu:barrier_resources=%llu:total_ms=%.3f:avg_us=%.3f\n",
+        "metal_planned_access_profile: calls=%llu:accesses=%llu:range_scans=%llu:conflicts=%llu:raw=%llu:war=%llu:waw=%llu:capacity_flushes=%llu:barriers=%llu:global_barriers=%llu:resource_barriers=%llu:barrier_resources=%llu:declared_dispatches=%llu:undeclared_dispatches=%llu:total_ms=%.3f:avg_us=%.3f\n",
         (unsigned long long)runtime->active_frame_planned_access_prepare_calls,
         (unsigned long long)runtime->active_frame_planned_access_ranges,
         (unsigned long long)runtime->active_frame_planned_access_range_scans,
@@ -28475,6 +28512,8 @@ static void antfly_metal_decode_runtime_print_planned_access_profile(antfly_meta
         (unsigned long long)runtime->active_frame_planned_global_barrier_count,
         (unsigned long long)runtime->active_frame_planned_resource_barrier_count,
         (unsigned long long)runtime->active_frame_planned_barrier_resource_count,
+        (unsigned long long)runtime->active_frame_planned_declared_dispatches,
+        (unsigned long long)runtime->active_frame_planned_undeclared_dispatches,
         total_ms,
         avg_us
     );
@@ -28610,9 +28649,34 @@ static void antfly_metal_record_global_planned_barrier(
     if (runtime == NULL) return;
     runtime->active_frame_planned_barrier_count += 1;
     runtime->active_frame_planned_global_barrier_count += 1;
+    runtime->planned_dispatch_fence_pending = NO;
     if (antfly_metal_planned_access_profile_enabled(runtime)) {
         runtime->active_frame_planned_access_barriers += 1;
     }
+}
+
+// A concurrent planned encoder overlaps dispatches the range tracker finds
+// independent, so it is only as safe as the declarations it is given. The
+// first dispatch after an operation declares its accesses
+// (`prepare_planned_compute_accesses`) runs where the tracker placed it.
+// Any other dispatch (an operation that declares nothing, or a later
+// dispatch of a multi-dispatch operation) waits for all earlier work, and
+// the next dispatch waits for it: undeclared work runs as it would on a
+// serial encoder.
+static void antfly_metal_planned_dispatch_fence(id<MTLComputeCommandEncoder> encoder) {
+    antfly_metal_decode_runtime *runtime = antfly_metal_active_encoder_runtime;
+    if (__builtin_expect(runtime == NULL || !runtime->concurrent_planned_dispatch_enabled, 1)) return;
+    if (encoder != runtime->active_planned_compute_encoder) return;
+    if (runtime->planned_dispatch_declared) {
+        runtime->planned_dispatch_declared = NO;
+        runtime->active_frame_planned_declared_dispatches += 1;
+        return;
+    }
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    antfly_metal_record_global_planned_barrier(runtime);
+    antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
+    runtime->planned_dispatch_fence_pending = YES;
+    runtime->active_frame_planned_undeclared_dispatches += 1;
 }
 
 static bool antfly_metal_encode_resource_barrier(
@@ -28660,6 +28724,13 @@ static int antfly_metal_decode_runtime_prepare_planned_compute_accesses(
 ) {
     if (runtime == NULL || accesses == NULL || access_count == 0) return 0;
     if (runtime->active_frame_cb == nil || runtime->active_planned_compute_encoder == nil) return 0;
+    runtime->planned_dispatch_declared = NO;
+    if (runtime->planned_dispatch_fence_pending && antfly_metal_concurrent_planned_dispatch_enabled(runtime)) {
+        // The previous dispatch declared nothing: order this operation after it.
+        [runtime->active_planned_compute_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        antfly_metal_record_global_planned_barrier(runtime);
+        antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
+    }
 
     const bool collect_profile = antfly_metal_planned_access_profile_enabled(runtime);
     const uint64_t profile_start_ns = collect_profile ? antfly_metal_clock_monotonic_nanos() : 0;
@@ -28771,6 +28842,7 @@ static int antfly_metal_decode_runtime_prepare_planned_compute_accesses(
         runtime->active_planned_compute_ranges[runtime->active_planned_compute_range_count] = access;
         runtime->active_planned_compute_range_count += 1;
     }
+    runtime->planned_dispatch_declared = YES;
     if (collect_profile) {
         const uint64_t profile_end_ns = antfly_metal_clock_monotonic_nanos();
         if (profile_end_ns >= profile_start_ns) {
@@ -28794,6 +28866,26 @@ int antfly_metal_decode_runtime_force_planned_compute_barrier(antfly_metal_decod
     }
     antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
     return 0;
+}
+
+// Test entries. The probe runs the dispatch fence on the active planned
+// encoder as a dispatch would, after declaring one read of a runtime buffer
+// when `declare` is set, and returns the planned barriers placed.
+int antfly_metal_decode_runtime_concurrent_planned_dispatch_active(antfly_metal_decode_runtime *runtime) {
+    return antfly_metal_concurrent_planned_dispatch_enabled(runtime) ? 1 : 0;
+}
+
+int antfly_metal_planned_dispatch_fence_probe(antfly_metal_decode_runtime *runtime, int declare) {
+    if (runtime == NULL || runtime->active_planned_compute_encoder == nil) return -1;
+    const uint64_t before = runtime->active_frame_planned_barrier_count;
+    if (declare) {
+        antfly_metal_planned_encoder_range range;
+        if (antfly_metal_planned_range_make(runtime->optional_dummy_buffer, 0, sizeof(float),
+                ANTFLY_METAL_PLANNED_RANGE_READ, &range, -2) != 0 ||
+            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, &range, 1, -3) != 0) return -3;
+    }
+    antfly_metal_planned_dispatch_fence(runtime->active_planned_compute_encoder);
+    return (int)(runtime->active_frame_planned_barrier_count - before);
 }
 
 // A shared planned encoder can use MTLDispatchTypeConcurrent. Range tracking
@@ -29467,6 +29559,8 @@ int antfly_metal_decode_runtime_begin_planned_compute_scope(antfly_metal_decode_
         runtime->active_planned_compute_source = source;
         runtime->active_planned_compute_region = region;
         antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
+        runtime->planned_dispatch_declared = NO;
+        runtime->planned_dispatch_fence_pending = NO;
         runtime->compute_encoder_count += 1;
         runtime->active_frame_compute_encoder_count += 1;
         runtime->active_frame_planned_compute_scope_count += 1;
@@ -35452,21 +35546,21 @@ static bool antfly_metal_encode_tiled_q4_projection(antfly_metal_decode_runtime 
     id<MTLComputeCommandEncoder> encoder, const antfly_metal_quant_matmul_descriptor *p) {
     const size_t k = p->in_dim, n = p->out_dim, rows = p->rows;
     if (!runtime->apple_simdgroup_device) return false;
-    const bool trial = runtime->grouped_flash_prefill &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4"));
     if (rows < 128 || rows > 2048 ||
         k % 64 != 0 || n % 64 != 0 || p->slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY ||
         p->format != ANTFLY_METAL_QUANT_FORMAT_Q4_0 || p->epilogue != ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_NONE ||
         p->input_dtype != ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 ||
         p->output_dtype != ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 || p->sumsq_buffer != nil ||
         runtime->active_frame_cb == nil || antfly_metal_concurrent_planned_dispatch_enabled(runtime)) return false;
-    const bool residual = (n == 1536 || n == 2560) && (k == 2048 || k == 4096 || k == 6144 || k == 10240 || k == 12288);
-    const bool attention = (k == 1536 || k == 2560) && (n == 256 || n == 512 || n == 1024 || n == 2048 || n == 4096);
-    const bool expansion = k == 2560 && n == 10240;
-    const bool trial_shape = trial &&
-        ((k == 2816 && (n == 512 || n == 1024 || n == 2048 || n == 2112 || n == 4096 || n == 8192)) ||
-         (n == 2816 && (k == 1024 || k == 2048 || k == 2112 || k == 4096 || k == 8192)));
-    if (!residual && !attention && !expansion && !trial_shape) return false;
+    // Only the attention projections from 1,536 inputs (Q, K and V) are
+    // faster here than on the general Q4 matrix route.
+    // Served, M4 Max, 2026-12-31, the same tokens either way: E2B's 190- and
+    // 3,473-token first tokens gain 1.0 and 3.2 ms from these; its residual
+    // projections (into 1,536) lose 1.1 and 2.4 ms, and E4B's 2,560-wide
+    // attention, residual and expansion shapes lose 2.6, 1.2 and 0 ms at 190
+    // tokens (113.5 ms with all of them, 109.3 without).
+    const bool attention = k == 1536 && (n == 256 || n == 512 || n == 1024 || n == 2048 || n == 4096);
+    if (!attention) return false;
     // The generic dispatcher also accepts raw weights and views into expert banks.
     // Take only the immutable matrix named by this prepared slot.
     if (!antfly_metal_quant_linear_slot_prepared(runtime, p->slot) ||
@@ -35509,10 +35603,6 @@ static bool antfly_metal_encode_tiled_q4_projection(antfly_metal_decode_runtime 
         p->output_buffer, p->output_offset, dims, sizeof(dims));
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(n / 32, padded / 32, 1), MTLSizeMake(32, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    if (trial_shape && !runtime->tiled_projection_trial_reported) {
-        fprintf(stderr, "metal_prefill_packed_dense_q4: rows=%zu in=%zu out=%zu\n", rows, k, n);
-        runtime->tiled_projection_trial_reported = YES;
-    }
     return true;
 }
 
@@ -38506,6 +38596,17 @@ static size_t antfly_metal_prefill_sg8_rows(size_t head_dim) {
     return head_dim > 128u ? 8u : 32u;
 }
 
+// The description's grid (`prefill_attention.linearGridFrom`): with more
+// than one KV head and from 8,192 keys, one dimension, query tile fastest
+// then head, so the threadgroups in flight read one KV head; otherwise
+// `(tiles, heads)`. The entry maps both to the same tile and head.
+static MTLSize antfly_metal_prefill_sg8_grid(size_t q_len, size_t kv_tokens, size_t num_heads, size_t num_kv_heads, size_t head_dim) {
+    const size_t rows = antfly_metal_prefill_sg8_rows(head_dim);
+    const size_t tiles = (q_len + rows - 1u) / rows;
+    if (num_kv_heads > 1u && kv_tokens >= 8192u) return MTLSizeMake(tiles * num_heads, 1, 1);
+    return MTLSizeMake(tiles, num_heads, 1);
+}
+
 static bool antfly_metal_handwritten_flash_prefill_eligible(
     antfly_metal_decode_runtime *runtime,
     uint32_t format,
@@ -40080,8 +40181,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
+        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_tokens, num_heads, num_kv_heads, head_dim), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
@@ -49071,8 +49171,7 @@ static int antfly_metal_apply_attention_f32_device(
                     [encoder setBytes:&prefill_params length:sizeof(prefill_params) atIndex:6];
                     [encoder setBytes:&no_spans length:sizeof(no_spans) atIndex:7];
                     [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-                    const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
-                    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
+                    antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_len, num_heads, num_kv_heads, head_dim), MTLSizeMake(128u, 1, 1));
                     antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
                     if (frame_owned) {
                         antfly_metal_commit(command_buffer);
@@ -58222,6 +58321,8 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
         // 1) sized to the tiles layout actually built, not max_tiles' worst
         // case. The direct-dispatch timing hooks do not see indirect grids.
         antfly_metal_encoder_timing_note_dispatch(encoder);
+        // Ordered like a direct dispatch on a concurrent planned encoder.
+        antfly_metal_planned_dispatch_fence(encoder);
         [encoder dispatchThreadgroupsWithIndirectBuffer:tiles indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(mm_threads, 1, 1)];
         if (planned_encoder) return 0;
         [encoder endEncoding];
@@ -58259,15 +58360,23 @@ int antfly_metal_decode_runtime_moe_route_reduce_device(
         const BOOL planned_encoder = encoder != nil;
         if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder_for(cb, ANTFLY_METAL_COMPUTE_SOURCE_FFN);
         if (encoder == nil) return -6;
-        antfly_metal_planned_encoder_range accesses[3];
-        if (antfly_metal_planned_range_make(updates, updates_offset, updates_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -7) != 0 ||
-            antfly_metal_planned_range_make(weights, weights_offset, route_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -7) != 0 ||
-            antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -7) != 0 ||
-            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -7) != 0) return -7;
         id<MTLBuffer> ids = ids_handle != NULL ? (__bridge id<MTLBuffer>)ids_handle : weights;
         id<MTLBuffer> scale = scale_handle != NULL ? (__bridge id<MTLBuffer>)scale_handle : weights;
         if (scale_handle != NULL && (ids_offset > ids.length || route_bytes > ids.length - ids_offset ||
             scale_offset > scale.length || expert_count * sizeof(float) > scale.length - scale_offset)) return -4;
+        // The route ids and the expert scale are read too; with resource
+        // barriers an undeclared one would not be ordered after its producer.
+        antfly_metal_planned_encoder_range accesses[5];
+        size_t access_count = 3;
+        if (antfly_metal_planned_range_make(updates, updates_offset, updates_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -7) != 0 ||
+            antfly_metal_planned_range_make(weights, weights_offset, route_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -7) != 0 ||
+            antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -7) != 0) return -7;
+        if (scale_handle != NULL) {
+            if (antfly_metal_planned_range_make(ids, ids_offset, route_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[3], -7) != 0 ||
+                antfly_metal_planned_range_make(scale, scale_offset, expert_count * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[4], -7) != 0) return -7;
+            access_count = 5;
+        }
+        if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, access_count, -7) != 0) return -7;
         if (scale_handle != NULL && !frame_owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, ids) != 0 ||
             antfly_metal_decode_runtime_retain_frame_resource(runtime, scale) != 0)) return -5;
         const antfly_metal_route_reduce_params params = { .rows = (uint32_t)rows, .top_k = (uint32_t)top_k, .dim = (uint32_t)dim, .has_scale = scale_handle != NULL ? 1u : 0u };
@@ -66694,7 +66803,7 @@ int antfly_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         // the first expert dispatch (and after the optional prefetch fence),
         // so a preceding shared/router producer and a following post-MoE
         // consumer cannot race the input, route, scale, or output ranges.
-        antfly_metal_planned_encoder_range external_accesses[5];
+        antfly_metal_planned_encoder_range external_accesses[8];
         size_t external_access_count = 0;
 #define ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(access_buffer, offset, bytes, kind) do { \
             if (antfly_metal_planned_range_make( \
@@ -66718,6 +66827,23 @@ int antfly_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         }
         ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
             output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE);
+        // The expert workspace slots are shared by every routed layer. The
+        // first dispatch writes one of them, so they are declared too: an
+        // operation beside the MoE on the concurrent encoder that touches
+        // them is then ordered by the tracker, not by the fence alone.
+        {
+            static const int workspace_slots[] = {
+                ANTFLY_METAL_GRAPH_PLAN_MOE_GATE_SLOT,
+                ANTFLY_METAL_GRAPH_PLAN_MOE_UP_SLOT,
+                ANTFLY_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT,
+            };
+            for (size_t w = 0; w < sizeof(workspace_slots) / sizeof(workspace_slots[0]); w++) {
+                id<MTLBuffer> slot = runtime->graph_plan_buffers[workspace_slots[w]];
+                if (slot == nil) continue;
+                ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
+                    slot, 0, (size_t)slot.length, ANTFLY_METAL_PLANNED_RANGE_WRITE);
+            }
+        }
 #undef ANTFLY_PLAN_MAPPED_MOE_EXTERNAL_ACCESS
         if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(
                 runtime, external_accesses, external_access_count, -18) != 0)
@@ -80358,8 +80484,7 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
+        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_tokens, num_heads, num_kv_heads, head_dim), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);

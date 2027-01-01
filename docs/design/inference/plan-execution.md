@@ -1062,27 +1062,28 @@ to host features with a warning. Parakeet plans are off when section
 profiling is on.
 
 On Metal a guided Parakeet encoder forward is one segment. Three things
-ended it before, each with a switch that restores the old calls:
+ended it before:
 
 - The relative-position scores returned a struct with an optional mass
   tensor, which a plan cannot defer. `relativeScoreProbabilitiesF32` returns
   the probabilities alone (`ANTFLY_RELATIVE_SCORE_PROBABILITIES=0`).
 - `relu` on the subsampling stage's four-dimensional images read them back
-  to the host. The stage applies it to a `[channels, height * width]` view
-  (`ANTFLY_PARAKEET_FLAT_RELU=0`).
+  to the host. The stage applies it to a `[channels, height * width]` view.
 - The two 1x1 convolutions ran in the general convolution kernel, one
   thread per output. Where the backend trait `pointwise_conv_as_linear` is
-  set they are a linear over `[height * width, channels]` rows
-  (`ANTFLY_PARAKEET_POINTWISE_LINEAR=0`).
+  set they are a linear over `[height * width, channels]` rows.
 
 A plan is recorded per window length, and served windows are cut at pauses,
 so most requests record one. `ensureDeviceResident` answers by where a
 tensor lives, which a plan never predicts: a recording forward asked the
 backend at each of some 345 calls and ended a segment every time. The
-encoder now calls `residentInput`, which always answers a tensor (the
+encoder calls `residentInput`, which always answers a tensor (the
 resident copy, or a second handle to the same one) and is recorded like any
 other operator. A recording forward is then a handful of segments, about
-the cost of a guided one (`ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0`).
+the cost of a guided one. The switches that restored the old calls for the
+last three went with the move to the shared conformer block
+(`architectures/conformer_ops.zig`, see "Audio encoders on one conformer
+block").
 
 Decoding runs as planned device iterations on a backend of its own (on
 Metal a second store and command queue over the decoder weights, the
@@ -1301,8 +1302,8 @@ names the shortfall. The load plan, the loader and each request resolve
 the envelope separately, which is why the answer is kept rather than
 sampled again. A request that asks for resident placement or a budget is
 not a default and is still refused when it does not fit; the reserve is
-unchanged. `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident
-default whatever the host reports.
+unchanged. There is no override (the former
+`ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK` is deleted).
 The model's own runtime is marked as having its routed experts resident when
 its provider is created (`antfly_metal_decode_runtime_set_resident_experts`,
 `gpt.Config.resident_experts`), and the kernel properties that pay only with
@@ -1601,6 +1602,7 @@ tools by their former commands:
 | `diffusiongemma-ops <dir> <prompt> ...` | `diffusion_gemma generate --model <dir> <prompt> ...` |
 | `a4b-pack <dir> ...` (also `antfly inference a4b-pack`) | `gpt pack --model <dir> ...` |
 | `extract` / `transcribe` / `generate` for one model | `gliner extract`, `whisper transcribe`, `parakeet transcribe`, `gpt generate` |
+| `antfly-inference diarize --model <dir> ...` (shipped CLI only) | also `parakeet diarize --model <dir> ...` (Nemotron 3 and Sortformer, built with the `parakeet` family) |
 | `antfly inference quant-kernel-codegen ...` | Retired; `zig build tile-kernel-codegen -- ...` is the one kernel generator, and the WebGPU quant fixtures are `antfly-inference-dev wgsl-quant-fixtures <path>` |
 | `antfly inference bench-cuda ...` | `antfly-inference-dev bench-cuda ...` (architecture independent, in every dev build) |
 | `antfly inference metal-info` | `antfly-inference-dev metal-info` (architecture independent, in every dev build) |
@@ -4181,14 +4183,12 @@ unquantized activations, so they add a rounding error of llama.cpp's
 size that is not correlated with llama.cpp's: the logit error against
 it does not fall, and near-tied tokens move in both directions.
 
-A4B below 128 rows is where the count could be kept at a price inside
-the bar, so it is: with the tiles everywhere the short set fell from 10
-(13) to 6 (9), with a smaller logit error (0.223 against 0.301). A4B
-packets under 128 rows keep the Q4_0 tensor-core kernel and its pack
-(787 MiB; 83 to 85 against 75 ms at 35 tokens, both ahead of
-llama.cpp's 95).
-`ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS=2` takes the tiles
-and drops the pack.
+A4B below 128 rows first kept the Q4_0 tensor-core kernel and its 787
+MiB pack, because exact matches with llama.cpp on the short set fell
+from 10 (13) to 6 (9) with the tiles. Measured against the BF16 oracle
+instead of llama.cpp, the two are equally close, and the tiles are now
+the only multi-row route (see "Gemma 4 on CUDA against the BF16 oracle,
+2027-01-01").
 
 Greedy ids of the four baseline prompts against the previous build
 (`greedy_ids.sh`): E2B all four unchanged; E4B unchanged at 24, 793 and
@@ -21649,6 +21649,218 @@ What is not done:
   regions (`decoder` runtime, `replay`, `speculative`, `audio_execution`,
   `relative_boundary`) stay fallbacks.
 
+## Audio encoders on one conformer block, 2026-12-28
+
+The audio encoders are moving onto shared, mechanism-named blocks under
+plan execution (#2106):
+
+- one log-mel op family configured per model;
+- one conformer block (`architectures/conformer_ops.zig`);
+- the Whisper, Nemotron 3 and CLAP transformer encoders on the vision
+  block's shared pre-norm layer;
+- CLAP's shifted windows as one windowed-attention mechanism shared with
+  vision.
+
+Order: Parakeet and Sortformer, then the Nemotron 3 diarizer, Gemma 4 and
+EmbeddingGemma 2 audio (both the USM conformer), Whisper's encoder and
+CLAP.
+
+Where the encoders stood, read from the code:
+
+- **Parakeet and Sortformer.** ComputeBackend ops, planned through their
+  models' `plan.Session`.
+- **Nemotron 3.** Its rotary pre-norm transformer encoder, also ops and
+  planned.
+- **Gemma 4 and EmbeddingGemma 2 audio.** No plan anywhere. They run as
+  eager `AudioLayer` and `GroupedAudioBlock` calls, recorded backend tapes
+  (`audioExecution`, `audio_schedule.zig`), the CUDA projector graph, and
+  Metal grouped and pipelined frames.
+- **Whisper's encoder.** Eager inside a Metal frame; only its decoder is
+  planned.
+- **CLAP.** On the host, in hand-built graphs (`clap_graph.zig`) or on the
+  resident path.
+- **Front ends.** Five of them:
+  - NeMo's on the host;
+  - NeMo's on the device (`pipelines/log_mel_graph.zig`, planned);
+  - Whisper's;
+  - CLAP's;
+  - Gemma's host, sparse and device routes.
+
+### Parakeet and Sortformer on the shared block
+
+`conformer_ops.zig` holds the encoder that `architectures/parakeet.zig`
+carried:
+
+- the dense and depthwise-separable subsampling stack;
+- the macaron blocks;
+- Transformer-XL relative attention, with three backend routes: fused,
+  score tiles with an online softmax, and dense with a bias;
+- the GLU and the depthwise conv, with its batch norm folded into the taps;
+- `PositionCache`, `ConvolutionCache` and the section clock.
+
+A model passes its geometry as `Config` and its checkpoint's tensor names
+as a `Names` table. Parakeet's file keeps the `transformers` name table and
+thin wrappers (2,632 to 1,362 lines). The arithmetic and the order of
+backend calls did not change.
+
+Other changes in this step:
+
+- **Sortformer's step caches.** Sortformer's planned steps called the
+  encoder without caches, so every step:
+  - folded the batch norms again, through weight readbacks (`toFloat32`
+    inside the planned step);
+  - rebuilt the sinusoid table;
+  - never engaged Metal's layer frames, which need a ready convolution
+    cache.
+
+  The diarizer model now keeps an eager and a planned cache set. It warms
+  the planned one outside the plan before a step runs, as Parakeet does.
+- **Three route switches removed.** `ANTFLY_PARAKEET_DEFERRED_RESIDENCY`,
+  `ANTFLY_PARAKEET_FLAT_RELU` and `ANTFLY_PARAKEET_POINTWISE_LINEAR` each
+  only kept its default.
+- **A deadlock in long calls, fixed.** A Parakeet call with no decoder lane
+  and more windows than the 64-entry decode queue waited forever in
+  `submitDecode`. Any direct or CLI call over about 32 min in 30 s windows
+  hit it, base included. A full queue now decodes its oldest batch in the
+  caller.
+- **Stacked sequences without the position cache.** When the position
+  cache cannot hold a batch, each layer projects the table over the longest
+  sequence once and the shorter ones read its center rows, as they would
+  from the cache, instead of failing with `UnsupportedOperation`.
+
+Metal, stinkbug (M4 Max, 36 GB):
+
+- Build: pruned dev CLI (`-Ddev-architectures=parakeet`), ReleaseFast,
+  `-Dstrip=true`.
+- Base: 35ac76e8d1 with the `parakeet diarize` subcommand.
+- Clips: LibriSpeech test-clean joins, transcribed in fixed 30 s windows
+  (`--max-chunk-seconds 30`).
+- Timing: medians of warm repeats over three processes of three, base and
+  new interleaved. Every row is the planned path.
+
+| Parakeet | Encoder, base / new (ms) | Transcription, base / new (ms) | Peak footprint, base / new (MiB) | Text and tokens equal | WER |
+|---|---|---|---|---|---|
+| 5 s | 18.44 / 18.51 | 24.47 / 24.53 | 2,777 / 2,778 | yes | 0 |
+| 30 s | 69.22 / 69.32 | 99.17 / 99.50 | 3,137 / 3,137 | yes | 2.33 |
+| 180 s | 1,179.6 / 1,180.9 | 396.0 / 396.6 | 3,318 / 3,315 | yes | 3.16 |
+| 600 s | 2,797.7 / 2,795.9 | 1,424.0 / 1,422.9 | 3,553 / 3,553 | yes | 14.02 |
+| 1,800 s | 5,461 / 5,459 | 4,318.7 / 4,318.5 | 3,817–3,867 / 3,817–3,911 | yes | 10.48 |
+| 3,600 s | deadlock / 9,717 | – / 9,673 | – / 4,406 | – | 8.36 |
+
+How to read the table:
+
+- The encoder column sums the per-window encoder times, which overlap the
+  decode.
+- The 1,800 s footprints are the ranges of the three processes.
+- The word error past 30 s comes from the fixed cuts, not from the model.
+  - The served path cuts windows at pauses, and measured 1.7% at 595 s and
+    1.8% at 1,798 s ("Parakeet and the Nemotron 3 diarizer at depth on
+    Metal").
+  - PyTorch's reference cut into fixed 30 s chunks measured 14.0% at
+    595 s, the same as this row; in one pass it measured 1.1%.
+  - Only the model CLI's direct call cuts at fixed lengths.
+
+Nemotron 3 diarization on the same host:
+
+- Times are warm `diarize` medians in ms.
+- Segments are identical between base and new on every clip.
+- Peak footprint is 602 to 610 MiB in both arms.
+
+| Recording | Base | New |
+|---|---|---|
+| 2 speakers, 180 s | 162.8 | 163.3 |
+| 4 speakers, 180 s | 164.7 | 164.6 |
+| 600 s | 567.5 | 567.4 |
+| 3,600 s | 3,412 | 3,416 |
+
+Tests: the Debug plan test binary (`install-test-plan`) ran on stinkbug
+with `ANTFLY_PARAKEET_MODEL_DIR` and `ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR`
+set. 136 passed, 12 skipped, 0 failed. It covers:
+
+- the `conformer_ops` tests;
+- Parakeet's plan against native eager (hidden max |diff| 4.5e-6);
+- the plan encoder against eager transcription;
+- the batched encoder;
+- concurrent callers;
+- the device TDT decoder;
+- the new long-call test;
+- the diarization plan, raw-audio, accelerated-backend and streamed tests.
+
+The Sortformer step test needs `ANTFLY_SORTFORMER_MODEL_DIR`, and only the
+GB10 has that checkpoint.
+
+CUDA, glowworm (GB10):
+
+- Build: the pruned ReleaseFast dev CLI (`-Ddev-architectures=whisper,parakeet`,
+  `-Dcuda=true`).
+- Bases: the shared 35ac76e8d1 baseline for Parakeet; 35ac76e8d1 with
+  `parakeet diarize` for the diarizers.
+- Timing: warm medians of two rounds, each run after a quiet-GPU wait.
+
+Parakeet, transcription ms, base / new. Transcripts and tokens are
+identical on every clip, and maximum RSS is 2,949 MiB in both arms.
+
+| Clip | Base | New |
+|---|---|---|
+| 5 s | 43.5 | 42.6 |
+| 30 s | 116.2 | 116.3 |
+| 180 s | 447.5 | 447.6 |
+| 600 s | 1,658 (second round) | 1,640 (second round) |
+| 3,600 s | deadlock | 10,628 |
+
+At 600 s the pooled medians were 1,815 base and 1,637 new. That 10% gap
+is noise. The base process of the first round ran every repeat slower
+(1,970 to 2,075 ms), even though the GPU was quiet when it started. The
+second round's base process took 1,639 to 1,718 ms, level with the new
+arm's 1,613 to 1,691 ms.
+
+Diarization, ms, base / new. Segments are identical on every clip.
+
+| Recording | Nemotron 3 | Sortformer |
+|---|---|---|
+| 2 speakers, 180 s | 129.8 / 129.1 | 820 / 797 |
+| 4 speakers, 180 s | 129.6 / 131.5 | 832 / 797 |
+| 600 s | 438 / 426 | 2,928 / 2,802 |
+| 3,600 s | 2,619 / 2,584 | 17,952 / 17,246 |
+
+Sortformer, where the step caches apply, is 3 to 4% faster on every clip.
+Peak RSS is 688 MiB for Nemotron 3 and 761 MiB for Sortformer, the same in
+both arms.
+
+The first CUDA plan-test run exposed a divergence in the Sortformer step
+test. The outputs were equal, but the plan diverged twice. A 96-row step
+after a 48-row one grew the planned position cache, so the plan recorded
+for 48 rows no longer matched. Served streams grow the same way as the
+speaker cache fills. The planned step now warms its caches for the longest
+step of any profile (`Config.maxStepRows`).
+
+Builds that link no system BLAS, such as the GB10's, computed Whisper's
+log-mel with a per-frame Bluestein FFT on one thread. That took 5.6 ms of a
+38 ms whisper-tiny request at 9.6 s, and 14 ms of 86 ms at 29 s; on Metal,
+with Accelerate, it takes 1 to 2 ms. It now takes the same dense DFT and
+filterbank products on `inference_linalg`'s GEMM, in fixed 256-row blocks
+(that GEMM rounds differently by row count, so without blocks skipping
+silent frames changed values; the CUDA plan tests caught it). Measured,
+before the blocks, on the GB10 with
+pruned ReleaseFast whisper dev CLIs (whisper-tiny, host mel, two
+interleaved rounds, medians), mel went from 4.85 to 3.39 ms on a 9.6 s
+clip and from 13.13 to 7.6 ms on a 29.4 s clip. That is still 3 to 4 times
+the M4 Max's 1.1 to 2.0 ms; the planned device front end is the remaining
+step.
+
+Not done:
+
+- Whisper's log-mel on the device (the planned front end), which is what
+  closes the remaining host gap on the GB10.
+- `--max-chunk-seconds 60` on the 60 min clip failed with
+  `UnsupportedOperation` in both timed arms, which predate the
+  stacked-positions change; not timed again since.
+- The model CLI's direct call still cuts at fixed lengths. Cutting at
+  pauses as the served path does would bring its word error in line.
+- The remaining encoders, in the order above.
+- Length-bucketed plan bounds, with masked keys and zeroed padding, as their
+  own measured step against NeMo.
+
 ## Parakeet dictionary biasing on the planned TDT decoder: design, 2026-12-30
 
 `architectures/parakeet.zig:tdtGreedy` is the last non-plan Parakeet
@@ -25933,3 +26145,499 @@ word for word the F32 transcript. whisper.cpp with float16 weights peaked at
 `parakeet-cli` is not built on stinkbug, so it was not rerun): F16 brings
 ours from 40 to 80% over it to within about 8% at 60 min and 18% at 5 s,
 where F32 was 2.0 times.
+
+## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
+
+Branch `plan-2106-a4bcuda-r8` (hand-back head `a4bcuda-r8-head`), on
+plan-2106 `d9d118e27f`. GB10, CUDA, ReleaseFast. Every token path below
+is the planned prefill (the tiles are a `ComputeBackend` projection the
+plan reaches); decode is unchanged.
+
+**The oracle.** Exact-match counts against llama.cpp could not decide
+whether the int8 activation tiles lose accuracy, because llama.cpp
+rounds as much as we do. The reference is now the unquantized checkpoint
+the QAT Q4_0 GGUFs come from (`google/gemma-4-{26B-A4B,E2B,E4B}-it-qat-q4_0-unquantized`),
+run in BF16 with transformers 5.25.1. For each prompt the oracle
+greedy-decodes 16 tokens. Every arm is then teacher-forced on those
+tokens: position k is the next-token distribution after the prompt and
+the oracle's first k tokens, so every arm sees identical input ids. Ours
+comes from `gpt generate --raw-prompt --prefill-logits-f32le` (a prefill
+of the whole prefix each position). llama.cpp's comes from llama-server's
+`n_probs` over the whole vocabulary. Metrics are over the full
+vocabulary: total variation distance (TVD) to the oracle, KL
+divergence oracle||arm, and top-1 agreement. A paired bootstrap over
+prompts gives the 95% interval of a difference. Script:
+`scripts/gemma4/cuda_reference/oracle_tvd.py`.
+
+### A4B below 128 rows: the tiles are the only route
+
+16 short prompts (the PROMPTSET=short set, 24 to 101 prompt tokens), 256
+positions:
+
+| A4B arm | mean TVD | median TVD | KL | top-1 |
+|---|---|---|---|---|
+| tensor-core kernel below 128 rows (before) | 0.04483 | 0.00119 | 0.0353 | 244/256 |
+| int8 tiles everywhere (now) | 0.04518 | 0.00103 | 0.0370 | 242/256 |
+| llama.cpp | 0.04455 | 0.00089 | 0.0349 | 243/256 |
+
+| Paired difference | TVD, 95% interval | KL, 95% interval | prompts worse |
+|---|---|---|---|
+| tiles − tensor core | +0.00035 [−0.00110, +0.00211] | +0.0017 [−0.0014, +0.0057] | 8/16 (TVD) |
+| tiles − llama.cpp | +0.00063 [−0.00156, +0.00290] | +0.0021 [−0.0008, +0.0056] | 8/16 |
+| tensor core − llama.cpp | +0.00027 [−0.00100, +0.00156] | +0.0003 [−0.0017, +0.0027] | 9/16 |
+
+Every difference is inside its interval: all three are as far from the
+oracle as each other. So A4B packets of two or more rows take the tiles.
+The tensor-core route, its 787 MiB pack and
+`ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS` are gone. The generic
+Q4_0 tensor-core kernel stays for Q4_0 models outside the tiles' contract
+and behind `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`. The new head's logits
+equal the former `MIN_ROWS=2` arm's bit for bit at all 256 positions.
+
+Served, warm, interleaved with the base build (plan-2106 as of
+`5095831f24`) and llama.cpp, exclusive GPU, no gate running. Medians in
+ms; 10 repetitions at each length, 3 passes over the 16 short prompts:
+
+| A4B | base | now | llama.cpp |
+|---|---|---|---|
+| 35 tokens, first token | 88.4 | 77.5 | 95.3 |
+| 202 tokens, first token | 116.4 | 118.1 | 161.9 |
+| short set, first token (n=48) | 87.4 | 77.0 | 117.3 |
+| device peak, MiB | 15,099 | 14,289 | 14,667 |
+
+The 202-token row is the same route in both builds (the tiles already
+served 128 rows and more); its 1.7 ms is run-to-run spread. Device
+memory is now 2.6% under llama.cpp.
+
+E2B and E4B don't take the A4B switch (`q4_0I8TilesMinRows` was 2 for
+them already); their bit-for-bit comparison with the previous build is
+still running (below).
+
+### A4B images: sliding-layer image attention is settled
+
+Three 1440 x 432 images (an invoice, a receipt, a photograph; 292 prompt
+tokens each, the same count in transformers, llama.cpp and ours), the
+question "Describe this image in one paragraph.", 16 positions each:
+
+| A4B image arm | mean TVD | KL | top-1 |
+|---|---|---|---|
+| ours: image soft tokens see each other on sliding layers | 0.0667 | 0.0295 | 43/48 |
+| ours: causal everywhere | 0.1005 | 0.0820 | 41/48 |
+| ours: F32 vision tower (compact BF16 weights off) | 0.0688 | 0.0370 | 44/48 |
+| llama.cpp (non-causal on sliding layers) | 0.0652 | 0.0312 | 44/48 |
+
+- Ours − llama.cpp: TVD +0.0015 [−0.0016, +0.0054], KL −0.0017
+  [−0.0082, +0.0018]. As close to the oracle as llama.cpp.
+- Causal − ours: TVD +0.034 [+0.025, +0.048]. The interval excludes 0,
+  so causal image attention is wrong, as the reference's
+  `use_bidirectional_attention: "vision"` says.
+- Compact − F32 tower: TVD −0.0021 [−0.0114, +0.0047]. The compact BF16
+  tower weights lose nothing against the oracle.
+
+So our greedy tokens differing from `main` and llama.cpp on a near-tie
+image prompt are accepted. The image spans now apply on every backend: a
+backend without span support gets them as a sliding-layer mask from the
+prefill runtime (`spansVisibilityMask`), which only the pipeline had
+kept to Metal and CUDA. E2B and E4B are untouched by construction
+(`imageVisibilityOnSlidingLayers` is false for checkpoints with
+per-layer embeddings).
+
+**Video through the compact tower.** transformers could not decode video
+on the host (torchcodec does not load, torchvision's reader was removed),
+so there is no video oracle. The compact and the F32 tower were compared
+with each other at the first answer position instead: TVD 0.0048 (`clip.mp4`)
+and 0.0082 (`count16.mp4`), both well below the image arms' distance to
+the oracle, and the same top token. 16 greedy tokens are identical on
+clip.mp4; count16.mp4 parts at token 9. With the image result above, the
+compact weights stay and there is one weight copy.
+
+### A4B image time to first token
+
+Warm server, exclusive GPU, invoice 1440 x 432, one pixel changed per
+request so nothing can be cached, 3 warm-ups then 10 requests. Base build
+(`5095831f24`): ours 263.9 ms median (251 to 266), llama.cpp 378.9 (375
+to 380). The earlier 1,367 ms came from an older build. The request runs
+the planned media prefill (`prepared media prefill planned rows=292
+spans=1`) after the vision tower, with `multimodal_prepare` at 8 ms.
+Nothing to close.
+
+### E2B and E4B: the tiles against the oracle
+
+The same 16 short prompts, 256 positions:
+
+| Model | arm | mean TVD | KL | top-1 |
+|---|---|---|---|---|
+| E2B | int8 tiles (default) | 0.04459 | 0.0190 | 245/256 |
+| E2B | llama.cpp | 0.04368 | 0.0185 | 245/256 |
+
+E2B's tiles are as close to the oracle as llama.cpp, with the same top-1
+count. Still running: E4B, the vendor-GEMM arm
+(`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) for both, and the previous
+build's tiles arm for the bit-for-bit check.
+
+### Not done
+
+- A video oracle, which needs a working video decoder for transformers
+  on the host.
+- The A4B Metal lane work (streamed against resident arithmetic, the
+  streamed server's 5 GB peak) continues on its own branch.
+
+
+## Gemma 4 26B-A4B Metal prefill against llama.cpp, re-measured, 2026-12-31
+
+Branch `plan-2106-a4bmetal` (plan-2106 6a88117f84). The PR's three A4B
+Metal prefill items (a 195-token prompt 218 against 216 ms; prefill at depth
+5.0 to 8.3% behind; the long request 3.5 to 6% behind with the K/V pair as
+most of it) were measured before the F32-tile K/V pair became A4B's default
+(2026-12-26), before planned prefill became the only route (2026-12-30) and
+partly against llama.cpp 0da2b84 rather than the reference build in `~/ref`
+(1.2.0, 7b923e6). Re-measured on this head against 1.2.0, the long request
+and depth were already ahead; what was left was the short prompt.
+
+### How it was measured
+
+wolfspider (M4 Max, 36 GB), A4B Q4_0 GGUF with resident experts. "Served" is
+the ReleaseFast `bench-server` (`run`, preloaded, prompt cache off) against
+`llama-server -fa on -np 1`, the same chat messages, warm, two warm-ups a
+prompt, interleaved servers in one session under the GPU lock and the timing
+slot. The first token is the wall time of a `max_tokens` 1 request (median of
+six); a decode token is the 33-token request less the 1-token one, over 32.
+The dev CLI (`gpt generate --repeat`) loads the model again for every pass,
+so each pass pays a new session's first-request costs (a 110 to 140 ms idle
+device before the first layer, lazily uploaded norm weights); its short-prompt
+numbers are 140 to 150 ms above the served ones and were used only for
+depth and for attribution. wolfspider's three VMs leave about 25 GB
+available, under the live-memory admission's 9 GiB reserve for an 18.4 GB
+resident A4B, so every binary measured here carried a measurement-only patch
+(not committed) that lowers that reserve by environment.
+
+### Prompt chunks waited every other layer
+
+A planned A4B prompt chunk ran as 16 plan segments: `decoderLayerEvalStride`
+gave MoE models an evaluation every second layer even over a plain cache
+(dense models got none since e9f1432edd, written before MoE prompt chunks
+were planned), and each `evalTensor` ended the segment with a submit and a
+wait. The command-buffer trace of a 194-token prompt shows each pair of
+layers followed by an idle device while the host encoded the next pair. MoE
+chunks route on the device, so nothing reads those evaluations; a plain-cache
+prompt chunk now takes no mid-stack evaluation for any model (278e9e34c5).
+One segment a chunk; the 16-token ids are the same on the 194-, 3,477- and
+31,932-token prompts.
+
+### Prefill attention over a one-dimensional grid
+
+At 31,932 tokens the global layers' prefill attention
+(`antfly_prefill_attention_dsplit_hd512`) is 11.7 s of the prefill's 35.3 s
+of device time (by issuing it twice, `ANTFLY_METAL_TRACE_DISPATCH_REPEAT`,
+in one session; 896- and 512-row chunks give 11.7 and 11.8 s), 147 ms a head
+and layer, about 7.1 TFLOPS. The 2026-12-24 fit had put A4B's per-head cost
+at 2.6 s at 127,680 keys against 1.7 on E2B for the same kernel; 147 ms
+scales to 2.35 s there.
+
+The kernel alone, in a standalone Metal harness on wolfspider (the
+description's source with its stride constants, 896 query rows at the end of
+32,768 keys, best of six, three dispatches a command buffer):
+
+| heads / KV heads, K/V row | two-dimensional grid (as shipped) | one-dimensional grid |
+| --- | ---: | ---: |
+| 16 / 2, 1,024 halves (A4B) | 7.06 TFLOPS | 7.54 |
+| 8 / 1, 512 halves (E2B) | 7.43 | 7.43 |
+| 16 / 1, 1,024 halves | 7.59 | 7.57 |
+
+The row stride does not matter (one KV head in a 1,024-half row runs as fast
+as in a 512-half one) and neither does the head count; the number of KV heads
+does (on the laptop, a busier GPU, 16 / 4 ran 5.26 against 16 / 1's 6.66).
+The grid was `(ceil(q_len / 8), heads)`, and the threadgroups the GPU runs at
+once are not consecutive rows of it: they read both KV heads' rows. Over a
+one-dimensional grid of the same threadgroups, query tile fastest then head
+(and with the heads of a KV group adjacent, which measured the same), the
+threadgroups in flight read one KV head and A4B's geometry runs at the
+one-KV-head rate. Swapping the grid's axes gave 7.46. Each threadgroup's
+arithmetic is unchanged, so the outputs are the same bit for bit (the visible
+span test, which compares four heads over two KV heads with a reference,
+passes). The description (`lib/tile` `prefill_attention.renderEntry`) now
+takes the linear grid for every head width and the three Metal launch sites
+use `antfly_metal_prefill_sg8_grid` (03353d3e0e). The in-model gain at depth
+(about 0.7 s of the 11.7 at 31,932 tokens, by the harness's 6.7%) was not
+measured: see Not done.
+
+### Results
+
+Served first token and decode (ms; base 6a88117f84, "eval" 278e9e34c5;
+interleaved base, eval, llama.cpp, eval, base; the two values per arm are its
+two rounds; prompt tokens ours / llama.cpp's, whose template adds three):
+
+| prompt | base | eval | llama.cpp 1.2.0 | eval against llama.cpp |
+| --- | --- | --- | ---: | --- |
+| 194 / 197 tokens, first token | 213.6, 212.7 | 209.9, 209.6 | 205.8 | 1.8% behind |
+| 797 / 800 tokens, first token | 605.2, 604.4 | 600.3, 600.6 | 663.4 | 9.5% ahead |
+| 3,477 / 3,480 tokens, first token | 2,728.4, 2,725.2 | 2,709.9, 2,708.5 | 2,852.3 | 5.0% ahead |
+| decode a token after 194 | 10.36, 10.21 | 10.30, 10.20 | 9.60 | 6% behind |
+| decode a token after 797 | 10.77, 10.48 | 10.45, 10.51 | 10.06 | 4% behind |
+| decode a token after 3,477 | 11.25, 11.03 | 11.22, 11.00 | 10.40 | 6% behind |
+
+The 33-token responses are the same on both builds for all three prompts.
+At 194 tokens the served prefill is 26 command buffers with the device busy
+for 202 ms and never idle; the first token comes 7 to 8 ms after the device's
+202 ms, where llama.cpp's comes 0.8 ms after its `prompt_ms`.
+
+At depth (dev CLI, one pass, 16 tokens; the CLI's first-request costs are
+about 140 ms of each row): 31,932 tokens 35,580 ms (eval) and 35,722 (base)
+against llama.cpp's 40,132 `prompt_ms`, 11% ahead, the same ids. The
+2026-12-30 rows (planned prefill 14% ahead of llama.cpp 1.2.0 at 32k, 19% at
+131k, 18% at 250k) stand; "5.0 to 8.3% behind at depth" was against
+llama.cpp 0da2b84, which prefills 32k in 34.7 s where 1.2.0 takes 40.1.
+
+### Not done
+
+- The one-dimensional attention grid was not measured in the model: an
+  orphaned server of another session on wolfspider (pid 81629/81631, about
+  17.5 GB wired, no GPU lock) left no memory for a resident A4B for over an
+  hour. Owed: the b2 (03353d3e0e) ids against b1 on the 194-, 3,477- and
+  31,932-token prompts, its 31,932-token prefill against b1, the served rows
+  above with it, and E2B and E4B served rows against base (their global
+  layers have one and two KV heads; E4B's should gain).
+- The 194-token prompt was 1.8% behind (4 ms) on host time: see "The host
+  time before a short prompt's first token" below; the A4B served row with
+  that fix is owed (wolfspider).
+- Decode is 4 to 6% behind llama.cpp at every length here (planned step
+  GPU-bound, see A4B decode on Metal); not part of this work.
+- The K/V pair item in the PR is stale: the F32 tile is A4B's default since
+  2026-12-26.
+- Per-kernel device time inside a planned prefill frame: the encoder trace's
+  scopes switch (`ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES`) does not split
+  the plan's layer frames, which time as one encoder each, and the dispatch
+  profile's labels are wrong after a runtime is recreated (pipelines keyed
+  by pointer); attribution here used `ANTFLY_METAL_TRACE_DISPATCH_REPEAT`
+  and command-buffer traces.
+
+### The host time before a short prompt's first token
+
+Timestamps through a served request (a measurement-only patch: the
+server's `ANTFLY_SERVER_GENERATE_TIMING` points in microseconds, a few more
+around the compatibility checks, and uptime stamps on the generation debug
+lines and the command-buffer trace; stinkbug, E2B, 190 tokens) put 6.3 ms
+between the request's arrival and the prefill's first command buffer, and
+1.5 ms after the last one. 4.5 ms of the 6.3 was
+`rejectExplicitBackendIncompatibility`: a request that names its backend
+(`"backend": "metal"`, as the acceptance scripts send) listed the bundle
+again and inspected its GGUF (`model_compatibility.inspectAlloc`, the whole
+metadata with a 262,144-entry vocabulary) on every request, where the
+node's own compatibility check is cached per bundle generation. The listing
+and the artifact signature of the cached check are 0.85 and 0.23 ms.
+
+An explicit backend's summary is now an entry of the same cache, keyed by
+the bundle and the backend and validated by the same artifact signature
+(5095831f24; the test changes a sidecar and sees the entry replaced). Served
+first token, E2B, 190 / 197 tokens, interleaved, medians of eight:
+
+| | before (d0165e479e) | after | llama.cpp |
+| --- | --- | --- | ---: |
+| first token | 44.9, 44.6 | 40.3, 40.5 | 41.3 |
+
+The responses are the same. The host time is the same for every model, so
+A4B's 194-token row should lose the same 4 ms (209.6 to about 205.5 against
+205.8); not yet measured.
+
+### E2B and E4B (stinkbug, served, against llama.cpp 1.2.0)
+
+Base is the eval-stride merge (s1), "grid" adds d0165e479e (s2); two rounds
+each; first token, then decode a token (ms):
+
+| model, prompt | base | grid | llama.cpp |
+| --- | --- | --- | ---: |
+| E2B 190 / 197, first token | 44.3, 44.3 | 44.3, 44.3 | 41.5 |
+| E2B 3,477 / 3,480, first token | 465.5, 465.6 | 466.7, 466.7 | 500.7 |
+| E2B decode after 190 | 6.78, 6.72 | 6.72, 6.75 | 7.22 |
+| E2B decode after 3,477 | 7.33, 7.16 | 7.32, 7.35 | 7.42 |
+| E4B 190 / 197, first token | 117.3, 117.3 | 117.6, 117.7 | 120.6 |
+| E4B 3,477 / 3,480, first token | 1,619.7, 1,619.1 | 1,620.8, 1,620.7 | 1,695.4 |
+| E4B decode after 190 | 11.52, 11.58 | 11.54, 11.57 | 11.77 |
+| E4B decode after 3,477 | 12.10, 12.17 | 12.12, 12.19 | 12.11 |
+
+The responses are the same on both builds. E2B and E4B decode is ahead of
+llama.cpp or level; only A4B's is behind. The grid costs E2B's and E4B's
+3,477-token prefill about 1 ms (0.1 to 0.25%), consistently in both
+rounds; their global layers have one and two KV heads and their sequences
+are short, so the harness's gain does not show there.
+
+
+## Concurrent planned dispatch and the tiled Q4 projection on Metal, 2026-12-31
+
+Branch `plan-2106-a4bmetal2` (plan-2106 d9d118e27f). The brief: A4B decode
+is 4 to 6% behind llama.cpp 1.2.0 with the device busy. llama.cpp runs a
+decode token as 1,023 dispatches with 631 barriers on a concurrent encoder.
+Our planned frames encode on a serial one
+(`concurrent_planned_dispatch_enabled` is false in production, and the only
+caller of `configureA4bDagScheduler` was the deleted prepared-decode path).
+
+### How it was measured
+
+stinkbug (M4 Max, 36 GB), served ReleaseFast `bench-server` (`run`,
+preloaded, prompt cache off) against `llama-server -fa on -np 1`, the same
+chat messages, warm, two warm-ups a prompt, six first-token requests and
+three 65-token requests a prompt and arm. Arms are interleaved in one session
+under the GPU lock and the timing slot. First token is the median wall time
+of a `max_tokens` 1 request. A decode token is (65-token request less the
+first-token median) over 64. Responses are compared by the SHA-256 of the
+65-token text. Every binary carried a measurement-only patch (not committed):
+a lower live-memory reserve by environment and `ANTFLY_BENCH_CONCURRENT=1`,
+which requests the concurrent planned encoder for every frame
+(`ANTFLY_BENCH_DAG=1` adds the A4B DAG scheduler's resource barriers).
+
+### Concurrent planned dispatch: slower decode, no overlap in prefill
+
+E2B and E4B, serial against concurrent planned encoder. The milliseconds are
+medians and the responses are the same in every arm:
+
+| model, row | serial | concurrent (no fence) | concurrent (fence) |
+| --- | ---: | ---: | ---: |
+| E2B decode a token after 190 | 6.68 | 7.14 | 6.73 (serial 6.32 in that session) |
+| E2B decode a token after 3,473 | 7.29 | 7.73 | 7.26 (serial 6.90) |
+| E4B decode a token after 190 | 11.5 | 12.15 | 11.6 (serial 11.0) |
+| E4B decode a token after 3,473 | 11.6 to 12.07 | 12.7 | 12.2 (serial 11.6) |
+| E4B first token, 190 tokens | 113.7 | 109.0 | 109.0 |
+| E4B first token, 3,473 tokens | 1,616 | 1,606 | 1,608 |
+
+"Fence" is a conservative barrier for dispatches that did not declare
+accesses. The first dispatch after `prepare_planned_compute_accesses` runs
+where the range tracker places it. Any other dispatch waits for everything
+before it, and so does the dispatch after it. In every decode and prefill
+frame of both models, all dispatches came after a declaration (the access
+profile's `undeclared_dispatches` was 0 or 1 a frame). But 579 of the 582
+declared calls in a prefill frame, and 479 of 482 on E2B, took a global
+barrier: a planned Gemma frame is a dependency chain with almost nothing
+to overlap. The concurrent encoder's barriers cost 0.4 to 0.6 ms a decode
+token (5 to 7%). Gating concurrency on the PREFILL regime label changed
+nothing, because planned prefill and decode frames run unlabelled (regime
+NONE). Taking every frame not labelled decode made decode concurrent too,
+with the same loss.
+
+The E4B prefill gain was therefore not overlap. One route is gated off on
+concurrent encoders: the tiled Q4 projection
+(`antfly_metal_encode_tiled_q4_projection`), which packs the input to F16 in
+a per-runtime scratch buffer. Switching it off by shape class on the serial
+encoder (same tokens in every arm; first token, ms):
+
+| model, prompt | tiled on (as shipped) | all off | attention off | residual off | expansion off |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| E4B, 190 tokens | 113.5 | 109.3 | 110.9 | 112.3 | 113.6 |
+| E4B, 3,473 tokens | 1,617.5 | 1,608.0 | 1,619.9 | 1,609.4 | 1,617.9 |
+| E2B, 190 tokens | 40.9 | 40.5 | 41.9 | 39.8 | 40.9 |
+| E2B, 3,473 tokens | 461.8 | 462.3 | 465.3 | 459.4 | 461.9 |
+
+Only the attention projections from 1,536 inputs (E2B's Q, K and V) gain from
+the tiled kernel. E2B's residual projections and all of E4B's 2,560-input
+shapes are faster on the general Q4 matrix route. Concurrent dispatch is not
+part of the fix: the tiled projection now takes only the 1,536-input
+attention shapes, and its `ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4`
+trial, which opened A4B's 2,816-wide shapes to it by environment, is
+deleted with its report line (5948531694). A4B takes none of it by default,
+and the trial gained nothing on A4B (below).
+
+### Result (E2B and E4B, stinkbug, served, against llama.cpp 1.2.0)
+
+Base is d9d118e27f's code, "new" is 3d6ceab680 (5948531694 without the
+trial switch, the same default code); two rounds each; ms:
+
+| model, row | base | new | llama.cpp |
+| --- | --- | --- | ---: |
+| E2B 190 / 197, first token | 40.5, 40.55 | 39.35, 39.3 | 42.8 |
+| E2B 3,473 / 3,480, first token | 461.7, 461.55 | 459.4, 459.45 | 501.5 |
+| E2B decode after 190 | 6.73, 6.72 | 6.67, 6.68 | 7.14 |
+| E2B decode after 3,473 | 7.31, 7.31 | 7.29, 7.31 | 7.37 |
+| E4B 190 / 197, first token | 113.85, 113.75 | 109.45, 109.15 | 120.5 |
+| E4B 3,473 / 3,480, first token | 1,615.9, 1,616.1 | 1,606.3, 1,608.5 | 1,695.6 |
+| E4B decode after 190 | 11.49, 11.50 | 11.52, 11.46 | 11.79 |
+| E4B decode after 3,473 | 12.11, 12.07 | 12.14, 12.12 | 12.02 |
+
+The 65-token responses are the same on both builds for every prompt.
+Resident set size: ours is 0.46 GB on E2B and 0.52 GB on E4B on both builds.
+The weights are mapped and the Metal allocations don't count towards RSS, so
+this is not comparable with llama-server's 3.7 and 5.7 GB. Both paths are
+planned. E4B decode after 3,473 tokens stays 0.1 ms behind llama.cpp, as
+before.
+
+### A4B (stinkbug, served, resident, against llama.cpp 1.2.0)
+
+The A4B GGUF now lives on stinkbug. Every arm's log shows
+`gemma4_a4b_runtime: mode=resident`. Arms were interleaved as base,
+unfenced concurrent, fenced concurrent, trial, grid, llama.cpp, then the
+same in reverse. Each value is the mean of the two rounds' medians (ms):
+
+| row | base | fenced concurrent | trial on | grid | llama.cpp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| first token, 194 / 197 tokens | 204.4 | 201.3 | 205.0 | 205.1 | 204.85 |
+| first token, 797 / 800 tokens | 592.5 | 589.6 | 592.6 | 594.6 | 653.6 |
+| first token, 3,477 / 3,480 tokens | 2,660 | 2,652 | 2,661 | 2,665 | 2,746 |
+| decode after 194 | 10.05 | 9.88 | 10.19 | 10.23 | 9.83 |
+| decode after 797 | 10.32 | 10.17 | 10.35 | 10.51 | 10.06 |
+| decode after 3,477 | 10.74 | 10.78 | 11.08 | 11.05 | 10.48 |
+
+On A4B, unlike dense Gemma, the concurrent encoder gains: 1.5% on the
+short first token and 1.5 to 1.7% on decode after 194 and 797 tokens, with
+the same 65-token texts as base. Its frames carry independent branches: the
+shared FFN beside the router and routed experts. Without the fence, the
+194- and 797-token texts changed between repetitions, so undeclared
+dispatches do race there. The concurrent encoder is now the default for a
+runtime whose routed experts are resident. The key is the runtime's
+resident-experts mark, not the model. Dispatches that declared no accesses
+are fenced: the first dispatch after a declaration runs where the range
+tracker places it, and any other dispatch waits for all earlier work, as
+does the dispatch after it. A test checks that no undeclared dispatch runs
+unfenced, including under barrier suppression (8dba781790). Streamed A4B
+and dense models keep the serial encoder.
+
+The `PREFILL_PACKED_DENSE_Q4` trial gained nothing on any row and is
+deleted.
+
+The one-dimensional prefill attention grid (d0165e479e) keeps the same ids.
+It costs 0.7 to 5 ms up to 3,477 tokens (0.1 to 0.35%), and at depth it
+gains (32,227 tokens here, 16-token ids the same):
+
+| 32,227 / 32,230 tokens | base | grid | llama.cpp |
+| --- | ---: | ---: | ---: |
+| first token | 33,624 | 33,059 | 35,015 |
+
+That is 1.7% at 32k, and the attention share, with the grid's gain, grows
+with depth. It is brought in (d1b0fb5cc8).
+
+The 194-token first token with the explicit-backend host fix is 204.4 ms
+against llama.cpp's 204.85 (level, as expected). With the concurrent
+encoder it is 201.3.
+
+### Not done
+
+- A4B decode after 797 and 3,477 tokens stays 1 to 3% behind llama.cpp
+  (10.17 against 10.06, 10.78 against 10.48). Per-kernel attribution
+  against llama.cpp (experts, router, attention) is not done. The encoder
+  timing run gives frame totals only (11.3 ms a decode frame with timing
+  on, 32 encoders).
+- Peak memory: `/usr/bin/time -l` reports the wrapper's own footprint for
+  our server (the Metal allocations are not in it), so no memory
+  comparison was made this round.
+
+### Head against base and llama.cpp (stinkbug, served, resident)
+
+Head is d67ce13387's code, built with the reserve measurement patch and no
+environment switches. Base is d9d118e27f's code. Interleaved base, head,
+llama.cpp, head, base. Values are means of the two rounds' medians (ms),
+and the texts match base:
+
+| row | base | head | llama.cpp 1.2.0 | head against llama.cpp |
+| --- | ---: | ---: | ---: | --- |
+| first token, 194 / 197 tokens | 204.65 | 201.5 | 205.2 | 1.8% ahead |
+| first token, 797 / 800 tokens | 592.3 | 591.5 | 651.2 | 9.2% ahead |
+| first token, 3,477 / 3,480 tokens | 2,661.0 | 2,657.2 | 2,742.3 | 3.1% ahead |
+| first token, 32,227 / 32,230 tokens | 33,628 | 33,007 | 35,015 (previous run) | 5.7% ahead |
+| decode after 194 | 10.17 | 9.92 | 9.61 | 3.2% behind |
+| decode after 797 | 10.45 | 10.23 | 10.00 | 2.3% behind |
+| decode after 3,477 | 10.92 | 10.84 | 10.40 | 4.2% behind |
+
+E2B and E4B head against the tiled-only build: the same first tokens at 190
+tokens (39.55 and 109.3 ms). At 3,473 tokens, 1.5 and 2 ms slower (462.15
+against 460.6, 1,610.4 against 1,608.5): this is the grid's cost at that
+length. Decode and texts are the same.
+
+All planned. Decode remains 2 to 4% behind llama.cpp this session. Per-kernel
+attribution is left to the successor.

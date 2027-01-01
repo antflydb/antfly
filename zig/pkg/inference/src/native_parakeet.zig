@@ -1179,6 +1179,15 @@ pub const Model = struct {
             }
             self.queue_lock.unlock();
             if (control) |active| try active.check();
+            // A full queue drains only by decoding. Without a decoder lane
+            // nobody else may be decoding (one call with more windows than
+            // the queue holds waited here forever): decode the oldest batch.
+            const gate = self.decodeGate();
+            if (gate.tryLock()) {
+                defer gate.unlock();
+                try self.runDecodeBatch(control);
+                continue;
+            }
             platform.time.sleepNs(100 * std.time.ns_per_us);
         }
     }
@@ -2746,6 +2755,42 @@ test "parakeet batched encoder forward gives each piece of any length its own fo
                     defer a.free(alone.hidden);
                     try std.testing.expectEqual(alone.frames, value.frames);
                 }
+                checked += 1;
+            }
+        } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
+test "parakeet plan call with more windows than the decode queue holds finishes" {
+    try built_architectures.skipUnless(.parakeet);
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
+    const bytes = try c_file.readFile(a, "src/testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav");
+    defer a.free(bytes);
+    var decoded = try audio.decode(a, bytes, .{});
+    defer decoded.deinit();
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            if (model.device_decoder != null and model.session.active() != null) {
+                const rate: usize = model.config.sampling_rate;
+                const clip = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+                defer a.free(clip);
+                // One-second windows, more of them than `decode_queue` holds.
+                const windows = model.decode_queue.len + 6;
+                const samples = try a.alloc(f32, windows * rate);
+                defer a.free(samples);
+                for (samples, 0..) |*sample, i| sample.* = clip[i % clip.len];
+                var result = try model.transcribePcmWithOptions(a, samples, 1, .{});
+                defer result.deinit(a);
+                try std.testing.expect(result.tokens > 0);
                 checked += 1;
             }
         } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
