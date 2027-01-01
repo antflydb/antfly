@@ -9561,11 +9561,17 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn contextCall(ptr: ?*anyopaque, op: u32, group_id: u64, table_name: abi.BorrowedBytes, request: abi.BorrowedBytes, consume_ctx: ?*anyopaque, consume: abi.ContextConsumeFn) callconv(.c) abi.Status {
-        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback = ContextCallback.fromContext(ptr) orelse return .invalid_argument;
+        // A context proposal can re-enter this registry to prepare a
+        // statement. Replacing its own descriptor must defer retirement
+        // until the kernel worker returns, including its result callback.
+        if (!callback.beginProposal()) return kernel_error_identity.statusFromError(error.Canceled);
+        defer callback.endProposal();
         const self = callback.source;
         const host = self.context_host orelse return .invalid_argument;
         const out = host.callWithCancellation(self.alloc, op, group_id, table_name.slice(), request.slice(), .fromAtomic(&callback.proposals_paused)) catch |err| {
-            std.log.debug("context host call deferred op={d} group_id={d} error={s}", .{ op, group_id, @errorName(err) });
+            const operation = std.enums.fromInt(ContextOperation, op) orelse return .invalid_argument;
+            std.log.debug("context host call deferred op={s} group_id={d} error={s}", .{ @tagName(operation), group_id, @errorName(err) });
             return workerCallbackStatus(op, err);
         };
         defer self.alloc.free(out);
@@ -19821,12 +19827,65 @@ test "enrichment callback handoff issues neither a context plan nor an artifact 
     var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(false) };
     const status = Source.contextCall(&callback, @backingInt(ContextOperation.begin_work), 7, .fromSlice("docs"), .fromSlice(""), null, Harness.unexpected);
     try std.testing.expectError(error.ContextDependencyNotOwner, kernel_error_identity.statusToError(status));
+    try std.testing.expectEqual(0, callback.in_flight.load(.acquire));
 
     source.artifact_publications = .{ .ptr = &source, .enqueue_fn = undefined, .acquire_work_fn = Harness.acquire };
     const sentinel: abi.ArtifactWorkToken = @splat(17);
     var out = sentinel;
     try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(Source.acquireArtifactWork(&callback, 7, &out)));
     try std.testing.expectEqualSlices(u8, &sentinel, &out);
+}
+
+test "enrichment callback defers storage retirement across context submission and delivery" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Host = @import("context_host.zig").Host;
+    const Command = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command;
+    const Harness = struct {
+        callback: *Source.ContextCallback,
+        submitted: usize = 0,
+        consumed: usize = 0,
+
+        fn submit(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, scope: []const u8, _: Command, cancellation: db_types.CancellationToken) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(7, group);
+            try std.testing.expectEqualStrings("scope", scope);
+            try cancellation.check();
+            self.submitted += 1;
+            // Simulate an ordered statement discovering a new descriptor
+            // during the call. Closing inline would join this very worker.
+            try std.testing.expect(!self.callback.pauseAndDrain());
+            try std.testing.expect(cancellation.isCancelled());
+            try std.testing.expect(!self.callback.beginProposal());
+        }
+
+        fn consume(ptr: ?*anyopaque, result: abi.BorrowedBytes) callconv(.c) abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (result.len != 0 or self.callback.pauseAndDrain()) return .internal;
+            self.consumed += 1;
+            return .ok;
+        }
+    };
+
+    var source = Source.init(std.testing.allocator, "", undefined, undefined);
+    var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(false) };
+    var harness = Harness{ .callback = &callback };
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &harness;
+    host.primitives.propose_work_fn = Harness.submit;
+    source.context_host = &host;
+    const hooks = source.runtimeHooksConfig(&callback).context;
+    const request =
+        \\{"scope":"scope","command":{}}
+    ;
+    // Report a successful submission even when retirement started before
+    // returning the reply. A second call must never reach the host.
+    for ([_]abi.Status{ .ok, .canceled }) |expected| {
+        const status = hooks.call_fn.?(hooks.callback_ctx, @backingInt(ContextOperation.propose_work), 7, .fromSlice("docs"), .fromSlice(request), &harness, Harness.consume);
+        try std.testing.expectEqual(expected, status);
+        try std.testing.expect(callback.pauseAndDrain());
+        try std.testing.expectEqual(1, harness.submitted);
+        try std.testing.expectEqual(1, harness.consumed);
+    }
 }
 
 test "enrichment callback cancels owner waits and discards late artifact tokens" {
