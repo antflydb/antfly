@@ -26496,7 +26496,60 @@ bfloat16 on CUDA: both are F32 encoders against bfloat16 tensor cores, and
 the four- and eight-request rows are slower than the 2026-12-27 F16-decode,
 captured-segment runs (343 and 638 ms). The diarizer rows predate the
 Sortformer cache warming merged at e1b8a8a8db, which removed plan re-records
-as the speaker cache filled; they need a rerun on the merged head.
+as the speaker cache filled. Rerun on the merged head (ReleaseFast of
+64f2268882 plus BERT on CUDA), same protocol, the next day:
+
+| Diarizer, merged head | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 16.4 | 23.5 | 20.4 | 0.80 |
+| 60 s | 52.5 | 77.1 | 51.3 | 1.02 |
+| 180 s | 158 | 198 | 115 | 1.37 |
+| 300 s | 268 | 327 | 189 | 1.42 |
+| 600 s | 557 | 632 | 365 | 1.52 |
+
+Ours is now ahead of PyTorch f32 at every length (600 s 759 → 557 ms) and
+still behind bfloat16 from 60 s up. Diarization error and peaks are
+unchanged.
+
+Sixty-second windows (`--max-chunk-seconds 60`) on the 60 min recording
+finish on CUDA on the merged head (9,685 words against 9,187 with 30 s
+windows; the corpus has 9,811); they failed with `UnsupportedOperation`
+before 82828258eb. Not retested on Metal.
+
+### Tests
+
+CUDA Debug `-Dstrip=true` test binary of 64f2268882 on glowworm, shared
+GPU lane: `transducer`, `lstm step`, `diariz`, `plan compute`, `bert`: 228
+selected, 208 passed, 20 skipped, none failed. `arakeet`: 161 passed and 2
+skipped before the 55 min job limit, which a Debug native Parakeet decode
+test (`biased device TDT decoder gives the eager native decoder's tokens`)
+reached. `gliner`: 308 passed before I stopped it on the CPU-bound native
+full-context tests. `zig build check -Dstrip=true` passes with
+`-Dcuda=true` and `-Dcuda=false` on 25cada83c0 (Linux, so without Metal);
+`scripts/check_pruned_builds.sh --jobs 2`: 68 of 68 on 5b8c586616. The Metal
+check and Metal tests did not run: the Mac hosts were out of disk.
+
+### Not done
+
+- Parakeet's default format: F16 meets the memory bar with identical or
+  better transcripts and no slower, but `antfly inference pull` and the
+  served manifest still select `model.safetensors`. Flipping the default is
+  a pull/manifest change, proposed and not made.
+- Concurrent Parakeet requests and the diarizer from 60 s up on CUDA trail
+  PyTorch bfloat16 (F32 encoder against bfloat16 tensor cores).
+- The eager Parakeet chunk loop (`transcribeFeaturesWithOptions`, taken
+  when plans are off or the native dev CLI profiles sections) and the
+  diarizer's eager fallbacks are not deleted. The conformer code moved
+  under the audio branch during this round.
+- NomicBERT on Metal (`forwardEmbeddingCT`) is not wrapped in a plan: no
+  checkpoint fit on the Metal host's disk.
+- DeviceDecoder's device copies of the LSTM and projector weights (about
+  21 MB) are kept; the eager `PositionCache` holds nothing while plans run
+  (it fills only on the eager route).
+- Parakeet's lead over whisper.cpp at 10 s, the 180 s drift between
+  sessions and the diarizer's clock state between short requests (Metal)
+  were not measured: whisper.cpp's `parakeet-cli` is not built on stinkbug,
+  and Metal timing stopped when the hosts ran out of disk.
 
 ## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
 
