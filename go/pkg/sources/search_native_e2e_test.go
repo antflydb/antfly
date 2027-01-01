@@ -49,6 +49,56 @@ func (p *publishedQueryProbe) RoundTrip(req *http.Request) (*http.Response, erro
 	return http.DefaultTransport.RoundTrip(req)
 }
 
+// Direct parent text uses a named field for ranking and the table's document
+// index for the source predicate. Both must describe the same statement.
+func TestNativeSourceSearchDirectField(t *testing.T) {
+	endpoint := localSourceEndpoint(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	table := fmt.Sprintf("source_direct_contract_%d", time.Now().UnixNano())
+	p := &Publisher{Endpoint: endpoint.String()}
+	require.NoError(t, p.EnsureTable(ctx, table))
+	const index = "source_direct_text"
+	require.NoError(t, p.CreateSearchIndex(ctx, table, index, map[string]any{"type": "full_text", "field": "content.text"}))
+	const other = "22222222-2222-4222-8222-222222222222"
+	row := func(id, source, kind, text string) map[string]any {
+		return map[string]any{"source_id": source, "doc_type": kind,
+			"source":  map[string]any{"path": id, "uri": "local:///" + id, "revision": "r1"},
+			"content": map[string]any{"text": text}, "metadata": map[string]any{}, "permissions": map[string]any{"public": true}}
+	}
+	const want = "scopeprobe in the selected source"
+	require.NoError(t, p.Batch(ctx, table, map[string]any{
+		"foreign":  row("foreign", other, "source_item", "scopeprobe scopeprobe scopeprobe"),
+		"metadata": row("metadata", testSourceID, "source_catalog", "scopeprobe scopeprobe"),
+		"allowed":  row("allowed", testSourceID, "source_item", want),
+	}, nil))
+	probe := &publishedQueryProbe{path: strings.TrimRight(endpoint.EscapedPath(), "/") + tablePath(table) + "/query"}
+	client := PublishedTextClient{IndexedSearchClient: &Publisher{Endpoint: p.Endpoint, Client: &http.Client{Transport: probe}}}
+	streams := DefaultSearchStreams(SearchVersion)
+	streams[0].Retrieval.FullText = &management.FullTextRetrieval{Index: index, Default: true}
+	until := time.Now().Add(2 * time.Minute).Unix()
+	req := SearchRequest{Mode: "full_text", Text: "scopeprobe", Limit: 1, Matches: 1}
+	for _, id := range []string{testSourceID, "33333333-3333-4333-8333-333333333333"} {
+		scope := Binding{ID: id, Table: table, SearchVersion: SearchVersion, Streams: streams, Filter: SourceFilter(id), Status: "searchable", ValidUntil: &until}
+		before := probe.calls.Load()
+		raw, err := SearchIndexed(ctx, client, scope, req)
+		require.NoError(t, err)
+		require.False(t, probe.unexpected.Load())
+		require.EqualValues(t, 1, probe.calls.Load()-before)
+		page, err := indexedPage(raw, req, nil, streams[0].Field)
+		require.NoError(t, err)
+		require.Equal(t, "published", page.Consistency)
+		require.True(t, page.Freshness != nil || len(page.ShardFreshness) > 0)
+		if id != testSourceID {
+			require.Empty(t, page.Hits)
+			continue
+		}
+		require.Len(t, page.Hits, 1)
+		require.Equal(t, "allowed", page.Hits[0].ItemId)
+		require.Equal(t, want, page.Hits[0].Snippet)
+	}
+}
+
 // Deterministic native integration; supplied vectors do not qualify model relevance.
 func TestNativeSourceSearchStreams(t *testing.T) {
 	endpoint := os.Getenv("ANTFLY_SOURCES_E2E_URL")

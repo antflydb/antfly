@@ -539,6 +539,23 @@ freshness or a nonempty list of independent shard observations. Reject
 missing or contradictory evidence before producing human or JSON output.
 Live and legacy responses can omit the database observation.
 
+Qualify direct document fields and generated passages separately. A
+direct-field index can rank `content.text` while a different index evaluates
+`source_id` and `doc_type`. Resolve membership before selecting the top hits.
+A document without passages supplies its own single nested match. Project
+the parent and nested match independently from the statement's pinned rows.
+A shard returning a deferred match must use the reader that selected the
+winner, even after a replacement changes the source and text.
+
+`TestNativeSourceSearchDirectField` exercises the ordinary public endpoint
+with a higher-ranked foreign row, a matching row of the wrong type and a
+single permitted result. Require one HTTP query per search, a valid
+published receipt for the selected field, the correct snippet and zero
+hits for an empty scope. Exercise both local storage and Lite. Keep
+compatibility reads on releases that cannot return this evidence.
+See the [scoped direct-field checks](published-search-reads-evidence.md#scoped-direct-field-reads)
+for the paired-reader regression and its negative control.
+
 The release stage of `scripts/ci/zig-statement-ladder.sh` builds both
 executables. It runs `scripts/ci/check_source_native.py --no-build --binary`
 with the installed server, then the public federation tests with the

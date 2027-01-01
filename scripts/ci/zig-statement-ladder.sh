@@ -177,6 +177,8 @@ if [[ "$stage" == release ]]; then
         "storage.db snapshot admission filters a named context ranking on the same primary cut"
         "storage.db snapshot admission cancels ranked and parent analyzer waits before releasing the writer"
         "published text query pins no readers after admission timeout or cancellation"
+        "published text query pins public source projection across worker transport"
+        "published text query pins the routed primary scope before ranking direct field matches"
         "published text query pins highlight source on Lite"
         "published text query pins highlight source on LSM"
         "logical query primary lexical planning takes one analysis lease"
@@ -1316,6 +1318,7 @@ if [[ "$stage" == release ]]; then
         TestLocalAntflyCheckpointRead \
         TestNativeSourceKnowledgeCardinality TestNativeSourceKnowledgeContributionACL \
         TestNativeSourceKnowledgeAfterRestart TestNativeSourceKnowledgeSharedAfterRestart \
+        TestNativeSourceSearchDirectField \
         TestNativeSourceSearchStreams/published_text_preserves_scope_and_reports_freshness \
         TestNativeSourceSearchStreams/published_vector_uses_the_same_source_scope \
         TestNativeSourceSearchStreams/published_vector_rejects_a_removed_recipe_receipt \

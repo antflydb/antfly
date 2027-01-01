@@ -7,6 +7,100 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Scoped direct-field reads
+
+The selected index ranks the direct field. A separate table-wide index
+can decide membership in the allowed source. Treat both as one group of
+readers, just as for multiple text scorers. Only the selected index
+contributes scores. Capture a new pair when both indexes describe the same
+revision and document identities. During uneven replay, use the previous
+compatible pair while it remains within the existing retention limits.
+Report its actual read revision and the current target. A minimum revision
+still excludes older pairs.
+
+Resolve source membership and exclusions before selecting the top hits.
+Nested matches use the winning keys and the same document transaction.
+A deferred winner has to match the ordinal and the allowed set from the
+original statement. The nested field list is independent of the parent
+field list and observes the same projection grants.
+
+On the [main CI build](https://github.com/antflydb/antfly/actions/runs/53182109830)
+at `596ea96be6`, the direct Sources query returned HTTP 422 with an
+explicit published read and a source predicate. The first local change
+admitted both readers independently. Pausing primary replay and advancing
+the field index from revision 1 to 2 produced `IndexRebuilding`. The
+regression reads the earlier document during the pause and confirms that
+a request for at least revision 2 cannot use that pair. The moved document
+leaves the results when primary replay reaches revision 2. The test then
+reverses the replay order for revision 3. Deferred expansion of the
+original winner must still return the text from revision 1.
+
+The follow-up was built from `e0ee416b67` plus the change here, with debug
+assertions enabled on Darwin arm64. The public direct-field and existing
+stream suites passed on local storage and Lite. Each direct-field call
+made one query. The two scopes returned the single permitted document
+with its exact snippet and an empty result, respectively.
+
+A separate loopback probe rewrote 80 keys per batch with `sync_level=write`.
+Even batches admitted even keys and odd batches admitted odd keys.
+Other documents included the search term three times. Every search had
+to return the 40 permitted keys, the same batch on every parent and the
+corresponding text under the nested match. A successful page also had to
+name the selected index and field, with coherent read and target revisions.
+
+| Storage | Mode | Batches | Reads | Behind target | Reads spanning a commit | Incorrect or failed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Local | Explicit published | 180 | 250 | 242 | 164 | 0 |
+| Lite | Explicit published | 180 | 597 | 590 | 164 | 0 |
+| Local | Default | 180 | 248 | 241 | 165 | 0 |
+| Lite | Default | 180 | 352 | 350 | 170 | 0 |
+
+All four trials converged to revision 181 and reopened on the final batch. These
+are correctness checks under host load. The workload and build differ
+from the optimized distributed performance gate.
+
+A local integration run used the Colony v0.2.140 worker with a
+disposable PostgreSQL database and a synthetic mailbox. A shared
+`knowledge` table held two constant documents under a different source.
+The worker imported 6,616 messages, applied a one-message change and
+recovered a replacement after uncertain delivery. It verified 6,616
+selected messages and 13,233 total writes.
+
+The published client made one query per sample while the worker ran.
+All 2,130 samples returned the two expected keys and exact nested snippets,
+including 648 samples during the initial import and 717 during replacement.
+Thirty-four overlapped a merge dispatch. Including preflight, 214 responses
+were behind the target by at most two revisions. On the release control
+the same single-match workload recorded 442 successful samples and eight
+incomplete-index errors after the compatibility retry. These local results
+do not establish the cause of any production error.
+
+For the release control, both storage profiles of
+[`v0.3.13-rc.11`](https://github.com/antflydb/antfly/releases/tag/v0.3.13-rc.11)
+returned all 40 scoped rows and snippets on ordinary search. The same
+request with only `consistency.mode=published` added returned HTTP 400 on
+each profile. The analyzer lock ordering fix in that release addresses a
+separate issue. The text segments omit the document source, and the
+release does not pair a retained text reader with a historical document
+transaction. The older Lake visibility setting cannot serve as a ranked
+search receipt.
+
+Reproduce the deterministic admission tests and the local HTTP check
+from `zig/` with the pinned toolchain. The release ladder also runs these
+cases. The loopback workloads above are separate from that ladder.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly-query-capture-test \
+  -Dtest-filter="published text query pins the routed primary scope" \
+  -Dtest-filter="published text query pins public source projection" \
+  -Dtest-filter="published text query pins multiple text indexes" \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build antfly \
+  -Dlocal-inference=false -Dstrip=true -j1
+ANTFLY_SOURCES_KNOWLEDGE_SCALE=6 GOMAXPROCS=1 \
+  python3 ../scripts/ci/check_source_native.py --no-build --binary "$PWD/zig-out/bin/antfly"
+```
+
 ## Follow-up on the encryption qualification branch
 
 ### SQL session ownership

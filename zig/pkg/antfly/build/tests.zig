@@ -9313,6 +9313,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "storage.db snapshot admission",
             "published text query pins no readers after admission timeout or cancellation",
+            "published text query pins public source projection across worker transport",
+            "published text query pins the routed primary scope before ranking direct field matches",
             "published text query pins highlight source on Lite",
             "published text query pins highlight source on LSM",
             "logical query primary lexical planning takes one analysis lease",
