@@ -50,7 +50,6 @@ pub fn run(allocator: Allocator, io: std.Io, opts: options.Options) !void {
     if (opts.quantize_include_prefixes != null or
         opts.quantize_exclude_prefixes != null or
         opts.projector_output_path != null or
-        opts.projector_format != null or
         opts.dry_run)
     {
         return error.InvalidArguments;

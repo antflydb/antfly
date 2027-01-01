@@ -303,6 +303,7 @@ pub fn detectArchitectureWithGgufFile(
             if (t5_mod.isT5Model(model_type)) {
                 return try arch(.t5, try t5_mod.parseConfig(allocator, config_bytes));
             }
+            if (gpt_mod.isUnsupportedGemmaModelType(model_type)) return error.UnsupportedModelArchitecture;
             if (gpt_mod.isGenerativeModel(model_type) or
                 std.mem.eql(u8, model_type, "colqwen2") or
                 std.mem.eql(u8, model_type, "jina_embeddings_v5"))
@@ -703,6 +704,7 @@ pub fn detectArchitectureFromGguf(allocator: std.mem.Allocator, gguf_path: []con
 
 fn detectArchitectureFromGgufFile(file: *const gguf_mod.format.File) !?ArchConfig {
     const meta = gguf_mod.metadata.View.init(file);
+    if (gpt_mod.isUnsupportedGemmaModelType(meta.getString("general.architecture") orelse "")) return error.UnsupportedModelArchitecture;
     if (gpt_mod.parseGgufMetadata(meta)) |cfg| {
         var refined = cfg;
         refineGptConfigFromGgufFile(&refined, file);
@@ -938,8 +940,8 @@ pub fn overlayGptStructuralConfig(target: *gpt_mod.Config, source: gpt_mod.Confi
     // does not match them.
     //
     // weight_tying is set by observing whether the file carries a separate output.weight.
-    // Gemma 3 GGUFs have no output.weight, and their config.json omits tie_word_embeddings,
-    // so without this the runtime looks for a lm_head.weight that does not exist.
+    // A GGUF with no output.weight may ship a config.json that omits tie_word_embeddings;
+    // without this the runtime looks for a lm_head.weight that does not exist.
     target.weight_tying = source.weight_tying;
     // rope_partial_factor is derived from rope.dimension_count against the head dim, which
     // is how llama.cpp reads the same file. unsloth's Gemma 4 config.json claims 0.25 while

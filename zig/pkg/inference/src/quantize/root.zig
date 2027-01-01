@@ -65,7 +65,6 @@ fn printUsage(command_name: []const u8) void {
         \\  --quantize-include <csv-prefixes>
         \\  --quantize-exclude <csv-prefixes>
         \\  --projector-output <path>
-        \\  --projector-format auto|antfly|clip
         \\  --dry-run
         \\
         \\Safetensors target options:
@@ -103,9 +102,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--projector-output") and i + 1 < args.len) {
             opts.projector_output_path = args[i + 1];
-            i += 1;
-        } else if (std.mem.eql(u8, args[i], "--projector-format") and i + 1 < args.len) {
-            opts.projector_format = args[i + 1];
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--dry-run")) {
             opts.dry_run = true;

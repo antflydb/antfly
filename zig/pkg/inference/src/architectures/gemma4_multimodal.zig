@@ -17,7 +17,7 @@ const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const tokenizer_mod = @import("inference_tokenizer");
 const gpt_mod = @import("../models/gpt.zig");
-const gemma3_mm = @import("../pipelines/gemma3_multimodal.zig");
+const media_prompt = @import("../pipelines/media_prompt.zig");
 const gemma4_projector = @import("gemma4_projector.zig");
 const prompt_rows = @import("../execution/decoder_prefill.zig");
 
@@ -189,7 +189,7 @@ pub fn prepareExpandedPromptEmbeddings(
     expanded_token_ids: []const i32,
     projected_images: ?*const gemma4_projector.ProjectedImages,
     projected_audio: ?*const gemma4_projector.ProjectedAudio,
-) !gemma3_mm.PreparedPrompt {
+) !media_prompt.PreparedPrompt {
     return prepareExpandedPromptEmbeddingsFromRows(
         cb,
         allocator,
@@ -294,9 +294,9 @@ test "image visibility on sliding layers follows the layout without per-layer em
     e4b.ple_hidden_size = 256;
     e4b.sliding_window = 512;
     try std.testing.expect(!imageVisibilityOnSlidingLayers(e4b));
-    var gemma3 = a4b;
-    gemma3.gemma4_channel_protocol = false;
-    try std.testing.expect(!imageVisibilityOnSlidingLayers(gemma3));
+    var no_channels = a4b;
+    no_channels.gemma4_channel_protocol = false;
+    try std.testing.expect(!imageVisibilityOnSlidingLayers(no_channels));
 }
 
 pub fn copyMediaPromptRows(
@@ -337,7 +337,7 @@ pub fn prepareExpandedPromptEmbeddingsFromRows(
     expanded_token_ids: []const i32,
     projected_images: ?prompt_rows.ProjectedInputRows,
     projected_audio: ?prompt_rows.ProjectedInputRows,
-) !gemma3_mm.PreparedPrompt {
+) !media_prompt.PreparedPrompt {
     if (projected_images == null and projected_audio == null) return error.NoMultimodalInputs;
     const projections = [_]?prompt_rows.ProjectedInputRows{ projected_images, projected_audio };
     for (projections, 0..) |maybe, modality| {

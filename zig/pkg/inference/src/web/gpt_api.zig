@@ -16,8 +16,6 @@
 const std = @import("std");
 const gguf = @import("../gguf/root.zig");
 const gguf_metadata = @import("../gguf/metadata.zig");
-const gemma3_projector = @import("../architectures/gemma3_projector.zig");
-const gemma3_vision = @import("../architectures/gemma3_vision.zig");
 const gemma4_multimodal_mod = @import("../architectures/gemma4_multimodal.zig");
 const gemma4_projector = @import("../architectures/gemma4_projector.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
@@ -25,7 +23,6 @@ const gpt_config = @import("../models/gpt.zig");
 const ops = @import("../ops/ops.zig");
 const safetensors = @import("../models/safetensors.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
-const gemma3_multimodal_mod = @import("../pipelines/gemma3_multimodal.zig");
 const web_cache = @import("cache_state.zig");
 const plan_mod = @import("../plan/root.zig");
 const web_runtime = @import("runtime_state.zig");
@@ -561,56 +558,6 @@ pub fn forwardCached(
     return @intCast(result.len);
 }
 
-pub fn visionEncode(
-    allocator: std.mem.Allocator,
-    model: *web_runtime.Model,
-    pixel_values: []const f32,
-    batch: u32,
-    out_ptr: [*]f32,
-) !u32 {
-    const config = switch (model.config) {
-        .gpt => |cfg| cfg,
-        else => return error.UnsupportedModelType,
-    };
-
-    var cb = model.compute.computeBackend();
-    const result = try gemma3_vision.encodeProjectedImageTokens(&cb, allocator, config, pixel_values, batch);
-    defer allocator.free(result);
-
-    @memcpy(out_ptr[0..result.len], result);
-    return @intCast(result.len);
-}
-
-pub fn projectorVisionEncode(
-    allocator: std.mem.Allocator,
-    model: *web_runtime.Model,
-    projector: *web_runtime.Projector,
-    pixel_values: []const f32,
-    batch: u32,
-    out_ptr: [*]f32,
-) !u32 {
-    if (projector.kind != .antfly_gemma3) return error.UnsupportedProjector;
-    const config = switch (model.config) {
-        .gpt => |cfg| cfg,
-        else => return error.UnsupportedModelType,
-    };
-
-    var compat_store = projector.store.asCompatGgufStore();
-    var cb = model.compute.computeBackend();
-    const result = try gemma3_projector.encodeProjectedImageTokensFromStore(
-        &cb,
-        allocator,
-        &compat_store,
-        config,
-        pixel_values,
-        batch,
-    );
-    defer allocator.free(result);
-
-    @memcpy(out_ptr[0..result.len], result);
-    return @intCast(result.len);
-}
-
 pub fn projectorImageEncode(
     allocator: std.mem.Allocator,
     projector: *web_runtime.Projector,
@@ -663,115 +610,6 @@ pub fn projectorAudioEncode(
     out_tokens_ptr.* = @intCast(projected.tokens_per_audio[0]);
     @memcpy(out_ptr[0..projected.embeddings.len], projected.embeddings);
     return @intCast(projected.embeddings.len);
-}
-
-pub fn forwardMultimodal(
-    allocator: std.mem.Allocator,
-    model: *web_runtime.Model,
-    expanded_ids: []const i64,
-    image_embeddings: []const f32,
-    image_offsets: []const u32,
-    batch: u32,
-    seq_len: u32,
-    out_ptr: [*]f32,
-) !u32 {
-    const config = switch (model.config) {
-        .gpt => |cfg| cfg,
-        else => return error.UnsupportedModelType,
-    };
-
-    var cb = model.compute.computeBackend();
-    const hidden_ct = try buildMultimodalHidden(
-        &cb,
-        allocator,
-        config,
-        expanded_ids,
-        image_embeddings,
-        image_offsets,
-        batch,
-        seq_len,
-    );
-    defer cb.free(hidden_ct);
-
-    const attn_mask = try gemma3_multimodal_mod.buildImageAttentionOrMaskFromExpandedTokens(allocator, expanded_ids, config);
-    defer if (attn_mask) |m| allocator.free(m);
-
-    const dc = gpt_arch.DecodeContext{
-        .total_sequence_len = seq_len,
-        .query_sequence_len = seq_len,
-        .kv_sequence_len = seq_len,
-        .attn_or_mask = attn_mask,
-    };
-
-    const result = try gpt_arch.forwardFromEmbeddings(&cb, allocator, config, hidden_ct, batch, seq_len, &dc, null);
-    defer allocator.free(result);
-
-    @memcpy(out_ptr[0..result.len], result);
-    return @intCast(result.len);
-}
-
-pub fn forwardCachedMultimodal(
-    allocator: std.mem.Allocator,
-    caches: *web_cache.CacheState,
-    model: *web_runtime.Model,
-    cache_handle: u32,
-    expanded_ids: []const i64,
-    image_embeddings: []const f32,
-    image_offsets: []const u32,
-    batch: u32,
-    seq_len: u32,
-    out_ptr: [*]f32,
-) !u32 {
-    const config = switch (model.config) {
-        .gpt => |cfg| cfg,
-        else => return error.UnsupportedModelType,
-    };
-
-    var cache = try caches.getCache(cache_handle);
-
-    const total_seq = cache.cached_len + seq_len;
-    if (total_seq > cache.max_len) return error.CacheFull;
-
-    cache.step_tokens = seq_len;
-    model.compute.active_kv_cache = cache;
-    defer model.compute.active_kv_cache = null;
-
-    const gpu_cache_ptr = caches.getGpuCache(cache_handle);
-    model.compute.active_gpu_kv_cache = gpu_cache_ptr;
-    defer model.compute.active_gpu_kv_cache = null;
-
-    var cb = model.compute.computeBackend();
-    const hidden_ct = try buildMultimodalHidden(
-        &cb,
-        allocator,
-        config,
-        expanded_ids,
-        image_embeddings,
-        image_offsets,
-        batch,
-        seq_len,
-    );
-    defer cb.free(hidden_ct);
-
-    const attn_mask = try gemma3_multimodal_mod.buildImageAttentionOrMaskFromExpandedTokens(allocator, expanded_ids, config);
-    defer if (attn_mask) |m| allocator.free(m);
-
-    const dc = gpt_arch.DecodeContext{
-        .attention_mode = if (cache.cached_len == 0) .paged_prefill else .paged_decode,
-        .total_sequence_len = total_seq,
-        .query_sequence_len = seq_len,
-        .kv_sequence_len = total_seq,
-        .attn_or_mask = attn_mask,
-    };
-
-    const result = try gpt_arch.forwardFromEmbeddings(&cb, allocator, config, hidden_ct, batch, seq_len, &dc, null);
-    defer allocator.free(result);
-
-    cache.commitStep();
-    caches.syncGpuCachedLen(cache_handle, cache.cached_len);
-
-    @memcpy(out_ptr[0..result.len], result);
-    return @intCast(result.len);
 }
 
 pub fn forwardMultimodalGemma4(
@@ -967,52 +805,6 @@ fn dequantize(
         .unknown => return error.UnsupportedQuantType,
     }
     return out;
-}
-
-fn buildMultimodalHidden(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: gpt_config.Config,
-    expanded_ids: []const i64,
-    image_embeddings: []const f32,
-    image_offsets: []const u32,
-    batch: u32,
-    seq_len: u32,
-) !@import("../ops/ops.zig").CT {
-    const hidden_size = config.hidden_size;
-    const total = batch * seq_len;
-
-    const embed_w = try cb.getWeight("model.embed_tokens.weight");
-    const embedded = try cb.embeddingLookup(embed_w, expanded_ids, total, hidden_size);
-
-    const scale = config.tokenEmbeddingScale();
-    var hidden = embedded;
-    if (!std.math.approxEqAbs(f32, scale, 1.0, 1e-6)) {
-        const data = try cb.toFloat32(embedded, allocator);
-        defer allocator.free(data);
-        const scaled = try allocator.alloc(f32, data.len);
-        for (data, 0..) |v, i| scaled[i] = v * scale;
-        const shape_s = [_]i32{ @intCast(total), @intCast(hidden_size) };
-        hidden = try cb.fromFloat32Shape(scaled, &shape_s);
-        allocator.free(scaled);
-        cb.free(embedded);
-    }
-
-    const hidden_data = try cb.toFloat32(hidden, allocator);
-    defer allocator.free(hidden_data);
-
-    const mm_tokens: usize = config.mm_tokens_per_image;
-    for (image_offsets, 0..) |offset, img_idx| {
-        const dst_start = @as(usize, offset) * hidden_size;
-        const src_start = img_idx * mm_tokens * hidden_size;
-        const count = mm_tokens * hidden_size;
-        @memcpy(hidden_data[dst_start .. dst_start + count], image_embeddings[src_start .. src_start + count]);
-    }
-
-    const shape = [_]i32{ @intCast(total), @intCast(hidden_size) };
-    const hidden_ct = try cb.fromFloat32Shape(hidden_data, &shape);
-    cb.free(hidden);
-    return hidden_ct;
 }
 
 fn i32IdsFromI64(allocator: std.mem.Allocator, ids: []const i64) ![]i32 {

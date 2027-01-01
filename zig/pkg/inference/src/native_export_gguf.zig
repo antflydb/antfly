@@ -60,22 +60,10 @@ const QuantizationMode = enum {
     q8_1,
 };
 
-const ProjectorFormat = enum {
-    auto,
-    antfly,
-    clip,
-};
-
-const ResolvedProjectorFormat = enum {
-    antfly,
-    clip,
-};
-
 const Options = struct {
     model_dir: []const u8,
     output_path: ?[]const u8 = null,
     projector_output_path: ?[]const u8 = null,
-    projector_format: ProjectorFormat = .auto,
     quantization: QuantizationMode = .none,
     quantize_include_prefixes: ?[]const u8 = null,
     quantize_exclude_prefixes: ?[]const u8 = null,
@@ -184,8 +172,6 @@ const PlannedExport = struct {
     pinned_decoder: ?SourceGguf = null,
     pinned_projector: ?SourceGguf = null,
     manifest_snapshot: ?manifest_mod.ModelManifest = null,
-    projector_plan: ?ExportPlan = null,
-    projector_format: ?ResolvedProjectorFormat = null,
 
     pub fn deinit(self: *PlannedExport, allocator: std.mem.Allocator) void {
         self.plan.deinit(allocator);
@@ -194,7 +180,6 @@ const PlannedExport = struct {
         if (self.pinned_decoder) |*source| source.deinit();
         if (self.pinned_projector) |*source| source.deinit();
         if (self.manifest_snapshot) |*manifest| manifest.deinit();
-        if (self.projector_plan) |*plan| plan.deinit(allocator);
     }
 };
 
@@ -225,7 +210,7 @@ pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !
             return;
         }
         if (isClipclapExportManifest(manifest)) {
-            if (opts.projector_output_path != null or opts.projector_format != .auto) return error.UnsupportedArgumentsForGgufExport;
+            if (opts.projector_output_path != null) return error.UnsupportedArgumentsForGgufExport;
             const bundle_dir = try bundleDirFromOutputPath(allocator, output_path);
             defer allocator.free(bundle_dir);
             if (opts.dry_run) {
@@ -239,7 +224,7 @@ pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !
             return;
         }
         if (isFlorence2ExportManifest(manifest) and !std.mem.endsWith(u8, output_path, ".gguf")) {
-            if (opts.projector_output_path != null or opts.projector_format != .auto) return error.UnsupportedArgumentsForGgufExport;
+            if (opts.projector_output_path != null) return error.UnsupportedArgumentsForGgufExport;
             if (opts.dry_run) {
                 const report = try formatFlorence2BundleDryRunReport(allocator, opts.model_dir, output_path, opts.quantization, filter);
                 defer allocator.free(report);
@@ -251,7 +236,7 @@ pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !
             return;
         }
     }
-    var planned = buildPlannedExport(allocator, opts.model_dir, opts.quantization, opts.projector_format, filter) catch |err| switch (err) {
+    var planned = buildPlannedExport(allocator, opts.model_dir, opts.quantization, filter) catch |err| switch (err) {
         error.UnsupportedDenseArchitectureForGgufExport, error.Qwen35ExportRequiresCanonicalGguf => {
             if (!opts.dry_run) {
                 if (err == error.Qwen35ExportRequiresCanonicalGguf) print("{s}\n", .{qwen35_export_input_hint});
@@ -280,16 +265,16 @@ pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !
     };
     defer planned.deinit(allocator);
 
-    const projector_output_path = if (planned.projector_source_path != null or planned.projector_plan != null)
+    const projector_output_path = if (planned.projector_source_path != null)
         if (opts.projector_output_path) |value|
             value
         else
             try defaultProjectorOutputPath(allocator, output_path)
     else
         opts.projector_output_path;
-    defer if ((planned.projector_source_path != null or planned.projector_plan != null) and opts.projector_output_path == null) allocator.free(projector_output_path.?);
+    defer if ((planned.projector_source_path != null) and opts.projector_output_path == null) allocator.free(projector_output_path.?);
 
-    if (opts.projector_output_path != null and planned.projector_source_path == null and planned.projector_plan == null)
+    if (opts.projector_output_path != null and planned.projector_source_path == null)
         return error.UnexpectedProjectorOutputPath;
 
     if (opts.dry_run) {
@@ -322,7 +307,7 @@ pub fn exportModelDirToGgufFiltered(
     quantization: QuantizationMode,
     filter: QuantizationFilter,
 ) !void {
-    return exportModelDirToGgufFilteredWithProjector(allocator, model_dir, output_path, null, .auto, quantization, filter);
+    return exportModelDirToGgufFilteredWithProjector(allocator, model_dir, output_path, null, quantization, filter);
 }
 
 fn exportModelDirToGgufFilteredWithProjector(
@@ -330,7 +315,6 @@ fn exportModelDirToGgufFilteredWithProjector(
     model_dir: []const u8,
     output_path: []const u8,
     projector_output_path: ?[]const u8,
-    projector_format: ProjectorFormat,
     quantization: QuantizationMode,
     filter: QuantizationFilter,
 ) !void {
@@ -338,21 +322,21 @@ fn exportModelDirToGgufFilteredWithProjector(
         var manifest = try manifest_mod.loadFromDir(allocator, model_dir);
         defer manifest.deinit();
         if (isGlinerBundleExportManifest(manifest)) {
-            if (projector_output_path != null or projector_format != .auto) return error.UnsupportedArgumentsForGgufExport;
+            if (projector_output_path != null) return error.UnsupportedArgumentsForGgufExport;
             return exportGlinerBundleToGguf(allocator, model_dir, output_path, quantization, filter);
         }
         if (isClipclapExportManifest(manifest)) {
-            if (projector_output_path != null or projector_format != .auto) return error.UnsupportedArgumentsForGgufExport;
+            if (projector_output_path != null) return error.UnsupportedArgumentsForGgufExport;
             const bundle_dir = try bundleDirFromOutputPath(allocator, output_path);
             defer allocator.free(bundle_dir);
             return exportClipclapBundleToGguf(allocator, model_dir, bundle_dir, quantization, filter);
         }
         if (isFlorence2ExportManifest(manifest) and !std.mem.endsWith(u8, output_path, ".gguf")) {
-            if (projector_output_path != null or projector_format != .auto) return error.UnsupportedArgumentsForGgufExport;
+            if (projector_output_path != null) return error.UnsupportedArgumentsForGgufExport;
             return exportFlorence2BundleToGguf(allocator, model_dir, output_path, quantization, filter);
         }
     }
-    var planned = try buildPlannedExport(allocator, model_dir, quantization, projector_format, filter);
+    var planned = try buildPlannedExport(allocator, model_dir, quantization, filter);
     defer planned.deinit(allocator);
 
     return writePlannedExport(allocator, model_dir, output_path, projector_output_path, &planned);
@@ -365,7 +349,7 @@ fn writePlannedExport(
     projector_output_path: ?[]const u8,
     planned: *const PlannedExport,
 ) !void {
-    const needs_projector = planned.projector_source_path != null or planned.projector_plan != null;
+    const needs_projector = planned.projector_source_path != null;
     const default_projector_path = if (needs_projector and projector_output_path == null)
         try defaultProjectorOutputPath(allocator, output_path)
     else
@@ -408,26 +392,6 @@ fn writePlannedExport(
             defer if (checked) |match| match.file.close(io);
             try writePlannedContents(allocator, decoder.file, layout, access, planned.plan.tensors, planned, scratch);
             try publishProjector(io, &destinations, projector.openFile(), projector.region.data.len, scratch, checked);
-        } else if (planned.projector_plan) |*projector_plan| {
-            var stage = try ExportScratchDir.init(io, destinations.projector_dir);
-            defer stage.deinit(io);
-            const payload = try stage.dir.createFile(io, "projector", .{ .read = true });
-            defer payload.close(io);
-            var projector_layout = try buildPlanLayout(allocator, projector_plan);
-            defer projector_layout.deinit(allocator);
-            try writePlannedContents(allocator, payload, projector_layout, access, projector_plan.tensors, planned, scratch);
-            const len = (try payload.stat(io)).size;
-            const checked = try openMatchingProjector(io, destinations.projector_dir, destinations.projector_name, payload, len, scratch);
-            defer if (checked) |match| match.file.close(io);
-            try writePlannedContents(allocator, decoder.file, layout, access, planned.plan.tensors, planned, scratch);
-            const lock = try lockExportDirectory(io, destinations.projector_dir);
-            defer lock.close(io);
-            if (!try verifyProjectorDestination(io, &destinations, payload, len, scratch, checked)) {
-                stage.dir.renamePreserve("projector", destinations.projector_dir, destinations.projector_name, io) catch |err| switch (err) {
-                    error.PathAlreadyExists => try confirmPublishedProjector(io, &destinations, payload, len, scratch),
-                    else => return err,
-                };
-            }
         } else unreachable;
         try commitDecoder(io, allocator, &decoder, planned);
     } else {
@@ -664,9 +628,8 @@ fn validateDecoderDestination(io: std.Io, allocator: std.mem.Allocator, output: 
     var parsed = try gguf_mod.format.parseStructure(allocator, region.data);
     defer parsed.deinit(allocator);
     const metadata = gguf_mod.metadata.View.init(&parsed);
-    const architecture = metadata.getString("general.architecture") orelse "";
     const kind = metadata.getString("general.type") orelse "";
-    if (std.mem.eql(u8, architecture, "antfly-projector") or std.mem.eql(u8, kind, "mmproj") or
+    if (std.mem.eql(u8, kind, "mmproj") or
         projector_format_mod.detectFile(&parsed) != .unknown)
         return error.ProjectorPublicationConflict;
 }
@@ -1130,7 +1093,7 @@ fn formatFlorence2BundleDryRunReport(
     quantization: QuantizationMode,
     filter: QuantizationFilter,
 ) ![]u8 {
-    var planned = try buildPlannedExport(allocator, model_dir, quantization, .auto, filter);
+    var planned = try buildPlannedExport(allocator, model_dir, quantization, filter);
     defer planned.deinit(allocator);
     const model_name = try variants_manifest.florence2GgufName(allocator, @tagName(quantization));
     defer allocator.free(model_name);
@@ -1169,7 +1132,7 @@ fn exportFlorence2BundleToGguf(
     quantization: QuantizationMode,
     filter: QuantizationFilter,
 ) !void {
-    var planned = try buildPlannedExport(allocator, model_dir, quantization, .auto, filter);
+    var planned = try buildPlannedExport(allocator, model_dir, quantization, filter);
     defer planned.deinit(allocator);
     var manifest = try manifest_mod.loadFromDir(allocator, model_dir);
     defer manifest.deinit();
@@ -2157,7 +2120,6 @@ fn buildPlannedExport(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
     quantization: QuantizationMode,
-    requested_projector_format: ProjectorFormat,
     filter: QuantizationFilter,
 ) !PlannedExport {
     var manifest = try manifest_mod.loadFromDir(allocator, model_dir);
@@ -2172,7 +2134,7 @@ fn buildPlannedExport(
         const parsed = &parsed_source_gguf.?.parsed;
         const metadata = gguf_mod.metadata.View.init(parsed);
         if (std.mem.eql(u8, metadata.getString("general.architecture") orelse "", "qwen35")) {
-            var planned = try buildQwen35GgufExport(allocator, manifest, parsed, quantization, requested_projector_format, filter);
+            var planned = try buildQwen35GgufExport(allocator, manifest, parsed, quantization, filter);
             errdefer planned.deinit(allocator);
             planned.pinned_decoder_path = try allocator.dupe(u8, manifest.gguf_path.?);
             planned.pinned_decoder = parsed_source_gguf;
@@ -2189,7 +2151,7 @@ fn buildPlannedExport(
         try tensor_access_mod.openFromManifest(allocator, manifest);
     defer access.deinit();
     const source_metadata_file = if (parsed_source_gguf) |*source| &source.parsed else null;
-    var planned = try buildExportFromAccess(allocator, model_dir, manifest, quantization, requested_projector_format, filter, export_arch, access, source_metadata_file);
+    var planned = try buildExportFromAccess(allocator, model_dir, manifest, quantization, filter, export_arch, access, source_metadata_file);
     errdefer planned.deinit(allocator);
     if (parsed_source_gguf != null) {
         planned.pinned_decoder_path = try allocator.dupe(u8, manifest.gguf_path.?);
@@ -2206,7 +2168,6 @@ fn buildExportFromAccess(
     model_dir: []const u8,
     manifest: manifest_mod.ModelManifest,
     quantization: QuantizationMode,
-    requested_projector_format: ProjectorFormat,
     filter: QuantizationFilter,
     export_arch: ExportArchitecture,
     access: tensor_access_mod.TensorAccess,
@@ -2353,47 +2314,34 @@ fn buildExportFromAccess(
 
     var pinned_projector = if (projector_source_path) |path| try SourceGguf.init(allocator, path) else null;
     errdefer if (pinned_projector) |*source| source.deinit();
-    const resolved_projector_format: ?ResolvedProjectorFormat = if (pinned_projector) |*source|
-        try resolveDetectedProjectorFormat(projector_format_mod.detectFile(&source.parsed), requested_projector_format)
-    else switch (requested_projector_format) {
-        .auto, .antfly => .antfly,
-        .clip => null,
-    };
-    if (requested_projector_format == .clip and projector_source_path == null and gpt_config.isMultimodal()) {
-        return error.UnsupportedCanonicalProjectorExport;
-    }
+    if (pinned_projector) |*source| try requireClipProjector(projector_format_mod.detectFile(&source.parsed));
 
-    var split_plans = try buildExportPlans(
+    var decoder_plan = try buildExportPlans(
         allocator,
         model_dir,
         manifest,
         access,
         gpt_config,
-        resolved_projector_format,
         quantization,
         filter,
         source_metadata_file,
     );
-    errdefer {
-        split_plans.decoder.deinit(allocator);
-        if (split_plans.projector) |*plan| plan.deinit(allocator);
-    }
+    errdefer decoder_plan.deinit(allocator);
 
+    // A multimodal export needs its companion CLIP projector GGUF; media
+    // tensors inside the checkpoint have no projector format to go to.
     if (gpt_config.isMultimodal() and
         !shouldKeepMultimodalAuxInDecoder(manifest, gpt_config) and
-        projector_source_path == null and
-        split_plans.projector == null)
+        projector_source_path == null)
     {
         return error.UnsupportedMultimodalExport;
     }
 
     return .{
         .source_kind = source_kind,
-        .plan = split_plans.decoder,
+        .plan = decoder_plan,
         .projector_source_path = projector_source_path,
         .pinned_projector = pinned_projector,
-        .projector_plan = split_plans.projector,
-        .projector_format = resolved_projector_format,
     };
 }
 
@@ -2470,7 +2418,6 @@ fn buildQwen35GgufExport(
     manifest: manifest_mod.ModelManifest,
     source: *const gguf_mod.format.File,
     quantization: QuantizationMode,
-    requested_projector_format: ProjectorFormat,
     filter: QuantizationFilter,
 ) !PlannedExport {
     if (quantization == .q8_k or quantization == .q8_1) return error.UnsupportedGgufWeightQuantization;
@@ -2481,12 +2428,7 @@ fn buildQwen35GgufExport(
 
     var projector = if (manifest.gguf_projector_path) |path| try SourceGguf.init(allocator, path) else null;
     errdefer if (projector) |*source_projector| source_projector.deinit();
-    const projector_format = if (projector) |*source_projector|
-        try resolveDetectedProjectorFormat(projector_format_mod.detectFile(&source_projector.parsed), requested_projector_format)
-    else if (requested_projector_format == .clip)
-        return error.MissingProjectorSource
-    else
-        null;
+    if (projector) |*source_projector| try requireClipProjector(projector_format_mod.detectFile(&source_projector.parsed));
     const projector_path = if (manifest.gguf_projector_path) |path| try allocator.dupe(u8, path) else null;
     errdefer if (projector_path) |path| allocator.free(path);
 
@@ -2536,7 +2478,6 @@ fn buildQwen35GgufExport(
         },
         .projector_source_path = projector_path,
         .pinned_projector = projector,
-        .projector_format = projector_format,
     };
 }
 
@@ -2587,10 +2528,10 @@ fn ggufDenseDtype(tensor_type: gguf_mod.tensor_types.TensorType) ?@import("backe
     };
 }
 
-const SplitExportPlans = struct {
-    decoder: ExportPlan,
-    projector: ?ExportPlan = null,
-};
+/// A companion projector must be a CLIP projector GGUF.
+fn requireClipProjector(kind: projector_format_mod.Kind) !void {
+    if (!projector_format_mod.isClip(kind)) return error.UnsupportedProjectorFormat;
+}
 
 fn buildExportPlans(
     allocator: std.mem.Allocator,
@@ -2598,11 +2539,10 @@ fn buildExportPlans(
     manifest: manifest_mod.ModelManifest,
     access: tensor_access_mod.TensorAccess,
     gpt_config: gpt_mod.Config,
-    resolved_projector_format: ?ResolvedProjectorFormat,
     quantization: QuantizationMode,
     filter: QuantizationFilter,
     source_metadata_file: ?*const gguf_mod.format.File,
-) !SplitExportPlans {
+) !ExportPlan {
     const source_is_gguf = exportSourceKindForManifest(&manifest) == .gguf;
     const keep_multimodal_aux_in_decoder = shouldKeepMultimodalAuxInDecoder(manifest, gpt_config);
     const names = try access.listNames(allocator);
@@ -2614,12 +2554,9 @@ fn buildExportPlans(
     }.lessThan);
 
     var tensors = std.ArrayListUnmanaged(TensorPlan).empty;
-    var projector_tensors = std.ArrayListUnmanaged(TensorPlan).empty;
     errdefer {
         for (tensors.items) |*tensor| tensor.deinit(allocator);
         tensors.deinit(allocator);
-        for (projector_tensors.items) |*tensor| tensor.deinit(allocator);
-        projector_tensors.deinit(allocator);
     }
 
     for (names) |name| {
@@ -2627,29 +2564,8 @@ fn buildExportPlans(
         defer record.deinit();
         const is_projector_tensor = gpt_config.isMultimodal() and !keep_multimodal_aux_in_decoder and isMultimodalAuxTensor(record.descriptor.name);
 
-        if (is_projector_tensor) {
-            const dimensions = if (source_is_gguf)
-                try reversedDimsFromShape(allocator, record.descriptor.shape)
-            else
-                try denseExportDimsForTensor(allocator, gpt_config, record.descriptor.name, record.descriptor.shape);
-            const owned_source_name = try allocator.dupe(u8, record.descriptor.name);
-            errdefer allocator.free(owned_source_name);
-            const owned_output_name = try allocator.dupe(u8, record.descriptor.name);
-            errdefer allocator.free(owned_output_name);
-            const tensor_type = switch (record.descriptor.encoding) {
-                .gguf => |value| value,
-                .dense => |dtype| try denseTensorType(dtype),
-            };
-            try projector_tensors.append(allocator, .{
-                .source_name = owned_source_name,
-                .output_name = owned_output_name,
-                .dimensions = dimensions,
-                .tensor_type = tensor_type,
-                .quantization = .none,
-                .transform = denseExportTransformForTensor(gpt_config, record.descriptor.name, record.descriptor.shape),
-            });
-            continue;
-        }
+        // Media tensors belong to the companion projector GGUF.
+        if (is_projector_tensor) continue;
 
         if (!source_is_gguf and gpt_config.family == .gpt_neox and try appendGptNeoxSplitTensorPlans(allocator, &tensors, record, quantization, filter)) {
             continue;
@@ -2703,31 +2619,13 @@ fn buildExportPlans(
 
     if (tensors.items.len == 0) return error.NoExportableTensors;
 
-    var decoder_plan: ExportPlan = .{
+    return .{
         .metadata_owned = if (source_is_gguf)
             try cloneMetadataEntries(allocator, source_metadata_file.?.metadata)
         else
             try buildMetadataEntries(allocator, manifest, gpt_config, model_dir),
         .borrowed_metadata_file = null,
         .tensors = try tensors.toOwnedSlice(allocator),
-    };
-    errdefer decoder_plan.deinit(allocator);
-
-    const projector_plan = if (projector_tensors.items.len > 0 and manifest.gguf_projector_path == null)
-        ExportPlan{
-            .metadata_owned = try buildProjectorMetadataEntries(allocator, manifest, gpt_config, resolved_projector_format orelse .antfly),
-            .borrowed_metadata_file = null,
-            .tensors = try projector_tensors.toOwnedSlice(allocator),
-        }
-    else blk: {
-        for (projector_tensors.items) |*tensor| tensor.deinit(allocator);
-        projector_tensors.deinit(allocator);
-        break :blk null;
-    };
-
-    return .{
-        .decoder = decoder_plan,
-        .projector = projector_plan,
     };
 }
 
@@ -4296,112 +4194,6 @@ fn defaultProjectorOutputPath(allocator: std.mem.Allocator, output_path: []const
     return std.fs.path.join(allocator, &.{ dir, "mmproj.gguf" });
 }
 
-fn resolveDetectedProjectorFormat(kind: projector_format_mod.Kind, requested: ProjectorFormat) !ResolvedProjectorFormat {
-    const detected: ResolvedProjectorFormat = if (projector_format_mod.isAntfly(kind))
-        .antfly
-    else if (projector_format_mod.isClip(kind))
-        .clip
-    else
-        return error.UnsupportedProjectorFormat;
-    return switch (requested) {
-        .auto => detected,
-        .antfly => if (detected == .antfly) .antfly else error.UnsupportedRequestedProjectorFormat,
-        .clip => if (detected == .clip) .clip else error.UnsupportedRequestedProjectorFormat,
-    };
-}
-
-fn buildProjectorMetadataEntries(
-    allocator: std.mem.Allocator,
-    manifest: manifest_mod.ModelManifest,
-    config: gpt_mod.Config,
-    format: ResolvedProjectorFormat,
-) ![]gguf_mod.format.MetadataEntry {
-    return switch (format) {
-        .antfly => buildAntflyProjectorMetadataEntries(allocator, manifest, config),
-        .clip => error.UnsupportedCanonicalProjectorExport,
-    };
-}
-
-fn buildAntflyProjectorMetadataEntries(
-    allocator: std.mem.Allocator,
-    manifest: manifest_mod.ModelManifest,
-    config: gpt_mod.Config,
-) ![]gguf_mod.format.MetadataEntry {
-    var entries = std.ArrayListUnmanaged(gguf_mod.format.MetadataEntry).empty;
-    errdefer {
-        for (entries.items) |*entry| entry.deinit(allocator);
-        entries.deinit(allocator);
-    }
-
-    try entries.append(allocator, .{
-        .key = try allocator.dupe(u8, "general.architecture"),
-        .value = .{ .string = try allocator.dupe(u8, "antfly-projector") },
-    });
-    try entries.append(allocator, .{
-        .key = try allocator.dupe(u8, "general.alignment"),
-        .value = .{ .u32 = 32 },
-    });
-    try entries.append(allocator, .{
-        .key = try allocator.dupe(u8, "inference.projector.kind"),
-        .value = .{ .string = try allocator.dupe(u8, "integrated-multimodal") },
-    });
-    try entries.append(allocator, .{
-        .key = try allocator.dupe(u8, "inference.projector.source_architecture"),
-        .value = .{ .string = try allocator.dupe(u8, archStringForConfig(manifest, config)) },
-    });
-
-    if (config.mm_tokens_per_image > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.mm_tokens_per_image"),
-            .value = .{ .u32 = config.mm_tokens_per_image },
-        });
-    }
-    if (config.hidden_size > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.text_hidden_size"),
-            .value = .{ .u32 = config.hidden_size },
-        });
-    }
-    if (config.vision_hidden_size > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.vision_hidden_size"),
-            .value = .{ .u32 = config.vision_hidden_size },
-        });
-    }
-    if (config.vision_num_hidden_layers > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.vision_block_count"),
-            .value = .{ .u32 = config.vision_num_hidden_layers },
-        });
-    }
-    if (config.vision_num_attention_heads > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.vision_attention_head_count"),
-            .value = .{ .u32 = config.vision_num_attention_heads },
-        });
-    }
-    if (config.vision_intermediate_size > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.vision_feed_forward_length"),
-            .value = .{ .u32 = config.vision_intermediate_size },
-        });
-    }
-    if (config.vision_image_size > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.vision_image_size"),
-            .value = .{ .u32 = config.vision_image_size },
-        });
-    }
-    if (config.vision_patch_size > 0) {
-        try entries.append(allocator, .{
-            .key = try allocator.dupe(u8, "inference.projector.vision_patch_size"),
-            .value = .{ .u32 = config.vision_patch_size },
-        });
-    }
-
-    return try entries.toOwnedSlice(allocator);
-}
-
 fn formatDryRunReport(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
@@ -4429,11 +4221,7 @@ fn formatDryRunReport(
     try writer.print("source: {s}\n", .{model_dir});
     try writer.print("output: {s} (not written)\n", .{output_path});
     if (planned.projector_source_path) |source| {
-        try writer.print("projector: {s} -> {s} (not written, format={s})\n", .{ source, projector_output_path orelse "missing", @tagName(planned.projector_format.?) });
-    } else if (planned.projector_plan) |projector_plan| {
-        try writer.print("projector: synthesized -> {s} (not written, format={s})\n", .{ projector_output_path orelse "missing", @tagName(planned.projector_format.?) });
-        try writer.print("projector metadata: {d} entries\n", .{projector_plan.metadata().len});
-        try writer.print("projector plan: {d} tensors\n", .{projector_plan.tensors.len});
+        try writer.print("projector: {s} -> {s} (not written, format=clip)\n", .{ source, projector_output_path orelse "missing" });
     }
     try writer.print("mode: {s} -> gguf\n", .{switch (source_kind) {
         .gguf => "gguf",
@@ -5927,7 +5715,7 @@ fn archStringForConfig(manifest: manifest_mod.ModelManifest, config: gpt_mod.Con
         .llama => "llama",
         .mistral => "mistral",
         .qwen2 => "qwen2",
-        .gemma => "gemma",
+        .gemma => "gemma4",
         .bitnet => "bitnet-b1.58",
         .phi => "phi",
         else => "llama",
@@ -6028,12 +5816,6 @@ fn parseArgs(args: []const []const u8) !Options {
         } else if (std.mem.eql(u8, args[i], "--projector-output") and i + 1 < args.len) {
             opts.projector_output_path = args[i + 1];
             i += 1;
-        } else if (std.mem.eql(u8, args[i], "--projector-format") and i + 1 < args.len) {
-            opts.projector_format = parseProjectorFormat(args[i + 1]) orelse {
-                printUsage();
-                return error.InvalidArguments;
-            };
-            i += 1;
         } else if ((std.mem.eql(u8, args[i], "--quantize") or std.mem.eql(u8, args[i], "--format")) and i + 1 < args.len) {
             opts.quantization = parseQuantizationMode(args[i + 1]) orelse {
                 printUsage();
@@ -6058,20 +5840,13 @@ fn parseArgs(args: []const []const u8) !Options {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference export <model-dir> --target gguf [--output <path>] [--projector-output <path>] [--projector-format auto|antfly|clip] [--format q1_0|q2_k|q3_k|q4_0|q4_1|q5_0|q5_1|q4_k|q5_k|q6_k|q8_k|q8_0|q8_1] [--quantize-include <csv-prefixes>] [--quantize-exclude <csv-prefixes>] [--dry-run]
+        \\usage: antfly inference export <model-dir> --target gguf [--output <path>] [--projector-output <path>] [--format q1_0|q2_k|q3_k|q4_0|q4_1|q5_0|q5_1|q4_k|q5_k|q6_k|q8_k|q8_0|q8_1] [--quantize-include <csv-prefixes>] [--quantize-exclude <csv-prefixes>] [--dry-run]
         \\
         \\Exports a native model directory to a serialized GGUF file.
         \\Dense export is currently implemented for bert, t5, whisper, clip, clap, florence, layoutlmv3, and deberta plus gpt2, gpt_neo, gpt_neox, gptj, llama, mistral, qwen2, gemma, bitnet, and phi families. GPT-2 export applies the same hybrid quantization policy as other dense families, with Conv1D tensors quantized on their transformed GGUF row layout; GPT-NeoX split query_key_value export currently keeps those split tensors dense while other eligible tensors may quantize.
-        \\Current scope: dense safetensors export, optional hybrid q1_0/q2_k/q3_k/q4_0/q4_1/q5_0/q5_1/q4_k/q5_k/q6_k/q8_k/q8_0/q8_1 quantization, prefix-based quantize include/exclude filters, dry-run planning, raw GGUF passthrough, multimodal split export with projector target selection, and GLiNER2 split-bundle export as encoder GGUF plus gliner_head.gguf. ColQwen2 currently rides the Qwen2 decoder path rather than a dedicated multimodal GGUF family.
+        \\Current scope: dense safetensors export, optional hybrid q1_0/q2_k/q3_k/q4_0/q4_1/q5_0/q5_1/q4_k/q5_k/q6_k/q8_k/q8_0/q8_1 quantization, prefix-based quantize include/exclude filters, dry-run planning, raw GGUF passthrough, multimodal export with its companion CLIP projector GGUF, and GLiNER2 split-bundle export as encoder GGUF plus gliner_head.gguf. ColQwen2 currently rides the Qwen2 decoder path rather than a dedicated multimodal GGUF family.
         \\
     , .{});
-}
-
-fn parseProjectorFormat(value: []const u8) ?ProjectorFormat {
-    if (std.ascii.eqlIgnoreCase(value, "auto")) return .auto;
-    if (std.ascii.eqlIgnoreCase(value, "antfly")) return .antfly;
-    if (std.ascii.eqlIgnoreCase(value, "clip")) return .clip;
-    return null;
 }
 
 fn parseQuantizationMode(value: []const u8) ?QuantizationMode {
@@ -6474,7 +6249,7 @@ test "gguf passthrough preserves quantized tensor type and metadata" {
     defer allocator.free(out_path);
     const editable_original = try std.Io.Dir.cwd().openFile(compat.testingIo(), source_path, .{ .mode = .read_write });
     defer editable_original.close(compat.testingIo());
-    var plan = try buildPlannedExport(allocator, dir_path, .none, .auto, .{});
+    var plan = try buildPlannedExport(allocator, dir_path, .none, .{});
     defer plan.deinit(allocator);
     const original = try c_file.readFile(allocator, source_path);
     defer allocator.free(original);
@@ -6743,123 +6518,6 @@ test "dense export golden fixture round trips through gguf re-export" {
     try std.testing.expectEqualStrings("world", tokens_entry.value.array.values[5].string);
 }
 
-test "multimodal export writes decoder gguf and preserves companion projector gguf" {
-    const allocator = std.testing.allocator;
-    const dir_path = try testScratchDir(allocator, "native-export-gguf-multimodal-companion");
-    defer {
-        std.Io.Dir.cwd().deleteTree(compat.testingIo(), dir_path) catch {};
-        allocator.free(dir_path);
-    }
-
-    const config_path = try std.fs.path.join(allocator, &.{ dir_path, "config.json" });
-    defer allocator.free(config_path);
-    try std.Io.Dir.cwd().writeFile(compat.testingIo(), .{
-        .sub_path = config_path,
-        .data =
-        \\{"model_type":"gemma3","hidden_size":4,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":8,"vocab_size":6,"max_position_embeddings":16,"rms_norm_eps":1e-5,"image_token_index":1,"mm_tokens_per_image":2,"vision_patch_size":14,"vision_hidden_size":8}
-        ,
-    });
-
-    const st_path = try std.fs.path.join(allocator, &.{ dir_path, "model.safetensors" });
-    defer allocator.free(st_path);
-    try writeSafetensorsFixture(allocator, st_path, &.{
-        .{ .name = "model.embed_tokens.weight", .shape = &.{ 6, 4 }, .data = &[_]f32{
-            0,  1,  2,  3,
-            4,  5,  6,  7,
-            8,  9,  10, 11,
-            12, 13, 14, 15,
-            16, 17, 18, 19,
-            20, 21, 22, 23,
-        } },
-        .{ .name = "model.norm.weight", .shape = &.{4}, .data = &[_]f32{ 1, 2, 3, 4 } },
-        .{ .name = "model.layers.0.input_layernorm.weight", .shape = &.{4}, .data = &[_]f32{ 1, 1, 1, 1 } },
-        .{ .name = "model.layers.0.self_attn.q_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            1, 0, 0, 0,
-            0, 1, 0, 0,
-            0, 0, 1, 0,
-            0, 0, 0, 1,
-        } },
-        .{ .name = "model.layers.0.self_attn.k_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            2, 0, 0, 0,
-            0, 2, 0, 0,
-            0, 0, 2, 0,
-            0, 0, 0, 2,
-        } },
-        .{ .name = "model.layers.0.self_attn.v_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            3, 0, 0, 0,
-            0, 3, 0, 0,
-            0, 0, 3, 0,
-            0, 0, 0, 3,
-        } },
-        .{ .name = "model.layers.0.self_attn.o_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            4, 0, 0, 0,
-            0, 4, 0, 0,
-            0, 0, 4, 0,
-            0, 0, 0, 4,
-        } },
-        .{ .name = "model.layers.0.post_attention_layernorm.weight", .shape = &.{4}, .data = &[_]f32{ 2, 2, 2, 2 } },
-        .{ .name = "model.layers.0.mlp.gate_proj.weight", .shape = &.{ 8, 4 }, .data = &[_]f32{
-            0,  1,  2,  3,
-            4,  5,  6,  7,
-            8,  9,  10, 11,
-            12, 13, 14, 15,
-            16, 17, 18, 19,
-            20, 21, 22, 23,
-            24, 25, 26, 27,
-            28, 29, 30, 31,
-        } },
-        .{ .name = "model.layers.0.mlp.up_proj.weight", .shape = &.{ 8, 4 }, .data = &[_]f32{
-            31, 30, 29, 28,
-            27, 26, 25, 24,
-            23, 22, 21, 20,
-            19, 18, 17, 16,
-            15, 14, 13, 12,
-            11, 10, 9,  8,
-            7,  6,  5,  4,
-            3,  2,  1,  0,
-        } },
-        .{ .name = "model.layers.0.mlp.down_proj.weight", .shape = &.{ 4, 8 }, .data = &[_]f32{
-            1,  2,  3,  4,  5,  6,  7,  8,
-            9,  10, 11, 12, 13, 14, 15, 16,
-            17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32,
-        } },
-        .{ .name = "vision_tower.vision_model.post_layernorm.weight", .shape = &.{8}, .data = &(@as([8]f32, @splat(1.0))) },
-        .{ .name = "multi_modal_projector.mm_soft_emb_norm.weight", .shape = &.{8}, .data = &(@as([8]f32, @splat(1.0))) },
-    });
-
-    const projector_source_path = try std.fs.path.join(allocator, &.{ dir_path, "mmproj.gguf" });
-    defer allocator.free(projector_source_path);
-    try writeMinimalProjectorFixture(allocator, projector_source_path, .clip);
-
-    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "decoder.gguf" });
-    defer allocator.free(out_path);
-    const projector_out_path = try std.fs.path.join(allocator, &.{ dir_path, "copied.mmproj.gguf" });
-    defer allocator.free(projector_out_path);
-    try exportModelDirToGgufFilteredWithProjector(allocator, dir_path, out_path, projector_out_path, .clip, .none, .{});
-
-    const raw = try c_file.readFile(allocator, out_path);
-    defer allocator.free(raw);
-    var parsed = try gguf_mod.format.parse(allocator, raw);
-    defer parsed.deinit(allocator);
-    const view = gguf_mod.metadata.View.init(&parsed);
-    try std.testing.expectEqualStrings("gemma3", view.getString("general.architecture").?);
-    const exported_config = gpt_mod.parseGgufMetadata(view).?;
-    try std.testing.expect(exported_config.isMultimodal());
-    try std.testing.expectEqual(@as(i32, 1), exported_config.image_token_index);
-    try std.testing.expectEqual(@as(u32, 2), exported_config.mm_tokens_per_image);
-    const catalog = gguf_mod.tensor_catalog.Catalog.init(&parsed);
-    try std.testing.expect(catalog.find("token_embd.weight") != null);
-    try std.testing.expect(catalog.find("vision_tower.vision_model.post_layernorm.weight") == null);
-    try std.testing.expect(catalog.find("multi_modal_projector.mm_soft_emb_norm.weight") == null);
-
-    const projector_source_raw = try c_file.readFile(allocator, projector_source_path);
-    defer allocator.free(projector_source_raw);
-    const projector_raw = try c_file.readFile(allocator, projector_out_path);
-    defer allocator.free(projector_raw);
-    try std.testing.expectEqualSlices(u8, projector_source_raw, projector_raw);
-}
-
 test "Qwen35 GGUF export quantizes dense matrices and preserves projector and hybrid state" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -6901,7 +6559,7 @@ test "Qwen35 GGUF export quantizes dense matrices and preserves projector and hy
         }
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = data });
-    try writeMinimalProjectorFixture(allocator, projector, .clip);
+    try writeMinimalProjectorFixture(allocator, projector);
 
     const original_projector = try c_file.readFile(allocator, projector);
     defer allocator.free(original_projector);
@@ -6918,7 +6576,7 @@ test "Qwen35 GGUF export quantizes dense matrices and preserves projector and hy
     defer allocator.free(q8_projector);
     try std.testing.expectEqualSlices(u8, original_projector, q8_projector);
 
-    var plan = try buildPlannedExport(allocator, dir_path, .q4_k, .clip, .{
+    var plan = try buildPlannedExport(allocator, dir_path, .q4_k, .{
         .exclude_prefixes_csv = "blk.0.ffn",
     });
     defer plan.deinit(allocator);
@@ -7019,202 +6677,6 @@ test "Qwen35 GGUF export quantizes dense matrices and preserves projector and hy
     const projector_copy = try c_file.readFile(allocator, output_projector);
     defer allocator.free(projector_copy);
     try std.testing.expectEqualSlices(u8, original_projector, projector_copy);
-}
-
-test "multimodal export synthesizes projector gguf from integrated tensors" {
-    const allocator = std.testing.allocator;
-    const dir_path = try testScratchDir(allocator, "native-export-gguf-multimodal-synth-projector");
-    defer {
-        std.Io.Dir.cwd().deleteTree(compat.testingIo(), dir_path) catch {};
-        allocator.free(dir_path);
-    }
-
-    const config_path = try std.fs.path.join(allocator, &.{ dir_path, "config.json" });
-    defer allocator.free(config_path);
-    try std.Io.Dir.cwd().writeFile(compat.testingIo(), .{
-        .sub_path = config_path,
-        .data =
-        \\{"model_type":"gemma3","hidden_size":4,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":8,"vocab_size":6,"max_position_embeddings":16,"rms_norm_eps":1e-5,"image_token_index":1,"mm_tokens_per_image":2,"vision_config":{"hidden_size":8,"num_hidden_layers":3,"num_attention_heads":4,"intermediate_size":16,"patch_size":14,"image_size":224}}
-        ,
-    });
-
-    const st_path = try std.fs.path.join(allocator, &.{ dir_path, "model.safetensors" });
-    defer allocator.free(st_path);
-    try writeSafetensorsFixture(allocator, st_path, &.{
-        .{ .name = "model.embed_tokens.weight", .shape = &.{ 6, 4 }, .data = &[_]f32{
-            0,  1,  2,  3,
-            4,  5,  6,  7,
-            8,  9,  10, 11,
-            12, 13, 14, 15,
-            16, 17, 18, 19,
-            20, 21, 22, 23,
-        } },
-        .{ .name = "model.norm.weight", .shape = &.{4}, .data = &[_]f32{ 1, 2, 3, 4 } },
-        .{ .name = "model.layers.0.input_layernorm.weight", .shape = &.{4}, .data = &[_]f32{ 1, 1, 1, 1 } },
-        .{ .name = "model.layers.0.self_attn.q_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            1, 0, 0, 0,
-            0, 1, 0, 0,
-            0, 0, 1, 0,
-            0, 0, 0, 1,
-        } },
-        .{ .name = "model.layers.0.self_attn.k_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            2, 0, 0, 0,
-            0, 2, 0, 0,
-            0, 0, 2, 0,
-            0, 0, 0, 2,
-        } },
-        .{ .name = "model.layers.0.self_attn.v_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            3, 0, 0, 0,
-            0, 3, 0, 0,
-            0, 0, 3, 0,
-            0, 0, 0, 3,
-        } },
-        .{ .name = "model.layers.0.self_attn.o_proj.weight", .shape = &.{ 4, 4 }, .data = &[_]f32{
-            4, 0, 0, 0,
-            0, 4, 0, 0,
-            0, 0, 4, 0,
-            0, 0, 0, 4,
-        } },
-        .{ .name = "model.layers.0.post_attention_layernorm.weight", .shape = &.{4}, .data = &[_]f32{ 2, 2, 2, 2 } },
-        .{ .name = "model.layers.0.mlp.gate_proj.weight", .shape = &.{ 8, 4 }, .data = &[_]f32{
-            0,  1,  2,  3,
-            4,  5,  6,  7,
-            8,  9,  10, 11,
-            12, 13, 14, 15,
-            16, 17, 18, 19,
-            20, 21, 22, 23,
-            24, 25, 26, 27,
-            28, 29, 30, 31,
-        } },
-        .{ .name = "model.layers.0.mlp.up_proj.weight", .shape = &.{ 8, 4 }, .data = &[_]f32{
-            31, 30, 29, 28,
-            27, 26, 25, 24,
-            23, 22, 21, 20,
-            19, 18, 17, 16,
-            15, 14, 13, 12,
-            11, 10, 9,  8,
-            7,  6,  5,  4,
-            3,  2,  1,  0,
-        } },
-        .{ .name = "model.layers.0.mlp.down_proj.weight", .shape = &.{ 4, 8 }, .data = &[_]f32{
-            1,  2,  3,  4,  5,  6,  7,  8,
-            9,  10, 11, 12, 13, 14, 15, 16,
-            17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32,
-        } },
-        .{ .name = "vision_tower.vision_model.post_layernorm.weight", .shape = &.{8}, .data = &(@as([8]f32, @splat(1.0))) },
-        .{ .name = "multi_modal_projector.mm_soft_emb_norm.weight", .shape = &.{8}, .data = &(@as([8]f32, @splat(2.0))) },
-        .{ .name = "multi_modal_projector.mm_input_projection_weight", .shape = &.{ 8, 4 }, .data = &[_]f32{
-            0,  1,  2,  3,
-            4,  5,  6,  7,
-            8,  9,  10, 11,
-            12, 13, 14, 15,
-            16, 17, 18, 19,
-            20, 21, 22, 23,
-            24, 25, 26, 27,
-            28, 29, 30, 31,
-        } },
-    });
-
-    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "decoder.gguf" });
-    defer allocator.free(out_path);
-    const projector_out_path = try std.fs.path.join(allocator, &.{ dir_path, "synth.mmproj.gguf" });
-    defer allocator.free(projector_out_path);
-    try exportModelDirToGgufFilteredWithProjector(allocator, dir_path, out_path, projector_out_path, .auto, .none, .{});
-
-    const decoder_raw = try c_file.readFile(allocator, out_path);
-    defer allocator.free(decoder_raw);
-    var decoder_parsed = try gguf_mod.format.parse(allocator, decoder_raw);
-    defer decoder_parsed.deinit(allocator);
-    const decoder_view = gguf_mod.metadata.View.init(&decoder_parsed);
-    try std.testing.expectEqualStrings("gemma3", decoder_view.getString("general.architecture").?);
-    const exported_config = gpt_mod.parseGgufMetadata(decoder_view).?;
-    try std.testing.expect(exported_config.isMultimodal());
-    try std.testing.expectEqual(@as(i32, 1), exported_config.image_token_index);
-    try std.testing.expectEqual(@as(u32, 2), exported_config.mm_tokens_per_image);
-    try std.testing.expectEqual(@as(u32, 8), exported_config.vision_hidden_size);
-    try std.testing.expectEqual(@as(u32, 3), exported_config.vision_num_hidden_layers);
-    try std.testing.expectEqual(@as(u32, 4), exported_config.vision_num_attention_heads);
-    try std.testing.expectEqual(@as(u32, 16), exported_config.vision_intermediate_size);
-    try std.testing.expectEqual(@as(u32, 224), exported_config.vision_image_size);
-    try std.testing.expectEqual(@as(u32, 14), exported_config.vision_patch_size);
-    const decoder_catalog = gguf_mod.tensor_catalog.Catalog.init(&decoder_parsed);
-    try std.testing.expect(decoder_catalog.find("token_embd.weight") != null);
-    try std.testing.expect(decoder_catalog.find("vision_tower.vision_model.post_layernorm.weight") == null);
-    try std.testing.expect(decoder_catalog.find("multi_modal_projector.mm_soft_emb_norm.weight") == null);
-    try std.testing.expect(decoder_catalog.find("multi_modal_projector.mm_input_projection_weight") == null);
-
-    const projector_raw = try c_file.readFile(allocator, projector_out_path);
-    defer allocator.free(projector_raw);
-    var projector_parsed = try gguf_mod.format.parse(allocator, projector_raw);
-    defer projector_parsed.deinit(allocator);
-    const projector_view = gguf_mod.metadata.View.init(&projector_parsed);
-    try std.testing.expectEqualStrings("antfly-projector", projector_view.getString("general.architecture").?);
-    try std.testing.expectEqualStrings("integrated-multimodal", projector_view.getString("inference.projector.kind").?);
-    try std.testing.expectEqualStrings("gemma3", projector_view.getString("inference.projector.source_architecture").?);
-    try std.testing.expectEqual(@as(u64, 2), projector_view.getU64("inference.projector.mm_tokens_per_image").?);
-    try std.testing.expectEqual(@as(u64, 8), projector_view.getU64("inference.projector.vision_hidden_size").?);
-    try std.testing.expectEqual(@as(u64, 14), projector_view.getU64("inference.projector.vision_patch_size").?);
-
-    const projector_catalog = gguf_mod.tensor_catalog.Catalog.init(&projector_parsed);
-    const vision_ln = projector_catalog.find("vision_tower.vision_model.post_layernorm.weight").?;
-    try std.testing.expectEqualSlices(u64, &.{8}, vision_ln.dimensions);
-    const mm_norm = projector_catalog.find("multi_modal_projector.mm_soft_emb_norm.weight").?;
-    try std.testing.expectEqualSlices(u64, &.{8}, mm_norm.dimensions);
-    const mm_proj = projector_catalog.find("multi_modal_projector.mm_input_projection_weight").?;
-    try std.testing.expectEqualSlices(u64, &.{ 4, 8 }, mm_proj.dimensions);
-}
-
-test "requesting clip projector export for integrated gemma3 tensors fails" {
-    const allocator = std.testing.allocator;
-    const dir_path = try testScratchDir(allocator, "native-export-gguf-multimodal-clip-unsupported");
-    defer {
-        std.Io.Dir.cwd().deleteTree(compat.testingIo(), dir_path) catch {};
-        allocator.free(dir_path);
-    }
-
-    const config_path = try std.fs.path.join(allocator, &.{ dir_path, "config.json" });
-    defer allocator.free(config_path);
-    try std.Io.Dir.cwd().writeFile(compat.testingIo(), .{
-        .sub_path = config_path,
-        .data =
-        \\{"model_type":"gemma3","hidden_size":4,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":8,"vocab_size":6,"max_position_embeddings":16,"rms_norm_eps":1e-5,"image_token_index":1,"mm_tokens_per_image":2,"vision_config":{"hidden_size":8,"num_hidden_layers":3,"num_attention_heads":4,"intermediate_size":16,"patch_size":14,"image_size":224}}
-        ,
-    });
-
-    const st_path = try std.fs.path.join(allocator, &.{ dir_path, "model.safetensors" });
-    defer allocator.free(st_path);
-    try writeSafetensorsFixture(allocator, st_path, &.{
-        .{ .name = "model.embed_tokens.weight", .shape = &.{ 6, 4 }, .data = &[_]f32{
-            0,  1,  2,  3,
-            4,  5,  6,  7,
-            8,  9,  10, 11,
-            12, 13, 14, 15,
-            16, 17, 18, 19,
-            20, 21, 22, 23,
-        } },
-        .{ .name = "model.norm.weight", .shape = &.{4}, .data = &[_]f32{ 1, 2, 3, 4 } },
-        .{ .name = "model.layers.0.input_layernorm.weight", .shape = &.{4}, .data = &[_]f32{ 1, 1, 1, 1 } },
-        .{ .name = "model.layers.0.self_attn.q_proj.weight", .shape = &.{ 4, 4 }, .data = &(@as([16]f32, @splat(1.0))) },
-        .{ .name = "model.layers.0.self_attn.k_proj.weight", .shape = &.{ 4, 4 }, .data = &(@as([16]f32, @splat(2.0))) },
-        .{ .name = "model.layers.0.self_attn.v_proj.weight", .shape = &.{ 4, 4 }, .data = &(@as([16]f32, @splat(3.0))) },
-        .{ .name = "model.layers.0.self_attn.o_proj.weight", .shape = &.{ 4, 4 }, .data = &(@as([16]f32, @splat(4.0))) },
-        .{ .name = "model.layers.0.post_attention_layernorm.weight", .shape = &.{4}, .data = &[_]f32{ 2, 2, 2, 2 } },
-        .{ .name = "model.layers.0.mlp.gate_proj.weight", .shape = &.{ 8, 4 }, .data = &(@as([32]f32, @splat(1.0))) },
-        .{ .name = "model.layers.0.mlp.up_proj.weight", .shape = &.{ 8, 4 }, .data = &(@as([32]f32, @splat(2.0))) },
-        .{ .name = "model.layers.0.mlp.down_proj.weight", .shape = &.{ 4, 8 }, .data = &(@as([32]f32, @splat(3.0))) },
-        .{ .name = "vision_tower.vision_model.post_layernorm.weight", .shape = &.{8}, .data = &(@as([8]f32, @splat(1.0))) },
-        .{ .name = "multi_modal_projector.mm_soft_emb_norm.weight", .shape = &.{8}, .data = &(@as([8]f32, @splat(2.0))) },
-    });
-
-    const out_path = try std.fs.path.join(allocator, &.{ dir_path, "decoder.gguf" });
-    defer allocator.free(out_path);
-    const projector_out_path = try std.fs.path.join(allocator, &.{ dir_path, "mmproj.gguf" });
-    defer allocator.free(projector_out_path);
-    try std.testing.expectError(
-        error.UnsupportedCanonicalProjectorExport,
-        exportModelDirToGgufFilteredWithProjector(allocator, dir_path, out_path, projector_out_path, .clip, .none, .{}),
-    );
 }
 
 test "dense decoder export support matrix is explicit" {
@@ -9487,16 +8949,6 @@ test "parseArgs accepts projector output" {
     try std.testing.expectEqualStrings("/tmp/mmproj.gguf", opts.projector_output_path.?);
 }
 
-test "parseArgs accepts projector format" {
-    const opts = try parseArgs(&.{
-        "/tmp/model",
-        "--projector-format",
-        "clip",
-    });
-    try std.testing.expectEqualStrings("/tmp/model", opts.model_dir);
-    try std.testing.expectEqual(ProjectorFormat.clip, opts.projector_format);
-}
-
 const SafetensorsFixture = struct {
     name: []const u8,
     shape: []const usize,
@@ -9733,7 +9185,6 @@ fn findMetadataEntry(parsed: *const gguf_mod.format.File, key: []const u8) ?*con
 fn writeMinimalProjectorFixture(
     allocator: std.mem.Allocator,
     path: []const u8,
-    format: ResolvedProjectorFormat,
 ) !void {
     const clip_metadata = [_]gguf_mod.format.MetadataEntry{
         .{ .key = "general.architecture", .value = .{ .string = "clip" } },
@@ -9746,22 +9197,7 @@ fn writeMinimalProjectorFixture(
         .{ .key = "clip.vision.image_size", .value = .{ .u32 = 224 } },
         .{ .key = "clip.vision.patch_size", .value = .{ .u32 = 14 } },
     };
-    const antfly_metadata = [_]gguf_mod.format.MetadataEntry{
-        .{ .key = "general.architecture", .value = .{ .string = "antfly-projector" } },
-        .{ .key = "inference.projector.source_architecture", .value = .{ .string = "gemma3" } },
-        .{ .key = "inference.projector.text_hidden_size", .value = .{ .u32 = 4 } },
-        .{ .key = "inference.projector.vision_hidden_size", .value = .{ .u32 = 8 } },
-        .{ .key = "inference.projector.vision_feed_forward_length", .value = .{ .u32 = 16 } },
-        .{ .key = "inference.projector.vision_block_count", .value = .{ .u32 = 3 } },
-        .{ .key = "inference.projector.vision_attention_head_count", .value = .{ .u32 = 4 } },
-        .{ .key = "inference.projector.vision_image_size", .value = .{ .u32 = 224 } },
-        .{ .key = "inference.projector.vision_patch_size", .value = .{ .u32 = 14 } },
-        .{ .key = "inference.projector.mm_tokens_per_image", .value = .{ .u32 = 256 } },
-    };
-    const metadata: []const gguf_mod.format.MetadataEntry = switch (format) {
-        .clip => &clip_metadata,
-        .antfly => &antfly_metadata,
-    };
+    const metadata: []const gguf_mod.format.MetadataEntry = &clip_metadata;
     var layout = try gguf_mod.writer.buildLayout(allocator, metadata, &.{});
     defer layout.deinit(allocator);
     try std.Io.Dir.cwd().writeFile(compat.testingIo(), .{ .sub_path = path, .data = layout.header_bytes });

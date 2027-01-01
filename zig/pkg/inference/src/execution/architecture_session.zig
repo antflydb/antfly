@@ -11573,7 +11573,7 @@ test "overlay gpt structural config keeps gguf gemma norm offset" {
 }
 
 test "overlay gpt structural config takes weight tying from gguf" {
-    // Gemma 3 config.json omits tie_word_embeddings, so the HF-derived config says false
+    // A config.json that omits tie_word_embeddings makes the HF-derived config say false
     // while the GGUF (which has no output.weight tensor) says true. Honoring config.json
     // sent the runtime looking for a lm_head.weight that is not in the file.
     var target: gpt_mod.Config = .{ .family = .gemma, .weight_tying = false };

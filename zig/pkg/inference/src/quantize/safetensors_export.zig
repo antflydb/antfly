@@ -31,8 +31,7 @@ pub fn run(allocator: Allocator, io: std.Io, opts: options.Options) !void {
     if (opts.min_elements != constants.default_min_elements or
         opts.quantize_include_prefixes != null or
         opts.quantize_exclude_prefixes != null or
-        opts.projector_output_path != null or
-        opts.projector_format != null)
+        opts.projector_output_path != null)
     {
         return error.InvalidArguments;
     }

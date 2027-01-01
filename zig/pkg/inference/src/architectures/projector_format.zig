@@ -26,7 +26,6 @@ pub const gemma4_spatial_merge_size: u64 = 3;
 
 pub const Kind = enum {
     unknown,
-    antfly_gemma3,
     clip_qwen3vl_image,
     clip_inkling2v_image,
     clip_gemma4_image,
@@ -68,12 +67,6 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
     const view = gguf_metadata.View.init(file);
     const arch = view.getString("general.architecture") orelse return .unknown;
 
-    if (std.mem.eql(u8, arch, "antfly-projector")) {
-        const source_arch = view.getString("inference.projector.source_architecture") orelse return .unknown;
-        if (std.mem.eql(u8, source_arch, "gemma3")) return .antfly_gemma3;
-        return .unknown;
-    }
-
     if (!std.mem.eql(u8, arch, "clip")) return .unknown;
 
     if (view.getString("clip.projector_type")) |projector_type| {
@@ -109,7 +102,6 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
 /// of decoding media or uploading weights.
 pub fn inspectFileContract(file: *const gguf_format.File) !Contract {
     return switch (detectFile(file)) {
-        .antfly_gemma3 => inspectAntflyGemma3Contract(file),
         .clip_qwen3vl_image => inspectQwen3VlClipContract(file, null, null),
         .clip_inkling2v_image => inspectInkling2VisionClipContract(file),
         .clip_gemma4_image => inspectGemma4ClipContract(file, true, false),
@@ -310,42 +302,6 @@ fn validateQwen3VlTensorShapes(
 fn qwen3VlDeepstackName(buf: *[96]u8, layer: usize, suffix: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "v.deepstack.{d}.{s}", .{ layer, suffix }) catch
         error.InvalidProjectorContract;
-}
-
-fn inspectAntflyGemma3Contract(file: *const gguf_format.File) !Contract {
-    const view = gguf_metadata.View.init(file);
-    const text_hidden = try requiredPositiveU32(view, "inference.projector.text_hidden_size");
-    const vision_hidden = try requiredPositiveU32(view, "inference.projector.vision_hidden_size");
-    const intermediate = try requiredPositiveU32(view, "inference.projector.vision_feed_forward_length");
-    const block_count = try requiredPositiveU32(view, "inference.projector.vision_block_count");
-    const head_count = try requiredPositiveU32(view, "inference.projector.vision_attention_head_count");
-    const image_size = try requiredPositiveU32(view, "inference.projector.vision_image_size");
-    const patch_size = try requiredPositiveU32(view, "inference.projector.vision_patch_size");
-    const tokens_per_image = try requiredPositiveU32(view, "inference.projector.mm_tokens_per_image");
-    if (vision_hidden % head_count != 0 or image_size % patch_size != 0)
-        return error.InvalidProjectorContract;
-
-    const grid = image_size / patch_size;
-    const token_side = exactSquareRoot(tokens_per_image) orelse return error.InvalidProjectorContract;
-    if (grid % token_side != 0) return error.InvalidProjectorContract;
-
-    const validator = TensorValidator.init(file);
-    try validateAntflyGemma3TensorShapes(
-        validator,
-        text_hidden,
-        vision_hidden,
-        intermediate,
-        block_count,
-        image_size,
-        patch_size,
-    );
-    return .{
-        .kind = .antfly_gemma3,
-        .text_hidden_size = text_hidden,
-        .tokens_per_image = tokens_per_image,
-        .supports_image = true,
-        .supports_audio = false,
-    };
 }
 
 fn inspectGemma4ClipContract(
@@ -651,81 +607,6 @@ pub fn gemma4PositionEmbeddingCapacity(
     return axisPositionEmbeddingCapacity(tensor, hidden);
 }
 
-fn validateAntflyGemma3TensorShapes(
-    validator: TensorValidator,
-    text_hidden: u32,
-    vision_hidden: u32,
-    intermediate: u32,
-    block_count: u32,
-    image_size: u32,
-    patch_size: u32,
-) !void {
-    const patch_dims = [_]u32{ patch_size, patch_size, 3 };
-    _ = try checkedRuntimeProduct(&patch_dims);
-    try validator.requireConv2d(
-        "vision_tower.vision_model.embeddings.patch_embedding.weight",
-        patch_size,
-        patch_size,
-        3,
-        vision_hidden,
-        false,
-    );
-    try validator.requireVector(
-        "vision_tower.vision_model.embeddings.patch_embedding.bias",
-        vision_hidden,
-    );
-    const grid: u64 = image_size / patch_size;
-    const position_count = std.math.mul(
-        u64,
-        try std.math.mul(u64, grid, grid),
-        vision_hidden,
-    ) catch return error.InvalidProjectorContract;
-    try validator.requireElementCount(
-        "vision_tower.vision_model.embeddings.position_embedding.weight",
-        position_count,
-    );
-    try validator.requireVector("vision_tower.vision_model.post_layernorm.weight", vision_hidden);
-    try validator.requireVector("vision_tower.vision_model.post_layernorm.bias", vision_hidden);
-    try validator.requireVector("multi_modal_projector.mm_soft_emb_norm.weight", vision_hidden);
-    try validator.requireMatrix(
-        "multi_modal_projector.mm_input_projection_weight",
-        vision_hidden,
-        text_hidden,
-    );
-
-    var buf: [160]u8 = undefined;
-    for (0..block_count) |layer| {
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "layer_norm1.weight"), vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "layer_norm1.bias"), vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "layer_norm2.weight"), vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "layer_norm2.bias"), vision_hidden);
-        try validator.requireNativeMatrix(try gemma3LayerName(&buf, layer, "mlp.fc1.weight"), vision_hidden, intermediate);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "mlp.fc1.bias"), intermediate);
-        try validator.requireNativeMatrix(try gemma3LayerName(&buf, layer, "mlp.fc2.weight"), intermediate, vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "mlp.fc2.bias"), vision_hidden);
-        try validator.requireNativeMatrix(try gemma3LayerName(&buf, layer, "self_attn.q_proj.weight"), vision_hidden, vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "self_attn.q_proj.bias"), vision_hidden);
-        try validator.requireNativeMatrix(try gemma3LayerName(&buf, layer, "self_attn.k_proj.weight"), vision_hidden, vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "self_attn.k_proj.bias"), vision_hidden);
-        try validator.requireNativeMatrix(try gemma3LayerName(&buf, layer, "self_attn.v_proj.weight"), vision_hidden, vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "self_attn.v_proj.bias"), vision_hidden);
-        try validator.requireNativeMatrix(try gemma3LayerName(&buf, layer, "self_attn.out_proj.weight"), vision_hidden, vision_hidden);
-        try validator.requireVector(try gemma3LayerName(&buf, layer, "self_attn.out_proj.bias"), vision_hidden);
-    }
-}
-
-fn gemma3LayerName(
-    buf: *[160]u8,
-    layer: usize,
-    suffix: []const u8,
-) ![]const u8 {
-    return std.fmt.bufPrint(
-        buf,
-        "vision_tower.vision_model.encoder.layers.{d}.{s}",
-        .{ layer, suffix },
-    ) catch error.InvalidProjectorContract;
-}
-
 fn validateGemma4ImageTensorShapes(
     validator: TensorValidator,
     projection_dim: u32,
@@ -885,32 +766,11 @@ pub fn isGemma4AudioProjectorType(projector_type: []const u8) bool {
         std.mem.eql(u8, projector_type, "gemma4uv");
 }
 
-pub fn isAntfly(kind: Kind) bool {
-    return kind == .antfly_gemma3;
-}
-
 pub fn isClip(kind: Kind) bool {
     return switch (kind) {
         .clip_qwen3vl_image, .clip_inkling2v_image, .clip_gemma4_image, .clip_gemma4_audio, .clip_gemma4_image_audio => true,
         else => false,
     };
-}
-
-test "detect antfly gemma3 projector" {
-    const allocator = std.testing.allocator;
-    const path = try std.fs.path.join(allocator, &.{ "/tmp", "antfly-projector-format-gemma3.gguf" });
-    defer allocator.free(path);
-    defer std.Io.Dir.cwd().deleteFile(compat.testingIo(), path) catch {};
-
-    const metadata = [_]gguf_mod.format.MetadataEntry{
-        .{ .key = "general.architecture", .value = .{ .string = "antfly-projector" } },
-        .{ .key = "inference.projector.source_architecture", .value = .{ .string = "gemma3" } },
-    };
-    var layout = try gguf_mod.writer.buildLayout(allocator, &metadata, &.{});
-    defer layout.deinit(allocator);
-    try std.Io.Dir.cwd().writeFile(compat.testingIo(), .{ .sub_path = path, .data = layout.header_bytes });
-
-    try std.testing.expectEqual(Kind.antfly_gemma3, try detectPath(allocator, path));
 }
 
 test "contract inspection rejects recognized but incomplete projector" {
