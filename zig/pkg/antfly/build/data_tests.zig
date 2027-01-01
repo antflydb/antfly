@@ -355,6 +355,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime publication proof yields without transport failure backoff",
         "data runtime disk usage scanner reads borrowed filesystem for sharding evidence",
         "data runtime HA apply window does not report caught up with pending or deferred WAL",
+        "data server tracks fresh QuePaxa visibility writes until submission and apply",
         "data server keeps upstream replication availability failures nonfatal",
         "data runtime records HA standby apply failures without stopping run round",
         "data runtime reports committed visibility when the storage owner is unavailable",

@@ -774,6 +774,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
+    -Dtest-filter="remote table routing bounds slow authority probes" \
     -Dtest-filter="data server tracks fresh QuePaxa visibility writes until submission and apply" \
     -Dtest-filter="data server keeps upstream replication availability failures nonfatal" \
     -Dtest-filter="remote metadata source backs off between complete catalog passes" \
@@ -859,6 +860,10 @@ require_tests_passed "$reports/component.log" \
     "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     "remote graph cold snapshot affinity wait honors cancellation and deadline" \
     "remote metadata source pins read affinity for a whole pass" \
+    "QuePaxa statement queue confirms a lost proposal reply only after the exact row result" \
+    "QuePaxa statement queue checks exact receipts outside the statement timeline" \
+    "QuePaxa slot admission distinguishes writer contention from cancellation and deadline expiry" \
+    "remote table routing bounds slow authority probes and preserves the original deadline" \
     "data server tracks fresh QuePaxa visibility writes until submission and apply" \
     "data server keeps upstream replication availability failures nonfatal" \
     "remote metadata source backs off between complete catalog passes while polling cancellation" \

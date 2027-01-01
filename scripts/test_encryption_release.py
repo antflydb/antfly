@@ -368,18 +368,15 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
 def test_release_requires_replica_retry_evidence_from_each_owner():
     # The default Zig runner collapses successful shard tests into one
     # aggregate. Both HTTP targets must publish individual outcomes.
-    benches = (
-        Path(__file__).resolve().parents[1] / "zig/pkg/antfly/build/benches.zig"
-    ).read_text()
+    root = Path(__file__).resolve().parents[1]
+    benches = (root / "zig/pkg/antfly/build/benches.zig").read_text()
     http = benches.split("const http_tests = b.addTest(", 1)[1].split("});", 1)[0]
     assert '.filters = &.{"QuePaxa HTTP"}' in http
     assert (
         '.test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }'
         in http
     )
-    ladder = (
-        Path(__file__).resolve().parents[1] / "scripts/ci/zig-statement-ladder.sh"
-    ).read_text()
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
     for target in (
         "quepaxa-shard-http-test",
         "quepaxa-mounted-table-test",
@@ -394,7 +391,17 @@ def test_release_requires_replica_retry_evidence_from_each_owner():
     ):
         assert target in ladder
     checks = _engine_results()
-    assert len(set(migration.REPLICA_RETRY_TESTS)) == 18
+    # The release build also runs the default data-runtime target. A
+    # ladder-only filter can pass while that package omits the regression.
+    runtime = (root / "zig/pkg/antfly/build/data_tests.zig").read_text()
+    for selector in (
+        "data server tracks fresh QuePaxa visibility writes until submission and apply",
+        "data server keeps upstream replication availability failures nonfatal",
+        "remote table routing bounds slow authority probes",
+    ):
+        assert f'"{selector}"' in runtime
+        assert f'-Dtest-filter="{selector}"' in ladder
+    assert len(set(migration.REPLICA_RETRY_TESTS)) == 22
     assert set(migration.REPLICA_RETRY_TESTS).isdisjoint(migration.AUTHORIZATION_TESTS)
     for name in migration.REPLICA_RETRY_TESTS:
         assert name in migration.STORAGE_TESTS
