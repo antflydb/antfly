@@ -19,6 +19,23 @@ speculative OCR. Existing manifests, privacy-managed artifacts, causal graph/pri
 retain their normal repair and idempotent paths. Equal source URLs are excluded
 from overlap so that mutable PDF sessions are not used concurrently.
 
+For content-aware auto OCR, the lookahead requires a pinned reader, default
+PDF dispatch and no detector, comparison or preservation dependency. It uses
+the [foreground routing rules](../pdf/content-aware-ocr.md#decision-and-evidence)
+for native coverage, blank pages and crops. Scan corroboration remains with
+the owner. Discard any window that routing may have modified, including on
+cancellation or an execution refusal. Never route a cropped image twice.
+At handoff, compare the pending page's trigger, native diagnostics, rotation
+and geometry. The owner applies recovery and checks prior decisions before
+publication. Identical document keys cannot occupy both slots.
+
+For immutable managed reader selectors, local capabilities and the full
+model catalog carry the same receipt generation as `model_revision`. The
+inventory retains this digest from selector validation, so discovery does
+not reread weights. A proxy that merges different revisions must omit the
+conflicting field. A missing revision keeps that operation on the owner path.
+This does not enable the HTTP embedding revision-pinning protocol for reads.
+
 With a model revision, the task can also execute that first page through the
 normal asset producer. Reuse requires a successful result reporting the revision
 actually dispatched, matching the discovery expectation. The native adapter binds

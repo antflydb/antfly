@@ -3350,6 +3350,9 @@ fn localModelCapabilitiesInScope(
         result.model_aware_chunking_v1 = true;
         result.dense_output = if (manifest.denseEmbeddingOutput()) |shape| .{ .native_dimensions = shape.native_dimensions, .minimum_dimensions = shape.minimum_dimensions } else null;
     }
+    // Only a receipt-backed, immutable reader may share speculative results.
+    if (task == .read and std.mem.indexOfScalar(u8, model, '@') != null)
+        result.model_revision = selected.publication;
     if (task == .embed or task == .generate) {
         // Identity inspection reads the receipt/manifest, never model weights.
         // Prefer the immutable loaded generation if it already exists.

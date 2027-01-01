@@ -28616,7 +28616,18 @@ pub const Node = struct {
                 for (names) |selector| {
                     if (listing_scope) |name| if (!std.mem.eql(u8, name.name, selector)) continue;
                     const owner = (inventory.lookup(selector, task) catch continue) orelse continue;
-                    if (std.mem.eql(u8, owner, entry.path)) try models.object.put(ca, selector, descriptor);
+                    if (!std.mem.eql(u8, owner, entry.path)) continue;
+                    // Proxies cache the full catalog. Reuse the validated receipt
+                    // generation that also binds local execution, without hashing
+                    // weights or advertising a pin for mutable aliases.
+                    var info = descriptor;
+                    if (std.mem.eql(u8, task, "readers") and info == .object and std.mem.indexOfScalar(u8, selector, '@') != null) {
+                        if (entry.publication) |revision| {
+                            info.object = try descriptor.object.clone(ca);
+                            try info.object.put(ca, "model_revision", .{ .string = try ca.dupe(u8, &std.fmt.bytesToHex(revision, .lower)) });
+                        }
+                    }
+                    try models.object.put(ca, selector, info);
                 }
             }
             // Paths are private descriptor keys, never public model IDs.
@@ -54710,7 +54721,12 @@ test "model selection reader aliases follow execution scopes and reject cross-sc
     var catalog = try std.json.parseFromSlice(std.json.Value, a, body, .{});
     defer catalog.deinit();
     for (selectors) |selector| {
-        try std.testing.expect(catalog.value.object.get("readers").?.object.contains(selector));
+        const info = catalog.value.object.get("readers").?.object.get(selector).?;
+        if (std.mem.indexOfScalar(u8, selector, '@') != null) {
+            const actual = try node.resolveReadModelSelection(io, selector);
+            defer a.free(actual.path);
+            try std.testing.expectEqualStrings(&std.fmt.bytesToHex(actual.publication.?, .lower), info.object.get("model_revision").?.string);
+        } else try std.testing.expect(!info.object.contains("model_revision"));
         const selected = try node.resolveReadingPath(a, io, selector, true);
         a.free(selected);
     }
