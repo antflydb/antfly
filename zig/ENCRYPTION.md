@@ -2364,13 +2364,16 @@ python3 scripts/bench/verify_embedded_archive_restore.py \
 The [offline check](../scripts/bench/verify_embedded_archive_restore.py)
 matches the source archive, workload, library, restored rows and cold
 reader to the measurements. It recomputes throughput, peak growth and
-the recorded memory and size checks. Each optional limit on the verification
-command adds an independent check against the measurements. The example
-requires at least 2 GiB of archive data and at most 1 GiB RSS for each
-phase. For a text merge workload, `--max-merge-task-bytes` also requires
-a completed merge and bounds its peak task allocation. The verifier
-reports these additional checks under `review_checks`. A failed original
-check still fails verification.
+the recorded memory and size checks. Each nonempty table with a text
+index must have active segments on both readers. For each search batch,
+the rate must match its query count and duration. The first request and
+the ordered latency percentiles must fit within that duration.
+Each optional limit on the verification command adds an independent
+check against the measurements. The example requires at least 2 GiB of
+archive data and at most 1 GiB RSS for each phase. For a text merge
+workload, `--max-merge-task-bytes` also requires a completed merge
+and bounds its peak task allocation. The verifier reports these checks
+under `review_checks`. A failed original check still fails verification.
 
 The total retry count includes the cold reader. The check reports each
 worker's retries separately.
@@ -16388,6 +16391,32 @@ Three subsequent runs of the same unprofiled benchmark measured
 before the writer change. Throughput ranged from 147.15 to 169.71 MB/s
 and peak resident memory ranged from 27.7 to 34.3 MiB. The allocation
 reduction does not establish a throughput gain or a hard memory bound.
+
+##### Verify the tenant suite from pinned reports
+
+Save the full JSON from each of the five tenant runs and retain its
+SHA-256 separately when the run finishes. Use the same CLI and Go probe
+in all five runs. Check the receipts on a host with the same filesystem
+profile, kernel and architecture as the test host. Supply the approved
+digests for the packages and reports from the run records.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.tenant_qualification \
+  --binary-sha256 "$CLI_SHA256" --probe-sha256 "$PROBE_SHA256" \
+  --max-age-seconds 86400 \
+  --receipt encrypted-tenant-sdk.json "$SDK_SHA256" \
+  --receipt protected-tenant-recovery.json "$PROTECTED_SHA256" \
+  --receipt tenant-chain-recovery.json "$CHAIN_SHA256" \
+  --receipt tenant-fleet-recovery.json "$FLEET_SHA256" \
+  --receipt mounted-tenant-recovery.json "$MOUNTED_SHA256"
+```
+
+The verifier requires each full case list once and measures freshness
+from the earliest start. It checks the restart, remount, row count and
+source denial evidence for each applicable workload. It keeps the fleet
+and chain observations separate and checks all restore phase metrics.
+Changing a file during verification invalidates the result. The command
+runs neither package and qualifies only local tenant recovery.
 
 ### Coordinating encryption operations
 
