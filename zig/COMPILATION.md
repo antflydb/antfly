@@ -394,6 +394,11 @@ python3 zig/tools/check_query_owner_cache.py --report .benchmark-results/compile
 
 ### Unit ownership
 
+See the [operation dependency map and cache measurements](../docs/design/compilation/operation-boundaries.md)
+for HTTP, restore, query, mutation, SQL and serverless ownership. Check the
+stripped Debug graph and embedded link with
+`python3 tools/check_query_owner_cache.py --operations --report .zig-cache/operations.json`.
+
 | Unit | Owns | Must not own |
 |---|---|---|
 | Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |

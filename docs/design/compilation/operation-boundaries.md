@@ -69,3 +69,55 @@ it. No production ABI, persisted state, cancellation or publication change.
   request budgets. These reads do not supply a mutable database lease or
   restore publication authority. Do not route unsupported writes or restore
   through an artifact reader.
+
+## Measured source boundaries
+
+A declaration report alone missed most of the dependencies. Storage used
+one declaration from the public HTTP server and serverless used two. After
+switching those uses to the defining modules, both still recompiled on
+HTTP edits. Zig 0.17 tracks literal imports even inside inactive branches.
+An isolated compile error in the HTTP file did not fire for either unit.
+Their cache manifests still listed the file.
+
+The API kernel now selects `source_owner_api.zig`. Shared server sources
+look up the handler through their source owner. The physical restore
+implementation likewise comes from a storage owner. The control path for
+standalone startup can inspect an embedded table's catalog through
+`storage/lite/portable_metadata.zig` without compiling the restore worker.
+The storage owner still validates the definition before alias publication.
+Catalog publication and recovery remain with standalone.
+
+Run from `zig/` with the pinned compiler.
+
+```sh
+python3 tools/check_query_owner_cache.py --operations --report .zig-cache/operations.json
+```
+
+The probe freezes authored sources in a worktree-local overlay. It builds
+the provider archives and embedded library, checks a warm build, then changes
+one file at a time. It requires actual compiler cache results and records the
+embedded link separately. The normal query-only probe remains available by
+omitting `--operations`. The profile workflow's `operation-cache` selection
+uses the Linux x86_64 baseline.
+
+| Darwin arm64, stripped Debug, one job | Control (s) | Source selection (s) | Repeat with planner checks (s) | Rebuilt units after selection |
+|---|---:|---:|---:|---|
+| Initial | 323 | 335 | 329 | All |
+| Warm | 26 | 24 | 24 | None |
+| HTTP handler | 221 | 108 | 107 | API |
+| Raft core | 186 | 188 | 188 | API and storage |
+| Private Lite staging | 316 | 189 | 193 | Storage and embedded, including embedded relink |
+
+Local inference was disabled. The control and first candidate used identical
+build steps. The repeat also compiled paging, aggregation, transform and
+mutation tests. All four stayed cached for every edit. The local query
+dispatcher stayed cached throughout. Before source selection, HTTP edits
+also invalidated storage and serverless. Staging edits also invalidated API
+and serverless. A change to the shared file identity checks still affects
+all four consumers. Host load varied and these are single observations per
+phase, so use compiler hits as the regression check.
+
+The five compared Darwin archives retained identical Mach-O machine code
+sections on the repeat. Archive size differences were −80 bytes for API,
++72 for storage, −64 for serverless and zero for the embedded engine and
+local query dispatcher. No full server link was needed.
