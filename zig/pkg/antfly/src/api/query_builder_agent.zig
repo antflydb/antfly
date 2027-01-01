@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
 const record_reader = @import("antfly-json").records;
 const ascii_compat = @import("../common/ascii_compat.zig");
 const generating_openapi = @import("antfly_generating_openapi");
@@ -49,9 +50,17 @@ pub const GenerationRunner = struct {
         chain: []const generating.ChainLink,
         messages: []const generating.ChatMessage,
     ) !generating.GenerateResult {
-        return try self.vtable.execute_chain(self.ptr, alloc, chain, messages);
+        return self.vtable.execute_chain(self.ptr, alloc, chain, messages) catch |err|
+            return agent_errors.generationError(err);
     }
 };
+
+fn specialistGenerationError(err: anyerror) anyerror {
+    return switch (err) {
+        error.InferenceOutputIncomplete, error.GeneratorConnectionRefused, error.GeneratorTransportFailure => err,
+        else => error.UnsupportedQueryBuilderGeneration,
+    };
+}
 
 pub fn buildQueryBuilderResponse(
     alloc: std.mem.Allocator,
@@ -2708,18 +2717,27 @@ fn buildGeneratedSemanticOrHybridQueryBuilderPlan(
     };
 }
 
-test "query builder incomplete generation remains terminal across every specialist" {
+test "query builder incomplete generation and transport failures remain terminal across every specialist" {
     const Fake = struct {
-        fn generate(_: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
-            return error.InferenceOutputIncomplete;
+        cause: anyerror,
+        fn generate(ptr: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.cause;
         }
     };
     const a = std.testing.allocator;
     const request = metadata_openapi.QueryBuilderRequest{ .intent = "find evidence" };
-    const runner = GenerationRunner{ .ptr = undefined, .vtable = &.{ .execute_chain = Fake.generate } };
-    try std.testing.expectError(error.InferenceOutputIncomplete, buildGeneratedSemanticQueryBuilderAttemptFromMessages(a, request, "semantic", &.{}, &.{}, null, runner, &.{}, &.{}));
-    try std.testing.expectError(error.InferenceOutputIncomplete, buildGeneratedFullTextQueryBuilderAttemptFromMessages(a, request, &.{}, null, runner, &.{}, &.{}));
-    try std.testing.expectError(error.InferenceOutputIncomplete, buildGeneratedGraphQueryBuilderAttemptFromMessages(a, request, &.{}, &.{}, .{}, null, runner, &.{}, &.{}));
+    for ([_][2]anyerror{
+        .{ error.InferenceOutputIncomplete, error.InferenceOutputIncomplete },
+        .{ error.ConnectionRefused, error.GeneratorConnectionRefused },
+        .{ error.ConnectionResetByPeer, error.GeneratorTransportFailure },
+    }) |case| {
+        var fake = Fake{ .cause = case[0] };
+        const runner = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } };
+        try std.testing.expectError(case[1], buildGeneratedSemanticQueryBuilderAttemptFromMessages(a, request, "semantic", &.{}, &.{}, null, runner, &.{}, &.{}));
+        try std.testing.expectError(case[1], buildGeneratedFullTextQueryBuilderAttemptFromMessages(a, request, &.{}, null, runner, &.{}, &.{}));
+        try std.testing.expectError(case[1], buildGeneratedGraphQueryBuilderAttemptFromMessages(a, request, &.{}, &.{}, .{}, null, runner, &.{}, &.{}));
+    }
 }
 
 fn queryBuilderGeneratedSemanticIndexNames(
@@ -2755,7 +2773,7 @@ fn buildGeneratedSemanticQueryBuilderAttemptFromMessages(
     messages: []const generating.ChatMessage,
 ) !GeneratedSemanticQueryBuilderAttempt {
     var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return if (err == error.InferenceOutputIncomplete) err else error.UnsupportedQueryBuilderGeneration;
+        return specialistGenerationError(err);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
@@ -2898,7 +2916,7 @@ fn buildGeneratedFullTextQueryBuilderAttemptFromMessages(
     messages: []const generating.ChatMessage,
 ) !GeneratedFullTextQueryBuilderAttempt {
     var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return if (err == error.InferenceOutputIncomplete) err else error.UnsupportedQueryBuilderGeneration;
+        return specialistGenerationError(err);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
@@ -3002,7 +3020,7 @@ fn buildGeneratedGraphQueryBuilderAttemptFromMessages(
     messages: []const generating.ChatMessage,
 ) !GeneratedGraphQueryBuilderAttempt {
     var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return if (err == error.InferenceOutputIncomplete) err else error.UnsupportedQueryBuilderGeneration;
+        return specialistGenerationError(err);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;

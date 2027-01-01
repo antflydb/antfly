@@ -73,6 +73,35 @@ func TestAgentCapacityResponseContract(t *testing.T) {
 	}
 }
 
+func TestAgentGeneratorTransportFailureContract(t *testing.T) {
+	doc, err := GetSwagger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{"code": "generator_transport_failure", "message": "connection to the generator failed", "retryable": false}
+	for _, path := range []string{"/db/v1/agents/retrieval", "/db/v1/agents/research", "/db/v1/agents/query-builder"} {
+		schema := doc.Paths.Value(path).Post.Responses.Value("502").Value.Content["application/json"].Schema.Value
+		if err := schema.VisitJSON(payload); err != nil {
+			t.Fatalf("%s rejected generator transport failure: %v", path, err)
+		}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := ParseRetrievalAgentResponse(&http.Response{
+		StatusCode: http.StatusBadGateway,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(string(body))),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := response.JSON502; got == nil || got.Code != QueryDependencyErrorCodeGeneratorTransportFailure || !got.Code.Valid() || got.Retryable {
+		t.Fatalf("generator failure lost in retrieval response: %#v", got)
+	}
+}
+
 func TestAgentDependencyUnavailableResponseContract(t *testing.T) {
 	doc, err := GetSwagger()
 	if err != nil {

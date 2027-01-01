@@ -5232,6 +5232,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          description: The generator connection failed or the generator returned an unusable response.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/QueryDependencyError'
+                  - $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/AgentTemporarilyUnavailable'
         '500':
@@ -28231,8 +28239,7 @@ components:
     QueryDependencyError:
       type: object
       additionalProperties: false
-      description: A stable failure envelope for query execution policy and embedding, reranking, and
-        decision dependencies.
+      description: A stable error for query policy, embeddings, reranking, generation, or decisions.
       required:
         - code
         - message
@@ -28253,6 +28260,7 @@ components:
             - query_embedding_upstream_failure
             - reranker_rate_limited
             - reranker_upstream_failure
+            - generator_transport_failure
             - decision_limit_exceeded
             - invalid_decision_evaluation
             - value_verification_requires_scan
@@ -79463,7 +79471,8 @@ components:
           schema:
             $ref: '#/components/schemas/QueryDependencyError'
     QueryBadGateway:
-      description: A query embedding or reranking provider returned an unusable response
+      description: A query provider returned an unusable response or the connection to the generator failed.
+        A generator transport failure does not establish whether the provider processed the request.
       content:
         application/json:
           schema:
