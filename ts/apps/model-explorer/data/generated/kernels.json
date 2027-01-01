@@ -3068,22 +3068,6 @@
    }
   },
   {
-   "name": "antfly_mpp_bf16_gate_up0",
-   "family": "other",
-   "generated": true,
-   "source": {
-    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
-   }
-  },
-  {
-   "name": "antfly_mpp_bf16_gate_up1",
-   "family": "other",
-   "generated": true,
-   "source": {
-    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
-   }
-  },
-  {
    "name": "antfly_mpp_split_affine",
    "family": "other",
    "generated": false,
@@ -6454,6 +6438,30 @@
   {
    "name": "antfly_training_weighted_rows",
    "family": "training",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_transducer_biased_advance_f16t",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_transducer_biased_advance_f32",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_transducer_checkpoint_rows_f32",
+   "family": "other",
    "generated": true,
    "source": {
     "path": "zig/pkg/inference/src/backends/metal_kernels.m"
