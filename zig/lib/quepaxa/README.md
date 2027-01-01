@@ -695,8 +695,10 @@ reclaims superseded local files after verifying the selected generation.
 The streamed application snapshot package is capped at 16 GiB. Inline handoff
 images are capped at 256 MiB. The server logs the time from drain to reopen
 as `cutover_ms`. The linked transfer tests stream and authenticate a native
-package just above 1 GiB and verify that the receiver can negotiate both
-earlier transfer limits before writing the first chunk. The learner test
+package just above 1 GiB. An HTTP 413 can trigger a smaller history
+transfer. A refusal or malformed request ends the attempt. An authenticated
+snapshot-unavailable reply can still prompt a check for a replacement
+image before discarding a partial download. The learner test
 also resumes a sparse file halfway through its final tag at 16 GiB,
 discards a torn tail and checks the durable offset and file length. The full transfer also passed on macOS arm64 in stripped Debug.
 It resumed after interruption, authenticated all 17,179,869,184 bytes and

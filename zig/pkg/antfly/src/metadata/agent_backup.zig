@@ -40,7 +40,9 @@ const header_size = prefix_size + lengths_size;
 const tag_size = 32;
 const job_voter_count = 3;
 const roster_size = job_voter_count * @sizeOf(u64);
-pub const max_package_bytes = 3 * @as(u64, qp.wire.Protocol(job_voter_count).legacy_max_handoff_snapshot_bytes) + header_size + roster_size + tag_size;
+// The paired backup has its own aggregate payload budget, independent
+// of the per-snapshot stream limit used by the replica transport.
+pub const max_package_bytes = 3 * @as(u64, 1 << 30) + header_size + roster_size + tag_size;
 
 pub const TestKeys = if (@import("builtin").is_test) struct {
     pub threadlocal var path: ?[]const u8 = null;

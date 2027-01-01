@@ -55,7 +55,6 @@ pub fn Protocol(comptime voters: usize) type {
         // Extended packages spool to disk. Frame limits still bound each
         // chunk, and the inline format retains its own smaller limit.
         pub const max_handoff_snapshot_bytes = 16 << 30;
-        pub const legacy_max_handoff_snapshot_bytes = 1 << 30;
         pub const max_inline_handoff_snapshot_bytes = 256 * 1024 * 1024;
         pub const SnapshotChunk = struct {
             offset: u64,
