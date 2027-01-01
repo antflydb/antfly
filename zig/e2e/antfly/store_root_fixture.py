@@ -283,6 +283,41 @@ def enroll_local_root(server):
     enroll_store_root_once(requests, url, proof)
 
 
+# Use only public, known failure names. Neither a raw response nor a
+# free-form outcome header belongs in the test log.
+_ROOT_FAILURES = frozenset(
+    (
+        "MetadataMutationOutcomeUnknown",
+        "MetadataMutationNotApplied",
+        "MetadataLinearizableReadTimeout",
+        "MetadataSnapshotHeadMismatch",
+        "MetadataSnapshotUnavailable",
+        "MetadataTopologyNotSubmitted",
+        "ReadUnavailable",
+        "NotLeader",
+        "REQUEST_DISPATCH_UNAVAILABLE",
+    )
+)
+
+
+def _root_failure(response):
+    if response.status_code not in (503, 504):
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        body = response.text.strip()
+    if isinstance(body, dict):
+        # Some routes return a JSON code and others return a JSON error.
+        candidates = (body.get("code"), body.get("error"))
+    else:
+        candidates = (body,)
+    return next(
+        (tag for tag in candidates if isinstance(tag, str) and tag in _ROOT_FAILURES),
+        None,
+    )
+
+
 def enroll_store_root_once(
     client, api_url, proof, *, timeout_s=30.0, resolve_api_url=None
 ):
@@ -290,18 +325,32 @@ def enroll_store_root_once(
     identity = proof["identity"]
     started = time.monotonic()
     deadline = started + timeout_s
-    history = []
+    history = {}
 
     def record(phase, target, result):
         # A final status timeout must not obscure the admission response.
         # Do not include the enrollment proof, credentials or response body.
         if isinstance(result, requests.Response):
-            outcome = result.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            label = f"{result.status_code}/{outcome}" if outcome else result.status_code
+            outcome = result.headers.get(_ROOT_OUTCOME)
+            label = str(result.status_code)
+            if outcome in ("unknown-v1", "not-applied-v1", "not-proposed-v1"):
+                label += f"/{outcome}"
+            if failure := _root_failure(result):
+                label += f"/{failure}"
         else:
             label = type(result).__name__
         elapsed = time.monotonic() - started
-        history.append(f"{elapsed:.2f}s {phase}@{urlsplit(target).port}={label}")
+        event = f"{phase}@{urlsplit(target).port}={label}"
+        first, _, count = history.get(event, (elapsed, elapsed, 0))
+        history[event] = (first, elapsed, count + 1)
+
+    def observations():
+        # All voters may repeat the same observation for the entire budget.
+        return ", ".join(
+            f"{first:.2f}s {event}"
+            + (f" ({count} times through {last:.2f}s)" if count > 1 else "")
+            for event, (first, last, count) in history.items()
+        )
 
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
@@ -337,6 +386,7 @@ def enroll_store_root_once(
                 json=proof,
                 auth=auth,
                 timeout=min(5.0, remaining),
+                allow_redirects=False,
             )
         except (requests.Timeout, requests.ConnectionError) as error:
             record("enroll", target, error)
@@ -345,14 +395,13 @@ def enroll_store_root_once(
         record("enroll", target, response)
         if (
             response.status_code != 503
-            or response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            != "not-applied-v1"
+            or response.headers.get(_ROOT_OUTCOME) != "not-applied-v1"
         ):
             break
         not_applied = response
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
     if response is not None:
-        if response.ok:
+        if response.status_code == 200:
             if response.json() != identity:
                 raise AssertionError(
                     "store-root enrollment returned a different identity"
@@ -360,24 +409,13 @@ def enroll_store_root_once(
             assert time.monotonic() <= deadline, (
                 "store-root enrollment response exceeded deadline"
             )
-        else:
-            try:
-                failure = response.json()
-            except ValueError:
-                failure = response.text.strip()
-            uncertain = (
-                failure == "MetadataMutationOutcomeUnknown"
-                if isinstance(failure, str)
-                else isinstance(failure, dict)
-                and any(
-                    failure.get(key) == "MetadataMutationOutcomeUnknown"
-                    for key in ("code", "error")
-                )
+        elif (
+            response.status_code != 503
+            or _root_failure(response) != "MetadataMutationOutcomeUnknown"
+        ):
+            raise AssertionError(
+                f"store-root enrollment failed: HTTP {response.status_code}"
             )
-            if response.status_code != 503 or not uncertain:
-                raise AssertionError(
-                    f"store-root enrollment failed: HTTP {response.status_code}"
-                )
     while (remaining := deadline - time.monotonic()) > 0:
         target = current_url(remaining)
         remaining = deadline - time.monotonic()
@@ -392,12 +430,13 @@ def enroll_store_root_once(
                 json=identity,
                 auth=auth,
                 timeout=min(5.0, remaining),
+                allow_redirects=False,
             )
         except (requests.Timeout, requests.ConnectionError) as error:
             record("status", target, error)
         else:
             record("status", target, status)
-            if status.ok:
+            if status.status_code == 200:
                 if status.json() != identity:
                     raise AssertionError(
                         "store-root status returned a different identity"
@@ -407,9 +446,9 @@ def enroll_store_root_once(
                 )
                 return
             # A conflicting identity or authorization error is permanent.
-            assert status.status_code in (404, 503, 504), history
+            assert status.status_code in (404, 503, 504), observations()
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
     raise AssertionError(
         f"store-root enrollment was not confirmed for node={identity.get('node_id')}: "
-        + ", ".join(history)
+        + observations()
     )

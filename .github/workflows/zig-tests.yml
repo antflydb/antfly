@@ -1065,6 +1065,15 @@ jobs:
             test_backup_restore.py::test_online_merge_setup_batches_preserve_complete_corpus
             test_backup_restore.py::test_native_archive_retries_only_rejected_preparation
             test_backup_restore.py::test_archive_diagnostics_only_read_the_current_attempt
+            test_backup_restore.py::test_quepaxa_enrollment_observes_other_gateways_without_resubmitting
+            test_standalone_harness.py::test_root_enrollment_observes_exact_identity_without_replaying
+            test_standalone_harness.py::test_root_enrollment_requires_a_retryable_outcome_marker
+            test_standalone_harness.py::test_root_enrollment_requires_direct_completed_receipts
+            test_standalone_harness.py::test_root_enrollment_records_only_known_status_failures
+            test_standalone_harness.py::test_root_enrollment_reports_both_phases_without_disclosing_the_proof
+            test_standalone_harness.py::test_root_enrollment_observation_follows_leader_without_replaying
+            test_standalone_harness.py::test_root_enrollment_discovery_consumes_the_shared_deadline
+            test_standalone_harness.py::test_root_enrollment_rejects_late_success
             test_backup_restore.py::test_setup_root_enrollment_requires_nonapplication_proof
             test_backup_restore.py::test_setup_root_enrollment_recovers_exact_identity
             test_sql_boot_enrollment.py::test_fk_publication_poll_respects_read_deadline
