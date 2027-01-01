@@ -41,6 +41,10 @@ MAX_ARTIFACT_BYTES = 64 * 1024**3
 PLAINTEXT_METADATA = "standalone-metadata.bin"
 SEED_NAMES = {seed.path.name: fmt for fmt, seed in SEEDS.items()}
 SEED_NAMES["auth-seed.json"] = None
+ACTIVATED_STORES = {
+    "metadata_seed": "metadata/local-state/metadata-apply-store",
+    "auth_seed": "metadata/auth",
+}
 # The capture, activation and generation GC writers reserve these prefixes
 # in specific directories. Detached copies can reuse the names elsewhere.
 CAPTURING = ".capturing-"
@@ -323,10 +327,7 @@ def _activation_stores(root, pins, copies, *, observed=None):
                 raise ValueError("pending or orphaned standby activation")
             generation = live / child.name
             _pin(generation, pins, True)
-            for fmt, suffix in (
-                ("metadata_seed", "metadata/local-state/metadata-apply-store"),
-                ("auth_seed", "metadata/auth"),
-            ):
+            for fmt, suffix in ACTIVATED_STORES.items():
                 # Symlinks have been excluded by the physical roster. Historical
                 # plaintext stores may gain protection after materialization.
                 store = generation / suffix
@@ -417,6 +418,7 @@ def validate_captures(copies, pins, standby_roots):
     groups = {}
     topologies = {}
     declared = set()
+    live_generations = set()
     for item in copies:
         if "disposition" in item:
             continue
@@ -435,6 +437,7 @@ def validate_captures(copies, pins, standby_roots):
                         raise ValueError("incorrect activated credential owner")
                 elif item["owner"] != STANDALONE_METADATA_OWNER:
                     raise ValueError("incorrect activated metadata owner")
+                live_generations.add(root / "live-generations" / generation)
                 # Omission of every seed must not suppress discovery when
                 # an activated directory still identifies the physical root.
                 groups.setdefault((root, True), {})
@@ -495,6 +498,19 @@ def validate_captures(copies, pins, standby_roots):
         )
     ):
         raise ValueError("incomplete or changed standby capture inventory")
+    # A listed live directory establishes activation for this generation
+    # even offline. Every protected sibling then needs its own envelope and
+    # WAL controls. Other generations may have only their immutable seeds.
+    for (root, activation), expected in groups.items():
+        if not activation:
+            continue
+        for seed in expected.values():
+            live = root / "live-generations" / seed["generation"]
+            if (
+                live in live_generations
+                and live / ACTIVATED_STORES[seed["format"]] not in declared
+            ):
+                raise ValueError("incomplete activated directory inventory")
     if pins is not None:
         for (root, activation), expected in groups.items():
             installed = set()
