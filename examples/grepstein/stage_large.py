@@ -70,9 +70,13 @@ def stage_locked(args, root):
         str(archives),
         "--max-bytes",
         str(args.max_compressed_bytes),
+        "--range-streams",
+        str(args.range_streams),
         "--timeout",
         "6h",
     ]
+    if args.stream_budget_dir is not None:
+        common.extend(["--stream-budget-dir", str(args.stream_budget_dir.resolve())])
     subprocess.run(common + ["--inventory-only"], check=True)
     plan = json.loads((archives / "acquisition-plan.json").read_text())
     print("Acquisition plan SHA-256:", plan["sha256"], flush=True)
@@ -172,6 +176,8 @@ if __name__ == "__main__":
     parser.add_argument("--max-compressed-bytes", type=int, default=270_000_000_000)
     parser.add_argument("--max-raw-bytes", type=int, default=270_000_000_000)
     parser.add_argument("--max-object-bytes", type=int, default=8 << 30)
+    parser.add_argument("--stream-budget-dir", type=Path)
+    parser.add_argument("--range-streams", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--expected-plan-sha256")
     arguments = parser.parse_args()

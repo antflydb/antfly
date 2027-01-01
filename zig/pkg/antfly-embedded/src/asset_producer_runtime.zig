@@ -557,8 +557,24 @@ pub const default_local_transcriber_width: usize = 2;
 const ModelExecutionIdentity = struct {
     revision: ?[32]u8 = null,
     invalid: bool = false,
+    selector: bool = false,
+    observed: ?[32]u8 = null,
     expected: ?[32]u8 = null,
+
+    fn recordSelector(self: *@This(), observed: ?[32]u8) !void {
+        if (self.expected != null) return error.ModelExecutionIdentityUnavailable;
+        if (self.revision != null or (self.selector and !std.meta.eql(self.observed, observed))) self.invalid = true;
+        self.selector = true;
+        self.observed = observed;
+    }
+    fn finish(self: @This(), batch: *asset_producer.ProducedBatch, requests: []const asset_producer.Request) void {
+        if (requests.len != 1 or (requests[0].producer_type != .reader and requests[0].producer_type != .generator)) return;
+        batch.executed_model_revision = self.result();
+        batch.executed_selector = self.selector and !self.invalid;
+        batch.observed_model_revision = if (batch.executed_selector) self.observed else null;
+    }
     fn record(self: *@This(), revision: ?[32]u8) !void {
+        if (self.selector) self.invalid = true;
         if (self.expected) |expected| {
             const actual = revision orelse return error.ModelExecutionIdentityUnavailable;
             if (!std.mem.eql(u8, &expected, &actual)) return error.ModelExecutionRevisionChanged;
@@ -766,6 +782,23 @@ pub const Runtime = struct {
                 null,
             .progress = self.request_progress,
         };
+    }
+
+    // An alias may change between planning and execution. Local workers can
+    // reuse an alias only through a context-aware, receipt-checking bridge.
+    fn localReadContext(self: *Runtime, local: managed_embedder.AntflyProvider, model: ?[]const u8, caps: ?inference_work.InferenceCapabilities, controlled: bool) !RequestContext {
+        var context = self.requestContext();
+        if (self.model_execution_identity) |identity| {
+            const guarded = controlled and local.checks_reader_publication;
+            const revision = if (caps) |c| c.model_revision else null;
+            if (revision != null and (guarded or immutableAntflyModel(model))) {
+                try identity.record(revision);
+                if (guarded) context.expected_reader_publication = revision;
+            } else {
+                try identity.recordSelector(if (caps) |c| c.observed_model_revision orelse revision else null);
+            }
+        }
+        return context;
     }
 
     fn linkedModelCapabilities(
@@ -987,6 +1020,7 @@ pub const Runtime = struct {
             // liveness contract.
             .vtable = &.{
                 .verifies_generation_completion = true,
+                .reports_selector = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -1013,6 +1047,7 @@ pub const Runtime = struct {
             .ptr = self,
             .vtable = &.{
                 .verifies_generation_completion = true,
+                .reports_selector = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -1681,8 +1716,7 @@ pub const Runtime = struct {
         // General batches may contain compatibility work whose adapter cannot
         // report identity. Only the singleton reader/generator invocation used
         // for speculative OCR has one authoritative execution binding.
-        batch.executed_model_revision = if (requests.len == 1 and
-            (requests[0].producer_type == .reader or requests[0].producer_type == .generator)) identity.result() else null;
+        identity.finish(&batch, requests);
         errdefer batch.deinit(alloc);
         try scoped.execution.check(platform.time.monotonicNs());
         return batch;
@@ -1704,8 +1738,7 @@ pub const Runtime = struct {
         // General batches may contain compatibility work whose adapter cannot
         // report identity. Only the singleton reader/generator invocation used
         // for speculative OCR has one authoritative execution binding.
-        batch.executed_model_revision = if (requests.len == 1 and
-            (requests[0].producer_type == .reader or requests[0].producer_type == .generator)) identity.result() else null;
+        identity.finish(&batch, requests);
         errdefer batch.deinit(alloc);
         try scoped.execution.check(platform.time.monotonicNs());
         return batch;
@@ -2173,7 +2206,7 @@ pub const Runtime = struct {
             }
             header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
             const headers = header_storage[0..header_count];
-            return capability_cache.getOrDiscoverWithContext(
+            const lease = capability_cache.getOrDiscoverLeaseWithContext(
                 http,
                 endpoint,
                 cfg.model orelse "",
@@ -2182,13 +2215,16 @@ pub const Runtime = struct {
                 self.execution.waitContext(),
             ) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                else => null,
+                else => return null,
             };
+            return readerPlanningCapabilities(lease);
         }
         const local = self.antfly_provider orelse return null;
         const capabilities = (try self.linkedModelCapabilities(alloc, local, cfg.model orelse "", .read)) orelse return null;
         try capabilities.validate();
         if (capabilities.task != .read) return error.InvalidInferenceCapabilities;
+        if (!local.checks_reader_publication and !immutableAntflyModel(cfg.model))
+            return readerPlanningCapabilities(.{ .capabilities = capabilities });
         return capabilities;
     }
 
@@ -2275,7 +2311,9 @@ pub const Runtime = struct {
         if (cfg.provider != .antfly) return null;
         if (cfg.url.len == 0) {
             const local = self.antfly_provider orelse return null;
-            return try self.linkedModelCapabilities(alloc, local, cfg.model, .generate);
+            const caps = try self.linkedModelCapabilities(alloc, local, cfg.model, .generate);
+            if (immutableAntflyModel(cfg.model)) return caps;
+            return readerPlanningCapabilities(.{ .capabilities = caps });
         }
         var secret = try common_secrets.SecretValue.initConfigOrEnv(alloc, cfg.api_key, "ANTFLY_INFERENCE_API_KEY");
         defer secret.deinit(alloc);
@@ -2299,7 +2337,7 @@ pub const Runtime = struct {
         var placement: remote_capabilities.DiscoveryHeaders = .{};
         while (true) {
             const headers = try placement.withShape(header_storage[0..header_count], shape);
-            return self.capabilityCache().getOrDiscoverWithContext(
+            const lease = self.capabilityCache().getOrDiscoverLeaseWithContext(
                 self.http,
                 cfg.url,
                 cfg.model,
@@ -2311,9 +2349,10 @@ pub const Runtime = struct {
                 error.InferenceDiscoveryTooManyItems => if (shape.items > 1) {
                     shape.items /= 2;
                     continue;
-                } else null,
-                else => null,
+                } else return null,
+                else => return null,
             };
+            return readerPlanningCapabilities(lease);
         }
     }
 
@@ -3985,8 +4024,12 @@ pub const Runtime = struct {
             const local = self.antfly_provider.?;
             const capabilities = (try self.linkedModelCapabilities(alloc, local, cfg.model, .generate)) orelse
                 return error.InvalidInferenceCapabilities;
-            if (self.model_execution_identity) |identity|
-                try identity.record(if (immutableAntflyModel(cfg.model)) capabilities.model_revision else null);
+            if (self.model_execution_identity) |identity| {
+                if (immutableAntflyModel(cfg.model) and capabilities.model_revision != null)
+                    try identity.record(capabilities.model_revision)
+                else
+                    try identity.recordSelector(capabilities.model_revision orelse capabilities.observed_model_revision);
+            }
             var encoded_bytes: usize = 0;
             var modalities = inference_work.Modalities{ .text = true };
             for (request.media) |media| {
@@ -4298,13 +4341,26 @@ pub const Runtime = struct {
         return try encodeImageResults(alloc, if (request.reader_task == .detect) .detect else .read, request.content_type, results);
     }
 
+    fn leaseExecutionRevision(lease: remote_capabilities.CapabilityLease) ?[32]u8 {
+        if (lease.routing_token == null or lease.descriptor_revision == null) return null;
+        return (lease.capabilities orelse return null).model_revision;
+    }
+
+    fn readerPlanningCapabilities(lease: remote_capabilities.CapabilityLease) ?inference_work.InferenceCapabilities {
+        var capabilities = lease.capabilities orelse return null;
+        // A direct endpoint may advertise an observation without promising
+        // to enforce it. Compare it on handoff, never issue it as a pin.
+        if (leaseExecutionRevision(lease) == null) {
+            capabilities.observed_model_revision = capabilities.model_revision orelse capabilities.observed_model_revision;
+            capabilities.model_revision = null;
+        }
+        return capabilities;
+    }
+
     fn recordLeaseExecution(self: *Runtime, lease: remote_capabilities.CapabilityLease) !void {
         const identity = self.model_execution_identity orelse return;
-        const revision = if (lease.routing_token != null and lease.descriptor_revision != null)
-            if (lease.capabilities) |cap| cap.model_revision else null
-        else
-            null;
-        try identity.record(revision);
+        if (leaseExecutionRevision(lease)) |revision| return identity.record(revision);
+        try identity.recordSelector(if (lease.capabilities) |c| c.model_revision orelse c.observed_model_revision else null);
     }
 
     fn appleReaderOptions(self: *Runtime) !readers.RemoteOptions {
@@ -4695,14 +4751,13 @@ pub const Runtime = struct {
             return readers.readWithConfigReported(alloc, http, execution_cfg, request, try self.appleReaderOptions());
         if (local_reader) {
             const local = self.antfly_provider orelse return error.UnsupportedReaderProvider;
-            if (self.model_execution_identity) |identity|
-                try identity.record(if (immutableAntflyModel(execution_cfg.model)) if (discovered_capabilities) |cap| cap.model_revision else null else null);
+            const read_context = try self.localReadContext(local, execution_cfg.model, discovered_capabilities, local.read_images_with_context != null);
             const items = if (local.read_images_with_context) |read_images|
                 try managed_embedder.AntflyProviderBoundary.call(
                     "read_images_with_context",
                     local.boundary_dispatch,
                     read_images,
-                    .{ local.ptr, alloc, execution_cfg.model orelse "", request, self.requestContext() },
+                    .{ local.ptr, alloc, execution_cfg.model orelse "", request, read_context },
                 )
             else if (local.read_images) |read_images|
                 try managed_embedder.AntflyProviderBoundary.call(
@@ -4867,14 +4922,13 @@ pub const Runtime = struct {
             return readers.readEncodedWithConfigReported(alloc, http, execution_cfg, request, try self.appleReaderOptions());
         if (local_reader) {
             const local = self.antfly_provider orelse return error.UnsupportedReaderProvider;
-            if (self.model_execution_identity) |identity|
-                try identity.record(if (immutableAntflyModel(execution_cfg.model)) if (capabilities) |cap| cap.model_revision else null else null);
+            const read_context = try self.localReadContext(local, execution_cfg.model, capabilities, local.read_encoded_images_reported_with_context != null or (local.read_encoded_images_reported == null and local.read_encoded_images_with_context != null));
             if (local.read_encoded_images_reported_with_context) |read_reported|
                 return try managed_embedder.AntflyProviderBoundary.call(
                     "read_encoded_images_reported_with_context",
                     local.boundary_dispatch,
                     read_reported,
-                    .{ local.ptr, alloc, execution_cfg.model orelse "", request, self.requestContext() },
+                    .{ local.ptr, alloc, execution_cfg.model orelse "", request, read_context },
                 );
             if (local.read_encoded_images_reported) |read_reported|
                 return try managed_embedder.AntflyProviderBoundary.call(
@@ -4889,7 +4943,7 @@ pub const Runtime = struct {
                         "read_encoded_images_with_context",
                         local.boundary_dispatch,
                         read_encoded_images,
-                        .{ local.ptr, alloc, execution_cfg.model orelse "", request, self.requestContext() },
+                        .{ local.ptr, alloc, execution_cfg.model orelse "", request, read_context },
                     )
                 else
                     try managed_embedder.AntflyProviderBoundary.call(
@@ -5003,8 +5057,7 @@ pub const Runtime = struct {
         if (execution_cfg.provider == .apple)
             return readers.readRasterWithConfigReported(alloc, execution_cfg, request, try self.appleReaderOptions());
         const local = self.antfly_provider orelse return error.UnsupportedReaderProvider;
-        if (self.model_execution_identity) |identity|
-            try identity.record(if (immutableAntflyModel(execution_cfg.model)) capabilities.model_revision else null);
+        const read_context = try self.localReadContext(local, execution_cfg.model, capabilities, local.read_raster_images_reported_with_context != null);
         if (local.read_raster_images_reported == null and
             local.read_raster_images_reported_with_context == null)
             return error.BorrowedRasterUnsupported;
@@ -5038,7 +5091,7 @@ pub const Runtime = struct {
                 "read_raster_images_reported_with_context",
                 local.boundary_dispatch,
                 read_reported,
-                .{ local.ptr, alloc, execution_cfg.model orelse "", request, self.requestContext() },
+                .{ local.ptr, alloc, execution_cfg.model orelse "", request, read_context },
             )
         else
             try managed_embedder.AntflyProviderBoundary.call(
@@ -11847,9 +11900,30 @@ test "index document checkpoint producer execution identity rejects missing fenc
         .capabilities = .{ .model_revision = @splat(1), .model_revision_pinning = true, .task = .read, .input_modalities = .{ .image = true }, .input_granularity = .page, .output = .read_result },
     };
     // A catalog support bit without the actual enforced lease is insufficient.
+    const plan = Runtime.readerPlanningCapabilities(lease).?;
+    try std.testing.expect(plan.model_revision == null and plan.input_modalities.image);
+    try std.testing.expectEqual(identity.expected, plan.observed_model_revision);
+    // A provider can already have downgraded the revision to an observation.
+    // Normalize once or twice without losing the evidence at either boundary.
+    const observed_lease = remote_capabilities.CapabilityLease{ .capabilities = plan };
+    try std.testing.expectEqual(plan, Runtime.readerPlanningCapabilities(observed_lease).?);
+    var alias: ModelExecutionIdentity = .{};
+    var batch = asset_producer.ProducedBatch{ .items = &.{}, .execution = inference_work.ExecutionReport.serial(1) };
+    const requests = [_]asset_producer.Request{.{ .producer_type = .reader, .config_json = "{}", .source_text = "", .content_type = "image/png" }};
+    try std.testing.expect(!batch.matchesExecution(plan));
+    runtime.model_execution_identity = &alias;
+    try runtime.recordLeaseExecution(observed_lease);
+    runtime.model_execution_identity = &identity;
+    alias.finish(&batch, &requests);
+    try std.testing.expect(batch.matchesExecution(plan) and batch.executed_model_revision == null);
+    try alias.recordSelector(@splat(2));
+    alias.finish(&batch, &requests);
+    try std.testing.expect(!batch.matchesExecution(plan));
     try std.testing.expectError(error.ModelExecutionIdentityUnavailable, runtime.recordLeaseExecution(lease));
     lease.routing_token = try remote_capabilities.RoutingToken.init("route");
+    try std.testing.expect(Runtime.readerPlanningCapabilities(lease).?.model_revision == null);
     lease.descriptor_revision = try remote_capabilities.CapabilityRevision.init("1111111111111111111111111111111111111111111111111111111111111111");
+    try std.testing.expectEqual(identity.expected, Runtime.readerPlanningCapabilities(lease).?.model_revision);
     try runtime.recordLeaseExecution(lease);
     lease.capabilities.?.model_revision = @splat(2);
     try std.testing.expectError(error.ModelExecutionRevisionChanged, runtime.recordLeaseExecution(lease));
