@@ -23,8 +23,8 @@
 //!   ANTFLY_ANTENNA_TIMING_BACKEND=native|metal \
 //!     zig build test -Doptimize=fast -- --test-filter "antenna encoder timing"
 //!
-//! GLiNER2.5 is timed through its serving encoders: `encodeNative` on CPU and
-//! `encodeDevice` on Metal (the resident `optimized_v2` policy when the
+//! GLiNER2.5 is timed through its serving encoder, `encodeDevice`, on CPU and
+//! on Metal (the resident `optimized_v2` policy when the
 //! session admits it, else `reference_v1`; the line says which) on the
 //! session's unmanaged backend, without the serving path's process-isolation
 //! watchdog. Its input is
@@ -39,7 +39,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const factory = @import("../architectures/session_factory.zig");
-const engine = @import("../architectures/gliner/boundary_engine.zig");
 const engine_device = @import("../architectures/gliner/boundary_engine_device.zig");
 const modern = @import("../architectures/modern_bert.zig");
 const processor = @import("../pipelines/gliner_boundary_processor.zig");
@@ -120,7 +119,7 @@ fn timeGliner(a: Allocator, dir: []const u8, backend: Backend) !void {
             if (backend == .native) {
                 const cb = try factory.getComputeBackend(session, a);
                 defer cb.deinit();
-                var result = try engine.encodeNative(&cb, a, &config, &prepared, .{});
+                var result = try engine_device.encodeDevice(&cb, a, &config, &prepared, .{ .backend = .native });
                 result.deinit();
             } else {
                 // Unmanaged offline use: no hard-cancellation watchdog, which
