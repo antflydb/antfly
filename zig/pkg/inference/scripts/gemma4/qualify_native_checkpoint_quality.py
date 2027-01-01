@@ -518,12 +518,16 @@ def main():
                 args.quality_profile,
             )
         memory = evidence["worker"]["memory"]
-        if memory["samples"] < 2 or memory["errors"] or not memory["gpu_uuids"]:
-            raise AssertionError("incomplete memory evidence")
-        for key, cap in [
-            ("peak_host_rss_bytes", 8 * 1024**3),
-            ("peak_gpu_memory_bytes", 18 * 1024**3),
-        ]:
+        caps = [("peak_host_rss_bytes", 8 * 1024**3)]
+        if args.backend == "metal":
+            # ps samples RSS only; Metal allocations are unified memory.
+            if memory["samples"] < 2:
+                raise AssertionError("incomplete memory evidence")
+        else:
+            if memory["samples"] < 2 or memory["errors"] or not memory["gpu_uuids"]:
+                raise AssertionError("incomplete memory evidence")
+            caps.append(("peak_gpu_memory_bytes", 18 * 1024**3))
+        for key, cap in caps:
             if memory[key] is None or not 0 < memory[key] <= cap:
                 raise AssertionError(f"{key} exceeds qualification cap")
         if git_provenance(ROOT) != evidence["source"]:
