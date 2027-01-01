@@ -61817,6 +61817,10 @@ fn originForeignDequantAllocationCase(a: std.mem.Allocator) !void {
 }
 
 fn originPackedGroupAllocationCase(a: std.mem.Allocator) !void {
+    // The packed QKV group is built from prepared K-quant panels, which ARM
+    // builds only for tests of the prepared programs (`kReadsGgufBlocks`).
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const out_dim = 16;
     const in_dim = 256;
     const block_bytes = 144;
