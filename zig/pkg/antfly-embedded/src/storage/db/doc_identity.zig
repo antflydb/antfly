@@ -1632,7 +1632,11 @@ pub fn validatePrimaryDocumentCanonicalCoverageAlloc(alloc: Allocator, store: *d
     return (try validatePrimaryDocumentCoverageAndGenerationAlloc(alloc, store, null)).canonical_complete;
 }
 
-pub const CoverageAndGeneration = struct { generation: u64, canonical_complete: bool };
+pub const CoverageAndGeneration = struct {
+    generation: u64,
+    canonical_complete: bool,
+    live_documents: u64,
+};
 
 /// Borrow non-primary entries for the duration of the existing coverage
 /// scan. An import can rebuild derived metadata without a second table pass.
@@ -1681,7 +1685,11 @@ pub fn validatePrimaryDocumentCoverageAndGenerationAlloc(
         live_documents = std.math.add(u64, live_documents, 1) catch return error.InvalidDocIdentity;
     }
     if (live_documents != validation.live_ordinals) return error.InvalidDocIdentity;
-    return .{ .generation = validation.generation, .canonical_complete = validation.canonical_complete };
+    return .{
+        .generation = validation.generation,
+        .canonical_complete = validation.canonical_complete,
+        .live_documents = live_documents,
+    };
 }
 
 fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn) !void {

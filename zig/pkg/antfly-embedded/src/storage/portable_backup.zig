@@ -3952,10 +3952,15 @@ const ImportedDenseTargets = struct {
         for (self.catalog.targetsFor(name, dims)) |i| self.counts[i] += 1;
     }
 
-    fn persist(self: *@This(), store: *DocStore) !void {
-        if (self.counts.len == 0) return;
+    fn persist(self: *@This(), store: *DocStore, range_documents: ?u64) !void {
+        if (self.counts.len == 0 and range_documents == null) return;
         var batch = try store.beginWriteBatch();
         errdefer batch.abort();
+        if (range_documents) |count| {
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, count, .little);
+            try batch.put(&internal_keys.range_document_count_key, &encoded);
+        }
         for (self.catalog.targets.items, self.counts) |target, total| {
             const key = try dense_counters.denseArtifactTargetCounterKeyAlloc(self.alloc, target.index_name);
             defer self.alloc.free(key);
@@ -4026,7 +4031,10 @@ pub fn prepareDatabaseImport(alloc: Allocator, store: *DocStore, image: ImportIm
     };
     // The next append must itself be able to persist its successor.
     if (last.generation >= std.math.maxInt(u64) - 1) return error.InvalidBackupRequest;
-    try targets.persist(store);
+    // Embedded images restore a whole table. Rebuild its local replay counter
+    // from validated physical rows before producer recovery can audit it.
+    // A portable shard's namespace can span multiple owned ranges.
+    try targets.persist(store, if (image == .embedded) last.live_documents else null);
     return .{ .next_sequence = last.generation + 1, .canonical_complete = last.canonical_complete };
 }
 
@@ -7865,6 +7873,57 @@ test "portable accepted-generation proof page reads only canonical sealed decode
     var read = try store.beginReadTxn();
     defer read.abort();
     try std.testing.expectError(error.RestoreSourceProofMissing, sourceGenerationAdmissionProofPageAlloc(alloc, &read, namespace));
+}
+
+test "complete embedded database image restores validated range count without dense targets" {
+    const cardinality = @import("db/range_cardinality.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(alloc, &tmp);
+    defer store.close();
+
+    const live = try internal_keys.documentKeyAlloc(alloc, "a");
+    defer alloc.free(live);
+    const stale = try internal_keys.documentKeyAlloc(alloc, "b");
+    defer alloc.free(stale);
+    const chunk = try internal_keys.chunkArtifactKeyAlloc(alloc, "a", "chunks", 1);
+    defer alloc.free(chunk);
+    try store.put(live, "{}");
+    try store.put(stale, "{}");
+    try store.put(chunk, "derived");
+
+    var initial = std.ArrayListUnmanaged(KVPair).empty;
+    defer freeAllocatedKVPairs(alloc, &initial);
+    try doc_identity.appendBatchIdentityMetadataAlloc(alloc, &store, 7, 9, 10, &initial, &.{ "a", "b" }, &.{}, null);
+    try store.putBatch(initial.items, &.{});
+    var tombstone = std.ArrayListUnmanaged(KVPair).empty;
+    defer freeAllocatedKVPairs(alloc, &tombstone);
+    var deletes = std.ArrayListUnmanaged([]u8).empty;
+    defer doc_identity.freeIdentityDeleteKeys(alloc, &deletes);
+    try doc_identity.appendBatchIdentityMetadataAlloc(alloc, &store, 7, 9, 11, &tombstone, &.{}, &.{"b"}, &deletes);
+    try store.putBatch(tombstone.items, deletes.items);
+
+    // A tombstoned primary still present in the image must fail validation
+    // before any range-local count is installed.
+    try std.testing.expectError(error.InvalidDocIdentity, finishDatabaseImport(alloc, &store, .embedded));
+    try std.testing.expectEqual(@as(?u64, null), try cardinality.load(alloc, &store));
+    try store.delete(stale);
+    try finishDatabaseImport(alloc, &store, .{ .portable = null });
+    try std.testing.expectEqual(@as(?u64, null), try cardinality.load(alloc, &store));
+    try finishDatabaseImport(alloc, &store, .embedded);
+    try std.testing.expectEqual(@as(?u64, 1), try cardinality.load(alloc, &store));
+    try std.testing.expect(!isPortableStoreKey(&internal_keys.range_document_count_key));
+}
+
+test "complete embedded database image restores an explicit zero range count" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(alloc, &tmp);
+    defer store.close();
+    try finishDatabaseImport(alloc, &store, .embedded);
+    try std.testing.expectEqual(@as(?u64, 0), try @import("db/range_cardinality.zig").load(alloc, &store));
 }
 
 test "complete database image rejects a public document schema without runtime schema" {
