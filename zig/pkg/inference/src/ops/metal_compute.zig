@@ -65730,6 +65730,133 @@ test "metal_compute: Q8_0 projections and Q8_0 routed experts give each row its 
     }
 }
 
+test "metal_compute: NVFP4 routed experts give each row its one-row bits from 1 to 8 rows" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        store.lazy_weights.deinit(a);
+    }
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Inkling's widths and eight routes a row: up to 64 routes, the calls a
+    // decode or verification step makes.
+    const hidden = 2304;
+    const inter = 1152;
+    const experts = 16;
+    const topk = 8;
+    const max_rows = 8;
+    var prng = std.Random.DefaultPrng.init(47);
+    const x = try a.alloc(u16, max_rows * hidden);
+    defer a.free(x);
+    testBf16Bits(&prng, x, 4);
+    const input = (try cb.fromConstantBytes(std.mem.sliceAsBytes(x), .i16, &.{ max_rows, hidden })).?;
+    defer cb.free(input);
+    const Bank = struct {
+        values: CT,
+        scales: CT,
+        amax: CT,
+        denominator: CT,
+        fn make(alloc: std.mem.Allocator, rng: *std.Random.DefaultPrng, c: ops.ComputeBackend, out_rows: usize, in_width: usize) !@This() {
+            const count = out_rows * in_width;
+            const values = try alloc.alloc(u8, count / 2);
+            defer alloc.free(values);
+            rng.random().bytes(values);
+            // E4M3 block scales between 0.25 and 2 (exponents 5 to 8).
+            const scales = try alloc.alloc(u8, count / 16);
+            defer alloc.free(scales);
+            for (scales) |*scale| scale.* = @intCast(0x28 + rng.random().uintLessThan(u32, 0x18));
+            var amax: [experts]f32 = undefined;
+            for (&amax) |*value| value.* = 0.5 + rng.random().float(f32);
+            const amax_t = try c.ensureDeviceResidentOwned(try c.fromFloat32Shape(&amax, &.{experts}));
+            errdefer c.free(amax_t);
+            const denominator = try c.ensureDeviceResidentOwned(try c.fromFloat32Shape(&.{2688}, &.{1}));
+            errdefer c.free(denominator);
+            return .{
+                .values = (try c.fromConstantBytes(values, .u8, &.{@intCast(values.len)})).?,
+                .scales = (try c.fromConstantBytes(scales, .u8, &.{@intCast(scales.len)})).?,
+                .amax = amax_t,
+                .denominator = denominator,
+            };
+        }
+        fn deinit(self: @This(), c: ops.ComputeBackend) void {
+            for ([_]CT{ self.values, self.scales, self.amax, self.denominator }) |t| c.free(t);
+        }
+    };
+    const gate_up = try Bank.make(a, &prng, cb, experts * 2 * inter, hidden);
+    defer gate_up.deinit(cb);
+    const down = try Bank.make(a, &prng, cb, experts * hidden, inter);
+    defer down.deinit(cb);
+    var ids: [max_rows * topk]i32 = undefined;
+    var route_weights: [max_rows * topk]f32 = undefined;
+    for (0..max_rows) |r| {
+        var order: [experts]i32 = undefined;
+        for (&order, 0..) |*e, i| e.* = @intCast(i);
+        prng.random().shuffle(i32, &order);
+        @memcpy(ids[r * topk ..][0..topk], order[0..topk]);
+    }
+    for (&route_weights) |*rw| rw.* = prng.random().float(f32) * 0.25;
+    const Run = struct {
+        fn run(c: ops.ComputeBackend, rows_in: CT, gu: Bank, dn: Bank, route_ids: []const i32, route_w: []const f32, rows: usize) !CT {
+            const id_t = try c.ensureDeviceResidentOwned((try c.fromConstantBytes(std.mem.sliceAsBytes(route_ids), .i32, &.{@intCast(route_ids.len)})).?);
+            defer c.free(id_t);
+            const w_t = try c.ensureDeviceResidentOwned(try c.fromFloat32Shape(route_w, &.{@intCast(route_w.len)}));
+            defer c.free(w_t);
+            return (try c.moeRoutedExperts(&.{
+                .layer_index = 0,
+                .input = rows_in,
+                .route_ids = id_t,
+                .route_weights = w_t,
+                .w1 = gu.values,
+                .w3 = gu.values,
+                .w2 = dn.values,
+                .expert_scale = null,
+                .total = rows,
+                .hidden_size = hidden,
+                .inter_size = inter,
+                .num_experts = experts,
+                .top_k = topk,
+                .activation = .silu,
+                .block_scaled_format = .nvfp4,
+                .gate_up_scales = gu.scales,
+                .gate_up_amax = gu.amax,
+                .gate_up_denominator = gu.denominator,
+                .down_scales = dn.scales,
+                .down_amax = dn.amax,
+                .down_denominator = dn.denominator,
+                .gate_cap = 10,
+                .up_cap = 20,
+            })) orelse error.TestUnexpectedResult;
+        }
+    };
+    var single: [max_rows][]u16 = undefined;
+    for (0..max_rows) |r| {
+        const row = (try cb.elementView(&.{ .tensor = input, .first = r * hidden, .rows = 1, .cols = hidden })).?;
+        defer cb.free(row);
+        const out = try Run.run(cb, row, gate_up, down, ids[r * topk ..][0..topk], route_weights[r * topk ..][0..topk], 1);
+        defer cb.free(out);
+        single[r] = try a.alloc(u16, hidden);
+        try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(single[r]));
+    }
+    defer for (single) |values| a.free(values);
+    var nonzero = false;
+    for (single[0]) |v| nonzero = nonzero or (v & 0x7fff) != 0;
+    try std.testing.expect(nonzero);
+    for (2..max_rows + 1) |rows| {
+        const view = (try cb.elementView(&.{ .tensor = input, .first = 0, .rows = @intCast(rows), .cols = hidden })).?;
+        defer cb.free(view);
+        const out = try Run.run(cb, view, gate_up, down, ids[0 .. rows * topk], route_weights[0 .. rows * topk], rows);
+        defer cb.free(out);
+        const got = try a.alloc(u16, rows * hidden);
+        defer a.free(got);
+        try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(got));
+        for (0..rows) |r| try std.testing.expectEqualSlices(u16, single[r], got[r * hidden ..][0..hidden]);
+    }
+}
+
 test "metal_compute: grouped attention over token-major key segments agrees with an F64 oracle" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
