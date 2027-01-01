@@ -36,6 +36,12 @@ const Fixture = struct {
     nodes: []const v.Node,
     edges: []const Edge,
     filtered_scans: usize = 0,
+    /// Offer pair seeks, batched expansion and owner counts as well.
+    rich: bool = false,
+    pair_seeks: usize = 0,
+    batches: usize = 0,
+    counts: usize = 0,
+    vtable: b.Backend.VTable = undefined,
 
     fn cast(ptr: *anyopaque) *Fixture {
         return @ptrCast(@alignCast(ptr));
@@ -64,7 +70,9 @@ const Fixture = struct {
             if (!std.mem.eql(u8, node.identity.table, table)) continue;
             for (filters) |filter| {
                 const value = (v.Value{ .node = node }).property(filter.property);
-                if (filter.op != .eq or filter.value != .string or value != .string or !std.mem.eql(u8, value.string, filter.value.string)) continue :next;
+                // Other filters stay candidate restrictions the runtime rechecks.
+                if (filter.op != .eq or filter.value != .string) continue;
+                if (value != .string or !std.mem.eql(u8, value.string, filter.value.string)) continue :next;
             }
             try out.append(a, node);
         }
@@ -90,8 +98,47 @@ const Fixture = struct {
         }
         return page(*const v.Relationship, a, try out.toOwnedSlice(a), after);
     }
+    fn expandBetween(ptr: *anyopaque, a: A, mapping: root.catalog.Relationship, identity: v.Identity, peer: v.Identity, direction: root.ast.Direction, _: []const b.PropertyFilter, after: ?[]const u8, _: usize, _: usize) !b.Page(*const v.Relationship) {
+        const self = cast(ptr);
+        self.pair_seeks += 1;
+        // The peer carries the table of the mapping's other endpoint label.
+        const expected = self.graph.label(if (direction == .out) mapping.target_label else mapping.source_label).?.table;
+        if (direction == .both or !std.mem.eql(u8, peer.table, expected)) return error.CypherInvalidBackendPage;
+        var out: std.ArrayList(*const v.Relationship) = .empty;
+        var cursor: ?[]const u8 = null;
+        while (true) {
+            const all = try expand(ptr, a, mapping, identity, direction, cursor, 0);
+            for (all.items) |relationship| if (std.mem.eql(u8, (if (direction == .out) relationship.target else relationship.source).key, peer.key)) try out.append(a, relationship);
+            cursor = all.next orelse break;
+        }
+        return page(*const v.Relationship, a, try out.toOwnedSlice(a), after);
+    }
+    fn expandMany(ptr: *anyopaque, a: A, mapping: root.catalog.Relationship, identities: []const v.Identity, direction: root.ast.Direction, _: usize, _: usize) !?b.ExpansionBatch {
+        cast(ptr).batches += 1;
+        const pages = try a.alloc(?b.Page(*const v.Relationship), identities.len);
+        var examined: usize = 0;
+        for (identities, pages) |identity, *out| {
+            const one = try expand(ptr, a, mapping, identity, direction, null, 0);
+            examined += one.items.len;
+            out.* = one;
+        }
+        return .{ .pages = pages, .examined = examined };
+    }
+    fn countNodes(ptr: *anyopaque, a: A, table: []const u8, input: b.CountInput) !?b.CountResult {
+        const self = cast(ptr);
+        self.counts += 1;
+        var plain = self.*;
+        plain.rich = false;
+        return @import("owner_count.zig").run(a, plain.backend(), self.graph, table, input, null);
+    }
     fn backend(self: *Fixture) b.Backend {
-        return .{ .ptr = self, .vtable = &.{ .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .get = get, .expand = expand } };
+        self.vtable = .{ .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .get = get, .expand = expand };
+        if (self.rich) {
+            self.vtable.expand_between = expandBetween;
+            self.vtable.expand_many = expandMany;
+            self.vtable.count_nodes = countNodes;
+        }
+        return .{ .ptr = self, .vtable = &self.vtable };
     }
 };
 
@@ -103,11 +150,26 @@ fn expectNames(fixture: *Fixture, text: []const u8, expected: []const []const u8
     var diagnostic: root.compiler.Diagnostic = .{};
     var compiled = try root.compiler.compile(std.testing.allocator, text, .{}, &diagnostic);
     defer compiled.deinit();
-    // Hosts pass the whole definition; execution binds its view and merges.
-    var result = try root.runtime.execute(std.testing.allocator, fixture.backend(), fixture.graph, &compiled, &.{}, .{});
-    defer result.deinit();
-    try std.testing.expectEqual(expected.len, result.rows.len);
-    for (expected, result.rows) |name, row| try std.testing.expectEqualStrings(name, row[0].string);
+    // The same answers with and without the optional owner operations.
+    for ([_]bool{ false, true }) |rich| {
+        fixture.rich = rich;
+        // Hosts pass the whole definition; execution binds its view and merges.
+        var result = try root.runtime.execute(std.testing.allocator, fixture.backend(), fixture.graph, &compiled, &.{}, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(expected.len, result.rows.len);
+        for (expected, result.rows) |name, row| try std.testing.expectEqualStrings(name, row[0].string);
+    }
+}
+fn expectCount(fixture: *Fixture, text: []const u8, expected: i64) !void {
+    var diagnostic: root.compiler.Diagnostic = .{};
+    var compiled = try root.compiler.compile(std.testing.allocator, text, .{}, &diagnostic);
+    defer compiled.deinit();
+    for ([_]bool{ false, true }) |rich| {
+        fixture.rich = rich;
+        var result = try root.runtime.execute(std.testing.allocator, fixture.backend(), fixture.graph, &compiled, &.{}, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(expected, result.rows[0][0].integer);
+    }
 }
 
 test "layered label reads the top version of each key and the edges of that version" {
@@ -170,7 +232,50 @@ test "layered label reads the top version of each key and the edges of that vers
     const indexes = (try root.dependencies.indexesForTable(a, compiled.query, fixture.graph, "branch")).?;
     try std.testing.expectEqual(@as(usize, 1), indexes.len);
     try std.testing.expectEqualStrings("g", indexes[0]);
-    try std.testing.expectEqual(@as(usize, 0), (try root.read_domains.plan(a, fixture.graph, compiled.query, &.{}, .{})).domains.len);
+    // A key read in the label's table is the same key read in its overlay.
+    var keyed = try root.compiler.compile(a, "MATCH (n:Node) WHERE antfly.documentKey(n) = 'a' RETURN n.name", .{}, &diagnostic);
+    defer keyed.deinit();
+    const domains = try root.read_domains.plan(a, fixture.graph, keyed.query, &.{}, .{});
+    try std.testing.expectEqual(@as(usize, 2), domains.domains.len);
+    for ([_][]const u8{ "base", "branch" }) |table| {
+        const keys = domains.table(table).?.keys.?;
+        try std.testing.expectEqual(@as(usize, 1), keys.len);
+        try std.testing.expectEqualStrings("a", keys[0]);
+    }
+    try expectNames(&fixture, "MATCH (n:Node) WHERE antfly.documentKey(n) = 'a' RETURN n.name", &.{"a2"});
+    // Both endpoints bound: a pair seek in the layer that holds the source.
+    fixture.pair_seeks = 0;
+    try expectNames(&fixture, "MATCH (x:Node {name:'a2'}), (y:Node {name:'c'}) MATCH (x)-[:CALLS]->(y) RETURN y.name", &.{"c"});
+    try expectNames(&fixture, "MATCH (x:Node {name:'a2'}), (y:Node {name:'b'}) MATCH (x)-[:CALLS]->(y) RETURN y.name", &.{});
+    try expectNames(&fixture, "MATCH (x:Node {name:'b'}), (y:Node {name:'e'}) MATCH (x)<-[:CALLS]-(y) RETURN y.name", &.{"e"});
+    try expectNames(&fixture, "MATCH (x:Node {name:'b'}), (y:Node {name:'b'}) MATCH (x)-[:CALLS]-(y) RETURN y.name", &.{"b"});
+    try std.testing.expect(fixture.pair_seeks != 0);
+    // Counts: five live documents; the base alone holds five others.
+    fixture.counts = 0;
+    try expectCount(&fixture, "MATCH (n:Node) RETURN count(*)", 5);
+    try expectCount(&fixture, "MATCH (n:Node) WHERE n.name = 'a' RETURN count(n)", 0);
+    try expectCount(&fixture, "MATCH (n:Node) WHERE n.name IN ['a2', 'd', 'e', 'f'] RETURN count(n.name)", 3);
+    try std.testing.expect(fixture.counts != 0);
+    try expectCount(&fixture, "MATCH (x:Node)-[:CALLS*1..3]->(y:Node {name:'b'}) RETURN count(DISTINCT x)", 5);
+    // The pull cursor owns its own merge.
+    var streamed = try root.compiler.compile(a, "MATCH (x:Node)-[:CALLS]->(y:Node {name:'b'}) RETURN x.name", .{}, &diagnostic);
+    defer streamed.deinit();
+    fixture.rich = true;
+    const cursor = (try root.runtime.NodeCursor.open(std.testing.allocator, fixture.backend(), fixture.graph, streamed.query, &.{}, .{})).?;
+    defer cursor.close();
+    var names: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const rows = try cursor.next(a, 1);
+        if (rows.len == 0) break;
+        for (rows) |row| try names.append(a, row[0].value.string);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn before(_: void, left: []const u8, right: []const u8) bool {
+            return std.mem.order(u8, left, right) == .lt;
+        }
+    }.before);
+    try std.testing.expectEqual(@as(usize, 4), names.items.len);
+    for ([_][]const u8{ "b", "c", "e", "f" }, names.items) |expected, name| try std.testing.expectEqualStrings(expected, name);
     // Overlay labels and mappings are not part of the statement's graph.
     try std.testing.expectError(error.UnknownGraphLabel, expectNames(&fixture, "MATCH (n:NodeBranch) RETURN n.name", &.{}));
 }

@@ -1029,9 +1029,6 @@ pub const NodeCursor = struct {
         }
         for (projection.items) |item| if (aggregates(item.expression) or @import("expressions.zig").containsPattern(item.expression)) return null;
         try graph.validate();
-        // A pull cursor would have to own the layer adapter. Decline, so the
-        // caller materializes through execute.
-        if (graph.layered()) return null;
         try @import("binder.zig").validate(backing, graph, query);
         const allocator = backend_mod.reclaimingAllocator(backing);
         const budget = try allocator.create(Budget);
@@ -1039,7 +1036,7 @@ pub const NodeCursor = struct {
         budget.* = .{ .backing = allocator, .limit = limits.memory_bytes };
         return openBudget(allocator, budget, backend, graph, query, parameters, limits) catch |err| return if (budget.exhausted) error.CypherMemoryBudgetExceeded else err;
     }
-    fn openBudget(allocator: A, budget: *Budget, backend: backend_mod.Backend, graph: catalog.Graph, query: ast.Query, parameters: []const v.Entry, limits: Limits) !?*NodeCursor {
+    fn openBudget(allocator: A, budget: *Budget, host: backend_mod.Backend, definition: catalog.Graph, query: ast.Query, parameters: []const v.Entry, limits: Limits) !?*NodeCursor {
         const projection = query.clauses[1].operation.project.value;
         const self = try allocator.create(NodeCursor);
         errdefer allocator.destroy(self);
@@ -1047,6 +1044,15 @@ pub const NodeCursor = struct {
         var arena_moved = false;
         errdefer if (arena_moved) self.arena.deinit() else arena.deinit();
         const a = arena.allocator();
+        var backend = host;
+        var graph = definition;
+        if (definition.layered()) {
+            // The cursor owns the layer adapter for as long as it pulls.
+            const merged = try a.create(@import("layers.zig").Layers);
+            merged.* = .{ .base = host, .graph = definition };
+            backend = merged.backend();
+            graph = try @import("layers.zig").view(a, definition);
+        }
         const copied_query = try std.json.parseFromSliceLeaky(ast.Query, a, try std.json.Stringify.valueAlloc(a, query, .{}), .{});
         const lowered_query = try @import("path_summaries.zig").lower(a, try reduction_plan.lowerCardinalityParameters(a, copied_query, parameters));
         const owned_query = try @import("length_constraints.zig").normalize(a, lowered_query, parameters);

@@ -79,6 +79,10 @@ pub const Layers = struct {
             .get = get,
             .get_many = getMany,
             .expand = expand,
+            .expand_between = if (self.base.vtable.expand_between != null) expandBetween else null,
+            .expand_many = if (self.base.vtable.expand_many != null) expandMany else null,
+            .count_nodes = if (self.base.vtable.count_nodes != null) countNodes else null,
+            .prefer_count_nodes = self.base.vtable.prefer_count_nodes,
             .search = if (self.base.vtable.search != null) search else null,
             .estimate_where = if (self.base.vtable.estimate_where != null) estimateWhere else null,
             .population_upper_bound = if (self.base.vtable.population_upper_bound != null) populationUpperBound else null,
@@ -313,12 +317,25 @@ pub const Layers = struct {
         }
     }
 
+    /// A pair seek: only relationships whose other endpoint is `peer`.
+    const Pair = struct { peer: v.Identity, filters: []const b.PropertyFilter, max_examined: usize };
     fn expand(ptr: *anyopaque, a: A, mapping: catalog.Relationship, identity: v.Identity, direction: ast.Direction, after: ?[]const u8, limit: usize) !b.Page(*const v.Relationship) {
-        const self = cast(ptr);
+        return cast(ptr).expandLayers(a, mapping, identity, null, direction, after, limit);
+    }
+    fn expandBetween(ptr: *anyopaque, a: A, mapping: catalog.Relationship, identity: v.Identity, peer: v.Identity, direction: ast.Direction, filters: []const b.PropertyFilter, after: ?[]const u8, limit: usize, max_examined: usize) !b.Page(*const v.Relationship) {
+        return cast(ptr).expandLayers(a, mapping, identity, .{ .peer = peer, .filters = filters, .max_examined = max_examined }, direction, after, limit);
+    }
+    fn expandOne(self: *Layers, a: A, mapping: catalog.Relationship, identity: v.Identity, pair: ?Pair, direction: ast.Direction, after: ?[]const u8, limit: usize, examined: usize) !b.Page(*const v.Relationship) {
+        const seek = pair orelse return self.base.vtable.expand(self.base.ptr, a, mapping, identity, direction, after, limit);
+        // The peer is an outgoing edge's target and an incoming edge's source.
+        const peer_label = if (direction == .out) mapping.target_label else mapping.source_label;
+        return self.base.vtable.expand_between.?(self.base.ptr, a, mapping, identity, .{ .table = self.graph.label(peer_label).?.table, .key = seek.peer.key }, direction, seek.filters, after, limit, seek.max_examined -| examined);
+    }
+    fn expandLayers(self: *Layers, a: A, mapping: catalog.Relationship, identity: v.Identity, pair: ?Pair, direction: ast.Direction, after: ?[]const u8, limit: usize) !b.Page(*const v.Relationship) {
         const source_table = self.graph.label(mapping.source_label).?.table;
         const target_table = self.graph.label(mapping.target_label).?.table;
         const stack = try self.overlays(a, source_table);
-        if (stack.len == 0) return self.base.vtable.expand(self.base.ptr, a, mapping, identity, direction, after, limit);
+        if (stack.len == 0) return self.expandOne(a, mapping, identity, pair, direction, after, limit, 0);
         // Step 0 reads the outgoing edges of the winning source version.
         // Step 1 + n reads incoming edges from source layer n, base last.
         var position = try Resume.parse(after);
@@ -340,7 +357,7 @@ pub const Layers = struct {
                     from = .{ .table = layer.table, .key = identity.key };
                     break;
                 }
-                const page = try self.base.vtable.expand(self.base.ptr, a, layer_mapping, from, .out, position.native, limit);
+                const page = try self.expandOne(a, layer_mapping, from, pair, .out, position.native, limit, examined);
                 examined += page.examined orelse page.items.len;
                 native_next = page.next;
                 for (page.items) |relationship| try items.append(a, try surfaceRelationship(a, relationship, mapping, source_table, target_table));
@@ -348,7 +365,7 @@ pub const Layers = struct {
                 const index = position.step - 1;
                 const layer_mapping = if (index < stack.len) self.graph.layerRelationship(mapping, stack[index]) orelse return error.InvalidGraphDefinition else mapping;
                 const to: v.Identity = .{ .table = self.graph.label(layer_mapping.target_label).?.table, .key = identity.key };
-                const page = try self.base.vtable.expand(self.base.ptr, a, layer_mapping, to, .in, position.native, limit);
+                const page = try self.expandOne(a, layer_mapping, to, pair, .in, position.native, limit, examined);
                 examined += page.examined orelse page.items.len;
                 native_next = page.next;
                 const keys = try a.alloc([]const u8, page.items.len);
@@ -367,6 +384,170 @@ pub const Layers = struct {
             try self.base.vtable.checkpoint(self.base.ptr);
         }
     }
+    /// One batched call per layer. The winning layer of each source is found
+    /// first, so outgoing edges are read once; incoming edges are read from
+    /// every source layer and filtered as in `expand`.
+    fn expandMany(ptr: *anyopaque, a: A, mapping: catalog.Relationship, identities: []const v.Identity, direction: ast.Direction, limit: usize, maximum: usize) !?b.ExpansionBatch {
+        const self = cast(ptr);
+        const call = self.base.vtable.expand_many.?;
+        const source_table = self.graph.label(mapping.source_label).?.table;
+        const target_table = self.graph.label(mapping.target_label).?.table;
+        const stack = try self.overlays(a, source_table);
+        if (stack.len == 0) return call(self.base.ptr, a, mapping, identities, direction, limit, maximum);
+        const Merged = struct { items: std.ArrayList(*const v.Relationship) = .empty, next: ?Resume = null, closed: bool = false, declined: bool = false };
+        const merged = try a.alloc(Merged, identities.len);
+        @memset(merged, .{});
+        var examined: usize = 0;
+        const batch = try a.alloc(v.Identity, identities.len);
+        const members = try a.alloc(usize, identities.len);
+        // The layer that holds each source: an overlay index, or the base.
+        const holder = try a.alloc(usize, identities.len);
+        @memset(holder, stack.len);
+        const hidden = try a.alloc(bool, identities.len);
+        @memset(hidden, false);
+        if (direction != .in) for (stack, 0..) |layer, index| {
+            var pending: usize = 0;
+            for (identities, holder) |identity, held| if (held == stack.len and std.mem.eql(u8, identity.table, source_table)) {
+                batch[pending] = .{ .table = layer.table, .key = identity.key };
+                members[pending] = 0;
+                pending += 1;
+            };
+            const found = try self.many(a, batch[0..pending]);
+            var next: usize = 0;
+            for (identities, holder, hidden) |identity, *held, *gone| if (held.* == stack.len and std.mem.eql(u8, identity.table, source_table)) {
+                defer next += 1;
+                const node = found[next] orelse continue;
+                held.* = index;
+                gone.* = dead(node, layer);
+            };
+        };
+        for (0..stack.len + 2) |step| {
+            // Step 0 takes each source's own layer; later steps one source layer each.
+            for (0..if (step == 0) stack.len + 1 else 1) |group| {
+                const index = if (step == 0) group else step - 1;
+                const layer_mapping = if (index < stack.len) self.graph.layerRelationship(mapping, stack[index]) orelse return error.InvalidGraphDefinition else mapping;
+                var pending: usize = 0;
+                for (identities, merged, holder, hidden, 0..) |identity, state, held, gone, member| {
+                    if (state.closed or state.declined) continue;
+                    if (step == 0) {
+                        if (direction == .in or gone or held != index or !std.mem.eql(u8, identity.table, source_table)) continue;
+                        batch[pending] = .{ .table = self.graph.label(layer_mapping.source_label).?.table, .key = identity.key };
+                    } else {
+                        if (direction == .out or !std.mem.eql(u8, identity.table, target_table)) continue;
+                        batch[pending] = .{ .table = self.graph.label(layer_mapping.target_label).?.table, .key = identity.key };
+                    }
+                    members[pending] = member;
+                    pending += 1;
+                }
+                if (pending == 0) continue;
+                if (examined >= maximum) return null;
+                const reply = try call(self.base.ptr, a, layer_mapping, batch[0..pending], if (step == 0) .out else .in, limit, maximum - examined) orelse return null;
+                if (reply.pages.len != pending or reply.examined > maximum - examined) return error.CypherInvalidBackendPage;
+                examined += reply.examined;
+                var sources: std.ArrayList([]const u8) = .empty;
+                if (step != 0) for (reply.pages) |page| if (page) |value| for (value.items) |relationship| try sources.append(a, relationship.source.key);
+                const shadow = try self.shadowed(a, stack[0..@min(index, stack.len)], sources.items);
+                var seen: usize = 0;
+                for (reply.pages, members[0..pending]) |page, member| {
+                    const state = &merged[member];
+                    const value = page orelse {
+                        state.declined = true;
+                        continue;
+                    };
+                    for (value.items) |relationship| {
+                        if (step != 0) {
+                            defer seen += 1;
+                            if (shadow[seen] or (direction == .both and std.mem.eql(u8, relationship.source.key, identities[member].key) and std.mem.eql(u8, source_table, target_table))) continue;
+                        }
+                        try state.items.append(a, try surfaceRelationship(a, relationship, mapping, source_table, target_table));
+                    }
+                    if (value.next) |native| {
+                        state.next = .{ .step = step, .native = native };
+                        state.closed = true;
+                    }
+                }
+            }
+        }
+        const pages = try a.alloc(?b.Page(*const v.Relationship), identities.len);
+        for (pages, merged) |*page, *state| page.* = if (state.declined) null else .{ .items = try state.items.toOwnedSlice(a), .next = if (state.next) |value| try value.encode(a) else null };
+        return .{ .pages = pages, .examined = examined };
+    }
+
+    /// The count of the table below, corrected by the overlays: minus the
+    /// documents an overlay replaces or hides, plus the overlay documents
+    /// that win their key. Overlays are read whole, so a large one declines.
+    const max_counted_overlay = 8192;
+    fn countNodes(ptr: *anyopaque, a: A, table: []const u8, input: b.CountInput) !?b.CountResult {
+        const self = cast(ptr);
+        const call = self.base.vtable.count_nodes.?;
+        const stack = try self.overlays(a, table);
+        if (stack.len == 0) return call(self.base.ptr, a, table, input);
+        var added: std.ArrayList(*const v.Node) = .empty;
+        var winners: std.ArrayList([]const u8) = .empty;
+        var examined: usize = 0;
+        for (stack, 0..) |layer, index| {
+            var after: ?[]const u8 = null;
+            while (true) {
+                const page = try self.base.vtable.scan(self.base.ptr, a, layer.table, after, 256);
+                examined += page.examined orelse page.items.len;
+                if (examined > max_counted_overlay or examined > input.max_examined) return null;
+                const keys = try a.alloc([]const u8, page.items.len);
+                for (page.items, keys) |node, *key| key.* = node.identity.key;
+                const shadow = try self.shadowed(a, stack[0..index], keys);
+                for (page.items, shadow) |node, lower| {
+                    if (lower) continue;
+                    try winners.append(a, node.identity.key);
+                    if (!dead(node, layer)) try added.append(a, try self.surface(a, node, table));
+                }
+                after = page.next orelse break;
+                try self.base.vtable.checkpoint(self.base.ptr);
+            }
+        }
+        var below = input;
+        below.max_examined = input.max_examined - examined;
+        const base_count = try call(self.base.ptr, a, table, below) orelse return null;
+        if (!base_count.complete) return base_count;
+        const identities = try a.alloc(v.Identity, winners.items.len);
+        for (winners.items, identities) |key, *identity| identity.* = .{ .table = table, .key = key };
+        var removed: std.ArrayList(*const v.Node) = .empty;
+        for (try self.many(a, identities)) |found| if (found) |node| try removed.append(a, node);
+        const logical = try view(a, self.graph);
+        var plus: Listed = .{ .nodes = added.items };
+        var minus: Listed = .{ .nodes = removed.items };
+        var local = input;
+        local.max_examined = @max(added.items.len, removed.items.len) + 1;
+        const gain = try @import("owner_count.zig").run(a, plus.backend(), logical, table, local, null) orelse return null;
+        const loss = try @import("owner_count.zig").run(a, minus.backend(), logical, table, local, null) orelse return null;
+        if (loss.count > base_count.count) return error.CypherInvalidBackendPage;
+        const counts = try a.alloc(usize, base_count.counts.len);
+        if (gain.counts.len != counts.len or loss.counts.len != counts.len) return error.CypherInvalidBackendPage;
+        for (counts, base_count.counts, gain.counts, loss.counts) |*out, lower, more, less| {
+            if (less > lower) return error.CypherInvalidBackendPage;
+            out.* = lower - less + more;
+        }
+        return .{ .count = base_count.count - loss.count + gain.count, .counts = counts, .examined = base_count.examined + examined };
+    }
+    /// A fixed set of documents, for counting the overlay corrections.
+    const Listed = struct {
+        nodes: []const *const v.Node,
+        const vtable: b.Backend.VTable = .{ .bind = listedBind, .checkpoint = listedCheckpoint, .scan = listedScan, .get = listedGet, .expand = listedExpand };
+        fn backend(self: *Listed) b.Backend {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        fn listedBind(_: *anyopaque, _: A, _: catalog.Graph) !void {}
+        fn listedCheckpoint(_: *anyopaque) !void {}
+        fn listedScan(ptr: *anyopaque, _: A, _: []const u8, after: ?[]const u8, _: usize) !b.Page(*const v.Node) {
+            const self: *Listed = @ptrCast(@alignCast(ptr));
+            return .{ .items = if (after == null) self.nodes else &.{} };
+        }
+        fn listedGet(_: *anyopaque, _: A, _: v.Identity) !?*const v.Node {
+            return null;
+        }
+        fn listedExpand(_: *anyopaque, _: A, _: catalog.Relationship, _: v.Identity, _: ast.Direction, _: ?[]const u8, _: usize) !b.Page(*const v.Relationship) {
+            return .{ .items = &.{} };
+        }
+    };
+
     fn surfaceRelationship(a: A, relationship: *const v.Relationship, mapping: catalog.Relationship, source_table: []const u8, target_table: []const u8) !*const v.Relationship {
         const out = try a.create(v.Relationship);
         out.* = relationship.*;

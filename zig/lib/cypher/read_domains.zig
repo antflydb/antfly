@@ -427,11 +427,16 @@ const Builder = struct {
 /// The invocation-arena result borrows graph and parameter strings. It must
 /// never be stored in a prepared query or reused with different bindings.
 pub fn plan(a: A, graph: catalog.Graph, query: ast.Query, parameters: []const v.Entry, options: Options) !Plan {
-    // Key domains are proved per table. A layered label reads each key in
-    // several tables, so its statements capture whole tables for now.
     if (graph.layered()) {
-        if (options.checkpoint) |check| try check.call(check.ptr);
-        return .{ .domains = &.{} };
+        // Every layer of a label holds the same keys, and a statement reads a
+        // key in an overlay exactly where it reads it in the table below.
+        // Any relationship pattern already makes both endpoint tables full.
+        const layers = @import("layers.zig");
+        const logical = try plan(a, try layers.view(a, graph), query, parameters, options);
+        var all: std.ArrayList(Domain) = .empty;
+        try all.appendSlice(a, logical.domains);
+        for (logical.domains) |domain| for (try layers.overlayTables(a, graph, domain.table)) |table| try all.append(a, .{ .table = table, .keys = domain.keys });
+        return .{ .domains = try all.toOwnedSlice(a) };
     }
     if (options.prunable_tables) |demand| if (demand.count() == 0) {
         if (options.checkpoint) |check| try check.call(check.ptr);
