@@ -35,6 +35,49 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Signed native backup verification on Ubuntu
+
+[The merged Linux job](https://github.com/antflydb/antfly/actions/runs/53182109830/job/164726030939)
+stopped before a restore. On x86_64 Ubuntu 24.04 the CLI tried to load
+Nix's OpenSSL 3.5.8. Its library search path also selected Nix's `libdl`
+and `libpthread`. Those libraries required `GLIBC_ABI_DT_X86_64_PLT`,
+which the runner's glibc 2.39 did not provide. A working signer
+executable alone could not demonstrate that the verifier would load.
+
+An isolated local replay used the [merged CLI](https://github.com/antflydb/antfly/actions/runs/53182109830)
+`9df7ebea5f14` and the matching library `3697a64d69ab`. With the Nix
+runtime mounted, the CLI returned `BackupAttestationProviderUnavailable`.
+The [updated workflow](../../.github/workflows/zig-tests.yml) removes
+the library search path on a private copy only. This leaves the original
+Nix signer and Antfly executable unchanged. The CLI loaded the copy
+`01cea3c06228` and verified the same sealed manifest under the original
+public policy as the Mac CLI. Both produced receipt `431429b8b0bd`.
+The replay log was `a62af31ffb8b`. All 28 workflow checks and Actionlint
+passed. This comparison covers the offline manifest verifier.
+
+### Voter replacement and grant withdrawal
+
+On macOS arm64 the stripped Debug CLI `ba506484c0a4` passed both
+[rejoin grant cases](../../zig/e2e/antfly/voter_read_grants.py)
+in 92.76 s on separate encrypted APFS volumes (report `c4863c84c9d4`).
+Both backends returned separate document and relational groups.
+The release verifier checked the backend, table, storage mode and
+content digests in each receipt. Neither case claimed a physical remount.
+
+The [release and transport tests](../../scripts/test_encryption_release.py)
+passed all 2,631 cases (log `7d3a1f391687`). Replaying a receipt from
+another storage mode, omitting one grant check or claiming an
+unobserved remount prevents acceptance. The [standby inventory tests](../../zig/e2e/antfly/test_migration_index_probes.py)
+now substitute the generation, topology, encrypted digest, logical
+digest and artifact type independently in each recovered copy.
+All 566 migration probe tests passed (log `15338d6b74c6`).
+
+The [earlier 79 of 86 result](#quepaxa-recovery-and-the-latest-main-merge)
+was followed by a full rerun on CLI `b5d192b94ec1`. All 86 replica
+recovery cases passed together in 7,698.19 s with eight APFS remounts
+(report `e9f1340caf4d`). This covers the seven previous failures.
+That CLI predates #2361.
+
 ### Logical checkpoint verification and retained copies
 
 The [standby verifier](https://github.com/antflydb/antfly/commit/dc7c60d63c)

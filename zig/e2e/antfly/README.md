@@ -1051,6 +1051,14 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
   > zig/zig-out/signed-native-primary.json
 ```
 
+The OpenSSL executable signs in its own process. Antfly loads the verifier
+library into its process, so that library must be compatible with Antfly's
+runtime. On Linux, check the shared library's dependencies when the CLI
+returns `BackupAttestationProviderUnavailable` even though `openssl version`
+works. The [Linux CI job](../../../.github/workflows/zig-tests.yml) checks a
+private copy against the runner's glibc and records the digest of the copy
+actually used. It leaves the signer's search path unchanged.
+
 Raft and QuePaxa each exercise normal recovery and recovery with a cold
 worker. The other two cases publish through the metadata and data
 coordinators. Every case must attest to ML-DSA-87 and SLH-DSA-SHA2-256s
