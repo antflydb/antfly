@@ -872,6 +872,30 @@ a process or opening a network connection (log `982ebb309d79`).
 These checks exercise the verifier. A live tenant suite still requires
 the five full runs on the same builds.
 
+### January 1 UTC generation admission and SDK checks
+
+After [#2355](https://github.com/antflydb/antfly/pull/2355), the generation
+queue checks the read grant on entry, while waiting and on handoff. A
+revocation returns its own error and frees the slot. A canceled research
+request stops before returning a partial checkpoint. The individual
+researcher deadline tests still require resumable work.
+
+| Package or input | What passed | Evidence |
+| --- | --- | --- |
+| CLI `0ce9c100631c` | The four owner cases that failed in a 29/33 run passed on new clusters in 142.96 s. The failed empty-middle archive case passed in 30.85 s. | Owner log `7ee6d181a6ab`, targeted reports `61573b299b74` and `95fcf4e99c79` |
+| `60549be576`, CLI `712570ccae2d`, library `d7d543532fc1` | 320 build steps, 1,334 named test executions and all 47 shard HTTP tests in aggregate. All four native archive cases passed together in 174.31 s. | Build `4108f97d0ddc`, archive `db9dbb476a8e` |
+| `73e30cd8ba` with CLI `712570ccae2d` and library `d7d543532fc1` | 9,520 architecture, lifecycle and recovery tests in 389.53 s. The separate CI run passed 368 cases without network or subprocess access. | Logs `6f9391b08150` and `b2a420802053` |
+| `73e30cd8ba`, CLI `83bf18629f8b`, library `36a9519d03b5` | All 82 focused tests and the OpenAPI check. The verifier found all eleven selected vote-repair, generation, research and checkpoint results by name. | Build `7973ae1ac9f8` |
+| SDKs at `c423d894c5` | 23 Go tests, 193 Python tests, 182 TypeScript tests, TypeScript type checking and the Rust error-code round trip. A retryable model refusal requires an explicit pre-submission error. The clients did not resubmit requests. | Logs `cb8cd7e3d816`, `79c4517f6796`, `2e52a7e8c399` and `081fd5e5a4fb` |
+
+Two owner failures involved local socket exhaustion. The other two
+were a publication timeout and a delete returning cancellation instead
+of SQLSTATE `23503`. The acceptance check still requires `23503`.
+The earlier HTTP aggregate lacked a named vote-repair result, so it
+cannot satisfy the current gate. Both QuePaxa HTTP targets now emit
+individual outcomes. Keep the combined release report bound to a single
+binary and component log.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
