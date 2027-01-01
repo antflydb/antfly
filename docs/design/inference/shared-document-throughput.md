@@ -26,8 +26,11 @@ for native coverage, blank pages and crops. Scan corroboration remains with
 the owner. Discard any window that routing may have modified, including on
 cancellation or an execution refusal. Never route a cropped image twice.
 At handoff, compare the pending page's trigger, native diagnostics, rotation
-and geometry. The owner applies recovery and checks prior decisions before
-publication. Identical document keys cannot occupy both slots.
+and geometry, including individual text spans, blocks and table evidence.
+Validated, revision-bound reader completions include truncated and unresolved
+items. Stage those like a foreground item failure so the owner can apply
+recovery without dispatching a second primary. The owner checks prior decisions
+before publication. Identical document keys cannot occupy both slots.
 
 For immutable managed reader selectors, local capabilities and the full
 model catalog carry the same receipt generation as `model_revision`. The

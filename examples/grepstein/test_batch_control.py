@@ -94,21 +94,40 @@ class BatchTests(unittest.TestCase):
         for stage in ("submitted", "intent", "unknown"):
             with self.assertRaises(RuntimeError):
                 step(["submitted", stage])
+        for ambiguous in (None, 1, "waiting"):
+            with self.assertRaisesRegex(RuntimeError, "explicit audit"):
+                step(["submitted", "sealed"], lambda _, value=ambiguous: value)
         self.assertFalse(issued)
         self.assertEqual(step(["submitted", "sealed", "sealed"]), "batch submitted")
         self.assertEqual(issued, [1])
 
-    def test_ambiguous_intent_has_no_retry(self):
+    def test_intent_only_reconciles_without_submission(self):
+        def resume(reconcile=None):
+            return tick(
+                paused=lambda: False,
+                prepare=lambda: ("intent", 1),
+                audit=self.fail,
+                submit=self.fail,
+                reconcile=reconcile,
+            )
+
+        for reconcile in (None, lambda _: False, lambda _: "unknown"):
+            with self.assertRaisesRegex(RuntimeError, "inspect interrupted"):
+                resume(reconcile)
+        seen = []
+        self.assertEqual(resume(lambda i: seen.append(i) or True), "batch reconciled")
+        self.assertEqual(seen, [1])
+
+    def test_ambiguous_submission_has_no_retry(self):
         seen = []
 
         def submit(i):
             seen.append(i)
-            raise RuntimeError("inspect checkpoint")
 
-        with self.assertRaisesRegex(RuntimeError, "inspect checkpoint"):
+        with self.assertRaisesRegex(RuntimeError, "inspect ambiguous"):
             tick(
                 paused=lambda: False,
-                prepare=lambda: ("intent", 1),
+                prepare=lambda: ("sealed", 1),
                 audit=self.fail,
                 submit=submit,
             )
