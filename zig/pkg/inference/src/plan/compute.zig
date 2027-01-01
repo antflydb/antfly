@@ -1386,6 +1386,9 @@ pub const PlanCompute = struct {
         };
         const key = self.key orelse return;
         self.key = null;
+        // Calls made between forwards (a trainer's state readback) follow
+        // no guide; `putPlan` below may free the one this forward followed.
+        defer self.dropGuide();
         if (self.replay_recorder) |recorder| {
             recorder.complete = self.guide_ok and self.guide != null and self.guide.?.len == self.trace.items.len;
             recorder.end_state = if (self.inner.vtable.regions.plan_segment.arena_state) |arena_state| arena_state(self.inner.ptr) else null;
@@ -1406,9 +1409,15 @@ pub const PlanCompute = struct {
         self.stats.total_bytes = plan.total_bytes;
     }
 
+    fn dropGuide(self: *PlanCompute) void {
+        self.guide = null;
+        self.guide_ok = false;
+    }
+
     /// Drop a failed forward: pending nodes are discarded without running.
     pub fn abandon(self: *PlanCompute) void {
         defer self.endForwardParallelRows();
+        defer self.dropGuide();
         self.replayBreak("the forward failed");
         if (self.carried_frame) self.cancelFrame();
         for (self.nodes.items) |node| self.discard(node);

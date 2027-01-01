@@ -3868,6 +3868,31 @@ test "plan compute runs a CUDA training step bit-identical to direct" {
     try expectPlannedTrainingStepMatchesDirect(a, eager);
 }
 
+test "plan compute calls between forwards follow no guide" {
+    // A trainer reads its state back between steps. The second forward
+    // under a key is longer than the first, so `end` stores its trace in
+    // place of the guide it followed; a call after it must not read that.
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    const cb = plan.backend();
+    const raw = try native.cb.fromFloat32Shape(&.{ 1, -2, 3 }, &.{3});
+    defer native.cb.free(raw);
+    for (1..3) |calls| {
+        plan.begin(0x6265747765656e);
+        for (0..calls) |_| cb.free(try cb.relu(raw));
+        try plan.end();
+        try std.testing.expect(plan.guide == null);
+        const between = try cb.relu(raw);
+        defer cb.free(between);
+        const values = try cb.toFloat32(between, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, &.{ 1, 0, 3 }, values);
+    }
+}
+
 test "plan compute leaves entries it cannot represent absent or failing" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
