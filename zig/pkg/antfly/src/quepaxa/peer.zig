@@ -32,6 +32,18 @@ const WindowedKey = @import("quepaxa").WindowedKey;
 const Checkpoint = @import("checkpoint.zig").CheckpointedApply;
 const operation = @import("antfly_local_sources").api_operation;
 
+/// A cold storage owner can need several scheduler turns before the
+/// same ordered entry can be applied. Yield outside the voter lock.
+/// The caller owns the retry count, cancellation and absolute deadline.
+pub const WriterBackoff = struct {
+    delay_ms: u8 = 0,
+
+    pub fn nextNs(self: *WriterBackoff, remaining_ns: u64) u64 {
+        self.delay_ms = @min(8, @max(1, self.delay_ms *| 2));
+        return @min(remaining_ns, @as(u64, self.delay_ms) * std.time.ns_per_ms);
+    }
+};
+
 pub fn Peer(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
     const n = Log.voter_count;
@@ -2519,6 +2531,7 @@ pub fn Peer(comptime Log: type) type {
             defer if (repair.retained) |frame| frame.deinit();
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);
             var retry_ms: u8 = 0;
+            var writer_backoff: WriterBackoff = .{};
             while (true) {
                 if (wait_for_writer and retry_ms != 0)
                     try self.io.sleep(.fromMilliseconds(retry_ms), .awake);
@@ -2550,6 +2563,7 @@ pub fn Peer(comptime Log: type) type {
                         repair.retained = null;
                     }
                     retry_ms = 0;
+                    writer_backoff = .{};
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         if (prefix) |hash| hash.* = try self.log.prefixHash(progress.ready);
@@ -2561,7 +2575,9 @@ pub fn Peer(comptime Log: type) type {
                 // Let the writer and inbound peers run without the replica
                 // lock. Cancellation remains observable between entries.
                 switch (progress orelse {
-                    try self.io.sleep(.fromMilliseconds(1), .awake);
+                    // Up to 239 ms of requested sleep over 32 retries. Keep
+                    // the original quorum and reset the delay only on progress.
+                    try self.io.sleep(.fromNanoseconds(writer_backoff.nextNs(std.math.maxInt(u64))), .awake);
                     continue;
                 }) {
                     .ready => unreachable,

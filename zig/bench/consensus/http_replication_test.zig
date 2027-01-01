@@ -1701,6 +1701,20 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     try std.testing.expectEqual(3, busy.attempts);
     try std.testing.expectEqual(0, busy.index);
 
+    // A cold owner may need multiple yields to admit the same entry.
+    // Even a large read budget cannot reset the writer retry bound or
+    // collect another quorum. Recovery still starts at the first entry.
+    const before = follower.read_probes.rounds;
+    var cold: Sink = .{ .failure = error.StorageOwnerAdmissionPending };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, follower.readBarrier(&cold, rng.random(), 64, 0));
+    try std.testing.expectEqual(33, cold.attempts);
+    try std.testing.expectEqual(0, cold.index);
+    try std.testing.expectEqual(before + 1, follower.read_probes.rounds);
+    cold.failure = null;
+    try std.testing.expectEqual(2, try follower.readBarrier(&cold, rng.random(), 2, 0));
+    try std.testing.expectEqual(35, cold.attempts);
+    try std.testing.expectEqual(before + 2, follower.read_probes.rounds);
+
     // A full projection can resume in the follower, but a strong read
     // must fail without spending its writer-contention budget on ENOSPC.
     var full: Sink = .{ .failure = error.ApplyStorageFull };

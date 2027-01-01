@@ -3457,21 +3457,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             proposal_wait.write_position = .{ .group = group, .slot = index };
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer apply_timer.end(.consensus_apply_wait_ns);
+            var writer_backoff: WriterBackoff = .{};
             const outcome = while (true) {
-                proposal_wait.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
-                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                        _ = proposal_wait.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                        self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                        continue;
-                    },
-                    else => {
-                        if (err == error.RaftBatchWriteOutcomeUnknown) {
-                            if (read.row_attempt) |attempt| {
-                                if (attempt.completedResult(self.peer, self.sink, index, proposal, bytes)) |completed| break completed;
-                            }
-                        }
-                        return unknownWriteOutcome(group, index, .apply, err);
-                    },
+                proposal_wait.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| {
+                    const interrupted = switch (err) {
+                        error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => wait: {
+                            proposal_wait.yieldWriter(&writer_backoff) catch |failure| break :wait failure;
+                            continue;
+                        },
+                        error.RaftBatchWriteOutcomeUnknown => err,
+                        else => return unknownWriteOutcome(group, index, .apply, err),
+                    };
+                    // A follower may have finished the exact entry while we
+                    // yielded the writer. The same nonblocking receipt check
+                    // covers cancellation during apply and during backoff.
+                    if (read.row_attempt) |attempt| {
+                        if (attempt.completedResult(self.peer, self.sink, index, proposal, bytes)) |completed| break completed;
+                    }
+                    return unknownWriteOutcome(group, index, .apply, interrupted);
                 };
                 break (switch (proposal) {
                     .slot => |id| self.peer.slotBoundCommandResult(index, id, bytes, self.sink),
@@ -5815,15 +5818,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = index };
                 if (work.ordered_control) |control| control.receipt.* = .{ .term = self.peer.log.config.epoch, .index = index };
                 if (req.sync_level == .propose) return;
+                var writer_backoff: WriterBackoff = .{};
                 while (true) {
                     self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
                         error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                            if (shared) {
-                                _ = proposal_wait.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                            } else {
+                            if (!shared)
                                 checkActive(source, fence, cancellation, deadline) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                            }
-                            self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
+                            proposal_wait.yieldWriter(&writer_backoff) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                             continue;
                         },
                         else => return unknownWriteOutcome(group, index, .apply, err),
@@ -7901,6 +7902,41 @@ test "QuePaxa slot admission distinguishes an empty suffix from a lagging statem
     }
 }
 
+test "QuePaxa slot admission distinguishes writer contention from cancellation and deadline expiry" {
+    const t = std.testing;
+    var backoff: WriterBackoff = .{};
+    var total: u64 = 0;
+    for (0..32) |attempt| {
+        const ns = backoff.nextNs(std.math.maxInt(u64));
+        const expected_ms: u64 = switch (attempt) {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            else => 8,
+        };
+        try t.expectEqual(expected_ms * std.time.ns_per_ms, ns);
+        total += ns;
+    }
+    try t.expectEqual(239 * std.time.ns_per_ms, total);
+    try t.expectEqual(123, backoff.nextNs(123));
+
+    var stopped = std.atomic.Value(bool).init(true);
+    var wait: ConsensusWait = .{
+        .io = t.io,
+        .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), t.io),
+        .cancellation = .fromAtomic(&stopped),
+    };
+    backoff = .{};
+    try t.expectError(error.Canceled, wait.yieldWriter(&backoff));
+    wait.cancellation = .none;
+    wait.clock.cancellation = .fromAtomic(&stopped);
+    try t.expectError(error.Canceled, wait.yieldWriter(&backoff));
+    stopped.store(false, .release);
+    wait.clock.deadline_ns = wait.clock.nowNs();
+    try t.expectError(error.CatalogRoutingSnapshotTimeout, wait.yieldWriter(&backoff));
+    try t.expectEqual(0, backoff.delay_ms);
+}
+
 test "QuePaxa slot admission distinguishes canceled discovery from a completed mutation" {
     const Probe = struct {
         stopped: std.atomic.Value(bool) = .init(true),
@@ -8031,6 +8067,8 @@ const StatementProposal = union(enum) {
     }
 };
 
+const WriterBackoff = @import("../quepaxa/peer.zig").WriterBackoff;
+
 const ConsensusWait = struct {
     io: std.Io,
     clock: catalog.RoutingBudget,
@@ -8141,6 +8179,15 @@ const ConsensusWait = struct {
                 error.Canceled => return err,
             };
         }
+    }
+
+    fn yieldWriter(self: ConsensusWait, backoff: *WriterBackoff) !void {
+        // A shared batch carries the earliest admitted deadline. A caller
+        // that lost interest after submission cannot restart the command.
+        const remaining = (try self.nextWait()).duration.raw.nanoseconds;
+        const delay = backoff.nextNs(@intCast(@min(remaining, std.math.maxInt(u64))));
+        try self.io.sleep(.fromNanoseconds(delay), .awake);
+        _ = try self.nextWait();
     }
 
     fn nextWait(self: ConsensusWait) !std.Io.Timeout {
