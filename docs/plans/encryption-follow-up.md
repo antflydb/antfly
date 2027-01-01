@@ -244,6 +244,44 @@ must execute each named case. The focused QuePaxa runtime filter now
 selects both inherited replay tests. The recovery selection includes
 the Raft file snapshot tests.
 
+### Upgrades, voter loss and ranked reads
+
+The v0.3.12 CLI `d9c0ce1e605d` wrote the released stores below. Each
+stripped Debug reader used its own fixed replication backend. The
+volume checks used encrypted APFS on Darwin arm64. Each digest prefix
+identifies the local report for its own run.
+
+| Reader | Check | Passed | Seconds | Report SHA-256 prefix |
+| --- | --- | ---: | ---: | --- |
+| `070d562bcd4d` | Rolling Raft upgrades from v0.3.12 | 32 | 1,888.22 | `12e1bcb25335` |
+| `cb83377ba091` | Standby upgrades from v0.3.12 with two cold remounts | 2 | 35.77 | `e4ed1dd34fe2` |
+| `cb83377ba091` | Indexed Raft upgrades from v0.3.12, document and relational with two remounts | 2 | 239.27 | `7086a2f3f4ed` |
+| `722529ef08c2` | v0.3.12 auth and workflow directory enrollment offline and after restart | 4 | 35.42 | `476eeaeaa5d4` |
+| `070d562bcd4d` | Raft and QuePaxa statement paging across 65 groups | 2 | 137.94 | `7845244d3a2b` |
+| `cb83377ba091` | Raft writes during voter loss for one and two shards, generated and chunked indexes | 4 | 231.23 | `5068166c66fc` |
+| `cb83377ba091` | Row grants on encrypted split recovery | 1 | 147.28 | `0bca22bc14cd` |
+
+The rebuilt CLI `722529ef08c2` and library `9afff8fcd115` came from
+`c4a6b6ed17`. The directory case verifies the released job before
+enrollment. Afterward, both starts must hide an unbound repair job,
+preserve its counter and return the same new, owner-bound job. The
+fixture checks that the table name and new cursor are absent from the
+encrypted directory. See [standalone workflows](#standalone-workflow-directories).
+
+The four Raft outage cases include both previously failing writers.
+In a separate QuePaxa run, both graph row-grant cases passed. Six
+ranked and generated projection cases failed. The trace reached the
+sparse seed after the dense seed succeeded. The sparse filter needs
+the primary text postings from its own statement. A grouped passage
+reader must also apply the retained identity mask when the last parent
+is deleted on a shard.
+
+At `c06e4d947b`, all 481 focused native cases passed without skips
+or leaks. They include the sparse predicate, deleted-parent visibility
+and named embedding grant tests. Two additional test inventories had
+duplicate owners at `867fb08e01`. Each moved into its existing consumer
+suite at `c4a6b6ed17`. Those tests still require a separate execution.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -5261,6 +5299,12 @@ directory. Retain the original until the migrated generation has been
 independently verified and selected. Local pgwire slots can share this
 root. Their logical spool identity survives copying while the new
 artifact namespace identifies the new payload key.
+
+The [maintenance job ownership checks](../../zig/ENCRYPTION.md#who-can-read-maintenance-jobs)
+also apply after an encrypted enrollment. A v0.3.12 repair job has no
+owner table ID. The current server preserves the directory and its ID
+counter but returns HTTP 404 for an unbound job. Confirm the original
+table and outstanding work before issuing a new job against that table.
 
 For per-directory rewrap use the session owner directly for
 `api-transaction-sessions`. For the four other directories pass that
