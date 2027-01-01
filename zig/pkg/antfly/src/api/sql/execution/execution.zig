@@ -419,10 +419,17 @@ const ImplicitTransaction = struct {
         // Keep nontransactional sequence state at its existing explicit flush
         // boundary, before detaching this read-only transaction attachment.
         try @import("sequence_execution.zig").flush(self.root);
+        // A terminal read still has to detach from this command. Releasing
+        // here and trying again in rollback lets upkeep take the stripe in
+        // between, turning a confirmed retirement into an unknown outcome.
+        const lease = try self.coordinator.acquireRollbackExecution(id);
+        defer lease.release();
+        self.coordinator.borrowed_execution = &lease;
+        defer self.coordinator.borrowed_execution = null;
         const previous_outcome = self.root.outcome_transaction_id;
         self.root.outcome_transaction_id = std.fmt.bytesToHex(id, .lower);
         self.phase = .deciding;
-        const completed = @import("../session/prepared_coordinator.zig").retireReadLocks(self.root.server, self.root.identity.*, self.coordinator.context, guard) catch |err| {
+        const completed = @import("../session/prepared_coordinator.zig").retireReadLocks(self.root.server, self.root.identity.*, &lease, self.coordinator.context, guard) catch |err| {
             var state = self.root.server.txn_sessions.getSqlState(self.root.server.alloc, id) catch return error.SqlTransactionOutcomeUnknown;
             defer if (state) |*value| value.deinit(self.root.server.alloc);
             if (state) |value| if (!value.execution_started and value.terminal == null and !value.terminal_prepare and !value.terminal_abort) {
@@ -1140,16 +1147,10 @@ pub const Adapter = struct {
                 // A failed session keeps its locks until ROLLBACK completes.
                 // Unrelated transactions can briefly own the same execution stripe.
                 if (command == .rollback) {
-                    if (self.server.sharedApiNetworkIo()) |io| {
-                        var cleanup = try self.context.platformDeadline();
-                        const limit = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
-                        cleanup.deadline_io = null;
-                        cleanup.deadline_ns = @min(cleanup.deadline_ns orelse limit, limit);
-                        break :lease self.server.txn_sessions.acquireCommitExecutionControlled(id, io, cleanup) catch |err| {
-                            zig017_return_error = err;
-                            return err;
-                        };
-                    }
+                    break :lease coordinator.acquireRollbackExecution(id) catch |err| {
+                        zig017_return_error = err;
+                        return err;
+                    };
                 }
                 break :lease self.server.txn_sessions.tryAcquireCommitExecution(id) orelse {
                     zig017_return_error = error.SqlWriteCapacityUnavailable;

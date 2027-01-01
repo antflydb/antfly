@@ -4377,17 +4377,30 @@ test "SQL command producer native population read cancellation retains the paren
             }
             const guard = try Adapter.admissionFor(adapter.owner(), transaction_id);
             if (mode == 0) {
+                canceled.store(true, .release);
+                try std.testing.expectError(error.Canceled, coordinator.acquireRollbackExecution(transaction_id));
+                canceled.store(false, .release);
+            }
+            const lease = try coordinator.acquireRollbackExecution(transaction_id);
+            defer lease.release();
+            coordinator.borrowed_execution = &lease;
+            defer coordinator.borrowed_execution = null;
+            if (mode == 0) {
+                var other = guard;
+                other.id[0] ^= 1;
+                try std.testing.expectError(error.InvalidSqlBackendResponse, prepared.retireReadLocks(&server, user, &lease, coordinator.context, other));
+                try std.testing.expectError(error.InvalidSqlBackendResponse, coordinator.acquireRollbackExecution(transaction_id));
                 // An earlier lease on the same node cannot seal a read release
                 // or detach the live command, even for an empty data cohort.
                 var stale = guard;
                 stale.tenure = (guard.tenure orelse 0) +% 1;
-                try std.testing.expectError(error.SessionLeaseLost, prepared.retireReadLocks(&server, user, coordinator.context, stale));
+                try std.testing.expectError(error.SessionLeaseLost, prepared.retireReadLocks(&server, user, &lease, coordinator.context, stale));
                 var unchanged = (try durable.load(transaction_id)).?;
                 defer unchanged.deinit(a);
                 try std.testing.expect(unchanged.external_preparation == null and !unchanged.commit_execution_started and !unchanged.terminal_abort);
                 try std.testing.expectEqual(@as(usize, 0), native.original_admissions);
             }
-            const result = try prepared.retireReadLocks(&server, user, coordinator.context, guard);
+            const result = try prepared.retireReadLocks(&server, user, &lease, coordinator.context, guard);
             try std.testing.expectEqual(@as(usize, 0), native.original_admissions);
             if (mode == 2) {
                 try std.testing.expectEqual(local.sql_session.CommitOutcome.unknown, result.outcome);
@@ -4429,7 +4442,11 @@ test "SQL command producer native population read cancellation retains the paren
             var pending_release = terminal;
             pending_release.external_receipt_acknowledged = false;
             try std.testing.expectEqualDeep(Observation{ .outcome = .aborted }, Observation.fromSession(pending_release, seal));
+            // The sealed abort is already visible. Upkeep cannot take the
+            // stripe, and detach must use the loan instead of reacquiring.
+            try std.testing.expect(server.txn_sessions.tryAcquireCommitExecution(transaction_id) == null);
             try adapter.owner().vtable.rollback(&adapter, scope, transaction_id);
+            try std.testing.expect(server.txn_sessions.tryAcquireCommitExecution(transaction_id) == null);
             var attached = try connections.load(&durable, a, connection, "alice", 0, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
             defer attached.deinit();
             try std.testing.expectEqual(.idle, attached.value.state);

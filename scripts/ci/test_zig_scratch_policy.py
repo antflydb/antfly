@@ -6329,9 +6329,24 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         )
         release = function_flow(source, "retireReadLocks")
         self.assertIn("Adapter.admissionFor(self.session.owner,id)", release)
-        self.assertIn("self.coordinator.context,guard)", release)
+        # One execution lease must survive the private native decision and
+        # the durable connection detach. Reacquisition can race maintenance.
+        acquire = release.index("tryself.coordinator.acquireRollbackExecution(id)")
+        borrow = release.index("self.coordinator.borrowed_execution=&lease;")
+        seal_read = release.index("&lease,self.coordinator.context,guard)")
+        detach = release.index("tryself.finishRetiredRead(id,previous_outcome);")
+        self.assertLess(acquire, borrow)
+        self.assertLess(borrow, seal_read)
+        self.assertLess(seal_read, detach)
+        self.assertIn("deferlease.release();", release[acquire:borrow])
+        self.assertIn(
+            "deferself.coordinator.borrowed_execution=null;", release[borrow:seal_read]
+        )
+        self.assertEqual(release.count("lease.release()"), 1)
         coordinator = (root / "session/prepared_coordinator.zig").read_text()
         retire = function_flow(coordinator, "retireReadLocks")
+        self.assertIn("lease.matches(&server.txn_sessions,id)", retire)
+        self.assertNotIn("tryAcquireCommitExecution(", retire)
         self.assertIn("tryexecution.Adapter.hasOnlyReadLocks(", retire)
         self.assertIn(
             "completeScoped(server,user,context,id,&.{},.retire_read,guard)", retire

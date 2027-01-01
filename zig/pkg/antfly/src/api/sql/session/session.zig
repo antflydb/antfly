@@ -112,6 +112,22 @@ pub const Coordinator = struct {
         return self.server.txn_sessions.tryAcquireCommitExecution(id) orelse error.SqlWriteCapacityUnavailable;
     }
 
+    /// Both explicit ROLLBACK and private read retirement detach a durable
+    /// connection after native cleanup. Acquire once before sealing and keep
+    /// the same stripe until detachment, even when maintenance is running.
+    pub fn acquireRollbackExecution(self: *Coordinator, id: sql.Id) !transactions.SessionRegistry.CommitExecution {
+        if (self.borrowed_execution != null) return error.InvalidSqlBackendResponse;
+        try self.context.ensureActive();
+        if (self.server.sharedApiNetworkIo()) |io| {
+            var cleanup = try self.context.platformDeadline();
+            const limit = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+            cleanup.deadline_io = null;
+            cleanup.deadline_ns = @min(cleanup.deadline_ns orelse limit, limit);
+            return self.server.txn_sessions.acquireCommitExecutionControlled(id, io, cleanup);
+        }
+        return self.server.txn_sessions.tryAcquireCommitExecution(id) orelse error.SqlWriteCapacityUnavailable;
+    }
+
     /// Rollback must cross the same durable scope/decision barrier as commit.
     /// An existing sealed decision cannot be replaced by a local abort.
     pub fn rollback(ptr: *anyopaque, _: sql.Scope, guard: transactions.Mutation) !void {
