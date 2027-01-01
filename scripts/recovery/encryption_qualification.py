@@ -108,6 +108,8 @@ STORAGE_TESTS = (
     "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption",
     "schema validation publication retained query recipes bind exact primary text selection",
     "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",
+    "managed directory key enrollment reopens after crash and rotates only the envelope",
+    "protected owner-local statement pins survive SQL forks and release on failed admission",
     "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry",
     "data runtime managed source worker issues its configured grant and retires after replica removal",
     "data runtime native reset generation two births a real owner under the current recovering Boot",

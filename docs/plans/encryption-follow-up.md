@@ -615,6 +615,10 @@ returned the same ranking digest (report `cbe1abc05225`).
 These numbers describe correctness runs. The throughput gate uses
 stripped ReleaseFast builds.
 
+The 265-case gate passed all 2,370 offline transport and release
+tests (log `4eefe267fbf7`). The gate checks test selection and
+evidence separately from native execution.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -639,15 +643,21 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-262 engine regressions and ten packaged drills. The ladder records
+265 engine regressions and ten packaged drills. The ladder records
 the installed CLI's SHA-256 on the last line of the native log.
 Both qualification and audit require this digest to match the CLI.
 It identifies the candidate used in the local run. It does not certify
-build provenance. The requirements include the pinned standalone copy,
-cancellation and timeouts for Raft split payloads, and a bounded
-mounted statement close through routing and apply. They also cover
-principal isolation during embedding reuse, revocation during model
-calls, research and tool use, stalled output, generator disconnects
+build provenance. The standalone bootstrap must import a pinned copy
+before the first table-scoped WAL is active. Once hot standby is
+active, it must refuse that same independent snapshot and require a
+dependency-complete cohort. The gate requires distinct results for both
+phases. A failed SQL admission must release its borrowed resources,
+and retiring an envelope must preserve active snapshots. The gate
+also checks cancellation and timeouts for Raft split payloads
+and a bounded mounted statement close through routing and apply.
+The authorization checks cover principal isolation during embedding
+reuse, revocation during model calls, research and tool use, stalled
+output, generator disconnects
 and restart of interrupted research jobs. Fourteen newly required
 proof checks cover the v0.3.12 verification boundary, key enrollment,
 snapshot and seed recovery, checkpoint approval and proof domains.

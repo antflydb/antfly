@@ -54,7 +54,7 @@ if [[ "$stage" == release ]]; then
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         antfly-standalone-staged-restore-test
         antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
-        antfly-storage-db-restore-managed-test
+        antfly-storage-db-restore-managed-test lite-protected-rows-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
@@ -83,6 +83,8 @@ if [[ "$stage" == release ]]; then
         "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption"
         "schema validation publication retained query recipes bind exact primary text selection"
         "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies"
+        "managed directory key enrollment reopens after crash and rotates only the envelope"
+        "protected owner-local statement pins survive SQL forks and release on failed admission"
         "artifact graph expansion rechecks historical target producers and rejects filtered sources"
         "api http point lookup retries bounded local readiness races"
         "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry"

@@ -190,6 +190,31 @@ def test_release_requires_pinned_import_and_split_payload_recovery():
             )
 
 
+def test_release_requires_pinned_envelopes_and_borrowed_sql_owners():
+    ladder = (
+        Path(__file__).resolve().parents[1] / "scripts/ci/zig-statement-ladder.sh"
+    ).read_text()
+    checks = _engine_results()
+    for target, name in (
+        (
+            "lite-protected-rows-test",
+            "managed directory key enrollment reopens after crash and rotates only the envelope",
+        ),
+        (
+            "antfly-api-ranked-cohort-test",
+            "protected owner-local statement pins survive SQL forks and release on failed admission",
+        ),
+    ):
+        assert target in ladder
+        assert f'"{name}"' in ladder
+        assert name in migration.STORAGE_TESTS
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks(
+                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
+            )
+
+
 def test_release_requires_distinct_bootstrap_and_active_ha_restore_results():
     bootstrap = "standalone shared public HA table backup and restore stage a pinned portable copy before publication"
     active = "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation"
