@@ -350,6 +350,13 @@ TENANT_STORAGE_FOCUS = "protected-tenant-recovery"
 TENANT_CHAIN_FOCUS = "tenant-chain-recovery"
 TENANT_FLEET_FOCUS = "tenant-fleet-recovery"
 TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
+TENANT_FOCUSES = (
+    TENANT_FOCUS,
+    TENANT_STORAGE_FOCUS,
+    TENANT_CHAIN_FOCUS,
+    TENANT_FLEET_FOCUS,
+    TENANT_VOLUME_FOCUS,
+)
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
 CLUSTER_RELAY_FOCUS = "cluster-relay"
@@ -1585,8 +1592,8 @@ def session_measurements(case, name):
     return {f"{backend}_session_expiry": observed}
 
 
-def recovery_timings(case, name):
-    timings = session_measurements(case, name)
+def tenant_cold_fields(name):
+    """Expected cold inventory and storage receipts for a single case."""
     route = TENANT_STORAGE_CASES.get(name)
     cold = TENANT_COLD if name == TENANT_INCREMENTAL_CASE else None
     fleet_backend = TENANT_FLEET_CASES.get(name)
@@ -1614,6 +1621,56 @@ def recovery_timings(case, name):
                 rewrapped_primary_stores=21,
                 verified_successor_envelopes=21,
             )
+    return cold
+
+
+def tenant_cold_report(name, measurements):
+    route = TENANT_STORAGE_CASES.get(name)
+    fleet_backend = TENANT_FLEET_CASES.get(name)
+    if route:
+        source, target = route
+        return {f"{source}_to_{target}_tenant_recovery": measurements}
+    if fleet_backend:
+        return {
+            f"{fleet_backend}_tenant_fleet_recovery": {
+                ref: {k: measurements[f"{ref}_{k}"] for k in TENANT_FLEET_FIELDS}
+                for ref in TENANT_GENERATIONS
+            }
+        }
+    return {"tenant_cold_recovery": measurements}
+
+
+def tenant_remounts(cases, receipts):
+    observed = [
+        receipts[f"{source}_to_{target}_tenant_recovery"]
+        for source, target in (TENANT_STORAGE_CASES[name] for name in cases)
+    ]
+    destination = sum(row["remounts"] for row in observed)
+    archive = sum(row["archive_remounts"] for row in observed)
+    return {
+        "verified_remounts": destination + archive,
+        "verified_destination_remounts": destination,
+        "verified_archive_remounts": archive,
+    }
+
+
+def tenant_measurement(key, raw):
+    phase, field = TENANT_METRICS[key]
+    expected = TENANT_EXPECTED.get(phase, {}).get(field)
+    if (
+        not raw.isascii()
+        or not raw.isdecimal()
+        or len(raw) > 20
+        or (int(raw) == 0 and field != "gc_cycles")
+        or (expected is not None and raw != str(expected))
+    ):
+        raise ValueError(f"invalid tenant measurement: {key}")
+    return int(raw)
+
+
+def recovery_timings(case, name):
+    timings = session_measurements(case, name)
+    cold = tenant_cold_fields(name)
     measurements = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name")
@@ -1634,18 +1691,7 @@ def recovery_timings(case, name):
                 or key in measurements
             ):
                 raise ValueError(f"misplaced or repeated tenant measurement: {key}")
-            phase, field = TENANT_METRICS[key]
-            expected = TENANT_EXPECTED.get(phase, {}).get(field)
-            raw = prop.get("value", "")
-            if (
-                not raw.isascii()
-                or not raw.isdecimal()
-                or len(raw) > 20
-                or (int(raw) == 0 and not key.endswith("_gc_cycles"))
-                or (expected is not None and raw != str(expected))
-            ):
-                raise ValueError(f"invalid tenant measurement: {key}")
-            measurements[key] = int(raw)
+            measurements[key] = tenant_measurement(key, prop.get("value", ""))
             continue
         if key not in CUTOVER_METRICS:
             continue
@@ -1658,16 +1704,7 @@ def recovery_timings(case, name):
     if cold:
         if measurements.keys() != cold.keys():
             raise ValueError("missing tenant measurements for cold recovery")
-        if route:
-            return {f"{source}_to_{target}_tenant_recovery": measurements}
-        if fleet_backend:
-            return {
-                f"{fleet_backend}_tenant_fleet_recovery": {
-                    ref: {k: measurements[f"{ref}_{k}"] for k in TENANT_FLEET_FIELDS}
-                    for ref in TENANT_GENERATIONS
-                }
-            }
-        return {"tenant_cold_recovery": measurements}
+        return tenant_cold_report(name, measurements)
     if name == TENANT_LARGE_CASE:
         if missing := TENANT_METRICS.keys() - measurements.keys():
             raise ValueError(f"missing tenant measurements: {sorted(missing)}")
@@ -3437,13 +3474,7 @@ def qualify_focused(
         tools["embedded"] = embedded_library.resolve(strict=True)
     elif embedded_library is not None:
         raise ValueError("unexpected --embedded-library for this focus")
-    if focus in (
-        TENANT_FOCUS,
-        TENANT_STORAGE_FOCUS,
-        TENANT_CHAIN_FOCUS,
-        TENANT_FLEET_FOCUS,
-        TENANT_VOLUME_FOCUS,
-    ):
+    if focus in TENANT_FOCUSES:
         if not os.environ.get("ANTFLY_TENANT_SDK_PROBE"):
             raise ValueError("set ANTFLY_TENANT_SDK_PROBE to the Go tenant probe")
         required = (("tenant_sdk", "ANTFLY_TENANT_SDK_PROBE"),)
@@ -3591,17 +3622,7 @@ def qualify_focused(
             # the selected cases that supplied a destination remount receipt.
             report["volume_recovery"]["verified_remounts"] = remounts
         elif focus == TENANT_VOLUME_FOCUS:
-            observations = [
-                report[f"{source}_to_{target}_tenant_recovery"]
-                for source, target in (TENANT_STORAGE_CASES[name] for name in cases)
-            ]
-            destination = sum(row["remounts"] for row in observations)
-            archive = sum(row["archive_remounts"] for row in observations)
-            report["volume_recovery"].update(
-                verified_remounts=destination + archive,
-                verified_destination_remounts=destination,
-                verified_archive_remounts=archive,
-            )
+            report["volume_recovery"].update(tenant_remounts(cases, report))
     return report
 
 

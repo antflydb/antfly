@@ -111,11 +111,26 @@ CATALOG_RECOVERY_TESTS = (
     "SQL native generation retirement counted publication rejoins exact loss proof across cold verification",
 )
 
+# A coordinator can retry a read under its original pins or a write with
+# proof of no effect. Recovery of an uncertain write observes durable state.
+REPLICA_RETRY_TESTS = (
+    "retained read client search cohort refreshes a stalled local prefix once without losing other pins",
+    "QuePaxa statement queue allows retry only before a fresh row can have effects",
+    "QuePaxa statement queue resolves an interrupted apply only from its checkpointed row result",
+    "QuePaxa statement queue splits only on a witnessed no-effect intent rejection",
+    "QuePaxa statement queue separates histories and never replays ambiguous followers",
+    "QuePaxa HTTP read admission repairs a local vote that arrived before frozen capture",
+    "wal replica state proves supersession only for a committed replacement at the exact index",
+    "managed coordinator retries only writes proven to have no effect",
+    "remote metadata source backs off between complete catalog passes while polling cancellation",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
     "retained read client search cohort preserves idle close slices across lookup timeouts",
     "retained read client search cohort reuses local admission only before pinning",
+    *REPLICA_RETRY_TESTS,
     "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
     "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
     "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation",

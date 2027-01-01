@@ -166,6 +166,15 @@ def _cold_copy(info, report, cold):
         or len(segments) != len(report["verified_table_rows"])
         or any(type(n) is not int or n < 0 for n in segments)
         or (info["without_text"] and any(segments))
+        or (
+            not info["without_text"]
+            and any(
+                keys and not count
+                for keys, count in zip(
+                    bench.fixture_table_keys(info).values(), segments, strict=True
+                )
+            )
+        )
     ):
         raise ValueError("invalid restored text segment inventory")
     _match(cold, {"segments": segments})

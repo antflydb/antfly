@@ -25,6 +25,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import drill_report
 from . import encryption_qualification as contract
 from . import local_transport as local
 from . import operation_control
@@ -151,39 +152,10 @@ def _measured_checks(lines, additional):
 
 
 def require_matrix(report, scope, pins, cases, key=None):
-    if not isinstance(report, dict):
-        raise ValueError(f"missing package evidence for {scope}")
     digests = {"antfly": pins["antfly"][1]}
     if scope == rolling.FOCUS:
         digests["hosted_catalog_recovery"] = pins["hosted_catalog_recovery"][1]
-    passed = report.get("passed")
-    expected = set(cases)
-    if (
-        report.get("scope") != scope
-        or "selection" in report
-        or not isinstance(passed, list)
-        or len(passed) != len(expected)
-        or not all(type(case) is str for case in passed)
-        or set(passed) != expected
-        or type(report.get("version")) is not int
-        or report["version"] != 1
-        or report.get("sha256") != digests
-        or (
-            key is not None
-            and (
-                not isinstance(report.get(key), dict) or report[key].keys() != expected
-            )
-        )
-    ):
-        raise ValueError(f"incomplete or mismatched package evidence for {scope}")
-
-
-def _require_drill_fields(report, *fields):
-    # The runner's envelope is common to every drill. Only the evidence
-    # actually checked for this scope may be copied into the release report.
-    envelope = {"version", "scope", "started_at", "finished_at", "sha256", "passed"}
-    if report.keys() - envelope != set(fields):
-        raise ValueError(f"unexpected release evidence fields for {report['scope']}")
+    drill_report.require_matrix(report, scope, digests, cases, key)
 
 
 def _matches_receipt(row, expected):
@@ -245,7 +217,7 @@ def _controller_takeover(report, pins):
     )
     _require_volumes(report, contract.TAKEOVER_NODES)
     contract.validate_takeovers(report["replica_takeovers"])
-    _require_drill_fields(report, "replica_takeovers", "volume_recovery")
+    drill_report.require_fields(report, "replica_takeovers", "volume_recovery")
 
 
 def _remote_reads(report, pins):
@@ -288,7 +260,7 @@ def _remote_reads(report, pins):
     }
     if not all(required <= checked.get(case, {}).keys() for case in cases):
         raise ValueError("incomplete packaged retained SQL reads")
-    _require_drill_fields(report, "query_revocation", "remote_document_grants")
+    drill_report.require_fields(report, "query_revocation", "remote_document_grants")
 
 
 def _standby_promotion(report, pins):
@@ -324,7 +296,7 @@ def _standby_promotion(report, pins):
             )
     if not required <= checked.get(statement, {}).keys():
         raise ValueError("incomplete standby projection or SQL fence evidence")
-    _require_drill_fields(report, "query_revocation", "volume_recovery")
+    drill_report.require_fields(report, "query_revocation", "volume_recovery")
 
 
 def _migration(report, pins):
@@ -337,7 +309,7 @@ def _migration(report, pins):
     )
     _require_volumes(report, contract.NODES)
     contract.validate_migrations(report["encryption_migrations"])
-    _require_drill_fields(report, "encryption_migrations", "volume_recovery")
+    drill_report.require_fields(report, "encryption_migrations", "volume_recovery")
 
 
 def _enrollment(report, pins):
@@ -345,19 +317,19 @@ def _enrollment(report, pins):
     if report.get("complete") is not True:
         raise ValueError("incomplete rolling enrollment")
     rolling.validate_enrollments(report["quepaxa_enrollment"])
-    _require_drill_fields(report, "complete", "quepaxa_enrollment")
+    drill_report.require_fields(report, "complete", "quepaxa_enrollment")
 
 
 def _verifier_archive(report, pins):
     cases = local.expected_cases(local.VERIFIER_ARCHIVE)
     require_matrix(report, f"local-loopback/{local.VERIFIER_FOCUS}", pins, cases)
-    _require_drill_fields(report)
+    drill_report.require_fields(report)
 
 
 def _statement_pages(report, pins):
     require_matrix(report, f"local-loopback/{local.PAGE_FOCUS}", pins, local.PAGE_CASES)
     local.validate_statement_pages(report.get("statement_pages"), local.PAGE_CASES)
-    _require_drill_fields(report, "statement_pages")
+    drill_report.require_fields(report, "statement_pages")
 
 
 def _catalog_rotation(report, pins):
@@ -368,7 +340,7 @@ def _catalog_rotation(report, pins):
     _require_volumes(report, cases, remounts=1)
     local.validate_catalog_snapshots(report)
     quepaxa_qualification.validate_catalog_rebuild(report)
-    _require_drill_fields(
+    drill_report.require_fields(
         report,
         local.CATALOG_CASES[local.COMPACTED_CATALOG_CASE],
         local.CATALOG_SNAPSHOTS,
@@ -400,7 +372,7 @@ def _derived_drill(focus, consensus):
         _require_revocations(report, cases)
         if report.get("quepaxa_statement_grants", {}) != statements:
             raise ValueError(f"invalid packaged {consensus} derived grant evidence")
-        _require_drill_fields(report, *fields)
+        drill_report.require_fields(report, *fields)
 
     return f"{backend}_derived_grants", focus, verify
 
@@ -460,17 +432,6 @@ def _components(resolved_binary, component_log):
     return inputs, pins, engine
 
 
-def _run_time(value):
-    # Local reports use datetime.isoformat(), including microseconds
-    # when present. Keep their precision for ordering and age checks.
-    if not isinstance(value, str):
-        raise ValueError("missing local qualification timestamp")
-    observed = datetime.fromisoformat(value)
-    if observed.tzinfo != UTC or observed.isoformat() != value:
-        raise ValueError("invalid local qualification timestamp")
-    return observed
-
-
 def _drill_sources():
     """Inventory local Python entry points, fixtures and shared helpers.
 
@@ -520,8 +481,8 @@ def _review(pins, started, collect, generations, *, boundary=None):
         report = collect(name, focus)
         _check_inputs(generations)
         verify(report, pins)
-        start = _run_time(report.get("started_at"))
-        finish = _run_time(report.get("finished_at"))
+        start = drill_report.run_time(report.get("started_at"))
+        finish = drill_report.run_time(report.get("finished_at"))
         if not cursor <= start <= finish:
             raise ValueError(f"out of order release drill for {focus}")
         cursor = finish
@@ -585,7 +546,7 @@ def qualify(
                 raise ValueError(
                     "inconsistent release checkpoint inputs or drill sequence"
                 )
-            started = _run_time(checkpoint["started_at"])
+            started = drill_report.run_time(checkpoint["started_at"])
             previous = checkpoint["reports"]
 
         def current():
@@ -642,7 +603,7 @@ def _qualify(
     result = local.report_run(
         _SCOPE, inputs, pins, started, passed, {**engine, **reports}
     )
-    if finished > _run_time(result["finished_at"]):
+    if finished > drill_report.run_time(result["finished_at"]):
         raise ValueError("release drill finished outside qualification interval")
     _check_inputs(generations)
     return result
@@ -677,8 +638,8 @@ def audit(binary, component_log, path, sha256, max_age_seconds):
         != canonical_json_sha256(engine)
     ):
         raise ValueError("inconsistent release inputs or component results")
-    start = _run_time(report["started_at"])
-    finish = _run_time(report["finished_at"])
+    start = drill_report.run_time(report["started_at"])
+    finish = drill_report.run_time(report["finished_at"])
     generations = (*source.pins, *_input_generations(inputs, pins))
     passed, _, cursor = _review(pins, start, lambda name, _: report[name], generations)
     if report["passed"] != passed or finish < cursor:

@@ -34,6 +34,8 @@ pub fn generationError(err: anyerror) anyerror {
         error.TlsTransportReadFailed,
         error.InferenceTransportUnavailable,
         error.ResourceTemporarilyUnavailable,
+        // AgentGeneration already classified proven pre-send refusals.
+        // A bare concurrency error carries no such guarantee.
         error.ConcurrencyUnavailable,
         => error.GeneratorTransportFailure,
         else => if (httpx.isRetryableTransportError(err)) error.GeneratorTransportFailure else err,
@@ -50,15 +52,22 @@ pub const Failure = struct {
     status: u16,
     dependency_code: ?[]const u8 = null,
     message: []const u8,
+    retryable: bool = false,
     /// Streams require an error field even when the JSON response uses
     /// the more restrictive QueryDependencyError envelope.
     pub fn payload(self: @This(), err: anyerror) ErrorPayload {
         const code = self.dependency_code orelse @errorName(err);
-        return .{ .@"error" = code, .code = code, .message = self.message };
+        return .{ .@"error" = code, .code = code, .message = self.message, .retryable = self.retryable };
     }
 };
 pub fn failure(err: anyerror) ?Failure {
     return switch (err) {
+        error.GeneratorOutboundOverloaded => .{
+            .status = 503,
+            .dependency_code = "generator_outbound_overloaded",
+            .message = "local outbound HTTP workers are busy, retry in one second",
+            .retryable = true,
+        },
         error.GeneratorConnectionRefused, error.GeneratorTransportFailure => .{
             .status = 502,
             .dependency_code = "generator_transport_failure",

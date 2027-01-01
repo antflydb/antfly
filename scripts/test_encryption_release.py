@@ -281,6 +281,30 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
             )
 
 
+def test_release_requires_replica_retry_evidence_from_each_owner():
+    ladder = (
+        Path(__file__).resolve().parents[1] / "scripts/ci/zig-statement-ladder.sh"
+    ).read_text()
+    for target in (
+        "quepaxa-shard-http-test",
+        "quepaxa-mounted-table-test",
+        "antfly-raft-snapshot-publication-test",
+        "antfly-api-ranked-cohort-test",
+        "antfly-catalog-contract-test",
+        "antfly-data-runtime-test",
+    ):
+        assert target in ladder
+    checks = _engine_results()
+    assert len(set(migration.REPLICA_RETRY_TESTS)) == 9
+    for name in migration.REPLICA_RETRY_TESTS:
+        assert name in migration.STORAGE_TESTS
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks(
+                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
+            )
+
+
 @pytest.mark.parametrize("name", migration.BACKUP_ADMISSION_TESTS)
 def test_release_requires_each_backup_admission_outcome(name):
     checks = _engine_results()

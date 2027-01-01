@@ -81,6 +81,9 @@ if [[ "$stage" == release ]]; then
     targets+=(quepaxa-wal-test)
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
+        "QuePaxa HTTP read admission repairs a local vote that arrived before frozen capture"
+        "wal replica state proves supersession only for a committed replacement at the exact index"
+        "managed coordinator retries only writes proven to have no effect"
         "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption"
         "schema validation publication retained query recipes bind exact primary text selection"
         "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies"
@@ -702,6 +705,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
+    -Dtest-filter="remote metadata source backs off between complete catalog passes" \
     -Dtest-filter="remote metadata source statement preparation" \
     -Dtest-filter="remote metadata source statement discovery" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
@@ -776,6 +780,7 @@ require_tests_passed "$reports/component.log" \
     "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     "remote graph cold snapshot affinity wait honors cancellation and deadline" \
     "remote metadata source pins read affinity for a whole pass" \
+    "remote metadata source backs off between complete catalog passes while polling cancellation" \
     "remote metadata source statement preparation downloads one full plan and rechecks every read" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
@@ -952,6 +957,11 @@ require_tests_passed "$reports/component.log" \
     "retained read client search cohort ranked captures bound each group and validate debt on join" \
     "retained read client search cohort attributes only unambiguous worker conflicts" \
     "retained read client search cohort reuses local admission only before pinning" \
+    "retained read client search cohort refreshes a stalled local prefix once without losing other pins" \
+    "QuePaxa statement queue allows retry only before a fresh row can have effects" \
+    "QuePaxa statement queue resolves an interrupted apply only from its checkpointed row result" \
+    "QuePaxa statement queue splits only on a witnessed no-effect intent rejection" \
+    "QuePaxa statement queue separates histories and never replays ambiguous followers" \
     "retained read client search cohort attributes each lane visit to its current owner" \
     "retained read client search cohort measures route lookups and descriptors inside retries" \
     "retained read client search cohort distinguishes duplicate retirement from capacity at admission" \

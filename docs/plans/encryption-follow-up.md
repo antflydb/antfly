@@ -829,6 +829,49 @@ Adding or removing a fixture during a drill leaves the last verified
 checkpoint intact. All 809 selected release, checkpoint and transport
 cases passed (log `0c7a6abfdb53`).
 
+### January 1 UTC QuePaxa handoff and recovery measurements
+
+CLI `c34519d4a1b9` passed the QuePaxa document migration in 532.77 s
+(report `0fde5b1351b2`) and the sparse merge and rejoin in 114.02 s
+(report `bf64dd7fd01a`). These targeted runs checked the read after
+rollback and the ordered statement before merge. Both used encrypted
+APFS and stayed on QuePaxa throughout.
+
+After the catalog deadline change in `3cc4e6ed55`, the focused stripped
+Debug build passed all 155 steps and 172 tests (log `9794c2d052d7`).
+All eight admission tests passed again. The CLI digest changed to
+`0ce9c100631c` and the library digest remained `eb0d6c2d2e24`.
+
+The tenant recovery fixture now keeps the enrolled data listener
+across metadata elections. It rechecks leadership, the installed table
+and the original gateway identity after each voter restart. All 339
+offline CI cases passed with network and process creation disabled
+(log `ac74a6e8441a`). All 390 benchmark tests passed (log
+`da56a760e462`), including per-reader checks of rate, latency and
+populated text segments.
+
+On `0ce9c100631c`, the populated QuePaxa native archive and both
+rotation tests passed. The empty-middle case stopped at store-root
+enrollment with HTTP 503 (log `4d76870b2608`). The fixture now recognizes
+a refusal before submission, limits diagnostics to the outcome class
+and response size, and checks the full enrolled identity after a lost
+reply. Unknown outcomes permit status checks only. New tests also cover
+the publication read deadline after foreign key creation.
+
+### January 1 UTC replica and tenant evidence after #2340
+
+Merge `400405de22` included [#2340](https://github.com/antflydb/antfly/pull/2340).
+Commit `60549be576` enabled all four QuePaxa queue tests in the mounted
+suite. The release runner now requires nine more named tests across
+both consensus engines. The [tenant verifier](../../scripts/recovery/tenant_qualification.py)
+checks five pinned reports from one CLI and Go probe, including the
+independent source denials, per-generation observations and remounts.
+All 1,084 selected tenant, checkpoint, ladder and release tests passed
+(log `d3e50e2b9a07`). All 365 offline CI cases passed without launching
+a process or opening a network connection (log `982ebb309d79`).
+These checks exercise the verifier. A live tenant suite still requires
+the five full runs on the same builds.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -853,7 +896,10 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-276 engine regressions and ten packaged drills. Eight backup admission
+285 engine regressions and ten packaged drills. Nine checks added after
+#2340 cover HTTP vote repair, retained prefixes, queued writes, committed
+WAL replacements, coordinator retries and canceled catalog polling.
+Eight backup admission
 checks cover explicit metadata refusals, unresolved write outcomes,
 owner seals and exact recovery after a lost reply. The SQL checks
 include native read retirement under the original execution lease and

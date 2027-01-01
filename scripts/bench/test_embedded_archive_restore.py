@@ -1417,6 +1417,16 @@ def test_mixed_dense_self_hits_distinguish_default_recall_from_exact_recovery():
 
 
 def mixed_reader():
+    def sample(seconds, tail):
+        return {
+            "latency_samples": 8,
+            "queries_per_second": 8 / seconds,
+            "first_query_ms": 1.1,
+            "p50_ms": 0.8,
+            "p95_ms": tail,
+            "p99_ms": tail,
+        }
+
     result = {
         "graph_verified": {"incoming": 33, "outgoing": 33},
         "dense_search_effort": 1.0,
@@ -1435,8 +1445,8 @@ def mixed_reader():
     for name in ("search", "profiles_search", "terms_search"):
         result[name] = {
             "queries_per_batch": 8,
-            "first_pass": {"latency_samples": 8, "p95_ms": 1.3},
-            "repeat_pass": {"latency_samples": 8, "p95_ms": 1.2},
+            "first_pass": sample(0.009, 1.3),
+            "repeat_pass": sample(0.008, 1.2),
             "first_batch_seconds": 0.009,
             "repeat_batch_seconds": 0.008,
         }

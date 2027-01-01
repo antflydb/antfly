@@ -882,6 +882,14 @@ const Run = struct {
             try self.live.progress("sub_question_started", .{ .sub_question_id = sub.id, .question = sub.question, .round = self.round + 1 });
         }
         const outcomes = try runResearchers(self.arena, self.query_runner, self.generator, bodies, per_tools, self.budget.max_parallel);
+        // When the entire round was refused locally, keep its checkpoint.
+        // A partial round can contain completed model calls and must not be
+        // replayed on the strength of a single worker refusal.
+        if (outcomes.len > 0) {
+            for (outcomes) |outcome| {
+                if (outcome.body) |_| break else |err| if (err != error.GeneratorOutboundOverloaded) break;
+            } else return error.GeneratorOutboundOverloaded;
+        }
         // Charge every attempt before deciding on retries: a success costs
         // what it reports, and a failure is charged its whole allocation
         // because it may have used all of it before failing.
@@ -2158,6 +2166,53 @@ test "research job advances phase by phase through the durable store to a cited 
     try std.testing.expectEqual(Phase.done, job.phase);
     try std.testing.expect(std.mem.indexOf(u8, job.result.?.report.?.markdown, "## Sources") != null);
     try std.testing.expectEqual(@as(i64, 8), job.result.?.usage.?.llm_calls.?);
+}
+
+test "research job preserves unsent work on outbound overload but keeps partial rounds" {
+    const jobs = @import("research_jobs.zig");
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const Busy = struct {
+        fake: TestFake = .{},
+        submitted: std.atomic.Value(bool) = .init(false),
+        refusals: usize = 2,
+
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fake.planner_calls.load(.monotonic) != 0 and self.refusals != 0) {
+                self.refusals -= 1;
+                if (self.submitted.load(.acquire)) return error.GeneratorTransportFailure;
+                return error.GeneratorOutboundOverloaded;
+            }
+            self.submitted.store(true, .release);
+            return TestFake.generate(&self.fake, a, chain, messages);
+        }
+    };
+    var busy = Busy{};
+    const query = busy.fake.runners(null)[0];
+    const generator = GenerationRunner{
+        .ptr = &busy,
+        .vtable = &.{ .execute_chain = Busy.generate },
+        .submitted_since_checkpoint = &busy.submitted,
+    };
+    const alloc = std.testing.allocator;
+    var store = jobs.Store.init(alloc, .{});
+    defer store.deinit();
+    alloc.free(try store.create(alloc, "rsj_overload", "alice", "synthetic", test_request));
+    const claim = (try store.begin(arena, "rsj_overload", "alice", 60_000)).?.started;
+    // Planning submits a model call. Both researchers are refused in the
+    // same pass, after the planning checkpoint has been persisted.
+    const refused = try jobs.advanceClaimed(&store, arena, query, generator, claim, 10, null, 60_000);
+    try std.testing.expectEqual(jobs.JobState.queued, refused.state);
+    try std.testing.expectEqualStrings("research", refused.phase);
+    try std.testing.expectEqualStrings("GeneratorOutboundOverloaded", refused.last_error.?);
+    try std.testing.expect(!busy.submitted.load(.acquire));
+    busy.refusals = 1;
+    const partial = try jobs.advance(arena, query, generator, refused.request, 1, null);
+    try std.testing.expectEqualStrings("reflect", partial.phase);
+    try std.testing.expect(partial.last_error == null);
+    try std.testing.expectEqual(@as(usize, 1), busy.fake.planner_calls.load(.monotonic));
 }
 
 test "research job connection refusal preserves its checkpoint for an explicit retry" {

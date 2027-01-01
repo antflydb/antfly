@@ -1063,6 +1063,9 @@ jobs:
             test_backup_restore.py::test_online_merge_setup_batches_preserve_complete_corpus
             test_backup_restore.py::test_native_archive_retries_only_rejected_preparation
             test_backup_restore.py::test_archive_diagnostics_only_read_the_current_attempt
+            test_backup_restore.py::test_setup_root_enrollment_requires_nonapplication_proof
+            test_backup_restore.py::test_setup_root_enrollment_recovers_exact_identity
+            test_sql_boot_enrollment.py::test_fk_publication_poll_respects_read_deadline
             test_backup_restore.py::test_online_merge_setup_batches_stop_on_ambiguous_failure
             test_backup_restore.py::test_manual_split_lost_reply_observes_the_next_attempt_only
             test_backup_restore.py::test_handoff_marker_history_survives_replacement
@@ -1114,6 +1117,10 @@ jobs:
             test_managed_raft_upgrade.py::test_recorder_preserves_peer_receipts_and_owns_framing
             test_sql_boot_enrollment.py::test_enrollment_snapshot_retries_only_proven_authority_loss
             test_sql_boot_enrollment.py::test_private_fk_publication_waits_for_replacement_boot
+            test_tenant_failover.py::test_tenant_sdk_admission_requires_single_pinned_result
+            test_tenant_failover.py::test_tenant_restore_progress_redaction
+            test_tenant_failover.py::test_tenant_restore_page_reconciles_original_session
+            test_tenant_failover.py::test_large_tenant_restore_keeps_enrolled_gateway_across_metadata_election
             test_managed_enrollment.py::test_managed_point_receipt_reconciles_only_the_original_operation
             test_managed_enrollment.py::test_managed_document_get_preserves_the_first_access_decision
             test_managed_enrollment.py::test_managed_document_batch_never_retries_an_ambiguous_reply
