@@ -58,6 +58,8 @@ OPERATION_UNITS = {
     "storage": QUERY_UNITS["storage"],
     "api": ("lib", "antfly-runtime-api_kernel"),
     "restore": ("lib", "antfly-restore-coordinator"),
+    "backup": ("lib", "antfly-backup-coordinator"),
+    "query_page": ("lib", "antfly-query-coordinator"),
     "serverless": ("lib", "antfly-runtime-serverless"),
     "embedded": ("lib", "antfly-storage-engine"),
     "raft": ("test", "raft-library-tests"),
@@ -69,6 +71,14 @@ OPERATION_UNITS = {
 OPERATION_EDITS = {
     "http": ("pkg/antfly/src/api/http_server.zig", {"api"}),
     "raft": ("lib/raft/src/core/raft.zig", {"raft"}),
+    "backup_coordinator": (
+        "pkg/antfly-embedded/src/backup/coordinator.zig",
+        {"backup"},
+    ),
+    "query_coordinator": (
+        "pkg/antfly-embedded/src/query/coordinator.zig",
+        {"query_page"},
+    ),
     "restore_coordinator": (
         "pkg/antfly-embedded/src/restore/coordinator.zig",
         {"restore"},

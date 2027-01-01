@@ -36,10 +36,7 @@ pub const ScoredDoc = struct {
     distance: ?f32 = null,
 };
 
-const ScoredDocValue = struct {
-    score: u32,
-    distance: ?f32 = null,
-};
+const ranking = @import("top_docs.zig");
 
 pub const ScoredCluster = struct {
     cluster_index: usize,
@@ -933,9 +930,9 @@ fn searchVectorSegmentAlloc(
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, vector_segment.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
 
-    var scored = std.ArrayListUnmanaged(ScoredDoc).empty;
+    // The decoded blocks stay pinned until the selected IDs are copied.
+    var scored: ranking.TopDocs = .{ .capacity = needed };
     defer scored.deinit(alloc);
-    errdefer freeOwnedScoredDocItems(alloc, scored.items);
     var exact_blocks = try alloc.alloc(?[]vector_segment_mod.Entry, vector_segment.clusters.len);
     defer {
         for (exact_blocks) |maybe_block| {
@@ -950,7 +947,7 @@ fn searchVectorSegmentAlloc(
 
     for (candidates.items[0..shortlist_count], 0..) |candidate, candidate_index| {
         if (candidate_index % 64 == 0) try cancellation.check();
-        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, vector_segment.metric, scored.items, needed)) break;
+        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, vector_segment.metric, scored.items.items, needed)) break;
         if (exact_blocks[candidate.cluster_index] == null) {
             const cluster = vector_segment.clusters[candidate.cluster_index];
             exact_blocks[candidate.cluster_index] = try vector_segment_mod.decodeExactEntriesAlloc(
@@ -966,17 +963,9 @@ fn searchVectorSegmentAlloc(
         if (similarity <= 0) continue;
         const distance = vector_types.distanceToQuery(effective_query, query_measure, entry.vector, vector_segment.metric);
         stats.exact_rerank_count += 1;
-        try appendOwnedScoredDocAlloc(
-            alloc,
-            &scored,
-            entry.doc_id,
-            @intFromFloat(similarity * 1000.0),
-            distance,
-        );
-        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
-        trimScoredDocsToNeeded(alloc, &scored, needed);
+        try scored.add(alloc, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = distance });
     }
-    return try clipScoredDocsAlloc(alloc, scored.items, req.offset, req.limit, req.min_score);
+    return copyRankedPage(alloc, scored.sorted(), req.offset, req.limit, req.min_score);
 }
 
 pub fn searchVectorSegmentDocIdsAlloc(
@@ -1165,11 +1154,10 @@ fn searchVectorArtifactAlloc(
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, header.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
 
-    var scored = std.ArrayListUnmanaged(ScoredDoc).empty;
-    defer {
-        for (scored.items) |hit| alloc.free(hit.doc_id);
-        scored.deinit(alloc);
-    }
+    // The same document can appear in multiple artifact blocks. Count
+    // distinct winners before the floor becomes eligible for pruning.
+    var scored: ranking.OwnedTopDocs = .{ .capacity = needed, .max_id_bytes = std.math.maxInt(usize) };
+    defer scored.deinit(alloc);
     var exact_blocks = try alloc.alloc(?[]vector_segment_mod.Entry, clusters.len);
     defer {
         for (exact_blocks) |maybe_block| {
@@ -1184,7 +1172,7 @@ fn searchVectorArtifactAlloc(
 
     for (candidates.items[0..shortlist_count], 0..) |candidate, candidate_index| {
         if (candidate_index % 64 == 0) try session.checkCancellation();
-        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, header.metric, scored.items, needed)) break;
+        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, header.metric, scored.rows.items, needed)) break;
         if (exact_blocks[candidate.cluster_index] == null) {
             const cluster = clusters[candidate.cluster_index];
             const exact_block_id = try vectorBlockIdAlloc(alloc, .exact, candidate.cluster_index);
@@ -1204,33 +1192,12 @@ fn searchVectorArtifactAlloc(
         if (similarity <= 0) continue;
         const distance = vector_types.distanceToQuery(effective_query, query_measure, entry.vector, header.metric);
         stats.exact_rerank_count += 1;
-        try appendOwnedScoredDocAlloc(
-            alloc,
-            &scored,
-            entry.doc_id,
-            @intFromFloat(similarity * 1000.0),
-            distance,
-        );
-        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
-        trimScoredDocsToNeeded(alloc, &scored, needed);
+        try scored.add(alloc, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = distance });
     }
-    var merged = std.StringArrayHashMapUnmanaged(ScoredDocValue).empty;
-    defer freeScoredDocValueMap(alloc, &merged);
-    for (scored.items) |hit| {
-        if (merged.getPtr(hit.doc_id)) |existing| {
-            if (hit.score > existing.score) {
-                existing.* = .{ .score = hit.score, .distance = hit.distance };
-            }
-            continue;
-        }
-        try merged.ensureUnusedCapacity(alloc, 1);
-        const owned_doc_id = try alloc.dupe(u8, hit.doc_id);
-        merged.putAssumeCapacityNoClobber(owned_doc_id, .{ .score = hit.score, .distance = hit.distance });
-    }
-    const merged_owned = try ownedScoredDocsFromValueMap(alloc, merged, 0, merged.count());
-    errdefer freeScoredDocs(alloc, merged_owned);
-    const clipped = try clipScoredDocsAlloc(alloc, merged_owned, req.offset, req.limit, req.min_score);
-    alloc.free(merged_owned);
+    stable_sort.sort(ScoredDoc, scored.rows.items, {}, lessScoredDoc);
+    const clipped = try clipScoredDocsAlloc(alloc, scored.rows.items, req.offset, req.limit, req.min_score);
+    // clipScoredDocsAlloc freed skipped IDs and transferred the winners.
+    scored.rows.clearRetainingCapacity();
     return clipped;
 }
 
@@ -1587,7 +1554,7 @@ fn optimisticScoreCannotBeatFloor(
 ) bool {
     if (needed == 0 or scored.len < needed) return false;
     const optimistic_distance = if (metric == .inner_product) candidate.distance - candidate.error_bound else @max(@as(f32, 0), candidate.distance - candidate.error_bound);
-    return scoreFromSimilarity(vector_types.similarityFromDistance(optimistic_distance, metric)) < scored[needed - 1].score;
+    return scoreFromSimilarity(vector_types.similarityFromDistance(optimistic_distance, metric)) < scored[0].score;
 }
 
 pub fn scoreFromSimilarity(similarity: f32) u32 {
@@ -1596,14 +1563,6 @@ pub fn scoreFromSimilarity(similarity: f32) u32 {
     // maxInt(u32) rounds up in f32; clamp before converting that endpoint.
     if (scaled >= @as(f32, @floatFromInt(std.math.maxInt(u32)))) return std.math.maxInt(u32);
     return @intFromFloat(scaled);
-}
-
-fn trimScoredDocsToNeeded(alloc: Allocator, scored: *std.ArrayListUnmanaged(ScoredDoc), needed: usize) void {
-    if (needed == 0 or scored.items.len <= needed) return;
-    for (scored.items[needed..]) |*entry| {
-        alloc.free(entry.doc_id);
-    }
-    scored.shrinkRetainingCapacity(needed);
 }
 
 const reciprocal_rank_k: f32 = 60.0;
@@ -1636,60 +1595,40 @@ fn freeScoreMap(alloc: Allocator, merged: *std.StringArrayHashMapUnmanaged(f32))
     merged.deinit(alloc);
 }
 
-fn freeScoredDocValueMap(alloc: Allocator, merged: *std.StringArrayHashMapUnmanaged(ScoredDocValue)) void {
-    for (merged.keys()) |key| alloc.free(key);
-    merged.deinit(alloc);
-}
-
 fn ownedScoredDocsFromFloatMap(
     alloc: Allocator,
     merged: std.StringArrayHashMapUnmanaged(f32),
     offset: usize,
     limit: usize,
 ) ![]ScoredDoc {
-    var scored = try alloc.alloc(ScoredDoc, merged.count());
-    errdefer alloc.free(scored);
-    var initialized: usize = 0;
-    errdefer {
-        for (scored[0..initialized]) |hit| alloc.free(hit.doc_id);
+    if (limit == 0 or offset >= merged.count()) return alloc.alloc(ScoredDoc, 0);
+    const window = boundedRequestedCount(merged.count(), offset, limit);
+    var selected: ranking.TopDocs = .{ .capacity = window };
+    defer selected.deinit(alloc);
+    try selected.items.ensureTotalCapacityPrecise(alloc, window);
+    for (merged.keys(), merged.values()) |doc_id, score| {
+        const hit: ScoredDoc = .{ .doc_id = doc_id, .score = scoreFromSimilarity(score) };
+        if (window == merged.count()) selected.items.appendAssumeCapacity(hit) else try selected.add(alloc, hit);
     }
-    for (merged.keys(), merged.values(), 0..) |doc_id, score, idx| {
-        const scaled = @min(score * 1_000.0, @as(f32, @floatFromInt(std.math.maxInt(u32))));
-        scored[idx] = .{
-            .doc_id = try alloc.dupe(u8, doc_id),
-            .score = @intFromFloat(scaled),
-        };
-        initialized += 1;
-    }
-    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
-    const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
-    alloc.free(scored);
-    return out;
+    return copyRankedPage(alloc, selected.sorted(), offset, limit, 0);
 }
 
-fn ownedScoredDocsFromValueMap(
-    alloc: Allocator,
-    merged: std.StringArrayHashMapUnmanaged(ScoredDocValue),
-    offset: usize,
-    limit: usize,
-) ![]ScoredDoc {
-    var scored = try alloc.alloc(ScoredDoc, merged.count());
-    errdefer alloc.free(scored);
+/// The map or pinned blocks own every input ID through this call.
+fn copyRankedPage(alloc: Allocator, sorted: []const ScoredDoc, offset: usize, limit: usize, min_score: u32) ![]ScoredDoc {
+    const start = @min(offset, sorted.len);
+    var end = @min(sorted.len, start +| limit);
+    while (end > start and sorted[end - 1].score < min_score) end -= 1;
+    const out = try alloc.alloc(ScoredDoc, end - start);
     var initialized: usize = 0;
     errdefer {
-        for (scored[0..initialized]) |hit| alloc.free(hit.doc_id);
+        freeOwnedScoredDocItems(alloc, out[0..initialized]);
+        alloc.free(out);
     }
-    for (merged.keys(), merged.values(), 0..) |doc_id, value, idx| {
-        scored[idx] = .{
-            .doc_id = try alloc.dupe(u8, doc_id),
-            .score = value.score,
-            .distance = value.distance,
-        };
+    for (sorted[start..end], out) |hit, *dest| {
+        dest.* = hit;
+        dest.doc_id = try alloc.dupe(u8, hit.doc_id);
         initialized += 1;
     }
-    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
-    const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
-    alloc.free(scored);
     return out;
 }
 
@@ -1758,31 +1697,39 @@ pub fn freeScoredDocs(alloc: Allocator, hits: []ScoredDoc) void {
 
 test "serverless indexed reader merges duplicate vector doc hits by best score" {
     const alloc = std.testing.allocator;
-    var merged = std.StringArrayHashMapUnmanaged(ScoredDocValue).empty;
-    defer freeScoredDocValueMap(alloc, &merged);
+    var selected: ranking.OwnedTopDocs = .{ .capacity = 2, .max_id_bytes = 32 };
+    defer selected.deinit(alloc);
+    try selected.add(alloc, .{ .doc_id = "doc-a", .score = 400, .distance = 0.6 });
+    try selected.add(alloc, .{ .doc_id = "doc-a", .score = 900, .distance = 0.1 });
+    try selected.add(alloc, .{ .doc_id = "doc-a", .score = 899, .distance = 0.101 });
+    try selected.add(alloc, .{ .doc_id = "doc-b", .score = 700, .distance = 0.3 });
+    stable_sort.sort(ScoredDoc, selected.rows.items, {}, lessScoredDoc);
+    try std.testing.expectEqual(2, selected.rows.items.len);
+    try std.testing.expectEqualStrings("doc-a", selected.rows.items[0].doc_id);
+    try std.testing.expectEqualStrings("doc-b", selected.rows.items[1].doc_id);
+    try std.testing.expectEqual(@as(?f32, 0.1), selected.rows.items[0].distance);
+}
 
-    {
-        const gop = try merged.getOrPut(alloc, "doc-a");
-        gop.key_ptr.* = try alloc.dupe(u8, "doc-a");
-        gop.value_ptr.* = .{ .score = 400, .distance = 0.6 };
+test "serverless hybrid pages select by score then ID before copying only the visible page" {
+    const alloc = std.testing.allocator;
+    var merged = std.StringArrayHashMapUnmanaged(f32).empty;
+    defer merged.deinit(alloc);
+    try merged.put(alloc, "z", 3);
+    try merged.put(alloc, "b", 1);
+    try merged.put(alloc, "a", 1);
+    try merged.put(alloc, "c", 1);
+    try merged.put(alloc, "big", std.math.floatMax(f32));
+    for ([_]usize{ 0, 1, 2, 5, std.math.maxInt(usize) }) |offset| {
+        for ([_]usize{ 0, 1, 3, 5, std.math.maxInt(usize) }) |limit| {
+            const page = try ownedScoredDocsFromFloatMap(alloc, merged, offset, limit);
+            defer freeScoredDocs(alloc, page);
+            const ids = [_][]const u8{ "big", "z", "a", "b", "c" };
+            const start = @min(ids.len, offset);
+            const expected = ids[start..@min(ids.len, start +| limit)];
+            try std.testing.expectEqual(expected.len, page.len);
+            for (page, expected) |hit, id| try std.testing.expectEqualStrings(id, hit.doc_id);
+        }
     }
-    {
-        const gop = try merged.getOrPut(alloc, "doc-a");
-        try std.testing.expect(gop.found_existing);
-        if (900 > gop.value_ptr.score) gop.value_ptr.* = .{ .score = 900, .distance = 0.1 };
-    }
-    {
-        const gop = try merged.getOrPut(alloc, "doc-b");
-        gop.key_ptr.* = try alloc.dupe(u8, "doc-b");
-        gop.value_ptr.* = .{ .score = 700, .distance = 0.3 };
-    }
-
-    const merged_owned = try ownedScoredDocsFromValueMap(alloc, merged, 0, merged.count());
-    defer freeScoredDocs(alloc, merged_owned);
-    try std.testing.expectEqual(@as(usize, 2), merged_owned.len);
-    try std.testing.expectEqualStrings("doc-a", merged_owned[0].doc_id);
-    try std.testing.expectEqual(@as(u32, 900), merged_owned[0].score);
-    try std.testing.expectEqual(@as(?f32, 0.1), merged_owned[0].distance);
 }
 
 fn accumulateAnyTerms(
@@ -2481,8 +2428,8 @@ test "search effort controls serverless vector probe count" {
 
 test "optimistic bound pruning rejects hopeless candidates once floor exists" {
     const scored = [_]ScoredDoc{
-        .{ .doc_id = "doc-a", .score = 800 },
         .{ .doc_id = "doc-b", .score = 700 },
+        .{ .doc_id = "doc-a", .score = 800 },
     };
     try std.testing.expect(optimisticScoreCannotBeatFloor(.{
         .cluster_index = 0,

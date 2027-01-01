@@ -26175,21 +26175,15 @@ pub const ApiHttpServer = struct {
         };
         const statuses = op_alloc.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
             return trace.internal(err);
-        const status_names = op_alloc.alloc([]u8, table_names.len) catch {
-            op_alloc.free(statuses);
-            return trace.internal(error.OutOfMemory);
-        };
         var status_name_count: usize = 0;
         defer {
-            for (status_names[0..status_name_count]) |name| op_alloc.free(name);
-            op_alloc.free(status_names);
+            for (statuses[0..status_name_count]) |status| op_alloc.free(status.name);
             op_alloc.free(statuses);
         }
-        var cluster_tables = std.ArrayListUnmanaged(backups_api.ClusterTableBackupEntry).empty;
-        defer {
-            for (cluster_tables.items) |*entry| entry.deinit(op_alloc);
-            cluster_tables.deinit(op_alloc);
-        }
+        // Borrow immutable journal IDs and catalog-arena targets until
+        // createClusterManifestWithExtensions makes its owned copy.
+        const entries = op_alloc.alloc(backups_api.ClusterTableBackupEntry, table_names.len) catch |err| return trace.internal(err);
+        defer op_alloc.free(entries);
         trace.enter(.attempt_prepare);
         const attempt_id = self.backupGenerationIdAlloc() catch |err| return trace.internal(err);
         defer op_alloc.free(attempt_id);
@@ -26342,7 +26336,6 @@ pub const ApiHttpServer = struct {
         const repository_identity: PriorBackupRepository = .{ .location = req.location, .connection = connection };
         var cluster_committed = false;
         var cluster_cleanup_safe = true;
-        var table_outcome_ambiguous = false;
         errdefer if (zig017_return_error) |err| {
             if (!cluster_committed) self.rollbackClusterBackup(backup_io, location, &attempt_marker, operation_request, repository_identity, cluster_cleanup_safe, err);
         };
@@ -26419,7 +26412,6 @@ pub const ApiHttpServer = struct {
             lease_heartbeat.stop_event.set(backup_io);
             lease_future.await(backup_io);
         };
-        const extension_snapshot: ?*const metadata_api.AdminSnapshot = &authoritative_snapshot;
 
         // Coordinated backups use the same artifact publisher, but first
         // establish a common cut for the selection. Mutation fences cover
@@ -26462,108 +26454,198 @@ pub const ApiHttpServer = struct {
                     return zig017_err;
                 },
             };
-            trace.enter(.cohort_preparation);
-            var freeze_retry_ms: u32 = 25;
-            while (true) {
-                if (lease_heartbeat.lost.load(.acquire))
-                    return trace.internal(error.BackupAttemptLeaseLost) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    };
-                const preparation = cohort_session.?.prepareSlice() catch |err| return trace.preparationError(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-                switch (preparation) {
-                    .ready => break,
-                    .advanced => freeze_retry_ms = 25,
-                    .waiting, .retry_freeze => {
-                        const delay_ms: u32 = if (preparation == .retry_freeze) freeze_retry_ms else 10;
-                        const remaining_ms = operation_request.remainingTimeoutMs() catch |err| return trace.preparationError(err) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        };
-                        const sleep_ns = @as(u64, @min(delay_ms, remaining_ms orelse delay_ms)) * std.time.ns_per_ms;
-                        sleepNsCancellable(backup_io, sleep_ns, operation_request.cancellation) catch |err| return trace.preparationError(err) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        };
-                        if (preparation == .retry_freeze) freeze_retry_ms = @min(250, freeze_retry_ms * 2);
-                    },
-                }
-            }
         }
 
-        trace.enter(.table_snapshots);
-        for (table_names, attempt_tables, 0..) |table_name, attempt_table, i| {
-            operation_control.ensureActive() catch |err| switch (err) {
-                error.Canceled => return zig017_failure: {
-                    zig017_return_error = error.Canceled;
-                    break :zig017_failure error.Canceled;
-                },
-                error.Timeout => return zig017_failure: {
-                    zig017_return_error = error.DeadlineExceeded;
-                    break :zig017_failure error.DeadlineExceeded;
-                },
-                else => return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                },
-            };
-            if (lease_heartbeat.lost.load(.acquire))
-                return trace.internal(error.BackupAttemptLeaseLost) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-            const logical_key = catalog_names.resolve(table_name) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
-            const target = system_catalog.Target.parse(logical_key) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
-            const status_name = target.displayNameAlloc(op_alloc) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
-            status_names[status_name_count] = status_name;
-            status_name_count += 1;
-            statuses[i] = .{ .name = status_name, .status = "failed", .@"error" = null };
+        var adapter: BackupAdapter = .{
+            .server = self,
+            .request = operation_request,
+            .control = &operation_control,
+            .io = backup_io,
+            .location = location,
+            .repo = repository_identity,
+            .marker = &attempt_marker,
+            .heartbeat = &lease_heartbeat,
+            .future = &lease_future,
+            .running = &lease_future_running,
+            .catalog = &authoritative_snapshot,
+            .names = &catalog_names,
+            .entries = entries,
+            .statuses = statuses,
+            .initialized = &status_name_count,
+            .session = if (cohort_session) |*session| session else null,
+            .trace = &trace,
+        };
+        const result = backup_runtime.run(&.{
+            .ptr = &adapter,
+            .tables = table_names.len,
+            .prepare = if (cohort_session != null) BackupAdapter.prepare else null,
+            .wait = BackupAdapter.wait,
+            .snapshot = BackupAdapter.snapshot,
+            .publish = BackupAdapter.publish,
+        });
+        switch (result) {
+            .committed => {
+                cluster_committed = true;
+                if (adapter.failure) |err| return err;
+            },
+            .failed, .unknown => {
+                cluster_cleanup_safe = result == .failed;
+                zig017_return_error = adapter.failure orelse error.InternalFailure;
+                return adapter.failure orelse error.InternalFailure;
+            },
+            .retained, .partial => {
+                trace.enter(.partial_cleanup);
+                adapter.stopHeartbeat();
+                if (result == .retained) {
+                    cluster_cleanup_safe = false;
+                    std.log.warn("cluster backup contains an ambiguous table outcome; retaining attempt for reconciliation", .{});
+                } else {
+                    // Reclaim the incomplete aggregate before allowing a retry.
+                    self.cleanupClusterBackupAttempt(backup_io, location, &attempt_marker, operation_request, repository_identity) catch |err| {
+                        zig017_return_error = error.InternalFailure;
+                        return trace.internal(err);
+                    };
+                    cluster_committed = true;
+                }
+            },
+        }
+        trace.enter(.response_encode);
+        return backups_api.encodeClusterBackupResponse(alloc, req.backup_id, statuses) catch |err| {
+            zig017_return_error = error.InternalFailure;
+            return trace.internal(err);
+        };
+    }
 
-            const table = tables_api.findTableByName(&authoritative_snapshot, table_name) orelse {
+    const backup_runtime = @import("antfly_backup");
+    const BackupAdapter = struct {
+        const Failure = cluster_api_http.ClusterApi.ExecuteBackupError;
+        server: *ApiHttpServer,
+        request: api_operation.RequestContext,
+        control: *backups_api.BackupOperationControl,
+        io: std.Io,
+        location: *backups_api.BackupLocation,
+        repo: PriorBackupRepository,
+        marker: *const backups_api.ClusterBackupAttemptMarker,
+        heartbeat: *ClusterBackupMutationLeaseHeartbeat,
+        future: *std.Io.Future(void),
+        running: *bool,
+        catalog: *const metadata_api.AdminSnapshot,
+        names: *RestoreCatalogNames,
+        entries: []backups_api.ClusterTableBackupEntry,
+        statuses: []backups_api.ClusterTableBackupStatus,
+        initialized: *usize,
+        session: ?*BackupCohortSession,
+        trace: *ClusterBackupExecutionTrace,
+        failure: ?Failure = null,
+
+        fn from(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+
+        fn stopHeartbeat(ctx: *@This()) void {
+            ctx.heartbeat.stop_event.set(ctx.io);
+            ctx.future.await(ctx.io);
+            ctx.running.* = false;
+        }
+
+        fn internal(ctx: *@This(), err: anyerror) Failure {
+            ctx.trace.cause = err;
+            return error.InternalFailure;
+        }
+
+        fn interrupted(ctx: *@This(), err: anyerror) Failure {
+            return switch (err) {
+                error.Canceled, error.Cancelled => error.Canceled,
+                error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
+                else => ctx.internal(err),
+            };
+        }
+
+        fn preparationFailed(ctx: *@This(), err: anyerror) void {
+            _ = ctx.trace.preparationError(err) catch |failure| {
+                ctx.failure = failure;
+                return;
+            };
+            unreachable;
+        }
+
+        fn prepare(raw: *anyopaque) callconv(.c) backup_runtime.Preparation {
+            const ctx = from(raw);
+            ctx.trace.enter(.cohort_preparation);
+            if (ctx.heartbeat.lost.load(.acquire)) {
+                ctx.failure = ctx.internal(error.BackupAttemptLeaseLost);
+                return .failed;
+            }
+            const progress = ctx.session.?.prepareSlice() catch |err| {
+                ctx.preparationFailed(err);
+                return .failed;
+            };
+            return switch (progress) {
+                inline else => |value| @field(backup_runtime.Preparation, @tagName(value)),
+            };
+        }
+
+        fn wait(raw: *anyopaque, delay_ms: u32) callconv(.c) bool {
+            const ctx = from(raw);
+            const remaining_ms = ctx.request.remainingTimeoutMs() catch |err| {
+                ctx.preparationFailed(err);
+                return false;
+            };
+            const ns = @as(u64, @min(delay_ms, remaining_ms orelse delay_ms)) * std.time.ns_per_ms;
+            sleepNsCancellable(ctx.io, ns, ctx.request.cancellation) catch |err| {
+                ctx.preparationFailed(err);
+                return false;
+            };
+            return true;
+        }
+
+        fn snapshot(raw: *anyopaque, i: usize) callconv(.c) backup_runtime.Receipt {
+            const ctx = from(raw);
+            ctx.trace.enter(.table_snapshots);
+            return ctx.exportTable(i) catch |err| {
+                ctx.failure = err;
+                return .failed;
+            };
+        }
+
+        fn exportTable(ctx: *@This(), i: usize) Failure!backup_runtime.Receipt {
+            const op_alloc = ctx.server.alloc;
+            const attempt_table = ctx.marker.tables[i];
+            const table_name = attempt_table.name;
+            const statuses = ctx.statuses;
+            ctx.control.ensureActive() catch |err| return ctx.interrupted(err);
+            if (ctx.heartbeat.lost.load(.acquire)) return ctx.internal(error.BackupAttemptLeaseLost);
+            const logical_key = ctx.names.resolve(table_name) catch |err| return ctx.internal(err);
+            const target = system_catalog.Target.parse(logical_key) catch |err| return ctx.internal(err);
+            const status_name = target.displayNameAlloc(op_alloc) catch |err| return ctx.internal(err);
+            statuses[i] = .{ .name = status_name, .status = "failed" };
+            ctx.initialized.* += 1;
+
+            const table = tables_api.findTableByName(ctx.catalog, table_name) orelse {
                 statuses[i].@"error" = "not found";
-                continue;
+                return .missing;
             };
-
             if (table.storage_migration != null) {
                 statuses[i].@"error" = "storage migration active";
-                continue;
+                return .missing;
             }
-            self.backupOwnedTableWithArtifactIdAndSeals(
-                backup_io,
+            ctx.server.backupOwnedTableWithArtifactIdAndSeals(
+                ctx.io,
                 table,
-                backups_api.tableBackupFence(&authoritative_snapshot, table),
+                backups_api.tableBackupFence(ctx.catalog, table),
                 table_name,
-                location,
-                req.location,
+                ctx.location,
+                ctx.repo.location,
                 attempt_table.table_backup_id,
                 attempt_table.artifact_backup_id,
-                req.format,
-                connection,
+                ctx.marker.format,
+                ctx.repo.connection,
                 null,
                 .logical_create,
-                operation_request,
-                if (cohort_session) |session| session.parsed.value.seals else &.{},
+                ctx.request,
+                if (ctx.session) |session| session.parsed.value.seals else &.{},
             ) catch |err| {
                 if (err == error.BackupOutcomeAmbiguous) {
-                    // The forwarded owner may still be completing work after a
-                    // post-send transport failure. Immediate partial cleanup
-                    // could race that writer and resurrect an unfenced
-                    // manifest. Retain the attempt marker and exact artifact
-                    // identities for bounded stale-attempt reconciliation.
-                    table_outcome_ambiguous = true;
-                    cluster_cleanup_safe = false;
                     statuses[i].status = "ambiguous";
                     statuses[i].code = "backup_outcome_ambiguous";
                     statuses[i].retryable = false;
@@ -26591,145 +26673,63 @@ pub const ApiHttpServer = struct {
                     error.BackupManifestTooLarge => backups_api.manifest_too_large_message,
                     error.CatalogChanged => backups_api.catalog_changed_message,
                     error.BackupOutcomeAmbiguous => backups_api.backup_outcome_ambiguous_message,
-                    error.Canceled, error.Cancelled => return zig017_failure: {
-                        zig017_return_error = error.Canceled;
-                        break :zig017_failure error.Canceled;
-                    },
-                    error.Timeout, error.DeadlineExceeded => return zig017_failure: {
-                        zig017_return_error = error.DeadlineExceeded;
-                        break :zig017_failure error.DeadlineExceeded;
-                    },
+                    error.Canceled, error.Cancelled, error.Timeout, error.DeadlineExceeded => return ctx.interrupted(err),
                     else => blk: {
-                        std.log.warn("cluster backup table snapshot failed table={s} class={s}", .{
-                            table_name,
-                            @errorName(err),
-                        });
+                        std.log.warn("cluster backup table snapshot failed table={s} class={s}", .{ table_name, @errorName(err) });
                         break :blk "backup failed";
                     },
                 };
-                continue;
+                return if (err == error.BackupOutcomeAmbiguous) .uncertain else .missing;
             };
             statuses[i].status = "completed";
-            var entry_name_owned: ?[]u8 = op_alloc.dupe(u8, table_name) catch {
-                return trace.internal(error.OutOfMemory) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
+            ctx.entries[i] = .{
+                .name = table_name,
+                .catalog_target = if (std.mem.startsWith(u8, logical_key, system_catalog.target_key_prefix)) target else null,
+                .table_backup_id = attempt_table.table_backup_id,
+                .artifact_backup_id = attempt_table.artifact_backup_id,
             };
-            errdefer if (entry_name_owned) |entry_name| op_alloc.free(entry_name);
-            var table_backup_id_owned: ?[]u8 = op_alloc.dupe(u8, attempt_table.table_backup_id) catch |err|
-                return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-            errdefer if (table_backup_id_owned) |owned_backup_id| op_alloc.free(owned_backup_id);
-            const artifact_backup_id_owned = op_alloc.dupe(u8, attempt_table.artifact_backup_id) catch |err|
-                return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-            var artifact_backup_id_transferred = false;
-            errdefer if (!artifact_backup_id_transferred) op_alloc.free(artifact_backup_id_owned);
-            const catalog_target = if (std.mem.startsWith(u8, logical_key, system_catalog.target_key_prefix))
-                backups_api.ClusterTableBackupEntry.cloneTarget(op_alloc, target) catch |err| return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                }
-            else
-                null;
-            var entry = backups_api.ClusterTableBackupEntry{
-                .name = entry_name_owned.?,
-                .catalog_target = catalog_target,
-                .table_backup_id = table_backup_id_owned.?,
-                .artifact_backup_id = artifact_backup_id_owned,
-            };
-            entry_name_owned = null;
-            table_backup_id_owned = null;
-            artifact_backup_id_transferred = true;
-            cluster_tables.append(op_alloc, entry) catch |err| {
-                entry.deinit(op_alloc);
-                return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-            };
+            return .durable;
         }
 
-        // Per-table manifests and payloads must be durable before this final
-        // publication. If any requested table failed, return its sanitized
-        // status without exposing a partial aggregate as a restore candidate.
-        if (cluster_tables.items.len == table_names.len) {
-            trace.enter(.aggregate_publish);
-            operation_control.ensureActive() catch |err| switch (err) {
-                error.Canceled => return zig017_failure: {
-                    zig017_return_error = error.Canceled;
-                    break :zig017_failure error.Canceled;
-                },
-                error.Timeout => return zig017_failure: {
-                    zig017_return_error = error.DeadlineExceeded;
-                    break :zig017_failure error.DeadlineExceeded;
-                },
-                else => return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                },
+        fn publish(raw: *anyopaque) callconv(.c) backup_runtime.Publication {
+            const ctx = from(raw);
+            ctx.trace.enter(.aggregate_publish);
+            var decision: backup_runtime.Publication = .refused;
+            ctx.commit(&decision) catch |err| {
+                ctx.failure = err;
             };
-            // Bail out early on lease loss. The publisher checks ownership
-            // again under the file lock or by replacing the remote lease.
-            lease_heartbeat.ensureOwned() catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
-            const installed_extensions = if (extension_snapshot) |snapshot| snapshot.installed_extensions else &.{};
-            const extension_members = if (extension_snapshot) |snapshot| snapshot.extension_members else &.{};
-            const extension_dependencies = if (extension_snapshot) |snapshot| snapshot.extension_dependencies else &.{};
+            return decision;
+        }
+
+        fn commit(ctx: *@This(), decision: *backup_runtime.Publication) Failure!void {
+            const op_alloc = ctx.server.alloc;
+            const operation_control = ctx.control;
+            const backup_io = ctx.io;
+            const location = ctx.location;
+            const attempt_id = ctx.marker.attempt_id;
+            const backup_id = ctx.marker.cluster_backup_id;
+            operation_control.ensureActive() catch |err| return ctx.interrupted(err);
+            ctx.heartbeat.ensureOwned() catch |err| return ctx.internal(err);
             var manifest = backups_api.createClusterManifestWithExtensions(
                 op_alloc,
-                req.backup_id,
-                req.location,
-                cluster_tables.items,
-                installed_extensions,
-                extension_members,
-                extension_dependencies,
-            ) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+                backup_id,
+                ctx.repo.location,
+                ctx.entries,
+                ctx.catalog.installed_extensions,
+                ctx.catalog.extension_members,
+                ctx.catalog.extension_dependencies,
+            ) catch |err| return ctx.internal(err);
             defer manifest.deinit(op_alloc);
-            if (cohort_session) |*session| {
-                session.exported() catch |err| return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-                session.requireAggregate(&manifest, .publishing) catch |err| return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-                manifest.cohort_json = record_json.valueAlloc(op_alloc, session.parsed.value, .{}) catch |err| return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
+            if (ctx.session) |session| {
+                session.exported() catch |err| return ctx.internal(err);
+                session.requireAggregate(&manifest, .publishing) catch |err| return ctx.internal(err);
+                manifest.cohort_json = record_json.valueAlloc(op_alloc, session.parsed.value, .{}) catch |err| return ctx.internal(err);
             }
-            operation_control.ensureActive() catch |err| switch (err) {
-                error.Canceled => return zig017_failure: {
-                    zig017_return_error = error.Canceled;
-                    break :zig017_failure error.Canceled;
-                },
-                error.Timeout => return zig017_failure: {
-                    zig017_return_error = error.DeadlineExceeded;
-                    break :zig017_failure error.DeadlineExceeded;
-                },
-                else => return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                },
-            };
-            // Stop renewal before converting the lease into a publication
-            // decision. A concurrent renewal could invalidate our own ETag.
-            lease_heartbeat.stop_event.set(backup_io);
-            lease_future.await(backup_io);
-            lease_future_running = false;
-            cluster_cleanup_safe = false;
+            operation_control.ensureActive() catch |err| return ctx.interrupted(err);
+            // A concurrent renewal could invalidate our own ETag. From this
+            // point an unclassified failure may have published the aggregate.
+            ctx.stopHeartbeat();
+            decision.* = .unknown;
             backups_api.publishOwnedClusterManifest(
                 op_alloc,
                 backup_io,
@@ -26738,31 +26738,23 @@ pub const ApiHttpServer = struct {
                 attempt_id,
                 operation_control.token(),
             ) catch |err| {
-                const normalized_err = operation_control.normalizeInterruption(err);
-                cluster_cleanup_safe = switch (normalized_err) {
-                    error.BackupAlreadyExists, error.BackupManifestTooLarge => true,
-                    error.Canceled, error.Cancelled, error.Timeout => !remote_repository,
-                    else => false,
-                };
-                if (remote_repository and
-                    (normalized_err == error.Canceled or
-                        normalized_err == error.Cancelled or
-                        normalized_err == error.Timeout))
-                    return zig017_failure: {
-                        zig017_return_error = error.BackupOutcomeAmbiguous;
-                        break :zig017_failure error.BackupOutcomeAmbiguous;
-                    };
-                return @as(cluster_api_http.ClusterApi.ExecuteBackupError![]u8, switch (normalized_err) {
-                    error.BackupAlreadyExists => error.BackupAlreadyExists,
-                    error.BackupManifestTooLarge => error.BackupManifestTooLarge,
-                    error.Canceled => error.Canceled,
-                    error.Timeout => error.DeadlineExceeded,
-                    else => trace.internal(normalized_err),
-                }) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
+                const failure = operation_control.normalizeInterruption(err);
+                switch (failure) {
+                    error.BackupAlreadyExists, error.BackupManifestTooLarge => |refusal| {
+                        decision.* = .refused;
+                        return refusal;
+                    },
+                    error.Canceled, error.Cancelled, error.Timeout => {
+                        if (location.* == .remote) return error.BackupOutcomeAmbiguous;
+                        decision.* = .refused;
+                        return ctx.interrupted(failure);
+                    },
+                    else => return ctx.internal(failure),
+                }
             };
+            // Neither a lost head update nor an encoding failure after the
+            // immutable commit can authorize rollback.
+            decision.* = .committed;
             if (!(backups_api.commitClusterBackupAttemptHeadIfOwned(
                 op_alloc,
                 backup_io,
@@ -26783,7 +26775,7 @@ pub const ApiHttpServer = struct {
                 op_alloc,
                 backup_io,
                 location,
-                req.backup_id,
+                backup_id,
                 attempt_id,
                 operation_control.token(),
             ) catch |err| blk: {
@@ -26792,50 +26784,17 @@ pub const ApiHttpServer = struct {
             })) {
                 std.log.warn("cluster backup committed with lease already fenced", .{});
             }
-            cluster_committed = true;
-            if (cohort_session) |*session| {
-                const encoded = record_json.valueAlloc(op_alloc, manifest, .{}) catch |err| return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
+            if (ctx.session) |session| {
+                const encoded = record_json.valueAlloc(op_alloc, manifest, .{}) catch |err| return ctx.internal(err);
                 defer op_alloc.free(encoded);
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
                 session.committed(digest) catch |err| {
-                    // The immutable aggregate already committed. Existing
-                    // periodic maintenance resumes exact pin reclamation.
                     warnError("committed backup pin reclamation deferred", err);
                 };
             }
-        } else if (table_outcome_ambiguous) {
-            trace.enter(.partial_cleanup);
-            lease_heartbeat.stop_event.set(backup_io);
-            lease_future.await(backup_io);
-            lease_future_running = false;
-            std.log.warn("cluster backup contains an ambiguous table outcome; retaining attempt for reconciliation", .{});
-        } else {
-            trace.enter(.partial_cleanup);
-            // A partial aggregate is not a restore candidate. Reclaim every
-            // completed table attempt before releasing the cluster reservation
-            // so a retry cannot overlap cleanup.
-            lease_heartbeat.stop_event.set(backup_io);
-            lease_future.await(backup_io);
-            lease_future_running = false;
-            self.cleanupClusterBackupAttempt(backup_io, location, &attempt_marker, operation_request, repository_identity) catch |err|
-                return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-            cluster_committed = true;
         }
-
-        trace.enter(.response_encode);
-        return backups_api.encodeClusterBackupResponse(alloc, req.backup_id, statuses) catch |err|
-            return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
-    }
+    };
 
     fn executePublicClusterRestore(
         ptr: *anyopaque,

@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare stripped API and staged restore compiler work across an extraction."""
+"""Compare stripped API and operation coordinator compiles across an extraction."""
 
 import argparse
 import json
@@ -31,9 +31,40 @@ sys.path.insert(0, str(ROOT.parent / "scripts"))
 from zig_archive_sections import code_ranges
 
 API = "antfly-runtime-api_kernel"
-RESTORE = "antfly-restore-coordinator"
 HANDLER = "pkg/antfly/src/api/http_server.zig"
-COORDINATOR = "pkg/antfly-embedded/src/restore/coordinator.zig"
+OWNERS = {
+    f"antfly-{name}-coordinator": f"pkg/antfly-embedded/src/{name}/coordinator.zig"
+    for name in ("restore", "backup", "query")
+}
+
+
+STORAGE = "antfly-storage-kernel"
+SERVERLESS = "antfly-runtime-serverless"
+PROFILES = {
+    "runtime-unit-api_kernel": (API, HANDLER, tuple(OWNERS)),
+    "runtime-unit-storage-adapter": (
+        STORAGE,
+        "pkg/antfly/src/api/table_reads.zig",
+        ("antfly-query-coordinator",),
+    ),
+    "runtime-unit-serverless": (
+        SERVERLESS,
+        "pkg/antfly/src/serverless/query/indexed_reader.zig",
+        (),
+    ),
+}
+
+
+def phases(root, optimize, step):
+    yield "cold", None, None
+    unit, caller, owners = PROFILES[step]
+    existing = [name for name in owners if (root / OWNERS[name]).exists()]
+    # One edit of the original caller measures the pre-extraction rebuild.
+    # Avoid a second cold ReleaseFast compile just for that control.
+    if len(existing) < len(owners) and optimize == "debug":
+        yield "edit", unit, caller
+    for name in existing:
+        yield "edit-" + name.split("-")[1], name, OWNERS[name]
 
 
 def git(*args):
@@ -77,9 +108,10 @@ def snapshot(root, ref):
 
 def measure(root, args, label, report):
     cache = root / ".zig-cache"
-    owner = (root / COORDINATOR).exists()
+    caller, _, profiles = PROFILES[args.unit]
+    owners = [unit for unit in profiles if (root / OWNERS[unit]).exists()]
     flags = [
-        "runtime-unit-api_kernel",
+        args.unit,
         f"-Doptimize={args.optimize}",
         "-Dstrip=true",
         "-Dlocal-inference=false",
@@ -102,12 +134,10 @@ def measure(root, args, label, report):
             ]
         )
     env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(cache))
-    # Check the expensive baseline edit once in Debug. ReleaseFast still
-    # verifies isolation on the candidate and measures each cold unit.
-    for phase in ["cold"] + (["edit"] if owner or args.optimize == "debug" else []):
-        if phase == "edit":
-            with (root / (COORDINATOR if owner else HANDLER)).open("a") as f:
-                f.write("\n// Isolated change in the restore worker.\n")
+    for phase, changed, path in phases(root, args.optimize, args.unit):
+        if path:
+            with (root / path).open("a") as f:
+                f.write(f"\n// Isolated change in {changed}.\n")
         name = f"{label}-{args.optimize}-{phase}"
         memory = args.report.with_name(name + ".memory.json")
         log = args.report.with_name(name + ".log")
@@ -143,11 +173,9 @@ def measure(root, args, label, report):
             )
         }
         row.update(flags=flags, units={})
-        for unit in [API] + ([RESTORE] if owner else []):
+        for unit in [caller, *owners]:
             state = compile_state(log.read_text(), "lib", unit, args.optimize)
-            expected = (
-                "cached" if owner and phase == "edit" and unit == API else "success"
-            )
+            expected = "success" if changed in (None, unit) else "cached"
             if state != expected:
                 raise RuntimeError(f"{name}: {unit} expected {expected}, got {state}")
             archive = max(
@@ -167,6 +195,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default="HEAD^")
     parser.add_argument("--linux-baseline", action="store_true")
+    parser.add_argument("--unit", choices=PROFILES, default="runtime-unit-api_kernel")
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--optimize", choices=("debug", "fast"), required=True)
     args = parser.parse_args()
