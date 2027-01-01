@@ -1266,16 +1266,21 @@ def test_checkpoint_rejects_a_replaced_fixture_before_resuming(
     assert list(last.parent.iterdir()) == [last]
 
 
-@pytest.mark.parametrize("change", ["add", "remove", "rewrite"])
-def test_source_change_during_a_drill_preserves_the_last_verified_checkpoint(
-    tmp_path, monkeypatch, change
+@pytest.mark.parametrize("checkpointed", [False, True])
+@pytest.mark.parametrize("change", ["add", "remove", "rewrite", "replace"])
+def test_source_change_during_a_drill_stops_before_next_dispatch(
+    tmp_path, monkeypatch, change, checkpointed
 ):
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
     monkeypatch.setattr(gate.local, "E2E", fixtures)
     source = fixtures / "helper.py"
     source.write_bytes(b"fixture")
-    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    if checkpointed:
+        binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    else:
+        binary, log = _release_drills(tmp_path, monkeypatch)
+        options = {}
     (fixtures / "__pycache__").mkdir()
     (fixtures / "report.json").write_bytes(b"{}")
     run = gate.local.qualify_focused
@@ -1288,6 +1293,10 @@ def test_source_change_during_a_drill_preserves_the_last_verified_checkpoint(
             (fixtures / "conftest.py").write_bytes(b"new")
         elif change == "remove":
             source.unlink()
+        elif change == "replace":
+            replacement = fixtures / "replacement"
+            replacement.write_bytes(source.read_bytes())
+            replacement.replace(source)
         else:
             source.write_bytes(b"other fixture")
         return result
@@ -1295,9 +1304,10 @@ def test_source_change_during_a_drill_preserves_the_last_verified_checkpoint(
     monkeypatch.setattr(gate.local, "qualify_focused", observe)
     with pytest.raises((ValueError, FileNotFoundError), match="changed|helper.py"):
         gate.qualify(binary, log, **options)
-    assert called == [migration.TAKEOVER_FOCUS]
-    assert list(last.parent.iterdir()) == [last]
-    assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
+    assert called == [migration.TAKEOVER_FOCUS if checkpointed else migration.FOCUS]
+    if checkpointed:
+        assert list(last.parent.iterdir()) == [last]
+        assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
 
 
 @pytest.mark.parametrize("count", range(1, len(gate._DRILLS)))
