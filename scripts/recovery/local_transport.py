@@ -352,6 +352,11 @@ EMBEDDED_FIXTURE_SHA256 = (
     "b3cb70d8cafa1a1fb6fc6898864ca3bd69d6db668fa77930d8f6427f59527ce6"
 )
 EMBEDDED_SOURCES = ("directory", "lite-v7-export")
+STANDBY_TLS_FOCUS = "standby-tls"
+STANDBY_TLS_TEST = "test_standby_requires_hybrid_tls_with_private_ca"
+STANDBY_TLS_CASES = {
+    "test_standby": {STANDBY_TLS_TEST: ("hybrid", "hybrid-mldsa87")},
+}
 PEER_FOCUS = "consensus-peer-tls"
 PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
@@ -974,6 +979,7 @@ FOCUSED = {
             "test_encrypted_tenant_streamed_snapshot": ("incremental", "large"),
         }
     },
+    STANDBY_TLS_FOCUS: STANDBY_TLS_CASES,
     PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
     PEER_DISK_FOCUS: {
         "test_post_quantum_ingress": {test: PEER_CASES[test] for test in PEER_STORAGE},
@@ -1167,12 +1173,7 @@ SERVER = {
         **GO_TLS_CASES,
         **PEER_CASES,
     },
-    "test_standby": {
-        "test_standby_requires_hybrid_tls_with_private_ca": (
-            "hybrid",
-            "hybrid-mldsa87",
-        ),
-    },
+    **STANDBY_TLS_CASES,
     **S3_CASES,
     **GCS_CASES,
     "test_lake_sql": {
@@ -1325,6 +1326,7 @@ DERIVED_STORAGE_CASES = {
     for name in expected_cases(FOCUSED[focus])
 }
 DATA_ACCOUNT_CASES = expected_cases(FOCUSED[DATA_ACCOUNT_FOCUS])
+STANDBY_TLS_NODES = expected_cases(STANDBY_TLS_CASES)
 PEER_DISK_CASES = expected_cases(FOCUSED[PEER_DISK_FOCUS])
 MANAGED_SQL_CASES = expected_cases(FOCUSED[MANAGED_SQL_FOCUS])
 ROTATION_CASES = {
@@ -2763,6 +2765,7 @@ CASE_EVIDENCE = {
     "remote_document_grant": "remote document grant",
     "ranked_revocation": "ranked revocation",
     "peer_recovery": "peer recovery",
+    "standby_tls_": "standby TLS",
 }
 
 
@@ -2881,6 +2884,61 @@ def validate_catalog_snapshots(report):
         or any(len(values) != 3 for values in (generations, selectors, receipts))
     ):
         raise ValueError("repeated QuePaxa catalog snapshot rotation identity")
+
+
+def standby_tls_evidence(case, name, pending):
+    """Accept one ordered handshake and replay trace for this exact TLS profile."""
+    strict = name.endswith("[hybrid-mldsa87]")
+    required = {
+        "classical_group": "TlsAlert",
+        "weaker_hybrid": "TlsAlert",
+        "untrusted_ca": "TlsCertificateNotVerified",
+    }
+    if strict:
+        required["classical_identity"] = "TlsAlert"
+    required["trusted"] = None
+    if strict:
+        required.update(
+            overlap_original=None,
+            rollover=None,
+            retired_issuer="TlsCertificateNotVerified",
+            replacement_classical_identity="TlsAlert",
+            replacement_classical_group="TlsAlert",
+            replacement_weaker_hybrid="TlsAlert",
+            replacement=None,
+            old_primary="fenced",
+            promotion=None,
+            reopened=None,
+        )
+
+    props = case.findall("./properties/property[@name='standby_tls_step']")
+    pending.difference_update(props)
+    invalid = f"missing or invalid standby TLS evidence: {name}"
+    if len(props) != len(required):
+        raise ValueError(invalid)
+    steps = {}
+    acknowledged = 0
+    for prop, (stage, expected) in zip(props, required.items(), strict=True):
+        observed, _, value = (prop.get("value") or "").partition(":")
+        if observed != stage:
+            raise ValueError(invalid)
+        if expected is not None:
+            if value != expected:
+                raise ValueError(invalid)
+            steps[stage] = value
+            continue
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", value) or int(value) >= 2**64:
+            raise ValueError(invalid)
+        lsn = int(value)
+        if stage in ("promotion", "reopened"):
+            if lsn != acknowledged + 1:
+                raise ValueError(invalid)
+        elif lsn <= acknowledged:
+            raise ValueError(invalid)
+        else:
+            acknowledged = lsn
+        steps[stage] = lsn
+    return steps
 
 
 def verify_results(path, matrix, *, require_volume=False, selection=None):
@@ -3064,6 +3122,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 {"voter": node, "provider": provider, "verified_directories": 4}
                 for node, provider in DATA_ACCOUNT_VOTERS.items()
             ]
+        if name in STANDBY_TLS_NODES:
+            timings.setdefault("standby_tls", {})[name] = standby_tls_evidence(
+                case, name, pending["standby_tls_"]
+            )
         if expected_marker and name in PEER_DISK_CASES:
             # The same stopped cut covers all three metadata and data voters.
             # Each catalog has a WAL, projection and auth store. Data has a
@@ -3533,6 +3595,7 @@ def qualify_focused(
         "managed-checkpoints",
         "managed-encrypted-checkpoints",
         SNAPSHOT_FOCUS,
+        STANDBY_TLS_FOCUS,
         PEER_FOCUS,
         PEER_DISK_FOCUS,
     )

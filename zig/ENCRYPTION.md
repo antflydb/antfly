@@ -4878,9 +4878,18 @@ two TLS profiles and the empty-seed promotion regression passed in
 16.06 seconds.
 
 ```sh
-uv run --project zig/e2e/antfly pytest -q \
-  zig/e2e/antfly/test_standby.py::test_standby_requires_hybrid_tls_with_private_ca
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus standby-tls --binary zig/zig-out/bin/antfly
 ```
+
+The loopback report pins the CLI, HAProxy and OpenSSL and records a
+`standby_tls` trace for each profile. Each accepted connection must
+advance the acknowledged WAL position. During rollover the strict trace
+also requires the retired issuer to fail certificate verification, the
+original primary to reject a write as fenced, and the promoted primary
+to reopen at the switch position immediately after the last acknowledged
+write. A partial selection records only the requested profile. Use the
+deployed route inventory for evidence about a hosted connection.
 
 For public HTTPS and PostgreSQL, the
 [HAProxy configuration](../devops/haproxy/antfly-pq.cfg) is an example

@@ -1500,6 +1500,7 @@ def test_standby_requires_hybrid_tls_with_private_ca(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pq_authentication: bool,
+    record_property,
 ):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
@@ -1828,6 +1829,9 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                             RuntimeError, match=f"error\\.{expected_failure}"
                         ):
                             ha_cluster.standby.restart()
+                        record_property(
+                            "standby_tls_step", f"{case}:{expected_failure}"
+                        )
                         continue
 
                     ha_cluster.standby.restart()
@@ -1835,7 +1839,7 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                         ha_cluster, seed["backup_lsn"], require_live_replication=True
                     )
                     key = f"doc:{case}"
-                    _write_and_wait_for_standby_durability(
+                    acknowledged_lsn, _ = _write_and_wait_for_standby_durability(
                         ha_cluster, table_name, {key: {"title": case}}
                     )
                     written[key] = case
@@ -1846,10 +1850,12 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                             ]
                             == title
                         )
+                    record_property("standby_tls_step", f"{case}:{acknowledged_lsn}")
                     if case == "replacement":
                         # Keep the verified upstream available until the
                         # promotion decision is backed by the durable cut.
                         required_lsn = _primary_lsn(ha_cluster)
+                        assert required_lsn == acknowledged_lsn
                         fence = _promotion_fence_request(ha_cluster, required_lsn)
                         ha_cluster.primary.admin_post("/fence", fence)
                         ha_cluster.standby.admin_post("/fence", fence)
@@ -1861,8 +1867,13 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                         old_primary_write = ha_cluster.primary.batch_write_response(
                             table_name, {"doc:fenced": {"title": "must not commit"}}
                         )
-                        assert old_primary_write.status_code >= 400, (
+                        assert old_primary_write.status_code == 409, (
                             old_primary_write.text
+                        )
+                        assert old_primary_write.text == "fenced primary rejects writes"
+                        record_property("standby_tls_step", "old_primary:fenced")
+                        record_property(
+                            "standby_tls_step", f"promotion:{promoted['switch_lsn']}"
                         )
                         ha_cluster.standby.stop()
                 finally:
@@ -1894,6 +1905,9 @@ def test_standby_requires_hybrid_tls_with_private_ca(
     _wait_for_promoted_primary_missing_lookup(ha_cluster, table_name, "doc:fenced")
     for key, title in written.items():
         assert ha_cluster.standby.lookup_key(table_name, key)["title"] == title
+    record_property(
+        "standby_tls_step", f"reopened:{write_check['decision']['durable_lsn']}"
+    )
 
 
 def _bootstrap_table_standby(
