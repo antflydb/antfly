@@ -5657,10 +5657,36 @@ def test_encryption_contract_matches_current_writers_and_released_backends():
             "plaintext_raft" in node
             for node in local.expected_cases(local.FOCUSED[focus])
         )
-    standby = "test_standby.py::test_released_plaintext_standby_verifier_upgrade"
-    enrolled = local.expected_cases(local.FOCUSED[local.STANDBY_UPGRADE_FOCUS])
-    assert enrolled == {f"{standby}[{mode}]" for mode in ("document", "relational")}
-    assert collected_ids(standby) == sorted(enrolled)
+    # Pin the v0.3.12 fixture dimensions independently of both the runner's
+    # inventory and the pytest decorators. Only Raft has a released indexed drill.
+    modes = ("document", "relational")
+    upgrades = {
+        local.RAFT_UPGRADE_FOCUS: (
+            "test_backup_restore.py::test_released_plaintext_raft_verifier_upgrade",
+            [
+                f"{order}-{mode}"
+                for order in ("metadata-first", "data-first")
+                for mode in modes
+            ],
+        ),
+        local.INDEX_UPGRADE_FOCUS: (
+            "test_backup_restore.py::test_released_plaintext_raft_indexed_recovery",
+            [f"raft-{mode}" for mode in modes],
+        ),
+        local.STANDBY_UPGRADE_FOCUS: (
+            "test_standby.py::test_released_plaintext_standby_verifier_upgrade",
+            modes,
+        ),
+    }
+    expected = set()
+    selectors = []
+    for focus, (selector, variants) in upgrades.items():
+        assert focus in local.RELEASE_VOLUME_FOCUSES
+        declared = local.expected_cases(local.FOCUSED[focus])
+        assert declared == {f"{selector}[{variant}]" for variant in variants}
+        selectors.append(selector)
+        expected.update(declared)
+    assert collected_ids(*selectors) == sorted(expected)
 
 
 @pytest.mark.parametrize("node", sorted(local.migration.NODES))

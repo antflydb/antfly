@@ -40045,6 +40045,7 @@ fn implementationTests() type {
                 .prepare_for_read = tracker.iface(),
             };
             try @import("standby_reader_test.zig").run(&routed);
+            try std.testing.expect(tracker.begins > 0);
             try std.testing.expectEqual(0, tracker.active);
             try std.testing.expectEqual(tracker.begins, tracker.ends);
         }

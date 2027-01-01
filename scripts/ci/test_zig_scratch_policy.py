@@ -6291,13 +6291,17 @@ class HybridProofPolicy(unittest.TestCase):
                 )
 
 
-def function_flow(source, name):
-    """Read a named Zig function through its closing brace, ignoring comments."""
-    start = source.index(f"fn {name}(")
+def declaration_flow(source, signature):
+    """Read one formatted Zig function or test, including nested declarations."""
+    start = source.index(signature)
     # Limit lexing for the large storage and HTTP modules.
     indent = source[source.rfind("\n", 0, start) + 1 : start].removesuffix("pub ")
     end = source.index("\n" + indent + "}", start) + len(indent) + 2
     return "".join(token.value for token in tokens(source[start:end]))
+
+
+def function_flow(source, name):
+    return declaration_flow(source, f"fn {name}(")
 
 
 class EncryptionQualificationPolicy(unittest.TestCase):
@@ -6849,24 +6853,24 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         owner = (src / "storage/kernel_owner_test.zig").read_text()
         standby = (src / "api/standby_reader_test.zig").read_text()
         fixture = (src / "storage/retained_grant_fixture.zig").read_text()
+
         # Process tests can observe rows and policy failures, but only the
         # retained owner can prove the original key generation stayed pinned.
         for backend, heading, helper, prefix in (
             (
                 "raft",
-                "opaque protected Raft snapshot authenticates",
+                "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient",
                 "checkRaftEnrollment",
                 "",
             ),
             (
                 "quepaxa",
-                "opaque protected QuePaxa encrypted readers survive",
+                "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment",
                 "checkQuePaxaEnrollment",
                 "true,",
             ),
         ):
-            body = owner.split(f'test "{heading}', 1)[1].split("\n}", 1)[0]
-            calls = "".join(token.value for token in tokens(body[body.index("{") :]))
+            calls = declaration_flow(owner, f'test "{heading}"')
             for mode in ("document", "relational"):
                 self.assertIn(f"try{helper}({prefix}.{mode});", calls)
             flow = function_flow(owner, helper)
@@ -6888,6 +6892,22 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         self.assertIn("self.provider.readStats()", stats)
         self.assertIn("expectEqual(self.store_id,stats.store_id)", stats)
         self.assertIn("expectEqual(count,stats.retained_snapshots)", stats)
+        calls = declaration_flow(
+            (src / "api/table_reads.zig").read_text(),
+            'test "protected owner-local statement pins across storage.hot_standby replay and promotion"',
+        )
+        setup, run, checks = calls.partition(
+            'try@import("standby_reader_test.zig").run(&routed);'
+        )
+        self.assertIn(".prepare_for_read=tracker.iface()", setup)
+        self.assertTrue(
+            run, "standby reader fixture is disconnected from its release test"
+        )
+        self.assertIn("trystd.testing.expect(tracker.begins>0);", checks)
+        self.assertIn("trystd.testing.expectEqual(0,tracker.active);", checks)
+        self.assertIn(
+            "trystd.testing.expectEqual(tracker.begins,tracker.ends);", checks
+        )
         for mode in ("document", "relational"):
             self.assertIn(f"tryrunMode(route,.{mode});", function_flow(standby, "run"))
         promotion = function_flow(standby, "runMode")
