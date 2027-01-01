@@ -509,6 +509,7 @@ def comparison(probes):
     for item in probes:
         if (
             item["stamp"] != first["stamp"]
+            or item.get("reversed_plan", False) != first.get("reversed_plan", False)
             or item.get("layout_digest") != first.get("layout_digest")
             or any(
                 (p.get("layout") is not None) != bool(item.get("layout_digest"))

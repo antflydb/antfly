@@ -118,6 +118,42 @@ class TestProbe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check(lines)
 
+    def test_handoff_interventions_are_independent(self):
+        for i, arm in enumerate(probe.HANDOFF):
+            settings = probe.handoff_settings(arm, 64)
+            self.assertEqual(settings["ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES"], 64)
+            self.assertEqual(settings["ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM"], i != 0)
+            self.assertEqual(
+                settings["ANTFLY_EXPERIMENT_DRAIN_IDLE_SCRATCH"], i in (2, 4)
+            )
+            self.assertEqual(
+                settings["ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"], i in (3, 4)
+            )
+        with self.assertRaises(ValueError):
+            probe.handoff_settings("trim", 0)
+
+    def test_handoff_validates_activation_and_separates_delayed_release(self):
+        phases = ("caught_up", "before_indexed_search", "indexed", "idle")
+        samples = [
+            dict(phase=p, read_trim_bytes=v, replay_trim_armed=True, cache_soft=2**20)
+            for p, v in zip(phases, (10, 21, 22, 99), strict=True)
+        ]
+        lines = ['memory_handoff {"queries":8,"elapsed_ns":123,"released":11}']
+        result = probe.verify_handoff(lines, samples, "trim", 8, 1)
+        self.assertEqual(result["cold_bytes_before_dense"], 11)
+        self.assertEqual(result["cold_bytes_through_idle"], 89)
+        for arm, count, cache in (
+            ("control", 8, 1),
+            ("replay", 8, 1),
+            ("trim", 7, 1),
+            ("trim", 8, 2),
+        ):
+            with self.assertRaises(ValueError):
+                probe.verify_handoff(lines, samples, arm, count, cache)
+        samples[2]["read_trim_bytes"] = 0
+        with self.assertRaises(ValueError):
+            probe.verify_handoff(lines, samples, "trim", 8, 1)
+
     def test_consistent(self):
         result = self.check(self.records())
         self.assertEqual(len(result["groups"]), 5)

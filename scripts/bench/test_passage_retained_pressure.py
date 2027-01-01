@@ -208,6 +208,43 @@ class RetainedPressureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inconsistent position sampling"):
             comparison([fixture(), partial])
 
+    def test_reverse_keeps_query_checks_in_canonical_order(self):
+        digests = [hashlib.sha256(bytes([i])).digest() for i in range(23)]
+        expected = hashlib.sha256(b"".join(digests)).hexdigest()
+        self.assertEqual(pressure.ordered_digest(digests, False), expected)
+        self.assertEqual(pressure.ordered_digest(digests[::-1], True), expected)
+        self.assertNotEqual(pressure.ordered_digest(digests, True), expected)
+        with tempfile.TemporaryDirectory() as root:
+            plan = pathlib.Path(root) / "plan"
+            layout = pathlib.Path(root) / "layout"
+            source = list(range(47))
+            plan.write_text(json.dumps(source))
+            layout.write_text(
+                json.dumps(
+                    {
+                        "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+                        "copies": [2, 2, 3, 3] * 11 + [2, 2, 3],
+                    }
+                )
+            )
+            args = mock.Mock(plan=plan, layout=layout, reverse=True, queries=23)
+
+            def check(_, path, copies):
+                self.assertEqual(json.loads(path.read_text()), source[44::-2])
+                self.assertEqual(copies, ([2, 3] * 11 + [2])[::-1])
+                return path
+
+            with mock.patch.dict(
+                pressure.os.environ, ANTFLY_BENCH_RETAINED_STAGE_IO="1"
+            ):
+                with mock.patch.object(pressure, "run_probe", side_effect=check):
+                    transient = pressure.measure(args)
+                self.assertFalse(transient.exists())
+                self.assertEqual(json.loads(plan.read_text()), source)
+                args.layout = None
+                with self.assertRaises(ValueError):
+                    pressure.measure(args)
+
     def test_layout_bound_to_the_actual_subsample(self):
         with tempfile.TemporaryDirectory() as root:
             plan = pathlib.Path(root) / "plan"

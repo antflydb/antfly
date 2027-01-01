@@ -574,6 +574,9 @@ const Sample = struct {
     text_mapped: u64 = 0,
     text_segments: u64 = 0,
     reclaimed: u64 = 0,
+    read_trim_bytes: u64 = 0,
+    replay_trim_armed: bool = false,
+    cache_soft: u64 = 0,
     smaller_windows: u64 = 0,
     transient_scan: u64 = 0,
     transient_first: u64 = 0,
@@ -902,6 +905,9 @@ const Fixture = struct {
             .text_mapped = text_stats.text_mmap_segment_bytes,
             .text_segments = text_stats.text_segments,
             .reclaimed = stats.reclaimed_bytes,
+            .read_trim_bytes = stats.read_trim_bytes,
+            .replay_trim_armed = self.manager.replay_trim_epoch.load(.acquire) != 0,
+            .cache_soft = self.manager.sliceStats(.lsm_block_table_cache).soft_limit_bytes,
             .smaller_windows = stats.lifetime.events[@backingInt(Event.smaller_window)],
             .transient_scan = stats.lifetime.events[@backingInt(Event.transient_scan)],
             .transient_first = stats.lifetime.events[@backingInt(Event.transient_first)],
@@ -1366,8 +1372,18 @@ fn finishCollection(db: anytype, rows: usize, cycle: usize) !void {
 
 // Both opens use the same treatment. Recreate the counters and cache
 // on reopen, keeping the fixture overrides independent of server defaults.
-fn initCycleManager(observer: Allocator) Manager {
-    var manager = Manager.init(.{});
+fn initCycleManager(observer: Allocator, handoff_budget: ?usize) Manager {
+    const resources = @import("../resource_manager.zig");
+    var options: resources.Options = .{};
+    // The standalone cache may be far smaller than the ordinary manager
+    // budget. Use the actual capacity for the handoff experiment in every
+    // arm, including the control and reopen.
+    if (handoff_budget) |bytes| {
+        const budget = &options.budgets[@backingInt(resources.Slice.lsm_block_table_cache)];
+        budget.soft_limit_bytes = bytes;
+        budget.hard_limit_bytes = @max(bytes, budget.hard_limit_bytes);
+    }
+    var manager = Manager.init(options);
     if (builtin.is_test) manager.lifetimes.test_merge_parent = observer;
     if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PRESSURED")) {
         manager.lifetimes.limit = 8 * 1024 * 1024;
@@ -1488,6 +1504,9 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     const truth = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH");
     const effort_queries = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_EFFORT_QUERIES") orelse 0;
     const transition_count = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_TRANSITION_QUERIES") orelse 0;
+    const lexical_count = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES") orelse 0;
+    if (lexical_count > 512 or (lexical_count != 0 and transition_count == 0)) return error.InvalidFixture;
+    const handoff_budget: ?usize = if (lexical_count == 0) null else cache_mib * 1024 * 1024;
     const sweep = transition_count != 0 or effort_queries != 0;
     if ((sweep or paired) and (!dense or !text or !filtered)) return error.InvalidFixture;
     if (transition_count > 512 or effort_queries > 512) return error.InvalidFixture;
@@ -1521,7 +1540,7 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     var initial: Sample = .{ .phase = "baseline", .cycle = 0 };
     try initial.emit(&counter);
     {
-        var manager = initCycleManager(a);
+        var manager = initCycleManager(a, handoff_budget);
         defer manager.deinit(a);
         if (mapping_slots != 0) {
             const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
@@ -1587,7 +1606,28 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
                 .ack_us = (acknowledged -| started) / std.time.ns_per_us,
                 .searchable_us = (searchable -| started) / std.time.ns_per_us,
             }, .{})});
-            if (owners) try f.sample(&db, cycle, "before_indexed_search", null);
+            // Keep the first dense pass in the ingesting process. Match
+            // lexical-before-dense traffic without prewarming vector data
+            // or inventing a replay fence. Include maintenance in wall time.
+            if (lexical_count != 0) {
+                try f.sample(&db, cycle, "caught_up", null);
+                const begin = platform.time.monotonicNs();
+                const scratch = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_LEXICAL_ARENA");
+                var reference: [10]?usize = undefined;
+                var released: u64 = 0;
+                for (0..lexical_count) |i| {
+                    const result = try f.lexical(&db, scratch);
+                    if (i == 0) reference = result else try std.testing.expectEqualDeep(reference, result);
+                    released +|= manager.trimDuringQueries();
+                    released +|= manager.trimAfterIngest();
+                }
+                std.debug.print("memory_handoff {f}\n", .{std.json.fmt(.{
+                    .queries = lexical_count,
+                    .elapsed_ns = platform.time.monotonicNs() -| begin,
+                    .released = released,
+                }, .{})});
+            }
+            if (owners or lexical_count != 0) try f.sample(&db, cycle, "before_indexed_search", null);
             try transition.pass(f, &db, cycle, .indexed);
             if (replay) try f.checkCoverage(&db, "recovered", rows);
             try f.sample(&db, cycle, "indexed", try f.verify(&db, cycle));
@@ -1677,7 +1717,7 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     for (0..opens) |arm| {
         // Drop every DB handle and the cache and manager, preserving the
         // process allocator and kernel cache. This is an embedded reopen.
-        var manager = initCycleManager(a);
+        var manager = initCycleManager(a, handoff_budget);
         defer manager.deinit(a);
         // ABBA on the same database. Both policies see each order once.
         if (layout != .original and (arm == 1 or arm == 2))
