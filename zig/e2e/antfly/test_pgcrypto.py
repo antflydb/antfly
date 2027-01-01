@@ -846,8 +846,9 @@ def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
     for name, prefix, width in (("sha256crypt", "$5$", 43), ("SHA512CRYPT", "$6$", 86)):
         for producer, consumer in ((antfly, reference), (reference, antfly)):
             salts = producer.execute(
-                "SELECT gen_salt(%s), gen_salt(%s,0), gen_salt(%s,1000)",
-                (name, name, name),
+                "SELECT gen_salt(%s), gen_salt(%s,0), gen_salt(%s,1000), "
+                "gen_salt(%s,1000000)",
+                (name, name, name, name),
                 prepare=True,
             ).fetchone()
             assert salts[0] != salts[1]
@@ -855,6 +856,9 @@ def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
                 len(s) == 31 and s.startswith(prefix + "rounds=5000$")
                 for s in salts[:2]
             )
+            # Exercise the highest accepted setting without hashing at that cost.
+            upper = prefix + "rounds=1000000$"
+            assert salts[3].startswith(upper) and len(salts[3]) == len(upper) + 16
             salt = salts[2]
             assert len(salt) == 31 and salt.startswith(prefix + "rounds=1000$")
             for sample in ("", "é-雪", password, "p" * 128, "p" * 129):
@@ -1202,7 +1206,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch, pgcrypto_workspac
                         "SELECT pgp_sym_encrypt(%s, %s, %s)", (text, password, weaker)
                     )
                 assert rejected.value.sqlstate == "39000"
-            for data in (text, "", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
+            for data in (text, "", b"", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
                 is_text = isinstance(data, str)
                 suffix = "" if is_text else "_bytea"
                 kind = "text" if is_text else "bytea"
@@ -1284,11 +1288,12 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch, pgcrypto_workspac
                     assert dst.execute(
                         decrypt, (msg, password, diagnostics), prepare=True
                     ).fetchone() == (data,)
-                    cipher_ids = {"aes128": 7, "aes192": 8, "aes256": 9}
+                    cipher_ids = {"aes": 7, "aes128": 7, "aes192": 8, "aes256": 9}
                     for payload_cipher, wrapping_cipher, packet_size, digest in (
                         ("aes128", "aes256", 30, "sha1"),
                         ("aes192", "aes256", 38, "sha1"),
                         ("aes128", "aes192", 30, "sha1"),
+                        ("aes256", "aes", 46, "sha1"),
                         ("aes256", "aes128", 46, "sha1"),
                         ("aes256", "aes128", 46, "sha512"),
                     ):
