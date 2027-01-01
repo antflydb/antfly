@@ -1961,7 +1961,7 @@ pub const Status = struct {
     planner_last_decision: ?[]const u8 = null,
     planner_last_fallback_reason: ?[]const u8 = null,
     planner_last_estimated_scan_rows: ?usize = null,
-    planner_last_estimated_result_buckets: ?usize = null,
+    planner_last_estimated_result_buckets: ?u64 = null,
     planner_lifecycle_ready: bool = true,
     planner_lifecycle_blocking_reason: ?[]const u8 = null,
     observed_query_shape_count: u64 = 0,
@@ -2921,7 +2921,7 @@ pub const Index = struct {
     query_status_mutex: std.atomic.Mutex = .unlocked,
     planner_last_fallback_reason: ?[]u8 = null,
     planner_last_estimated_scan_rows: ?usize = null,
-    planner_last_estimated_result_buckets: ?usize = null,
+    planner_last_estimated_result_buckets: ?u64 = null,
     observed_query_shapes: std.StringHashMapUnmanaged(QueryShapeStat) = .empty,
     observed_query_shape_count: u64 = 0,
     recommendation_count: u64 = 0,
@@ -13351,7 +13351,7 @@ pub const Index = struct {
         };
     }
 
-    pub fn recordPlannerSelected(self: *Index, estimated_scan_rows: ?usize, estimated_result_buckets: ?usize) void {
+    pub fn recordPlannerSelected(self: *Index, estimated_scan_rows: ?usize, estimated_result_buckets: ?u64) void {
         if (!self.query_status_mutex.tryLock()) return;
         defer self.query_status_mutex.unlock();
         self.planner_algebraic_selected += 1;
@@ -13360,7 +13360,7 @@ pub const Index = struct {
         self.planner_last_estimated_result_buckets = estimated_result_buckets;
     }
 
-    pub fn recordPlannerFallback(self: *Index, reason: []const u8, estimated_scan_rows: ?usize, estimated_result_buckets: ?usize) void {
+    pub fn recordPlannerFallback(self: *Index, reason: []const u8, estimated_scan_rows: ?usize, estimated_result_buckets: ?u64) void {
         if (!self.query_status_mutex.tryLock()) return;
         defer self.query_status_mutex.unlock();
         self.planner_fallback_count += 1;
@@ -22935,6 +22935,18 @@ test "derived join fanout pre-gate fails soft on a guaranteed blowup" {
         error.AlgebraicJoinFanoutExceeded,
         idx.scanDerivedJoinFoldEntriesAtGeneration(&store, request, null),
     );
+}
+
+test "algebraic planner status keeps cardinality estimates wider than a wasm32 address" {
+    var index = try Index.open(std.testing.allocator, "alg",
+        \\{"version":1,"table":"orders","group_fields":[{"name":"customer","path":"customer","type":"string"}]}
+    );
+    defer index.close();
+    const estimate: u64 = 1 + @as(u64, std.math.maxInt(u32));
+    index.recordPlannerSelected(null, estimate);
+    try std.testing.expectEqual(estimate, index.status().planner_last_estimated_result_buckets.?);
+    index.recordPlannerFallback("limit", null, estimate + 1);
+    try std.testing.expectEqual(estimate + 1, index.status().planner_last_estimated_result_buckets.?);
 }
 
 test "adaptive HLL observations honor policy and remain bounded" {
