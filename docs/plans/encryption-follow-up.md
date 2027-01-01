@@ -433,6 +433,52 @@ release and index probe suites passed 3,097 tests (log `c6fb1cfdfa36`).
 The second host checked the 660 fixture inputs and eight v0.3.12 files
 in bundle `ab4a8eda90c5`. Discovery matched 349 of 349 selected cases.
 
+On the same package, [verifier archive and enrollment checks](../../zig/e2e/antfly/test_checkpoint_verifier_archive.py)
+passed 19 cases (report `435fe8bf86ac`). Both ranked revocation cases
+passed on local storage and Lite. The report matched the local Go
+binary `b483ccca42c5` (report `194eb633504d`). The [QuePaxa restore
+tests](../../zig/e2e/antfly/test_backup_restore.py) passed four cases
+(report `3e92014ae4fb`). They reopened all five voters, checked each
+shard roster, rejected a superseded worker and resumed after quorum loss.
+
+The component run at `70c5608a04` stopped after 10,167 passes, 12 skips
+and one failed assertion across 158 test executions (log `c58c47a79475`).
+The release verifier rejected the log. [Implicit source retention](https://github.com/antflydb/antfly/commit/82f5801200)
+blocked removal before a simulated writer failure. The
+[revised test](https://github.com/antflydb/antfly/commit/aa4bb17e47)
+checks refusal while the default text consumer exists, rollback after
+removing that consumer, then routing after a successful catalog change.
+The [release contract](https://github.com/antflydb/antfly/commit/504894a079)
+requires 339 named results. All 2,951 release, transport and storage
+policy checks passed (log `2ce20c705e19`).
+
+The [QuePaxa wait diagnostic](https://github.com/antflydb/antfly/commit/86a30031b8)
+identifies scheduled closes separately from foreground submissions
+and reports the peer error and time to join after cancellation. These
+observations cannot authorize a retry.
+
+Both catalog quorum checks at retirement passed (`dc490be36cb4`).
+In the data-voter rotation run, the local kernel could not assign a
+source address for a QuePaxa account read (log `96226e4a4f3c`).
+The [account check](https://github.com/antflydb/antfly/commit/9fdd50a2bb)
+retries only that local bind error with the same voter and credentials
+inside the first read deadline. All 461 isolated fixture tests passed
+(log `1e2814ee7599`). Both rotations passed on encrypted APFS with
+two verified remounts (`fe3581201d43`).
+
+[Portable backup rotation and rewrap](https://github.com/antflydb/antfly/commit/80489787fb)
+reacquire the output directory and recheck its exact inventory after
+syncing each receipt. A retained writer, a changed input or a new private
+copy blocks completion. The controller leaves the original archive
+and key-retirement decision with the operator.
+[Comparison runners](https://github.com/antflydb/antfly/commit/0b74709c7d)
+pin their binaries and reject changed file generations across trials.
+The controller, benchmark and CI scope run passed 885 tests
+(log `e1548d464b5a`).
+The packaged fixture bundle `5f30a741a72b` matched all 660 source pins
+and eight release inputs on the second Mac. Discovery collected all 349
+selected cases without extras.
+
 ### Component checks for CLI `39347131ab42`
 
 The stripped Debug [build](https://github.com/antflydb/antfly/commit/ed50866479)
