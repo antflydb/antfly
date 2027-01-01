@@ -1301,8 +1301,8 @@ names the shortfall. The load plan, the loader and each request resolve
 the envelope separately, which is why the answer is kept rather than
 sampled again. A request that asks for resident placement or a budget is
 not a default and is still refused when it does not fit; the reserve is
-unchanged. `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident
-default whatever the host reports.
+unchanged. There is no override (the former
+`ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK` is deleted).
 The model's own runtime is marked as having its routed experts resident when
 its provider is created (`antfly_metal_decode_runtime_set_resident_experts`,
 `gpt.Config.resident_experts`), and the kernel properties that pay only with
@@ -4181,14 +4181,12 @@ unquantized activations, so they add a rounding error of llama.cpp's
 size that is not correlated with llama.cpp's: the logit error against
 it does not fall, and near-tied tokens move in both directions.
 
-A4B below 128 rows is where the count could be kept at a price inside
-the bar, so it is: with the tiles everywhere the short set fell from 10
-(13) to 6 (9), with a smaller logit error (0.223 against 0.301). A4B
-packets under 128 rows keep the Q4_0 tensor-core kernel and its pack
-(787 MiB; 83 to 85 against 75 ms at 35 tokens, both ahead of
-llama.cpp's 95).
-`ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS=2` takes the tiles
-and drops the pack.
+A4B below 128 rows first kept the Q4_0 tensor-core kernel and its 787
+MiB pack, because exact matches with llama.cpp on the short set fell
+from 10 (13) to 6 (9) with the tiles. Measured against the BF16 oracle
+instead of llama.cpp, the two are equally close, and the tiles are now
+the only multi-row route (see "Gemma 4 on CUDA against the BF16 oracle,
+2027-01-01").
 
 Greedy ids of the four baseline prompts against the previous build
 (`greedy_ids.sh`): E2B all four unchanged; E4B unchanged at 24, 793 and
@@ -26179,3 +26177,140 @@ encoder it is 201.3.
   `ANTFLY_BENCH_CONCURRENT=1` on the fence build. The head's default run
   (resident-experts mark, grid included) against base and llama.cpp
   follows below if measured.
+
+## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
+
+Branch `plan-2106-a4bcuda-r8` (hand-back head `a4bcuda-r8-head`), on
+plan-2106 `d9d118e27f`. GB10, CUDA, ReleaseFast. Every token path below
+is the planned prefill (the tiles are a `ComputeBackend` projection the
+plan reaches); decode is unchanged.
+
+**The oracle.** Exact-match counts against llama.cpp could not decide
+whether the int8 activation tiles lose accuracy, because llama.cpp
+rounds as much as we do. The reference is now the unquantized checkpoint
+the QAT Q4_0 GGUFs come from (`google/gemma-4-{26B-A4B,E2B,E4B}-it-qat-q4_0-unquantized`),
+run in BF16 with transformers 5.25.1. For each prompt the oracle
+greedy-decodes 16 tokens. Every arm is then teacher-forced on those
+tokens: position k is the next-token distribution after the prompt and
+the oracle's first k tokens, so every arm sees identical input ids. Ours
+comes from `gpt generate --raw-prompt --prefill-logits-f32le` (a prefill
+of the whole prefix each position). llama.cpp's comes from llama-server's
+`n_probs` over the whole vocabulary. Metrics are over the full
+vocabulary: total variation distance (TVD) to the oracle, KL
+divergence oracle||arm, and top-1 agreement. A paired bootstrap over
+prompts gives the 95% interval of a difference. Script:
+`scripts/gemma4/cuda_reference/oracle_tvd.py`.
+
+### A4B below 128 rows: the tiles are the only route
+
+16 short prompts (the PROMPTSET=short set, 24 to 101 prompt tokens), 256
+positions:
+
+| A4B arm | mean TVD | median TVD | KL | top-1 |
+|---|---|---|---|---|
+| tensor-core kernel below 128 rows (before) | 0.04483 | 0.00119 | 0.0353 | 244/256 |
+| int8 tiles everywhere (now) | 0.04518 | 0.00103 | 0.0370 | 242/256 |
+| llama.cpp | 0.04455 | 0.00089 | 0.0349 | 243/256 |
+
+| Paired difference | TVD, 95% interval | KL, 95% interval | prompts worse |
+|---|---|---|---|
+| tiles − tensor core | +0.00035 [−0.00110, +0.00211] | +0.0017 [−0.0014, +0.0057] | 8/16 (TVD) |
+| tiles − llama.cpp | +0.00063 [−0.00156, +0.00290] | +0.0021 [−0.0008, +0.0056] | 8/16 |
+| tensor core − llama.cpp | +0.00027 [−0.00100, +0.00156] | +0.0003 [−0.0017, +0.0027] | 9/16 |
+
+Every difference is inside its interval: all three are as far from the
+oracle as each other. So A4B packets of two or more rows take the tiles.
+The tensor-core route, its 787 MiB pack and
+`ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS` are gone. The generic
+Q4_0 tensor-core kernel stays for Q4_0 models outside the tiles' contract
+and behind `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`. The new head's logits
+equal the former `MIN_ROWS=2` arm's bit for bit at all 256 positions.
+
+Served, warm, interleaved with the base build (plan-2106 as of
+`5095831f24`) and llama.cpp, exclusive GPU, no gate running. Medians in
+ms; 10 repetitions at each length, 3 passes over the 16 short prompts:
+
+| A4B | base | now | llama.cpp |
+|---|---|---|---|
+| 35 tokens, first token | 88.4 | 77.5 | 95.3 |
+| 202 tokens, first token | 116.4 | 118.1 | 161.9 |
+| short set, first token (n=48) | 87.4 | 77.0 | 117.3 |
+| device peak, MiB | 15,099 | 14,289 | 14,667 |
+
+The 202-token row is the same route in both builds (the tiles already
+served 128 rows and more); its 1.7 ms is run-to-run spread. Device
+memory is now 2.6% under llama.cpp.
+
+E2B and E4B don't take the A4B switch (`q4_0I8TilesMinRows` was 2 for
+them already); their bit-for-bit comparison with the previous build is
+still running (below).
+
+### A4B images: sliding-layer image attention is settled
+
+Three 1440 x 432 images (an invoice, a receipt, a photograph; 292 prompt
+tokens each, the same count in transformers, llama.cpp and ours), the
+question "Describe this image in one paragraph.", 16 positions each:
+
+| A4B image arm | mean TVD | KL | top-1 |
+|---|---|---|---|
+| ours: image soft tokens see each other on sliding layers | 0.0667 | 0.0295 | 43/48 |
+| ours: causal everywhere | 0.1005 | 0.0820 | 41/48 |
+| ours: F32 vision tower (compact BF16 weights off) | 0.0688 | 0.0370 | 44/48 |
+| llama.cpp (non-causal on sliding layers) | 0.0652 | 0.0312 | 44/48 |
+
+- Ours − llama.cpp: TVD +0.0015 [−0.0016, +0.0054], KL −0.0017
+  [−0.0082, +0.0018]. As close to the oracle as llama.cpp.
+- Causal − ours: TVD +0.034 [+0.025, +0.048]. The interval excludes 0,
+  so causal image attention is wrong, as the reference's
+  `use_bidirectional_attention: "vision"` says.
+- Compact − F32 tower: TVD −0.0021 [−0.0114, +0.0047]. The compact BF16
+  tower weights lose nothing against the oracle.
+
+So our greedy tokens differing from `main` and llama.cpp on a near-tie
+image prompt are accepted. The image spans now apply on every backend: a
+backend without span support gets them as a sliding-layer mask from the
+prefill runtime (`spansVisibilityMask`), which only the pipeline had
+kept to Metal and CUDA. E2B and E4B are untouched by construction
+(`imageVisibilityOnSlidingLayers` is false for checkpoints with
+per-layer embeddings).
+
+**Video through the compact tower.** transformers could not decode video
+on the host (torchcodec does not load, torchvision's reader was removed),
+so there is no video oracle. The compact and the F32 tower were compared
+with each other at the first answer position instead: TVD 0.0048 (`clip.mp4`)
+and 0.0082 (`count16.mp4`), both well below the image arms' distance to
+the oracle, and the same top token. 16 greedy tokens are identical on
+clip.mp4; count16.mp4 parts at token 9. With the image result above, the
+compact weights stay and there is one weight copy.
+
+### A4B image time to first token
+
+Warm server, exclusive GPU, invoice 1440 x 432, one pixel changed per
+request so nothing can be cached, 3 warm-ups then 10 requests. Base build
+(`5095831f24`): ours 263.9 ms median (251 to 266), llama.cpp 378.9 (375
+to 380). The earlier 1,367 ms came from an older build. The request runs
+the planned media prefill (`prepared media prefill planned rows=292
+spans=1`) after the vision tower, with `multimodal_prepare` at 8 ms.
+Nothing to close.
+
+### E2B and E4B: the tiles against the oracle
+
+The same 16 short prompts, 256 positions:
+
+| Model | arm | mean TVD | KL | top-1 |
+|---|---|---|---|---|
+| E2B | int8 tiles (default) | 0.04459 | 0.0190 | 245/256 |
+| E2B | llama.cpp | 0.04368 | 0.0185 | 245/256 |
+
+E2B's tiles are as close to the oracle as llama.cpp, with the same top-1
+count. Still running: E4B, the vendor-GEMM arm
+(`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) for both, and the previous
+build's tiles arm for the bit-for-bit check.
+
+### Not done
+
+- A video oracle, which needs a working video decoder for transformers
+  on the host.
+- The A4B Metal lane work (streamed against resident arithmetic, the
+  streamed server's 5 GB peak) continues on its own branch.
+

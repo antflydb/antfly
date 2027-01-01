@@ -9914,10 +9914,12 @@ pub const NativeGenerationPipeline = struct {
             }
         };
         // An image's soft tokens see each other on the sliding layers of the
-        // checkpoints whose reference does so. Metal and CUDA apply the runs
-        // in their prefill attention; other backends keep the causal mask
-        // until they are qualified with it.
-        if (image_rows != null and prepared.attn_or_mask == null and (self.cb.kind() == .metal or self.cb.kind() == .cuda) and
+        // checkpoints whose reference does so, on every backend: Metal and
+        // CUDA apply the runs in their prefill attention, and the prefill
+        // runtime turns them into a sliding-layer mask for a backend that
+        // takes no spans (`spansVisibilityMask`). Against the BF16 oracle the
+        // causal mask is 1.5 times as far off (image TVD 0.100 against 0.067).
+        if (image_rows != null and prepared.attn_or_mask == null and
             gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config))
         {
             const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
