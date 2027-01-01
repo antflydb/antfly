@@ -36085,6 +36085,25 @@ pub const DataServer = struct {
             deadline: u64,
             expired: ?*const @import("kernel_owner_abi").StatementParticipantResult = null,
         },
+
+        fn directRows(self: MountedAdmission, rows: antfly.db.types.BatchRequest, delivered_projection: bool) bool {
+            return self == .ordinary and !delivered_projection and
+                @import("quepaxa_table.zig").TableHost.directStatementRows(rows);
+        }
+
+        fn visibilityAttempt(
+            self: MountedAdmission,
+            rows: antfly.db.types.BatchRequest,
+            key: ?@import("quepaxa_table.zig").RequestKey,
+            delivered_projection: bool,
+        ) ?@import("quepaxa_table.zig").TableHost.RowAttempt {
+            switch (rows.sync_level) {
+                .write, .propose => return null,
+                .full_text, .enrichments, .full_index => {},
+            }
+            if (key != null or !self.directRows(rows, delivered_projection)) return null;
+            return .{ .shared_effects = null };
+        }
     };
 
     fn submitMountedStatementBatch(
@@ -36127,7 +36146,13 @@ pub const DataServer = struct {
             };
             return mounted.queueStatementRows(alloc, table, rows, admitted_fence, clock, cancellation, Runner{ .server = self, .host = mounted }, Runner.submit);
         }
-        return self.submitMountedStatementOnce(mounted, alloc, admitted_fence, table, rows, cancellation, key, authority, null);
+        // A visibility barrier belongs to one write and must never join the
+        // coalescing queue. Retain the same dispatch evidence across prefix
+        // refresh, choice, apply and the final visibility wait.
+        var solo = authority.visibilityAttempt(rows, key, admitted_fence.admission_delivered_projection);
+        const visibility_attempt = if (solo) |*one| one else null;
+        self.submitMountedStatementOnce(mounted, alloc, admitted_fence, table, rows, cancellation, key, authority, visibility_attempt) catch |err|
+            return if (visibility_attempt) |one| one.failure(err) else err;
     }
 
     fn submitMountedStatementOnce(
@@ -36226,8 +36251,7 @@ pub const DataServer = struct {
             }
             // No planning can intervene for ordinary rows. Observe the quorum
             // once inside the pinned submission, as for a scheduled close.
-            const direct = authority == .ordinary and !delivered_projection and
-                @import("quepaxa_table.zig").TableHost.directStatementRows(req);
+            const direct = authority.directRows(req, delivered_projection);
             const admission: ?StatementAdmission = if (direct) null else self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
                 .discovery = .catalog,
                 .decision_receipt = decision_receipt,
@@ -72762,6 +72786,37 @@ fn consumerTests() type {
                 null,
             );
             refresh.deinit();
+        }
+
+        test "data server tracks fresh QuePaxa visibility writes until submission and apply" {
+            const ordinary: DataServer.MountedAdmission = .ordinary;
+            const forwarded: DataServer.MountedAdmission = .forwarded_catalog;
+            const key: @import("quepaxa_table.zig").RequestKey = .{ .windowed = .{
+                .group = 7,
+                .incarnation = @splat(1),
+                .request = 1,
+            } };
+            var rows: antfly.db.types.BatchRequest = .{ .deletes = &.{"row"} };
+            for ([_]antfly.db.types.SyncLevel{ .write, .propose }) |level| {
+                rows.sync_level = level;
+                try std.testing.expect(ordinary.visibilityAttempt(rows, null, false) == null);
+            }
+            for ([_]antfly.db.types.SyncLevel{ .full_text, .enrichments, .full_index }) |level| {
+                rows.sync_level = level;
+                var attempt = ordinary.visibilityAttempt(rows, null, false).?;
+                try std.testing.expect(attempt.shared_effects == null);
+                try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, attempt.failure(error.StorageReadTemporarilyUnavailable));
+                try std.testing.expectEqual(error.Canceled, attempt.failure(error.Canceled));
+                attempt.dispatch = .submitted;
+                try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, attempt.failure(error.StorageReadTemporarilyUnavailable));
+                try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, attempt.failure(error.Canceled));
+                try std.testing.expectEqual(error.EnrichmentRetryInProgress, attempt.failure(error.EnrichmentRetryInProgress));
+                try std.testing.expect(ordinary.visibilityAttempt(rows, key, false) == null);
+                try std.testing.expect(ordinary.visibilityAttempt(rows, null, true) == null);
+                try std.testing.expect(forwarded.visibilityAttempt(rows, null, false) == null);
+            }
+            rows.activate_range_tracking = true;
+            try std.testing.expect(ordinary.visibilityAttempt(rows, null, false) == null);
         }
 
         test "data server keeps upstream replication availability failures nonfatal" {

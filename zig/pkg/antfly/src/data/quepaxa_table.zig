@@ -546,8 +546,8 @@ pub const TableHost = struct {
         drained: std.Io.Condition = .init,
     };
     const WorkMode = enum { current, recover, context, artifact_control };
-    /// Only fresh anonymous document rows pass through this queue. Receipt
-    /// lookups and worker mutations may already have an earlier decision.
+    /// Tracks fresh anonymous document rows, queued or submitted directly.
+    /// Receipt lookups and worker mutations may have an earlier decision.
     pub const RowAttempt = struct {
         shared_effects: ?*bool,
         dispatch: @import("../replication/write_outcome.zig").RowDispatch = .preparing,
