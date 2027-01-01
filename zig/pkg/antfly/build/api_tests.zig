@@ -1632,6 +1632,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned consistency read reroutes after topology changes before admission",
             "route-pinned catalog prevents a stale admin namespace from replacing routing identity",
             "routing session validates a pinned selection against current topology",
+            "route projection preserves order and remains bounded after capture",
             "routing topology epoch fences identity-only changes",
             "authoritative write routing pins keys and identity in one compact snapshot",
             "catalog route fence dispatch is strict and fail closed",

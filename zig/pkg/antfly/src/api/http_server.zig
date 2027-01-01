@@ -26182,8 +26182,12 @@ pub const ApiHttpServer = struct {
         }
         // Borrow immutable journal IDs and catalog-arena targets until
         // createClusterManifestWithExtensions makes its owned copy.
-        const entries = op_alloc.alloc(backups_api.ClusterTableBackupEntry, table_names.len) catch |err| return trace.internal(err);
-        defer op_alloc.free(entries);
+        var single_entry: [1]backups_api.ClusterTableBackupEntry = undefined;
+        const entries = if (table_names.len == 1)
+            single_entry[0..]
+        else
+            op_alloc.alloc(backups_api.ClusterTableBackupEntry, table_names.len) catch |err| return trace.internal(err);
+        defer if (table_names.len != 1) op_alloc.free(entries);
         trace.enter(.attempt_prepare);
         const attempt_id = self.backupGenerationIdAlloc() catch |err| return trace.internal(err);
         defer op_alloc.free(attempt_id);

@@ -1280,16 +1280,19 @@ pub const RoutingSession = struct {
         for (snapshot.value.tables, 0..) |table, index| {
             try budget.checkpointIndex(index);
             try table.storage.requireServerPrimaryAvailable();
-            if (self.table_indexes.contains(table.name)) return error.InvalidCatalogProjection;
-            if (self.table_id_indexes.contains(table.table_id)) return error.InvalidCatalogProjection;
-            self.table_indexes.putAssumeCapacity(table.name, index);
-            self.table_id_indexes.putAssumeCapacity(table.table_id, index);
+            const named = self.table_indexes.getOrPutAssumeCapacity(table.name);
+            if (named.found_existing) return error.InvalidCatalogProjection;
+            named.value_ptr.* = index;
+            const numbered = self.table_id_indexes.getOrPutAssumeCapacity(table.table_id);
+            if (numbered.found_existing) return error.InvalidCatalogProjection;
+            numbered.value_ptr.* = index;
         }
         for (snapshot.value.ranges, 0..) |range, index| {
             try budget.checkpointIndex(index);
             if (!self.table_id_indexes.contains(range.table_id)) return error.InvalidCatalogProjection;
-            if (self.group_indexes.contains(range.group_id)) return error.InvalidCatalogProjection;
-            self.group_indexes.putAssumeCapacity(range.group_id, index);
+            const group = self.group_indexes.getOrPutAssumeCapacity(range.group_id);
+            if (group.found_existing) return error.InvalidCatalogProjection;
+            group.value_ptr.* = index;
         }
         // Build every table epoch in O(R log R + T). Scanning and sorting the
         // complete range set once avoids O(T*R) request setup on large
@@ -4256,22 +4259,16 @@ pub const RoutedSpanSnapshot = struct {
         };
     }
 
-    fn fromPlanUntil(
+    /// The plan owns the routes until the final budget check passes.
+    /// Transfer the slice once and leave the plan safe to deinitialize.
+    fn takePlanUntil(
         alloc: std.mem.Allocator,
-        plan: CatalogRoutePlan,
+        plan: *CatalogRoutePlan,
         budget: RoutingBudget,
     ) !RoutedSpanSnapshot {
-        try budget.checkpoint();
-        const routes = try alloc.alloc(CatalogGroupRoute, plan.groups.len);
-        errdefer alloc.free(routes);
-        const group_ids = try alloc.alloc(u64, plan.groups.len);
-        errdefer alloc.free(group_ids);
-        for (plan.groups, routes, group_ids, 0..) |route, *owned_route, *group_id, index| {
-            try budget.checkpointIndex(index);
-            owned_route.* = route;
-            group_id.* = route.group_id;
-        }
-        try budget.checkpoint();
+        const group_ids = try plan.groupIdsAllocUntil(alloc, budget);
+        const routes = plan.groups;
+        plan.groups = &.{};
         return .{
             .routes = routes,
             .group_ids = group_ids,
@@ -4450,7 +4447,7 @@ pub fn routedSpanSnapshotUntil(
     } }, budget);
     defer result.deinit(alloc);
     return switch (result) {
-        .found => |plan| try RoutedSpanSnapshot.fromPlanUntil(alloc, plan, budget),
+        .found => |*plan| try RoutedSpanSnapshot.takePlanUntil(alloc, plan, budget),
         .not_found => blk: {
             try budget.checkpoint();
             const routes = try alloc.alloc(CatalogGroupRoute, 0);
@@ -5432,10 +5429,22 @@ fn consumerTests() type {
                 error.CatalogRoutingSnapshotTimeout,
                 plan.groupIdsAllocUntil(std.testing.allocator, RoutingBudget.init(1)),
             );
+            var owned = plan;
+            owned.groups = try std.testing.allocator.dupe(CatalogGroupRoute, plan.groups);
+            defer owned.deinit(std.testing.allocator);
+            const original = owned.groups.ptr;
             try std.testing.expectError(
                 error.CatalogRoutingSnapshotTimeout,
-                RoutedSpanSnapshot.fromPlanUntil(std.testing.allocator, plan, RoutingBudget.init(1)),
+                RoutedSpanSnapshot.takePlanUntil(std.testing.allocator, &owned, RoutingBudget.init(1)),
             );
+            try std.testing.expectEqual(groups.len, owned.groups.len);
+            try std.testing.expectError(error.OutOfMemory, RoutedSpanSnapshot.takePlanUntil(std.testing.failing_allocator, &owned, .{}));
+            try std.testing.expectEqual(groups.len, owned.groups.len);
+            var span = try RoutedSpanSnapshot.takePlanUntil(std.testing.allocator, &owned, .{});
+            defer span.deinit(std.testing.allocator);
+            try std.testing.expectEqual(0, owned.groups.len);
+            try std.testing.expectEqual(original, span.routes.ptr);
+            for (groups, span.group_ids) |group, id| try std.testing.expectEqual(group.group_id, id);
         }
 
         test "pinned fanout rejects mismatched fence identity" {
