@@ -33,7 +33,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from cache_overlay import compile_state, link_children, own
+from cache_overlay import compile_state, freeze_zig_sources, link_children, own
 
 ZIG_ROOT = Path(__file__).resolve().parents[1]
 
@@ -173,11 +173,7 @@ def main():
         # Implementation work can continue in the source tree without changing
         # the compiler's inputs halfway through an initial or mutation phase.
         # Assets remain shared; every mutated source is a private overlay copy.
-        sources = [ZIG_ROOT / "build.zig"]
-        for family in ("lib", "pkg", "build_support"):
-            sources.extend((ZIG_ROOT / family).rglob("*.zig"))
-        for source in sources:
-            own(root, source.relative_to(ZIG_ROOT))
+        sources = freeze_zig_sources(ZIG_ROOT, root)
         report["source_snapshot"] = {
             "files": len(sources),
             "bytes": sum(source.stat().st_size for source in sources),

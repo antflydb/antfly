@@ -52,6 +52,14 @@ def own(root, relative):
     return path
 
 
+def freeze_zig_sources(source, destination):
+    """Detach all authored Zig inputs, including root build helpers and tests."""
+    files = list(source.glob("*.zig"))
+    for family in ("lib", "pkg", "build_support"):
+        files.extend((source / family).rglob("*.zig"))
+    return [own(destination, path.relative_to(source)) for path in files]
+
+
 def compile_state(output, kind, name, optimize="debug"):
     match = re.search(
         rf"compile {kind} {re.escape(name)} {re.escape(optimize)} \S+ (cached|success)\b",

@@ -24,7 +24,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from cache_overlay import compile_state, link_children, own
+from cache_overlay import compile_state, freeze_zig_sources, link_children
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent / "scripts"))
@@ -84,6 +84,7 @@ def new_sources():
         "--exclude-standard",
         "-z",
         "--",
+        ":(glob)*.zig",
         "build_support/*.zig",
         "lib/*.zig",
         "pkg/*.zig",
@@ -102,10 +103,7 @@ def snapshot(root, ref):
     link_children(ROOT, root)
     # Freeze all Zig inputs. Restore the baseline from Git only in private
     # copies. Refuse to mix versions of assets, submodules or generated data.
-    own(root, "build.zig")
-    for directory in ("build_support", "lib", "pkg"):
-        for source in (ROOT / directory).rglob("*.zig"):
-            own(root, source.relative_to(ROOT))
+    freeze_zig_sources(ROOT, root)
     if ref:
         changes = git(
             "diff", "--relative", "--no-renames", "--name-only", "-z", ref, "--", "."

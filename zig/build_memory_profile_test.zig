@@ -117,6 +117,9 @@ fn expectReservation(profile: Remote, name: []const u8, mode: std.lang.Optimize,
 
 test "stripped server compilers reserve twenty percent rounded to scheduler units" {
     try expectReservation(.darwin_debug, "antfly-runtime-api_kernel", .debug, 11_895_603_200);
+    try expectReservation(.darwin_debug, "antfly-runtime-serverless", .debug, 4_777_213_952);
+    try expectReservation(.darwin_debug, "antfly-runtime-distributed", .debug, 8_763_883_520);
+    try expectReservation(.darwin_debug, "antfly-storage-kernel", .debug, 11_249_745_920);
     try expectReservation(.darwin_debug, "antfly-runtime-api_kernel-bc", .debug, 6_318_620_672);
     try expectReservation(.darwin_debug, "antfly-storage-kernel-bc", .debug, 6_684_786_688);
     try expectReservation(.darwin_debug, "antfly-runtime-api_kernel-codegen", .debug, 8_252_112_896);
@@ -132,9 +135,9 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.darwin_fast, "antfly-runtime-tables", .fast, 242_000_000);
     try expectReservation(.darwin_debug, "antfly-debug-entry", .debug, 442_000_000);
     try expectReservation(.darwin_debug, "antfly-native-executable-runtime", .fast, 228_212_736);
-    try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 25_020_006_400);
+    try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 25_219_956_736);
     try expectReservation(.darwin_fast, "antfly-storage-engine", .fast, 22_377_906_176);
-    try expectReservation(.darwin_fast, "antfly-runtime-distributed", .fast, 16_098_738_176);
+    try expectReservation(.darwin_fast, "antfly-runtime-distributed", .fast, 19_417_579_520);
     try expectReservation(.darwin_fast, "antfly-runtime-serverless", .fast, 7_719_124_992);
     try expectReservation(.darwin_fast, "antfly-storage-kernel", .fast, 23_827_415_040);
     try expectReservation(.darwin_fast, "antfly-server-entry", .fast, 471_000_000);
@@ -153,7 +156,7 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.linux_fast, "antfly-storage-ordinals", .fast, 138_000_000);
     try expectReservation(.linux_fast, "antfly-build-info", .fast, 123_000_000);
     try expectReservation(.linux_fast, "antfly-runtime-enrichment_compute", .fast, 707_000_000);
-    try expectReservation(.linux_fast, "antfly-runtime-api_kernel", .fast, 11_285_479_424);
+    try expectReservation(.linux_fast, "antfly-runtime-api_kernel", .fast, 11_289_653_248);
     try expectReservation(.linux_fast, "antfly-storage-kernel", .fast, 11_237_855_232);
     try expectReservation(.linux_fast, "antfly-runtime-serverless", .fast, 4_531_306_496);
     try expectReservation(.linux_fast, "antfly-unicode-slug-tables", .fast, 132_000_000);
@@ -162,9 +165,23 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.linux_debug, "antfly-runtime-tables", .debug, 226_000_000);
     try expectReservation(.linux_debug, "antfly-storage-ordinals", .debug, 161_000_000);
     try expectReservation(.linux_debug, "antfly-pdf-font-assets", .debug, 183_000_000);
-    try std.testing.expect(Remote.linux_fast.reservation("antfly-runtime-distributed", .fast) == null);
+    try expectReservation(.linux_fast, "antfly-runtime-distributed", .fast, 8_901_222_400);
+    try std.testing.expect(Remote.linux_fast.reservation("antfly-runtime-cli", .fast) == null);
     try std.testing.expect(Remote.darwin_debug.reservation("antfly-runtime-cli", .fast) == null);
     try std.testing.expect(Remote.darwin_debug.reservation("antfly-inference-core", .debug) == null);
+}
+
+test "operation coordinators have independent reservations in all stripped profiles" {
+    for ([_]struct { profile: Remote, mode: std.lang.Optimize, restore: u64, backup: u64, query: u64 }{
+        .{ .profile = .darwin_debug, .mode = .debug, .restore = 100, .backup = 102, .query = 100 },
+        .{ .profile = .linux_debug, .mode = .debug, .restore = 125, .backup = 124, .query = 125 },
+        .{ .profile = .darwin_fast, .mode = .fast, .restore = 111, .backup = 109, .query = 109 },
+        .{ .profile = .linux_fast, .mode = .fast, .restore = 134, .backup = 132, .query = 133 },
+    }) |case| {
+        try expectReservation(case.profile, "antfly-restore-coordinator", case.mode, case.restore * 1_000_000);
+        try expectReservation(case.profile, "antfly-backup-coordinator", case.mode, case.backup * 1_000_000);
+        try expectReservation(case.profile, "antfly-query-coordinator", case.mode, case.query * 1_000_000);
+    }
 }
 
 test "stripped Linux Fast can pair serverless with either large compiler under 20 GiB" {

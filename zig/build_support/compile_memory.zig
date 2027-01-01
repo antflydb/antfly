@@ -60,16 +60,19 @@ pub const StrippedRemote = enum {
         // Linux Fast storage kernel and serverless from jobs in 53072200036.
         // Use the larger of sampled RSS and the single-job process high water mark.
         .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_219_956_736, .linux_fast = 11_289_653_248 },
-        .{ .name = "antfly-restore-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 111 * MB, .linux_fast = 133 * MB },
-        .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040, .linux_fast = 11_237_855_232 },
+        // Short-lived operation owners use the next MB above Zig's MaxRSS.
+        .{ .name = "antfly-restore-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 111 * MB, .linux_fast = 134 * MB },
+        .{ .name = "antfly-backup-coordinator", .darwin_debug = 102 * MB, .linux_debug = 124 * MB, .darwin_fast = 109 * MB, .linux_fast = 132 * MB },
+        .{ .name = "antfly-query-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 109 * MB, .linux_fast = 133 * MB },
+        .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 11_249_745_920, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040, .linux_fast = 11_237_855_232 },
         // Opt-in staging. Backend peaks include the concurrent Clang child.
         .{ .name = "antfly-runtime-api_kernel-bc", .linux_debug = 6_038_634_496, .linux_debug_timed = 8_516_177_920, .darwin_debug = 6_318_620_672, .darwin_debug_timed = 10 * GB },
         .{ .name = "antfly-storage-kernel-bc", .linux_debug = 7_393_394_688, .linux_debug_timed = 9_030_660_096, .darwin_debug = 6_684_786_688, .darwin_debug_timed = 9_647_112_192 },
         .{ .name = "antfly-runtime-api_kernel-codegen", .linux_debug = 7_474_970_624, .darwin_debug = 8_252_112_896 },
         .{ .name = "antfly-storage-kernel-codegen", .linux_debug = 7_994_195_968, .darwin_debug = 8_414_674_944 },
         .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
-        .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },
-        .{ .name = "antfly-runtime-serverless", .darwin_debug_timed = 6_541_869_056, .darwin_debug = 4_730_421_248, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992, .linux_fast = 4_531_306_496 },
+        .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_763_883_520, .linux_debug = 10 * GB, .darwin_fast = 19_417_579_520, .linux_fast = 8_901_222_400 },
+        .{ .name = "antfly-runtime-serverless", .darwin_debug_timed = 6_541_869_056, .darwin_debug = 4_777_213_952, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992, .linux_fast = 4_531_306_496 },
         .{ .name = "antfly-runtime-cli", .darwin_debug = 2_443_919_360, .linux_debug = 3 * GB, .darwin_fast = 3_580_870_656 },
         .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
         .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_322_975_232, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },

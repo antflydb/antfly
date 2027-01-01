@@ -35,6 +35,30 @@ class CompileState(unittest.TestCase):
 
 
 class OperationProfiles(unittest.TestCase):
+    def test_control_can_restore_top_level_build_helpers_without_mutating_source(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from cache_overlay import freeze_zig_sources, link_children
+
+        cache = Path(__file__).resolve().parents[1] / ".zig-cache"
+        cache.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=cache) as tmp:
+            source = Path(tmp) / "source"
+            overlay = Path(tmp) / "control"
+            files = ["build.zig", "build_memory_profile_test.zig", "pkg/api/root.zig"]
+            for name in files:
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("new")
+            link_children(source, overlay)
+            frozen = freeze_zig_sources(source, overlay)
+            self.assertCountEqual(frozen, [overlay / name for name in files])
+            for path in frozen:
+                self.assertEqual(path.resolve(), path)
+                path.write_text("old")
+                self.assertEqual((source / path.relative_to(overlay)).read_text(), "new")
+
     def phases(self, step, existing, mode="debug"):
         from pathlib import Path
         from unittest.mock import patch
