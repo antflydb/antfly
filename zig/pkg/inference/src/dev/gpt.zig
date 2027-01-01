@@ -22,7 +22,7 @@
 //! Speculative decoding takes `--draft-model <dir>` (`--speculative-k N`,
 //! `--speculation-policy auto|force|off`, and the measurement flags
 //! `--speculation-plain-first`, `--speculation-unpipelined` and
-//! `--planned-rounds`).
+//! `--planned-rounds`), prompt-lookup speculation `--prompt-lookup`.
 
 const std = @import("std");
 const direct = @import("direct.zig");
@@ -39,6 +39,10 @@ const Options = struct {
     speculation_plain_first: bool = false,
     speculation_unpipelined: bool = false,
     planned_rounds: bool = false,
+    /// `--prompt-lookup`: prompt-lookup speculation (drafts from the
+    /// prompt and output so far), with `--speculative-k` and
+    /// `--speculation-policy`.
+    prompt_lookup: bool = false,
     ignore_eos: bool = false,
     /// `--prefill-chunk-size N`: prompt chunks of at most N rows.
     prefill_chunk_size: ?[]const u8 = null,
@@ -71,6 +75,8 @@ const Options = struct {
                 result.planned_rounds = true;
             } else if (std.mem.eql(u8, arg, "--ignore-eos")) {
                 result.ignore_eos = true;
+            } else if (std.mem.eql(u8, arg, "--prompt-lookup")) {
+                result.prompt_lookup = true;
             } else if (std.mem.eql(u8, arg, "--print-token-ids")) {
                 result.print_token_ids = true;
             } else if (std.mem.eql(u8, arg, "--f32-activations")) {
@@ -171,6 +177,11 @@ fn servedArguments(
     if (opts.print_prompt_token_ids) try argv.append(allocator, "--print-prompt-token-ids");
     if (opts.f32_activations) try argv.append(allocator, "--native-f32-activations");
     if (opts.cache_dtype) |name| try argv.appendSlice(allocator, &.{ "--cache-dtype", name });
+    if (opts.prompt_lookup) {
+        try argv.append(allocator, "--prompt-lookup");
+        try argv.appendSlice(allocator, &.{ "--speculative-k", try std.fmt.bufPrint(&number_buffers[1], "{d}", .{opts.speculative_k}) });
+        try argv.appendSlice(allocator, &.{ "--speculation-policy", @tagName(opts.speculation_policy) });
+    }
     if (opts.draft_model) |draft| {
         try argv.appendSlice(allocator, &.{ "--draft-model", draft });
         try argv.appendSlice(allocator, &.{ "--speculative-k", try std.fmt.bufPrint(&number_buffers[1], "{d}", .{opts.speculative_k}) });

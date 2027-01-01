@@ -745,7 +745,13 @@ pub const ChunkCursor = struct {
         const chunk = if (self.options.admitted_plan) |plan| blk: {
             if (self.plan_index >= plan.chunks.len) return error.InvalidPrefillChunkPlan;
             break :blk plan.chunks[self.plan_index];
-        } else Chunk{ .rows = @max(@min(self.current_chunk_size, decoder_routes.schedulerChunkForPrefillIteration(scheduler_chunk, self.current_chunk_size, self.options.first_token_coalesced)), 1, self.widen_rows) };
+        } else unplanned: {
+            var rows = @max(@min(self.current_chunk_size, decoder_routes.schedulerChunkForPrefillIteration(scheduler_chunk, self.current_chunk_size, self.options.first_token_coalesced)), 1, self.widen_rows);
+            // A one-row last chunk would attend as a decode step does: leave
+            // it two rows (`PrefillChunkPlan.init` does the same).
+            if (self.widen_rows == 0 and rows > 2 and self.options.query_tokens - self.processed == rows + 1) rows -= 1;
+            break :unplanned Chunk{ .rows = rows };
+        };
         self.widen_rows = 0;
         const proposed = std.math.add(usize, self.processed, chunk.rows) catch return error.InvalidPrefillChunkState;
         const end = @min(self.options.query_tokens, proposed);

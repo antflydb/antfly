@@ -24897,3 +24897,271 @@ tiles and the tower when the fused split declines).
   so the decode cannot match llama.cpp's Q8_0 bandwidth; segment breaks at
   host-visible entries remain.
 - Concurrent planned page batching (task 3) was not started.
+
+## Native CPU kernels, round 8, 2026-12-31
+
+M4 Max CPU hosts (wolfspider and stinkbug), ReleaseFast pruned dev CLI
+(`-Ddev-architectures=gpt`, `-Dmetal=false`) unless a row says otherwise.
+Base is plan-2106 76664c16da (round 7's head). Arms are interleaved under the
+host's GPU lock and the timing slot, 64 generated tokens (`--ignore-eos`,
+greedy), the second of two passes. llama.cpp is `llama-server -ngl 0 --device
+none -t 10` in the same session (raw `/completion` prompts, so its short
+prompt is 15 tokens to our 23 with the chat template; the `--raw` rows give
+both 15). wolfspider ran three virtual machines with about 22-24 GB wired
+during this round: absolute numbers are lower than round 7's for every arm,
+llama.cpp included (its Qwen3 short decode 276-286 against 337 tok/s), so
+compare within a table only. Every number of ours is a planned route.
+
+### Prompt rows attend the same in every chunk (both base problems)
+
+Round 7 found two text changes on native that were in base: a warm
+prompt-cache request at ~1k tokens left the cold request's text, and the long
+prompt among four concurrent requests changed text from run to run.
+
+**Cause.** A prompt row's attention depended on how its prompt was cut into
+chunks. The cold 1,080-token request prefilled one chunk through the tiled
+flash attention, whose GEMMs are system BLAS calls with shapes set by the
+chunk (query block and key block extents). The warm request reused 1,056
+cached rows (`prefill_chunk_plan: status=bypassed ... cached_tokens=1056`) and
+recomputed a 24-row suffix through the per-key loop (chunks under 64 rows).
+Beside other requests the scheduler cut the prompt into 17 chunks of 64, 9 of
+128 or 34 of 32 rows (`fairness=shared`), depending on timing. Each cut gave
+the rows different sums, and greedy decoding picked a different token at the
+eighth step (text differs at character 38 in every failing run). Projections
+were not involved: the K-quant programs give a row the same bits at every row
+count (their existing test), and batched decode rows already took the same
+split attention as a lone step.
+
+**Fix.**
+- `tryGqaTiledPagedPrefill` lays every prompt chunk on fixed blocks: its query
+  block starts at a multiple of 64 positions and holds 64 rows, its key blocks
+  start at multiples of 256, and the last one ends at the query block's own
+  last position (`flashCausalAttentionAlignedRowsParallelWithGemm`). Each GEMM
+  of a row then has one shape and the row one place in it, whatever chunk
+  computes it. Rows of the block outside the chunk run on zero queries and are
+  not written; keys past the cache are zero and causality masks them. A
+  visibility override (media spans) keeps its live extents.
+- Every prompt chunk of two rows or more takes it (was 64), and no chunk plan
+  ends in a one-row chunk (`PrefillChunkPlan.init`, `ChunkCursor.next`): a
+  one-row chunk attends as a decode step does.
+- Test: "Native paged prefill gives a prompt row the same bits whichever chunk
+  computes it" (300 rows, F16 KV, GQA, with and without a sliding window: one
+  chunk against cuts of 64/44, 24/2/128/146, 37/101/162 and 256/44; bit-equal).
+
+Server (`bench-server`, Qwen3 0.6B Q4_K_M, the 1,080-token prompt, six
+repetitions, `n8bug.py`):
+
+| | base | head |
+|---|---|---|
+| solo, repeated | same | same |
+| prompt cache cold against warm | differs at char 38 (`f92f01f4` / `ed821e4c`) | same (`d781ee29`) |
+| 4 concurrent, long prompt against solo | differs in 5 of 6 runs, three hashes | same in 6 of 6 |
+| chunkings seen | 1x1080, 17x64, 9x128, 24-row suffix | 1x1080, 17x64, 34x32, 9x128, 24-row suffix |
+
+The other three concurrent prompts were the same as solo in both arms.
+
+### Paged decode attention
+
+At ~2k tokens base spent 2.6 times as many samples in `PagedDecodeSplit`
+(20,449) as in the K-quant projections (7,846). Each task widened every F16
+key and value row into a stack buffer, dotted one key at a time against each
+head with one accumulator chain, and added each value row into the head's
+record in memory. The task now scores four keys against two heads per lane
+tile (eight independent chains, F16 rows read and widened in registers) and
+sums value rows sixteen dimensions at a time in registers before adding them
+to the record. Chunk and block structure, the online softmax and the merge are
+unchanged; the arithmetic order inside a dot and a block's value sum changed,
+so token ids changed. Test: "Native chunked paged decode matches the serial
+softmax and any worker count", with a three-head group and a 72-wide head
+added.
+
+Decode-step distance to llama.cpp (Qwen3 0.6B Q4_K_M, raw prompts, top-20
+logits at steps 1, 8, 16, 32, 48 and 63 of 64, each arm against llama.cpp on
+the arm's own prefix, `n8dtvd.py`):
+
+| Prompt (tokens) | base mean TVD | head mean TVD | top-1 equal base / head |
+|---|---|---|---|
+| short (22) | 0.0556 | 0.0547 | 6 / 6 |
+| a-200 (323) | 0.0509 | 0.0658 | 6 / 5 |
+| d1k (1,079) | 0.0451 | 0.0251 | 6 / 6 |
+| c-1k (1,315) | 0.0259 | 0.0339 | 6 / 6 |
+| d3k (3,143) | 0.0216 | 0.0183 | 6 / 6 |
+| e-3k (3,828) | 0.0421 | 0.0338 | 6 / 6 |
+| mean | 0.0402 | 0.0386 | 36 / 35 |
+
+### K-quant one-row program
+
+The one-row GGUF-block program (`KRawQ8K.columns`) reduced each sub-block's
+dot across lanes before scaling it (8 reductions per Q4_K block, 16 per Q6_K
+block) and ran one column at a time. Scaled dots now stay in lanes and reduce
+once per block (integer sums, so the same values), and two columns run at
+once. Token ids are unchanged; Qwen3 0.6B Q4_K_M short decode went 223 -> 251
+tok/s on the same build otherwise.
+
+### Qwen 3.5 (LightOnOCR-3, the Decider) on planned steps and chunks
+
+Native Qwen 3.5 decoded eagerly (`plannedStepServes` admitted Metal and CUDA
+vision models only) and prefilled eager chunks (`planned_recurrent_prefill`
+off). Round 6's write-back mismatch is gone: native copies the host slices
+directly. Planned steps give the eager decode's tokens at its speed, and
+planned chunks the eager chunks' ids at their speed (stinkbug, LightOnOCR-3
+0.8B: 460 against 458 ms short and 1,292 against 1,301 ms at 1k), so both are
+the native default with no process switch (`ANTFLY_GPT_PLAIN_KV_QWEN35` and
+`ANTFLY_GPT_PLAIN_KV` no longer apply on native).
+
+The decode itself was 4.5 tok/s: every BF16 projection converted its whole
+matrix to an F32 slab per call (`converted_f32`), single row or not.
+`linalg.sgemmTransBBf16Weights` reads BF16 words and widens them on chip (F32
+sums, a row's sums the same whichever rows share its call; test
+"sgemmTransBBf16Weights matches sgemmTransB on widened weights..."). Native
+BF16 projections below 8 rows take it; from 8 rows with system BLAS the
+blocked conversion and BLAS stay faster (a 23-row chunk: 374 against 473 ms
+direct).
+
+LightOnOCR-3 0.8B BF16, text prompts (wolfspider, one round; llama.cpp runs
+the same weights as a BF16 GGUF converted with its `convert_hf_to_gguf.py
+--no-mtp`; token ids identical base/head):
+
+| Prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head |
+|---|---|---|---|
+| short | 374 / 473 / 463-464 | 4.1 / 46.3 / 20.7 | 1.76 / 1.79 |
+| ~1k | 1,307 / 1,378 / 1,820 | 4.2 / 48.8 / 20.4 | 1.95 / 2.09 |
+
+The head here (wolfspider) still took 23-row chunks direct. With the 8-row
+bound (stinkbug, two interleaved rounds, ids identical, no llama.cpp BF16 run
+there):
+
+| Prompt | Prefill ms base / head | Decode tok/s base / head | Peak RSS GiB base / head |
+|---|---|---|---|
+| short | 355-362 / 381-386 | 4.35-4.36 / 61.9-62.2 | 1.75-1.76 / 1.84 |
+| ~1k | 1,250-1,260 / 1,290-1,308 | 4.24-4.35 / 61.2 | 2.07 / 1.95 |
+| ~3k | 3,252-3,255 / 3,321-3,346 | 4.34 / 58.1 | 2.61-2.62 / 2.25-2.37 |
+
+Prefill is 3-7% slower than base (planned recurrent chunks and the aligned
+flash; not attributed further).
+
+### Remaining eager native decode routes
+
+- **Prompt-lookup speculation** takes planned steps between its rounds, and a
+  round verifies its drafts as one planned forward of one-row steps
+  (`planned_speculation.verifyHostDrafts`: the newest token and the drafts as
+  `plain_kv_batch` rows over copies of the views, the scheduler's planned batch
+  form), so each row's logits are the planned step's. The tests "prompt lookup
+  matches greedy IDs, stream and finish across KV pages" and "...preserves
+  causal attention across rejected drafts and page reuse" pass on it. `gpt
+  generate --prompt-lookup` runs it. Qwen 3.5 lookups keep the eager verify
+  (recurrent state would advance over rejected drafts).
+- **Trimmed and compacted KV views**: a planned step writes the view's last row
+  and rotates it at the sequence position (`plainKvStepWith` shifts by the
+  dropped rows, as the M-RoPE delta), so `plainKvStepServes` admits them. The
+  scheduler's planned batch still declines items with a position offset.
+- **Selected KV** (`select_v1` query capture) still decodes eagerly.
+
+### Native defaults not yet planned
+
+- Gemma 4 vision tower and Qwen3 rerankers run planned on native by default.
+  Reranker (Qwen3-Reranker-0.6B BF16, `gpt rerank --compare`, same process,
+  two rounds, warm medians, identical scores): 16 documents (118 tokens)
+  1,382 / 1,299 and 1,296 / 1,285 ms planned / eager; 8 documents (618
+  tokens) 3,509 / 3,421 and 3,461 / 3,397 ms. Planned is 1-3% slower
+  (round 1's 6% included warm-up).
+- Whisper on native keeps its checkpoint's F16 matrices
+  (`borrow_typed_matrix_weights`) instead of an F32 copy. large-v3-turbo
+  (F16 safetensors), jfk.wav, stinkbug, pruned `whisper` dev CLI, two
+  rounds, third pass: peak RSS 4.72 -> 1.79-1.80 GiB, encoder 1,923-1,962
+  -> 1,985-1,995 ms, whole transcription 2,269-2,319 -> 2,230-2,242 ms, same
+  text.
+- Gemma 4 E2B vision tower, planned (head) against eager (base), the
+  1440 px invoice, stinkbug, two rounds, last of three passes: 1,687-1,693
+  -> 1,727-1,740 ms `multimodal_prepare`, 2.15 -> 2.26-2.27 GiB, same ids.
+  Planned is 2% slower and holds 120 MB more (the whole tower's weights
+  instead of one layer's at a time).
+
+### Q8_0
+
+A first try read the GGUF blocks (the raw routes that exist for every Q8_0
+kernel) and built no prepared copy: peak RSS 2.49 -> 0.76 GiB and no
+preparation in the first prefill, but decode fell 218 -> 148 tok/s short and
+126 -> 112 at 1k, and prefill rose 1,295 -> 1,487 ms at 1k and 3,844 -> 4,778
+at 3k. Reverted. The prepared panels are what make Q8_0 fast; a one-copy form
+means every Q8_0 kernel reading the four-column panels alone (the row-major
+blocks are only needed for a tail of columns past the last panel). Not done.
+
+### Timings
+
+Qwen3 0.6B Q4_K_M (wolfspider, two interleaved rounds; head is 80811813c2's
+gpt build):
+
+| Prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head |
+|---|---|---|---|
+| short (23; llama 15) | 29-30 / 29-31 / 16.5-17.8 | 214.8-216.9 / 242.4-243.3 / 275.9-285.5 | 0.53-0.84 / 0.52-0.54 |
+| short raw (15) | 27 / 29 | 218.4-219.2 / 238.8-245.2 | 0.52-0.57 / 0.52-0.53 |
+| ~1k (1,079; llama 1,070) | 905-918 / 904-912 / 973-1,012 | 130.3-130.6 / 168.0-168.9 / 122.5-124.1 | 1.02 / 0.85-1.04 |
+| ~3k (3,143; llama 3,134) | 3,153-3,178 / 3,289-3,318 / 4,171-4,182 | 55.4-58.2 / 89.4-89.8 / 53.3-55.9 | 1.41-1.90 / 1.45-1.65 |
+
+Qwen3 0.6B (stinkbug, final head 530e433759's gpt build, two interleaved
+rounds; round 2 ran beside another tenant's build and is noisier):
+
+| Model / prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head |
+|---|---|---|---|
+| Q4_K_M short | 31-33 / 31-32 / 15.2-18.9 | 192.8-215.5 / 211.2-248.1 / 251.0-251.4 | 0.52 / 0.52-0.53 |
+| Q4_K_M ~1k | 798-986 / 774-900 / 900-1,134 | 109.2-145.1 / 150.2-182.9 / 98.3-115.2 | 0.82-1.02 / 0.93-1.04 |
+| Q4_K_M ~3k | 2,905-3,266 / 3,080-3,231 / 3,972-4,142 | 55.6-58.5 / 78.0-79.2 / 52.5-56.4 | 1.53-1.80 / 1.42-1.70 |
+| Q8_0 short (cold) | 173 / 174 / 9.4 | 207.1 / 217.7 / 279.5-280.7 | 2.48 / 2.60 |
+| Q8_0 ~1k | 1,271 / 1,218 / 609-612 | 131.7 / 156.9 / 130.4-131.4 | 2.78 / 3.10 |
+
+Gemma 4 E2B Q4_0 (stinkbug, same session):
+
+| Prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head |
+|---|---|---|---|
+| short (31; llama 17) | 65-66 / 66 / 23.9-36.9 | 91.6-92.1 / 90.4 / 101.4-101.5 | 1.62 / 1.62 |
+| ~1k | 816-824 / 817-818 / 753-955 | 73.0-73.3 / 81.5-81.8 / 82.2-84.5 | 1.94-1.95 / 1.94 |
+| ~3k | 2,318-2,327 / 2,309-2,314 / 2,591-2,617 | 64.3-64.5 / 73.0-76.6 / 67.8-68.2 | 2.88 / 2.75-2.76 |
+
+E2B's local layers sit in a KV pool sized for its global layers, so its
+decode attention missed the split (`pagedDecodeSplitAdmits` wanted default
+row widths) and ran the one-thread per-head loop (1,157 samples at short
+context). The split now reads a layer's heads from wider rows with the row
+stride (test "Native chunked paged decode reads a layer's heads from rows
+wider than the layer"). E2B decode-step TVD against llama.cpp (same tool,
+six prompts): base 0.0073, head 0.0068, top-1 36/36 both.
+
+### Filtered tests and checks
+
+- Debug test binary, `-Dtest-architectures=gpt,whisper`, head 530e433759
+  (stinkbug), filters "prompt lookup", "paged prefill", "Native paged prefill
+  gives", "tiled paged", "flash", "Flash", "Native chunked paged decode",
+  "K-quant", "quantized-only weight handle", "BF16", "bf16", "sgemmTransB",
+  "Whisper", "whisper", "plain steps", "planned batch", "native shared
+  requests", "PrefillChunkPlan", "ChunkCursor", "Qwen3", "recurrent",
+  "LightOnOCR", "compaction", "speculative": 805 selected, 604 passed, 200
+  skipped, 1 failed. The failure is "LightOnOCR3 CUDA bounded vision charges
+  full shared peaks without widening byte limits" (a CUDA cohort accounting
+  test that expects CUDA's batch capacity in a build without CUDA), which is
+  not in code this round touched.
+- `zig build test-linalg -- --test-filter "sgemmTransB"` and `"flash"`
+  passed.
+
+### Not done
+
+- Short Qwen3 decode is 211-248 against llama.cpp's 251 tok/s (at parity in
+  round 1 only), short prefill 31 against 15-19 ms (at 15 tokens: 29-31
+  against 16-18). The short prefill needs a K-quant prefill without per-call
+  `buildPair`; the held repack branch (below) is one way.
+- Q8_0: no one-copy layout (above). Preparation still runs lazily in the
+  first prefill (cold short prefill 174 ms against llama.cpp's 9 ms), and
+  Q8_0 prefill at 1k is twice llama.cpp's.
+- E2B short decode 90 against 101 tok/s and short prefill.
+- Qwen3 rerankers and the Gemma 4 tower are planned by default but 1-3%
+  slower than their eager forms; LightOnOCR-3 prefill is 3-7% slower than
+  base.
+- Native eager decode is still reached by KV selection (`select_v1`), Qwen
+  3.5 prompt lookup, and the scheduler's planned batch for trimmed views, so
+  the eager decoder is not deleted.
+- Repack branch `plan-2106-native7-repack` stays held. Its E2B loss was not
+  measured again this round; likely causes to test: the pair-interleaved
+  one-row form (round 7 measured no one-row gain on Qwen3 either), and the
+  `adviseBytesDontNeed` release of a tied `token_embd` whose embedding rows
+  are still gathered from the mapping. The one-row GGUF-block program
+  improved this round, so the repack's one-row form would need the same
+  changes before it is compared again.

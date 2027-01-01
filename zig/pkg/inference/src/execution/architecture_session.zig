@@ -4826,6 +4826,9 @@ fn makeComputeBackend(
             .borrow_bf16_linear_weights = self.arch_config == .gpt and (self.arch_config.gpt.family == .qwen3 or self.arch_config.gpt.family == .qwen3_5),
             .decoder_weight_prefix = if (self.arch_config == .gpt) self.arch_config.gpt.weight_prefix else "model",
             .cache_bf16_weight_mirrors = self.arch_config == .embedding_gemma2,
+            // Whisper's F16 checkpoints keep F16 matrices: an F32 copy held
+            // large-v3-turbo at 2.5x whisper.cpp's memory.
+            .borrow_typed_matrix_weights = self.arch_config == .whisper,
         }),
         .metal => try makeGpuHostedComputeBackend(self, allocator, run_budget),
         // PJRT does not have a generic ComputeBackend VTable of its own.
@@ -9390,13 +9393,15 @@ fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
     return if (planSafe(self) or qwen3RerankerPlanned(self)) .hidden else .fallback;
 }
 
-/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
-/// and CUDA by default, with regions hidden: the yes/no forward takes its
-/// fast paths through backend rewrites, not the decoder region frame
-/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans").
+/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal,
+/// CUDA and native by default, with regions hidden: the yes/no forward takes
+/// its fast paths through backend rewrites, not the decoder region frame
+/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans";
+/// native scores identically at the eager forward's time, "Qwen3-Reranker on
+/// native plans").
 fn qwen3RerankerPlanned(self: *const ArchSession) bool {
     if (self.task != .classifier) return false;
-    if (self.backend_type != .metal and self.backend_type != .cuda) return false;
+    if (self.backend_type != .metal and self.backend_type != .cuda and self.backend_type != .native) return false;
     return switch (self.arch_config) {
         .gpt => |cfg| isQwen3GenerativeRerankerFamily(cfg.family),
         else => false,
