@@ -924,6 +924,12 @@ def rotation_evidence(backend):
     ]
 
 
+LITE_REMOUNTS = {
+    "source_sha256": canonical_json_sha256("retained AFB"),
+    "destination_sha256": canonical_json_sha256("updated protected Lite"),
+}
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -1106,6 +1112,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name=marker,
                 value=local.volume_profile(),
+            )
+        if name == local.LITE_EXPORT_CASE:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="released_lite_remounts",
+                value=json.dumps(LITE_REMOUNTS),
             )
         if name in local.RELEASE_ROLL_CASES:
             ET.SubElement(
@@ -2351,6 +2364,18 @@ def test_released_restore_job_inventory_matches_pytest_collection():
     assert len(cases) == 2
     assert cases == sorted(
         local.expected_cases(local.FOCUSED[local.RESTORE_UPGRADE_FOCUS])
+    )
+
+
+def test_released_lite_inventory_matches_pytest_collection():
+    cases = collected_ids(
+        "test_encrypted_volume_recovery.py",
+        "-k",
+        "test_released_lite or test_pre_encryption_lite",
+    )
+    assert len(cases) == 2
+    assert cases == sorted(
+        local.expected_cases(local.FOCUSED[local.LITE_UPGRADE_FOCUS])
     )
 
 
@@ -5555,8 +5580,10 @@ def test_quepaxa_statement_grants_require_both_producers(tmp_path, change):
 @pytest.mark.parametrize("focus", local.RELEASE_FOCUSES)
 def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     binary, old, _, pin = tools
-    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
-    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
+    prefixes = ("ANTFLY_PRE_ENCRYPTION_LITE", "ANTFLY_RELEASED_RAFT")
+    for prefix in prefixes:
+        monkeypatch.setenv(f"{prefix}_BIN", "ambient")
+        monkeypatch.setenv(f"{prefix}_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_RELEASED_LAKE_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     monkeypatch.setenv("ANTFLY_E2E_QUEPAXA", "1")
@@ -5567,12 +5594,15 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert change in ("none", "replaced")
         assert "ANTFLY_RELEASED_LAKE_SHA256" not in env
         if command == [str(old), "--version"]:
-            assert "ANTFLY_RELEASED_RAFT_SHA256" not in env
+            assert not any(key.startswith(prefixes) for key in env)
             return invoke(command, env=env, **kwargs)
         assert cwd == local.E2E
         assert env["ANTFLY_BIN"] == str(binary)
-        assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
-        assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
+        writer = prefixes[0] if focus == local.LITE_UPGRADE_FOCUS else prefixes[1]
+        assert {key: env[key] for key in env if key.startswith(prefixes)} == {
+            f"{writer}_BIN": str(old),
+            f"{writer}_SHA256": pin,
+        }
         assert "ANTFLY_QUALIFY_MIXED_FORWARDING" not in env
         assert "ANTFLY_E2E_QUEPAXA" not in env
         volume = focus not in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS)
@@ -5621,6 +5651,11 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert report["volume_recovery"]["verified_cases"] == 16
         assert report["volume_recovery"]["verified_remounts"] == 16
         return
+    if focus == local.LITE_UPGRADE_FOCUS:
+        assert report["volume_recovery"]["verified_cases"] == 2
+        assert report["volume_recovery"]["verified_remounts"] == 2
+        assert report["released_lite_remounts"] == LITE_REMOUNTS
+        return
     assert (
         report["volume_recovery"]["verified_cases"]
         == {
@@ -5632,6 +5667,62 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     assert report["volume_recovery"].get("verified_remounts", 0) == (
         2 if focus in (local.STANDBY_UPGRADE_FOCUS, local.INDEX_UPGRADE_FOCUS) else 0
     )
+
+
+def test_released_lite_subset_only_counts_reopened_files(tools, monkeypatch):
+    binary, writer, _, pin = tools
+    focus = local.LITE_UPGRADE_FOCUS
+    invoke = local.subprocess.run
+
+    def run(command, **kwargs):
+        if command == [str(writer), "--version"]:
+            return invoke(command, **kwargs)
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        assert command[command.index(junit) + 1 :] == [name]
+        results(Path(junit.split("=", 1)[1]), [name], volume=True)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    for name in local.expected_cases(local.FOCUSED[focus]):
+        report = local.qualify_focused(
+            binary, focus, released=writer, released_sha256=pin, selection=[name]
+        )
+        assert report["passed"] == [name]
+        assert report["volume_recovery"]["verified_cases"] == 1
+        if name == local.LITE_EXPORT_CASE:
+            assert report["volume_recovery"]["verified_remounts"] == 2
+            assert report["released_lite_remounts"] == LITE_REMOUNTS
+        else:
+            assert "verified_remounts" not in report["volume_recovery"]
+            assert "released_lite_remounts" not in report
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "duplicate", "misplaced", "partial", "reused", "invalid"]
+)
+def test_released_lite_requires_both_cold_pins(tmp_path, fault):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.LITE_UPGRADE_FOCUS]
+    suite = results(path, sorted(local.expected_cases(matrix)), volume=True)
+    receipt = suite.find(".//property[@name='released_lite_remounts']")
+    props = suite.find(".//property[@name='released_lite_remounts']/..")
+    if fault == "missing":
+        props.remove(receipt)
+    elif fault == "duplicate":
+        props.append(receipt)
+    elif fault == "misplaced":
+        suite[0].find("properties").append(receipt)
+    else:
+        pins = dict(LITE_REMOUNTS)
+        if fault == "partial":
+            del pins["source_sha256"]
+        elif fault == "reused":
+            pins["destination_sha256"] = pins["source_sha256"]
+        else:
+            pins["destination_sha256"] = 1
+        receipt.set("value", json.dumps(pins))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="released Lite remount evidence"):
+        local.verify_results(path, matrix)
 
 
 def test_released_roll_reconciles_each_voter_and_route(tmp_path):
@@ -6182,7 +6273,9 @@ def test_recovery_qualification_keeps_the_original_consensus_backend():
             local.selected_cases(local.FOCUSED[focus], [stale])
 
 
-@pytest.mark.parametrize("focus", (local.INDEX_UPGRADE_FOCUS, local.REPLICA_FOCUS))
+@pytest.mark.parametrize(
+    "focus", (local.LITE_UPGRADE_FOCUS, local.INDEX_UPGRADE_FOCUS, local.REPLICA_FOCUS)
+)
 def test_selected_same_backend_restore_requires_destination_remount(tmp_path, focus):
     matrix = local.FOCUSED[focus]
     path = tmp_path / "results.xml"
