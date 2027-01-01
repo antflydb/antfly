@@ -1039,6 +1039,114 @@ jobs:
           # HTTP distinction between rejected and uncertain index changes.
           zig build quepaxa-http-test antfly-index-alias-http-test "${flags[@]}"
 
+      - name: Check offline encrypted recovery fixture contracts
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig/e2e/antfly
+        run: |
+          # Only fixture-only modules may run in full. Select individual tests
+          # elsewhere so new live cases stay with the process-owning shards.
+          checks=(
+            # Physical index files, split, merge and voter rejoin
+            test_encrypted_indexes.py
+            test_encrypted_mixed_split.py::test_split_rankings_share_one_deadline_across_independent_voter_sessions
+            test_encrypted_mixed_split.py::test_split_posting_diagnostics
+            test_encrypted_mixed_split.py::test_split_generated_coverage_requires_exact_shards
+            test_encrypted_mixed_merge.py::test_merge_requires_bound_statement_witness
+            test_encrypted_mixed_merge.py::test_merged_postings_check_each_voter_and_owner
+            test_encrypted_mixed_rejoin.py::test_interrupted_journal_publication_preserves_both_writes
+            test_encrypted_mixed_rejoin.py::test_mixed_rejoin_rotation_requires_recovery_before_next_stop
+            test_encrypted_mixed_rejoin.py::test_interrupted_segment_publication_requires_native_recovery
+            test_encrypted_mixed_rejoin.py::test_mixed_rejoin_writer_recovery_gate
+            test_encrypted_mixed_rejoin.py::test_mixed_placement_audits_each_voter_and_keyring
+            test_encrypted_mixed_rejoin.py::test_mixed_rejoin_mounts_verified_consensus_keys
+            test_encrypted_mixed_rejoin.py::test_index_storage_only_is_scoped_to_the_fixture
+            test_backup_restore.py::test_online_merge_setup_batches_preserve_complete_corpus
+            test_backup_restore.py::test_online_merge_setup_batches_stop_on_ambiguous_failure
+            test_backup_restore.py::test_manual_split_lost_reply_observes_the_next_attempt_only
+            test_backup_restore.py::test_handoff_marker_history_survives_replacement
+            test_backup_restore.py::test_retained_marker_scan_detects_embedded_rows
+            test_backup_restore.py::test_generated_chunk_observations_require_complete_sample
+            test_backup_restore.py::test_vector_probe_reports_server_error_without_retry_or_payload
+            test_backup_restore.py::test_mixed_profile_probe_waits_for_majority_skip_after_restart
+            test_backup_restore.py::test_mixed_profile_probe_waits_for_skip_coverage_then_checks_rank
+            test_backup_restore.py::test_mixed_profile_probe_rejects_retired_runner_up
+            test_backup_restore.py::test_released_index_coverage_is_scoped_to_each_source_range
+            test_backup_restore.py::test_local_recovery_reads_refresh_service_identity
+            test_backup_restore.py::test_replay_observation_limits_index_progress_to_the_live_handoff
+            test_backup_restore.py::test_replay_observation_classifies_only_known_causes
+            test_backup_restore.py::test_replay_observation_separates_dense_owner_waits_after_split
+            test_backup_restore.py::test_replay_observation_distinguishes_split_owners
+            test_backup_restore.py::test_replay_observation_attributes_topology_deferrals_to_the_failed_phase
+            test_backup_restore.py::test_replay_observation_separates_projection_repair_from_discovery
+            test_backup_restore.py::test_replay_observation_excludes_old_attempts_and_private_data
+            test_backup_restore.py::test_vector_writer_progress_requires_each_checkpoint_before_reaudit
+            test_backup_restore.py::test_handoff_audits_all_recovered_index_writers
+            test_backup_restore.py::test_rolling_rewrap_requires_a_verified_writer_cut
+            test_backup_restore.py::test_relocation_observation_excludes_other_groups_and_private_fields
+            test_backup_restore.py::test_membership_observation_keeps_endpoint_and_voter_gaps_separate
+            test_backup_restore.py::test_membership_snapshot_needs_no_public_gateway
+            test_backup_restore.py::test_profile_page_observation_requires_publication_and_rank
+            test_backup_restore.py::test_restored_scan_refreshes_service_identity_per_voter
+            # Standby admission and acknowledgement recovery
+            test_standby_harness.py
+            test_standby.py::test_admin_post_retries_exact_pre_dispatch_transition_busy
+            test_standby.py::test_admin_post_does_not_retry_ambiguous_service_unavailable
+            test_standby.py::test_admin_capture_retries_only_pre_admission_busy_with_same_identity
+            test_standby.py::test_admin_capture_never_replays_unclassified_errors
+            test_standby.py::test_admin_capture_does_not_replay_unknown_transport_outcome
+            test_standby.py::test_admin_capture_admission_budget_includes_request_and_sleep
+            test_standby.py::test_admin_capture_can_outlive_server_preflight_without_replay
+            test_standby_replication_startup.py::test_startup_write_reconciles_without_resubmission
+            test_standby_replication_startup.py::test_startup_write_rejects_other_unavailable_outcomes
+            test_standby_replication_startup.py::test_pending_answer_withdrawal_requires_exact_confirmation
+            # Derived grants and statement pages
+            test_encrypted_split_access.py::test_split_grant_evidence
+            test_context_sources_auth.py::test_public_graph_control_only_waits_for_matching_readiness
+            test_context_sources_auth.py::test_publication_progress_exposes_only_closed_status_and_counts
+            test_context_sources_auth.py::test_summary_revocation_rejects_partial_delivery_and_unavailable_responses
+            test_encrypted_statement_pages.py::test_statement_page_roster_uses_physical_order_and_all_voters
+            test_encrypted_statement_pages.py::test_statement_page_tail_evidence
+            # Managed SQL admission, recovery and checkpoint replacement
+            test_managed_enrollment.py::test_managed_point_receipt_reconciles_only_the_original_operation
+            test_managed_enrollment.py::test_managed_document_get_preserves_the_first_access_decision
+            test_managed_enrollment.py::test_managed_document_batch_never_retries_an_ambiguous_reply
+            test_managed_enrollment.py::test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe
+            test_managed_enrollment.py::test_checkpoint_data_leader_surfaces_failed_authorization
+            test_managed_enrollment.py::test_checkpoint_reopen_refreshes_reports_and_requires_a_new_term
+            test_managed_enrollment.py::test_checkpoint_prefix_requires_all_voters_in_one_report
+            test_managed_enrollment.py::test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart
+            test_managed_enrollment.py::test_managed_pgwire_startup_retries_only_before_a_session_exists
+            test_managed_enrollment.py::test_managed_pgwire_startup_propagates_unproven_refusals
+            test_managed_enrollment.py::test_managed_pgwire_startup_does_not_extend_connection_budget
+            test_managed_enrollment.py::test_managed_enrollment_retries_only_a_proven_prefix_refusal
+            test_managed_enrollment.py::test_managed_fixture_publication_preserves_private_config
+            test_managed_enrollment.py::test_prepared_managed_point_preserves_uncertain_outcomes
+            test_managed_enrollment.py::test_enrollment_observer_recovers_an_interrupted_read_after_voter_loss
+            test_managed_enrollment.py::test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values
+            test_managed_enrollment.py::test_checkpoint_recovery_requires_fresh_complete_directional_tls_records
+            test_managed_enrollment.py::test_reopened_managed_row_only_retries_an_idle_read
+            test_managed_enrollment.py::test_seed_write_recovers_only_an_observed_commit
+            test_managed_enrollment.py::test_restore_leases_observes_renewal_and_independent_owners
+            test_managed_enrollment.py::test_cohort_tls_reuse_requires_two_accepted_batches_on_one_listener
+            test_managed_enrollment.py::test_selected_generation_audit_rejects_writes_and_propagates_refusal
+            test_managed_enrollment.py::test_managed_update_ticket_recovery
+            test_managed_enrollment.py::test_checkpoint_suffix_reuses_only_the_ticket_request
+            test_managed_enrollment.py::test_reader_grant_reconciles_only_the_original_transition
+            test_managed_enrollment.py::test_managed_buffered_read_retries_only_one_idle_refused_statement
+            test_managed_enrollment.py::test_managed_buffered_select_preserves_plans_and_rejects_mutations
+            test_managed_checkpoint_replacement.py::test_owner_failure_observes_only_current_action_tags
+            test_managed_checkpoint_replacement.py::test_activation_roster_checks_the_enrolled_verifier_on_each_slot
+            test_managed_checkpoint_replacement.py::test_checkpoint_operator_responses_exclude_previous_and_unrelated_calls
+            test_managed_checkpoint_replacement.py::test_replacement_preserves_survivor_slots_for_every_spare_and_leader
+            test_managed_checkpoint_replacement.py::test_ballot_waits_for_successor_reports_at_the_measured_term
+            test_managed_checkpoint_replacement.py::test_pending_checkpoint_evidence_is_scoped_to_current_requests_and_voters
+            test_managed_checkpoint_replacement.py::test_checkpoint_operator_reopens_only_the_pinned_command
+            test_managed_checkpoint_replacement.py::test_checkpoint_operator_observes_only_the_pinned_live_policy
+            test_managed_checkpoint_replacement.py::test_proposal_only_repeats_an_explicit_wait_on_the_same_raft_cut
+            test_managed_checkpoint_replacement.py::test_stopped_successors_cover_retained_payloads_and_staging
+          )
+          uv run --locked python -m pytest -q "${checks[@]}"
+
       - name: Check offline standby recovery and verifier archive admission
         if: needs.changes.outputs.zig_tests == 'true'
         env:
