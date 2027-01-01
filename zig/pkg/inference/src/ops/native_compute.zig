@@ -29850,23 +29850,34 @@ const Q4_0Pairs = struct {
             const d1 = decodeFp16Le(pb[2], pb[3]);
             ws[b][i] = .{ d0, d1, d0, d1 };
         };
-        for (first_pair..end_pair) |q| {
-            var acc: [n]F32x4 = @splat(@splat(0));
-            for (0..row_blocks) |b| {
+        // Two row pairs at a time share each operand load.
+        var q = first_pair;
+        while (q + 2 <= end_pair) : (q += 2) rowPairsAt(n, 2, x, &ops_, &ws, bias, output, rows, out_dim, q, p0);
+        if (q < end_pair) rowPairsAt(n, 1, x, &ops_, &ws, bias, output, rows, out_dim, q, p0);
+    }
+
+    inline fn rowPairsAt(comptime n: usize, comptime m: usize, x: RowPairs, ops_: *const [q4_0_raw_matmul_max_row_blocks][n][4]U8x16, ws: *const [q4_0_raw_matmul_max_row_blocks][n]F32x4, bias: ?[]const f32, output: []f32, rows: usize, out_dim: usize, q0: usize, p0: usize) void {
+        const row_blocks = x.row_blocks;
+        var acc: [m][n]F32x4 = @splat(@splat(@splat(0)));
+        for (0..row_blocks) |b| {
+            inline for (0..m) |k| {
+                const q = q0 + k;
                 const a: *const [64]u8 = x.values[(q * row_blocks + b) * 64 ..][0..64];
                 const av = [4]U8x16{ a[0..16].*, a[16..32].*, a[32..48].*, a[48..64].* };
                 const rs = x.scales[q * row_blocks + b];
                 inline for (0..n) |i| {
                     var dot: I32x4 = @splat(0);
                     inline for (0..4) |j| dot = aarch64Smmla(dot, av[j], ops_[b][i][j]);
-                    acc[i] = @mulAdd(F32x4, rs * ws[b][i], @as(F32x4, @floatFromInt(dot)), acc[i]);
+                    acc[k][i] = @mulAdd(F32x4, rs * ws[b][i], @as(F32x4, @floatFromInt(dot)), acc[k][i]);
                 }
             }
-            const r0 = 2 * q;
+        }
+        inline for (0..m) |k| {
+            const r0 = 2 * (q0 + k);
             const paired = r0 + 1 < rows;
             inline for (0..n) |i| {
                 const o = 2 * (p0 + i);
-                var v = acc[i];
+                var v = acc[k][i];
                 if (bias) |values| v += F32x4{ values[o], values[o + 1], values[o], values[o + 1] };
                 output[r0 * out_dim + o] = v[0];
                 output[r0 * out_dim + o + 1] = v[1];
