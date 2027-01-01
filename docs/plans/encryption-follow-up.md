@@ -410,8 +410,10 @@ Cypher enabled. Cardinality estimates stay 64-bit on wasm32.
 The text-only graph walk reached scoring. A filtered named dense
 embedding returned HTTP 422 before scoring on the next walk.
 `38aa51c0e6` binds its predicate to the retained text primary.
-The dense and sparse tests also check exclusion, deletion after
-capture and revocation before delivery. Live qualification is open.
+All 382 statement tests passed in 42 steps (log `e4d38bce12ed`),
+including both vector types with exclusion, deletion after capture
+and revocation before delivery. The wide cardinality regression also
+passed. Live graph qualification is open.
 
 The second 16-case transfer run on `722529ef08c2` passed the workloads
 but failed report validation. A two-case rerun identified the document
