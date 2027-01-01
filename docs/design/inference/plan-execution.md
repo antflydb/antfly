@@ -28465,6 +28465,176 @@ pass, and `scripts/check_pruned_builds.sh --jobs 2` on it: 68 builds, 0 failed. 
   The device peak is level with the base, so it was left; it is the next
   candidate for the memory item below.
 
+### Gemma 4 on CUDA: DiffusionGemma text at depth, A4B at its window, E2B/E4B chunks and media memory, 2027-01-01
+
+Branch `plan-2106-gemma-cuda5` (on plan-2106 `be7344dd2b`). GB10, ReleaseFast
+full installs (`base` = plan-2106 `be7344dd2b`, `new` = this branch), exclusive
+priority lane, quiet GPU before each server, no gate window, vLLM 0.35 and
+llama.cpp v1.2.0 rerun in the same session. Every row of ours is the planned
+path (planned prefill, planned refinement passes, planned decode); there is no
+non-plan route left for these models.
+
+**Where DiffusionGemma's time went.** A sync-after-launch profile (a temporary
+patch that wraps `cuLaunchKernel` with a stream synchronize on each side and
+sums by kernel; graphs off; dev CLI `diffusion_gemma generate`) of the
+31,770-token prefill replay (10.4 s, 8.85 s of our kernels; cuBLASLt GEMMs are
+not counted):
+
+| Kernel | ms | Calls |
+|---|---:|---:|
+| grouped flash attention, width 512 (global layers) | 2,368 | 20 |
+| BF16 grouped experts, gated | 1,614 | 116 |
+| BF16 grouped experts, weighted down | 1,098 | 116 |
+| `antfly_elementwise_broadcast_f32` (router scale) | **939** | 116 |
+| RMS norms (weighted) | 492 | 584 |
+| F32 to BF16 GEMM inputs | 444 | 692 |
+| other elementwise | 311 | 348 |
+| grouped flash attention, width 256 (sliding layers) | 301 | 100 |
+
+Two of these were waste or reachable without arithmetic change:
+
+- The router input was `rmsNormBare(x) * router_scale / sqrt(width)`; the
+  multiply went to the rank-8 generic broadcast kernel (local-array index math),
+  3.5 ms for a 3,584 x 2,816 multiply. The weighted RMS norm computes
+  `(x * inverse RMS) * weight`, the same two roundings in the same order, so
+  `rmsNorm(x, router_scale)` replaces the bare norm and the multiply with
+  identical bits (new test: "DiffusionGemma router norm with its scale equals
+  the bare norm times the scale bit for bit on CUDA").
+- The width-512 flash kernel took 32 (row, query head) pairs a CTA with eight
+  warps and about 218 registers a thread. A 64-pair entry
+  (`antfly_unmasked_gqa_flash_hd512_r64_f16kv_f32`, sixteen warps, four groups
+  of 16 rows) stages each key/value tile for twice the rows; each row's
+  arithmetic is unchanged, so outputs are bit-identical (0 differing words in
+  the standalone harness on every shape below; new test "CUDA width-512
+  grouped flash gives the same bits with 64 rows a CTA as with 32"). It spills
+  (128 registers a thread at 512 threads; 360 bytes stored, 976 loaded) and is
+  still faster where there are enough CTAs. Standalone `nvcc` harness over the
+  shipped PTX, ms:
+
+  | Shape (16 heads, 2 KV heads) | 32 rows | 64 rows | 64 / 32 |
+  |---|---:|---:|---:|
+  | canvas 256 over 3.7k keys | 0.923 | 0.978 | 1.06 |
+  | canvas 256 over 32k keys | 7.83 | 8.23 | 1.05 |
+  | canvas 256 over 120k keys | 33.1 | 31.4 | 0.95 |
+  | causal 8,192 at 24,576 | 236.6 | 186.9 | 0.79 |
+  | causal 512 at 261,632 | 149.1 | 115.5 | 0.77 |
+  | causal 2,048 at 260,096 | 575.7 | 424.3 | 0.74 |
+  | causal 4,096 at 258,048 | 1,143.1 | 864.5 | 0.76 |
+
+  The launcher takes 64 rows when the 64-row CTAs fill at least three waves of
+  the device's multiprocessors (`takesWideRows`); a 256-row canvas keeps 32.
+  The same kernel serves A4B's, E2B's and E4B's planned prefill of 512 rows and
+  more and DiffusionGemma's prompt chunks.
+
+**Memory.** The encoded prefix was kept twice: F32 keys and values, plus the F16
+rows attention reads (made from the F32 rows once per encode). Each encode also
+built the joined F32 cache beside the old one. The cache is now only the F16
+rows (`groupedAttentionRetainF16`, a new `ComputeBackend` entry: the kept tail of
+the F16 prefix copied, the new F32 rows converted exactly as
+`groupedAttentionKeysF16` converts them), so attention reads the same values
+(test "CUDA retained F16 key rows equal the F16 rows of the F32 cache they
+replace"; pass counts per prompt are identical between base and new on every
+nonce below). Metal keeps the F32 path (no such entry). The admission estimate
+charges two bytes an element where the entry exists.
+
+The opt-in 8 GiB temporary cache is not needed: on the planned forward the
+31,770-token recording prefill took 10.93 and 11.18 s with the default cache and
+10.84 s with `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=8192` (replays 8.83 to 8.91 s
+in all three), so the churn it removed is gone (plan-arena replays and the
+request high-water reuse). The media-only widening to 3 GiB
+(`MediaTemporaries`, sized for the deleted source tower's score planes) is
+removed.
+
+**Text against vLLM** (`diffusion_depth.sh` through `dgfinal.sh`, 512 tokens,
+end of turn ignored, the same nonces on every arm). Pass counts are a property
+of each prompt (ours are deterministic; vLLM's vary run to run), so the
+31,770-token row uses 16 prompts:
+
+| Prompt tokens | Prompts | Base, s | New, s | vLLM, s | New / vLLM | Passes: new / vLLM | Prefill, s: new / vLLM | Pass, ms: new / vLLM | Device MiB: base / new / vLLM |
+|---:|---:|---:|---:|---:|---:|---|---|---|---|
+| 122 | 16 | | 2.14 (median) | 2.21 | 0.97 | 161 / 202 | 0.19 / 0.16 | 208 / 173 | 50,075 / 50,075 / 65,213 (pool) |
+| 3,480 | 3 | 3.69 | 3.44 | 3.11 | 1.11 | 27 / 38 | 0.93 / 0.86 | 214 / 183 | 53,392 / 51,231 / 68,203 (pool) |
+| 31,770 | 16 | | **266.9 (sum)**, 17.18 (median) | 281.5 (sum), 16.36 (median) | 0.95 (sum) | 435 / 457 | 8.89 / 10.48 | 260 / 253 | 62,581 / 52,542 / 65,213 (pool) |
+| 119,630 | 1 (nonce 1001) | 73.9 | **61.4** | 88.1 (job2), 91.5 (finC) | 0.70 | 17 / 19 | 54.6 / 78.2 | 364 / 457 | 71,647 / 56,241 / 58,047 |
+
+Base rows are the plan-2106 `be7344dd2b` build (`job1`/`job2`/`finA`); its pass
+counts equal new's on every shared nonce (same arithmetic). The 122- and
+31,770-token 16-prompt rows include each server's first request (ours: the
+model load at 122 tokens, excluded from the median; the recording of each new
+chunk shape at 31,770, 12.6 s instead of 8.9 s of prefill, included in the
+sum). vLLM's device figure is its preallocated pool where marked; at 119,630
+tokens its nvidia-smi peak was 58,047 MiB (`job2`). vLLM's first 119,630-token
+request in the later run took 372 s while the host was short of memory (other
+tenants' builds) and is discarded.
+
+
+**A4B at its window** (`a4b.sh`, one request each after a 126-token warm-up,
+261,774 prompt tokens, 65 tokens):
+
+| Arm | Prefill, s | Decode, ms/token | Device MiB |
+|---|---:|---:|---:|
+| base (32-row flash) | 229.6 | 38.86 | 20,857 |
+| new (64-row flash) | **185.3** | 38.94 | 20,857 |
+| llama.cpp | 240.9 | 39.38 | 19,881 |
+
+Prefill went from 5% behind llama.cpp's 2026-12-24 figure to 23% ahead; device
+memory is 4.9% over llama.cpp's. One request an arm.
+
+**E2B and E4B prompt chunks** (`chunks.sh`, planned prefill, idle chunk size set
+per server, 5 requests a depth, ms):
+
+| Model | Prompt | 512 rows | 1,024 rows (default) | 2,048 rows | llama.cpp |
+|---|---:|---:|---:|---:|---:|
+| E2B | 3,480 | 140.5 | 136.1 | 135.7 | 184.6 |
+| E2B | 13,830 | 568.9 | 541.1 | 552.3 | 730.6 |
+| E4B | 3,480 | 395.4 | 372.0 | 372.5 | 476.6 |
+| E4B | 13,830 | 1,626.4 | 1,497.7 | 1,488.9 | 1,872.5 |
+
+A chunk beyond its rows costs about 1 ms (E2B; E4B 1.3 ms between 1,024 and
+2,048 rows), not 8 to 11: E4B's 512-row chunks are slower per row (about 6 ms a
+chunk), which is GEMM shape, and the default is 1,024. Nothing to fix. Device
+peaks 1.80 to 1.96 GB (E2B) and 3.35 to 3.74 GB (E4B) against llama.cpp's 1.87
+and 3.51 GB.
+
+**E2B and E4B media, device peak** (`media_peak.py`: the server session's
+processes, so the worker that holds the device memory; invoice 1440 x 432 and
+jfk.wav, one pixel or sample changed a request, 3 warm-ups, 10 requests,
+one-token answers, ms):
+
+| Model | Input | Ours | llama.cpp | Device MiB ours / llama.cpp |
+|---|---|---:|---:|---|
+| E2B | image | **97.7** | 108.5 | 2,778 / 2,984 |
+| E2B | audio | **57.6** | 71.2 | (same server) |
+| E4B | image | **119.5** | 156.5 | 4,229 / 4,507 |
+| E4B | audio | **80.7** | 120.0 | (same server) |
+
+Both models are 6 to 7% under llama.cpp's device memory and ahead on time.
+
+**What is left on DiffusionGemma text.** A refinement pass is 206 to 216 ms
+against vLLM's 172 to 184 at short and mid prompts (level at 31,770 tokens, ahead
+at 119,630). A conditioned pass's kernels (sync profile, 256 rows, chat prompt):
+137 ms of BF16 grouped experts (90 launches), about 36 ms of everything else we
+launch (1,064 launches: norms, BF16 packing of GEMM inputs, attention, route
+reduce, softmax, the categorical sampler), plus the cuBLASLt projections, which
+this profile does not see. The experts read about as many bytes as the pass's
+touched experts hold, so what separates us from vLLM is the ~1,000 small
+launches and unfused GEMM inputs around them, not one kernel. The first request
+at a new prompt size also records its chunks: the 31,770-token prefill records
+in 10.9 to 11.2 s and replays in 8.8 to 8.9 s.
+
+**Tests** (GB10, Debug `-Dtest-architectures=diffusion_gemma,gpt` test binary
+of `efe9b12838`, shared lane, fixtures set including
+`ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE` and `..._VISION_REFERENCE`; filters
+`DiffusionGemma`, `CUDA temporary cache`, `CUDA retained F16 key rows`, `CUDA
+grouped attention`, `CUDA routed experts over BF16`, `Gemma 4 vision tower`,
+`gemma4 video`, `width-512`, `router`, `flash`): 109 selected, 84 passed, 25
+skipped (Metal or fixture-gated), 0 failed; peak RSS 1.4 GB. `zig build check
+-Dstrip=true` with and without `-Dcuda=true` and
+`scripts/check_pruned_builds.sh --jobs 2` (68 builds, 0 failed) pass on the same
+tree. The grouped flash image was regenerated with
+`regen_cuda_standalone.py --family unmasked_gqa_flash --write` (NVCC 13.0.88)
+after tile codegen; its check passes.
+
 ### Not done
 
 - A video oracle, which needs a working video decoder for transformers

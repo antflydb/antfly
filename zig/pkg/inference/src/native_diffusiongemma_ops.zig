@@ -170,7 +170,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 
     // Raw prompt text, no chat template, no BOS: a correctness/perf harness,
     // not a chat CLI.
-    const encoding = diffusion_media.PromptEncoding{ .limit = 131072, .add_bos = false, .bos = "" };
+    const encoding = diffusion_media.PromptEncoding{ .limit = 262144, .add_bos = false, .bos = "" };
     const prompt_ids = try encoding.tokens(allocator, tokenizer, prompt_text);
     defer allocator.free(prompt_ids);
     if (prompt_ids.len == 0) return error.EmptyPrompt;
