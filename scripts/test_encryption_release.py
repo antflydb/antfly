@@ -205,6 +205,41 @@ def test_native_retirement_requires_each_retained_proof_in_catalog_and_release()
             gate.engine_checks((incomplete + summary).splitlines())
 
 
+@pytest.mark.parametrize(
+    "counts",
+    ["", "; 4/4 tests passed", "; 686/696 tests passed (10 skipped)"],
+)
+def test_maker_counts_are_independent_of_required_custom_runner_passes(counts):
+    summary = "Build Summary: 7/7 steps succeeded" + counts
+    assert require_passes(["1/1 owner.test.required...OK", summary], ("required",)) == [
+        "required"
+    ]
+    with pytest.raises(ValueError, match="required engine regression did not pass"):
+        require_passes(["1/1 owner.test.required...SKIP", summary], ("required",))
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        "6/7 steps succeeded (1 failed); 4/4 tests passed",
+        "7/7 steps succeeded; 3/4 tests passed",
+        "7/7 steps succeeded; 3/4 tests passed (2 skipped)",
+        "7/7 steps succeeded; 3/4 tests passed (1 failed)",
+        "7/7 steps succeeded; 3/4 tests passed (1 crashed)",
+        "7/7 steps succeeded; 3/4 tests passed (1 timed out)",
+        "7/7 steps succeeded; 3/4 tests passed (1 skipped, 1 failed)",
+        "7/7 steps succeeded; 3/3 tests passed (1 skipped)",
+        "7/7 steps succeeded; 4/3 tests passed",
+        "7/7 steps succeeded; 0/0 tests passed",
+    ],
+)
+def test_maker_counts_reject_incomplete_or_contradictory_summaries(counts):
+    with pytest.raises(ValueError, match="unsuccessful encryption component build"):
+        require_passes(
+            ["1/1 owner.test.required...OK", "Build Summary: " + counts], ("required",)
+        )
+
+
 def test_recovery_evidence_distinguishes_test_modules_from_text_in_a_name():
     scope = "SQL scope retirement native drainage fences new commands preserves completion and retains exact cold proof"
     assert scope in migration.CATALOG_RECOVERY_TESTS
