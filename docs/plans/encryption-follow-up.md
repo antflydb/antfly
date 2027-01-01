@@ -50,6 +50,24 @@ and revocation. The CLI below predates those changes.
 | SQL owners on CLI `83bf18629f8b` | All 33 passed together on encrypted APFS in 1,479.31 s. This includes 28 boot and foreign-key cases and five restore-successor cases. | Report `6c66c72cba10` |
 | Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
 
+The native run on CLI `83bf18629f8b` completed 1,705 build steps and
+43 retrieval steps (log `9b0e1d28a3ab`). The 150 component summaries
+recorded 9,863 passes, 13 skips and no failures or leaks. Components
+overlap. The log includes 293 of the 300 required names. Six storage
+handoff checks and the buffered delivery case need a fresh run on the
+updated sources. This log cannot qualify the newer build.
+
+The encrypted QuePaxa document transfer on that CLI timed out during
+decrypted verification after the public read pass. The six unanswered
+GETs establish neither a grant nor a denial. Each recovery pass now
+shares 120 seconds across all rows and reports the row position,
+process exits and error classes on failure. The first access decision
+is final. Successful decryption still requires the exact version and
+contents of each recovered row. The fixture never replays an uncertain
+write. The focused suite passed 44 cases (log `49b90a176248`). The
+offline CI list passed 405 cases in 18.45 s with network calls and
+child processes disabled (log `ea83424bec0f`). A live rerun is required.
+
 On CLI `712570ccae2d`, 32 of 33 SQL owner cases passed. The remaining
 case encountered local address exhaustion while reading boot status
 after a QuePaxa owner restart (log `f126aaf48ffa`). Positive readiness
