@@ -7621,20 +7621,25 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     if (session.backend() != .metal) return;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (std.meta.activeTag(owner.arch_config) != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
-    const policy = session.run_admission orelse return;
-    const model = session.model_lifetime orelse return;
-    const pin = model.retainAdmissionDomain(policy.controller) orelse return;
-    defer pin.release();
     if (comptime !built.has(.whisper)) return built.notBuilt(.whisper);
     const config = owner.arch_config.whisper;
     var receiver = try getComputeBackendWithControl(session, owner.allocator, control);
     defer receiver.deinit();
+    // The decoder's model slots are published for every session, admitted
+    // or not: without them each window copies the decoder's projections
+    // into request slots (on small, the 24 FFN matrices and the token head:
+    // 370 MB of F32 uploads a window) instead of aliasing the model's copy.
     const slots = try owner.allocator.alloc([3]usize, config.decoder_layers);
     defer owner.allocator.free(slots);
     const published = try whisper_arch.PreparedDecoderWeights.prepareModelQkvSlots(&receiver.backend, owner.allocator, config.d_model, slots);
     if (!platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS"))
         _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
+    // The Q/K/V packs below are leased against the model's admission domain.
+    const policy = session.run_admission orelse return;
+    const model = session.model_lifetime orelse return;
+    const pin = model.retainAdmissionDomain(policy.controller) orelse return;
+    defer pin.release();
     const Metal = @import("../ops/metal_compute.zig").MetalCompute;
     // A float16 checkpoint's triples are float16 slots: their pack is made
     // now and is the three weights' only device copy.
