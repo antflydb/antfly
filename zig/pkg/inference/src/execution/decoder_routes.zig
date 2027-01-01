@@ -49,14 +49,13 @@ pub fn metalDeviceOnlyKv(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType)
         (config.ple_hidden_size == 0 and gemma4_runtime.hasQualifiedA4bDecoder(config)));
 }
 
-/// Whether a request is asked to decode through planned steps
-/// (`ANTFLY_GPT_PLAIN_KV=1` for a model `gpt.plainKvServes`). Such a
-/// request reads its KV only through device views of the paged storage: on
-/// Metal a host mirror would make each attention gather the history instead
-/// of reading the device pages (A4B at 3,017 tokens: 0.3 against 93 tok/s),
-/// so its pool keeps the device copy only, as the prepared runtime's does.
+/// Whether a model decodes through planned steps (`gpt.plainKvServes`).
+/// Such a request reads its KV only through device views of the paged
+/// storage: on Metal a host mirror would make each attention gather the
+/// history instead of reading the device pages (A4B at 3,017 tokens: 0.3
+/// against 93 tok/s), so its pool keeps the device copy only.
 pub fn plannedDecodeRequested(config: gpt_mod.Config) bool {
-    return gpt_arch.plainKvServes(&config) and std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+    return gpt_arch.plainKvServes(&config);
 }
 
 pub fn retainsPreparedPromptInputs(backend: runtime.kv.pool.BackendKind, config: gpt_mod.Config) bool {

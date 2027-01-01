@@ -288,9 +288,11 @@ pub const HeadPreparationTrace = struct {
     weight_us: u64 = 0,
 };
 
-/// Task semantics are resolved before this physical dispatch. Scheduling,
-/// cached-prefill reuse and token acceptance remain with their task owner.
-pub const EagerStepRequest = struct {
+/// One decode step through an attached compiled graph (PJRT or an explicit
+/// partition backend). Task semantics are resolved before this dispatch.
+/// Scheduling, cached-prefill reuse and token acceptance remain with their
+/// task owner.
+pub const CompiledGraphStepRequest = struct {
     token_history: []const i64,
     sequence_length: usize,
     generated_tokens: usize,
@@ -304,7 +306,7 @@ pub const EagerStepRequest = struct {
 
 /// A token is a completed selection; logits are owned by the caller's runtime
 /// allocator and retain the ordinary task sampler/grammar path.
-pub const EagerStepResult = union(enum) { token: usize, logits: []f32 };
+pub const CompiledGraphStepResult = union(enum) { token: usize, logits: []f32 };
 
 /// A synchronous host logit window owned by the actual invocation allocator.
 /// Task code may sample rows without reconstructing the physical query layout.
@@ -1231,12 +1233,11 @@ pub const Runtime = struct {
             return error.DeepSeekV4CompressedGraphModeNotSupported;
     }
 
-    /// Resolve eager query geometry from the actual state, then retain the
-    /// original sampled-compiled, greedy-compiled and logits dispatch order.
-    /// This borrows the caller's existing numerical lane; no state advances or
-    /// fallback replay are added, and existing forward observations stay scoped
-    /// to the actual selected callback.
-    pub fn eagerStep(self: *Runtime, state: *NativeDecodeState, request: EagerStepRequest) !EagerStepResult {
+    /// A decode step through the attached compiled graph: its sampled and
+    /// greedy compiled entries, then its logits. A model without a compiled
+    /// graph decodes through planned steps; there is no eager step.
+    pub fn compiledGraphStep(self: *Runtime, state: *NativeDecodeState, request: CompiledGraphStepRequest) !CompiledGraphStepResult {
+        if (self.graph_cache == null) return error.PlannedDecodeUnavailable;
         self.context.cb.drainPrefetchBudget(request.prefetch_drain_budget);
         var physical = BorrowedDecodeStateRuntime.init(state);
         const query_rows = if (physical.kvView() != null and (request.generated_tokens > 0 or !request.has_prefill_logits)) 1 else request.sequence_length;
@@ -2176,9 +2177,11 @@ test "prompt lookup decode rows retain ordinary attention after a rejected suffi
         }
         for (if (verify) @as(usize, 2) else 0..committed.len) |i| {
             if (i != 0) try decoder.appendGenerated(&state, 1);
-            const step = try decoder.eagerStep(&state, .{ .token_history = committed[0 .. i + 1], .sequence_length = i + 1, .generated_tokens = i, .has_prefill_logits = false });
-            defer a.free(step.logits);
-            if (verify) try std.testing.expectEqualSlices(f32, &reference[i], step.logits) else @memcpy(&reference[i], step.logits);
+            var physical = BorrowedDecodeStateRuntime.init(&state);
+            const decode = physical.makeDecodeContext(i + 1, 1);
+            const step = try decoder.forwardLastLogits(committed[i .. i + 1], 1, i + 1, &decode);
+            defer a.free(step);
+            if (verify) try std.testing.expectEqualSlices(f32, &reference[i], step) else @memcpy(&reference[i], step);
         }
     }
 }
@@ -2575,62 +2578,6 @@ test "physical decoder Native head rows preserve borrowed source selected slice 
 
 test "physical decoder Metal head rows preserve borrowed source selected slice and one-time prepared tail transfer" {
     try @import("../ops/media_residency_test.zig").onMetal(populateDeviceStepWeights, checkPhysicalHeadRows);
-}
-
-fn checkActualEagerStep(backend_value: ComputeBackend, _: ComputeBackend) !void {
-    const a = std.testing.allocator;
-    const backend = &backend_value;
-    const config = @import("../models/gpt.zig").Config{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .vocab_size = 4, .weight_tying = true, .norm_type = .rms_norm, .position_encoding = .rope };
-    const ids = [_]i64{ 0, 1 };
-    const kv = @import("../runtime/root.zig").kv;
-    for ([_]bool{ false, true }) |paged| {
-        var manager = kv.manager.KvManager.init(a);
-        defer manager.deinit();
-        const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 4, .num_kv_heads = 1, .head_dim = 4 });
-        var state = if (paged) NativeDecodeState.initPaged(a, &manager, pool, null) else NativeDecodeState.initContiguous(a);
-        defer state.deinit();
-        try state.notePrefill(ids.len);
-        for ([_]bool{ false, true }) |has_prefill| {
-            const query_rows: usize = if (paged and !has_prefill) 1 else ids.len;
-            var borrowed = BorrowedDecodeStateRuntime.init(&state);
-            const decode = borrowed.makeDecodeContext(ids.len, query_rows);
-            const expected = try gpt_arch.forward(backend, a, config, ids[ids.len - query_rows ..], 1, ids.len, &decode);
-            defer a.free(expected);
-            const before = state.total_tokens;
-            var numerical = Runtime{ .context = .{ .allocator = a, .cb = backend, .gpt_config = &config, .weight_semantics = .traced_decoder } };
-            const actual = try numerical.eagerStep(&state, .{
-                .token_history = &ids,
-                .sequence_length = ids.len,
-                .generated_tokens = if (has_prefill) 0 else 1,
-                .has_prefill_logits = has_prefill,
-                // Both compiled variants must cleanly decline on this actual
-                // uncompiled model and preserve the original logits path.
-                .compiled_sampling = if (has_prefill) .{ .temperature = 0.7 } else null,
-                .compiled_sampling_eligible = has_prefill,
-                .compiled_greedy_eligible = !has_prefill,
-            });
-            const logits = switch (actual) {
-                .token => return error.UnexpectedEagerToken,
-                .logits => |values| values,
-            };
-            defer a.free(logits);
-            // The eager step projects only the last row; the oracle projects
-            // every query row. GEMM row tiling may round those differently.
-            const want = expected[(query_rows - 1) * config.vocab_size ..];
-            try std.testing.expectEqual(want.len, logits.len);
-            for (want, logits) |w, got| try std.testing.expectApproxEqRel(w, got, 1e-6);
-            try std.testing.expectEqual(before, state.total_tokens);
-        }
-    }
-}
-
-test "physical decoder Native eager step keeps actual KV query geometry compiled declines and task state" {
-    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
-    try @import("../ops/media_residency_test.zig").onNative(populateDeviceStepWeights, checkActualEagerStep);
-}
-
-test "physical decoder Metal eager step keeps actual KV query geometry compiled declines and task state" {
-    try @import("../ops/media_residency_test.zig").onMetal(populateDeviceStepWeights, checkActualEagerStep);
 }
 
 fn checkActualPendingCandidate(cb_value: ComputeBackend, _: ComputeBackend) !void {
