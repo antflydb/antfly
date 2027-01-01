@@ -3426,12 +3426,15 @@ fn exerciseTypedOutcome(compact: bool) !void {
         var stale = second;
         stale.cut.hash[0] ^= 1;
         try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        try std.testing.expectError(error.PrefixChanged, p.submitSlotBoundAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
         stale = second;
         stale.config.application += 1;
         try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        try std.testing.expectError(error.PrefixChanged, p.submitSlotBoundAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
         stale = second;
         stale.config.incarnation = @as([32]u8, @splat(1));
         try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        try std.testing.expectError(error.PrefixChanged, p.submitSlotBoundAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
         try std.testing.expectEqual(@as(u64, 1), p.log.committed);
         try dir.rename(cp, dir, "previous", io);
         try dir.createDir(io, cp, .default_dir);
@@ -3498,6 +3501,9 @@ fn exerciseTypedOutcome(compact: bool) !void {
         // the admitted predecessor, ID and payload can resolve the original
         // outcome after reopen and a later write, without a new round.
         try std.testing.expectEqual(@as(u64, 1), (try p.submitAtPrefix(first, 1, "success", rng.random(), 0, &sink, 0)).cut.index);
+        // A client request cannot prove completion of an invocation at
+        // the same position, even if its bytes and low ID bits match.
+        try std.testing.expectError(error.PrefixChanged, p.submitSlotBoundAtPrefix(first, 1, "success", rng.random(), 0, &sink, 0));
         try std.testing.expectError(error.IntentConflict, p.submitAtPrefix(second, 2, "reject", rng.random(), 0, &sink, 0));
         try std.testing.expectError(error.PrefixChanged, p.submitResultAfter(2, 2, "reject", rng.random(), 0, &sink, 0));
         try std.testing.expectError(error.RequestConflict, p.submitAtPrefix(first, 1, "changed", rng.random(), 0, &sink, 0));
@@ -3786,8 +3792,21 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
         try std.testing.expectEqual(3, try receipt.requireSuccess());
         try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(3, 74, "later", &advanced));
         try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(3, 73, "different", &advanced));
+        const before = capture: {
+            try peer.mutex.lock(io);
+            defer peer.mutex.unlock(io);
+            break :capture try peer.appliedPrefixLocked(3);
+        };
         try std.testing.expectEqual(4, try peer.submitSlotBoundResultAfter(3, 11, "success", random.random(), 32, &advanced, 1));
         try std.testing.expectError(error.IntentConflict, peer.submitSlotBoundResultAfter(4, 12, "reject", random.random(), 32, &advanced, 1));
+        // Reconstruct both prefixes from their exact durable results with
+        // no proposal rounds or apply budget, even after a later decision.
+        const after = try peer.submitSlotBoundAtPrefix(before, 11, "success", random.random(), 0, &advanced, 0);
+        try std.testing.expectEqual(4, after.cut.index);
+        try std.testing.expectEqualDeep(try peer.log.prefixHash(4), after.cut.hash);
+        try std.testing.expectError(error.PrefixChanged, peer.submitSlotBoundAtPrefix(before, 12, "success", random.random(), 0, &advanced, 0));
+        try std.testing.expectError(error.IntentConflict, peer.submitSlotBoundAtPrefix(after, 12, "reject", random.random(), 0, &advanced, 0));
+        try std.testing.expectEqual(5, peer.log.committed);
         if (window) |request| {
             try std.testing.expectEqual(6, try peer.submitWindowedAfter(5, request, "success", random.random(), 32));
             try std.testing.expectError(error.ApplicationResultPending, peer.tryWindowedCommandResult(6, request, "success", &advanced));

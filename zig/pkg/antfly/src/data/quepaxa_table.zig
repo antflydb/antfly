@@ -2459,8 +2459,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const quorum = try self.statementWait(read);
-            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
-                self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries,
+            const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{
+                self.peer, prefix, random.int(u64), barrier, random, self.max_rounds, self.sink, self.max_entries,
             });
             const after = try self.captureBaseline(read, null, if (drain) |sealed| sealed.logical else null);
             if (after.index != applied.cut.index or !std.meta.eql(after.hash, applied.cut.hash) or
@@ -2602,7 +2602,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
                 const random = entropy.interface();
                 if (before.point.index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
-                const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, before.admitted, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries });
+                const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, before.admitted, random.int(u64), barrier, random, self.max_rounds, self.sink, self.max_entries });
                 chosen = try self.checkedSplitPrefix(group, applied);
                 if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
                     !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
@@ -2733,7 +2733,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try request.ensureActive();
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
                 const random = entropy.interface();
-                const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, before.admitted, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
+                const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, before.admitted, random.int(u64), bytes, random, self.max_rounds, self.sink, self.max_entries });
                 chosen = try self.checkedSplitPrefix(group, applied);
                 if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
                     !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
@@ -2834,7 +2834,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!protocol.isMountedStatementFloor(active)) return error.UnsupportedRaftBatchProtocolVersion;
                 try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
                 const bytes = try install.preflight(a, store, verifier, target, mounted, config.epoch, capture.prefix.cut.index);
-                _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, capture.prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
+                _ = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, capture.prefix, random.int(u64), bytes, random, self.max_rounds, self.sink, self.max_entries });
             }
             const record = try store.installedStatementRoute(a, group);
             defer record.deinit();
@@ -2912,8 +2912,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer alloc.free(bytes);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
-                self.peer, prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries,
+            const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{
+                self.peer, prefix, random.int(u64), bytes, random, self.max_rounds, self.sink, self.max_entries,
             });
             const after = try observeMountedStatement(ptr, read);
             const proof = after.proof.quepaxa orelse return error.InvalidTimelineOwner;
@@ -4487,7 +4487,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
                 defer a.free(barrier);
-                predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, predecessor, random.int(u128) | 1, barrier, random, self.max_rounds }) catch |err| switch (err) {
+                predecessor = quorum.run(.admission, Peer.submitSlotBoundAfter, .{ self.peer, predecessor, random.int(u64), barrier, random, self.max_rounds }) catch |err| switch (err) {
                     error.PrefixChanged => return error.RestoreStagingProgressChanged,
                     else => return err,
                 };
@@ -4569,7 +4569,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, context_protocol });
                     const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, context_protocol);
                     defer self.peer.alloc.free(barrier);
-                    _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, observation.prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries });
+                    _ = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, observation.prefix, random.int(u64), barrier, random, self.max_rounds, self.sink, self.max_entries });
                     _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
                     if (!token.equals(try self.requireLocalWork(observation))) return error.ShardWorkChanged;
                     if (try projection.raftBatchProtocolVersionForRequest(token.group) < context_protocol) return error.UnsupportedRaftBatchProtocolVersion;
@@ -4699,13 +4699,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                 };
                 const command = claim.encode();
-                const applied = quorum.run(.admission, Peer.submitSlotBoundResultAtPrefix, .{
+                const applied = quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{
                     self.peer, prefix, nonce, &command, random, self.max_rounds, self.sink, self.max_entries,
                 }) catch |err| switch (err) {
                     error.PrefixChanged => return error.ShardWorkChanged,
                     else => return err,
                 };
-                break :chosen applied;
+                break :chosen applied.cut.index;
             };
             var observation: WorkObservation = .{ .mount = self };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
@@ -4825,7 +4825,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!try needsProtectedCompactionBarrier(active)) return prefix;
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, protected_snapshot_decoder_version);
                 defer self.peer.alloc.free(barrier);
-                _ = self.peer.submitAfter(prefix, random.int(u128) | 1, barrier, random, self.max_rounds) catch |err| switch (err) {
+                _ = self.peer.submitSlotBoundAfter(prefix, random.int(u64), barrier, random, self.max_rounds) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };

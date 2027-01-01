@@ -1089,6 +1089,14 @@ const MountedApplyGate = struct {
     }
 };
 
+fn expectSlotBoundDecision(replica: anytype, index: u64) !void {
+    const peer = &replica.peer;
+    try peer.mutex.lock(peer.io);
+    defer peer.mutex.unlock(peer.io);
+    const decision = try replica.log.committedPosition(index);
+    try std.testing.expect(try replica.log.matchesCommittedSlotBound(index, decision.value));
+}
+
 test "QuePaxa routed rows survive a linked owner restart" {
     // This fixture invokes the linked native storage path directly while
     // another peer is inside checkpoint apply. Use the same stack budget
@@ -7029,6 +7037,10 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(.installed, try successor.baselinePhase(group));
             const installed = try successor.observeStatement(request);
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
+            // A drain and its matching installation survive compaction
+            // without allocating client receipts in either configuration.
+            try expectSlotBoundDecision(voters[1].replica, committed.index);
+            try expectSlotBoundDecision(voters[1].replica, installed.proof.applied_index);
             try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);
             try std.testing.expectEqual(recovered.primary_root, installed.observed.progress.binding.root);
             // Simulate recovery from the previous owner selection after

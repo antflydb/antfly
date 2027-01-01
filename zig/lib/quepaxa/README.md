@@ -490,6 +490,13 @@ has no expiry. For bounded retries, the [server-issued key](#ordered-log)
 binds its validity to an ordered slot range. Voters reject expired keys
 before execution, including after a cold restart.
 
+The job voter group recovers claims, source grants, conditional writes
+and deletions from its replicated job projection. It binds these internal
+commands to their positions, including when ownership returns to the
+original node. The data group does the same for timeline drains and
+installation and for decoder barriers. A keyed transaction recovery command
+retains its deterministic request ID.
+
 Hosted data workers also bind private split imports, restore staging, hidden
 foreign-key child mutations, schema publication, and retired merge source
 release to their executing slots. Their callers recover from the durable

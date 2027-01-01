@@ -1611,11 +1611,23 @@ pub fn Peer(comptime Log: type) type {
         /// alone says nothing about whether the admitted history changed.
         pub fn submitAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !AppliedPrefix {
             const index = try self.chooseAtPrefix(admission, request_id, bytes, random, max_rounds);
+            return self.applyChosenPrefix(index, Log.digest(request_id, bytes), sink, max_entries);
+        }
+
+        /// Internal transitions recover from their projection at a verified
+        /// prefix. They need the same authorization and proof of application
+        /// as a keyed write, without a permanent client lookup entry.
+        pub fn submitSlotBoundAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !AppliedPrefix {
+            const index = try self.chooseSlotBoundAtPrefix(admission, nonce, bytes, random, max_rounds);
+            return self.applyChosenPrefix(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
+        }
+
+        fn applyChosenPrefix(self: *Self, index: u64, value: u256, sink: anytype, max_entries: usize) !AppliedPrefix {
             try self.applyThrough(index, sink, max_entries);
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const applied = try self.appliedPrefixLocked(index);
-            try sink.checkResult(self.log.config.group, index, Log.digest(request_id, bytes), applied.cut.hash);
+            try sink.checkResult(self.log.config.group, index, value, applied.cut.hash);
             return applied;
         }
 
@@ -1646,13 +1658,6 @@ pub fn Peer(comptime Log: type) type {
                 else => return err,
             };
             if (!std.mem.eql(u8, &hash, &admission.cut.hash)) return error.PrefixChanged;
-        }
-
-        /// Claims use slot-bound identity, but their authority also depends
-        /// on the exact application and roster observed at the predecessor.
-        pub fn submitSlotBoundResultAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
-            const index = try self.chooseSlotBoundAtPrefix(admission, nonce, bytes, random, max_rounds);
-            return self.applicationResult(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
         }
 
         pub fn chooseSlotBoundAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
