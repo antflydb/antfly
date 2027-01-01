@@ -2115,13 +2115,18 @@ def released_transfer(case, name, unmatched):
     expected = RELEASE_TRANSFER_CASES[name]
     # Includes any additional catalog or index envelopes on the exact cold cut.
     envelopes = row.get("unchanged_envelopes")
-    if (
-        type(envelopes) is not int
-        or envelopes < expected["verified_data_stores"]
-        or row != dict(expected, unchanged_envelopes=envelopes)
-        or any(type(row[key]) is not type(value) for key, value in expected.items())
-    ):
-        raise ValueError(error)
+    if set(row) != {*expected, "unchanged_envelopes"}:
+        raise ValueError(f"{error} (fields)")
+    if type(envelopes) is not int or envelopes < expected["verified_data_stores"]:
+        raise ValueError(f"{error} (unchanged_envelopes)")
+    # Identify contract drift without echoing untrusted report contents.
+    for field, wanted in expected.items():
+        actual = row[field]
+        if type(actual) is not type(wanted) or actual != wanted:
+            detail = field
+            if type(actual) is int and type(wanted) is int and 0 <= actual < 2**64:
+                detail = f"{field} expected {wanted}, observed {actual}"
+            raise ValueError(f"{error} ({detail})")
     return row
 
 

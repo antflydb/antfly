@@ -5956,6 +5956,9 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
         {"backup_format": "native"},
         {"plaintext_primaries": 3},
         {"plaintext_primaries": 9},  # Omits every control-table replica.
+        {"cold_rows_per_voter": "private sentinel"},
+        {"cold_rows_per_voter": 2**64},
+        {"unexpected": "private sentinel"},
         {"verified_data_stores": 21},
         {"unchanged_envelopes": 41},
         {"restarted_processes": 3},
@@ -5985,8 +5988,12 @@ def test_released_transfer_subset_requires_exact_evidence(tmp_path, fault):
     else:
         prop.set("value", json.dumps(json.loads(prop.get("value")) | fault))
     ET.ElementTree(suite).write(path)
-    with pytest.raises(ValueError, match="released transfer evidence"):
+    with pytest.raises(ValueError, match="released transfer evidence") as error:
         local.verify_results(path, matrix, selection=[name])
+    assert "private sentinel" not in str(error.value)
+    assert str(2**64) not in str(error.value)
+    if fault == {"plaintext_primaries": 9}:
+        assert "plaintext_primaries expected 18, observed 9" in str(error.value)
 
 
 @pytest.mark.parametrize(
