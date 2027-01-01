@@ -38596,14 +38596,14 @@ static size_t antfly_metal_prefill_sg8_rows(size_t head_dim) {
     return head_dim > 128u ? 8u : 32u;
 }
 
-// The description's grid (`prefill_attention.linearGridFrom`): from 8,192
-// keys one dimension, query tile fastest then head, so the threadgroups in
-// flight read one KV head; below it `(tiles, heads)`, which is faster over
-// short histories. The entry maps both to the same tile and head.
-static MTLSize antfly_metal_prefill_sg8_grid(size_t q_len, size_t kv_tokens, size_t num_heads, size_t head_dim) {
+// The description's grid (`prefill_attention.linearGridFrom`): with more
+// than one KV head and from 8,192 keys, one dimension, query tile fastest
+// then head, so the threadgroups in flight read one KV head; otherwise
+// `(tiles, heads)`. The entry maps both to the same tile and head.
+static MTLSize antfly_metal_prefill_sg8_grid(size_t q_len, size_t kv_tokens, size_t num_heads, size_t num_kv_heads, size_t head_dim) {
     const size_t rows = antfly_metal_prefill_sg8_rows(head_dim);
     const size_t tiles = (q_len + rows - 1u) / rows;
-    if (kv_tokens >= 8192u) return MTLSizeMake(tiles * num_heads, 1, 1);
+    if (num_kv_heads > 1u && kv_tokens >= 8192u) return MTLSizeMake(tiles * num_heads, 1, 1);
     return MTLSizeMake(tiles, num_heads, 1);
 }
 
@@ -40181,7 +40181,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_tokens, num_heads, head_dim), MTLSizeMake(128u, 1, 1));
+        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_tokens, num_heads, num_kv_heads, head_dim), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
@@ -49171,7 +49171,7 @@ static int antfly_metal_apply_attention_f32_device(
                     [encoder setBytes:&prefill_params length:sizeof(prefill_params) atIndex:6];
                     [encoder setBytes:&no_spans length:sizeof(no_spans) atIndex:7];
                     [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-                    antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_len, num_heads, head_dim), MTLSizeMake(128u, 1, 1));
+                    antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_len, num_heads, num_kv_heads, head_dim), MTLSizeMake(128u, 1, 1));
                     antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
                     if (frame_owned) {
                         antfly_metal_commit(command_buffer);
@@ -80484,7 +80484,7 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_tokens, num_heads, head_dim), MTLSizeMake(128u, 1, 1));
+        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, kv_tokens, num_heads, num_kv_heads, head_dim), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);

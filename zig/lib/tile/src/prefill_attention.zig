@@ -1258,20 +1258,24 @@ pub fn rowsPerGroup(head_dim: usize) usize {
     return if (head_dim > 128) 8 else 32;
 }
 
-/// Keys from which the launch takes the one-dimensional grid. Over a
-/// one-dimensional grid the threadgroups in flight at once are consecutive
-/// tiles of one head and read one KV head's rows; a two-dimensional grid of
-/// the same tiles is not scheduled row by row, so with two KV heads (A4B's
-/// global layers) its threadgroups in flight read both KV heads' rows. At
-/// 32,768 keys the head_dim-512 kernel ran 6.7% slower over the
-/// two-dimensional grid (7.06 against 7.57 TFLOPS on an M4 Max, 896 rows);
-/// over short histories the one-dimensional grid lost 0.7 to 5 ms a prompt
-/// up to 3,477 tokens. Each threadgroup's arithmetic is the same either way.
+/// Keys from which a launch over several KV heads takes the one-dimensional
+/// grid. Over a one-dimensional grid the threadgroups in flight at once are
+/// consecutive tiles of one head and read one KV head's rows; a
+/// two-dimensional grid of the same tiles is not scheduled row by row, so
+/// with two KV heads (A4B's and E4B's global layers) its threadgroups in
+/// flight read both KV heads' rows. At 32,768 keys the head_dim-512 kernel
+/// ran 6.7% slower over the two-dimensional grid (7.06 against 7.57 TFLOPS
+/// on an M4 Max, 896 rows). Served on an M4 Max, the one-dimensional grid
+/// took E4B's 32,223-token first token from 17,439 to 17,270 ms and left
+/// 8,063 tokens level; with one KV head (E2B) it lost 12 to 25 ms at 16,116
+/// and 32,223 tokens, and A4B lost 0.7 to 5 ms up to 3,477 tokens. Each
+/// threadgroup's arithmetic is the same either way.
 pub const linear_grid_min_keys: usize = 8192;
 
-/// Whether a launch over `kv_tokens` keys takes the one-dimensional grid.
-pub fn linearGridFrom(kv_tokens: usize) bool {
-    return kv_tokens >= linear_grid_min_keys;
+/// Whether a launch over `kv_tokens` keys and `num_kv_heads` KV heads takes
+/// the one-dimensional grid.
+pub fn linearGridFrom(kv_tokens: usize, num_kv_heads: usize) bool {
+    return num_kv_heads > 1 and kv_tokens >= linear_grid_min_keys;
 }
 
 pub fn renderEntry(comptime desc: Prefill) []const u8 {
@@ -1313,6 +1317,10 @@ test "prefill attention renders the row-owned entries" {
     try std.testing.expect(std.mem.indexOf(u8, source, "const uint tiles = (p.q_len + 31u) / 32u;\n    const uint group = grid_group.x + grid_group.y * tiles;\n    antfly_prefill_attention_sg8<96u>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "const uint tiles = (p.q_len + 7u) / 8u;\n    const uint group = grid_group.x + grid_group.y * tiles;\n    antfly_prefill_attention_dsplit<512u>") != null);
     try std.testing.expectEqual(@as(usize, (4 * 1024 + 32) * 4), memoryBytes(128));
+    // The linear grid only for several KV heads over long histories.
+    try std.testing.expect(!linearGridFrom(32768, 1));
+    try std.testing.expect(!linearGridFrom(8191, 2));
+    try std.testing.expect(linearGridFrom(8192, 2));
 }
 
 test "causal paged prefill renders its entries" {
