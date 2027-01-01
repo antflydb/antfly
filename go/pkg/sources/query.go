@@ -25,7 +25,13 @@ type queryFreshness struct {
 
 // A live read can prove that a matching row is visible, but an empty live read
 // cannot prove absence: an acknowledged insert may still be awaiting indexing.
-func (f queryFreshness) readable() bool { return f.Snapshot != "" || f.LiveRead }
+// The two read sources are mutually exclusive.
+func (f queryFreshness) readable() bool {
+	if f.LiveRead {
+		return f.Snapshot == ""
+	}
+	return f.Snapshot != ""
+}
 
 // documentIDsQuery is the tagged native query representation, also valid inside
 // boolean clauses. Bare {"ids": ...} is not accepted by the rc.6 data plane.
