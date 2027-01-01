@@ -2211,6 +2211,17 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertIn(
                 f"{curve}_kp: crypto.sign.ecdsa.{scheme}.KeyPair,", client_source
             )
+        # The call inventory sees any receiver named "math". Keep the two
+        # reviewed scalar signs bound to the actual standard library call
+        # in their original owners, without exempting the receiver globally.
+        numeric_signs = (
+            ("lib/tile/src/vmath.zig", "erfF64", "x"),
+            ("lib/tile/src/q8_1_quantize.zig", "roundHalfAwayCorrection", "v"),
+        )
+        for path, owner, argument in numeric_signs:
+            source = (zig / path).read_text()
+            self.assertIn('const std = @import("std");', source)
+            self.assertIn(f"std.math.sign({argument})", function_flow(source, owner))
         tls = "lib/httpx/src/tls/certificate_compat.zig"
         self.assertCountEqual(
             observed,
@@ -2225,11 +2236,10 @@ class HybridProofPolicy(unittest.TestCase):
                 (tls, "verifyEd25519", "ed25519"),
                 (client, None, "sign:ecdsa"),
                 (client, None, "sign:ecdsa"),
-                # Conditional cursors use a scoped HMAC. The tile operation
-                # is the numeric sign function.
+                # Conditional cursors use a scoped HMAC.
                 ("lib/objectstore/src/conditional_root.zig", "observe", "sign:self/1"),
                 ("lib/objectstore/src/conditional_root.zig", "replace", "sign:self/1"),
-                ("lib/tile/src/vmath.zig", "erfF64", "sign:math/1"),
+                *((path, owner, "sign:math/1") for path, owner, _ in numeric_signs),
             ],
         )
 
