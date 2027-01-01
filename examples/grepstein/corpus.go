@@ -485,10 +485,10 @@ type corpusIndexOptions struct {
 // Loading and staging use the same model references. Only migration may
 // supply comparison artifacts or retain evidence from a previous producer.
 func (o *corpusIndexOptions) bindReaderFlags(f *flag.FlagSet) *string {
-	f.StringVar(&o.RecoveryModel, "recovery-model", "", "Pinned alternate Antfly OCR reader")
-	f.BoolVar(&o.ContentAware, "content-aware", false, "Enable content-aware PDF routing with pinned readers")
-	f.BoolVar(&o.Grounding, "grounding", false, "Separate literal PDF text and descriptions with pinned readers")
-	f.StringVar(&o.DetectorModel, "detector-model", "", "Optional pinned Antfly text detector for PDF routing")
+	f.StringVar(&o.RecoveryModel, "recovery-model", "", "Alternate Antfly OCR reader (optional @revision)")
+	f.BoolVar(&o.ContentAware, "content-aware", false, "Enable content-aware PDF routing with Antfly readers")
+	f.BoolVar(&o.Grounding, "grounding", false, "Separate literal PDF text and descriptions with Antfly readers")
+	f.StringVar(&o.DetectorModel, "detector-model", "", "Optional Antfly text detector for PDF routing")
 	return f.String("reader-config", "", "Primary OCR reader JSON file")
 }
 
@@ -513,12 +513,16 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 	if err != nil {
 		return nil, err
 	}
-	if options.RecoveryModel != "" || options.ContentAware || options.Grounding || options.DetectorModel != "" {
-		if profile.Name != "pdf" || language == "" || !pinnedReader(options.RecoveryModel) {
-			return nil, fmt.Errorf("PDF routing requires the pdf profile, --reader-config and a pinned --recovery-model")
+	routed := options.ContentAware || options.Grounding || options.DetectorModel != ""
+	if options.RecoveryModel != "" || routed {
+		if profile.Name != "pdf" || language == "" {
+			return nil, fmt.Errorf("PDF routing requires the pdf profile and --reader-config")
 		}
-		if options.DetectorModel != "" && !pinnedReader(options.DetectorModel) {
-			return nil, fmt.Errorf("--detector-model requires a pinned Antfly detector")
+		if options.RecoveryModel != "" && !validAntflyModel(options.RecoveryModel) {
+			return nil, fmt.Errorf("--recovery-model requires an Antfly reader")
+		}
+		if options.DetectorModel != "" && !validAntflyModel(options.DetectorModel) {
+			return nil, fmt.Errorf("--detector-model requires an Antfly detector")
 		}
 	}
 	if profile.Name == "transcription" && language != "" {
@@ -573,13 +577,15 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			delete(reader, "max_tokens")
 		}
 		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
-		if options.RecoveryModel != "" {
+		if options.RecoveryModel != "" || routed {
 			primary, _ := reader["model"].(string)
-			if reader["provider"] != "antfly" || !pinnedReader(primary) {
-				return nil, fmt.Errorf("PDF recovery requires pinned Antfly primary and recovery readers")
+			if reader["provider"] != "antfly" || !validAntflyModel(primary) {
+				return nil, fmt.Errorf("PDF routing requires an Antfly primary reader")
 			}
-			ocr["recovery_model"] = options.RecoveryModel
-			if options.ContentAware || options.Grounding || options.DetectorModel != "" {
+			if options.RecoveryModel != "" {
+				ocr["recovery_model"] = options.RecoveryModel
+			}
+			if routed {
 				ocr["content_aware"] = true
 			}
 			if options.Grounding {
@@ -593,7 +599,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 				if options.PreserveFrom != "" {
 					ocr["preserve_from"] = options.PreserveFrom
 				}
-				if options.RecoveryDetail {
+				if options.RecoveryDetail && options.RecoveryModel != "" {
 					ocr["recovery_render"] = map[string]any{"dpi": 240, "resolution": "model_input", "max_dimension": 2880, "max_pixels": 6000000}
 				}
 			}
@@ -620,7 +626,9 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			if execution == nil {
 				execution = map[string]any{"max_output_tokens_per_item": 8192}
 			}
-			execution["max_ocr_recovery_regions"] = 4
+			if options.RecoveryModel != "" {
+				execution["max_ocr_recovery_regions"] = 4
+			}
 			execution["batch_items"] = 1
 		}
 		if profile.Name == "images" {
@@ -946,7 +954,7 @@ func corpusLoadCmd(args []string) error {
 		return fmt.Errorf("load accepts only named flags")
 	}
 	if (flagChanged(flags, "recovery-model") && options.RecoveryModel == "") || (flagChanged(flags, "detector-model") && options.DetectorModel == "") {
-		return fmt.Errorf("provide a pinned model for each selected PDF reader or detector")
+		return fmt.Errorf("provide a model for each selected PDF reader or detector")
 	}
 	if *substring && !*create {
 		return fmt.Errorf("--substring-index requires --create-table; use grepstein plan-search to preview an existing table")

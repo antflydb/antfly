@@ -260,6 +260,7 @@ pub const ProviderAttachmentRef = extern struct {
 /// appears in both channels so the host rejects a torn call before borrowing
 /// memory.
 pub const ReadEncodedImagesRequest = struct {
+    expected_reader_publication: ?[32]u8 = null,
     // Older callers omit the task and always request transcription.
     task: enum { read, detect } = .read,
     model: []const u8,
@@ -280,6 +281,7 @@ pub const RasterImageMetadata = struct {
 /// stays in ProviderAttachmentRef so every attachment ABI uses the same
 /// provenance channel.
 pub const ReadRasterImagesRequest = struct {
+    expected_reader_publication: ?[32]u8 = null,
     model: []const u8,
     model_identity: ?[]const u8 = null,
     dimensions: ?u32 = null,

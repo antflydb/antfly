@@ -43,9 +43,9 @@ administration rights. A request without replay might look like this.
 ```
 
 `role` defaults to `reader`. Use `recovery` to replace the installed recovery
-model independently. Antfly accepts an inline registry pin or a separate
-immutable revision. For a hosted reader use its provider-native versioned
-model ID. Keep the same provider, endpoint and credentials. Moving pages to
+model independently. A plain name follows the installation or provider.
+To pin an Antfly registry model, use an inline pin or a separate immutable
+revision. A hosted reader accepts its provider-native model ID. Keep the same provider, endpoint and credentials. Moving pages to
 another provider is an explicit recipe and data access decision.
 
 The execution policy stores the active binding. The model embedded in the
@@ -148,14 +148,33 @@ prompt, credentials, endpoint, connection, or authority to publish.
 
 | Target | Role and behavior |
 | --- | --- |
-| PDF extraction | `reader`, `generator` for a generator-backed read, `recovery`, or `detector`. The other components remain pinned. |
-| Visual descriptions | `captioner` changes the installed caption model. For a hosted generator supply the provider ID and separate immutable `revision`. |
+| PDF extraction | `reader`, `generator` for a generator-backed read, `recovery`, or `detector`. The other selectors stay unchanged. |
+| Visual descriptions | `captioner` changes the installed caption model. A hosted captioner accepts an optional deployment `revision`. |
 | Direct assets | `reader`, `generator`, `extractor`, or `transcriber` selects the matching adapter. A generator-backed extractor keeps its schema. |
 | Classification | `classifier` selects the model of a decision producer or its generator. Embedding-based and ambiguous cascaded decisions need a new recipe. |
 | Stored suggestions | `reviewer` or `captioner` names an existing reader or generator. Review suggestions belong in a separate artifact. They confer no reviewer identity or approval. |
 | Media extraction | `transcriber` changes the transcription adapter. The document manifest does not prove a particular transcription model, so it cannot select `previous_model`. |
 | Query-time scoring and advice | Replace a named reranker, generator or other provider in configuration. These calls have no stored results to replay. |
 | Embedding | Build a compatible vector index generation, backfill, qualify retrieval and switch the alias. Never mix vector spaces through model replacement. |
+
+A replacement stores exactly the requested selector. It never copies a discovered
+revision into configuration or triggers replay when a provider changes weights.
+Record reported execution provenance separately. A previous-model scan requires
+attributable output. A name can identify the configured invocation but cannot
+distinguish two installations of the same name. Missing evidence, seeds and
+human corrections cannot be used as execution receipts.
+
+For embeddings, a plain name is an operator guarantee that document and query
+encoders remain compatible. An explicit pin still selects that revision.
+A cache key includes the effective endpoint, credentials, model, input settings,
+task and dimensions. A planned document batch derives that shared identity once,
+then hashes each exact input. A published revision partitions the cache even if
+a legacy endpoint cannot enforce it. In that case it is only an observation.
+Never send a cache digest as a model pin. A known change invalidates reuse across
+generations. Equal dimensions alone do not establish compatibility. For an
+incompatible change, build a replacement index and backfill it with the matching
+encoder, validate retrieval, then switch the alias and retain the old index
+for rollback. Automatic embedding-space migration is tracked in #2353.
 
 For example, the following change revisits only suggestions attributable to
 the outgoing reviewer on a separate machine-generated advice artifact.
