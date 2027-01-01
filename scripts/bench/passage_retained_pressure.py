@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -735,13 +736,35 @@ def incomplete_receipt(rc, opened, passes, partial, before, after):
     )
 
 
+def ordered_digest(digests, reverse):
+    """Bind results to the original selected plan, even when dispatch is reversed."""
+    return hashlib.sha256(
+        b"".join(reversed(digests) if reverse else digests)
+    ).hexdigest()
+
+
 def measure(args):
-    root = args.root.resolve(strict=True)
     copies = None
     if args.layout:
         if os.environ.get("ANTFLY_BENCH_RETAINED_STAGE_IO") != "1":
             raise ValueError("layout requires stage instrumentation")
         copies = layout_selection(args.plan, args.layout, args.queries)
+    if not args.reverse:
+        return run_probe(args, args.plan, copies)
+    if not copies:
+        raise ValueError("reverse requires an authenticated layout")
+    # Select before reversing so a non-divisible stride still compares the
+    # same requests. Keep even the temporary private plan beside its source.
+    source = json.loads(args.plan.read_bytes())
+    selected = [source[i * len(source) // args.queries] for i in range(args.queries)]
+    with tempfile.TemporaryDirectory(dir=args.plan.parent) as work:
+        plan = Path(work) / "reverse.json"
+        plan.write_text(json.dumps(selected[::-1], allow_nan=False))
+        return run_probe(args, plan, copies[::-1])
+
+
+def run_probe(args, plan, copies):
+    root = args.root.resolve(strict=True)
     turnover = None
     if getattr(args, "posting_turnover", False):
         if copies is None or os.environ.get("ANTFLY_BENCH_LEAF_LOOKUPS") != "1":
@@ -833,7 +856,7 @@ def measure(args):
     runner = dict(
         os.environ,
         ANTFLY_BENCH_RETAINED_SHARD=str(root),
-        ANTFLY_BENCH_RETAINED_PLAN=str(args.plan),
+        ANTFLY_BENCH_RETAINED_PLAN=str(plan),
         ANTFLY_BENCH_RETAINED_QUERIES=str(args.queries),
         ANTFLY_BENCH_RETAINED_PASSES=str(args.passes),
         ANTFLY_BENCH_RETAINED_MEMORY_STRIDE=str(args.stride if monitor else 0),
@@ -850,7 +873,7 @@ def measure(args):
         posting = PostingActivity()
         opened = False
         rows = []
-        digest = hashlib.sha256()
+        digests = []
 
         def resume():
             process.stdin.write("+")
@@ -914,7 +937,7 @@ def measure(args):
                         key = bytes(key).decode("ascii")
                     if not re.fullmatch("[a-f0-9]{64}", key):
                         raise ValueError("invalid result digest")
-                    digest.update(bytes.fromhex(key))
+                    digests.append(bytes.fromhex(key))
                     if turnover is not None:
                         row["turnover"] = turnover_counts(
                             row, targets["posting"], turnover
@@ -926,13 +949,13 @@ def measure(args):
                         passes.append(
                             summarize(rows, copies)
                             | {
-                                "digest": digest.hexdigest(),
+                                "digest": ordered_digest(digests, args.reverse),
                                 "posting_requests": posting.totals(),
                             }
                         )
                         posting = PostingActivity()
                         rows = []
-                        digest = hashlib.sha256()
+                        digests = []
                     resume()
                 elif match := re.search(r"FAIL \((?:error\.)?([A-Za-z]{3,64})\)", line):
                     print("probe error", match[1], file=sys.stderr)
@@ -965,6 +988,7 @@ def measure(args):
     result = dict(
         # Keep the assignment hash in the private receipt only. Equal
         # cohort sizes alone cannot detect a different label order.
+        reversed_plan=args.reverse,
         layout_digest=hashlib.sha256(bytes(copies)).hexdigest() if copies else None,
         navigation=navigation,
         release_ns=release_ns,
@@ -996,6 +1020,9 @@ if __name__ == "__main__":
     for name in ("binary", "root", "plan"):
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--queries", type=int, default=408)
+    ap.add_argument(
+        "--reverse", action="store_true", help="Reverse the sampled request order"
+    )
     ap.add_argument(
         "--layout", type=Path, help="Private plan-bound copy multiplicities"
     )

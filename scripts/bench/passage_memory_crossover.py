@@ -172,7 +172,66 @@ def check(
     )
 
 
+HANDOFF = ("control", "replay", "scratch", "trim", "combined")
+
+
+def handoff_settings(arm, count):
+    if arm not in HANDOFF or not 1 <= count <= 512:
+        raise ValueError("invalid handoff configuration")
+    return {
+        "ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES": count,
+        "ANTFLY_EXPERIMENT_CENTROID_READAHEAD": 1,
+        "ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES": 1,
+        "ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES": 1,
+        "ANTFLY_EXPERIMENT_COMPACT_METADATA_READS": 1,
+        "ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM": 1,
+        "ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM": int(arm != "control"),
+        "ANTFLY_EXPERIMENT_DRAIN_IDLE_SCRATCH": int(arm in ("scratch", "combined")),
+        "ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM": int(arm in ("trim", "combined")),
+    }
+
+
+def verify_handoff(lines, samples, arm, count, cache_mib):
+    events = records(lines, "memory_handoff")
+    boundaries = ("caught_up", "before_indexed_search", "indexed", "idle")
+    selected = [s for s in samples if s["phase"] in boundaries]
+    if len(events) != 1 or tuple(s["phase"] for s in selected) != boundaries:
+        raise ValueError("incomplete handoff")
+    event = events[0]
+    if (
+        event["queries"] != count
+        or type(event["elapsed_ns"]) is not int
+        or event["elapsed_ns"] <= 0
+        or type(event["released"]) is not int
+        or event["released"] < 0
+        or any(s["cache_soft"] != cache_mib * 1024**2 for s in selected)
+        or any(type(s["replay_trim_armed"]) is not bool for s in selected)
+    ):
+        raise ValueError("invalid handoff")
+    delta = [s["read_trim_bytes"] for s in selected]
+    if any(type(v) is not int or v < 0 for v in delta) or sorted(delta) != delta:
+        raise ValueError("invalid trim accounting")
+    armed = selected[0]["replay_trim_armed"]
+    if (arm == "control" and any(s["replay_trim_armed"] for s in selected)) or (
+        arm not in ("trim", "combined") and delta[-1]
+    ):
+        raise ValueError("unexpected handoff activation")
+    # A request for a feature is not evidence it ran. Keep negative controls
+    # and blocked attempts distinguishable in the receipt.
+    return dict(
+        event,
+        arm=arm,
+        replay_armed_at_catchup=armed,
+        cold_bytes_before_dense=delta[1] - delta[0],
+        cold_bytes_through_idle=delta[-1] - delta[0],
+    )
+
+
 def compare(control, trial):
+    if control["settings"].get("ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES", 0) != trial[
+        "settings"
+    ].get("ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES", 0):
+        raise ValueError("different lexical workload")
     for key in ("ROWS", "SEED_OFFSET", "TRANSITION_QUERIES"):
         field = "ANTFLY_BENCH_MEMORY_" + key
         if control["settings"][field] != trial["settings"][field]:
@@ -259,6 +318,17 @@ def run(args):
             ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES=1,
             ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=1,
         )
+    if args.handoff:
+        if (
+            args.release
+            or args.transient
+            or args.drain_scratch
+            or args.allocator != "ordinary"
+        ):
+            raise ValueError(
+                "isolate the handoff from allocator and eviction overrides"
+            )
+        settings.update(handoff_settings(args.handoff, args.lexical_queries))
     limit = f"{args.limit_mib}m"
     command = [
         "create",
@@ -307,6 +377,14 @@ def run(args):
         s["transient_first"] for s in summary["samples"] if s["phase"] == "indexed"
     ):
         raise ValueError("no first-use admission bypasses before indexed search")
+    if args.handoff:
+        summary["handoff"] = verify_handoff(
+            log.read_text().splitlines(),
+            summary["samples"],
+            args.handoff,
+            args.lexical_queries,
+            args.cache_mib,
+        )
     result = dict(sha256=args.sha256, settings=settings, **summary)
     if args.reference:
         compare(json.loads(args.reference.read_text()), result)
@@ -328,6 +406,8 @@ if __name__ == "__main__":
     parser.add_argument("--rate", type=int, default=300)
     parser.add_argument("--rows", type=int, default=65536)
     parser.add_argument("--queries", type=int, default=128)
+    parser.add_argument("--handoff", choices=HANDOFF)
+    parser.add_argument("--lexical-queries", type=int, default=128)
     parser.add_argument("--quiet-ms", type=int, default=15000)
     parser.add_argument("--cache-mib", type=int, default=16)
     parser.add_argument("--limit-mib", type=int, default=1024)
