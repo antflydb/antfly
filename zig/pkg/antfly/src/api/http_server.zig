@@ -3701,7 +3701,9 @@ pub const ApiHttpServer = struct {
                 .heap_budget = .{ .backing = platform.allocator.processAllocator(std.heap.smp_allocator), .limit = if (cfg.node_config) |config| config.lake_indexes.text_cache.max_heap_bytes else 256 * 1024 * 1024 },
             },
             .lake_read_cache = @import("antfly_local_sources").serverless_query_lake_serving_cache.Cache.initForNode(owner_alloc, cfg.node_config),
-            .generation_pool = .{ .alloc = owner_alloc },
+            .generation_pool = AgentGeneration.Pool.init(owner_alloc, if (cfg.node_config) |config| config.resources.query.admission else .{
+                .max_concurrent_requests = cfg.query_max_concurrent_requests,
+            }),
             .embedding_provider_runtime = managed_embedder.ProviderRuntime.init(owner_alloc, api_io),
             .mcp_sessions = mcp.InMemorySessionStore.initWithOptions(owner_alloc, api_io, .{
                 .now_ns_fn = protocolStoreNowNs,

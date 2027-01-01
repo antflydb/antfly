@@ -23,28 +23,46 @@ const RequestContext = local.inference_managed_embedder.RequestContext;
 const RequestAdmission = local.common_request_admission.RequestAdmission;
 const Queue = local.storage_resource_manager.DenseWorkAdmission.Queue;
 const limits = @import("antfly_runtime_fs").threaded_io_limits;
+const platform = @import("antfly_platform");
+const QueryAdmission = platform.resource_policy.QueryAdmission;
 
 pool: *Pool,
 submitted: std.atomic.Value(bool) = .init(false),
 
-/// Owned by one API server. Admit the default foreground query budget in
-/// two waves. Waiters sleep on the caller, never on the transport executor.
+/// Owned by one API server. Waiters sleep on the caller, never on the
+/// transport executor. Queue capacity does not allocate more workers.
 pub const Pool = struct {
-    pub const concurrency = 16;
-    pub const max_waiters = 16;
-    // Reserve the full HTTP/1 request/connect/socket task graph, plus a
-    // spare worker per call for the handoff between completed tasks.
-    const network_workers = concurrency * (limits.request_forward_workers_per_request + 1);
+    const workers_per_call = limits.request_forward_workers_per_request + 1;
     alloc: std.mem.Allocator,
     mutex: std.atomic.Mutex = .unlocked,
     network: ?std.Io.Threaded = null,
     researchers: ?std.Io.Threaded = null,
     closing: std.atomic.Value(bool) = .init(false),
-    outstanding: RequestAdmission = .init(concurrency + max_waiters),
-    active: Queue = .{ .capacity = concurrency },
+    outstanding: RequestAdmission,
+    active: Queue,
+
+    pub fn init(alloc: std.mem.Allocator, policy: QueryAdmission) Pool {
+        const cpu_count = if (policy.max_concurrent_generations == 0) platform.process_memory.cpuCapacity().parallelism() else 1;
+        return initForCapacity(alloc, policy, cpu_count);
+    }
+
+    fn initForCapacity(alloc: std.mem.Allocator, policy: QueryAdmission, cpus: usize) Pool {
+        // Model calls spend most of their time waiting on the provider.
+        // Leave room for HTTP/1 connect tasks and completion handoffs.
+        const concurrency: u32 = if (policy.max_concurrent_generations != 0)
+            policy.max_concurrent_generations
+        else
+            @intCast(@min(@max(cpus, 1) *| 4, limits.service / workers_per_call));
+        const queued = policy.max_queued_generations orelse @max(concurrency, policy.max_concurrent_requests -| concurrency);
+        return .{
+            .alloc = alloc,
+            .active = .{ .capacity = concurrency },
+            .outstanding = .init(@as(usize, concurrency) +| queued),
+        };
+    }
 
     fn executor(self: *Pool, lane: *?std.Io.Threaded, workers: usize) *std.Io.Threaded {
-        @import("antfly_platform").sync.lockYielding(&self.mutex);
+        platform.sync.lockYielding(&self.mutex);
         defer self.mutex.unlock();
         if (lane.* == null) lane.* = std.Io.Threaded.init(self.alloc, .{
             .async_limit = .nothing,
@@ -56,11 +74,12 @@ pub const Pool = struct {
     /// Researchers synchronously await generation. They cannot share workers
     /// with either the transport they depend on or unrelated API requests.
     pub fn researchIo(self: *Pool) std.Io {
-        return self.executor(&self.researchers, concurrency).io();
+        return self.executor(&self.researchers, self.active.capacity).io();
     }
 
     fn networkIo(self: *Pool) std.Io {
-        return local.common_threaded_connect_io.io(self.executor(&self.network, network_workers));
+        const workers = @min(limits.service, self.active.capacity *| workers_per_call);
+        return local.common_threaded_connect_io.io(self.executor(&self.network, workers));
     }
 
     pub fn full(self: *const Pool) bool {
@@ -158,10 +177,28 @@ fn admissionError(self: *const @This(), err: anyerror) anyerror {
     return err;
 }
 
+test "httpx agent generation sizes active and queued work independently" {
+    const a = std.testing.allocator;
+    var automatic = Pool.initForCapacity(a, .{ .max_concurrent_requests = 512 }, 4);
+    defer automatic.deinit();
+    try std.testing.expectEqual(16, automatic.active.capacity);
+    try std.testing.expectEqual(512, automatic.outstanding.capacity);
+    var larger = Pool.initForCapacity(a, .{ .max_concurrent_requests = 0 }, 8);
+    defer larger.deinit();
+    try std.testing.expectEqual(32, larger.active.capacity);
+    try std.testing.expectEqual(64, larger.outstanding.capacity);
+    var immediate = Pool.init(a, .{ .max_concurrent_generations = 1, .max_queued_generations = 0 });
+    defer immediate.deinit();
+    const context: RequestContext = .{ .io = std.testing.io, .deadline_ns = null };
+    var only = try immediate.acquire(context);
+    defer only.release();
+    try std.testing.expectError(error.ConcurrencyUnavailable, immediate.acquire(context));
+}
+
 test "httpx agent generation queue returns permits on timeout cancellation and shutdown" {
     const time = @import("antfly_platform").time;
     const io = std.testing.io;
-    var pool: Pool = .{ .alloc = std.testing.allocator, .active = .{ .capacity = 1 }, .outstanding = .init(2) };
+    var pool = Pool.init(std.testing.allocator, .{ .max_concurrent_generations = 1, .max_queued_generations = 1 });
     defer pool.deinit();
     const context: RequestContext = .{ .io = io, .deadline_ns = null };
     var blocker = try pool.acquire(context);

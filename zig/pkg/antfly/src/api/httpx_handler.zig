@@ -29850,7 +29850,7 @@ test "httpx agent generation explicit endpoints do not inherit node credentials"
         var group = std.Io.Group.init;
         try group.concurrent(io, Upstream.serve, .{ &upstream, &failure });
         defer group.cancel(io);
-        var pool: AgentGeneration.Pool = .{ .alloc = a };
+        var pool = AgentGeneration.Pool.init(a, .{});
         defer pool.deinit();
         var runner = AgentGenerationRunner{
             .delivery = .{ .pool = &pool },
@@ -29884,7 +29884,7 @@ test "httpx agent generation linked providers retain precedence and cancellation
         }
     };
     var local = Local{};
-    var pool: AgentGeneration.Pool = .{ .alloc = a };
+    var pool = AgentGeneration.Pool.init(a, .{});
     defer pool.deinit();
     var runner = AgentGenerationRunner{
         .delivery = .{ .pool = &pool },
@@ -29927,7 +29927,7 @@ test "httpx agent generation remote inference retains request deadlines and canc
         var group = std.Io.Group.init;
         try group.concurrent(io, Upstream.serve, .{&upstream});
         defer group.cancel(io);
-        var pool: AgentGeneration.Pool = .{ .alloc = a };
+        var pool = AgentGeneration.Pool.init(a, .{});
         defer pool.deinit();
         var runner = AgentGenerationRunner{
             .delivery = .{ .pool = &pool },
@@ -29999,31 +29999,42 @@ test "httpx agent generation rejects saturation before sending with a retryable 
 
 test "httpx agent generation queues 32 slow requests without occupying shared outbound workers" {
     const a = std.testing.allocator;
-    const count = 32;
+    const platform = @import("antfly_platform");
+    const benchmark = platform.env.getenvUsize("ANTFLY_AGENT_LOAD_REQUESTS");
+    const count = benchmark orelse 32;
+    const active = 16;
+    if (count < 32 or count > 512 or count % active != 0) return error.InvalidBenchmarkSize;
     const Fixture = struct {
+        var start: std.Io.Event = .unset;
         var release: std.Io.Event = .unset;
         var received: std.atomic.Value(usize) = .init(0);
         var failed: std.atomic.Value(bool) = .init(false);
+        var delay_ms: u64 = 0;
+        finished_ns: u64 = 0,
         failure: ?anyerror = null,
 
         fn hold(_: httpx.testing_mod.RequestInfo) !void {
             _ = received.fetchAdd(1, .acq_rel);
             try release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
+            if (delay_ms != 0) try std.testing.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
         }
 
-        fn serve(self: *@This(), upstream: *httpx.TestServer) void {
+        fn serve(self: *@This(), upstream: *httpx.TestServer, requests: usize) void {
             // TestServer's counters are single-threaded. Each acceptor owns
             // its own counters and borrows the shared listening socket.
             var listener = upstream.*;
             var hits = [_]usize{0};
             listener.route_hits = &hits;
-            listener.handleOne() catch |err| {
+            for (0..requests) |_| listener.handleOne() catch |err| {
                 self.failure = err;
                 failed.store(true, .release);
+                return;
             };
         }
 
         fn run(self: *@This(), server: *ApiHttpServer, body: []const u8) void {
+            start.wait(std.testing.io) catch return;
+            defer self.finished_ns = platform_time.monotonicNs();
             request(server, body, 200) catch |err| {
                 self.failure = err;
                 failed.store(true, .release);
@@ -30039,7 +30050,7 @@ test "httpx agent generation queues 32 slow requests without occupying shared ou
             req.body = body;
             var ctx = httpx.Context.init(alloc, std.testing.io, &req);
             defer ctx.deinit();
-            ctx.application_deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_s;
+            ctx.application_deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_s +| delay_ms *| 32 *| std.time.ns_per_ms;
             var handler = AntflyApiHandler{ .api_server = server };
             var response = try handler.retrievalAgent(&ctx);
             defer response.deinit();
@@ -30059,11 +30070,18 @@ test "httpx agent generation queues 32 slow requests without occupying shared ou
     const io = std.testing.io;
     var api = std.Io.Threaded.init(a, .{ .async_limit = .nothing, .concurrent_limit = .limited(8) });
     defer api.deinit();
+    var config = try common_config.Config.parseFromSlice(a,
+        \\{"resources":{"query":{"admission":{"max_concurrent_generations":16,"max_queued_generations":16}}}}
+    );
+    defer config.deinit();
+    config.resources.query.admission.max_concurrent_requests = @intCast(count + 1);
+    config.resources.query.admission.max_queued_generations = @intCast(count - active);
     var status = AuthStatusSource{};
     const reads = table_reads.TableReadSource{ .ptr = undefined, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
     var server = ApiHttpServer.init(a, .{
         .imported_runtime_io = .{ .api = api.io(), .api_network = api.io() },
-        .query_max_concurrent_requests = count + 1,
+        .query_max_concurrent_requests = config.resources.query.admission.max_concurrent_requests,
+        .node_config = &config,
     }, status.iface(), reads, null);
     defer server.deinit();
     var upstream = try httpx.TestServer.startWithBacklog(a, io, &.{.{
@@ -30071,7 +30089,7 @@ test "httpx agent generation queues 32 slow requests without occupying shared ou
         .path = "/v1/chat/completions",
         .assert_request = Fixture.hold,
         .respond = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"slow answer\"},\"finish_reason\":\"stop\"}]}" },
-    }}, count);
+    }}, active * 2);
     defer upstream.deinit();
     // Supply one evidence row so every request produces a final answer in a
     // single model call, without depending on a database or a second round.
@@ -30079,17 +30097,22 @@ test "httpx agent generation queues 32 slow requests without occupying shared ou
         \\{{"query":"answer","stream":false,"queries":[],"messages":[{{"role":"tool","name":"source_search","tool_call_id":"1","content":"evidence"}}],"steps":{{"generation":{{}}}},"generator":{{"provider":"openai","model":"fixture","api_key":"unused","url":"{s}/v1"}}}}
     , .{upstream.baseUrl()});
     defer a.free(body);
-    var callers: [count]Fixture = @splat(.{});
-    var providers: [count]Fixture = @splat(.{});
+    const callers = try a.alloc(Fixture, count);
+    defer a.free(callers);
+    @memset(callers, .{});
+    var providers: [active]Fixture = @splat(.{});
     var serving = std.Io.Group.init;
     defer serving.cancel(io);
     var group = std.Io.Group.init;
     defer group.cancel(io);
     defer Fixture.release.set(io);
-    for (&providers) |*provider| try serving.concurrent(io, Fixture.serve, .{ provider, &upstream });
-    for (&callers) |*caller| try group.concurrent(io, Fixture.run, .{ caller, &server, body });
+    Fixture.delay_ms = if (benchmark != null) platform.env.getenvU64("ANTFLY_AGENT_LOAD_DELAY_MS") orelse 50 else 0;
+    for (&providers) |*provider| try serving.concurrent(io, Fixture.serve, .{ provider, &upstream, count / active });
+    for (callers) |*caller| try group.concurrent(io, Fixture.run, .{ caller, &server, body });
+    const started_ns = platform_time.monotonicNs();
+    Fixture.start.set(io);
     const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
-    while (server.generation_pool.outstanding.stats().in_flight != count or Fixture.received.load(.acquire) < AgentGeneration.Pool.concurrency) {
+    while (server.generation_pool.outstanding.stats().in_flight != count or Fixture.received.load(.acquire) < active) {
         if (Fixture.failed.load(.acquire) or platform_time.monotonicNs() >= deadline) return error.GenerationQueueDidNotFill;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -30111,9 +30134,24 @@ test "httpx agent generation queues 32 slow requests without occupying shared ou
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 200), response.status.code);
     try health.await(io);
-    try std.testing.expectEqual(AgentGeneration.Pool.concurrency, Fixture.received.load(.acquire));
+    try std.testing.expectEqual(active, Fixture.received.load(.acquire));
     Fixture.release.set(io);
     try group.await(io);
+    if (benchmark != null) {
+        const durations = try a.alloc(u64, count);
+        defer a.free(durations);
+        var errors: usize = 0;
+        for (callers, durations) |caller, *duration| {
+            duration.* = caller.finished_ns - started_ns;
+            if (caller.failure != null) errors += 1;
+        }
+        std.mem.sort(u64, durations, {}, std.sort.asc(u64));
+        const rps = @as(f64, @floatFromInt(count * std.time.ns_per_s)) / @as(f64, @floatFromInt(durations[count - 1]));
+        std.debug.print("agent_load n={d} active={d} delay_ms={d} rps={d:.1} p95_ms={d} p99_ms={d} peak_rss_bytes={d} errors={d}\n", .{
+            count,                                                  active,                                                 Fixture.delay_ms, rps, durations[(95 * count - 1) / 100] / std.time.ns_per_ms,
+            durations[(99 * count - 1) / 100] / std.time.ns_per_ms, platform.process_memory.snapshot().peak_resident_bytes, errors,
+        });
+    }
     for (callers) |task| if (task.failure) |err| return err;
     try std.testing.expectEqual(count, Fixture.received.load(.acquire));
     try serving.await(io);
@@ -30139,7 +30177,7 @@ test "httpx agent generation never offers replay after a previous model submissi
         }
     };
     var count = std.atomic.Value(usize).init(0);
-    var pool: AgentGeneration.Pool = .{ .alloc = a };
+    var pool = AgentGeneration.Pool.init(a, .{ .max_concurrent_generations = 1, .max_queued_generations = 0 });
     defer pool.deinit();
     var runner = AgentGenerationRunner{
         .delivery = .{ .pool = &pool },
@@ -30157,7 +30195,6 @@ test "httpx agent generation never offers replay after a previous model submissi
     try serving.await(io);
     try std.testing.expectEqual(@as(usize, 1), count.load(.acquire));
 
-    pool.outstanding.capacity = 1;
     var blocker = try pool.acquire(runner.request_context);
     defer blocker.release();
     try std.testing.expectError(error.GeneratorTransportFailure, runner.iface().executeChain(a, chain, messages));

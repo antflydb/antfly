@@ -38560,10 +38560,16 @@ pub const Query = union(enum) {
 pub const QueryAdmissionConfig = struct {
     /// Maximum concurrent query, search, and retrieval requests in this process. The default is 32. The budget is shared by REST, MCP, retrieval-agent, A2A, and direct API-kernel execution. Full-text, vector, hybrid, graph, aggregation, federated searches, and document scans consume it. Point lookups and operational/control-plane reads remain outside it. Excess HTTP work is rejected immediately with HTTP 429 and Retry-After: 1; asynchronous protocols use their native failure response. Excess work is not queued. Set to 0 to disable query admission. This budget is independent of transport safeguards, write admission, and resources.inference.admission.max_concurrent_requests.
     max_concurrent_requests: ?i64 = null,
+    /// Maximum active agent model calls per API server. Omitting this or setting it to zero selects four calls per available CPU, bounded by the outbound worker budget. Set a lower value for a constrained upstream. Provider rate limits and the overall query admission budget still apply.
+    max_concurrent_generations: ?i64 = null,
+    /// Maximum additional agent model calls waiting for a generation slot. Omit to cover the remaining query budget, with at least one wave of active calls. Zero disables waiting. Queue time counts against the original deadline. Unsent overflow returns retryable HTTP 503 with Retry-After before response streaming starts.
+    max_queued_generations: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "max_concurrent_requests", "max_concurrent_requests", true },
+        .{ "max_concurrent_generations", "max_concurrent_generations", true },
+        .{ "max_queued_generations", "max_queued_generations", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -38575,12 +38581,7 @@ pub const QueryAdmissionConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.max_concurrent_requests) |value| {
-            try jw.objectField("max_concurrent_requests");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 

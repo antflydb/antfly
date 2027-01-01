@@ -34417,6 +34417,22 @@ export interface components {
              * @example 32
              */
             max_concurrent_requests?: number;
+            /**
+             * @description Maximum active agent model calls per API server. Omitting this or
+             *     setting it to zero selects four calls per available CPU, bounded
+             *     by the outbound worker budget.
+             *     Set a lower value for a constrained upstream. Provider rate limits
+             *     and the overall query admission budget still apply.
+             */
+            max_concurrent_generations?: number;
+            /**
+             * @description Maximum additional agent model calls waiting for a generation slot.
+             *     Omit to cover the remaining query budget, with at least one wave
+             *     of active calls. Zero disables waiting. Queue time counts against
+             *     the original deadline. Unsent overflow returns retryable HTTP 503
+             *     with Retry-After before response streaming starts.
+             */
+            max_queued_generations?: number;
         };
         /** @description Operator-owned ceilings shared by all named graph operations in one admitted query. Public requests cannot raise these values. Explored work, scanned anchors, and exact-distinct capacity are request-consumptive; intermediate and retained-state ceilings bound simultaneously live state. */
         GraphExecutionConfig: {

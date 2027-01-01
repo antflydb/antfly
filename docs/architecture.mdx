@@ -106,7 +106,27 @@ Index types form a closed set, and one table can carry any combination of them:
 
 ### Agent request capacity
 
-Each API server runs up to 16 agent generation calls at once and queues up to 16 more in arrival order. A call holds its slot through provider retries and fallback. Queue time counts against the request deadline, and cancellation removes a waiting call. Generation HTTP traffic and parallel research tasks use separate workers so slow models leave the shared outbound HTTP pool available.
+Each API server gives agent generation its own HTTP workers. Parallel research tasks run separately so slow models leave the shared outbound HTTP pool available. A call holds its slot through provider retries and fallback. Waiters enter in arrival order. Queue time counts against the original deadline, and cancellation removes a waiting call.
+
+Configure the active and waiting limits independently under `resources.query.admission`. This example lets up to 128 queries run, with 16 active model calls and space for 112 more to wait.
+
+```json
+{
+  "resources": {
+    "query": {
+      "admission": {
+        "max_concurrent_requests": 128,
+        "max_concurrent_generations": 16,
+        "max_queued_generations": 112
+      }
+    }
+  }
+}
+```
+
+- `max_concurrent_generations` defaults to four calls per available CPU, including Linux container quotas, within the HTTP worker budget. Zero selects this automatic policy. Set a lower limit when the upstream provider has less capacity. An explicit value can be as high as 256. The transport has a separate finite worker budget, and provider rate limits still apply.
+- `max_queued_generations` defaults to the remaining query budget or the number of active slots, whichever is larger. Zero disables waiting. Size the queue for the time clients can afford to wait. For example, 16 active calls with eight-second responses can finish a burst of 32 single-call requests in roughly 16 seconds.
+- `max_concurrent_requests` is the shared foreground query limit. It defaults to 32. Increase it to admit larger bursts, allowing room for other queries. Independent query saturation returns HTTP 429. Waiting calls retain their request state and handler on the threaded HTTP server. The standalone listener also has a separate connection limit of up to 256.
 
 If the queue fills before the agent sends a model request, the server returns HTTP 503 with code `generator_outbound_overloaded`, `retryable: true`, and `Retry-After: 1`. Wait at least one second before retrying. An open SSE stream reports the code and retry guidance in an `error` event. A lost generator response can mean the provider already did the work. The server marks `generator_transport_failure` as non-retryable.
 
