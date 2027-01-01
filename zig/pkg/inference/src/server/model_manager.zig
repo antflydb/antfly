@@ -5932,6 +5932,9 @@ pub const ModelManager = struct {
         if (control) |active| try active.check();
         if (!std.meta.eql(model.managed_publication, try managed_receipt.publicationGeneration(self.allocator, sm.io orelse std.Options.debug_io, model_dir))) return error.ModelArtifactsChanging;
         try model.finishPrimaryConstruction();
+        // Loading frees its parse tables, staging copies and converted
+        // weights; hand those pages back before the model starts serving.
+        _ = platform.allocator.reclaimUnusedProcessMemory();
         unpublished_model_owned = false;
         return self.publishLoadedModel(model, cache_default_alias, a4b_request, sm.gliner_cuda_precision, runtime_id);
     }
