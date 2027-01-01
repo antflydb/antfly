@@ -1367,7 +1367,7 @@ const Step = struct {
                 ends[plane_count] = total_cols;
                 plane_count += 1;
             };
-            if (try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = total_cols, .plane_ends = ends[0..plane_count], .weight_format = format })) |planar| {
+            if (try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = total_cols, .plane_ends = ends[0..plane_count], .weight_format = format, .throughput_rows = self.wide })) |planar| {
                 const stored = try self.keep(planar);
                 var begin: usize = 0;
                 for (parts, widths) |*part, cols| {
@@ -1443,7 +1443,7 @@ const Step = struct {
     }
 
     fn linearAs(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool, format: ops.DenseWeightFormat) !CT {
-        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output, .weight_format = format }));
+        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output, .weight_format = format, .throughput_rows = self.wide }));
     }
 
     /// `seq.histories[ordinal][kind]`'s plan identity: a fresh tensor every
@@ -1706,7 +1706,7 @@ const Step = struct {
         const q_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_heads = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads * self.rows, .cols = text.d_rel }));
-        const relative = try self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads * self.rows, .in_width = text.d_rel, .out_width = text.rel_extent }));
+        const relative = try self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads * self.rows, .in_width = text.d_rel, .out_width = text.rel_extent, .throughput_rows = self.wide }));
 
         const group_index: usize = @intFromBool(visit.group == .sliding);
         const pair = self.seq.planes[group_index][visit.slot];

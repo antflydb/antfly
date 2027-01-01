@@ -3524,6 +3524,64 @@ After the request it holds 21,000 MiB, about 2 GB above its weights.
 Left to attribute: that 2 GB of cached temporaries and arenas, and the
 0.8 GB a request adds beyond its 4.6 GB of KV.
 
+### Inkling 2 on Metal: the ops session against the resident session, 2027-01-01
+
+Metal serving still loads the resident session (`inkling2_session_metal.zig`,
+non-plan); the ops session is `ANTFLY_INKLING2_OPS_SESSION=1` there as on
+CUDA. Moving Metal onto the ops session needs it at least as fast as the
+resident one, so this round measured the two and closed what it found.
+Host: the M4 Max laptop (36 GB), the only host allowed Inkling 2 on Metal.
+Other sessions' builds shared it; every row below is from a window with 80%
+or more memory free and no other build running, and runs that overlapped a
+build (the process paged out: minutes a forward) were discarded.
+
+Storage (code, `Model.servingOptions`): Metal has neither the packed BF16
+projection nor the greedy head, so a BF16 ops step reads about 1.75 GB more
+than the resident session, which stores attention and the vocabulary head
+as Q8_0 blocks (KL 0.0031 against BF16 on wikitext-2, the 2026-12-25
+section). The ops model now stores both as Q8_0 on Metal; CUDA keeps BF16.
+`inkling2 generate --attention-format/--head-format` override it.
+
+Found by the per-encoder trace (`ANTFLY_METAL_TRACE_ENCODER_TIMING=1`): the
+ops backend's routed block-scaled experts ran without the tuned packed
+schedules the resident serving decoder turns on (`useServingSchedules`).
+A 131-token prompt spent its time in the scalar
+`antfly_routed_block_scaled_bf16_grouped_wide` (13 to 21 ms a call, 72
+calls), and one-row decode took the generic per-route kernel instead of
+`antfly_routed_block_scaled_bf16_nvfp4_vector16`. Fix (2544085319):
+`routedExpertsBlockScaled` sets `tuned_packed` on the resident's capability
+check (`appleSimdgroupDeviceDefault`). Calls of up to 64 routes (eight rows)
+all take the per-route vector kernel, so a row's outputs still do not
+depend on the row count there (new test: NVFP4 routed experts give each
+row its one-row bits from 1 to 8 rows). Second (1682851dcc): Metal stores
+Q8_0 rows weights in the dense projection's interleaved four-block layout,
+the resident's Q8 attention storage.
+
+Measured (ReleaseFast dev CLI, `inkling2 generate --plan`, 131-token
+prompt, 64 tokens, warm passes of one process, quiet laptop; path: plan):
+
+| Build | TTFT ms | Decode tok/s | Peak footprint MiB |
+| --- | ---: | ---: | ---: |
+| BF16 attention and head (before) | 1,970–2,160 | 13.3–15.6 (memory pressure) | 18,940 |
+| Q8_0 storage, untuned experts | 1,625–1,650 | 20.9–21.3 | 18,469 |
+| + tuned experts | 440 | 30.1–30.5 | 18,472 |
+| + interleaved Q8_0 | 442 | 32.5–32.7 | 17,933 |
+
+Resident session, served, the same laptop and a quiet window (non-plan):
+404 ms first token and 31.9 ms a token (31.3 tok/s) at 136 tokens, 12.8 s and
+34.6 ms at 3,859 tokens, 18,436 MiB. llama.cpp 1.2.0 served with
+`--load-mode none` (weights resident, as ours are): 655 ms and 32.6 ms at
+134 tokens, 18,432 MiB; its deeper rows overlapped other builds and are not
+used. The resident's 35k request was refused by live-memory admission
+(6.5 GB available, 5.8 GB reserve): on this laptop both servers need
+`--process-memory-budget-mb 23500 --backend-budget-mb 23000
+--combined-budget-mb 23500`, because the dynamic reserve refuses a 21 GB
+load with 24 to 30 GB free (a finding, not fixed).
+
+Not done: the served A/B (ops against resident at 136 / 3,859 / 35k and on
+images) and the default flip, the DSpark timing on Metal, and the pruned
+Debug test run of the new test on a Metal host.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing

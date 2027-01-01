@@ -1873,6 +1873,11 @@ pub const Bf16LinearRequest = struct {
     /// Restored rows equal the weight's, so the outputs do not change. A
     /// call of eight rows or fewer frees every kept restoration.
     restored: RestoredRows = .none,
+    /// The rows need not round as a one-row call of the same row would (a
+    /// prompt's rows): a backend may take its throughput schedule for them,
+    /// such as Metal's matrix tiles. Decode and verification steps leave it
+    /// off, so their rows keep the one-row bits.
+    throughput_rows: bool = false,
 };
 
 pub const RestoredRows = enum { none, keep, last };

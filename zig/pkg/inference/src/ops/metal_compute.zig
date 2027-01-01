@@ -9071,6 +9071,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (request.plane_ends.len > 6) return null;
         const projection: metal_runtime.DenseBf16Projection = .{
             .interleaved_q8_0 = request.weight_format == .q8_0,
+            .prefer_matrix = request.throughput_rows and metal_runtime.appleSimdgroupDeviceDefault(),
             .rows = request.rows,
             .input_width = request.in_width,
             .output_width = request.out_width,
