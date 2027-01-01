@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -139,7 +140,7 @@ def _directory(path, expected):
 
 
 @contextmanager
-def _generation_locks(directory, name, *, staging=False):
+def _generation_locks(directory, name, *, staging=False, create=True):
     """Match generation_lifecycle's nonblocking prepare / publish lock order."""
     names = [name + suffix for suffix in reversed(LOCK_SUFFIXES)]
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
@@ -147,7 +148,7 @@ def _generation_locks(directory, name, *, staging=False):
         # Only the SDK can create these markers in private staging. Its
         # cleanup lock is scoped to the whole parent, unlike reader leases.
         names.append(".antfly-generation-cleanup.lock")
-    else:
+    elif create:
         flags |= os.O_CREAT
     held = {}
     with ExitStack() as stack:
@@ -314,17 +315,28 @@ def _proof(report, config, checks_sha256):
 
 
 def _snapshot(ctx, database):
+    return _pinned_snapshot(ctx, database)[0]
+
+
+def _pinned_snapshot(ctx, database, *, expected=None):
     """Relocation-stable digest including ownership and all closed files."""
     ctx.check()
     limit = min(MAX_ROOT_FILES, ctx.memory_bytes // 512)
+    byte_limit, file_limit = ctx.max_bytes, limit
+    if expected is not None:
+        byte_limit = min(byte_limit, expected["bytes"])
+        file_limit = min(file_limit, expected["files"])
     nodes, leases = [], []
     base = os.fsencode(database)
     table_root = os.path.join(base, b"embedded/tables")
 
-    def check(path, info):
+    def recheck(path, info):
         ctx.check()
-        _require(len(nodes) < limit, "restore tree exceeds memory budget")
         _check_member(path, info)
+
+    def check(path, info):
+        _require(len(nodes) < limit, "restore tree exceeds memory budget")
+        recheck(path, info)
         if path.endswith(b".aflite") and os.path.dirname(path) != table_root:
             raise ValueError("untracked restored table")
         parts = [
@@ -378,8 +390,8 @@ def _snapshot(ctx, database):
 
     root = root_generation(
         database,
-        ctx.max_bytes,
-        limit,
+        byte_limit,
+        file_limit,
         independent=True,
         single_filesystem=True,
         check_member=check,
@@ -387,12 +399,15 @@ def _snapshot(ctx, database):
     )
     _require(root.size > 0 and root.files > 0, "empty restored database")
     ctx.check()
-    return {
+    tree = {
         "database": _identity(database),
         "tree_sha256": digest(sorted(nodes)),
         "bytes": root.size,
         "files": root.files,
-    }, digest(sorted(leases))
+    }
+    # Reuse the metadata digest from the authenticated walk. The receipt
+    # must not retain the per-file hashes or reopen the payload for hashing.
+    return (tree, digest(sorted(leases))), replace(root, check_member=recheck)
 
 
 class RestoreAdapter:
@@ -599,6 +614,58 @@ class RestoreAdapter:
         )
         return attempt
 
+    def _check_installed(self, ctx, data, generation, locks):
+        # An observer cannot recreate a missing generation marker. A fresh
+        # retry reacquires the regular publication leases if needed.
+        with (
+            _directory(self.parent, data["parent"]) as fd,
+            _generation_locks(fd, self.target.name, create=False) as current,
+        ):
+            _require(
+                current == locks and generation.matches(self.target),
+                "installed restore generation changed",
+            )
+            self._unused_ownership()
+            ctx.check()
+
+    def _step(self, ctx, data, inputs, *, evidence=None, generation=None, locks=None):
+        # Retain only the authority generations for this turn. Grants are
+        # renewable on retry and the request can contain private material.
+        observed = tuple(inputs.observed)
+
+        def check_receipt():
+            self._check(ctx, data)
+            if "attempt" in data:
+                attempt = self._attempt(ctx, data)
+                with (
+                    _directory(attempt, data["attempt_id"]) as fd,
+                    _generation_locks(fd, "database", staging=True) as markers,
+                ):
+                    if locks is None:
+                        _require(
+                            generation is not None
+                            and generation.matches(attempt / "database"),
+                            "staged restore generation changed",
+                        )
+                    _require(
+                        _staging_members(fd, markers, has_database=locks is None)
+                        == data["markers"],
+                        "restore staging changed",
+                    )
+            elif "stage" in data:
+                self._stage(ctx, data)
+            if locks is None:
+                self._absent()
+            else:
+                self._check_installed(ctx, data, generation, locks)
+            _require(
+                current_generations(observed, check=ctx.check),
+                "restore authority changed",
+            )
+            ctx.check()
+
+        return Step(data, evidence=evidence, check_receipt=check_receipt)
+
     def validate(self, ctx, progress):
         """Authenticate the exact input and enforce the native expansion cap."""
         ctx.check()
@@ -658,7 +725,7 @@ class RestoreAdapter:
         }
         self._check(ctx, data, inputs)
         self._absent()
-        return Step(data)
+        return self._step(ctx, data, inputs)
 
     def prepare(self, ctx, progress):
         inputs = self._authority(ctx)
@@ -666,7 +733,7 @@ class RestoreAdapter:
         self._absent()
         if "stage" in progress:
             self._stage(ctx, progress)
-            return Step(progress)
+            return self._step(ctx, progress, inputs)
         with _directory(self.parent, progress["parent"]) as parent_fd:
             ctx.check()
             stage = Path(
@@ -680,7 +747,7 @@ class RestoreAdapter:
             os.fsync(parent_fd)
         self._check(ctx, data, inputs)
         self._stage(ctx, data)
-        return Step(data)
+        return self._step(ctx, data, inputs)
 
     def _run(self, ctx, data, inputs, command, scratch, *, read_only):
         self._check(ctx, data, inputs)
@@ -750,7 +817,7 @@ class RestoreAdapter:
             _generation_locks(fd, "database", staging=True) as locks,
         ):
             data["markers"] = _staging_members(fd, locks, has_database=True)
-            tree, _ = _snapshot(ctx, attempt / "database")
+            (tree, _), generation = _pinned_snapshot(ctx, attempt / "database")
             _require(
                 tree["database"][0] == data["parent"][0], "restore crossed filesystem"
             )
@@ -759,8 +826,13 @@ class RestoreAdapter:
             os.fsync(fd)
         self._check(ctx, data, inputs)
         self._absent()
-        return Step(
-            dict(data, proof=proof, tree=tree, bytes=tree["bytes"], files=tree["files"])
+        return self._step(
+            ctx,
+            dict(
+                data, proof=proof, tree=tree, bytes=tree["bytes"], files=tree["files"]
+            ),
+            inputs,
+            generation=generation,
         )
 
     def _cold(self, ctx, data, inputs, database):
@@ -787,19 +859,27 @@ class RestoreAdapter:
             read_only=True,
         )
         _require(data["proof"] == proof, "cold restore proof changed")
-        tree, leases = _snapshot(ctx, database)
+        (tree, leases), generation = _pinned_snapshot(ctx, database)
         _require(data["tree"] == tree, "cold restore data changed")
         self._check(ctx, data, inputs)
-        return dict(proof, tree_sha256=tree["tree_sha256"], leases_sha256=leases)
+        return dict(
+            proof, tree_sha256=tree["tree_sha256"], leases_sha256=leases
+        ), generation
 
     def verify(self, ctx, progress):
         self._absent()
         inputs = self._authority(ctx)
         self._check(ctx, progress, inputs)
         database = self._attempt(ctx, progress) / "database"
-        evidence = self._cold(ctx, progress, inputs, database)
+        evidence, generation = self._cold(ctx, progress, inputs, database)
         self._absent()
-        return Step(dict(progress, verified=True), evidence=evidence)
+        return self._step(
+            ctx,
+            dict(progress, verified=True),
+            inputs,
+            evidence=evidence,
+            generation=generation,
+        )
 
     def publish(self, ctx, progress):
         _require(progress.get("verified") is True, "restore verification required")
@@ -815,12 +895,12 @@ class RestoreAdapter:
             "conflicting restore destination",
         )
         current = self.target if installed else database
-        evidence = self._cold(ctx, progress, inputs, current)
+        evidence, _ = self._cold(ctx, progress, inputs, current)
         with (
             _directory(self.parent, progress["parent"]) as parent_fd,
             _directory(attempt, progress["attempt_id"]) as attempt_fd,
             _generation_locks(attempt_fd, "database", staging=True) as locks,
-            _generation_locks(parent_fd, self.target.name),
+            _generation_locks(parent_fd, self.target.name) as target_locks,
         ):
             _require(
                 _staging_members(attempt_fd, locks, has_database=not installed)
@@ -831,18 +911,11 @@ class RestoreAdapter:
             # authenticated cut under exclusive source and target leases.
             # Bind the same file metadata across the intent sync without
             # rereading the contents of a large verified tree.
-            if not installed:
-                candidate = root_generation(
-                    database,
-                    progress["tree"]["bytes"],
-                    progress["tree"]["files"],
-                    independent=True,
-                    single_filesystem=True,
-                    check_member=lambda *_: ctx.check(),
-                )
+            snapshot, candidate = _pinned_snapshot(
+                ctx, current, expected=progress["tree"]
+            )
             _require(
-                _snapshot(ctx, current)
-                == (progress["tree"], evidence["leases_sha256"]),
+                snapshot == (progress["tree"], evidence["leases_sha256"]),
                 "restore candidate replaced",
             )
             self._attempt(ctx, progress)
@@ -869,15 +942,21 @@ class RestoreAdapter:
             os.fsync(parent_fd)
             os.fsync(attempt_fd)
             self._check(ctx, progress, inputs)
+            _require(path_absent(database), "restore publication changed")
+            snapshot, generation = _pinned_snapshot(
+                ctx, self.target, expected=progress["tree"]
+            )
             _require(
-                path_absent(database)
-                and _snapshot(ctx, self.target)
-                == (progress["tree"], evidence["leases_sha256"]),
+                snapshot == (progress["tree"], evidence["leases_sha256"]),
                 "restore publication changed",
             )
-        return Step(
+        return self._step(
+            ctx,
             dict(progress, published=True, leases_sha256=evidence["leases_sha256"]),
+            inputs,
             evidence=dict(evidence, published=True),
+            generation=generation,
+            locks=target_locks,
         )
 
     def has_unclaimed_stage(self, ctx, state, identity):
@@ -926,16 +1005,20 @@ class RestoreAdapter:
         _require(progress.get("published") is True, "restore publication required")
         with (
             _directory(self.parent, progress["parent"]) as fd,
-            _generation_locks(fd, self.target.name),
+            _generation_locks(fd, self.target.name) as locks,
         ):
+            snapshot, generation = _pinned_snapshot(
+                ctx, self.target, expected=progress["tree"]
+            )
             _require(
-                (progress["tree"], progress["leases_sha256"])
-                == _snapshot(ctx, self.target),
+                (progress["tree"], progress["leases_sha256"]) == snapshot,
                 "published restore changed",
             )
             self._unused_ownership()
             retained = self._release(ctx, progress)
-        return self._cleanup_receipt(ctx, progress, retained, published=True)
+        return self._cleanup_receipt(
+            ctx, progress, retained, installed=(generation, locks)
+        )
 
     def cancel(self, ctx, progress):
         ctx.check()
@@ -945,7 +1028,7 @@ class RestoreAdapter:
             # Another operation may now own the target name. Cancellation
             # never opens it or removes anything below it.
             retained = self._release(ctx, progress)
-        return self._cleanup_receipt(ctx, progress, retained, published=False)
+        return self._cleanup_receipt(ctx, progress, retained)
 
     @staticmethod
     def _cleanup_evidence(progress, retained, *, published):
@@ -975,8 +1058,10 @@ class RestoreAdapter:
         )
         ctx.check()
 
-    def _cleanup_receipt(self, ctx, progress, retained, *, published):
-        evidence = self._cleanup_evidence(progress, retained, published=published)
+    def _cleanup_receipt(self, ctx, progress, retained, *, installed=None):
+        evidence = self._cleanup_evidence(
+            progress, retained, published=installed is not None
+        )
         if not progress or self.defer_stage_inventory:
             ctx.check()
             return Step(progress, evidence=evidence)
@@ -990,6 +1075,8 @@ class RestoreAdapter:
 
         def check_receipt():
             _require(staging() == unclaimed, "unclaimed restore staging changed")
+            if installed is not None:
+                self._check_installed(ctx, progress, *installed)
 
         return Step(
             progress,

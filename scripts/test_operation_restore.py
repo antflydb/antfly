@@ -932,6 +932,156 @@ def test_restore_rechecks_tree_after_dispatch_intent_sync(harness, monkeypatch):
     assert not h.adapter.target.exists()
 
 
+_RESTORE_TURNS = (
+    ("validate", "prepare"),
+    ("prepare", "execute"),
+    ("execute", "verify"),
+    ("verify", "publish"),
+    ("publish", "retire"),
+    ("retire", "complete"),
+)
+
+
+def _before_restore_turn(h, phase):
+    advance = _runner(h.adapter.parent, h.spec)
+    for step, receipt in _RESTORE_TURNS:
+        if step == phase:
+            return advance
+        assert advance()["phase"] == receipt
+    pytest.fail("unknown restore phase")
+
+
+def _reject_changed_receipt(advance, monkeypatch, phase, receipt, change):
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, receipt, change)
+        with pytest.raises(operations.OperationFailed) as failure:
+            advance("cancel" if phase == "cancel" else "advance")
+    pending = advance("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == phase and pending["claimed"]
+    assert phase not in pending["evidence"]
+    return pending
+
+
+@pytest.mark.parametrize("phase,receipt", _RESTORE_TURNS[:-1])
+def test_restore_rechecks_grant_at_receipt_sync(harness, monkeypatch, phase, receipt):
+    h = harness
+    advance = _before_restore_turn(h, phase)
+    grant = h.adapter.parent / "grant"
+    pending = _reject_changed_receipt(
+        advance, monkeypatch, phase, receipt, lambda: grant.write_bytes(b"renewed")
+    )
+    assert "renewed" not in json.dumps(pending)
+    assert h.adapter.target.exists() is (phase == "publish")
+    # A newly admitted turn may use fresh grants at the configured paths.
+    # Publication may already have installed the directory before the lost
+    # receipt. Reconcile the owned generation without another rename.
+    with monkeypatch.context() as patch:
+        if phase == "publish":
+            patch.setattr(
+                restore,
+                "_publish_new_checkpoint",
+                lambda *_: pytest.fail("second install"),
+            )
+        result = advance()
+    assert result["phase"] == receipt
+    for _ in _RESTORE_TURNS:
+        if result["phase"] == "complete":
+            break
+        result = advance()
+    assert result["phase"] == "complete"
+    proof = result["evidence"]["retire"]
+    assert proof["unclaimed_staging_present"] is (phase == "prepare")
+    assert proof["private_staging_retained"] is (phase == "execute")
+    assert len(h.attempts) == (2 if phase == "execute" else 1)
+
+
+@pytest.mark.parametrize("phase,receipt", _RESTORE_TURNS[2:])
+def test_restore_rechecks_tree_at_receipt_sync(harness, monkeypatch, phase, receipt):
+    h = harness
+    advance = _before_restore_turn(h, phase)
+
+    def edit():
+        path = (
+            h.adapter.target
+            if phase in ("publish", "retire")
+            else h.attempts[-1] / "database"
+        )
+        # Preserve the directory, inode and length of the original file.
+        (path / "wal").write_bytes(b"edited")
+
+    _reject_changed_receipt(advance, monkeypatch, phase, receipt, edit)
+    if phase == "execute":
+        assert advance()["phase"] == "verify"
+        assert (h.attempts[0] / "database/wal").read_bytes() == b"edited"
+        assert (h.attempts[1] / "database/wal").read_bytes() == b"active"
+    else:
+        with pytest.raises(operations.OperationFailed):
+            advance()
+
+
+@pytest.mark.parametrize("phase,receipt", _RESTORE_TURNS)
+def test_restore_rechecks_ownership_at_receipt_sync(
+    harness, monkeypatch, phase, receipt
+):
+    h = harness
+    advance = _before_restore_turn(h, phase)
+    target = h.adapter.target
+    conflict = target.with_name(target.name + restore._CLEANUP_SUFFIX)
+    _reject_changed_receipt(advance, monkeypatch, phase, receipt, conflict.mkdir)
+    conflict.rmdir()
+    assert advance()["phase"] == receipt
+
+
+@pytest.mark.parametrize("phase,receipt", _RESTORE_TURNS[2:-1])
+def test_restore_rechecks_attempt_members_at_receipt_sync(
+    harness, monkeypatch, phase, receipt
+):
+    h = harness
+    advance = _before_restore_turn(h, phase)
+
+    def extra():
+        (h.attempts[-1] / "unexpected").write_bytes(b"foreign")
+
+    _reject_changed_receipt(advance, monkeypatch, phase, receipt, extra)
+    sidecar = h.attempts[-1] / "unexpected"
+    assert sidecar.read_bytes() == b"foreign"
+    sidecar.rename(h.adapter.parent / "quarantine")
+    assert advance()["phase"] == receipt
+
+
+@pytest.mark.parametrize("phase,receipt", _RESTORE_TURNS[-2:])
+def test_restore_rechecks_lease_at_receipt_sync(harness, monkeypatch, phase, receipt):
+    h = harness
+    advance = _before_restore_turn(h, phase)
+    target = h.adapter.target
+    lock = target.with_name(target.name + restore.LOCK_SUFFIXES[0])
+    _reject_changed_receipt(advance, monkeypatch, phase, receipt, lock.unlink)
+    assert not lock.exists()  # Checking the receipt must be read-only.
+    assert advance()["phase"] == receipt and lock.is_file()
+    assert (target / "wal").read_bytes() == b"active"
+
+
+def test_restore_receipt_checks_do_not_reread_payload(harness, monkeypatch):
+    h = harness
+    advance = _runner(h.adapter.parent, h.spec)
+    for _, phase in _RESTORE_TURNS:
+        if phase == "complete":
+            Path(h.spec["archive_keyring"]).unlink()
+            (h.adapter.parent / "grant").unlink()
+        with monkeypatch.context() as patch:
+
+            def no_more_reads():
+                def unexpected(*args, **kwargs):
+                    pytest.fail("reread payload after receipt sync")
+
+                patch.setattr(restore, "hash_generation", unexpected)
+                patch.setattr(restore, "native_report", unexpected)
+
+            after_receipt_sync(patch, phase, no_more_reads)
+            assert advance()["phase"] == phase
+
+
 def test_crash_after_exclusive_rename_before_receipt(harness, monkeypatch):
     h = harness
     verified = h.run("validate prepare execute verify")
@@ -1096,6 +1246,27 @@ def test_cancel_only_releases_empty_owned_stage(harness):
     cancelled = h.run("cancel", prepared.data)
     assert not cancelled.evidence["private_staging_retained"] and not stage.exists()
     assert h.run("cancel", prepared.data).evidence == cancelled.evidence
+
+
+def test_cancel_rechecks_retained_attempt_at_receipt_sync(harness, monkeypatch):
+    h = harness
+    advance = _before_restore_turn(h, "verify")
+    stage = h.attempts[-1].parent
+    parked = h.adapter.parent / "quarantine"
+    # Cancellation needs only the owned staging identity, even after grant
+    # revocation and reuse of the destination name by another operation.
+    Path(h.spec["operator_secret"]).unlink()
+    (h.adapter.parent / "grant").unlink()
+    h.adapter.target.mkdir()
+    _reject_changed_receipt(
+        advance, monkeypatch, "cancel", "cancelled", lambda: stage.rename(parked)
+    )
+    parked.rename(stage)
+    result = advance("cancel")
+    assert result["phase"] == "cancelled"
+    assert result["evidence"]["cancel"]["private_staging_retained"]
+    assert (h.attempts[-1] / "database/wal").read_bytes() == b"active"
+    assert h.adapter.target.is_dir()
 
 
 @pytest.mark.parametrize("action", ["cancel", "retire"])
