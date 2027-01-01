@@ -28152,8 +28152,9 @@ Every text row's first token is ahead. Decode is level or ahead on E2B and
 E4B except at 3,473 tokens (E2B 1.8%, E4B 2% behind this session; the
 2027-01-01 session had both ahead). A4B decode is 2–4% behind up to 3,477
 tokens and 7–8% at 8,067. A same-session A/B of b3 (104faa99c2) against this
-head gave the same A4B decode within 0.1 ms (p200 10.12–10.18 against 10.13,
-p800 10.29–10.46 against 10.39, 3,477 tokens 10.90–10.94 against 11.00), so
+head gave the same A4B decode within 0.1 ms (p200 10.12–10.18 against
+10.09–10.13, p800 10.29–10.46 against 10.39–10.44, 3,477 tokens 10.90–10.94
+against 11.00–11.04; peak 1,807 against 1,457–1,462 MB, same texts), so
 this session's higher decode on both sides is the host, not the branch.
 
 ### A4B decode at depth, attributed
