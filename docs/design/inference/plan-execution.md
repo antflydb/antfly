@@ -30430,3 +30430,4 @@ Switches deleted: `ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN`,
 | Filtered Metal tests (`embeddinggemma2`, `gemma4`, `Gemma 4`, `Gemma4`, `projector`, `sandwich`, `vision tower`, `audio`) | stinkbug, test binary of the branch before its last test fixes | 960 passed, 152 skipped, 3 failed: the two BF16 source-pixel tests (deleted since) and the Metal conformer cohort test's pipelined-frame half (removed since) |
 | "embeddinggemma2 ordered media matches official F32 oracle" | stinkbug, Metal | pass (above) |
 | The same CUDA filters | glowworm, test binary before the source-pixel deletion | 929 passed, 191 skipped, 3 failed: the three BF16 source-pixel tests, deleted since |
+| The same CUDA filters | glowworm, test binary after it (before the BF16-mirror fix) | 927 passed, 190 skipped; one failure, an NVDEC video fixture whose CUDA context creation hit `CUDA_ERROR_OUT_OF_MEMORY` in the shared lane |
