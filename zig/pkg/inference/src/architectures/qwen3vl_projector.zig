@@ -578,6 +578,10 @@ pub const SharedGgufWeights = struct {
     const MetalValue = if (build_options.enable_metal) union(enum) {
         dense: @import("../backends/metal_tensor.zig").MetalTensor,
         quantized: QuantizedStorage,
+        /// `[out][in]` BF16 words of a matrix whose F16 values are all
+        /// exactly BF16 (an F16 export of a BF16 checkpoint), read by the
+        /// BF16 projections as the checkpoint's own tower reads its weights.
+        bf16: []u16,
     } else void;
     const Entry = struct {
         allocator: std.mem.Allocator,
@@ -608,6 +612,7 @@ pub const SharedGgufWeights = struct {
                     switch (metal.*) {
                         .dense => |*tensor| tensor.deinitWithCleanup(current),
                         .quantized => |*quant| quant.deinit(),
+                        .bf16 => |words| self.allocator.free(words),
                     }
                     self.allocator.destroy(self);
                     return;
@@ -616,7 +621,7 @@ pub const SharedGgufWeights = struct {
             self.storage.release(current);
         }
 
-        fn load(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, metal: ?*const ComputeBackend) !*Entry {
+        fn load(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, metal: ?*const ComputeBackend, bf16_linears: bool) !*Entry {
             const entry = try allocator.create(Entry);
             errdefer allocator.destroy(entry);
             entry.* = .{
@@ -653,6 +658,11 @@ pub const SharedGgufWeights = struct {
             }
             const source = prepared orelse loaded.data;
             if (comptime build_options.enable_metal) if (metal) |cb| {
+                if (bf16_linears and shape.linear) if (try exactBf16(allocator, source)) |words| {
+                    entry.metal = .{ .bf16 = words };
+                    if (prepared) |values| allocator.free(values);
+                    return entry;
+                };
                 if (usesDeviceMatrix(tensor.name, shape)) {
                     entry.metal = .{ .dense = try Metal.uploadSessionProjectorMatrix(cb, source, entry.shape) };
                     if (prepared) |values| allocator.free(values);
@@ -725,6 +735,7 @@ pub const SharedGgufWeights = struct {
                     if (self.metal) |*metal| return switch (metal.*) {
                         .dense => |*tensor| Metal.bindSessionProjectorDense(cb, tensor, self.identity),
                         .quantized => |*quant| Metal.bindSessionProjectorHost(cb, &.{}, shape, quant, self.identity),
+                        .bf16 => |words| Metal.bindSourceBf16Matrix(cb, std.mem.sliceAsBytes(words), @intCast(self.shape[0]), @intCast(self.shape[1]), self.identity, .other),
                     };
                     return Metal.bindSessionProjectorHost(cb, self.values, shape, null, self.identity);
                 }
@@ -760,7 +771,7 @@ pub const SharedGgufWeights = struct {
             if (result.weights.contains(tensor.name)) return error.InvalidProjectorContract;
             const key = try allocator.dupe(u8, tensor.name);
             errdefer allocator.free(key);
-            const entry = try Entry.load(allocator, store, tensor, shape, metal);
+            const entry = try Entry.load(allocator, store, tensor, shape, metal, config.is_qwen35);
             errdefer entry.deinit(.{ .outside_execution = true });
             try result.weights.putNoClobber(allocator, key, entry);
         }
@@ -799,6 +810,15 @@ pub const SharedGgufWeights = struct {
         }
         std.log.info("inference_model_load backend=cuda phase=projector_upload weights={d} elapsed_ms={d} quantized_ms={d}", .{ result.weights.count(), (monotonicNowNs() -| started) / std.time.ns_per_ms, quantized_ns / std.time.ns_per_ms });
         return result;
+    }
+
+    /// The BF16 words of `values` when every value is exactly a BF16 (its
+    /// low 16 bits are zero), else null.
+    fn exactBf16(allocator: std.mem.Allocator, values: []const f32) !?[]u16 {
+        for (values) |value| if (@as(u32, @bitCast(value)) & 0xffff != 0) return null;
+        const words = try allocator.alloc(u16, values.len);
+        for (values, words) |value, *word| word.* = @intCast(@as(u32, @bitCast(value)) >> 16);
+        return words;
     }
 
     fn useMetalQuantized(tensor: gguf_format.TensorInfo, shape: Shape) bool {
@@ -1080,7 +1100,7 @@ test "Qwen3-VL external Metal projector reuses packed weights and dense device b
     while (entries.next()) |entry| {
         if (entry.*.metal) |storage| switch (storage) {
             .quantized => quantized += 1,
-            .dense => device += 1,
+            .dense, .bf16 => device += 1,
         };
     }
     try std.testing.expect(quantized > 0 and device > 0);
