@@ -846,7 +846,10 @@ pub fn create(b: *std.Build) ?Artifacts {
     raft_library_test_step.dependOn(&run_raft_library_tests.step);
 
     const quepaxa_mod = antfly_imports.quepaxa;
+    const consensus_options = b.addOptions();
+    consensus_options.addOption(?u64, "seed", b.option(u64, "consensus-vopr-seed", "Replay one consensus VOPR seed instead of the default campaign"));
     const owner_tests = antfly_tests_build.addTests(b, .{
+        .consensus_vopr_options = consensus_options,
         .quepaxa = quepaxa_mod,
         .native_inference = embedded.native_inference,
         .strip = strip,
@@ -1113,6 +1116,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     tokenizer_bench_step.dependOn(&b.addInstallArtifact(tokenizer_bench, .{}).step);
 
     const benchmarks = antfly_benches_build.addBenchmarks(b, .{
+        .consensus_vopr_options = consensus_options,
         .quepaxa = quepaxa_mod,
         .vopr = vopr_mod,
         .api_bench_standalone = api_bench_standalone,

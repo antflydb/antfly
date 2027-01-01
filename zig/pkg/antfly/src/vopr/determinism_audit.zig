@@ -66,6 +66,7 @@ const replayable_sources = [_]Source{
     .{ .path = "vopr/production_cluster.zig", .bytes = @embedFile("production_cluster.zig") },
     .{ .path = "vopr/production_standby.zig", .bytes = @embedFile("production_standby.zig") },
     .{ .path = "vopr/query_embedding_cache.zig", .bytes = @embedFile("query_embedding_cache.zig") },
+    .{ .path = "vopr/replicated_cluster.zig", .bytes = @embedFile("replicated_cluster.zig") },
     .{ .path = "vopr/replication_backfill.zig", .bytes = @embedFile("replication_backfill.zig") },
     .{ .path = "vopr/request_lifecycle.zig", .bytes = @embedFile("request_lifecycle.zig") },
     .{ .path = "vopr/resource_pressure.zig", .bytes = @embedFile("resource_pressure.zig") },

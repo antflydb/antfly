@@ -53,8 +53,14 @@ pub fn checkedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config
     errdefer recorded.deinit();
     var repeated = try exactWithContext(Scenario, allocator, &recorded, config.scenario_context);
     defer repeated.deinit();
-    if (recorded.failures.items.len != 0 or recorded.summary.?.property_failures != 0)
+    if (recorded.failures.items.len != 0 or recorded.summary.?.property_failures != 0) {
+        for (recorded.failures.items) |failure| {
+            std.debug.print("replayed failure {s} seed={d} step={d} {s} fingerprint={x}\n", .{
+                Scenario.name, seed, failure.index, failure.identity, failure.fingerprint,
+            });
+        }
         return error.ReplayedScenarioFailure;
+    }
     return recorded;
 }
 

@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const vopr = @import("vopr");
+const replication = @import("replicated_cluster.zig");
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
 const mem_backend = @import("antfly_local_sources").storage_mem_backend;
 const transactions = @import("antfly_local_sources").storage_transactions;
@@ -107,21 +108,114 @@ pub const DistributedTransactionScenario = struct {
             self.allocator.destroy(self);
         }
 
-        fn valueEquals(self: *Node, key: []const u8, expected: []const u8) !bool {
+        fn matchesDocument(self: *Node, key: []const u8, expected: ?[]const u8) !bool {
+            const physical = try @import("antfly_local_sources").storage_internal_keys.documentKeyAlloc(self.allocator, key);
+            defer self.allocator.free(physical);
             var read = try self.store.beginRead();
             defer read.abort();
-            const value = read.get(key) catch |err| switch (err) {
-                error.NotFound => return false,
+            const value = read.get(physical) catch |err| switch (err) {
+                error.NotFound => return expected == null,
                 else => return err,
             };
-            return std.mem.eql(u8, value, expected);
+            return std.mem.eql(u8, value, expected orelse return false);
+        }
+    };
+
+    const Op = enum(u8) {
+        begin_coordinator,
+        begin_participant,
+        prepare_a,
+        prepare_b,
+        commit,
+        abort,
+        stale_commit,
+        stale_abort,
+        mark_a,
+        mark_b,
+
+        fn apply(op: Op, manager: *transactions.TxnManager) !void {
+            switch (op) {
+                .begin_coordinator => try manager.initTransactionWithParticipantsCreatedAtRoleAndRetention(txn_id, 10_000, 10_000, &participant_names, true, true),
+                .begin_participant => try manager.initTransactionWithParticipantsCreatedAtAndRole(txn_id, 10_000, 10_000, &.{}, false),
+                .prepare_a => try manager.writeIntents(txn_id, &.{.{ .key = "doc:a", .value = "value-a" }}, &.{}),
+                .prepare_b => try manager.writeIntents(txn_id, &.{.{ .key = "doc:b", .value = "value-b" }}, &.{}),
+                .commit, .abort => try manager.resolveIntents(txn_id, if (op == .commit) .committed else .aborted, 10_100),
+                .stale_commit, .stale_abort => {
+                    const conflicting: transactions.TxnStatus = if (op == .stale_commit) .committed else .aborted;
+                    manager.resolveIntents(txn_id, conflicting, 10_101) catch |err| switch (err) {
+                        error.DecisionConflict => return,
+                        else => return err,
+                    };
+                    return error.AcceptedConflictingDecision;
+                },
+                .mark_a, .mark_b => try manager.markParticipantResolved(txn_id, participant_names[@intFromBool(op == .mark_b)]),
+            }
+        }
+    };
+
+    /// The existing formal trace runs against one local store. The paired
+    /// campaign constructs one independent TxnManager per voter per shard.
+    /// Both modes use the same scheduler, commands and transaction oracle.
+    const Shard = struct {
+        replicas: [replication.voters.len]*Node = undefined,
+        count: usize = 0,
+        group: ?*replication.Group = null,
+
+        fn init(allocator: Allocator, shard_id: []const u8, engine: ?replication.Engine, id: u64) !Shard {
+            var shard: Shard = .{};
+            errdefer shard.deinit();
+            if (engine) |which| shard.group = try replication.Group.init(allocator, which, id, id);
+            const n: usize = if (engine != null) replication.voters.len else 1;
+            while (shard.count < n) : (shard.count += 1)
+                shard.replicas[shard.count] = try Node.init(allocator, shard_id);
+            return shard;
+        }
+
+        fn all(self: *const Shard) []const *Node {
+            return self.replicas[0..self.count];
+        }
+
+        fn deinit(self: *Shard) void {
+            for (self.all()) |replica| replica.deinit();
+            if (self.group) |group| group.deinit();
+        }
+
+        fn restart(self: *Shard, allocator: Allocator, shard_id: []const u8) !void {
+            if (self.group) |group| try group.restart((group.contact + 1) % self.count);
+            for (self.all()) |replica| try replica.restart(allocator, shard_id);
+        }
+
+        fn submit(self: *Shard, op: Op) !void {
+            const group = self.group orelse return op.apply(&self.replicas[0].manager);
+            // A new request on a phase-two retry deliberately exercises the
+            // transaction manager's idempotence as well as consensus.
+            const index = group.history(group.contact).len;
+            try group.append(index + 1, &.{@backingInt(op)});
+            for (self.all(), 0..) |replica, i| {
+                const entries = group.history(i);
+                if (entries.len != index + 1 or entries[index].first_index != index + 1) return error.MissingCommand;
+                const committed: Op = @fromBackingInt(@intCast(entries[index].bytes[0]));
+                try committed.apply(&replica.manager);
+            }
+        }
+
+        fn matchesStatus(self: *const Shard, expected: transactions.TxnStatus) !bool {
+            for (self.all()) |replica| {
+                if (try replica.manager.getTransactionStatus(txn_id) != expected) return false;
+            }
+            return true;
+        }
+
+        fn resolved(self: *const Shard) !bool {
+            for (self.all()) |replica| if (try replica.manager.hasTopologySensitiveTransactions()) return false;
+            return true;
         }
     };
 
     const Decision = enum { none, commit, abort };
     const State = struct {
         allocator: Allocator,
-        nodes: [3]*Node,
+        nodes: [3]Shard,
         phase: enum { begin, intents, prepare, decide, deliver, terminal } = .begin,
         prepared: u2 = 0,
         delivered: u2 = 0,
@@ -138,11 +232,13 @@ pub const DistributedTransactionScenario = struct {
 
         fn configureTracing(self: *State) void {
             const writer = if (self.trace_sink) |*sink| sink.traceWriter() else null;
-            for (self.nodes) |node| node.manager.trace_writer = writer;
+            for (&self.nodes) |*node| {
+                for (node.all()) |replica| replica.manager.trace_writer = writer;
+            }
         }
 
         pub fn deinit(self: *State) void {
-            for (self.nodes) |node| node.deinit();
+            for (&self.nodes) |*node| node.deinit();
         }
     };
     pub const World = struct { state: *State };
@@ -152,11 +248,35 @@ pub const DistributedTransactionScenario = struct {
     }
 
     pub fn initWithContext(allocator: Allocator, opaque_context: ?*anyopaque) !World {
-        const coordinator = try Node.init(allocator, "coordinator");
+        return start(allocator, opaque_context, null);
+    }
+
+    pub fn replicated(comptime engine: replication.Engine) type {
+        const Base = DistributedTransactionScenario;
+        return struct {
+            pub const name = Base.name;
+            pub const version = Base.version;
+            pub const properties = Base.properties;
+            pub const World = Base.World;
+            pub const deinit = Base.deinit;
+            pub const enumerate = Base.enumerate;
+            pub const execute = Base.execute;
+            pub const observe = Base.observe;
+            pub const evaluate = Base.evaluate;
+            pub const done = Base.done;
+            pub const collect = Base.collect;
+            pub fn init(allocator: Allocator) !Base.World {
+                return Base.start(allocator, null, engine);
+            }
+        };
+    }
+
+    fn start(allocator: Allocator, opaque_context: ?*anyopaque, engine: ?replication.Engine) !World {
+        var coordinator = try Shard.init(allocator, "coordinator", engine, 1);
         errdefer coordinator.deinit();
-        const participant_a = try Node.init(allocator, participant_names[0]);
+        var participant_a = try Shard.init(allocator, participant_names[0], engine, 2);
         errdefer participant_a.deinit();
-        const participant_b = try Node.init(allocator, participant_names[1]);
+        var participant_b = try Shard.init(allocator, participant_names[1], engine, 3);
         errdefer participant_b.deinit();
         const state = try allocator.create(State);
         state.* = .{
@@ -205,17 +325,17 @@ pub const DistributedTransactionScenario = struct {
     pub fn execute(world: *World, selected: vopr.transition.Transition, events: *vopr.event.Sink, allocator: Allocator) !vopr.outcome.TransitionOutcome {
         const state = world.state;
         if (selected.id == begin_id) {
-            try state.nodes[0].manager.initTransactionWithParticipantsCreatedAtRoleAndRetention(txn_id, 10_000, 10_000, &participant_names, true, true);
-            try state.nodes[1].manager.initTransactionWithParticipantsCreatedAtAndRole(txn_id, 10_000, 10_000, &.{}, false);
-            try state.nodes[2].manager.initTransactionWithParticipantsCreatedAtAndRole(txn_id, 10_000, 10_000, &.{}, false);
+            try state.nodes[0].submit(.begin_coordinator);
+            try state.nodes[1].submit(.begin_participant);
+            try state.nodes[2].submit(.begin_participant);
             state.phase = .intents;
         } else if (selected.id == intent_id) {
             state.phase = .prepare;
         } else if (selected.id == prepare_a_id) {
-            try state.nodes[1].manager.writeIntents(txn_id, &.{.{ .key = "doc:a", .value = "value-a" }}, &.{});
+            try state.nodes[1].submit(.prepare_a);
             state.prepared |= 1;
         } else if (selected.id == prepare_b_id) {
-            try state.nodes[2].manager.writeIntents(txn_id, &.{.{ .key = "doc:b", .value = "value-b" }}, &.{});
+            try state.nodes[2].submit(.prepare_b);
             state.prepared |= 2;
         } else if (selected.id == crash_id) {
             try state.nodes[0].restart(state.allocator, "coordinator");
@@ -231,24 +351,22 @@ pub const DistributedTransactionScenario = struct {
             state.configureTracing();
         } else if (selected.id == commit_id or selected.id == abort_id) {
             state.decision = if (selected.id == commit_id) .commit else .abort;
-            try state.nodes[0].manager.resolveIntents(txn_id, decisionStatus(state.decision), 10_100);
+            try state.nodes[0].submit(if (state.decision == .commit) .commit else .abort);
             state.phase = .deliver;
         } else if (selected.id == ambiguous_id) state.ambiguous = true else if (selected.id == lease_id) state.lease_epoch += 1 else if (selected.id == stale_owner_id) {
             state.stale_attempted = true;
-            const conflicting: transactions.TxnStatus = if (state.decision == .commit) .aborted else .committed;
-            state.nodes[0].manager.resolveIntents(txn_id, conflicting, 10_101) catch |err| switch (err) {
-                error.DecisionConflict => {},
+            state.nodes[0].submit(if (state.decision == .commit) .stale_abort else .stale_commit) catch |err| switch (err) {
+                error.AcceptedConflictingDecision => state.stale_attempt_succeeded = true,
                 else => return err,
             };
-            if (try state.nodes[0].manager.getTransactionStatus(txn_id) == conflicting) state.stale_attempt_succeeded = true;
         } else if (selected.id == deliver_a_id) {
             try resolveParticipant(state, 0);
         } else if (selected.id == deliver_b_id) {
             try resolveParticipant(state, 1);
         } else if (selected.id == retry_id) {
             const participant: usize = if (state.delivered & 1 != 0) 0 else 1;
-            try state.nodes[participant + 1].manager.resolveIntents(txn_id, decisionStatus(state.decision), 10_100);
-            try state.nodes[0].manager.markParticipantResolved(txn_id, participant_names[participant]);
+            try state.nodes[participant + 1].submit(if (state.decision == .commit) .commit else .abort);
+            try state.nodes[0].submit(if (participant == 0) .mark_a else .mark_b);
             state.retry_attempted = true;
         } else if (selected.id == repair_id) {
             try resolveParticipant(state, 0);
@@ -271,23 +389,28 @@ pub const DistributedTransactionScenario = struct {
         const consistent = for (state.participant_decisions) |decision| {
             if (decision != .none and decision != state.decision) break false;
         } else true;
-        const visible = try state.nodes[1].valueEquals("doc:a", "value-a") or try state.nodes[2].valueEquals("doc:b", "value-b");
-        const visibility_valid = state.decision != .abort or !visible;
+        var visibility_valid = true;
+        for (state.participant_decisions, 0..) |decision, i| {
+            for (state.nodes[i + 1].all()) |replica| {
+                const expected: ?[]const u8 = if (decision != .commit) null else if (i == 0) "value-a" else "value-b";
+                visibility_valid = visibility_valid and try replica.matchesDocument(if (i == 0) "doc:a" else "doc:b", expected);
+            }
+        }
         var differential = true;
         if (state.phase != .begin) {
             const coordinator_expected: transactions.TxnStatus = if (state.decision == .none) .pending else decisionStatus(state.decision);
-            differential = try state.nodes[0].manager.getTransactionStatus(txn_id) == coordinator_expected;
+            differential = try state.nodes[0].matchesStatus(coordinator_expected);
             for (0..2) |participant| {
                 const expected: transactions.TxnStatus = if (state.participant_decisions[participant] == .none)
                     .pending
                 else
                     decisionStatus(state.participant_decisions[participant]);
-                differential = differential and try state.nodes[participant + 1].manager.getTransactionStatus(txn_id) == expected;
+                differential = differential and try state.nodes[participant + 1].matchesStatus(expected);
             }
         }
         try sink.check(allocator, consistent_id, consistent and visibility_valid);
         try sink.check(allocator, fenced_id, !state.stale_attempt_succeeded);
-        try sink.check(allocator, resolved_id, state.phase == .terminal and !(try state.nodes[0].manager.hasTopologySensitiveTransactions()));
+        try sink.check(allocator, resolved_id, state.phase == .terminal and try state.nodes[0].resolved());
         try sink.check(allocator, differential_id, differential);
     }
     pub fn done(world: *World) bool {
@@ -308,8 +431,8 @@ pub const DistributedTransactionScenario = struct {
     fn resolveParticipant(state: *State, participant: usize) !void {
         const bit: u2 = @as(u2, 1) << @intCast(participant);
         if (state.delivered & bit != 0) return;
-        try state.nodes[participant + 1].manager.resolveIntents(txn_id, decisionStatus(state.decision), 10_100);
-        try state.nodes[0].manager.markParticipantResolved(txn_id, participant_names[participant]);
+        try state.nodes[participant + 1].submit(if (state.decision == .commit) .commit else .abort);
+        try state.nodes[0].submit(if (participant == 0) .mark_a else .mark_b);
         state.delivered |= bit;
         state.participant_decisions[participant] = state.decision;
     }

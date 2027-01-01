@@ -28,6 +28,7 @@ const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").A
 pub const AddBenchmarksOptions = struct {
     quepaxa: *std.Build.Module,
     vopr: *std.Build.Module,
+    consensus_vopr_options: *std.Build.Step.Options,
     api_bench_standalone: bool,
     optimize: std.lang.Optimize,
     strip: bool,
@@ -117,9 +118,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     shard_comparison.addImport("quepaxa", quepaxa_mod);
     shard_comparison.addImport("raft_engine", raft_engine_mod);
     shard_comparison.addImport("vopr", options.vopr);
-    const consensus_options = b.addOptions();
-    consensus_options.addOption(?u64, "seed", b.option(u64, "consensus-vopr-seed", "Replay one consensus VOPR seed instead of the default campaign"));
-    shard_comparison.addOptions("consensus_vopr_options", consensus_options);
+    shard_comparison.addOptions("consensus_vopr_options", options.consensus_vopr_options);
     const shard_comparison_tests = b.addTest(.{
         .root_module = shard_comparison,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

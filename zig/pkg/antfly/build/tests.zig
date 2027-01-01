@@ -51,6 +51,7 @@ pub const AddTestsOptions = struct {
     inference_enable_cuda: bool,
     apple_bridge: ?std.Build.LazyPath = null,
     vopr: *std.Build.Module,
+    consensus_vopr_options: *std.Build.Step.Options,
     optimize: std.lang.Optimize,
     standalone_runtime_build_options: *std.Build.Step.Options,
     openapi_root_check: *std.Build.Step.Run,
@@ -6638,6 +6639,29 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const transaction_vopr_test_step = b.step("transaction-vopr-test", "Run deterministic transaction VOPR and formal trace export tests");
     transaction_vopr_test_step.dependOn(&run_transaction_vopr_tests.step);
 
+    const replicated_vopr = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/replicated_vopr_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    test_imports.configure(b, replicated_vopr, true);
+    replicated_vopr.addOptions("consensus_vopr_options", options.consensus_vopr_options);
+    const replicated_vopr_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = replicated_vopr,
+        .filters = &.{
+            "paired cluster VOPR",
+            "distributed transaction lifecycle VOPR records and exact replays",
+            "replayable Antfly VOPR sources pass the fail-closed determinism audit",
+            "determinism manifest covers every exported Antfly VOPR source",
+        },
+    });
+    const run_replicated_vopr_tests = b.addRunArtifact(replicated_vopr_tests);
+    run_replicated_vopr_tests.addArg("--require-no-skips");
+    const replicated_vopr_step = b.step("replicated-cluster-vopr-test", "Replay the same distributed campaigns through Raft and QuePaxa");
+    replicated_vopr_step.dependOn(&run_replicated_vopr_tests.step);
+
     const distributed_transaction_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
@@ -6646,6 +6670,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_distributed_transaction_vopr_tests = b.addRunArtifact(distributed_transaction_vopr_tests);
     const distributed_transaction_vopr_test_step = b.step("distributed-transaction-vopr-test", "Run distributed transaction lifecycle VOPR campaigns");
     distributed_transaction_vopr_test_step.dependOn(&run_distributed_transaction_vopr_tests.step);
+    distributed_transaction_vopr_test_step.dependOn(replicated_vopr_step);
     distributed_transaction_vopr_test_step.dependOn(&run_transaction_vopr_tests.step);
     distributed_transaction_vopr_test_step.dependOn(&run_lib_db_txn_tests.step);
     distributed_transaction_vopr_test_step.dependOn(&run_api_transactions_docid_tests.step);
@@ -7973,6 +7998,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     vopr_test_step.dependOn(&run_vopr_contract_tests.step);
     vopr_test_step.dependOn(&run_transaction_vopr_tests.step);
     vopr_test_step.dependOn(&run_distributed_transaction_vopr_tests.step);
+    vopr_test_step.dependOn(replicated_vopr_step);
     vopr_test_step.dependOn(&run_data_plane_vopr_tests.step);
     vopr_test_step.dependOn(&run_request_lifecycle_vopr_tests.step);
     vopr_test_step.dependOn(&run_replication_backfill_vopr_tests.step);
