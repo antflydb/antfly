@@ -1142,6 +1142,7 @@ jobs:
             test_managed_enrollment.py::test_managed_enrollment_sql_observes_one_ticket_across_response_loss
             test_managed_enrollment.py::test_managed_intent_denial_requires_a_direct_refusal_and_unchanged_ticket
             test_managed_enrollment.py::test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe
+            test_managed_enrollment.py::test_checkpoint_transfer_requires_fresh_donor_and_spare_from_one_report
             test_managed_enrollment.py::test_checkpoint_data_leader_surfaces_failed_authorization
             test_managed_enrollment.py::test_checkpoint_reopen_refreshes_reports_and_requires_a_new_term
             test_managed_enrollment.py::test_document_checkpoint_audits_stopped_voters_before_restart

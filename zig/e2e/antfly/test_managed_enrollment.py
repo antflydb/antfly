@@ -40,6 +40,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import Mock, call
 from urllib.parse import urlsplit
 
@@ -660,6 +661,9 @@ def test_managed_document_batch_never_retries_an_ambiguous_reply():
     assert _submit_document_batch(lambda: next(consecutive), timeout_s=5) is accepted
 
 
+_CHECKPOINT_ROSTER = hashlib.sha256(
+    b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
+).hexdigest()
 _CHECKPOINT_ENTRIES = 4096
 _CHECKPOINT_WRITES = _CHECKPOINT_ENTRIES + 64
 _CHECKPOINT_TRIGGER = "checkpoint-after-restore"
@@ -778,6 +782,202 @@ def _checkpoint_metadata(cluster, deadline: float) -> dict | None:
     response.raise_for_status()
     snapshot = response.json()
     return snapshot if time.monotonic() < deadline else None
+
+
+def _checkpoint_voter(row, *, term, minimum):
+    # Managed file cohorts publish their own Raft status, including when
+    # the ordinary shard host is QuePaxa. The durable applied watermark
+    # can trail the live membership index while a checkpoint is flushing.
+    return (
+        type(row.get("raft_term")) is int
+        and row["raft_term"] == term
+        and row.get("local_voter") is True
+        and row.get("voter_count") == 3
+        and row.get("voter_set_known") is True
+        and _binary_hex(row["voter_set_fingerprint"]) == _CHECKPOINT_ROSTER
+        and row.get("joint_consensus") is False
+        and row.get("transition_pending") is False
+        and type(row.get("raft_applied_index")) is int
+        and row["raft_applied_index"] >= minimum
+    )
+
+
+class _CheckpointPair(NamedTuple):
+    term: int
+    roots: dict[int, int]
+    reporters: dict[int, int]
+    applied: dict[int, int]
+
+
+def _checkpoint_transfer_pair(snapshot, group, donor, spare, cut, *, before=None):
+    """One current donor and spare quorum, independent of the disk being reseeded."""
+    members = {donor, spare}
+    if len(members) != 2 or not members <= {4, 5, 6} or cut <= 0:
+        raise AssertionError("invalid managed transfer pair")
+
+    def identity(value, bits):
+        # The public numeric encoding may quote a wide unsigned integer.
+        if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,38}", value):
+            value = int(value)
+        return value if type(value) is int and 0 < value < 1 << bits else None
+
+    stores = {}
+    rows = {}
+    for store in snapshot["stores"]:
+        node = store["store_id"]
+        if node in members:
+            if node in stores:
+                return None
+            stores[node] = store
+        for row in store.get("group_statuses", ()):
+            if row["group_id"] == group:
+                if node in rows:
+                    return None
+                rows[node] = row
+    if members != stores.keys() or not members <= rows.keys():
+        return None
+    term = rows[donor].get("raft_term")
+    if type(term) is not int or term <= (before.term if before else 0):
+        return None
+    for node, row in rows.items():
+        if row["raft_term"] > term or (
+            row["raft_term"] == term and row["local_leader"] is not (node == donor)
+        ):
+            return None
+    pair = _CheckpointPair(term, {}, {}, {})
+    for node, store in stores.items():
+        row = rows[node]
+        root = identity(store.get("replica_root_incarnation"), 128)
+        reporter = identity(store.get("reporter_incarnation"), 64)
+        if (
+            store.get("node_id") != node
+            or store.get("live") is not True
+            or store.get("drain_requested") is not False
+            or not identity(store.get("status_generation"), 64)
+            or not reporter
+            or not root
+            or not _checkpoint_voter(row, term=term, minimum=cut)
+        ):
+            return None
+        if before and (
+            reporter == before.reporters[node] or root != before.roots[node]
+        ):
+            return None
+        pair.roots[node] = root
+        pair.reporters[node] = reporter
+        pair.applied[node] = row["raft_applied_index"]
+    if len(set(pair.reporters.values())) != 2 or len(set(pair.roots.values())) != 2:
+        return None
+    return pair
+
+
+def _wait_checkpoint_transfer_pair(cluster, group, donor, spare, cut, *, before=None):
+    deadline = time.monotonic() + 60
+
+    def sample():
+        snapshot = _checkpoint_metadata(cluster, deadline)
+        if snapshot is None:
+            return None
+        if snapshot["status"]["metadata_incarnation"] != cluster.catalog_incarnation:
+            raise AssertionError("checkpoint catalog incarnation changed")
+        return _checkpoint_transfer_pair(
+            snapshot, group, donor, spare, cut, before=before
+        )
+
+    ready = wait_until(sample, timeout_s=60, interval_s=0.5)
+    assert ready is not None, (
+        "managed checkpoint quorum unavailable",
+        group,
+        donor,
+        spare,
+        cut,
+    )
+    return ready
+
+
+def test_checkpoint_transfer_requires_fresh_donor_and_spare_from_one_report():
+    def sample(term, boot):
+        def store(node):
+            return dict(
+                store_id=node,
+                node_id=node,
+                live=True,
+                drain_requested=False,
+                reporter_incarnation=boot + node,
+                replica_root_incarnation=str((1 << 100) + node),
+                status_generation=1 if boot else 80,
+                group_statuses=[
+                    dict(
+                        group_id=23,
+                        local_leader=node == 4,
+                        local_voter=True,
+                        voter_count=3,
+                        voter_set_known=True,
+                        voter_set_fingerprint=list(bytes.fromhex(_CHECKPOINT_ROSTER)),
+                        raft_term=term,
+                        raft_membership_index=4210,
+                        raft_applied_index=4100 + node,
+                        joint_consensus=False,
+                        transition_pending=False,
+                    )
+                ],
+            )
+
+        # No ordinary placement or report from the lagging disk is needed.
+        return {
+            "status": {"metadata_incarnation": "cohort"},
+            "stores": [store(4), store(6)],
+        }
+
+    def select(snapshot, **kwargs):
+        return _checkpoint_transfer_pair(snapshot, 23, 4, 6, 4100, **kwargs)
+
+    old = select(sample(8, 0))
+    fresh = sample(9, 100)
+    current = select(fresh, before=old)
+    assert current.term == 9 and current.applied == {4: 4104, 6: 4106}
+    assert select(sample(8, 100), before=old) is None
+    assert select(sample(9, 0), before=old) is None
+    for node in (4, 6):
+        position = 0 if node == 4 else 1
+        for field, bad in (
+            ("reporter_incarnation", node),
+            ("replica_root_incarnation", "9"),
+            ("reporter_incarnation", 0),
+            ("status_generation", 0),
+            ("live", False),
+            ("node_id", 5),
+            ("drain_requested", True),
+        ):
+            broken = sample(9, 100)
+            broken["stores"][position][field] = bad
+            assert select(broken, before=old) is None, (node, field)
+        for field, bad in (
+            ("group_id", 24),
+            ("raft_applied_index", 4099),
+            ("raft_term", 10),
+            ("local_leader", node != 4),
+            ("local_voter", False),
+            ("voter_count", 2),
+            ("voter_set_known", False),
+            ("voter_set_fingerprint", [0] * 32),
+            ("transition_pending", True),
+            ("joint_consensus", True),
+        ):
+            broken = sample(9, 100)
+            broken["stores"][position]["group_statuses"][0][field] = bad
+            assert select(broken, before=old) is None, (node, field)
+    duplicate = sample(9, 100)
+    duplicate["stores"].append(duplicate["stores"][0])
+    assert select(duplicate, before=old) is None
+    conflicting = sample(9, 100)
+    conflicting["stores"].append(
+        dict(
+            store_id=5,
+            group_statuses=[dict(group_id=23, raft_term=9, local_leader=True)],
+        )
+    )
+    assert select(conflicting, before=old) is None
 
 
 def test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe():
@@ -2495,9 +2695,6 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     def checkpoint_data_leader(
         self, group: int, *, offline: int | None = None, after_term: int = 0
     ) -> int:
-        expected_roster = hashlib.sha256(
-            b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
-        ).hexdigest()
         last_reports = []
         probes = Counter()
         deadline = time.monotonic() + 45
@@ -2527,15 +2724,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             leaders = [
                 store
                 for store, report in reports
-                if int(report["raft_term"]) == term
-                and report["local_leader"]
-                and report["local_voter"]
-                and int(report["voter_count"]) == 3
-                and report["voter_set_known"]
-                and _binary_hex(report["voter_set_fingerprint"]) == expected_roster
-                and not report["joint_consensus"]
-                and not report["transition_pending"]
-                and int(report["raft_applied_index"]) > 0
+                if report["local_leader"] is True
+                and _checkpoint_voter(report, term=term, minimum=1)
             ]
             if len(leaders) == 1 and leaders[0] != offline:
                 return leaders[0]
@@ -2558,7 +2748,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     "joint": report["joint_consensus"],
                     "transition": report["transition_pending"],
                     "roster": report["voter_set_known"]
-                    and _binary_hex(report["voter_set_fingerprint"]) == expected_roster,
+                    and _binary_hex(report["voter_set_fingerprint"])
+                    == _CHECKPOINT_ROSTER,
                 }
                 for store, report in last_reports
             }
@@ -3204,10 +3395,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         write_row: Callable[[str], None],
     ) -> tuple[str, str]:
         voter, saved = lagging
-        assert self.checkpoint_data_leader(group) == donor, self.debug_logs()
         _, cut_index, cut_term = artifact.stem.split("-")
         cut = int(cut_index)
-        applied_before = self.require_checkpoint_prefix(group, donor, minimum=cut)
+        spare = next(node for node in range(4, 7) if node not in (donor, voter))
+        before = _wait_checkpoint_transfer_pair(self, group, donor, spare, cut)
+        applied_before = before.applied[donor]
         replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
         traffic = _CheckpointTraffic(self.cohort_tls_log, donor, voter)
         errors_since = _managed_log_offsets(self)
@@ -3228,13 +3420,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             / f"group-{group}-18446744073709551615.sealed-partial"
         )
         partial.touch(exist_ok=False)
-        spare = next(node for node in range(4, 7) if node not in (donor, voter))
         self.restart_crashed_node(metadata=False, index=donor - 4)
         self.restart_crashed_node(metadata=False, index=voter - 4)
         try:
             assert (
                 self.checkpoint_data_leader(
-                    group, offline=spare, after_term=int(cut_term)
+                    group, offline=spare, after_term=max(before.term, int(cut_term))
                 )
                 == donor
             ), self.debug_logs()
@@ -3242,6 +3433,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             self.restart_crashed_node(metadata=False, index=spare - 4)
 
         assert not partial.exists(), partial
+        # Listener readiness cannot establish recovery. Require the donor
+        # and the returning spare on their original disks before enrolling a
+        # writer. The lagging voter still needs the following write to catch up.
+        _wait_checkpoint_transfer_pair(self, group, donor, spare, cut, before=before)
         trigger = _CHECKPOINT_TRIGGER
         write_row(trigger)
         selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
