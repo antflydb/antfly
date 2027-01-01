@@ -11664,9 +11664,22 @@ test "retrieval agent supports fixed-body sse streaming" {
 test "retrieval agent sse reports generator disconnects in model-directed rounds" {
     const Fake = struct {
         failure: anyerror,
+        after_dispatch: enum { active, revoked, cancelled } = .active,
+        calls: usize = 0,
+
+        fn authorize(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.calls != 0 and self.after_dispatch == .revoked) return error.AccessDenied;
+        }
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.calls != 0 and self.after_dispatch == .cancelled) return error.Cancelled;
+        }
 
         fn generate(ptr: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
             return self.failure;
         }
 
@@ -11693,6 +11706,29 @@ test "retrieval agent sse reports generator disconnects in model-directed rounds
         defer payload.deinit();
         try std.testing.expectEqualStrings("generator_transport_failure", payload.value.code);
         try std.testing.expect(!payload.value.retryable);
+    }
+
+    // Check the model boundary directly so the final response guard cannot
+    // mask a lost source grant. Neither transport may publish the disconnect
+    // as a generator failure once the read is revoked or cancelled.
+    for ([_]bool{ false, true }) |cancel| {
+        var fake = Fake{ .failure = error.ConnectionResetByPeer, .after_dispatch = if (cancel) .cancelled else .revoked };
+        const runner = QueryRunner{
+            .ptr = &fake,
+            .authorization = .{ .context = &fake, .check_fn = Fake.authorize },
+            .vtable = &.{ .run_query = Fake.query },
+        };
+        const model = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate, .check = Fake.check } };
+        const expected: anyerror = if (cancel) error.Cancelled else error.AccessDenied;
+        const scoped = try model.forRead(runner);
+        try std.testing.expectError(expected, scoped.executeChain(a, &.{}, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        fake.calls = 0;
+        try std.testing.expectError(expected, executeJson(a, runner, model, request ++ "false}"));
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        fake.calls = 0;
+        try std.testing.expectError(expected, execute(a, runner, model, request ++ "true}"));
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
     }
 }
 
