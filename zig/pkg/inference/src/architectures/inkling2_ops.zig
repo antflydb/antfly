@@ -325,6 +325,9 @@ pub const Model = struct {
             if (try cb.denseBf16Pack(&.{ .weight = self.unembed, .rows = text.unpadded_vocab_size, .cols = text.hidden_size, .f32_output = true })) |head| {
                 if (try cb.prepareGreedyHead(&.{ .weight = head, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .rows = self.unembed })) {
                     cb.free(self.unembed);
+                    // Out of the temporary cache before the layers upload:
+                    // one of them took the whole 883 MiB buffer and kept it.
+                    try cb.trimTemporaries();
                     self.unembed = head;
                     self.unembed_format = .bf16_packed;
                     self.greedy_head = true;
@@ -549,8 +552,15 @@ fn uploadDense(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: [
         .bf16_packed => {
             // One device copy: the BF16 upload goes once its packed form exists.
             const raw = try uploadBf16(cb, bytes, rows, cols);
-            defer cb.free(raw);
-            return (try cb.denseBf16Pack(&.{ .weight = raw, .rows = @intCast(rows), .cols = @intCast(cols) })) orelse error.Inkling2WeightNotPacked;
+            const packed_weight = (try cb.denseBf16Pack(&.{ .weight = raw, .rows = @intCast(rows), .cols = @intCast(cols) })) orelse {
+                cb.free(raw);
+                return error.Inkling2WeightNotPacked;
+            };
+            cb.free(raw);
+            // The freed rows would wait in the backend's temporary cache,
+            // where a later, smaller upload takes the whole buffer.
+            try cb.trimTemporaries();
+            return packed_weight;
         },
         .q8_0 => {
             if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
