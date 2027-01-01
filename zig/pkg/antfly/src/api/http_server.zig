@@ -35122,6 +35122,8 @@ test "restore job ownership failures remain retryable" {
 }
 
 pub const RestoreWorkerTestDriver = if (builtin.is_test) struct {
+    pub const fixture = @import("restore_worker_fixture.zig");
+
     pub fn pauseCutover(server: *ApiHttpServer, paused: bool) void {
         server.restore_cutover_test_paused.store(paused, .release);
     }

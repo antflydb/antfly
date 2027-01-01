@@ -59,6 +59,7 @@ OPERATION_UNITS = {
     "api": ("lib", "antfly-runtime-api_kernel"),
     "serverless": ("lib", "antfly-runtime-serverless"),
     "embedded": ("lib", "antfly-storage-engine"),
+    "raft": ("test", "raft-library-tests"),
     "paging": ("test", "query-paging-tests"),
     "aggregation": ("test_obj", "aggregation-plan-tests"),
     "mutation": ("test", "mutation_plan-tests"),
@@ -66,7 +67,8 @@ OPERATION_UNITS = {
 }
 OPERATION_EDITS = {
     "http": ("pkg/antfly/src/api/http_server.zig", {"api"}),
-    "raft": ("lib/raft/src/core/raft.zig", {"api", "storage"}),
+    "raft": ("lib/raft/src/core/raft.zig", {"raft"}),
+    "restore_plan": ("pkg/antfly/src/api/restore_staging_driver.zig", {"api"}),
     "staging": (
         "pkg/antfly-embedded/src/storage/lite/restore_staging.zig",
         {"storage", "embedded"},
@@ -105,6 +107,7 @@ def main():
             "runtime-unit-api_kernel",
             "runtime-unit-serverless",
             "capi",
+            "lib-raft-test",
             "query-paging-test",
             "aggregation-plan-test",
             "mutation-plan-test",

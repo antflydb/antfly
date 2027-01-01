@@ -20,7 +20,7 @@ const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("antfly_source_root").antfly_sources.http_server;
 const calls = @import("../../../system_catalog/routines.zig");
-const driver = @import("../../restore_staging_driver.zig");
+const SourceTable = @import("../../restore_source_table.zig").SourceTable;
 const mapping = @import("../../restore_routine_mapping.zig");
 const operation = local.api_operation;
 const domain = local.system_catalog_domain;
@@ -46,7 +46,7 @@ fn snapshot(a: A, server: *http.ApiHttpServer, context: operation.RequestContext
     try result.validate(request);
     return result;
 }
-pub fn prepare(a: A, server: *http.ApiHttpServer, input_context: operation.RequestContext, principal: []const u8, actor: ?mapping.Actor, values: ?[]const mapping.Mapping, index: *const domain.StateIndex, revision: u64, sources: []driver.SourceTable) !void {
+pub fn prepare(a: A, server: *http.ApiHttpServer, input_context: operation.RequestContext, principal: []const u8, actor: ?mapping.Actor, values: ?[]const mapping.Mapping, index: *const domain.StateIndex, revision: u64, sources: []SourceTable) !void {
     const mappings = values orelse &.{};
     try mapping.validate(mappings);
     var has_attachments = false;
