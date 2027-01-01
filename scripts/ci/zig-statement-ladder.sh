@@ -1155,13 +1155,14 @@ if [[ "$stage" == release ]]; then
     # Go's test runner exits successfully when a filter matches no
     # tests or an opt-in case skips. Require the actual public reads.
     for observed in \
-        SourceKnowledgeCardinality SourceKnowledgeContributionACL \
-        SourceKnowledgeAfterRestart SourceKnowledgeSharedAfterRestart \
-        SourceSearchStreams/published_text_preserves_scope_and_reports_freshness \
-        SourceSearchStreams/published_vector_uses_the_same_source_scope \
-        SourceSearchStreams/published_vector_rejects_a_removed_recipe_receipt \
-        SourceSearchStreams/published_vector_selects_top_k_after_resolving_the_full_scope; do
-        grep -Fq -- "--- PASS: TestNative$observed (" "$reports/sources.log" || {
+        TestLocalAntflyCheckpointRead \
+        TestNativeSourceKnowledgeCardinality TestNativeSourceKnowledgeContributionACL \
+        TestNativeSourceKnowledgeAfterRestart TestNativeSourceKnowledgeSharedAfterRestart \
+        TestNativeSourceSearchStreams/published_text_preserves_scope_and_reports_freshness \
+        TestNativeSourceSearchStreams/published_vector_uses_the_same_source_scope \
+        TestNativeSourceSearchStreams/published_vector_rejects_a_removed_recipe_receipt \
+        TestNativeSourceSearchStreams/published_vector_selects_top_k_after_resolving_the_full_scope; do
+        grep -Eq "^[[:space:]]*--- PASS: $observed \([0-9]+[.][0-9]+s\)$" "$reports/sources.log" || {
             echo "Missing native Sources evidence for $observed" >&2
             exit 1
         }
