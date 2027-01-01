@@ -3499,8 +3499,12 @@ invalidation or the snapshot revision and input digest before clearing work.
 Raft requires batch protocol 102 before logging either local-cut command.
 QuePaxa already supports these commands. Standalone and older log entries
 retain exact sequence comparisons. The [grouped-source scenario](../../e2e/antfly/test_grouped_sources.py)
-restarts a data majority and resubmits unchanged input. Both gateways passed
-without another model invocation on the retry.
+attempts to change the grouping key while a graph still reads the generated
+claims. The [recovery matrix](../../e2e/antfly/replication_matrix.py) requires
+both data gateways to report HTTP 409 with `artifact_producer_in_use`.
+The scenario checks the original grouping key before and after restarting
+a data majority. Both engines accepted the unchanged input again without
+another model invocation.
 
 The production-process scenarios in the table run against the same Antfly
 API and state machines used by the default Raft backend. Each passing

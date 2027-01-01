@@ -94,11 +94,13 @@ _ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
 _COHORT_REPLY = (
     _DISCOVERY + "test_backup_observes_admitted_cohort_after_reply_and_read_loss"
 )
+_GROUPED_GRAPH = "test_grouped_sources.py::test_distributed_grouped_generation_survives_cold_data_quorum[{engine}]"
 _BATCH = f"POST {_TABLE}/batch"
 
 # A setup request can use the same route as the failed mutation. Require
 # the outcome the test explicitly asserted on its own gateway response.
 GATEWAY_OUTCOMES = {
+    _GROUPED_GRAPH: (f"PUT {_ENRICHMENT}", 409, "artifact_producer_in_use"),
     _STORE_ROOT: (_ENROLLMENT_STATUS, 503, "MetadataMutationOutcomeUnknown"),
     _CREATE_REPLY + "[create_unconfirmed-{engine}]": (
         f"POST {_TABLE}",
@@ -143,6 +145,15 @@ _RECOVERY_CASES = (
 )
 RECOVERY_ROLES = {
     # A successful setup request alone cannot qualify a recovery workflow.
+    _GROUPED_GRAPH: {
+        "data": (
+            f"PUT {_ENRICHMENT}",
+            f"GET {_TABLE}/artifacts",
+            f"POST {_INDEX}",
+            _BATCH,
+            f"POST {_TABLE}/query",
+        ),
+    },
     **{
         "test_cypher_cluster.py::test_" + case: {
             "data": ("GET /db/v1/graphs", "GET /db/v1/tables"),

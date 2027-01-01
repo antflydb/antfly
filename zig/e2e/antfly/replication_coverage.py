@@ -69,6 +69,10 @@ def assert_catalog_outcome(response, expected):
     elif expected == "unknown-v1":
         assert response.status_code == 409, response.text
         assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == expected
+    elif expected == "artifact_producer_in_use":
+        assert response.status_code == 409, response.text
+        result = response.json()
+        assert result["error"] == expected and result["retryable"] is False, result
     elif expected in (
         "graph_cycle",
         "transaction_outcome_unknown",

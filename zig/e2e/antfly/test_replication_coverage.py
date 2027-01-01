@@ -410,11 +410,21 @@ def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():
         assert_catalog_outcome(pending, "backup_outcome_ambiguous")
     pending.json = lambda: {"code": "backup_outcome_ambiguous", "retryable": False}
     assert_catalog_outcome(pending, "backup_outcome_ambiguous")
+    for result in (
+        {"error": "artifact_producer_in_use", "retryable": True},
+        {"error": "artifact_already_exists", "retryable": False},
+    ):
+        pending.json = lambda result=result: result
+        with pytest.raises(AssertionError):
+            assert_catalog_outcome(pending, "artifact_producer_in_use")
+    pending.json = lambda: {"error": "artifact_producer_in_use", "retryable": False}
+    assert_catalog_outcome(pending, "artifact_producer_in_use")
     assert record == [
         pending.text,
         "unknown-v1",
         "transaction_outcome_unknown",
         "backup_outcome_ambiguous",
+        "artifact_producer_in_use",
     ]
 
 
