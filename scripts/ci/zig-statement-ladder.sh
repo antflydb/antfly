@@ -56,6 +56,7 @@ if [[ "$stage" == release ]]; then
         antfly-standalone-staged-restore-test
         antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
         antfly-storage-db-restore-managed-test lite-protected-rows-test
+        antfly-storage-portable-backup-test antfly-coverage-publication-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
@@ -87,6 +88,13 @@ if [[ "$stage" == release ]]; then
         "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption"
         "schema validation publication retained query recipes bind exact primary text selection"
         "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies"
+        "complete embedded database image restores validated range count without dense targets"
+        "complete embedded database image restores an explicit zero range count"
+        "producer readiness local receipt migration finishes graph admission before explicit idle returns"
+        "capi native close refreshes a stale runtime before stopping the open worker"
+        "capi native close rejects new work on a stopped open worker"
+        "capi resolver replacement public wait requires serving admission after catalog commit"
+        "bounded Lite retirement admission is retryable while uncertain publication is not"
         "managed directory key enrollment reopens after crash and rotates only the envelope"
         "protected owner-local statement pins survive SQL forks and release on failed admission"
         "SQL command producer native population read cancellation retains the parent command through cold and lost replies"
@@ -761,6 +769,12 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
 if [[ "$stage" == release ]]; then
     # The embedding owner has fixed filters. Keep the provider and sink
     # cases in their own invocation to avoid filtering other test owners.
+    # Keep embedded lifecycle filters separate from the full owner suites.
+    "${build[@]}" capi-contract-test "${flags[@]}" \
+        -Dtest-filter="capi native close" \
+        -Dtest-filter="capi resolver replacement public wait" \
+        -Dtest-filter="bounded Lite retirement admission" \
+        2>&1 | tee -a "$reports/component.log"
     "${build[@]}" admission-api-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" antfly-agent-generation-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" antfly-retrieval-test "${flags[@]}" \
