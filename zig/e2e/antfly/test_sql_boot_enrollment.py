@@ -547,6 +547,119 @@ def _check_quepaxa_recovery_authority(cluster, boot, image):
     assert wait_until(rejected_by_owner, timeout_s=20), cluster.debug_logs()
 
 
+def _enroll_with_decoder_check(cluster, *, minimum, initial=None):
+    """Check the registration decoder independently of the ordinary table ceiling."""
+    if cluster.backend != "quepaxa":
+        cluster._enroll_store_roots()
+        return
+
+    from test_backup_restore import _is_metadata_not_leader_response
+
+    def status(index, deadline):
+        # This POST reads a linearizable snapshot. Root enrollment and decoder
+        # assertions stay outside the loop. Never substitute another voter.
+        while (remaining := deadline - time.monotonic()) > 0:
+            cluster.assert_processes_alive()
+            response = cluster.metadata_snapshot_response(
+                index, request_timeout_s=min(remaining, 5)
+            )
+            if response.status_code == 200:
+                return response.json()["status"]
+            if (
+                response.status_code != 503
+                or not _is_metadata_not_leader_response(response)
+                or response.text.strip() != "metadata authority unavailable"
+            ):
+                raise AssertionError(
+                    f"catalog voter {index + 1} returned HTTP {response.status_code}"
+                )
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise AssertionError(f"catalog voter {index + 1} did not establish authority")
+
+    baseline = status(0, time.monotonic() + 10)
+    if initial is not None:
+        assert baseline["store_registration_protocol_version"] == initial
+    ceiling = baseline["table_topology_protocol_version"]
+    cluster._enroll_store_roots()
+    deadline = time.monotonic() + 10
+    for index in range(len(cluster.metadata_procs)):
+        current = status(index, deadline)
+        assert current["store_registration_protocol_version"] >= minimum
+        assert current["table_topology_protocol_version"] == ceiling
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["transient", "denied", "unknown", "unmarked", "stale", "topology", "expired"],
+)
+def test_enrollment_snapshot_retries_only_proven_authority_loss(monkeypatch, problem):
+    from types import SimpleNamespace
+
+    calls = []
+    now = 0.0
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setitem(
+        globals(), "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    )
+
+    def snapshot(index, *, request_timeout_s):
+        assert 0 < request_timeout_s <= 5
+        calls.append(index)
+        if problem == "expired" and calls == [0, "enroll", 0]:
+            sleep(request_timeout_s)
+        response = requests.Response()
+        if index == 1 and problem == "expired":
+            # The two enrolled voters together consume the shared budget.
+            sleep(request_timeout_s)
+        if calls == [0, "enroll", 0, 1] and problem not in {"stale", "topology"}:
+            response.status_code = 403 if problem == "denied" else 503
+            if problem != "unmarked":
+                response.headers["X-Antfly-Metadata-Not-Leader"] = "true"
+            response._content = (
+                b"unknown"
+                if problem == "unknown"
+                else b"metadata authority unavailable"
+            )
+        else:
+            response.status_code = 200
+            response._content = json.dumps(
+                {
+                    "status": {
+                        "store_registration_protocol_version": (
+                            391
+                            if len(calls) == 1 or (problem == "stale" and index == 1)
+                            else 401
+                        ),
+                        "table_topology_protocol_version": (
+                            138 if problem == "topology" and index == 1 else 137
+                        ),
+                    }
+                }
+            ).encode()
+        return response
+
+    cluster = SimpleNamespace(
+        backend="quepaxa",
+        metadata_procs=[1, 2, 3],
+        assert_processes_alive=lambda: None,
+        metadata_snapshot_response=snapshot,
+        _enroll_store_roots=lambda: calls.append("enroll"),
+    )
+    if problem == "transient":
+        _enroll_with_decoder_check(cluster, minimum=401, initial=391)
+        assert calls == [0, "enroll", 0, 1, 1, 2]
+    else:
+        with pytest.raises(AssertionError):
+            _enroll_with_decoder_check(cluster, minimum=401, initial=391)
+        assert calls == [0, "enroll", 0, 1]
+        if problem == "expired":
+            assert now == 10
+
+
 def _boot_observation(metadata_url, table_id=None, *, node=2):
     query = {"node": node}
     if table_id is not None:
@@ -1291,26 +1404,13 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        baseline = cluster.metadata_snapshot(0)["status"]
-        # The initial split decoder already supports signed registrations.
-        # Root enrollment must advance the independent native FK lifetime
-        # capability without advancing the ordinary table command ceiling.
-        assert baseline["store_registration_protocol_version"] == 391
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
     protected = (
         f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING" in cluster.process_env
     )
-    cluster._enroll_store_roots()
+    _enroll_with_decoder_check(cluster, minimum=401, initial=391)
     if cluster.backend == "quepaxa":
-        for index in range(len(cluster.metadata_procs)):
-            status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 401
-            assert (
-                status["table_topology_protocol_version"]
-                == baseline["table_topology_protocol_version"]
-            )
         # Root enrollment activates the proof decoder after the initial
         # registration. Re-register immediately instead of waiting for a probe.
         owner = cluster.data_procs[0]
@@ -1805,18 +1905,7 @@ def test_encrypted_private_fk_owner_loss(
     from test_backup_restore import _table_directory_stores, _verify_directory_key
 
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        ceiling = cluster.metadata_snapshot(0)["status"][
-            "table_topology_protocol_version"
-        ]
-    cluster._enroll_store_roots()
-    if cluster.backend == "quepaxa":
-        # The registration decoder is independent of the ordinary table
-        # command ceiling. Check both before taking any data owner offline.
-        for index in range(len(cluster.metadata_procs)):
-            status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 396
-            assert status["table_topology_protocol_version"] == ceiling
+    _enroll_with_decoder_check(cluster, minimum=396)
     replicated = scenario.startswith("replicated-")
     parent_only = scenario.startswith("parent-only-")
     stop_phase = (

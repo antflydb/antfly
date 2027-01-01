@@ -1111,6 +1111,8 @@ jobs:
             test_encrypted_statement_pages.py::test_statement_page_roster_uses_physical_order_and_all_voters
             test_encrypted_statement_pages.py::test_statement_page_tail_evidence
             # Managed SQL admission, recovery and checkpoint replacement
+            test_managed_raft_upgrade.py::test_recorder_preserves_peer_receipts_and_owns_framing
+            test_sql_boot_enrollment.py::test_enrollment_snapshot_retries_only_proven_authority_loss
             test_sql_boot_enrollment.py::test_private_fk_publication_waits_for_replacement_boot
             test_managed_enrollment.py::test_managed_point_receipt_reconciles_only_the_original_operation
             test_managed_enrollment.py::test_managed_document_get_preserves_the_first_access_decision
