@@ -5597,11 +5597,6 @@ pub fn videoPreparationContext(session: Session, prepare: bool) !struct { io: ?s
 /// of one transcription. Holds the compute backend (and on shared GPU
 /// backends its execution lease) and the session's execution gate, so it
 /// serializes with other users of the model exactly like `Session.run`.
-/// The model plan cache's name for a Whisper decoder's plan.
-fn whisperDecoderPlanKey() u64 {
-    return plan_mod.key("whisper-decoder", &.{});
-}
-
 /// The model's plan cache for a Whisper decoder on `session`; null for a
 /// session that is not an architecture session.
 fn whisperPlanCache(session: Session) ?*plan_mod.Cache {
@@ -5739,32 +5734,14 @@ pub const WhisperNativeDecoder = struct {
                 self.plan_off = true;
                 return null;
             }
-            var options = plan_mod.optionsFor(&self.cb.backend);
-            options.adopt_foreign = true;
+            const options = whisper_arch.decoderPlanOptions(&self.cb.backend);
             const made = if (self.plan_cache) |cache|
-                try cache.checkout(whisperDecoderPlanKey(), self.cb.backend, options)
+                try cache.checkout(whisper_arch.decoderPlanKey(), self.cb.backend, options)
             else
                 try plan_mod.PlanCompute.create(self.allocator, self.cb.backend, options);
             self.plan = made;
             break :made made;
         };
-        var forward = plan.backend();
-        forward.execution_control = self.cb.backend.execution_control;
-        // One plan per step width and kind of choice: the cache position and
-        // live length vary from step to step as inputs, not as part of the
-        // key. The choice's fixed operands (how many ids are suppressed,
-        // whether the no-speech probe is read) change only at the first
-        // free token, which gets its own plan instead of re-recording the
-        // steady one.
-        // A pipelined step embeds the token a previous step left in one of
-        // two device slots, alternating: one plan per slot. A device-drawn
-        // (sampled) choice records other calls than a greedy one.
-        const choice: [4]usize = switch (output) {
-            .stats => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, @intFromBool(request.params.mode != 0) },
-            .pipelined => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, if (request.device_token_slot) |slot| 2 + slot else 1 },
-            else => .{ 0, 0, 0, 0 },
-        };
-        const key = plan_mod.key("whisper-step", &.{ tokens.len, choice[0], choice[1], choice[2], choice[3] });
         // The pipelined step's frame: the plan's segments encode into it
         // (a plan opens no frame of its own inside an active one), and the
         // caller submits it once the step before has been awaited.
@@ -5783,44 +5760,7 @@ pub const WhisperNativeDecoder = struct {
         const parallel_rows = frame != null and whisper_arch.whisperMetalParallelRowKernels();
         if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(true);
         defer if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(false);
-        var step_output = output;
-        switch (step_output) {
-            .pipelined => |*request| request.planned = true,
-            .stats => |*request| request.planned = true,
-            else => {},
-        }
-        // A forward that diverged from its key's recording (a backend that
-        // declined a call it answered before) runs once more, unguided: the
-        // rows it wrote are the rows the rerun writes again.
-        const start_positions = self.cache.positions;
-        var attempt: usize = 0;
-        const result = while (true) : (attempt += 1) {
-            self.cache.positions = start_positions;
-            // A single token after the prompt is a decode step: the backend
-            // reads its cache row and live length from the device, so one
-            // recording relaunches for every step.
-            if (tokens.len == 1 and start_positions != 0)
-                plan.beginStep(key, start_positions, start_positions + 1)
-            else
-                plan.beginDynamic(key, &.{ start_positions, start_positions + tokens.len });
-            const value = whisper_arch.decoderStepCachedWithWorkspace(&forward, self.allocator, self.config, tokens, &self.cache, step_output, workspace) catch |err| {
-                plan.abandon();
-                if (err == error.PlanDiverged and output != .pipelined and attempt == 0) continue;
-                // A pipelined step the backend could not encode fails as
-                // the eager step's declined lookahead does.
-                if (output == .pipelined and err == error.PlanDiverged) return error.UnsupportedOperation;
-                return err;
-            };
-            plan.end() catch |err| {
-                if (value == .logits) self.allocator.free(value.logits);
-                if (err == error.PlanDiverged and output != .pipelined and attempt == 0) continue;
-                // A choice the backend declined when its write ran fails the
-                // step as the eager step's declined choice does.
-                if (output == .pipelined and err == error.PlanDiverged) return error.UnsupportedOperation;
-                return err;
-            };
-            break value;
-        };
+        const result = try whisper_arch.plannedStepCached(plan, &self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
         if (output == .stats and result == .encoded) {
             // A sampled choice the device made in the plan's frame.
             var stats: ops.WhisperLogitsStatsRaw = undefined;
@@ -5934,7 +5874,7 @@ pub const WhisperNativeDecoder = struct {
         // The plan owns none of the cache: it only held foreign handles.
         if (self.plan) |plan| {
             if (plan_mod.stats_requested()) plan_mod.logStats(plan);
-            if (self.plan_cache) |cache| cache.checkin(whisperDecoderPlanKey(), plan) else plan.destroy();
+            if (self.plan_cache) |cache| cache.checkin(whisper_arch.decoderPlanKey(), plan) else plan.destroy();
         }
         self.plan = null;
         var cleanup = self.receiver_cleanup;
@@ -9981,17 +9921,7 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             defer allocator.free(encoder_mask);
             @memset(encoder_mask, 1);
 
-            const logits = try whisper_arch.decoderForward(
-                cb,
-                allocator,
-                cfg,
-                input_ids_tensor.asInt64(),
-                encoder_hidden,
-                encoder_mask,
-                batch,
-                dec_seq,
-                enc_seq,
-            );
+            const logits = (try whisper_arch.plannedDecoderLogits(cb, try planCache(self), allocator, cfg, input_ids_tensor.asInt64(), encoder_hidden, encoder_mask, batch, dec_seq, enc_seq)) orelse return error.PlanUnsupportedOp;
             defer allocator.free(logits);
 
             const shape = [_]i64{ @intCast(batch), @intCast(dec_seq), @intCast(cfg.vocab_size) };
