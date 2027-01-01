@@ -346,7 +346,7 @@ func downloadArchiveRanges(client *http.Client, destination string, receipt *arc
 	// Also clear interrupted ranges when resuming with a single stream.
 	// A checksum failure must invalidate every part from this binding.
 	digest, err := verify(file)
-	cleanErr := os.RemoveAll(archiveRangeDir(partial))
+	cleanErr := pruneArchiveRanges(archiveRangeDir(partial), nil)
 	if err != nil {
 		return errors.Join(err, cleanErr, os.Remove(partial))
 	}

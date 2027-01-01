@@ -28581,6 +28581,9 @@ pub const Node = struct {
         // Composite discovery reads only bounded declarative metadata. It
         // never loads model weights or exposes private provider bindings.
         const ca = catalog.arena.allocator();
+        // A document definition can select mutable readers or remote bindings.
+        // Its own installation receipt cannot attest to those executions.
+        var composite_readers: std.StringHashMapUnmanaged(void) = .empty;
         if (listing_scope == null) {
             const native_info = try self.documentCatalogInfo(ca, null, "read");
             try catalog.value.object.getPtr("readers").?.object.put(ca, "antfly/native-document", native_info);
@@ -28602,6 +28605,7 @@ pub const Node = struct {
                     const scope = if (is_read) "readers" else "extractors";
                     const task = if (is_read) "read" else "extract";
                     try catalog.value.object.getPtr(scope).?.object.put(ca, entry.path, try self.documentCatalogInfo(ca, definition, task));
+                    if (is_read) try composite_readers.put(ca, entry.path, {});
                 }
             }
         }
@@ -28621,7 +28625,9 @@ pub const Node = struct {
                     // generation that also binds local execution, without hashing
                     // weights or advertising a pin for mutable aliases.
                     var info = descriptor;
-                    if (std.mem.eql(u8, task, "readers") and info == .object and std.mem.indexOfScalar(u8, selector, '@') != null) {
+                    if (std.mem.eql(u8, task, "readers") and info == .object and
+                        std.mem.indexOfScalar(u8, selector, '@') != null and !composite_readers.contains(entry.path))
+                    {
                         if (entry.publication) |revision| {
                             info.object = try descriptor.object.clone(ca);
                             try info.object.put(ca, "model_revision", .{ .string = try ca.dupe(u8, &std.fmt.bytesToHex(revision, .lower)) });
@@ -54703,6 +54709,30 @@ fn installReaderSelectionFixture(dir: std.Io.Dir, leaf: []const u8) !void {
     const path = try std.fs.path.join(a, &.{ leaf, ".antfly-download-complete.json" });
     defer a.free(path);
     try dir.writeFile(io, .{ .sub_path = path, .data = receipt });
+}
+
+test "model selection reader aliases omit execution revisions for document compositions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try installReaderSelectionFixture(tmp.dir, "models/readers/acme/reader");
+    const definition =
+        \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/readers/acme/reader/document_agent.json", .data = definition });
+    const root = try tmp.dir.realPathFileAlloc(io, "models", a);
+    defer a.free(root);
+    var node = try Node.init(a, .{ .models_dir = root });
+    defer node.deinit();
+    const body = try node.listModelsJsonAlloc(a, io);
+    defer a.free(body);
+    var catalog = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer catalog.deinit();
+    const selector = "acme/reader@0123456789abcdef0123456789abcdef01234567";
+    const info = catalog.value.object.get("readers").?.object.get(selector).?;
+    try std.testing.expectEqualStrings("declarative_composite", info.object.get("inference_capabilities").?.object.get("executor").?.string);
+    try std.testing.expect(!info.object.contains("model_revision"));
 }
 
 test "model selection reader aliases follow execution scopes and reject cross-scope ambiguity" {

@@ -1155,8 +1155,8 @@ that no acquisition/staging process is running before removing an abandoned
 `archives/.lock` directory; the workflow file lock releases automatically. Defaults bound compressed and total uncompressed
 inputs to 270 GB each, with an 8 GiB maximum member. Each release/revision seals
 its own raw GCS catalog. Downloads retain revision-bound partial files and resume
-only exact HTTP ranges, falling back to a full replacement download when a
-server ignores Range. Full size, SHA-1, MD5 and ZIP structure must validate before
+only exact HTTP ranges. If a server ignores Range, a single stream can restart
+from byte zero. Parallel downloads stop instead. Full size, SHA-1, MD5 and ZIP structure must validate before
 an archive becomes a usable source. Staging then verifies acquisition receipts,
 hashes every member, reuses verified GCS objects, and records object generations.
 No table keys, inference credentials, OCR, transcription or index creation are

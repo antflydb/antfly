@@ -36,11 +36,13 @@ For immutable managed reader selectors, local capabilities and the full
 model catalog carry the same receipt generation as `model_revision`. The
 inventory retains this digest from selector validation, so discovery does
 not reread weights. A proxy that merges different revisions must omit the
-conflicting field. A missing revision keeps that operation on the owner path.
+conflicting field. A composite reader's receipt covers its definition only,
+so discovery omits the revision just as local dispatch does. A missing
+revision keeps that operation on the owner path.
 This does not enable the HTTP embedding revision-pinning protocol for reads.
 
 With a model revision, the task can also execute that first page through the
-normal asset producer. Reuse requires a successful result reporting the revision
+normal asset producer. Reuse requires a validated completion reporting the revision
 actually dispatched, matching the discovery expectation. The native adapter binds
 remote readers and generators to the exact server-enforced capability lease used
 for dispatch; a changed revision is rejected before inference. Linked readers and
