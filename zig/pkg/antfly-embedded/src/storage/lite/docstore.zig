@@ -4027,6 +4027,11 @@ pub const Store = struct {
     /// Set when the fence refused a publication: this snapshot's catalogs
     /// are stale and its owner must reopen it.
     index_fence_refused: std.atomic.Value(bool) = .init(false),
+    /// The foreground store committed a detached catalog update. The redo
+    /// origin is this writer's, so a peer-only delta cannot bring its loaded
+    /// indexes up to this cut. Only a freshly opened serving store starts
+    /// with matching catalogs again.
+    forwarded_catalog_commit: std.atomic.Value(bool) = .init(false),
     /// How long `maybeCheckpointRedoLogOnIdleTurn`'s opportunistic fold
     /// (no byte-capacity pressure, `threshold_due` false) waits for
     /// genuine quiet before running, separate from `ride_along_idle_ns`
@@ -5749,29 +5754,40 @@ pub const Store = struct {
     }
 
     pub fn copyStableSnapshotWithKeys(self: *Store, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !native.StableSnapshotReport {
-        lockStoreExclusive(self);
+        return self.copyStableSnapshotWithLimits(dest_path, replace, keys, std.math.maxInt(u64), null);
+    }
+
+    pub fn copyStableSnapshotWithLimits(self: *Store, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions, limit: u64, cancel: ?*const maintenance.CancelToken) !native.StableSnapshotReport {
+        if (cancel) |token| try self.lockSnapshot(token) else lockStoreExclusive(self);
         defer self.mutex.unlock();
-        return self.file.copyStableSnapshotWithKeys(dest_path, replace, std.math.maxInt(u64), null, keys);
+        if (cancel) |token| try token.check();
+        return self.file.copyStableSnapshotWithKeys(dest_path, replace, limit, cancel, keys);
+    }
+
+    fn lockSnapshot(self: *Store, token: *const maintenance.CancelToken) !void {
+        _ = self.exclusive_waiting.fetchAdd(1, .monotonic);
+        defer _ = self.exclusive_waiting.fetchSub(1, .monotonic);
+        while (!tryLockStoreExclusive(self)) {
+            try token.check();
+            @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
+        }
     }
 
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
         // Pin the committed checkpoint and redo frontier under writer admission.
         // The potentially large export runs on its own reader after admission releases.
+        const cancel: maintenance.CancelToken = .{ .parent = token };
         var phase: enum { admission, sync, pin, export_image } = .admission;
         errdefer std.log.debug("lite retained snapshot failed phase={s}", .{@tagName(phase)});
         var reader = blk: {
-            _ = self.exclusive_waiting.fetchAdd(1, .monotonic);
-            defer _ = self.exclusive_waiting.fetchSub(1, .monotonic);
-            while (!tryLockStoreExclusive(self)) {
-                try token.check();
-                @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
-            }
+            try self.lockSnapshot(&cancel);
             defer self.mutex.unlock();
             try token.check();
             if (self.secret_store_uncertain or self.file.redo_frontier_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
             phase = .sync;
             if (!self.read_only and self.file.durable_header != null) try self.file.sync();
             phase = .pin;
+            try cancel.check();
             break :blk try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{
                 .read_only = true,
                 .pin_read_checkpoint = true,
@@ -5781,7 +5797,6 @@ pub const Store = struct {
             }, null);
         };
         defer reader.close();
-        const cancel: maintenance.CancelToken = .{ .parent = token };
         phase = .export_image;
         return reader.copyQuerySnapshot(dest_path, replace, limit, &cancel);
     }
@@ -6711,7 +6726,10 @@ pub const Store = struct {
                 // The writer committed index content its own runtime did not
                 // build: its indexes, cached in memory, must reload before
                 // they publish again (`NativeFile.adoptionEpoch`).
-                if (index_only) _ = self.store.file.adoption_epoch.fetchAdd(1, .acq_rel);
+                if (index_only) {
+                    self.store.forwarded_catalog_commit.store(true, .release);
+                    _ = self.store.file.adoption_epoch.fetchAdd(1, .acq_rel);
+                }
             }
             return sequence;
         }
@@ -11396,6 +11414,72 @@ test "lite query snapshot seals deferred reclamation before opening its regionle
     try file.beginTransaction();
     try file.putDocument("alpha", "newer");
     try file.commitTransaction();
+    var snapshot = try native.NativeFile.openWithIo(a, std.testing.io, dest, .{ .read_only = true });
+    defer snapshot.close();
+    const data = (try snapshot.getDocumentAlloc(a, "alpha")) orelse return error.TestUnexpectedResult;
+    defer a.free(data);
+    try std.testing.expectEqualStrings("published", data);
+}
+
+test "lite redo log checkpoint publishes a maintenance slot when the deferred record cannot fit" {
+    for ([_]bool{ false, true }) |mapped| {
+        try checkForcedMaintenanceSlot(.reclaim, mapped);
+        try checkForcedMaintenanceSlot(.reclaim_deferred_fold, mapped);
+        try checkForcedMaintenanceSlot(.fold, mapped);
+    }
+}
+
+fn checkForcedMaintenanceSlot(operation: enum { reclaim, reclaim_deferred_fold, fold }, mapped: bool) !void {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "forced-maintenance.aflite");
+    defer a.free(path);
+    const dest = try testPath(a, tmp, "retained.aflite");
+    defer a.free(dest);
+    var store = try Store.createWithOptions(a, path, .{ .exclusive = true, .use_redo_log = true });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    const file = &store.file;
+    file.test_region_unusable = !mapped;
+    for (0..8) |i| {
+        try file.beginTransaction();
+        try file.putDocument("alpha", if (i == 7) "published" else "old");
+        try file.commitTransaction();
+    }
+    if (operation == .reclaim) try file.checkpointRedoLog();
+    if (operation == .reclaim_deferred_fold) {
+        try file.checkpointRedoLogWithDurability(false);
+        try std.testing.expect(file.durable_header != null);
+    }
+    const before = file.durableSequence();
+
+    // Leave no room for even a checkpoint-only record. The deferred
+    // request must take the physical path while this writer is live.
+    const capacity = file.redo.?.writer.capacity;
+    file.redo.?.writer.capacity = file.redo.?.writer.tail + 1;
+    switch (operation) {
+        .reclaim, .reclaim_deferred_fold => _ = try file.reclaimPagesForMaintenanceWithCancel(4096, null, false),
+        .fold => try file.checkpointRedoLogWithDurability(false),
+    }
+    file.redo.?.writer.capacity = capacity;
+    const tip = file.activeCheckpoint().commit_sequence;
+    try std.testing.expect(tip > before);
+    try std.testing.expectEqual(tip, file.activeCheckpoint().redo_folded_through);
+    try std.testing.expectEqual(tip, file.durableSequence());
+    try std.testing.expectEqual(tip, file.redo.?.checkpoint_sequence);
+    try std.testing.expect(file.durable_header == null);
+
+    if (mapped) {
+        const region = (try file.regionForInode()).?;
+        const published = region.readLogStateChecked().?;
+        try std.testing.expectEqual(tip, published.checkpoint_sequence);
+        try std.testing.expectEqual(tip, published.durable_sequence);
+    }
+
+    // No sync, follow-up commit or writer close can repair the proof first.
+    const copy = try store.copyStableSnapshotBounded(dest, false, std.math.maxInt(u64), .none);
+    try std.testing.expectEqual(tip, copy.checkpoint_sequence);
     var snapshot = try native.NativeFile.openWithIo(a, std.testing.io, dest, .{ .read_only = true });
     defer snapshot.close();
     const data = (try snapshot.getDocumentAlloc(a, "alpha")) orelse return error.TestUnexpectedResult;

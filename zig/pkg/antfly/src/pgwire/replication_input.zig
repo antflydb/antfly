@@ -17,6 +17,7 @@
 //! renewal buffer until the serialized coordinator securely releases it.
 const std = @import("std");
 const pgoutput = @import("pgoutput.zig");
+const credentials = @import("credential_limits.zig");
 const A = std.mem.Allocator;
 pub const Input = union(enum) {
     feedback: pgoutput.Feedback,
@@ -58,7 +59,7 @@ pub fn read(a: A, reader: *std.Io.Reader, renewable: bool) !Input {
             return .abort;
         },
         'p' => {
-            if (!renewable or size < 2 or size > @import("backend.zig").max_renewal_payload) return error.ProtocolViolation;
+            if (!renewable or size < 2 or size > credentials.max_renewal_payload) return error.ProtocolViolation;
             const bytes = try a.alloc(u8, size);
             errdefer {
                 std.crypto.secureZero(u8, bytes);
@@ -107,4 +108,24 @@ test "replication input renewal is owned bounded and released through allocation
     try std.testing.expectError(error.ProtocolViolation, read(std.testing.allocator, &reader, true));
     reader = .fixed("p\x00\x00\x00\x08ab");
     try std.testing.expectError(error.EndOfStream, read(std.testing.allocator, &reader, true));
+}
+
+test "replication input checks the renewal envelope including its terminator before allocating" {
+    const a = std.testing.allocator;
+    const max = credentials.max_renewal_payload;
+    const frame = try a.alloc(u8, 5 + max);
+    defer a.free(frame);
+    frame[0] = 'p';
+    std.mem.writeInt(u32, frame[1..5], 4 + max, .big);
+    @memset(frame[5..], 'x');
+    frame[frame.len - 1] = 0;
+    var reader = std.Io.Reader.fixed(frame);
+    var input = try read(a, &reader, true);
+    defer input.deinit(a);
+    try std.testing.expectEqual(credentials.max_trusted_principal_bytes, input.renew.len - 1);
+
+    std.mem.writeInt(u32, frame[1..5], 4 + max + 1, .big);
+    reader = .fixed(frame[0..5]);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.ProtocolViolation, read(failing.allocator(), &reader, true));
 }

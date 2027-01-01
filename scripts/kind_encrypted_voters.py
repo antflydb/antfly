@@ -45,7 +45,8 @@ from recovery.kind import (
     rotation_scripts,
 )
 from recovery.kind_receipts import AUTH_ROOT, auth_receipt, verify_reopened
-from recovery.kind_rotation import Rotation
+from recovery.kind_rotation import ResumedVoter, Rotation
+from recovery.kind_wal import initial_wal_digest
 from recovery.quepaxa import CATALOG_GROUP, CATALOG_STORES, catalog_targets
 
 ZIG = Path(__file__).resolve().parents[1] / "zig"
@@ -163,7 +164,7 @@ class Drill:
         self.auth = {}
         self.peers = {}
         self.evidence = []
-        self.restarts = []
+        self._resumed = {}
         self.checkpoints = []
         self.binary = None
 
@@ -514,15 +515,26 @@ class Drill:
             raise RuntimeError(f"reopened envelope mismatch on voter {node}")
         return len(digests)
 
-    def complete_rotation(self, node, receipts):
-        stores = [item["store_id"] for item in [*self.evidence, *receipts]]
+    @property
+    def restarts(self):
+        return [voter.restart for voter in self._resumed.values()]
+
+    def complete_rotation(self, node, resumed):
+        if node in self._resumed or resumed.rotation.voter != node:
+            raise RuntimeError("unexpected resumed voter")
+        stores = [item["store_id"] for item in [*self.evidence, *resumed.receipts]]
         if len(stores) != len(set(stores)):
             raise RuntimeError("expected a distinct store for each voter and role")
         verified = self.verify_fleet()
-        self.evidence.extend(receipts)
+        # Catch-up and quorum writes can outlive a pod or its pinned checkpoint.
+        # Recheck the full restarted prefix before advancing to another voter.
+        for voter in (*self._resumed.values(), resumed):
+            voter.confirm()
+        self._resumed[node] = resumed
+        self.evidence.extend(resumed.receipts)
         self.checkpoints.append(dict(voter=node, **verified))
 
-    def restart_rotation(self, node, targets):
+    def restart_rotation(self, node, targets, *, wal_pins=None):
         name = f"voter-{node}"
         self.launch(node, 2, rotation_step="prepare-rotation")
         run(
@@ -576,11 +588,12 @@ class Drill:
             wal_controls_sha256=control_digest(receipts, node),
             auth=self.auth[node],
         )
+        if wal_pins is not None:
+            restart["initial_wals_sha256"] = initial_wal_digest(wal_pins.encoded())
         restart["rotation_receipts_sha256"] = rotation_receipt_digest(
             receipts, restart, self.binary
         )
-        self.restarts.append(restart)
-        return receipts
+        return ResumedVoter(rotation, restart, receipts)
 
     def rotate_catalog(self, *, write_during_rotation):
         for node in NODES:
@@ -593,11 +606,11 @@ class Drill:
             self.check(offline=node)
             if write_during_rotation:
                 self.commit(next(n for n in NODES if n in self.forwards), offline=node)
-            receipts = self.restart_rotation(node, self.catalog_stores(node))
+            resumed = self.restart_rotation(node, self.catalog_stores(node))
             self.check()
             if write_during_rotation:
                 self.commit(node)
-            self.complete_rotation(node, receipts)
+            self.complete_rotation(node, resumed)
 
         expected = len(NODES) * len(CATALOG_STORES)
         catalog = [item for item in self.evidence if item["voter"] in NODES]

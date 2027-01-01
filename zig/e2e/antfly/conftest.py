@@ -286,23 +286,41 @@ def resolve_binary_path(binary: str) -> str:
     return str(Path(binary).expanduser().resolve())
 
 
-@pytest.fixture
-def pinned_plaintext_writer():
-    """Require a distinct, independently pinned released CLI on both sides of the drill."""
-    from recovery_files import file_sha256
-
-    source = os.environ.get("ANTFLY_RELEASED_RAFT_BIN")
-    pin = os.environ.get("ANTFLY_RELEASED_RAFT_SHA256")
-    if not source or not pin:
+def _pinned_plaintext_writer(prefix):
+    """Apply the same release and digest checks to direct pytest invocations."""
+    source = os.environ.get(f"{prefix}_BIN")
+    pin = os.environ.get(f"{prefix}_SHA256")
+    if not source and not pin:
         pytest.skip("requires a digest-pinned released plaintext writer")
+    if not source or not pin:
+        pytest.fail(f"set both {prefix}_BIN and {prefix}_SHA256")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.local_transport import check_released_writer, fingerprint
+
     released = Path(resolve_binary_path(source))
     candidate = Path(
         resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     )
-    assert file_sha256(released).hex() == pin
-    assert file_sha256(candidate).hex() != pin
+    builds = {"antfly": fingerprint(candidate), "released": fingerprint(released)}
+    check_released_writer(released, builds, pin)
     yield str(released)
-    assert file_sha256(released).hex() == pin
+    assert fingerprint(released) == builds["released"]
+
+
+@pytest.fixture
+def pinned_plaintext_writer():
+    yield from _pinned_plaintext_writer("ANTFLY_RELEASED_RAFT")
+
+
+@pytest.fixture
+def pinned_lake_plaintext_writer():
+    yield from _pinned_plaintext_writer("ANTFLY_RELEASED_LAKE")
+
+
+@pytest.fixture
+def pinned_lite_plaintext_writer():
+    yield from _pinned_plaintext_writer("ANTFLY_PRE_ENCRYPTION_LITE")
 
 
 def preserve_e2e_root() -> bool:
@@ -2574,9 +2592,14 @@ class OpenAiEmbeddingServer:
                         },
                     }
                 ).encode("utf-8")
-                if callback := outer.before_reply:
-                    callback(inputs)
-                self.send_response(200)
+                # An explicit one-shot transient reply exercises the query
+                # embedder's retry path after a synchronous policy change.
+                callback = outer.before_reply
+                if callback and callback(inputs) == 503:
+                    body = b'{"error":{"message":"embedding unavailable"}}'
+                    self.send_response(503)
+                else:
+                    self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -3656,6 +3679,9 @@ def _reusable_stateful_runtime():
     server.stop(test_failed=runtime.test_failed)
 
 
+_REPLICATED_STATUS_AUTH = pytest.StashKey[bool]()
+
+
 @pytest.fixture
 def replicated_api(three_by_three_backup_cluster, monkeypatch, request):
     """Use the standard API client against the first hosted data gateway."""
@@ -3663,6 +3689,9 @@ def replicated_api(three_by_three_backup_cluster, monkeypatch, request):
         "ANTFLY_STATEFUL_URL", three_by_three_backup_cluster.data_urls[0]
     )
     monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    request.node.stash[_REPLICATED_STATUS_AUTH] = (
+        three_by_three_backup_cluster.data_status_requires_auth
+    )
     api = request.getfixturevalue("stateful_api")
     # This client uses an external URL, so the usual single-process server
     # reference is absent. Retain only the paths for failure diagnostics.
@@ -3710,7 +3739,14 @@ def stateful_api(request: pytest.FixtureRequest):
         base_url, root=default_root if default_root is not None else ""
     )
 
-    if reusable_runtime is None and not wait_for_server(base, timeout=10):
+    # This test owns the cluster. A protected listener returns 401 on the
+    # readiness probe. A missing listener must fail the test, never skip it.
+    replicated_auth = request.node.stash.get(_REPLICATED_STATUS_AUTH, None)
+    if reusable_runtime is None and not wait_for_server(
+        base, timeout=10, allow_unauthorized=bool(replicated_auth)
+    ):
+        if replicated_auth is not None:
+            pytest.fail(f"Replicated API at {base} is not reachable")
         pytest.skip(f"Public API at {base} is not reachable")
 
     session = requests.Session()

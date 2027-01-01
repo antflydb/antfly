@@ -3677,7 +3677,7 @@ fn implementationTests() type {
                 }
             }
             try std.testing.expect(coverage_generation != 0);
-            const rebuild_state = db_mod.backfill_state.RebuildState.initOwned(index_root, null, coverage_generation);
+            const rebuild_state = db_mod.backfill_state.RebuildState.initOwned(index_root, null, coverage_generation).forPlaintext();
             try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
 
             // The lightweight status-only open reads the authoritative catalog
@@ -3713,7 +3713,7 @@ fn implementationTests() type {
             const index_root = try std.fmt.allocPrint(alloc, "{s}/indexes/full_text_index_v2", .{db_path});
             defer alloc.free(index_root);
             try fs_paths.createDirPathPortable(io_impl.io(), index_root);
-            const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root);
+            const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root).forPlaintext();
             try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
 
             const state_path = try rebuild_state.pathAlloc(alloc);

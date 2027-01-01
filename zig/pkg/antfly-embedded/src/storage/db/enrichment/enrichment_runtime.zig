@@ -10096,9 +10096,14 @@ const UnsupportedEnrichmentRuntime = struct {
     /// Explicit drains have no visibility deadline, but must still report
     /// terminal request failures rather than treating parked repair debt as success.
     pub fn catchUpUntilForDrain(self: *@This(), sequence: u64) !void {
+        return self.catchUpUntilForDrainWithCancellation(sequence, .none);
+    }
+
+    pub fn catchUpUntilForDrainWithCancellation(self: *@This(), sequence: u64, cancellation: CancellationToken) !void {
         if (sequence == 0) return;
+        try cancellation.check();
         const before = self.replayCut();
-        try self.catchUpUntil(sequence);
+        try self.catchUpUntilGuarded(sequence, .{ .cancellation = cancellation });
         const after = if (before.generation == self.replay_generation) before.applied else 0;
         if (terminalFailurePendingInRange(self, terminalFailureEnvelopeSnapshot(self), after, sequence))
             return RuntimeError.EnrichmentWorkerFailed;
@@ -10940,11 +10945,17 @@ const PlatformEnrichmentRuntime = struct {
     /// Run without a visibility deadline while preserving the wait API's
     /// durable terminal-failure check, including already-applied prefixes.
     pub fn catchUpUntilForDrain(self: *EnrichmentRuntime, sequence: u64) !void {
+        return self.catchUpUntilForDrainWithCancellation(sequence, .none);
+    }
+
+    pub fn catchUpUntilForDrainWithCancellation(self: *EnrichmentRuntime, sequence: u64, cancellation: CancellationToken) !void {
+        if (comptime @import("../../engine_selection.zig").enabled) return @import("antfly_source_root").antfly_sources.storage_engine.call("enrichmentCatchUpUntilForDrainWithCancellation", .{ self, sequence, cancellation });
+        try cancellation.check();
         const io = (self.io_impl orelse return error.MissingBackendRuntimeIo).io();
         self.mutex.lockUncancelable(io);
         const before: ReplayCut = .{ .applied = self.applied_sequence, .generation = self.replay_generation };
         self.mutex.unlock(io);
-        try self.catchUpUntil(sequence);
+        try self.catchUpUntilGuarded(sequence, .{ .cancellation = cancellation });
         self.mutex.lockUncancelable(io);
         const after = if (before.generation == self.replay_generation) before.applied else 0;
         const envelope = terminalFailureEnvelopeSnapshot(self);
@@ -34337,6 +34348,26 @@ fn keepFailedNative(saved: document_extraction_mod.Unit, next: document_extracti
     return matched and fresh.literal() == null and std.mem.eql(usize, &old.marks, &fresh.marks);
 }
 
+// Both inputs remain owned by the caller until the synchronous spool
+// append. Borrow the saved literal and its spans as a unit. A new, private
+// recovery observation belongs to the fresh render, not the previous one.
+fn retryNativePage(saved: document_extraction_mod.Unit, next: document_extraction_mod.Unit, digest: ?[64]u8) !?document_extraction_mod.Unit {
+    if (!try keepFailedNative(saved, next, digest)) return null;
+    const attempt = next.ocr_recovery orelse return saved;
+    if (attempt.outcome != .review or attempt.calls == 0 or
+        !document_extraction_mod.hasGroundedCandidate(next)) return saved;
+    var page = next;
+    page.text = saved.text;
+    page.text_blocks = saved.text_blocks;
+    page.text_regions = saved.text_regions;
+    if (@hasField(document_extraction_mod.Unit, "reader_provenance_json")) page.reader_provenance_json = saved.reader_provenance_json;
+    page.byte_length = saved.byte_length;
+    page.native_text_quality = saved.native_text_quality;
+    page.native_text_diagnostics = saved.native_text_diagnostics;
+    page.ocr_embedded_quality = saved.ocr_embedded_quality;
+    return page;
+}
+
 test "content aware OCR incomplete retry keeps detached marks only on a bound failed native page" {
     const digest: [64]u8 = @splat('a');
     const saved = document_extraction_mod.Unit{
@@ -34354,6 +34385,39 @@ test "content aware OCR incomplete retry keeps detached marks only on a bound fa
     var next = saved;
     next.text = @constCast("A.jpg\n❑+ + +\nB.jpg\nID001");
     try std.testing.expect(try keepFailedNative(saved, next, digest));
+    {
+        var region = [_]document_extraction_mod.TextRegion{.{ .span = .{ 0, 5 }, .bbox = .{ 1, 2, 5, 7 } }};
+        var before = saved;
+        before.text_regions = &region;
+        before.byte_length = saved.text.len;
+        before.extraction_warning = @constCast("ReadOutputTruncated; region_recovery=no_supported_layout; region_calls=0");
+        var fresh = next;
+        fresh.ocr_rendered_width = 600;
+        fresh.ocr_rendered_height = 700;
+        fresh.extraction_warning = @constCast("ReadOutputTruncated; region_recovery=review_only; region_calls=1");
+        const model = "alternate";
+        const observation = "A.jpg B.jpg ID001";
+        try grounded_page.save(std.testing.allocator, &fresh, .{
+            .width = 600,
+            .height = 700,
+            .recovery_reader = model,
+            .candidates = &.{.{ .box = .{ 0, 0, 600, 700 }, .text = observation }},
+        });
+        defer std.testing.allocator.free(fresh.grounded_page_json.?);
+        try std.testing.expect((try retryNativePage(before, fresh, digest)).?.grounded_page_json == null);
+        fresh.ocr_recovery = document_extraction_mod.Recovery.init(model, 1, .quality_retry, .review);
+        const held = (try retryNativePage(before, fresh, digest)).?;
+        try checkRetriedPage(std.testing.allocator, before, held);
+        try std.testing.expectEqualStrings(saved.text, held.text);
+        try std.testing.expectEqualSlices(document_extraction_mod.TextRegion, before.text_regions, held.text_regions);
+        try std.testing.expectEqual(before.byte_length, held.byte_length);
+        try std.testing.expectEqualStrings(fresh.extraction_warning.?, held.extraction_warning.?);
+        try std.testing.expect(try grounded_page.confirmsFailedPage(std.testing.allocator, held, observation));
+        try std.testing.expect(!held.ocr_used and document_extraction_mod.pageTasks(held).?.ocr == .partial);
+        fresh.text = @constCast("A.jpg B.jpg");
+        try std.testing.expect(try retryNativePage(before, fresh, digest) == null);
+        try std.testing.expectError(error.OcrEvidenceRegression, checkRetriedPage(std.testing.allocator, before, fresh));
+    }
     try std.testing.expect(!try keepFailedNative(saved, next, @as([64]u8, @splat('b'))));
     next.ocr_failure_retryable = true;
     try std.testing.expect(!try keepFailedNative(saved, next, digest));
@@ -35749,13 +35813,16 @@ const RuntimeDocumentExtractionCollectContext = struct {
         // computing comparison receipts, offsets, chunks and the fingerprint.
         var saved_retry: ?@import("document_unit_payload.zig").Owned = null;
         defer if (saved_retry) |*page| page.deinit();
+        var native_retry: document_extraction_mod.Unit = undefined;
         var candidate = incoming;
         if (self.retry_literal and generated) {
             const number = incoming.page_number orelse return error.OcrEvidenceRegression;
             if (number == 0 or number > self.resume_units.len) return error.OcrEvidenceRegression;
             saved_retry = try self.previousPage(self.resume_units[number - 1], incoming, true) orelse return error.OcrEvidenceRegression;
-            if (try keepFailedNative(saved_retry.?.unit, incoming.*, self.fresh_pdf_sha256))
-                candidate = &saved_retry.?.unit;
+            if (try retryNativePage(saved_retry.?.unit, incoming.*, self.fresh_pdf_sha256)) |page| {
+                native_retry = page;
+                candidate = &native_retry;
+            }
         }
         var previous: ?@import("document_unit_payload.zig").Owned = null;
         defer if (previous) |*page| page.deinit();
@@ -35778,7 +35845,11 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 receipt.result = try compareLiteralWitness(previous.?.unit, candidate.*, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression);
             }
             if (!preserve) break :chosen candidate;
-            retained = try retainLiteral(arena.allocator(), if (self.review_only) .review else .migration, previous.?.unit, candidate.*, reference.name, reference.generation, descriptor.fingerprint, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression) orelse {
+            // Like a review continuation, a terminal retry already has a
+            // searchable fallback. A conflicting reference must not force
+            // rejection of an otherwise safe failed page with new evidence.
+            const continuation = self.review_only or (self.retry_literal and std.mem.eql(u8, candidate.extraction_status orelse "", "failed_ocr"));
+            retained = try retainLiteral(arena.allocator(), if (continuation) .review else .migration, previous.?.unit, candidate.*, reference.name, reference.generation, descriptor.fingerprint, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression) orelse {
                 // A grid can lose its labels without triggering a detector
                 // warning. If fallback is unsafe, surface the disagreement
                 // even when only preserve_from was configured.
@@ -63261,6 +63332,13 @@ test "enrichment terminal failure envelope is preserved by unbounded drains" {
     // distinguish successfully generated output from durable repair debt.
     try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.waitForApplied(10));
     try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.catchUpUntilForDrain(10));
+    var cancelled = std.atomic.Value(bool).init(false);
+    const token = CancellationToken.fromAtomic(&cancelled);
+    try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.catchUpUntilForDrainWithCancellation(10, token));
+    cancelled.store(true, .release);
+    try std.testing.expectError(error.Canceled, runtime.catchUpUntilForDrainWithCancellation(9, token));
+    cancelled.store(false, .release);
+    try runtime.catchUpUntilForDrainWithCancellation(9, token);
     try runtime.catchUpUntilForDrain(9);
     runtime.terminal_failure_min_sequence = 0;
     runtime.terminal_failure_max_sequence = 0;
@@ -72008,6 +72086,15 @@ test "content aware OCR retains a verified literal without contaminating groundi
             try std.testing.expect(!doc.pageQuality(saved).human_verified);
             try std.testing.expect(saved.ocr_failure_retryable == null and saved.extraction_warning == null);
             try std.testing.expect(std.mem.indexOf(u8, saved.ocr_output_quality.?, "DocumentUnresolved") != null);
+            // Recovery agrees exactly with the reference but omits
+            // another searchable term from the failed native page.
+            var extra = failed;
+            extra.text = @constCast("Page 5 47\nABCD00000012");
+            const unsafe = (try retainLiteral(a, .migration, prior, extra, "units", 7, "fp", digest)).?;
+            try std.testing.expectError(error.OcrEvidenceRegression, checkRetriedPage(a, extra, unsafe));
+            try std.testing.expect(try retainLiteral(a, .review, prior, extra, "units", 7, "fp", digest) == null);
+            try checkRetriedPage(a, extra, extra);
+            try std.testing.expect(try retainLiteral(a, .review, prior, failed, "units", 7, "fp", digest) != null);
             failed.ocr_failure_retryable = true;
             try std.testing.expect(try retainLiteral(a, .migration, prior, failed, "units", 7, "fp", digest) == null);
         } else try std.testing.expect(fallback == null);
@@ -72136,6 +72223,7 @@ test "content aware OCR replays migration evidence against frozen transcripts" {
         expected_literal: ?[]const u8 = null,
         expected_conflict: bool = false,
         expect_partial: bool = false,
+        expect_retry_fallback: bool = false,
         expect_scan_review: bool = false,
     };
     const parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
@@ -72146,6 +72234,14 @@ test "content aware OCR replays migration evidence against frozen transcripts" {
         defer scratch.deinit();
         try std.testing.expectEqual(@as(usize, 64), row.digest.len);
         const result = try retainLiteral(scratch.allocator(), .migration, row.prior, row.next, "units", 1, "fp", row.digest[0..64].*);
+        if (row.expect_retry_fallback) {
+            // Replay the same observation with a published native fallback.
+            // Unlike a first migration, this must retain every visible term.
+            const retry = try retainLiteral(scratch.allocator(), .review, row.prior, row.next, "units", 1, "fp", row.digest[0..64].*);
+            try std.testing.expect(retry == null);
+            if (result) |substitution|
+                try std.testing.expectError(error.OcrEvidenceRegression, checkRetriedPage(scratch.allocator(), row.next, substitution));
+        }
         var unit = result orelse row.next;
         if (result == null) {
             if (try missingContactReceipt(row.prior, unit, "units", 1, "fp", row.digest[0..64].*)) |receipt|
@@ -72157,7 +72253,16 @@ test "content aware OCR replays migration evidence against frozen transcripts" {
         if (row.expect_partial) try std.testing.expect(tasks.ocr == .partial);
         if (row.expect_scan_review) {
             var config = document_extraction_mod.Config{ .pinned_ocr_reader = true, .ocr_recovery_model = "org/other@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .content_aware = true, .ocr_prompt = "grounding", .max_ocr_recovery_regions = 1 };
-            try std.testing.expect(recoveryRoute(config, unit) == .quality_retry);
+            if (row.expect_retry_fallback) {
+                // This replay includes the response to that review request.
+                // The same page must not schedule another alternate.
+                const receipt = unit.ocr_recovery orelse return error.TestUnexpectedResult;
+                try std.testing.expect(receipt.route == .quality_retry and receipt.outcome == .review);
+                try std.testing.expect(document_extraction_mod.hasGroundedCandidate(unit));
+                try std.testing.expect(recoveryRoute(config, unit) == null);
+            } else {
+                try std.testing.expect(recoveryRoute(config, unit) == .quality_retry);
+            }
             config.ocr_recovery_model = "org/mutable";
             try std.testing.expect(recoveryRoute(config, unit) == null);
             config.ocr_recovery_model = "org/other@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -72311,6 +72416,65 @@ test "content aware OCR migration binds the physical publication and recomputes 
     next.grounded_page_json = grounding;
     next.ocr_recovery = document_extraction_mod.Recovery.init("alternate", 1, .quality_retry, .review);
     next.extraction_warning = @constCast("; region_recovery=review_only; region_calls=1");
+    // Exercise the real descriptor lookup and final selection. The
+    // alternate confirms the frozen reading but omits searchable text
+    // from a previously failed page. Detached form marks also moved.
+    {
+        var failed = next;
+        failed.text = @constCast("Page 5 47\nABCD00000012\n❑+");
+        failed.method = @constCast("pdf_text");
+        failed.extraction_status = @constCast("failed_ocr");
+        failed.ocr_failure_retryable = false;
+        failed.ocr_failure_stage = @constCast("inference");
+        failed.ocr_used = false;
+        failed.ocr_output_quality = null;
+        failed.ocr_recovery = null;
+        failed.grounded_page_json = null;
+        failed.extraction_warning = @constCast("ocr_text failed: DocumentUnresolved");
+        const retry_key = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "next", failed.unit_id);
+        defer a.free(retry_key);
+        const retry_fp = try documentExtractionUnitFingerprintAlloc(a, failed);
+        defer a.free(retry_fp);
+        const payload = try @import("document_unit_payload.zig").encodeAlloc(a, "doc", "next", failed, retry_fp, "source.pdf", "application/pdf", .{ .range_id = "r" });
+        defer a.free(payload);
+        try storePutWithRetry(&runtime, retry_key, payload);
+
+        var retry = ctx;
+        defer retry.deinit();
+        var retry_ref = try LiteralReference.load(&runtime, a, "doc", "next", config.preserve_from, "source.pdf", digest);
+        defer retry_ref.deinit(a);
+        var retry_cache = RuntimeGeneratedUnitCache{};
+        var retry_keys: std.ArrayListUnmanaged([]const u8) = .empty;
+        var retry_prints: std.ArrayListUnmanaged([]const u8) = .empty;
+        var retry_lengths: std.ArrayListUnmanaged(usize) = .empty;
+        retry.literal_reference = &retry_ref;
+        retry.review_only = false;
+        retry.retry_literal = true;
+        retry.resume_units = &.{.{ .key = retry_key, .fingerprint = retry_fp }};
+        retry.verified_pages = 1;
+        retry.generated_units = &retry_cache;
+        retry.desired_unit_keys = &retry_keys;
+        retry.desired_unit_fingerprints = &retry_prints;
+        retry.unit_text_lengths = &retry_lengths;
+        var fresh = failed;
+        fresh.text = @constCast("Page 5 47\n❑ +\nABCD00000012");
+        fresh.grounded_page_json = grounding;
+        fresh.ocr_recovery = next.ocr_recovery;
+        fresh.extraction_warning = @constCast("ocr_text failed: DocumentUnresolved; region_recovery=review_only; region_calls=1");
+        try retry.finalizeUnit(&fresh, true);
+        try RuntimeDocumentExtractionCollectContext.onEnd(&retry);
+        const result = retry_cache.get(saved.unit_id).?;
+        try std.testing.expectEqualStrings(failed.text, result.text);
+        try std.testing.expectEqualStrings(grounding, result.grounded_page_json.?);
+        try std.testing.expectEqualStrings("failed_ocr", result.extraction_status.?);
+        try std.testing.expectEqualDeep(next.ocr_recovery, result.ocr_recovery);
+        try std.testing.expectEqual(failed.text.len, result.char_end.?);
+        try std.testing.expectEqual(@as(u64, 1), retry.ocr_failed_count);
+        const result_fp = try documentExtractionUnitFingerprintAlloc(a, result.*);
+        defer a.free(result_fp);
+        try std.testing.expectEqualStrings(result_fp, retry_prints.items[0]);
+        try std.testing.expect(!std.mem.eql(u8, retry_fp, result_fp));
+    }
     try ctx.finalizeUnit(&next, true);
     try RuntimeDocumentExtractionCollectContext.onEnd(&ctx);
     const published = generated.get(saved.unit_id).?;

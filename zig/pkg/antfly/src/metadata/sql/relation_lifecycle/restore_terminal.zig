@@ -93,13 +93,21 @@ pub fn read(a: A, reader: anytype, group: u64, incarnation: [32]u8, query: Query
 }
 
 test "SQL native restore terminal delivery rejoins published job and exact irreversible image loss across cold reopen" {
-    try testTerminalReopen(false, false);
-    try testTerminalReopen(true, false);
-    try testTerminalReopen(false, true);
-    try testTerminalReopen(true, true);
+    try testTerminalReopen(false, null);
+    try testTerminalReopen(true, null);
 }
 
-fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
+const DeliveryCheck = *const fn (stages.Job, Query, Proof, Proof) anyerror!void;
+
+pub const testing = if (@import("builtin").is_test) struct {
+    /// Keep the plan's borrowed slices alive while exercising the delivery
+    /// consumer with the cold read and a separately signed physical image.
+    pub fn withPublishedLoss(check: DeliveryCheck) !void {
+        try testTerminalReopen(true, check);
+    }
+} else struct {};
+
+fn testTerminalReopen(adopted: bool, check_delivery: ?DeliveryCheck) !void {
     const signing = local.storage_db_root_signing_identity;
     const enrollment = @import("../../store_root_enrollment.zig");
     const a = std.testing.allocator;
@@ -129,7 +137,7 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
     const public = pq_pair.public_key.toBytes();
     const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
-    const signature = if (hybrid) try initialized.signHybrid(root, &pq) else null;
+    const signature = try initialized.signHybrid(root, &pq);
     var enrolled = initialized.identity;
     enrolled.pq_key_id = pq.key_id;
     // Enroll a successor root for the same store. Both keys remain known
@@ -193,24 +201,23 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
         }
     };
     var buffer: [384]u8 = undefined;
+    const published: stages.Progress = .{ .state = .published, .revision = 3, .completed_owners = 1 };
     {
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
         var cut: ReadOnly = .{ .txn = &txn };
         try std.testing.expectEqual(@as(?Proof, null), try read(working, &cut, 1, incarnation, query));
-        if (signature) |*sig| try txn.put(try initialized.proofKey(&buffer), sig);
+        try txn.put(try initialized.proofKey(&buffer), &signature);
         if (adopted_signature) |*sig| try txn.put(try last.proofKey(&buffer), sig);
-        if (hybrid or adopted) {
-            try txn.put(try attest.floorKey(&buffer, 1, enrolled.store_id), &.{2});
-            try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, enrolled, .{}));
-            try txn.put(try enrollment.pqKey(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), &public);
-        }
+        try txn.put(try attest.floorKey(&buffer, 1, enrolled.store_id), &.{2});
+        try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, enrolled, .{}));
+        try txn.put(try enrollment.pqKey(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), &public);
         try txn.put(try stages.jobKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, stages.Job{ .plan = plan, .plan_digest = creation.plan_digest }, .{}));
         try txn.put(try stages.progressKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, stages.Progress{}, .{}));
         try txn.put(try stages.nativeBindingKey(&buffer, 1, plan.id, namespace.table_id), try std.json.Stringify.valueAlloc(working, initialized, .{}));
         _ = try images.stageImage(&txn, 1, creation, initialized, 1, try images.originalAttemptDigest(creation, initialized));
         try std.testing.expectEqual(@as(?Proof, null), try read(working, &cut, 1, incarnation, query));
-        try txn.put(try stages.progressKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, stages.Progress{ .state = .published, .revision = 3 }, .{}));
+        try txn.put(try stages.progressKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, published, .{}));
         try std.testing.expectEqual(@as(?Proof, null), try read(working, &cut, 1, incarnation, query)); // No loss inferred from publication.
         try txn.put(try stages.jobKey(&buffer, 1, reset.id), try std.json.Stringify.valueAlloc(working, stages.Job{ .plan = reset, .plan_digest = reset_digest }, .{}));
         try txn.put(try stages.progressKey(&buffer, 1, reset.id), try std.json.Stringify.valueAlloc(working, stages.Progress{}, .{}));
@@ -236,14 +243,14 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
     store_open = false;
     store = try docstore.DocStore.open(a, path.ptr, .{});
     store_open = true;
+    var other = initialized;
     {
         var txn = try store.beginWriteTxn();
         defer txn.abort();
         var cut: ReadOnly = .{ .txn = &txn };
         const proof = (try read(working, &cut, 1, incarnation, query)).?;
         try proof.require(query, descriptor);
-        // A valid successor key cannot be substituted at the old root's
-        // address, including for images created before PQ enrollment.
+        // A valid successor key cannot be substituted at the old root's address.
         const original_key = try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation);
         try txn.put(original_key, try std.json.Stringify.valueAlloc(working, next_enrolled, .{}));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, read(working, &cut, 1, incarnation, query));
@@ -253,14 +260,14 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
         var damaged_image = initialized;
         damaged_image.signature[0] ^= 1;
         try std.testing.expectError(error.InvalidSqlRelationPersistence, damaged_image.verifyRetainedPq(&cut, 1));
-        if (signature) |*sig| {
+        {
             try txn.delete(try initialized.proofKey(&buffer));
             try std.testing.expectError(error.InvalidSqlRelationPersistence, read(working, &cut, 1, incarnation, query));
-            var damaged = sig.*;
+            var damaged = signature;
             damaged[0] ^= 1;
             try txn.put(try initialized.proofKey(&buffer), &damaged);
             try std.testing.expectError(error.InvalidSqlRelationPersistence, read(working, &cut, 1, incarnation, query));
-            try txn.put(try initialized.proofKey(&buffer), sig);
+            try txn.put(try initialized.proofKey(&buffer), &signature);
             var foreign = enrolled;
             foreign.pq_key_id.?[0] ^= 1;
             try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, foreign, .{}));
@@ -274,24 +281,19 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
             modified.source.before = try modified.source.before.sign(root);
             modified.checkpoint_digest = try modified.checkpointDigest();
             try std.testing.expectError(error.RestoreStagingScopeChanged, changed.require(query, descriptor));
-            if (hybrid) {
-                modified.source.before = last;
-                modified.source.before.version = 1;
-                modified.source.before = try modified.source.before.sign(root);
-                modified.checkpoint_digest = try modified.checkpointDigest();
-                try std.testing.expectError(error.RestoreStagingScopeChanged, changed.require(query, descriptor));
-            }
+            modified.source.before = last;
+            modified.source.before.version = 1;
+            modified.source.before = try modified.source.before.sign(root);
+            modified.checkpoint_digest = try modified.checkpointDigest();
+            try std.testing.expectError(error.RestoreStagingScopeChanged, changed.require(query, descriptor));
         }
         try replacement.verifyRetainedPq(&cut, 1);
         try txn.put(try stages.nativeBindingKey(&buffer, 1, plan.id, namespace.table_id), try std.json.Stringify.valueAlloc(working, replacement, .{}));
         try std.testing.expectError(error.RestoreStagingScopeChanged, read(working, &cut, 1, incarnation, query));
-        var other = initialized;
         other.binding.physical_root_incarnation -= 1;
         other = try other.sign(root);
-        if (hybrid) {
-            const other_sig = try other.signHybrid(root, &pq);
-            try txn.put(try other.proofKey(&buffer), &other_sig);
-        }
+        const other_sig = try other.signHybrid(root, &pq);
+        try txn.put(try other.proofKey(&buffer), &other_sig);
         try txn.put(try stages.nativeBindingKey(&buffer, 1, plan.id, namespace.table_id), try std.json.Stringify.valueAlloc(working, other, .{}));
         _ = try images.stageImage(&txn, 1, creation, other, 1, try images.originalAttemptDigest(creation, other));
         try std.testing.expectEqual(@as(?Proof, null), try read(working, &cut, 1, incarnation, query)); // Old loss cannot cover a different real image.
@@ -303,6 +305,18 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
         var txn = try store.beginReadTxn();
         defer txn.abort();
         var cut: ReadOnly = .{ .txn = &txn };
-        try (try read(working, &cut, 1, incarnation, query)).?.require(query, descriptor);
+        const proof = (try read(working, &cut, 1, incarnation, query)).?;
+        try proof.require(query, descriptor);
+        if (check_delivery) |check| {
+            var wrong_pin = proof;
+            wrong_pin.initialized = other;
+            try check(.{
+                .plan = plan,
+                .plan_digest = creation.plan_digest,
+                .state = published.state,
+                .revision = published.revision,
+                .completed_owners = published.completed_owners,
+            }, query, proof, wrong_pin);
+        }
     }
 }

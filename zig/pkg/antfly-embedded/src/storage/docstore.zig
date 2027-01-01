@@ -735,7 +735,7 @@ pub const DocStore = struct {
     // substantially cheaper than taking DB's global apply lock on hot reads.
     // The high bit closes admission and the remaining bits count admitted
     // transactions. Packing both into one atomic makes reader admission versus
-    // publication closure a single indivisible transition.
+    // publication or teardown a single indivisible transition.
     portable_import_reader_state: std.atomic.Value(usize) = .init(0),
     // WS5: owner-queued journal retirement. `retirement_queue` is the
     // foreground-raised watermark; `active_consumer_hint_mask` gates which
@@ -817,6 +817,11 @@ pub const DocStore = struct {
         graph_directory_checked: bool = false,
         graph_retirements_maybe: ?bool = null,
         columnar_owner: ?*DocStore = null,
+
+        /// Compare live owners, not persistent IDs which survive restore.
+        pub fn belongsTo(self: *const Txn, owner: *const DocStore) bool {
+            return self.read != null and self.portable_import_reader_owner == owner;
+        }
 
         /// Fork an immutable runtime read at the same visibility cut. Each
         /// fork has independent cursor scratch while the erased backend pins
@@ -931,12 +936,15 @@ pub const DocStore = struct {
             self.document_revisions.deinit(self.alloc);
             const reader_owner = self.portable_import_reader_owner;
             const heap_epoch = self.row_heap_probe_epoch;
-            const payload_session = self.payload_session;
-            defer if (payload_session) |session| session.release();
-
-            if (self.write) |*write| {
-                write.abort();
-            } else if (self.current_scan) |*current_scan| {
+            // This is the store's last reference for this transaction. Keep
+            // it through backend abort, row-heap cleanup and payload release.
+            defer if (reader_owner) |owner| owner.releasePortableImportReader();
+            // Resolve writer ownership before reporting uncommitted payloads.
+            // Readers release their payload arena while the physical snapshot
+            // still pins its key, just as a payload cursor does.
+            if (self.write) |*write| write.abort();
+            if (self.payload_session) |session| session.release();
+            if (self.current_scan) |*current_scan| {
                 current_scan.abort();
             } else if (self.probe) |*probe| {
                 probe.abort();
@@ -944,10 +952,7 @@ pub const DocStore = struct {
                 read.abort();
             }
             self.* = undefined;
-            if (reader_owner) |owner| {
-                if (heap_epoch) |epoch| owner.releaseRowHeapProbe(epoch);
-                owner.releasePortableImportReader();
-            }
+            if (heap_epoch) |epoch| reader_owner.?.releaseRowHeapProbe(epoch);
         }
 
         pub fn commit(self: *Txn) !void {
@@ -2117,6 +2122,7 @@ pub const DocStore = struct {
     }
 
     pub fn close(self: *DocStore) void {
+        self.drainReadersForClose(self.runtime_store.write_gate_io orelse payloadPolicyIo());
         self.source_certificates.deinit(self.alloc);
         if (self.owns_runtime_store) self.runtime_store.deinit();
         if (self.owned_lsm_backend) |*backend| backend.close();
@@ -2168,9 +2174,11 @@ pub const DocStore = struct {
         arena: std.heap.ArenaAllocator,
 
         pub fn close(self: *@This()) void {
-            self.physical.close();
+            // Closing the physical cursor may drain the final snapshot
+            // dependency. Finish using its allocator and payload source first.
             self.arena.deinit();
             if (self.session) |session| session.release();
+            self.physical.close();
         }
         fn resolve(self: *@This(), entry: ?backend_erased.Entry, reverse: bool) !?backend_erased.Entry {
             _ = self.arena.reset(.retain_capacity);
@@ -2400,6 +2408,17 @@ pub const DocStore = struct {
         return try self.createPayloadSession();
     }
 
+    /// Capture a local physical root only after logical read admission.
+    /// Its existing lifetime covers all descendants, even if the statement
+    /// token expires while a fork or a cursor is still being drained.
+    pub fn beginStatementRead(self: *DocStore, db: anytype, admission: backend_types.Namespace.BlockCacheAdmission) !Txn {
+        if (db.core.store != self) return error.PreparedGenerationChanged;
+        var txn = try self.beginReadTxnWithBlockCacheAdmission(admission);
+        errdefer txn.abort();
+        try txn.read.?.bindSnapshot(.capture(db));
+        return txn;
+    }
+
     pub fn beginReadTxn(self: *DocStore) !Txn {
         return try self.beginReadTxnWithBlockCacheAdmission(.retain);
     }
@@ -2413,9 +2432,9 @@ pub const DocStore = struct {
         self: *DocStore,
         admission: backend_types.Namespace.BlockCacheAdmission,
     ) !Txn {
-        self.revalidateAdoptedState();
         try self.acquirePortableImportReader();
         errdefer self.releasePortableImportReader();
+        self.revalidateAdoptedState();
         var txn = try self.beginReadTxnUncheckedWithBlockCacheAdmission(admission);
         txn.portable_import_reader_owner = self;
         return txn;
@@ -2475,9 +2494,9 @@ pub const DocStore = struct {
         self: *DocStore,
         admission: backend_types.Namespace.BlockCacheAdmission,
     ) !Txn {
-        self.revalidateAdoptedState();
         try self.acquirePortableImportReader();
         errdefer self.releasePortableImportReader();
+        self.revalidateAdoptedState();
         self.lockPayloadPolicy();
         defer self.unlockPayloadPolicy();
         const heap_epoch: ?u64 = if (self.row_heap_active.load(.acquire)) try self.row_heap_epochs.acquire() else null;
@@ -2517,9 +2536,11 @@ pub const DocStore = struct {
     /// narrow the mutable snapshot to this lane; callers may retain the
     /// transaction and cursor while consuming several bounded replay chunks.
     pub fn beginReplayLaneScanTxn(self: *DocStore, kind_ordinal: u8, from_sequence: u64) !Txn {
-        if (!(try self.hasReplayEntries())) return error.ReplayIndexUnavailable;
         try self.acquirePortableImportReader();
         errdefer self.releasePortableImportReader();
+        // Keep the replay-index observation and its lane scan on one side
+        // of a primary replacement, including when the observation is cached.
+        if (!(try self.hasReplayEntries())) return error.ReplayIndexUnavailable;
         self.lockPayloadPolicy();
         defer self.unlockPayloadPolicy();
         const payload_session = try self.createPayloadSession();
@@ -3223,11 +3244,26 @@ pub const DocStore = struct {
             ) orelse break;
         }
         self.source_certificates.beginReplacement();
+        self.waitForReaders(io);
+    }
+
+    /// The owner has stopped writers and publishers. Reuse the publication
+    /// fence permanently, including on a failed import that requires recovery.
+    /// DB teardown calls this with its executor before destroying indexes;
+    /// close also covers standalone stores and is idempotent at this fence.
+    pub fn drainReadersForClose(self: *DocStore, io: std.Io) void {
+        _ = self.portable_import_reader_state.fetchOr(portable_import_publication_bit, .acq_rel);
+        self.waitForReaders(io);
+    }
+
+    fn waitForReaders(self: *DocStore, io: std.Io) void {
+        if (self.portable_import_reader_state.load(.acquire) & portable_import_reader_count_mask == 0) return;
+        // Cancellation must not turn our only scheduler's yield into an
+        // immediate error loop with the last reader still queued behind it.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
         while (self.portable_import_reader_state.load(.acquire) & portable_import_reader_count_mask != 0) {
-            // Publication is rare, but an admitted reader may be an std.Io
-            // fiber. Yield through that same scheduler rather than blocking an
-            // executor thread while the reader drains.
-            io.sleep(.fromNanoseconds(1), .awake) catch {};
+            io.sleep(.fromMicroseconds(100), .awake) catch std.atomic.spinLoopHint();
         }
     }
 
@@ -3308,7 +3344,7 @@ pub const DocStore = struct {
 
     pub const GraphReclamationAuthority = ?struct {
         publication: @import("db/artifact_publication.zig").Authority,
-        intent: ?@import("db/artifact_reconcile_intent.zig").Context,
+        withdrawal: @import("db/artifact_inventory.zig").GraphWithdrawal,
     };
 
     fn graphReclamationAuthority(txn: anytype, alloc: Allocator, name: []const u8, tombstone: []const u8) !GraphReclamationAuthority {
@@ -3319,7 +3355,7 @@ pub const DocStore = struct {
         const generation = try internal_keys.indexArtifactCleanupCoverageGeneration(tombstone);
         return .{
             .publication = active,
-            .intent = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
+            .withdrawal = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
         };
     }
 
@@ -9439,8 +9475,11 @@ test "primary scan skips external resolution on heap cursors without weakening l
 test "docstore read and statement forks each retain one private session with the pinned payload policy" {
     const Payload = struct {
         data: []const u8,
+        owner: *DocStore,
+        readers: @import("snapshot_retention.zig").Readers = .init(0),
         retains: usize = 0,
         releases: usize = 0,
+        released_after_drain: bool = false,
 
         fn retain(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -9449,6 +9488,9 @@ test "docstore read and statement forks each retain one private session with the
         fn release(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.releases += 1;
+            if (self.owner.portable_import_reader_state.load(.acquire) & DocStore.portable_import_reader_count_mask == 0 or
+                self.readers.load(.acquire) == 0)
+                self.released_after_drain = true;
         }
         fn prepare(_: *anyopaque, _: []const artifact_payload.Prepared) !void {
             unreachable;
@@ -9469,12 +9511,13 @@ test "docstore read and statement forks each retain one private session with the
     defer alloc.free(artifact);
     const reference = try artifact_payload.Reference.forArtifact(key, artifact);
     try store.put(key, &reference.encode());
-    var payload = Payload{ .data = artifact };
+    var payload = Payload{ .data = artifact, .owner = &store };
     store.configurePayloadPolicy(.{ .ptr = &payload, .vtable = &.{ .retain = Payload.retain, .release = Payload.release, .prepare = Payload.prepare, .resolve = Payload.resolve } }, true, 4096);
     {
         var statement = blk: {
             var parent = try store.beginReadTxn();
             defer parent.abort();
+            try parent.read.?.bindSnapshot(.acquire(&payload.readers));
             store.configurePayloadPolicy(null, false, null);
             var page = try parent.forkRead();
             defer page.abort();
@@ -9494,6 +9537,71 @@ test "docstore read and statement forks each retain one private session with the
         try std.testing.expectEqualSlices(u8, artifact, try statement.get(key));
     }
     try std.testing.expectEqual(payload.retains, payload.releases);
+    try std.testing.expect(!payload.released_after_drain);
+    try std.testing.expectEqual(0, payload.readers.load(.acquire));
+}
+
+test "docstore close drains the final statement fork and row heap probe before releasing storage" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Drainer = struct {
+        store: *DocStore,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.store.drainReadersForClose(std.testing.io);
+            self.done.store(true, .release);
+        }
+
+        fn expectClosed(result: anyerror!DocStore.Txn) !void {
+            if (result) |txn| {
+                var admitted = txn;
+                admitted.abort();
+                return error.UnexpectedReaderAdmission;
+            } else |err| try std.testing.expectEqual(error.PortableImportPublicationInProgress, err);
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    try store.put("doc", "held");
+    store.row_heap_active.store(true, .release);
+    var readers: @import("snapshot_retention.zig").Readers = .init(0);
+    var drainer = Drainer{ .store = &store };
+    {
+        var thread: ?std.Thread = null;
+        defer if (thread) |worker| worker.join();
+        var probe = try store.beginProbeTxn();
+        defer probe.abort();
+        {
+            var child = blk: {
+                var root = try store.beginReadTxn();
+                defer root.abort();
+                try root.read.?.bindSnapshot(.acquire(&readers));
+                break :blk try root.forkStatementRead();
+            };
+            defer child.abort();
+            thread = try std.Thread.spawn(.{}, Drainer.run, .{&drainer});
+            const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+            while (!store.portableImportPublicationInProgress() and platform_time.monotonicNs() < deadline)
+                platform_time.yieldNow();
+            try std.testing.expect(store.portableImportPublicationInProgress());
+            try Drainer.expectClosed(store.beginReadTxn());
+            try Drainer.expectClosed(store.beginProbeTxn());
+            try Drainer.expectClosed(store.beginCurrentScanTxn());
+            store.replay_index_state.store(DocStore.replay_index_missing, .monotonic);
+            try Drainer.expectClosed(store.beginReplayLaneScanTxn(0, 0));
+            try Drainer.expectClosed(child.forkRead());
+            try std.testing.expectEqualStrings("held", try child.get("doc"));
+            try std.testing.expectEqual(1, readers.load(.acquire));
+            try std.testing.expect(!drainer.done.load(.acquire));
+        }
+        try std.testing.expectEqual(0, readers.load(.acquire));
+        try std.testing.expect(!drainer.done.load(.acquire));
+        try std.testing.expectEqualStrings("held", try probe.get("doc"));
+    }
+    try std.testing.expect(drainer.done.load(.acquire));
 }
 
 test "docstore scoped owned batches pin one generation and release external payloads" {
@@ -10181,6 +10289,53 @@ test "docstore row heap placement preserves pinned rows batches logical cursors 
     var raw = try store.runtime_store.beginRead();
     defer raw.abort();
     try std.testing.expectError(error.NotFound, raw.get(&ref.physicalKey()));
+}
+
+test "docstore row heap cursors keep the fork and its single storage dependency after the facade is reused" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    const key = try internal_keys.documentKeyAlloc(a, "held");
+    defer a.free(key);
+    try store.put(key, "old");
+    {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        _ = try write.relocatePhysicalRow(key, @splat(1), 0);
+        try write.commit();
+    }
+    var readers: @import("snapshot_retention.zig").Readers = .init(0);
+    var scan = blk: {
+        var root = try store.beginReadTxn();
+        defer root.abort();
+        try root.read.?.bindSnapshot(.acquire(&readers));
+        break :blk try root.forkRead();
+    };
+    var open = true;
+    defer if (open) scan.abort();
+    {
+        var logical = try scan.openCursor();
+        defer logical.close();
+        {
+            var physical = try scan.openPhysicalCursorAdapter();
+            defer physical.close();
+            scan.abort();
+            open = false;
+            try std.testing.expectEqual(1, readers.load(.acquire));
+            try store.put(key, "new");
+            try std.testing.expectEqual(1, (try store.collectRowHeap(1)).rows);
+            // Reuse the same transaction slot for a cut with no old body.
+            scan = try store.beginReadTxn();
+            open = true;
+            try std.testing.expectEqualStrings("new", try scan.get(key));
+            try std.testing.expectEqualStrings("old", (try physical.seekAtOrAfter(key)).?.value);
+        }
+        try std.testing.expectEqual(1, readers.load(.acquire));
+        try std.testing.expectEqualStrings("old", (try logical.seekAtOrAfter(key)).?.value);
+    }
+    try std.testing.expectEqual(0, readers.load(.acquire));
 }
 
 test "docstore row heap LSM restart keeps physical order atomic progress and logical revision" {

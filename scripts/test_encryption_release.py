@@ -1,0 +1,965 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline checks for the encrypted release gate and pinned report audit."""
+
+import hashlib
+import json
+import shlex
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from recovery import encryption_qualification as migration
+from recovery import encryption_release as gate
+from test_local_transport import (
+    _ACTIVATION_SCALE,
+    _drill_envelope,
+    _engine_results,
+    _release_drills,
+    migration_evidence,
+)
+
+
+def test_proof_job_checks_both_backends_without_issuing_release_evidence():
+    checks = _engine_results()
+    records = {mode: checks[test] for mode, test in migration.PROOF_TESTS.items()}
+    clean = "Build Summary: 5/5 steps succeeded\n"
+    complete = "".join(records.values()) + clean
+    assert gate.activation_checks(complete.splitlines()) == _ACTIVATION_SCALE
+    with pytest.raises(ValueError, match="missing engine evidence"):
+        gate.engine_checks(complete.splitlines())
+    for mode, record in records.items():
+        with pytest.raises(ValueError, match="missing engine evidence"):
+            gate.activation_checks((record + clean).splitlines())
+        with pytest.raises(ValueError, match="malformed activation"):
+            gate.activation_checks(
+                complete.replace(f"backend={mode}", "backend=other").splitlines()
+            )
+    with pytest.raises(ValueError, match="unsuccessful encryption component"):
+        gate.activation_checks(complete.replace("5/5", "4/5").splitlines())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "separate-builds",
+        "separate-runners",
+        "different-module",
+        "interrupted-runner",
+        "runner-truncated",
+        "wrong-count",
+        "skipped",
+        "duplicate",
+        "conflicting-rerun",
+    ],
+)
+def test_activation_measurements_require_one_complete_runner(change):
+    checks = _engine_results()
+    raft, quepaxa = (checks.pop(test) for test in migration.PROOF_TESTS.values())
+    summary = "Build Summary: 7/7 steps succeeded\n"
+    counts = "2 passed; 0 skipped; 0 failed; 0 leaked.\n"
+    pair = raft + quepaxa
+    broken = {
+        "separate-builds": raft + summary + quepaxa,
+        "separate-runners": raft.replace("1/2 ", "1/1 ")
+        + quepaxa.replace("2/2 ", "1/1 "),
+        "different-module": raft + quepaxa.replace("metadata.storage.", "other."),
+        "interrupted-runner": raft + "1/1 other.test.ordinary...OK\n" + quepaxa,
+        "runner-truncated": pair.removesuffix(counts),
+        "wrong-count": pair.replace(
+            counts, "1 passed; 0 skipped; 0 failed; 0 leaked.\n"
+        ),
+        "skipped": pair.replace(counts, "2 passed; 1 skipped; 0 failed; 0 leaked.\n"),
+        "duplicate": pair + pair,
+        "conflicting-rerun": pair
+        + summary
+        + pair.replace(
+            "partial_snapshot_bytes=32014455", "partial_snapshot_bytes=32014531"
+        ),
+    }[change]
+    with pytest.raises(ValueError):
+        gate.activation_checks((broken + summary).splitlines())
+    with pytest.raises(ValueError):
+        gate.engine_checks(("".join(checks.values()) + broken + summary).splitlines())
+
+
+def test_activation_checks_distinguish_the_proof_job_from_component_overlap():
+    checks = _engine_results()
+    pair = "".join(checks[test] for test in migration.PROOF_TESTS.values())
+    summary = "Build Summary: 75/75 steps succeeded\n"
+    with pytest.raises(ValueError):
+        gate.activation_checks(((pair + summary) * 2).splitlines())
+    # Shared declarations are executed by several targets in the release
+    # ladder. Each occurrence still needs its own completed passing outcome.
+    ordinary = checks[migration.AUTHORIZATION_TESTS[0]]
+    complete = "".join(checks.values()) + ordinary + summary
+    assert gate.engine_checks(complete.splitlines())["engine_checks"] == sorted(checks)
+    with pytest.raises(ValueError):
+        gate.engine_checks(
+            (complete + ordinary.replace("OK", "SKIP") + summary).splitlines()
+        )
+
+
+def test_release_requires_named_engine_results_in_the_statement_ladder():
+    # Compare the arguments that must pass, not incidental mentions in help,
+    # filters or a separate build. A selected executable can still skip a case.
+    script = Path(__file__).with_name("ci") / "zig-statement-ladder.sh"
+    ladder = script.read_text().replace("\\\n", " ")
+    release = ladder.split("release_checks+=(", 1)[1].split("\n    )", 1)[0]
+
+    def assertions(log):
+        prefix = f'require_tests_passed "$reports/{log}.log" '
+        (args,) = [
+            line.strip().removeprefix(prefix)
+            for line in ladder.splitlines()
+            if line.strip().startswith(prefix)
+        ]
+        return args
+
+    component = assertions("component")
+    expansion = '${release_checks[@]+"${release_checks[@]}"}'
+    assert component.count(expansion) == 1
+    names = shlex.split(component.replace(expansion, release))
+    # The release log includes the independent CLI and Raft recovery runs.
+    combined = next(
+        line
+        for line in ladder.splitlines()
+        if line.strip().startswith('cat "$reports/cli.log"')
+        and line.endswith('>> "$reports/component.log"')
+    )
+    for log in ("cli", "recovery"):
+        assert f'"$reports/{log}.log"' in combined
+        names.extend(shlex.split(assertions(log)))
+    required = (
+        *migration.PROOF_TESTS.values(),
+        *migration.READER_TESTS.values(),
+        *migration.STORAGE_TESTS,
+        *migration.AUTHORIZATION_TESTS,
+    )
+    assert len(required) == len(set(required))
+    assert {
+        name: names.count(name) for name in required if names.count(name) != 1
+    } == {}
+
+
+def test_private_projection_order_requires_the_planner_target_in_ci_and_release():
+    # The API managed-relation target uses a different test root. Its
+    # successes cannot substitute for a skipped embedded planner invocation.
+    required = "SQL managed hash join preserves selected row order across private scalar projections"
+    assert required in migration.AUTHORIZATION_TESTS
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/zig-tests.yml").read_text()
+    ci = workflow.split("zig build antfly-sql-managed-relation-test ", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "sql-protected-plan-test" in ci.split()
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
+    assert f'"{required}"' in ladder
+    assert any(
+        line.strip().startswith('"${build[@]}" sql-protected-plan-test "${flags[@]}"')
+        and 'tee -a "$reports/component.log"' in line
+        for line in ladder.splitlines()
+    )
+    checks = _engine_results()
+    planner = checks.pop(required)
+    summary = "Build Summary: 5/5 steps succeeded\n"
+    components = "".join(checks.values()) + summary
+    with pytest.raises(ValueError, match=required):
+        gate.engine_checks(components.splitlines())
+    combined = components + planner + summary
+    assert required in gate.engine_checks(combined.splitlines())["engine_checks"]
+
+
+VOTERS = [
+    node
+    for node, (backend, _) in migration.NODES.items()
+    if backend in ("raft", "quepaxa")
+]
+STANDBY = [
+    node for node, (backend, _) in migration.NODES.items() if backend == "hot_standby"
+]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "receiver",
+        "group",
+        "plan_blake3",
+        "interrupted_index",
+        "activation_index",
+        "confirmed_bytes",
+        "progress_sha256",
+        "backup_sha256",
+        "image_id",
+        "same_file",
+        "progress_removed",
+        "resumed_sha256",
+        "interrupted_sha256",
+        "installed_sha256",
+        "installed_index",
+        "republished_after_busy_index",
+    ],
+)
+def test_migration_receipt_requires_the_confirmed_learner_cut(fault):
+    node = next(
+        k for k, pair in migration.NODES.items() if pair == ("quepaxa", "document")
+    )
+    report = migration_evidence(node)
+    cut = report["observations"]["learner_resume"]
+    # A new donor can advance only after the interrupted cut was reused.
+    cut.update(installed_index=42, installed_sha256="e" * 64)
+    assert migration.validate(node, report) == report
+    cut[fault] = {
+        "receiver": 6,
+        "group": True,
+        "plan_blake3": "7" * 64,
+        "interrupted_index": 40,
+        "activation_index": 41,
+        "confirmed_bytes": 4095,
+        "installed_index": 41,
+        "republished_after_busy_index": 43,
+        "same_file": 1,
+        "progress_removed": False,
+        "installed_sha256": cut["resumed_sha256"],
+    }.get(fault, "2" * 64)
+    with pytest.raises(ValueError, match="learner"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+def test_migration_learner_republication_after_busy_alternate(mode):
+    node = next(k for k, pair in migration.NODES.items() if pair == ("quepaxa", mode))
+    report = migration_evidence(node)
+    cut = report["observations"]["learner_resume"]
+    # A fresh spool from a third donor can reproduce or change the ciphertext
+    # at the original index. The initial interrupted transfer must still match.
+    cut["republished_after_busy_index"] = 42
+    assert migration.validate(node, report) == report
+    cut["installed_sha256"] = "e" * 64
+    assert migration.validate(node, report) == report
+    for invalid in (None, True, 0, 42.0, 1 << 64, cut["interrupted_index"]):
+        cut["republished_after_busy_index"] = invalid
+        with pytest.raises(ValueError, match="learner"):
+            migration.validate(node, report)
+    cut["republished_after_busy_index"] = 42
+    cut["resumed_sha256"] = cut["installed_sha256"]
+    with pytest.raises(ValueError, match="learner"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+def test_migration_receipt_requires_a_learner_data_group(mode):
+    node = next(k for k, pair in migration.NODES.items() if pair == ("quepaxa", mode))
+    report = migration_evidence(node)
+    cut = report["observations"]["learner_resume"]
+    cut["group"] = (1 << 63) - 1
+    with pytest.raises(ValueError, match=r"learner_resume\.group"):
+        migration.validate(node, report)
+    facts = report["observations"]
+    facts["enrollment"]["groups"][-1] = cut["group"]
+    for pair in facts["post_recovery"]["placement"][-3:]:
+        pair[0] = cut["group"]
+    assert migration.validate(node, report) == report
+    cut["group"] = 1 << 63
+    with pytest.raises(ValueError, match=r"learner_resume\.group"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("copied", ["receipt", "image_id", "cancelled_plan"])
+def test_migration_receipt_rejects_learner_reuse_across_workloads(copied):
+    records = {
+        name: migration_evidence(name)
+        for name, (backend, _) in migration.NODES.items()
+        if backend == "quepaxa"
+    }
+    assert migration.validate_migrations(records, selection=records) == records
+    first, second = (r["observations"] for r in records.values())
+    left, right = first["learner_resume"], second["learner_resume"]
+    reason = "reused learner confirmation"
+    if copied == "receipt":
+        left.update(right, backup_sha256=left["backup_sha256"])
+    elif copied == "image_id":
+        left["image_id"] = right["image_id"]
+        marker = migration.confirmed_learner_progress(
+            bytes.fromhex(left["plan_blake3"]),
+            left["interrupted_index"],
+            bytes.fromhex(left["image_id"]),
+            left["confirmed_bytes"],
+        )
+        left["progress_sha256"] = hashlib.sha256(marker).hexdigest()
+    else:
+        first["cancelled_owners"] = second["cancelled_owners"]
+        reason = "reused cancelled owner plan"
+    for node, report in records.items():
+        migration.validate(node, report)
+    with pytest.raises(ValueError, match=reason):
+        migration.validate_migrations(records, selection=records)
+
+
+@pytest.mark.parametrize(
+    "cohort,step,field,role",
+    [
+        (VOTERS, "checkpoints", "sha256", "checkpoint"),
+        (VOTERS, "enrollment", "store_ids_sha256", "enrollment"),
+        (VOTERS, "retained", "sha256", "retained inventory"),
+        (VOTERS, "replacement", "sha256", "replacement inventory"),
+        (VOTERS, "reader_rewrap", "before_sha256", "reader image"),
+        (VOTERS, "reader_rewrap", "fresh_sha256", "reader image"),
+        (VOTERS, "reader_rejoin", "before_sha256", "reader image"),
+        (VOTERS, "reader_rejoin", "fresh_sha256", "reader image"),
+        (STANDBY, "archives", "sha256", "checkpoint"),
+        (STANDBY, "independent_keys", "primary_scope_id", "standby envelope"),
+        (STANDBY, "independent_keys", "standby_scope_id", "standby envelope"),
+        (STANDBY, "reader_replay", "page_sha256", "reader token"),
+        (STANDBY, "reader_replay", "expected_sha256", "reader image"),
+        (STANDBY, "post_recovery", "inventory_sha256", "standby recovery inventory"),
+    ],
+)
+def test_migration_matrix_rejects_copied_artifact_and_reader_pins(
+    cohort, step, field, role
+):
+    source, target = cohort[0], cohort[-1]
+    records = {node: migration_evidence(node) for node in migration.NODES}
+    original = records[source]["observations"][step][field]
+    observations = records[target]["observations"]
+    replaced = observations[step][field]
+    # Preserve every within-case equality, including the released SQL
+    # baseline, the two standby archive copies and the promotion check.
+    for facts in observations.values():
+        for name, value in facts.items():
+            if value == replaced:
+                facts[name] = original
+    migration.validate(target, records[target])
+    with pytest.raises(ValueError, match=f"reused {role}"):
+        migration.validate_migrations(records)
+    subset = {node: records[node] for node in (source, target)}
+    with pytest.raises(ValueError, match=f"reused {role}"):
+        migration.validate_migrations(subset, selection=subset)
+
+
+@pytest.mark.parametrize("field", ["inventory_sha256", "store_ids_sha256"])
+def test_migration_matrix_rejects_reused_post_rejoin_root(field):
+    source, target = VOTERS[0], VOTERS[-1]
+    records = {node: migration_evidence(node) for node in (source, target)}
+    first, second = (
+        report["observations"]["post_recovery"]["inventories"]
+        for report in records.values()
+    )
+    second["5"][field] = first["6"][field]
+    migration.validate(target, records[target])
+    with pytest.raises(ValueError, match="reused post-recovery"):
+        migration.validate_migrations(records, selection=records)
+
+
+@pytest.mark.parametrize("node", migration.NODES)
+def test_migration_reader_image_cannot_stand_in_for_a_checkpoint(node):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    if node in STANDBY:
+        image = facts["reader_replay"]["resumed_sha256"]
+        facts["archives"]["sha256"] = image
+        facts["post_recovery"]["archive_sha256"] = image
+    else:
+        image = facts["reader_rejoin"]["released_sha256"]
+    facts["checkpoints"]["sha256"] = image
+    with pytest.raises(ValueError, match="reused reader image"):
+        migration.validate_migrations({node: report}, selection=[node])
+
+
+@pytest.mark.parametrize("node", STANDBY)
+def test_standby_requires_two_distinct_enrolled_scopes(node):
+    report = migration_evidence(node)
+    keys = report["observations"]["independent_keys"]
+    keys["standby_scope_id"] = keys["primary_scope_id"]
+    with pytest.raises(ValueError, match="standby reused"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("field", ["self", "step"])
+def test_migration_observation_fields_cannot_shadow_the_recorder(field):
+    node = VOTERS[0]
+    report = migration_evidence(node)
+    report["observations"]["retained"][field] = "retained"
+    with pytest.raises(ValueError, match="invalid encryption observation fields"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("original", ["source_sha256", "destination_sha256"])
+@pytest.mark.parametrize("reused", ["source_sha256", "destination_sha256"])
+def test_migration_matrix_refuses_replayed_archives(original, reused):
+    records = {name: migration_evidence(name) for name in migration.NODES}
+    assert migration.validate_migrations(records) == records
+    source, target = VOTERS[0], STANDBY[-1]
+    pin = records[source]["observations"]["archive_handoff"][original]
+    observations = records[target]["observations"]
+    observations["archive_handoff"][reused] = pin
+    if reused == "destination_sha256":
+        observations["backup"]["sha256"] = pin
+        for step, fields in observations.items():
+            if step.startswith("reader_"):
+                fields["backup_sha256"] = pin
+    # Each report is internally consistent. Only the joint gate can
+    # distinguish a fresh, independently encrypted archive per workload.
+    for node in (source, target):
+        migration.validate(node, records[node])
+    with pytest.raises(ValueError, match="reused migration archive"):
+        migration.validate_migrations(records)
+    subset = {node: records[node] for node in (source, target)}
+    with pytest.raises(ValueError, match="reused migration archive"):
+        migration.validate_migrations(subset, selection=subset)
+    with pytest.raises(ValueError, match="incomplete encryption migration"):
+        migration.validate_migrations(subset)
+
+
+def test_release_checks_archive_independence_before_the_next_drill(
+    tmp_path, monkeypatch
+):
+    binary = tmp_path / "candidate"
+    binary.write_bytes(b"offline")
+    log = tmp_path / "component.log"
+    log.write_text(
+        "".join(_engine_results().values()) + "Build Summary: 1/1 steps succeeded\n"
+    )
+    records = {node: migration_evidence(node) for node in migration.NODES}
+    first, second = (records[node]["observations"] for node in VOTERS[:2])
+    second["archive_handoff"]["source_sha256"] = first["backup"]["sha256"]
+
+    def package(candidate, focus):
+        assert candidate == binary and focus == migration.FOCUS
+        return dict(
+            **_drill_envelope(),
+            scope=f"local-loopback/{focus}",
+            sha256={"antfly": gate.local.fingerprint(candidate)[1]},
+            passed=list(records),
+            encryption_migrations=records,
+            volume_recovery={
+                **gate.local.volume_environment(),
+                "verified_cases": len(records),
+                "verified_remounts": len(records),
+            },
+        )
+
+    monkeypatch.setattr(gate.local, "qualify_focused", package)
+    with pytest.raises(ValueError, match="reused migration archive"):
+        gate.qualify(binary, log)
+
+
+@pytest.mark.parametrize("node", migration.NODES)
+def test_resume_preserves_native_restore_job_and_backend_attempt(node):
+    report = migration_evidence(node)
+    observations = report["observations"]
+    interrupted, resumed = observations["interruption"], observations["resume"]
+    interrupted["job_id"] = resumed["job_id"] = str(2**63 - 1)
+    interrupted["attempt_id"], resumed["attempt_id"] = 2, 3
+    migration.validate(node, report)
+    # Only standby restarts the job owner. Losing all data voters can
+    # leave the metadata worker running its original attempt.
+    resumed["attempt_id"] = 2
+    if node in STANDBY:
+        with pytest.raises(ValueError, match="does not resume"):
+            migration.validate(node, report)
+    else:
+        migration.validate(node, report)
+    resumed["attempt_id"] = 1
+    with pytest.raises(ValueError, match="does not resume"):
+        migration.validate(node, report)
+    resumed["attempt_id"] = 3
+    interrupted["job_id"] = resumed["job_id"] = str(2**63)
+    with pytest.raises(ValueError, match="interruption.job_id"):
+        migration.validate(node, report)
+    interrupted["job_id"] = resumed["job_id"] = "137"
+    observations["cancellation"]["job_id"] = str(2**63)
+    with pytest.raises(ValueError, match="cancellation.job_id"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", VOTERS)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_survivor",
+        "missing_departed",
+        "missing_receiver",
+        "missing_detached",
+        "wrong_roster",
+        "other_group",
+        "copied_votes",
+        "substituted_survivor",
+        "substituted_receiver",
+        "other_detached_store",
+        "old_detached_envelope",
+        "missing_control",
+        "wrong_scope",
+        "wrong_predecessor",
+        "other_reader",
+        "other_checkpoint",
+        "other_history",
+        "retirement_authorized",
+    ],
+)
+def test_post_rejoin_requires_every_approved_physical_copy(node, fault):
+    report = migration_evidence(node)
+    post = report["observations"]["post_recovery"]
+    audits = post["inventories"]
+    changed = "e" * 64
+    if fault.startswith("missing_") and fault != "missing_control":
+        del audits[
+            {
+                "missing_survivor": "5",
+                "missing_departed": "6",
+                "missing_receiver": "7",
+                "missing_detached": "retained-4",
+            }[fault]
+        ]
+    elif fault == "wrong_roster":
+        post["placement"][-1][1] = 6
+    elif fault == "other_group":
+        post["placement"][0][0] = 999
+    elif fault == "copied_votes":
+        audits["5"]["inventory_sha256"] = audits["6"]["inventory_sha256"]
+    elif fault == "substituted_survivor":
+        audits["5"]["envelopes_sha256"] = changed
+    elif fault == "substituted_receiver":
+        audits["7"]["envelopes_sha256"] = changed
+    elif fault == "other_detached_store":
+        audits["retained-4"]["store_ids_sha256"] = audits["5"]["store_ids_sha256"]
+    elif fault == "old_detached_envelope":
+        audits["retained-4"]["envelopes_sha256"] = audits["4"]["envelopes_sha256"]
+    elif fault == "missing_control":
+        audits["6"]["verified_copies"] = 2 * audits["6"]["stores"] - 1
+    else:
+        field, value = {
+            "wrong_scope": ("scope", "consensus"),
+            "wrong_predecessor": ("key_reference", "archive"),
+            "other_reader": ("released_sha256", changed),
+            "other_checkpoint": ("cold_reopen_sha256", changed),
+            "other_history": ("retained_sha256", changed),
+            "retirement_authorized": ("key_retirement_authorized", True),
+        }[fault]
+        post[field] = value
+    with pytest.raises(ValueError, match="post.recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
+    "node", [node for node in VOTERS if migration.NODES[node][0] == "raft"]
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-disk",
+        "missing-archive-pin",
+        "copied-inventory",
+        "node",
+        "primary_sha256",
+        "root_sha256",
+        "data_sha256",
+        "wal_sha256",
+        "session_sha256",
+        "session_copies",
+        "removed_groups",
+    ],
+)
+def test_raft_departure_requires_the_original_disk_and_archive(node, fault):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    post = facts["post_recovery"]
+    stopped = post["raft_departure"]
+    if fault == "missing-disk":
+        del post["raft_departure"]
+    elif fault == "missing-archive-pin":
+        del facts["rewrap"]["raft_departure_sha256"]
+    elif fault == "copied-inventory":
+        stopped["session_inventory_sha256"] = post["inventories"]["6"][
+            "inventory_sha256"
+        ]
+    else:
+        stopped[fault] = {
+            "node": 4,
+            "primary_sha256": post["inventories"]["4"]["envelopes_sha256"],
+            "session_copies": 1,
+            "removed_groups": facts["enrollment"]["groups"][:-1],
+        }.get(fault, "e" * 64)
+    with pytest.raises(
+        ValueError, match="raft_departure|Raft departure|post_recovery|rewrap"
+    ):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
+    "node", [node for node in VOTERS if migration.NODES[node][0] == "quepaxa"]
+)
+def test_quepaxa_history_cannot_use_a_drained_raft_receipt(node):
+    report = migration_evidence(node)
+    donor = next(n for n in VOTERS if migration.NODES[n][0] == "raft")
+    report["observations"]["post_recovery"]["raft_departure"] = migration_evidence(
+        donor
+    )["observations"]["post_recovery"]["raft_departure"]
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("scope", "session_table_journal"),
+        ("status", "retirement_dependency"),
+        ("key_reference", "metadata"),
+        ("primary_scope_id", "f" * 32),
+        ("standby_scope_id", "f" * 32),
+        ("archive_sha256", "f" * 64),
+        ("inventory_sha256", "0" * 64),
+        ("fence_sha256", "f" * 64),
+        ("durable_lsn", 5),
+        ("verified_copies", 7),
+        ("key_retirement_authorized", True),
+    ],
+)
+def test_post_promotion_reconciles_the_live_key_only(node, field, value):
+    report = migration_evidence(node)
+    report["observations"]["post_recovery"][field] = value
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", VOTERS)
+def test_cold_recovery_requires_all_voters_and_retained_controls(node):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    minimum = facts["replacement"]["stores"] * facts["restart"]["voters"]
+    assert minimum == 42
+    for count in (minimum, minimum + 18):
+        facts["restore"]["stores"] = count
+        migration.validate(node, report)
+    facts["restore"]["stores"] = minimum - 1
+    with pytest.raises(ValueError, match="cold voter envelope"):
+        migration.validate(node, report)
+    facts["restore"]["stores"] = minimum
+    partial = 2 * facts["retained"]["dependencies"] - 1
+    facts["retirement"].update(blocked_before_rewrap=partial, verified_copies=partial)
+    with pytest.raises(ValueError, match="checkpoint reconciliation"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", VOTERS)
+def test_retained_reader_cannot_reuse_a_cut_after_adding_the_sentinel(node):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    previous = facts["reader_rewrap"]
+    current = facts["reader_rejoin"]
+    current["before_sha256"] = current["retained_sha256"] = previous["released_sha256"]
+    with pytest.raises(ValueError, match="invalid SQL reader cut"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
+def test_cold_standby_requires_both_fences_and_both_live_root_inventories(node):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    facts["journals"]["files"] = 4
+    with pytest.raises(ValueError, match="standby journal"):
+        migration.validate(node, report)
+    facts["journals"]["files"] = 5
+    for count in range(8, 13):
+        facts["retained"]["dependencies"] = count
+        facts["post_recovery"]["verified_copies"] = count
+        migration.validate(node, report)
+    for count in (7, 13):
+        facts["retained"]["dependencies"] = count
+        with pytest.raises(ValueError, match="standby recovery dependencies"):
+            migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
+def test_standby_page_token_does_not_prove_the_resumed_rows(node):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    for step in ("reader_replay", "reader_rewrap"):
+        page = facts[step]
+        page["expected_sha256"] = page["resumed_sha256"] = page["page_sha256"]
+    with pytest.raises(ValueError, match="standby reader"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
+def test_standby_receipts_follow_one_promotion_with_a_representable_lsn(node):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    for field in ("timeline_id", "epoch"):
+        facts["promotion"][field] += 1
+        with pytest.raises(ValueError, match="standby promotion"):
+            migration.validate(node, report)
+        facts["promotion"][field] -= 1
+    for lsn in (2**64 - 2, 2**64 - 1):
+        for step in ("acknowledgement", "reader_replay", "reader_rewrap", "replay"):
+            facts[step]["lsn"] = lsn
+        for step in ("reader_fencing", "promotion"):
+            facts[step]["switch_lsn"] = lsn + 1
+        facts["restart"]["durable_lsn"] = lsn + 1
+        facts["post_recovery"]["durable_lsn"] = lsn + 1
+        if lsn == 2**64 - 2:
+            migration.validate(node, report)
+        else:
+            with pytest.raises(ValueError, match="standby promotion"):
+                migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("missing-driver", "mismatched package evidence"),
+        ("wrong-driver", "mismatched package evidence"),
+        ("bool-version", "mismatched package evidence"),
+        ("no-start", "missing local qualification timestamp"),
+        ("naive-start", "invalid local qualification timestamp"),
+        ("reversed", "out of order release drill"),
+        ("overlap", "out of order release drill"),
+        ("late-finish", "outside qualification interval"),
+    ],
+)
+def test_release_admits_only_bound_nonoverlapping_drills(
+    tmp_path, monkeypatch, change, reason
+):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    run = gate.local.qualify_focused
+    enroll = gate.rolling.qualify
+    completed = {}
+    tick = timedelta(microseconds=1)
+
+    def focused(candidate, focus):
+        result = run(candidate, focus)
+        if focus == gate.local.STANDBY_FOCUS and change == "late-finish":
+            result["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+        completed[focus] = datetime.fromisoformat(result["finished_at"])
+        return result
+
+    def rolling(candidate, pin):
+        result = enroll(candidate, pin)
+        start = datetime.fromisoformat(result["started_at"])
+        if change == "missing-driver":
+            del result["sha256"]["hosted_catalog_recovery"]
+        elif change == "wrong-driver":
+            result["sha256"]["hosted_catalog_recovery"] = pin
+        elif change == "bool-version":
+            result["version"] = True
+        elif change == "no-start":
+            del result["started_at"]
+        elif change == "naive-start":
+            result["started_at"] = start.replace(tzinfo=None).isoformat()
+        elif change == "reversed":
+            result["finished_at"] = (start - tick).isoformat()
+        elif change == "overlap":
+            previous = completed[migration.TAKEOVER_FOCUS]
+            result["started_at"] = (previous - tick).isoformat()
+        return result
+
+    monkeypatch.setattr(gate.local, "qualify_focused", focused)
+    monkeypatch.setattr(gate.rolling, "qualify", rolling)
+    with pytest.raises(ValueError, match=reason):
+        gate.qualify(binary, log)
+    if change != "late-finish":
+        assert list(completed) == [migration.FOCUS, migration.TAKEOVER_FOCUS]
+
+
+@pytest.fixture
+def release(tmp_path, monkeypatch):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    report = gate.qualify(binary, log)
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("offline audit attempted to dispatch a drill")
+
+    monkeypatch.setattr(gate, "qualify", no_dispatch)
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    monkeypatch.setattr(gate.rolling, "qualify", no_dispatch)
+    return binary, log, tmp_path / "release.json", report
+
+
+def _save_report(path, report):
+    # Pin the exact bytes independently, including non-canonical whitespace.
+    path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
+    release, monkeypatch, capsys
+):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    expected = {
+        "scope": "local-loopback/encryption-release",
+        "status": "consistent",
+        "started_at": report["started_at"],
+        "finished_at": report["finished_at"],
+        "sha256": {
+            "antfly": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "components": hashlib.sha256(log.read_bytes()).hexdigest(),
+            "hosted_catalog_recovery": hashlib.sha256(
+                gate.rolling.DRIVER.read_bytes()
+            ).hexdigest(),
+        },
+        "report_sha256": digest,
+        "passed": report["passed"],
+        "engine_checks": report["engine_checks"],
+        "activation_scale": report["activation_scale"],
+    }
+    assert gate.audit(binary, log, path, digest, 3600) == expected
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "encryption_release",
+            "--binary",
+            str(binary),
+            "--component-log",
+            str(log),
+            "--audit-report",
+            str(path),
+            "--report-sha256",
+            digest,
+            "--max-age-seconds",
+            "3600",
+        ],
+    )
+    gate.main()
+    assert json.loads(capsys.readouterr().out) == expected
+    invalid = [sys.argv[:-1] + [age] for age in ("0", "-1")]
+    for flag in ("--audit-report", "--report-sha256", "--max-age-seconds"):
+        index = sys.argv.index(flag)
+        invalid.append(sys.argv[:index] + sys.argv[index + 2 :])
+    for args in invalid:
+        with monkeypatch.context() as patch, pytest.raises(SystemExit) as refused:
+            patch.setattr(sys, "argv", args)
+            gate.main()
+        assert refused.value.code == 2
+        assert "audit requires" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("artifact", ["binary", "components", "driver", "report"])
+def test_release_audit_requires_matching_independent_pins(release, artifact):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    error = "inconsistent release inputs"
+    if artifact == "report":
+        path.write_bytes(path.read_bytes() + b"\n")
+        error = "approved digest"
+    elif artifact == "binary":
+        binary.write_bytes(b"other candidate")
+    elif artifact == "driver":
+        gate.rolling.DRIVER.write_bytes(b"other enrollment driver")
+    else:
+        # Same engine outcome, different physical log.
+        log.write_text(log.read_text().replace("shutting down", "terminating"))
+        assert gate.engine_checks(log.read_text().splitlines()) == {
+            name: report[name] for name in ("engine_checks", "activation_scale")
+        }
+    with pytest.raises(ValueError, match=error):
+        gate.audit(binary, log, path, digest, 3600)
+
+
+@pytest.mark.parametrize("artifact", ["binary", "components", "driver", "report"])
+def test_release_audit_rechecks_identical_byte_replacements(
+    release, monkeypatch, artifact
+):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    target = {
+        "binary": binary,
+        "components": log,
+        "driver": gate.rolling.DRIVER,
+        "report": path,
+    }[artifact]
+    review = gate._review
+
+    def replaced(*args):
+        result = review(*args)
+        replacement = target.with_suffix(".replacement")
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+        return result
+
+    monkeypatch.setattr(gate, "_review", replaced)
+    with pytest.raises(ValueError, match="inputs changed during verification"):
+        gate.audit(binary, log, path, digest, 3600)
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("missing-scope", "inconsistent release inputs"),
+        ("swapped-scopes", "mismatched package evidence"),
+        ("reordered-passes", "does not cover the completed drills"),
+        ("stale-start", "accepted time window"),
+        ("future-finish", "accepted time window"),
+        ("late-drill", "does not cover the completed drills"),
+        ("overlap", "out of order release drill"),
+        ("float-size", "inconsistent release inputs"),
+        ("wrong-observation", r"invalid encryption observation resume\.job_id"),
+        ("wrong-driver", "mismatched package evidence"),
+        ("reused-enrollment", "reused QuePaxa enrollment inventory"),
+        ("float-version", "inconsistent release inputs"),
+    ],
+)
+def test_release_audit_revalidates_pinned_evidence(release, change, reason):
+    binary, log, path, report = release
+    if change == "missing-scope":
+        del report["standby_promotion"]
+    elif change == "swapped-scopes":
+        report["migration"], report["controller_takeover"] = (
+            report["controller_takeover"],
+            report["migration"],
+        )
+    elif change == "reordered-passes":
+        report["passed"].reverse()
+    elif change == "stale-start":
+        report["started_at"] = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    elif change == "future-finish":
+        report["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    elif change == "late-drill":
+        last = datetime.fromisoformat(report["standby_promotion"]["finished_at"])
+        report["finished_at"] = (last - timedelta(microseconds=1)).isoformat()
+    elif change == "overlap":
+        prior = datetime.fromisoformat(report["controller_takeover"]["finished_at"])
+        report["rolling_enrollment"]["started_at"] = (
+            prior - timedelta(microseconds=1)
+        ).isoformat()
+    elif change == "float-size":
+        scale = report["activation_scale"]["quepaxa"]
+        scale["largest_page_bytes"] = float(scale["largest_page_bytes"])
+    elif change == "wrong-observation":
+        observations = report["migration"]["encryption_migrations"][VOTERS[0]][
+            "observations"
+        ]
+        observations["resume"]["job_id"] = "999"
+    elif change == "wrong-driver":
+        report["rolling_enrollment"]["sha256"]["hosted_catalog_recovery"] = report[
+            "sha256"
+        ]["components"]
+    elif change == "reused-enrollment":
+        stores = report["rolling_enrollment"]["quepaxa_enrollment"]
+        field = "active_store_inventory_sha256"
+        copied = stores["quepaxa-document-full"][field]
+        stores["quepaxa-relational-full"][field] = copied
+    elif change == "float-version":
+        report["version"] = 1.0
+    # Re-pin after mutation so the digest gate cannot hide semantic failures.
+    digest = _save_report(path, report)
+    with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, digest, 3600)

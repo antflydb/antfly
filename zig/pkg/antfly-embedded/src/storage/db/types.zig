@@ -113,7 +113,18 @@ pub const SplitReplicationContext = struct {
         // A distinct tag makes old readers reject the batch rather than
         // silently applying documents without their bound candidates.
         bootstrap_vectors,
+        // An old decoder must never acknowledge a completed bootstrap
+        // while silently dropping its constraint roster.
+        dag_checkpoint,
     };
+
+    pub const DagBindings = @import("../../graph/dag_authority.zig").SourceFenceCommand.RemoteBindings;
+    pub const max_dag_bytes = 1024 * 1024;
+
+    /// The materialized rows already participate in the parent's ledger.
+    /// Keep the child private until its ordered successor installs this
+    /// exact producer set. A delta checkpoint cannot change the binding.
+    dag_bindings: ?DagBindings = null,
 
     transition_id: u64,
     attempt_epoch: u64,
@@ -133,10 +144,48 @@ pub const SplitReplicationContext = struct {
     /// sequence contract for already persisted requests.
     previous_sequence: ?u64 = null,
 
-    // Released QuePaxa split import decoders reject unknown JSON fields.
-    // Keep document-only operations byte-compatible during rolling upgrades.
+    pub fn validateDagCheckpoint(self: @This(), checkpoint: ?SplitReplicationCheckpoint) !void {
+        if ((self.operation == .dag_checkpoint) != (self.dag_bindings != null)) return error.InvalidBatchRequest;
+        const roster = self.dag_bindings orelse return;
+        const marker = checkpoint orelse return error.InvalidBatchRequest;
+        if (marker.kind != .destination_complete or self.bootstrap_sequence != self.sequence or self.previous_sequence != null or
+            self.transition_id == 0 or self.attempt_epoch == 0 or self.source_group_id == 0 or self.destination_group_id == 0 or
+            self.source_group_id == self.destination_group_id or self.vectors.len != 0 or
+            marker.transition_id != self.transition_id or marker.attempt_epoch != self.attempt_epoch or
+            marker.source_group_id != self.source_group_id or marker.destination_group_id != self.destination_group_id or
+            marker.delta_sequence != self.sequence) return error.InvalidBatchRequest;
+        const source = @import("../../graph/dag_authority.zig").SourceIdentity;
+        const namespace = @import("online_source_contract.zig").namespaceBytes(self.identity_namespace);
+        if (roster.source_group != source.override(namespace, self.destination_group_id) or
+            !std.mem.eql(u8, namespace[0..8], roster.authority_namespace[0..8]) or
+            std.mem.readInt(u64, roster.authority_namespace[8..16], .big) == 0 or
+            std.mem.readInt(u64, roster.authority_namespace[16..24], .big) == 0 or
+            std.mem.readInt(u64, roster.authority_namespace[8..16], .big) == self.destination_group_id)
+            return error.IdentityNamespaceMismatch;
+        if (roster.producers.len == 0 or roster.producers.len > 64) return error.InvalidBatchRequest;
+        var count: usize = 0;
+        for (roster.producers, 0..) |producer, i| {
+            if (producer.generation == 0 or producer.name.len == 0 or
+                (producer.config_json orelse return error.InvalidBatchRequest).len == 0 or
+                !std.meta.eql(producer.table_identity, roster.producers[0].table_identity) or
+                producer.edge_types.len == 0) return error.InvalidBatchRequest;
+            for (roster.producers[0..i]) |prior| if (std.mem.eql(u8, producer.name, prior.name)) return error.InvalidBatchRequest;
+            count += producer.edge_types.len;
+            if (count > 64) return error.GraphConstraintCapacity;
+            try @TypeOf(producer).requireDomains(producer.edge_types, producer.fields);
+        }
+        // Apply stores this exact value. A roster above the durable limit
+        // must fail before agreement, while the child is still private.
+        var buf: [1024]u8 = undefined;
+        var size = std.Io.Writer.Discarding.init(&buf);
+        std.json.Stringify.value(self, .{ .emit_strings_as_arrays = true }, &size.writer) catch unreachable;
+        if (size.fullCount() > max_dag_bytes) return error.GraphConstraintCapacity;
+    }
+
+    // Omit unused sidecars on ordinary document imports.
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "vectors") and self.vectors.len == 0;
+        return (std.mem.eql(u8, name, "vectors") and self.vectors.len == 0) or
+            (std.mem.eql(u8, name, "dag_bindings") and self.dag_bindings == null);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
@@ -278,8 +327,15 @@ pub const MergeReplicationCheckpoint = struct {
     page_source_catalogs: ?@import("artifact_inventory.zig").Catalogs = null,
     /// Statement copies carry the frozen allocator even if no row survives.
     timeline_version_floor: u64 = 0,
+    /// Split siblings share an ordinal namespace. Bind the copy to the
+    /// other physical owner certified by the frozen donor receipt.
+    timeline_sibling_domain: ?[16]u8 = null,
+    /// Private, ordered bootstrap step. Never supplied by the batch API.
+    timeline_dag_page: ?[]const u8 = null,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (std.mem.eql(u8, field, "timeline_sibling_domain")) return self.timeline_sibling_domain == null;
+        if (std.mem.eql(u8, field, "timeline_dag_page")) return self.timeline_dag_page == null;
         return std.mem.eql(u8, field, "timeline_version_floor") and self.timeline_version_floor == 0;
     }
 };
@@ -290,6 +346,35 @@ pub const MergeReplicationCheckpoint = struct {
 pub const DagDomainPrepare = transactions_mod.DagDomainPrepare;
 
 pub const TransactionMutation = union(enum) {
+    /// Retained history coordinates these commands. An external registry
+    /// can also retain history, but remains the decision owner in that case.
+    pub fn retainedOwner(self: *const TransactionMutation) ?@import("../transaction_completion.zig").RoutedOwner {
+        if (self.externalOwner() != null) return null;
+        return self.completionOwner();
+    }
+
+    pub fn completionOwner(self: *const TransactionMutation) ?@import("../transaction_completion.zig").RoutedOwner {
+        return switch (self.*) {
+            inline .begin, .prepare, .resolve, .acknowledge_many => |op| op.completion_owner,
+            .publish_completion => |op| op.completion_owner,
+            .acknowledge, .cleanup => null,
+        };
+    }
+
+    /// Check the current route for recovery without changing the identity
+    /// in the command. Ordered apply verifies the original frozen owner.
+    pub fn completionRoutingOwner(self: *const TransactionMutation, epoch: u64) !@import("../transaction_completion.zig").RoutedOwner {
+        var owner = self.completionOwner() orelse return error.InvalidHistoryAdmission;
+        switch (self.*) {
+            .publish_completion, .acknowledge_many => owner.topology_epoch = epoch,
+            .resolve => |op| if (op.status == .aborted and op.source_scope != null) {
+                owner.topology_epoch = epoch;
+            },
+            else => {},
+        }
+        return owner;
+    }
+
     pub fn externalOwner(self: *const TransactionMutation) ?@import("../transactions.zig").ExternalDecisionOwner {
         return switch (self.*) {
             inline .begin, .prepare, .resolve, .acknowledge, .acknowledge_many => |op| op.external_decision_owner,
@@ -345,6 +430,9 @@ pub const TransactionMutation = union(enum) {
         statement_abort_group: u64 = 0,
         /// Exact registry decision on a marked participant. Independent of the external version.
         statement_time: ?[16]u8 = null,
+        // Coordinator first, then frozen admission order. Followers
+        // receive only the time from the retained terminal decision.
+        completion_votes: []const [16]u8 = &.{},
         dag_source_acceptances: []const DagSourceAcceptance = &.{},
         dag_authority_terminal_journal: bool = false,
         dag_abort_upload: ?@import("artifact_publication_transport.zig").DagCustody = null,
@@ -377,6 +465,7 @@ pub const TransactionMutation = union(enum) {
     /// A bounded coordinator acknowledgement set, replicated atomically after
     /// each member has independently proved terminal resolution.
     acknowledge_many: struct {
+        completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
         dag_receipt_release: ?DagReceiptReleaseControl = null,
         replication_source_ack: ?@import("../../api/replication_source_apply.zig").AckCompletion = null,
         external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
@@ -617,6 +706,15 @@ pub const BatchRequest = struct {
 
     /// Restrict application decisions that cover only the ordinary document
     /// mutation. Private control or effect fields must use their own path.
+    /// An identified client may require the owner to freeze a direct
+    /// enrichment packet. The packet itself and every internal effect
+    /// remain owner-only. Keep the requirement in the request fingerprint.
+    pub fn hasOnlyIdentifiedDocumentEffects(self: @This()) bool {
+        var rows = self;
+        if (rows.commit_requires == .direct_enrichments) rows.commit_requires = null;
+        return rows.hasOnlyOrdinaryDocumentEffects();
+    }
+
     pub fn hasOnlyOrdinaryDocumentEffects(self: @This()) bool {
         if (!self.containsOrdinaryRows()) return false;
         const rows: @This() = .{
@@ -755,7 +853,7 @@ pub const BatchRequest = struct {
         if (self.restore_staging_scope != null) return false;
         switch (self.transaction orelse return false) {
             .acknowledge => |ack| if (ack.external_decision_owner != null) return error.InvalidTxnRequest,
-            .acknowledge_many => |ack| if (ack.external_decision_owner != null or
+            .acknowledge_many => |ack| if (ack.external_decision_owner != null or ack.completion_owner != null or
                 ack.replication_source_ack != null or ack.dag_receipt_release != null or
                 ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidTxnRequest,
             else => return false,
@@ -2119,6 +2217,19 @@ pub const ColumnarScanStats = struct {
     primary_rows_read: u64 = 0,
 };
 
+/// Projections that have to be frozen under the primary statement fence.
+/// Text selection uses the table's primary document index and its analyzers.
+pub const StatementIndexes = struct {
+    graphs: []const []const u8 = &.{},
+    text: bool = false,
+    deadline_ns: ?u64 = null,
+    cancellation: ?CancellationToken = null,
+
+    pub fn empty(self: @This()) bool {
+        return self.graphs.len == 0 and !self.text;
+    }
+};
+
 /// Borrowed typed request for native callers. Encoded only at an archive or
 /// network boundary; fields and JSON operands must outlive the synchronous scan.
 pub const RelationalRowQuery = struct {
@@ -2158,9 +2269,18 @@ pub const RelationalRowQuery = struct {
     /// every owner before rows. No LIMIT/top-K bound is part of membership.
     pub const TextFilter = struct {
         query: []const u8,
+        format: enum { query_string, statement_pattern } = .query_string,
+
         index: ?[]const u8 = null,
         config_hash: ?u64 = null,
         memory_bytes: usize = 32 * 1024 * 1024,
+
+        pub fn digest(self: @This()) [32]u8 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            if (self.format == .statement_pattern) hash.update("antfly:statement-pattern:v1\x00");
+            hash.update(self.query);
+            return hash.finalResult();
+        }
     };
     text_filter: ?TextFilter = null,
     tenant_vector: ?TenantVector = null,
@@ -2222,7 +2342,12 @@ pub const ScanOptions = struct {
     include_range_proofs: bool = false,
     relational_query: ?RelationalRowQuery = null,
     /// Internal storage owner constraint. Never populated by query wire decoders.
-    relational_allowed_indexes: ?[]const []const u8 = null,
+    relational_index_access: ?struct {
+        names: []const []const u8,
+        /// A fixed equality posting may replace a primary scan only if
+        /// it preserves key order and both bounds of the admitted span.
+        ordered_equality: bool,
+    } = null,
     /// Schema-bound typed row query carried by the routed scan transport. It
     /// is never interpreted as a search DSL or permitted to replace RLS filters.
     relational_query_json: []const u8 = "",
@@ -6243,6 +6368,9 @@ pub const ArtifactRepairRunOptions = struct {
     startup_publication: ?struct {
         ptr: *anyopaque,
         try_begin: *const fn (*anyopaque) bool,
+        /// A proven unchanged owner can share admission with document batches.
+        /// It must still fence restore and structural transitions through status publication.
+        try_inspect: ?*const fn (*anyopaque) bool = null,
         /// Release any acquired publication admission before retiring an unpublished owner.
         abandon: ?*const fn (*anyopaque) void = null,
         cold_open: ?struct {
@@ -7719,6 +7847,31 @@ pub const LeannPlanStatus = struct {
 
 /// Upper bound for one record: writes plus an inline generation.
 pub const leann_record_max_bytes: usize = 8 << 20;
+
+pub fn validateRowPolicyPublicationRequest(req: BatchRequest) !void {
+    const publication = req.row_policy_publication orelse {
+        if (req.row_policy_install_bundle.len != 0) return error.InvalidBatchRequest;
+        return;
+    };
+    if (publication.table_id == 0 or publication.expected_generation == 0 or
+        publication.expected_catalog_epoch == 0 or publication.owner_group_id == 0 or
+        req.row_policy_install_bundle.len == 0 or
+        req.row_policy_install_bundle.len > @import("../../system_catalog/policies.zig").max_install_snapshot_bytes)
+        return error.InvalidBatchRequest;
+    // Isolated control commands must round-trip before entering Raft. Compare
+    // every other field with its semantic default, including future fields;
+    // accepting an encoder-only field could otherwise poison committed apply.
+    const defaults: BatchRequest = .{};
+    inline for (comptime std.meta.fieldNames(BatchRequest)) |name| {
+        if (comptime std.mem.eql(u8, name, "row_policy_publication") or std.mem.eql(u8, name, "row_policy_install_bundle")) continue;
+        const value = @field(req, name);
+        const info = @typeInfo(@TypeOf(value));
+        if (comptime info == .pointer and info.pointer.size == .slice) {
+            if (comptime @field(defaults, name).len != 0) @compileError("review nonempty row-policy control default: " ++ name);
+            if (value.len != 0) return error.InvalidBatchRequest;
+        } else if (!@import("../control_field_defaults.zig").isolatedFieldMatchesDefault(name, value, @field(defaults, name))) return error.InvalidBatchRequest;
+    }
+}
 
 /// A context-dependency command is standalone, like a LEANN record.
 pub fn validateContextDependencyCommand(req: BatchRequest) !void {

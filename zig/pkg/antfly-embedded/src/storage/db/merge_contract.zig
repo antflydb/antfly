@@ -46,6 +46,10 @@ pub const CopyHasher = struct {
     /// An impossible next document length separates every sidecar from
     /// primary bytes. Vector-free images keep their existing v2 digest.
     pub fn vector(self: *CopyHasher, sidecar: TimelineVector) void {
+        if (sidecar.isGraph()) {
+            self.hash.update(&(@as([8]u8, @splat(0xfb))));
+            return self.document(sidecar.key, sidecar.value);
+        }
         if (generated_vectors.Frame.tagged(sidecar.value)) {
             const frame = generated_vectors.Frame.parse(sidecar.value) catch {
                 // Invalid frames have a separate, impossible record prefix.
@@ -187,7 +191,12 @@ pub const TimelineVector = struct {
     }
 
     /// The host applies its backend policy after full row validation.
+    pub fn isGraph(self: TimelineVector) bool {
+        return @import("online_graph_artifacts.zig").isKey(self.key);
+    }
+
     pub fn progressive(self: TimelineVector) !bool {
+        if (self.isGraph()) return false;
         if (generated_vectors.Frame.tagged(self.value))
             return (try generated_vectors.Frame.parse(self.value)).witness.progressive;
         _ = @import("enrichment/artifact_codec.zig").decodeHeader(self.value) catch return error.InvalidMergePage;
@@ -199,6 +208,12 @@ pub const TimelineVector = struct {
         const privacy = @import("../../privacy/document.zig");
         const codec = @import("enrichment/artifact_codec.zig");
         if (self.key.len +| self.value.len > TimelineDocument.max_row_bytes) return error.InvalidMergePage;
+        if (self.isGraph()) {
+            return @import("online_graph_artifacts.zig").Timeline.validateDocument(a, document, self.key, self.value) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMergePage,
+            };
+        }
         const owner = (try keys.parseEmbeddingArtifactKeyAlloc(a, self.key)) orelse return error.InvalidMergePage;
         defer a.free(owner.doc_key);
         defer a.free(owner.artifact_name);
@@ -319,6 +334,7 @@ pub const TimelineDocument = struct {
         for (self.vectors, 0..) |sidecar, i| {
             if (i != 0 and !std.mem.lessThan(u8, self.vectors[i - 1].key, sidecar.key)) return error.InvalidMergePage;
             try sidecar.validate(a, self.key);
+            if (sidecar.isGraph()) continue;
             if (generated_vectors.Frame.tagged(sidecar.value)) {
                 const frame = try generated_vectors.Frame.parse(sidecar.value);
                 const version = (self.timestamp orelse return error.InvalidMergePage).version;
@@ -354,6 +370,113 @@ pub const TimelineDocument = struct {
 /// A statement receiver keeps the original live range throughout staging.
 /// The legacy accepting/finalize record changes ownership immediately and
 /// must never be used to authorize or expose these rows.
+/// A timeline merge freezes every parent before publishing the new cover.
+/// Bind the same ordered DAG catalog on the two copy participants to the
+/// signed donor image. The enrollment includes both namespaces, transition,
+/// prior authority, catalog semantics and ordered domain IDs.
+pub const TimelineMergeScope = struct {
+    transition: u64,
+    donor_group: u64,
+    receiver_group: u64,
+    donor: doc_identity.Namespace,
+    receiver: doc_identity.Namespace,
+
+    pub const Side = enum { donor, receiver };
+
+    pub fn validate(self: @This()) !void {
+        // Splits preserve the complete namespace for ordinal lookups. Only
+        // the physical groups distinguish the two sides of a sibling merge.
+        if (self.transition == 0 or self.donor_group == 0 or self.receiver_group == 0 or self.donor_group == self.receiver_group or
+            self.donor.table_id == 0 or self.donor.table_id != self.receiver.table_id or
+            self.donor.shard_id == 0 or self.receiver.shard_id == 0 or self.donor.range_id == 0 or self.receiver.range_id == 0 or
+            (self.donor.shard_id == self.receiver.shard_id and !self.donor.eql(self.receiver)))
+            return error.InvalidTimelineOwner;
+    }
+
+    /// Ledger keys bind the physical group. The ordinal namespace used
+    /// to read documents and their graph projections remains unchanged.
+    pub fn dagOwner(self: @This(), which: Side) doc_identity.Namespace {
+        var identity = if (which == .donor) self.donor else self.receiver;
+        identity.shard_id = if (which == .donor) self.donor_group else self.receiver_group;
+        return identity;
+    }
+
+    pub fn requireParticipant(self: @This(), local: doc_identity.Namespace) !void {
+        try self.validate();
+        if (!local.eql(self.donor) and !local.eql(self.receiver)) return error.InvalidTimelineOwner;
+    }
+
+    pub fn side(self: @This(), group: u64, local: doc_identity.Namespace) !Side {
+        try self.validate();
+        if (group == self.donor_group and local.eql(self.donor)) return .donor;
+        if (group == self.receiver_group and local.eql(self.receiver)) return .receiver;
+        return error.InvalidTimelineOwner;
+    }
+
+    pub fn requireProducer(self: @This(), group: u64, local: doc_identity.Namespace) !void {
+        try self.validate();
+        if (group == 0 or group == self.donor_group or group == self.receiver_group or
+            local.table_id != self.donor.table_id or local.shard_id == 0 or local.range_id == 0 or
+            (local.shard_id == self.donor.shard_id and !local.eql(self.donor)) or
+            (local.shard_id == self.receiver.shard_id and !local.eql(self.receiver)))
+            return error.InvalidTimelineOwner;
+    }
+};
+
+pub const TimelineMergeQuery = struct {
+    scope: TimelineMergeScope,
+    incarnation: [32]u8,
+    ledger: union(enum) {
+        describe,
+        export_page: []const u8,
+        // Validate in a discarded writer at the receiver's observed
+        // predecessor. Only an ordered entry can advance the cursor.
+        validate_page: struct { predecessor: u64, pin: [32]u8, frame: []const u8 },
+    } = .describe,
+};
+
+pub const TimelineCohort = struct {
+    // History is consumed at its original owner. It gates the final proof,
+    // but is not a component of the receiver's row and graph digest.
+    history_pending: bool = false,
+    graph: ?[32]u8 = null,
+    dag: ?[32]u8 = null,
+    moving_authority: bool = false,
+    ledger: ?[32]u8 = null,
+    // These are transient continuations. The cut commits to the entire
+    // manifest independently of page boundaries and delivery attempts.
+    ledger_request: ?[]const u8 = null,
+    ledger_page: ?[]u8 = null,
+
+    pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        if (self.ledger_request) |bytes| alloc.free(bytes);
+        if (self.ledger_page) |bytes| alloc.free(bytes);
+    }
+
+    pub fn requireCopy(self: @This(), rows: [32]u8, expected: [32]u8) !void {
+        if (!std.meta.eql(try self.bind(rows), expected)) return error.InvalidMergeCheckpoint;
+    }
+
+    pub fn bind(self: @This(), rows: [32]u8) ![32]u8 {
+        if (self.moving_authority != (self.ledger != null) or
+            (self.moving_authority and (self.dag == null or self.graph == null))) return error.InvalidMergeCheckpoint;
+        if (self.graph == null and self.dag == null) return rows;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-merge/graph/v1");
+        hash.update(&.{ @intFromBool(self.graph != null), @intFromBool(self.dag != null) });
+        if (self.graph) |catalog| hash.update(&catalog);
+        if (self.dag) |enrollment| hash.update(&enrollment);
+        if (self.ledger) |snapshot| {
+            hash.update("antfly/statement-merge/dag-ledger/v1");
+            hash.update(&snapshot);
+        }
+        hash.update(&rows);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
+    }
+};
+
 pub const TimelineCopy = struct {
     const visibility = @import("../statement_range.zig");
     const rangeDigest = @import("../statement_read_fence.zig").RankedRead.rangeDigest;
@@ -361,6 +484,7 @@ pub const TimelineCopy = struct {
 
     state: State,
     donor_namespace: doc_identity.Namespace,
+    sibling_domain: ?[16]u8 = null,
     donor_copy: [32]u8,
     version_floor: u64,
     last_key: ?[]const u8 = null,
@@ -375,7 +499,12 @@ pub const TimelineCopy = struct {
 
     /// The caller owns the checkpoint slices. A restart must supply the same
     /// source cut even if the leader's current term has changed.
+    pub const max_dag_page_bytes = 6 * 1024 * 1024;
+
     pub fn fromCheckpoint(checkpoint: db_types.MergeReplicationCheckpoint, context: db_types.MergeReplicationContext, active: db_types.ByteRange) !TimelineCopy {
+        if (checkpoint.timeline_dag_page) |page| {
+            if (checkpoint.kind != .begin_copy or page.len == 0 or page.len > max_dag_page_bytes) return error.InvalidMergeCheckpoint;
+        }
         const source = checkpoint.page_source orelse return error.InvalidMergeCheckpoint;
         try source.validate();
         if (source.retention != null or source.integrity != null or source.artifact_catalog != null or
@@ -385,6 +514,10 @@ pub const TimelineCopy = struct {
         const dest = checkpoint.page_receiver_namespace orelse return error.InvalidMergeCheckpoint;
         if (!dest.eql(context.identity_namespace) or dest.table_id != source.namespace.table_id or
             dest.shard_id == 0 or dest.range_id == 0) return error.DocIdentityNamespaceMismatch;
+        if (dest.eql(source.namespace)) {
+            const domain = checkpoint.timeline_sibling_domain orelse return error.InvalidTimelineOwner;
+            if (std.mem.allEqual(u8, &domain, 0)) return error.InvalidTimelineOwner;
+        } else if (checkpoint.timeline_sibling_domain != null) return error.MergeCopyFenced;
         const complete = switch (checkpoint.kind) {
             .begin_copy, .rollback => false,
             .bootstrap_complete => true,
@@ -395,15 +528,44 @@ pub const TimelineCopy = struct {
         var state = stateFromCheckpoint(checkpoint, .accepting, false, source.applied_index);
         if (!copyAllowed(state, context)) return error.MergeCopyFenced;
         state.bootstrap_complete = complete;
-        const copy = TimelineCopy{ .state = state, .donor_namespace = source.namespace, .donor_copy = source.pin_digest, .version_floor = checkpoint.timeline_version_floor };
+        const copy = TimelineCopy{
+            .state = state,
+            .donor_namespace = source.namespace,
+            .sibling_domain = checkpoint.timeline_sibling_domain,
+            .donor_copy = source.pin_digest,
+            .version_floor = checkpoint.timeline_version_floor,
+        };
         _ = try copy.donorRange(active);
         return copy;
+    }
+
+    /// A checkpoint bearing the receiver's own ordinal namespace needs a
+    /// distinct, certified root. Repeat this check on cold reads, then
+    /// compare the exact frozen donor again before publishing the union.
+    pub fn requireReceiver(self: TimelineCopy, binding: visibility.Binding) !void {
+        if (self.donor_namespace.eql(binding.namespace) != (self.sibling_domain != null))
+            return error.InvalidTimelineOwner;
+        if (self.sibling_domain) |domain| {
+            if (std.mem.allEqual(u8, &domain, 0) or std.meta.eql(domain, binding.domain() orelse return error.InvalidTimelineOwner))
+                return error.InvalidTimelineOwner;
+        }
+    }
+
+    pub fn scope(self: TimelineCopy, receiver: doc_identity.Namespace) TimelineMergeScope {
+        return .{
+            .transition = self.state.transition_id,
+            .donor_group = self.state.donor_group_id,
+            .receiver_group = self.state.receiver_group_id,
+            .donor = self.donor_namespace,
+            .receiver = receiver,
+        };
     }
 
     pub fn requireSame(self: TimelineCopy, requested: TimelineCopy) !void {
         const a = self.state;
         const b = requested.state;
-        if (!self.donor_namespace.eql(requested.donor_namespace) or !std.meta.eql(self.donor_copy, requested.donor_copy) or
+        if (!self.donor_namespace.eql(requested.donor_namespace) or !std.meta.eql(self.sibling_domain, requested.sibling_domain) or
+            !std.meta.eql(self.donor_copy, requested.donor_copy) or
             self.version_floor != requested.version_floor or
             a.transition_id != b.transition_id or a.receiver_group_id != b.receiver_group_id or a.donor_group_id != b.donor_group_id or
             a.copy_attempt.order(b.copy_attempt) != .eq or a.bootstrap_applied_index != b.bootstrap_applied_index or
@@ -441,6 +603,10 @@ pub const TimelineCopy = struct {
         if (parents.len != 2 or slot != @as(usize, @intFromBool(!std.mem.eql(u8, active.start, merged.start))) or
             !std.meta.eql(bounds, rangeDigest(merged.start, merged.end))) return error.InvalidTimelineOwner;
         const donor = parents[1 - slot];
+        if (self.sibling_domain) |domain| {
+            if (!std.meta.eql(donor.owner.incarnation, domain) or std.meta.eql(parents[slot].owner.incarnation, domain))
+                return error.InvalidTimelineOwner;
+        }
         const donor_seal = donor.seal orelse return error.InvalidTimelineOwner;
         const receiver_seal = parents[slot].seal orelse return error.InvalidTimelineOwner;
         if (donor.position.index != self.state.bootstrap_applied_index or donor.position.term != self.state.copy_attempt.donor_term or
@@ -455,13 +621,15 @@ pub const TimelineCopy = struct {
         if (cursor.len > TimelineDocument.max_cursor_bytes) return error.InvalidMergeState;
         var buffer = std.ArrayListUnmanaged(u8).empty;
         defer buffer.deinit(alloc);
-        try buffer.append(alloc, 2);
+        // Sibling checkpoints carry a root domain after the cursor.
+        try buffer.append(alloc, if (self.sibling_domain != null) 3 else 2);
         try buffer.appendSlice(alloc, &self.donor_copy);
         const ns = self.donor_namespace;
         for ([_]u64{ ns.table_id, ns.shard_id, ns.range_id, self.version_floor }) |id|
             try buffer.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u64, id)));
         try buffer.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, @intCast(cursor.len))));
         try buffer.appendSlice(alloc, cursor);
+        if (self.sibling_domain) |domain| try buffer.appendSlice(alloc, &domain);
         try encode(&buffer, alloc, self.state);
         return buffer.toOwnedSlice(alloc);
     }
@@ -477,7 +645,7 @@ pub const TimelineCopy = struct {
             error.NotFound => return null,
             else => return err,
         };
-        if (bytes.len <= 69 or bytes[0] != 2 or std.mem.allEqual(u8, bytes[1..33], 0)) return error.InvalidMergeState;
+        if (bytes.len <= 69 or (bytes[0] != 2 and bytes[0] != 3) or std.mem.allEqual(u8, bytes[1..33], 0)) return error.InvalidMergeState;
         const ns = doc_identity.Namespace{
             .table_id = std.mem.readInt(u64, bytes[33..41], .little),
             .shard_id = std.mem.readInt(u64, bytes[41..49], .little),
@@ -486,11 +654,17 @@ pub const TimelineCopy = struct {
         if (ns.table_id == 0 or ns.shard_id == 0 or ns.range_id == 0) return error.InvalidMergeState;
         const len: usize = std.mem.readInt(u32, bytes[65..69], .little);
         if (len > TimelineDocument.max_cursor_bytes or len >= bytes.len - 69) return error.InvalidMergeState;
-        var state = try decodeAlloc(alloc, bytes[69 + len ..]);
+        const tail = bytes[69 + len ..];
+        const domain: ?[16]u8 = if (bytes[0] == 3) blk: {
+            if (tail.len <= 16 or std.mem.allEqual(u8, tail[0..16], 0)) return error.InvalidMergeState;
+            break :blk tail[0..16].*;
+        } else null;
+        var state = try decodeAlloc(alloc, if (domain != null) tail[16..] else tail);
         errdefer state.deinit(alloc);
         var copy = TimelineCopy{
             .state = state,
             .donor_namespace = ns,
+            .sibling_domain = domain,
             .donor_copy = bytes[1..33].*,
             .version_floor = std.mem.readInt(u64, bytes[57..65], .little),
         };
@@ -505,9 +679,54 @@ pub const TimelineCopy = struct {
 
     /// Prepare the cursor change under the same apply lock as the row batch.
     /// Cleanup restarts at the beginning until the first copied row arrives.
-    pub fn advancePageAlloc(alloc: std.mem.Allocator, txn: anytype, active: db_types.ByteRange, namespace: doc_identity.Namespace, req: db_types.BatchRequest) !?[]u8 {
-        var copy = try load(alloc, txn) orelse return error.MergeCopyFenced;
-        defer copy.deinit(alloc);
+    // Only constructed from the durable receiver copy and ordered catalog.
+    // A remote, surviving authority already owns the checked contributions
+    // in the sealed image. Neither a client nor an imported graph key can
+    // authorize skipping a local DAG reservation.
+    pub const RemoteDag = struct {
+        scope: TimelineMergeScope,
+        pin: [32]u8,
+        attempt: db_types.MergeCopyAttempt,
+        enrollment: [32]u8,
+
+        pub fn requireCurrent(proof: RemoteDag, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8) !void {
+            const bytes = @import("online_source_contract.zig").namespaceBytes;
+            if (!std.meta.eql(bytes(proof.scope.receiver), namespace)) return error.IdentityNamespaceMismatch;
+            var current = try TimelineCopy.load(alloc, txn) orelse return error.MergeCopyFenced;
+            defer current.deinit(alloc);
+            const observed = try current.remoteDag(alloc, txn, proof.scope.receiver) orelse return error.GraphConstraintOwnerChanged;
+            if (!std.meta.eql(proof, observed)) return error.MergeCopyFenced;
+        }
+    };
+
+    pub fn remoteDag(copy: TimelineCopy, alloc: std.mem.Allocator, txn: anytype, receiver: doc_identity.Namespace) !?RemoteDag {
+        const bytes = @import("online_source_contract.zig").namespaceBytes;
+        const participants = copy.scope(receiver);
+        try participants.requireParticipant(receiver);
+        if (copy.state.bootstrap_complete) return error.MergeCopyFenced;
+        const source = try @import("artifact_inventory.zig").dagMergeSourceForTransition(
+            alloc,
+            txn,
+            bytes(receiver),
+            participants.transition,
+            bytes(participants.dagOwner(.donor)),
+            bytes(participants.dagOwner(.receiver)),
+            .ordered,
+        ) orelse return null;
+        const enrollment = source.enrollment;
+        const destination = participants.dagOwner(.receiver);
+        if (!std.meta.eql(source.key, bytes(destination)) or
+            !enrollment.matchesMerge(participants.dagOwner(.donor), destination)) return error.GraphConstraintOwnerChanged;
+        if (enrollment.authority().eql(destination)) return null;
+        return .{
+            .scope = participants,
+            .pin = copy.donor_copy,
+            .attempt = copy.state.copy_attempt,
+            .enrollment = enrollment.digest,
+        };
+    }
+
+    pub fn advancePageAlloc(copy: TimelineCopy, alloc: std.mem.Allocator, active: db_types.ByteRange, namespace: doc_identity.Namespace, req: db_types.BatchRequest) !?[]u8 {
         const context = req.merge_replication orelse return error.InvalidBatchRequest;
         if (!context.identity_namespace.eql(namespace) or !copyAllowed(copy.state, context)) return error.MergeCopyFenced;
         const donor = try copy.donorRange(active);

@@ -184,6 +184,7 @@ class _ProjectionTable:
     def __init__(self, api, name, shards, populated):
         self.api = api
         self.name = name
+        self.shards = shards
         self.populated = populated
         definition = {"num_shards": shards}
         if isinstance(api, _QuePaxaArtifactApi):
@@ -201,20 +202,65 @@ class _ProjectionTable:
         if not self.populated:
             return
 
+        last = None
+
         def ready():
-            response = self.api.request_raw(
+            nonlocal last
+            last = self.api.request_raw(
                 "GET", f"/tables/{self.name}/indexes/{index}", timeout=10
             )
-            if response.status_code == 503:
+            if last.status_code == 503:
                 return False
-            response.raise_for_status()
-            return ready_index_status(response.json(), until="queryable") is not None
+            last.raise_for_status()
+            info = last.json()
+            if ready_index_status(info, until="queryable") is None:
+                return False
+            if payload["type"] != "embeddings":
+                return True
+            # A partial vector snapshot can serve an empty result before its
+            # producers have accounted for the title-only probe on each shard.
+            status = ready_index_status(info, until="complete")
+            return status is not None and _probe_coverage_complete(status, self.shards)
 
         # Require each projection to serve before another catalog update
         # or foreground write can wake a stalled worker.
         if not _wait_until(ready, timeout=60, interval=0.5):
-            progress = _projection_status(self.api, self.name, index)
-            pytest.fail(f"projection {index} did not become queryable: {progress}")
+            progress = _projection_status(self.api, self.name, index, response=last)
+            pytest.fail(f"projection {index} did not finish backfill: {progress}")
+
+
+def _probe_coverage_complete(status, shards):
+    # The shared status reader also accepts immutable deployments without
+    # revision receipts. These mounted projections always carry both.
+    if any(
+        type(status.get(field)) is not int
+        for field in ("published_revision", "target_revision")
+    ):
+        return False
+    if (
+        type(status.get("searchable_vectors")) is not int
+        or status["searchable_vectors"] != 0
+    ):
+        return False
+    coverage = status.get("coverage")
+    if not isinstance(coverage, dict) or coverage.get("policy") != "partial":
+        return False
+    if (
+        coverage.get("healthy") is not True
+        or coverage.get("observation_complete") is not True
+    ):
+        return False
+    expected = {
+        "source_total": shards,
+        "covered": shards,
+        "skipped": shards,
+        "produced": 0,
+        "terminal_failed": 0,
+        "pending": 0,
+    }
+    return all(
+        type(coverage.get(k)) is int and coverage[k] == v for k, v in expected.items()
+    )
 
 
 def _restart_artifact_cluster(api):
@@ -300,9 +346,12 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
         read.assert_called_once_with()
 
 
-def _projection_status(api, table, index):
+def _projection_status(api, table, index, *, response=None):
     # Do not dump protected documents, credentials or worker logs on timeout.
-    response = api.request_raw("GET", f"/tables/{table}/indexes/{index}", timeout=10)
+    if response is None:
+        response = api.request_raw(
+            "GET", f"/tables/{table}/indexes/{index}", timeout=10
+        )
     if response.status_code != 200:
         return {"http_status": response.status_code}
     status = response.json().get("status") or {}
@@ -312,16 +361,61 @@ def _projection_status(api, table, index):
             "reported_groups",
             "expected_groups",
             "rebuilding",
-            "backfill_state",
-            "index_repair_status",
+            "published_revision",
+            "target_revision",
             "replay_applied_sequence",
             "replay_target_sequence",
             "total_indexed",
+            "searchable_vectors",
             "edge_count",
         )
+        if type(status.get(field)) in (int, bool)
     }
+    for field, allowed in (
+        ("backfill_state", ("ready", "running", "retrying", "failed", "degraded")),
+        ("index_repair_status", ("rebuilding", "waiting", "paused", "failed")),
+        ("readiness_state", ("pending", "queryable_partial", "ready", "failed")),
+    ):
+        if status.get(field) in allowed:
+            progress[field] = status[field]
+    # Only the service's milestone vocabulary may leave the protected cluster.
+    for field in ("queryable", "complete"):
+        milestone = (status.get("milestones") or {}).get(field) or {}
+        if type(milestone.get("reached")) is bool:
+            progress[field] = milestone["reached"]
+        blockers = milestone.get("blockers")
+        if isinstance(blockers, list):
+            progress[f"{field}_blockers"] = [
+                name
+                for name in (
+                    "failure",
+                    "runtime_observation",
+                    "shard_observation",
+                    "target_observation",
+                    "incarnation",
+                    "repair",
+                    "source_coverage",
+                    "replay",
+                    "publication",
+                )
+                if name in blockers
+            ]
     for section, keys in (
-        ("coverage", ("produced", "skipped", "terminal_failed", "pending")),
+        (
+            "coverage",
+            (
+                "source_total",
+                "covered",
+                "produced",
+                "skipped",
+                "terminal_failed",
+                "pending",
+                "healthy",
+                "observation_complete",
+                "config_mismatch_group_count",
+            ),
+        ),
+        ("publication", ("target_vectors", "searchable_vectors", "complete")),
         (
             "enrichment_runtime",
             (
@@ -342,6 +436,88 @@ def _projection_status(api, table, index):
             _worker_error_counts(path) for path in api._server.data_log_paths
         ]
     return progress
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+def test_populated_projection_waits_for_all_skips_before_next_index(sparse):
+    from unittest.mock import Mock, patch
+
+    api = Mock(spec=_QuePaxaArtifactApi)
+    api._server = Mock(data_log_paths=())
+    table = _ProjectionTable(api, "outputs", NUM_SHARDS, populated=True)
+    coverage = dict(
+        policy="partial",
+        healthy=True,
+        observation_complete=True,
+        source_total=3,
+        skipped=3,
+        covered=3,
+        produced=0,
+        terminal_failed=0,
+        pending=0,
+    )
+    reached = {"reached": True, "blockers": []}
+    status = dict(
+        coverage=coverage,
+        readiness_state="ready",
+        pending_reasons=[],
+        published_revision=48,
+        target_revision=48,
+        searchable_vectors=0,
+        milestones={"queryable": reached, "complete": reached},
+    )
+    pending = dict(
+        status,
+        readiness_state="queryable_partial",
+        milestones=dict(
+            status["milestones"],
+            complete={
+                "reached": False,
+                "blockers": ["replay", "publication", "private-key"],
+            },
+        ),
+        backfill_state="private-value",
+        edge_count="private-row",
+    )
+    response = api.request_raw.return_value
+    response.status_code = 200
+
+    def poll(probe, *, timeout, interval):
+        assert (timeout, interval) == (60, 0.5)
+        for observation in (
+            pending,
+            dict(status, published_revision=45),
+            dict(status, published_revision=None, target_revision=None),
+            dict(status, searchable_vectors=1),
+            dict(status, coverage=dict(coverage, skipped=2, covered=2, pending=1)),
+            dict(status, coverage=dict(coverage, source_total=2, skipped=2, covered=2)),
+            dict(status, coverage=dict(coverage, terminal_failed=1)),
+            dict(status, coverage=dict(coverage, produced=False)),
+            dict(status, coverage=dict(coverage, observation_complete=False)),
+        ):
+            response.json.return_value = {"status": observation}
+            assert not probe()
+        response.json.return_value = {"status": status}
+        return probe()
+
+    payload = {"type": "embeddings", "sparse": sparse}
+    with patch(__name__ + "._wait_until", side_effect=poll):
+        table.create_index("seed", payload)
+    api.post.assert_called_once_with(
+        "/tables/outputs/indexes/seed", dict(payload, coverage_policy="partial")
+    )
+    assert "coverage_policy" not in payload
+
+    response.json.return_value = {"status": pending}
+    api.request_raw.reset_mock()
+    with patch(__name__ + "._wait_until", side_effect=lambda probe, **_: probe()):
+        with pytest.raises(pytest.fail.Exception) as failure:
+            table.create_index("seed", payload)
+    api.request_raw.assert_called_once()
+    diagnostic = str(failure.value)
+    assert "complete_blockers" in diagnostic
+    assert "replay" in diagnostic and "publication" in diagnostic
+    assert "private-" not in diagnostic
 
 
 def _worker_error_counts(path):
@@ -663,6 +839,69 @@ def _artifact_projection_evidence(owner_url: str, key: str, name: str) -> dict |
     return evidence
 
 
+def _publication_progress(api, owner_url, key, name):
+    """Report counts and closed status tags without source text or request logs."""
+    report = {
+        "worker_errors": [
+            _worker_error_counts(path)
+            for path in getattr(api._server, "data_log_paths", ())
+            if path.exists()
+        ]
+    }
+    try:
+        evidence = _artifact_projection_evidence(owner_url, key, name)
+    except (requests.RequestException, AssertionError, ValueError) as exc:
+        return {**report, "owner": type(exc).__name__}
+    if not isinstance(evidence, dict):
+        return {**report, "owner": "unavailable"}
+    bound = evidence.get("bound")
+    if not isinstance(bound, dict):
+        return {**report, "owner": "absent" if "absent" in evidence else "unavailable"}
+    try:
+        manifest = json.loads(bound["manifest"])
+        return {
+            **report,
+            "owner": "bound",
+            "inputs": len(manifest.get("inputs", [])),
+            "queries": len(manifest.get("queries", [])),
+            "complete": sum(
+                query.get("complete") is True for query in manifest.get("queries", [])
+            ),
+        }
+    except (AttributeError, ValueError, KeyError, TypeError):
+        return {**report, "owner": "invalid_manifest"}
+
+
+def test_publication_progress_exposes_only_closed_status_and_counts(monkeypatch):
+    private = "private-input"
+    api = type("API", (), {"_server": object()})()
+    bound = {
+        "manifest": json.dumps(
+            {
+                "inputs": [private],
+                "queries": [{"complete": True, "source": private}, {"complete": False}],
+            }
+        )
+    }
+    evidence = {"bound": bound, "secret": private}
+    monkeypatch.setitem(globals(), "_artifact_projection_evidence", lambda *_: evidence)
+
+    def observe():
+        return _publication_progress(api, private, private, private)
+
+    assert observe() == {
+        "worker_errors": [],
+        "owner": "bound",
+        "inputs": 1,
+        "queries": 2,
+        "complete": 1,
+    }
+    bound["manifest"] = private
+    assert observe() == {"worker_errors": [], "owner": "invalid_manifest"}
+    evidence.clear()
+    assert observe() == {"worker_errors": [], "owner": "unavailable"}
+
+
 def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict | None:
     evidence = _artifact_projection_evidence(owner_url, key, name)
     if not isinstance(evidence, dict) or "bound" not in evidence:
@@ -735,6 +974,7 @@ def test_context_asset_point_projection_requires_source_access(
         },
     )
     path = "/tables/proof_outputs/documents/out%3A1?fields=body,_artifacts"
+    output_id = api.get("/tables/proof_outputs")["table_id"]
     # Exercise the new publication triggered by a source update.
     api.batch_write(
         "proof_sources",
@@ -746,7 +986,9 @@ def test_context_asset_point_projection_requires_source_access(
         asset = api.get(path).get("_artifacts", {}).get("brief")
         return asset if asset and "Updated protected source" in str(asset) else None
 
-    assert _wait_until(verified, timeout=60), api.get(path)
+    assert _wait_until(verified, timeout=60), _publication_progress(
+        api, _artifact_owner_url(api, output_id, "out:1"), "out:1", "brief"
+    )
     partial_path = path + ".brief.value"
     partial = api.get(partial_path)
     assert "Updated protected source" in str(partial["_artifacts"]["brief"]["value"])
@@ -809,7 +1051,6 @@ def test_context_asset_point_projection_requires_source_access(
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     source_id = api.get("/tables/proof_sources")["table_id"]
-    output_id = api.get("/tables/proof_outputs")["table_id"]
     audience_url = _artifact_owner_url(api, output_id, "out:1")
 
     def original_audience_recorded():
@@ -835,7 +1076,11 @@ def test_context_asset_point_projection_requires_source_access(
         if evidence.status_code == 503:
             return None
         assert evidence.status_code == 200, evidence.text
-        return f"srv:{source_id}" in evidence.json()
+        # Publication evidence includes the coverage tag. Capture separately
+        # exposes the inherited source identities without that tag.
+        audience = evidence.json()
+        assert isinstance(audience, list)
+        return f"covered:v1:srv:{source_id}" in audience
 
     assert _wait_until(original_audience_recorded, timeout=60, interval=1)
     capture_params = _artifact_capture_params("out:1", "brief")
@@ -1269,7 +1514,9 @@ def test_artifact_row_filter_checks_bound_source_image(
             statement = _statement(api, "row_outputs", key, "brief")
             return statement if statement and marker in statement else None
 
-        assert _wait_until(accepted, timeout=30), marker
+        assert _wait_until(accepted, timeout=30), _publication_progress(
+            api, owner_url, key, "brief"
+        )
         manifest = _artifact_row_manifest(owner_url, key, "brief")
         if manifest and any(
             row["key"] == "source:1" and row.get("row_digest")
@@ -2476,6 +2723,19 @@ def test_default_text_rechecks_generated_chunk_source_grants(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("text_inputs", {"num_shards": 1})
     output = _ProjectionTable(api, "text_outputs", 1, populated=False)
+    # Leave a real tombstone in this shard's ordinal domain before attaching
+    # any producers. An exclusion-only query must not revive the deleted row
+    # when it starts from all visible documents.
+    api.batch_write(
+        "text_outputs",
+        {
+            "inserts": {"retired": {"text": "inland", "title": secrets.token_hex(24)}},
+            "sync_level": "full_index",
+        },
+    )
+    api.batch_write(
+        "text_outputs", {"deletes": ["retired"], "sync_level": "full_index"}
+    )
     private = "celadon " + secrets.token_hex(20)
     api.batch_write(
         "text_inputs",
@@ -2556,13 +2816,14 @@ def test_default_text_rechecks_generated_chunk_source_grants(
         assert response.status_code == 200, response.status_code
         return bool(response.json()["responses"][0]["hits"]["hits"])
 
-    def filter_count(step, value, allowed):
+    def filter_count(step, value, allowed, *, exclude=False):
         # A filter-only request searches the mixed default index. Member
         # predicates use the stored parent, which supports an exact term
         # but cannot run the analyzed match produced by a query string.
+        predicate = "exclusion_query" if exclude else "filter_query"
         response = read(
             {
-                "filter_query": {"term": {"path": "/text", "value": value}},
+                predicate: {"term": {"path": "/text", "value": value}},
                 "count": True,
                 "limit": 0,
                 "fields": [],
@@ -2590,7 +2851,7 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             ):
                 code = "unexpected_response"
             pytest.fail(
-                f"{step} filter-only count expected HTTP {expected}, "
+                f"{step} {predicate} count expected HTTP {expected}, "
                 f"received {response.status_code} ({code})"
             )
         return response
@@ -2631,7 +2892,6 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             }
             counted = total.json()["responses"][0]["hits"]
             assert counted["hits"] == [] and counted["total"]["value"] == 1
-        filtered = filter_count(step, "coast", allowed)
         ordered = read(
             {
                 "filter_query": {"term": {"path": "/text", "value": "coast"}},
@@ -2640,20 +2900,34 @@ def test_default_text_rechecks_generated_chunk_source_grants(
                 "fields": [],
             }
         )
-        if allowed:
-            # One primary and its opted-in passage share the visible parent.
-            # The independently indexed public chunk must not be counted.
+        # One primary and its opted-in passage share the same parent.
+        # Both zero and nonzero exclusion-only counts require its source
+        # grant, even without a ranking query or any document projection.
+        for exclude, value, expected in (
+            (False, "coast", 2),
+            (True, "coast", 0),
+            (True, "missing", 2),
+        ):
+            filtered = filter_count(step, value, allowed, exclude=exclude)
+            responses.append(filtered)
+            if not allowed:
+                _assert_query_withheld(
+                    filtered, (private, "celadon", "af1:chunk:", "public owner")
+                )
+                continue
             counted = filtered.json()["responses"][0]["hits"]
-            assert counted["hits"] == [] and counted["total"]["value"] == 2
-            assert ordered.status_code == 200, ordered.status_code
-            visible = ordered.json()["responses"][0]["hits"]
-            assert visible["total"] == counted["total"]
-            passage = "af1:chunk:" + _artifact_identity("owner", "passages") + ":0"
-            assert [hit["_id"] for hit in visible["hits"]] == [passage, "owner"]
-        else:
-            _assert_query_withheld(filtered, (private, "celadon", "public owner"))
-            _assert_query_withheld(ordered, (private, "celadon", "public owner"))
-        _record_revocation(request, step, *responses, filtered)
+            assert counted["hits"] == [] and counted["total"]["value"] == expected
+            if not exclude:
+                assert ordered.status_code == 200, ordered.status_code
+                visible = ordered.json()["responses"][0]["hits"]
+                assert visible["total"] == counted["total"]
+                passage = "af1:chunk:" + _artifact_identity("owner", "passages") + ":0"
+                assert [hit["_id"] for hit in visible["hits"]] == [passage, "owner"]
+        if not allowed:
+            _assert_query_withheld(
+                ordered, (private, "celadon", "af1:chunk:", "public owner")
+            )
+        _record_revocation(request, step, *responses)
 
     assert _wait_until(lambda: all(published(query) for query in (public, *pages)))
     check("default-text-initial", True)
@@ -3032,6 +3306,162 @@ def _check_compacted_vector_roles(api, embedder, reranker, ranking, request):
     finally:
         embedder.before_reply = original
         generator.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_semantic_template_rechecks_grant_before_each_fetch(
+    request, hierarchy_auth_api, progressive_openai_embedder
+):
+    from test_sparse import _TextServer
+
+    api = hierarchy_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    table = "template_docs"
+    reader = "template_reader"
+    api.create_table(table, {"num_shards": 1})
+    create_index_with_retry(
+        api,
+        table,
+        "semantic",
+        {
+            "type": "embeddings",
+            "field": "body",
+            "dimension": 3,
+            "embedder": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": progressive_openai_embedder.url,
+            },
+        },
+    )
+    marker = "protected alpha document"
+    api.batch_write(
+        table,
+        {"inserts": {"doc:a": {"body": marker}}, "sync_level": "full_index"},
+    )
+    _create_user(api, reader, [(table, "read")])
+    policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    changed = Future()
+    downloads = []
+    embeddings = []
+
+    def withdraw_and_restore(path):
+        downloads.append(path)
+        if len(downloads) != 1:
+            return
+        try:
+            api.put(policy, {"term": {"org": "unavailable"}})
+            removed = api.request_raw("DELETE", policy)
+            assert removed.status_code in (200, 204), removed.status_code
+        except Exception as exc:
+            changed.set_exception(exc)
+        else:
+            changed.set_result(None)
+
+    text = _TextServer(
+        {
+            "/first": (200, "text/plain", "alpha probe"),
+            "/next": (200, "text/plain", "template continuation"),
+        },
+        before_reply=withdraw_and_restore,
+    )
+    previous = progressive_openai_embedder.before_reply
+    progressive_openai_embedder.before_reply = lambda inputs: embeddings.extend(
+        item for item in inputs if "alpha probe" in item
+    )
+
+    def submit():
+        return requests.post(
+            api.url + f"/tables/{table}/query",
+            auth=(reader, reader),
+            json={
+                "semantic_search": text.url + "/first",
+                "embedding_template": '{{remoteText url=this}} {{remoteText url="'
+                + text.url
+                + '/next"}}',
+                "indexes": ["semantic"],
+                "limit": 1,
+            },
+            timeout=30,
+        )
+
+    try:
+        blocked = submit()
+        assert changed.done(), blocked.status_code
+        changed.result()
+        _assert_query_withheld(blocked, (marker, "doc:a"))
+        assert downloads == ["/first"]
+        assert not embeddings
+
+        # A fresh admission can use both inputs under the restored policy.
+        accepted = submit()
+        assert accepted.status_code == 200, accepted.status_code
+        assert downloads == ["/first", "/first", "/next"]
+        assert len(embeddings) == 1 and "template continuation" in embeddings[0]
+        assert accepted.json()["responses"][0]["hits"]["hits"][0]["_id"] == "doc:a"
+        _record_revocation(request, "template-fetch", blocked, accepted)
+    finally:
+        progressive_openai_embedder.before_reply = previous
+        text.stop()
+
+
+def _check_embedding_retry_revocation(
+    api, embedder, reranker, path, query, reader, filter_path, markers
+):
+    # Only this query uses the probe text. The fixture's background enrichment
+    # calls remain successful, including during the transient reply.
+    probe = "protected vector retry revision probe"
+    payload = {**query, "semantic_search": probe}
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    changed = Future()
+    calls = []
+    before = reranker.requests_received
+    phase = "withdrawn"
+
+    def reply(inputs):
+        if probe not in inputs:
+            return None
+        calls.append(phase)
+        if calls.count(phase) != 1:
+            return None
+        if phase == "withdrawn":
+            try:
+                api.put(filter_path, {"term": {"org": "unavailable"}})
+                removed = api.request_raw("DELETE", filter_path)
+                assert removed.status_code in (200, 204), removed.status_code
+            except Exception as exc:
+                changed.set_exception(exc)
+            else:
+                changed.set_result(None)
+        return 503
+
+    def submit():
+        return requests.post(
+            api.url + path, auth=(reader, reader), json=payload, timeout=30
+        )
+
+    previous = embedder.before_reply
+    embedder.before_reply = reply
+    try:
+        blocked = submit()
+        assert changed.done(), blocked.status_code
+        changed.result()
+        _assert_query_withheld(blocked, markers)
+        assert calls == ["withdrawn"]
+        assert reranker.requests_received == before
+
+        # The same input on fresh admission must actually retry the 503.
+        # Neither a cached result nor a non-retrying provider proves this.
+        phase = "fresh"
+        allowed = submit()
+        assert calls == ["withdrawn", "fresh", "fresh"]
+        assert allowed.status_code == 200, allowed.status_code
+        fresh = allowed.json()["responses"][0]
+        assert fresh["profile"]["reranker"]["documents_reranked"] > 0
+        assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated"
+        assert reranker.requests_received > before
+    finally:
+        embedder.before_reply = previous
 
 
 def _check_embedding_role_revocation(
@@ -3728,6 +4158,16 @@ def test_artifact_vector_search_requires_source_access(
         downstream_reranker=inference_reranker_server,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _check_embedding_retry_revocation(
+        api,
+        progressive_openai_embedder,
+        inference_reranker_server,
+        query_path,
+        embedding_query,
+        "vector_reader",
+        filter_path,
+        markers,
+    )
     _record_revocation(request, "embedding-regrant", blocked)
 
     fresh, blocked = _check_model_revision(

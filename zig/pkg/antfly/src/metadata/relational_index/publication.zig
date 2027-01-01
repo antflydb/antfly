@@ -817,15 +817,6 @@ pub const StoredProof = struct {
     pub fn slice(self: *const @This()) []const u8 {
         return self.bytes[0..self.len];
     }
-    /// Recreate pre-activation records for historical replay tests only.
-    pub fn encode(signed: SignedReceipt, validation: ?ValidationWitness, installation: ?InstallationWitness, cancellation: ?CancellationWitness, terminal: ?TerminalWitness) !@This() {
-        if (!@import("builtin").is_test) @compileError("new index proof records require Ack.storedProof and ML-DSA-87");
-        try requireWitnesses(signed, validation, installation, cancellation, terminal);
-        if (validation) |witness| try witness.verifyFor(signed) else if (installation) |witness| try witness.verifyFor(signed) else if (cancellation) |witness| try witness.verifyFor(signed) else try signed.verifySignature();
-        if (terminal) |witness| try witness.verifyScope(signed);
-        if (signed.mldsa87 != null) return error.InvalidIndexOwnerReceipt;
-        return encodeCanonical(signed, validation, installation, cancellation, terminal);
-    }
     fn encodeCanonical(signed: SignedReceipt, validation: ?ValidationWitness, installation: ?InstallationWitness, cancellation: ?CancellationWitness, terminal: ?TerminalWitness) !StoredProof {
         var result: @This() = .{ .bytes = undefined, .len = 0 };
         const fixed = try signed.encodeDurable();
@@ -842,7 +833,8 @@ pub const StoredProof = struct {
         return result;
     }
     fn receiptBytes(raw: []const u8) []const u8 {
-        const inner = if (raw.len > hybrid_prefix and std.mem.startsWith(u8, raw, hybrid_magic)) raw[hybrid_prefix..] else raw;
+        if (raw.len <= hybrid_prefix or !std.mem.startsWith(u8, raw, hybrid_magic)) return "";
+        const inner = raw[hybrid_prefix..];
         return if (std.mem.startsWith(u8, inner, magic)) inner[magic.len..] else inner;
     }
 
@@ -857,7 +849,7 @@ pub const StoredProof = struct {
     }
 
     pub fn decode(alloc: Allocator, raw: []const u8) !Decoded {
-        if (!std.mem.startsWith(u8, raw, hybrid_magic)) return decodeClassical(alloc, raw);
+        if (!std.mem.startsWith(u8, raw, hybrid_magic)) return error.InvalidCatalogRecord;
         if (raw.len <= hybrid_prefix or raw.len > max_ack_bytes) return error.InvalidCatalogRecord;
         const inner = raw[hybrid_prefix..];
         var decoded = try decodeClassical(alloc, inner);
@@ -2530,7 +2522,7 @@ pub fn readRetainedProof(alloc: Allocator, reader: anytype, group: u64, head: pr
     const bytes = (try optionalGet(reader, try proofKey(&buf, group, head.table_id, owner.owner.ordinal, action))) orelse return error.InvalidCatalogRecord;
     const decoded = try storedProof(alloc, bytes, head, owner, action);
     const signed = &decoded.signed;
-    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, signed.proof.identity, signed.mldsa87 != null);
+    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, signed.proof.identity);
     signed.requireVerifier(public) catch return error.InvalidCatalogRecord;
     return decoded;
 }
@@ -3458,7 +3450,6 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
         delivery_rows[1] = std.math.add(u64, delivery_rows[1], accepted.target_rows) catch return error.InvalidCatalogRecord;
         var installed_proof: ?StoredProof.Decoded = null;
         var prior_cleanup: ?StoredProof.Decoded = null;
-        var hybrid_required = false;
         for (owner.receipts, 0..) |logical, action_index| {
             const action: progress.Action = @fromBackingInt(@intCast(action_index));
             if (std.mem.allEqual(u8, &logical, 0)) {
@@ -3468,10 +3459,6 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             const proof_bytes = try optionalGet(txn, try proofKey(&buf, group, table, @intCast(i), action));
             const retained = try storedProof(a, proof_bytes orelse return error.InvalidCatalogRecord, head, owner, action);
             const signed = retained.signed;
-            // Actions are ordered by publication stage, including the cancel
-            // branch. A replacement root cannot reset an admitted PQ floor.
-            if (hybrid_required and signed.mldsa87 == null) return error.InvalidCatalogRecord;
-            hybrid_required = signed.mldsa87 != null;
             try image.require(owner.owner, signed.proof, signed.mldsa87 != null);
             if (action == .installed) installed_proof = retained;
             if (action == .fenced or action == .reserved or action == .validated) prior_cleanup = retained;
@@ -3504,7 +3491,7 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             if (cached_enrollment == null or !cached_enrollment.?.matchesClaim(signed.proof.identity)) {
                 cached_enrollment = try hybrid_proof.retainedEnrollment(a, txn, group, signed.proof.identity);
             }
-            const verifier = try hybrid_proof.retainedVerifier(txn, group, cached_enrollment.?, signed.mldsa87 != null);
+            const verifier = try hybrid_proof.retainedOwnerVerifier(txn, group, cached_enrollment.?, signed.proof.identity);
             signed.requireVerifier(verifier) catch return error.InvalidCatalogRecord;
             if (try owner.latestReceiptAction() == action and !std.meta.eql(signed.receipt.position, owner.position.?)) return error.InvalidCatalogRecord;
             receipt_count += 1;
@@ -3612,6 +3599,8 @@ fn testPlan(a: Allocator) !Plan {
 
 pub const testing = if (@import("builtin").is_test) struct {
     pub const plan = testPlan;
+    /// Negative fixtures may supply a receipt stripped of its outer proof.
+    pub const encodeUnsealed = SignedReceipt.encodeDurable;
 
     pub fn commandFence() CommandFence {
         return .{
@@ -3623,9 +3612,9 @@ pub const testing = if (@import("builtin").is_test) struct {
         };
     }
 
-    /// Historical signature fixture only; live ownership admission is tested
-    /// through the real metadata transaction/enrollment adapters separately.
-    pub fn signedHistoricalReceipt(receipt: progress.Receipt, incarnation: [16]u8) !SignedReceipt {
+    /// The classical component is an input to Ack.countersign, never a
+    /// stand-alone durable proof.
+    pub fn receiptComponent(receipt: progress.Receipt, incarnation: [16]u8) !SignedReceipt {
         const seed: [32]u8 = @splat(9);
         const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
         const root: local.storage_db_root_signing_identity.State = .{ .seed = seed, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
@@ -3728,7 +3717,7 @@ test "relational index publication signs and retains a QuePaxa prefix without ch
     var receipt = (try testing.fencedAck()).signed.receipt;
     receipt.owner.authority = .raft;
     receipt.position = .{ .raft = .{ .term = 2, .index = 10 } };
-    const legacy = try testing.signedHistoricalReceipt(receipt, @splat(1));
+    const legacy = try testing.receiptComponent(receipt, @splat(1));
     var bound = legacy;
     bound.quepaxa = .{ .incarnation = legacy.proof.identity.metadata_incarnation, .configuration = 2, .index = 11, .hash = @splat(8) };
     try std.testing.expectError(error.InvalidIndexOwnerReceipt, bound.verifySignature());
@@ -3770,10 +3759,15 @@ test "relational index publication signs and retains a QuePaxa prefix without ch
     const classical: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = 1, .signed = bound };
     try classical.validate();
     try std.testing.expectError(error.InvalidIndexOwnerReceipt, classical.storedProof());
-    const stored = try StoredProof.encode(bound, null, null, null, null);
+    const pq = try @import("../consensus_proof_fixture.zig").signer(root);
+    var ack = classical;
+    try ack.countersign(std.testing.allocator, &pq);
+    defer ack.freeCountersignature(std.testing.allocator);
+    const stored = try ack.storedProof();
     try std.testing.expect(StoredProof.hasQuePaxaPrefix(stored.slice()));
     const decoded = try StoredProof.decode(std.testing.allocator, stored.slice());
-    try std.testing.expectEqualDeep(bound, decoded.signed);
+    try std.testing.expectEqualDeep(ack.signed, decoded.signed);
+    try std.testing.expectError(error.InvalidCatalogRecord, StoredProof.decode(std.testing.allocator, stored.slice()[StoredProof.hybrid_prefix..]));
     const json = try std.json.Stringify.valueAlloc(std.testing.allocator, bound, .{});
     defer std.testing.allocator.free(json);
     const parsed = try std.json.parseFromSlice(SignedReceipt, std.testing.allocator, json, .{});
@@ -3863,8 +3857,7 @@ test "relational index publication signatures bind owner authority position and 
             const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
             const pq: signing_keys.PqIdentity = .{ .seed = pq_seed, .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };
             var ack: Ack = .{ .table_id = namespace.table_id, .expected_revision = 3, .signed = signed };
-            const historical = try StoredProof.encode(signed, null, null, null, null);
-            try std.testing.expectEqualSlices(u8, &encoded, historical.slice());
+            try std.testing.expectError(error.InvalidCatalogRecord, StoredProof.decode(std.testing.allocator, &encoded));
             try std.testing.expectError(error.InvalidIndexOwnerReceipt, ack.verifyEnrolled(&public));
             try std.testing.expectError(error.InvalidIndexOwnerReceipt, ack.storedProof());
             try ack.countersign(std.testing.allocator, &pq);
@@ -3894,7 +3887,6 @@ test "relational index publication signatures bind owner authority position and 
             try std.testing.expect(!std.mem.eql(u8, &try signed.commitment(), &try retained.signed.commitment()));
             stored.bytes[StoredProof.hybrid_magic.len + 4000] ^= 1;
             try std.testing.expectError(error.InvalidCatalogRecord, StoredProof.decode(a, stored.slice()));
-            try std.testing.expectEqualDeep(signed, (try StoredProof.decode(a, historical.slice())).signed);
         }
         if (authority == .native) {
             const pin: local.common_topology_records.RelationPersistence.PhysicalPin = .{ .physical_root_incarnation = std.math.maxInt(u128) - 1, .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id, .data_generation = 9 };
@@ -3906,12 +3898,15 @@ test "relational index publication signatures bind owner authority position and 
             const durable = try pinned.encodeDurable();
             try std.testing.expectEqual(@as(usize, SignedReceipt.pinned_encoded_len), durable.len);
             try std.testing.expectEqualDeep(pinned, try SignedReceipt.decode(durable.slice()));
-            const stored = try StoredProof.encode(pinned, null, null, null, null);
+            var ack: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = 1, .signed = pinned };
+            const pq = try @import("../consensus_proof_fixture.zig").signer(root);
+            try ack.countersign(std.testing.allocator, &pq);
+            defer ack.freeCountersignature(std.testing.allocator);
+            const stored = try ack.storedProof();
             try std.testing.expect(StoredProof.hasNativePin(stored.slice()));
             try std.testing.expect(!StoredProof.hasQuePaxaPrefix(stored.slice()));
-            const ack: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = 1, .signed = pinned };
             try std.testing.expectEqual(@import("../topology_protocol.zig").index_command_fence_version, ack.decoderVersion());
-            try std.testing.expectEqualDeep(pinned, (try StoredProof.decode(std.testing.allocator, stored.slice())).signed);
+            try std.testing.expectEqualDeep(ack.signed, (try StoredProof.decode(std.testing.allocator, stored.slice())).signed);
             var stripped = pinned;
             stripped.proof.native_pin = null;
             try std.testing.expectError(error.InvalidIndexOwnerReceipt, stripped.verifySignature());

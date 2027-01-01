@@ -42,6 +42,7 @@ parser.add_argument("--object", required=True)
 parser.add_argument("--output", required=True)
 parser.add_argument("--linker", default="/usr/bin/ld")
 parser.add_argument("--map")
+parser.add_argument("--analysis-map")
 parser.add_argument("inputs", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 with open(args.sdk + "/SDKSettings.json") as source:
@@ -100,5 +101,5 @@ for line in result.stderr.splitlines():
 if result.returncode != 0:
     sys.exit(result.returncode)
 if args.map:
-    save_map(args.output, raw, args.map, macho_functions)
+    save_map(args.output, raw, args.map, macho_functions, args.analysis_map)
     raw.unlink()

@@ -50,7 +50,28 @@ from test_managed_enrollment import (
 )
 
 
-def _resume_after_refs_rename(command, repository, destination, names):
+def _resume_with_offline_donor(command, repository, destination, names):
+    # Copying finished before the verifier was interrupted. Keep the donor
+    # metadata and signer policy but detach every donor blob for both sides
+    # of the atomic refs rename.
+    wrong_keys = destination.with_name("unrelated-shard-keys.json")
+    _write_keyring(wrong_keys, "unrelated")
+    denied = command.copy()
+    denied[denied.index("--archive-keyring") + 1] = wrong_keys
+    blobs = repository / "blobs"
+    offline = repository.with_name("offline-source-blobs")
+    blobs.rename(offline)
+    try:
+        refused = subprocess.run(denied, capture_output=True, timeout=45)
+        assert refused.returncode == 2 and not refused.stdout, refused.stderr
+        assert (destination / "refs.pending").is_dir()
+        assert not (destination / "refs").exists()
+        return _resume_after_refs_rename(command, destination, names, denied)
+    finally:
+        offline.rename(blobs)
+
+
+def _resume_after_refs_rename(command, destination, names, denied):
     # Stop in the publishing process after all signatures and payloads were
     # checked, before the renamed refs directory has its first parent sync.
     stopped = subprocess.run(
@@ -88,25 +109,14 @@ sys.exit(stage_native_recovery.main())
     (marker,) = destination.glob(".antfly-stage-v1-*")
     assert marker.is_dir()
 
-    # Keep the donor metadata and signer policy available, but force both
-    # retries to use the installed payloads. A visible ref grants no trust.
-    wrong_keys = destination.with_name("unrelated-shard-keys.json")
-    _write_keyring(wrong_keys, "unrelated")
-    denied = command.copy()
-    denied[denied.index("--archive-keyring") + 1] = wrong_keys
-    blobs = repository / "blobs"
-    offline = repository.with_name("offline-source-blobs")
-    blobs.rename(offline)
-    try:
-        refused = subprocess.run(denied, capture_output=True, timeout=45)
-        assert refused.returncode == 2 and not refused.stdout, refused.stderr
-        assert marker.is_dir()
-        resumed = subprocess.run(command, capture_output=True, timeout=45)
-        assert resumed.returncode == 0, resumed.stderr
-        assert not marker.exists()
-        return resumed
-    finally:
-        offline.rename(blobs)
+    # Visible refs also confer no trust. Require fresh authentication.
+    refused = subprocess.run(denied, capture_output=True, timeout=45)
+    assert refused.returncode == 2 and not refused.stdout, refused.stderr
+    assert marker.is_dir()
+    resumed = subprocess.run(command, capture_output=True, timeout=45)
+    assert resumed.returncode == 0, resumed.stderr
+    assert not marker.exists()
+    return resumed
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -949,7 +959,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     copied = destination / "blobs/sha256"
                     before = {key: (copied / key).stat() for key in objects}
                 if interrupt and coordinator == "metadata":
-                    staged = _resume_after_refs_rename(
+                    staged = _resume_with_offline_donor(
                         command, repository, destination, names
                     )
                 else:

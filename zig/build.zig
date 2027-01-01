@@ -100,6 +100,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         .root_module = b.createModule(.{
             .root_source_file = b.path("pkg/antfly-embedded/src/memory_policy_test_root.zig"),
             .imports = &.{
+                .{ .name = "antfly-json", .module = shared.json_mod },
                 // Native memory also exercises shared query-policy attachment.
                 // Use the real deterministic core; no model/runtime is linked.
                 .{ .name = "antfly_resolver", .module = shared.resolver_mod },
@@ -1201,7 +1202,14 @@ pub fn create(b: *std.Build) ?Artifacts {
     }) });
     b.step("antfly-pessimistic-lock-ledger-test", "Verify exact lock effects, atomic ownership and bounded receipts").dependOn(&b.addRunArtifact(pessimistic_ledger_tests).step);
 
-    const retained_graph_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{"retained graph "}, .root_module = b.createModule(.{
+    const retained_graph_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{
+        "retained graph ",
+        "graph maintenance artifact reset",
+        "graph maintenance counter",
+        "graph maintenance interrupted encrypted counter repair",
+        "graph maintenance reverse rebuild",
+        "graph private writer view advances both catalogs",
+    }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_test_root.zig"),
         .target = target,
         .optimize = optimize,
@@ -1210,14 +1218,15 @@ pub fn create(b: *std.Build) ?Artifacts {
     production_antfly_imports.storage_boundary.configureSources(retained_graph_tests.root_module, false, false);
     b.step("antfly-retained-graph-test", "Verify immutable graph cuts retain backing stores across index retirement").dependOn(&b.addRunArtifact(retained_graph_tests).step);
 
-    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{"retained graph statement cut"}, .root_module = b.createModule(.{
+    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{ "retained graph statement cut", "storage.db snapshot admission rechecks privacy before delivering", "storage.db snapshot admission replays an ordered cursor from a retained timeline", "graph read ownership", "core close retires cached text readers", "db portable restore graph repair publishes", "db portable restore binds direct edges", "db graph repair backfills field contributions", "db index repair streams graph artifact rebuild in batches", "db encrypted posting vector WAL close seals", "IndexManager encrypted vector WAL idle publication", "raw graph opaque lease retains", "db document join text membership", "ranked text predicates use the pinned primary", "privacy SQL text sessions" }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_db_test_root.zig"),
+        .strip = strip,
         .target = target,
         .optimize = optimize,
     }) });
     production_antfly_imports.configureStorage(b, retained_graph_db_tests.root_module, true);
     production_antfly_imports.storage_boundary.configureSources(retained_graph_db_tests.root_module, false, false);
-    b.step("antfly-retained-graph-db-test", "Verify primary and graph snapshots share one completed replay cut").dependOn(&b.addRunArtifact(retained_graph_db_tests).step);
+    b.step("antfly-retained-graph-db-test", "Verify primary, graph and text snapshots retain one statement cut").dependOn(&b.addRunArtifact(retained_graph_db_tests).step);
 
     const native_fk_generation_tests = b.addTest(.{
         .filters = &.{ "SQL relation lifetime native missing BEGIN retention snapshots", "SQL relation lifetime native completed ordinary close history", "row-policy coupled schema", "storage.db snapshot mutation move releases its sole reader before capture", "db native checked atomic intent commits rows and unique effects once without participant records", "db native checked atomic providers", "db SQL relation lifetime FK receipt positions", "SQL relation lifetime applied FK receipt", "db owner reopen pins old child schema", "db native FK generation receipts survive restart", "db native lost-image target", "db native schema-only snapshot target", "db native unpublished empty image replacement", "native empty origins", "native empty attempt marker", "native lost-image", "db native never acknowledged", "db native source retirement", "SQL relation lifetime abandoned private group", "UNLOGGED schema only", "UNLOGGED portable logical manifest", "native dense vector storage authority", "unacknowledged policy generations replay" },
@@ -1352,7 +1361,8 @@ pub fn create(b: *std.Build) ?Artifacts {
         6 * 1024 * 1024 * 1024,
     );
 
-    const server_map = b.option(bool, "server-link-map", "Install a private address map from the stripped server link") orelse false;
+    const analysis_map = b.option(bool, "server-analysis-map", "Keep private raw linker input ranges and paths for size analysis") orelse false;
+    const server_map = (b.option(bool, "server-link-map", "Install a private address map from the stripped server link") orelse false) or analysis_map;
     if (server_map and (!strip or !link_libc or (target.result.os.tag != .macos and target.result.os.tag != .linux)))
         std.process.fatal("-Dserver-link-map requires a stripped Linux or macOS server with libc", .{});
     const native_debug = target.result.os.tag == .macos and optimize == .debug and target.result.cpu.arch == b.graph.host.result.cpu.arch;
@@ -1374,12 +1384,13 @@ pub fn create(b: *std.Build) ?Artifacts {
         object.entry = if (target.result.os.tag == .linux) .{ .symbol_name = "main" } else .enabled;
         object.bundle_compiler_rt = false;
         object.bundle_ubsan_rt = false;
-        const image = native.executableLink(b, object, "antfly", server_map);
+        const image = native.executableLink(b, object, "antfly", server_map, analysis_map);
         // Lite CLI commands open storage on the main thread. Match the 32 MiB
         // Debug stack used by embedded runtime-open workers for dense indexes.
         if (native_debug) image.link.addArgs(&.{ "-stack_size", "0x2000000" });
         native.addNativeExecutableLinks(b, image, object, antfly_main.root_module);
         const install = b.addInstallFileWithDir(image.binary, .bin, antfly_bin_name);
+        if (image.analysis) |map| install.step.dependOn(&b.addInstallFile(map, "antfly.analysis.map").step);
         if (image.map) |map| install.step.dependOn(&b.addInstallFile(map, "antfly.map").step);
         break :external &install.step;
     } else &b.addInstallArtifact(antfly_main, .{ .dest_sub_path = antfly_bin_name }).step;
@@ -1396,6 +1407,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     antfly_step.dependOn(&install_antfarm_assets.step);
     const cli_licenses = @import("lib/product_licenses/build.zig").installApache(b, b.path(".."), "antfly", "share/licenses/antfly");
     antfly_step.dependOn(cli_licenses);
+    for (owner_tests.native_return_live) |run| run.step.dependOn(antfly_step);
     b.getInstallStep().dependOn(cli_licenses);
 
     const lite_cli_smoke = b.addExecutable(.{
@@ -1542,7 +1554,10 @@ pub fn create(b: *std.Build) ?Artifacts {
         var it = steps.keyIterator();
         while (it.next()) |step| {
             const artifact = step.*.cast(std.Build.Step.Compile) orelse continue;
-            if (artifact.kind == .lib or artifact.kind == .obj) artifact.link_function_sections = true;
+            if (artifact.kind == .lib or artifact.kind == .obj) {
+                artifact.link_function_sections = true;
+                if (analysis_map) artifact.link_data_sections = true;
+            }
         }
     }
     if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly);

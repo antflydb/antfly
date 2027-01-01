@@ -24,11 +24,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import operation_control
 from .evidence import (
     VerificationError,
     bounded_recovery_chunks,
     file_generation,
     hash_generation,
+    remaining_seconds,
     unique_fields,
 )
 from .generations import current_generations, recovery_generation
@@ -68,10 +70,15 @@ def open_pinned(observations):
         raise ValueError("recovery file changed while loading")
 
 
-def digest_pinned(observations):
+def digest_pinned(observations, *, deadline=None):
     """Hash exactly the admitted generation, even if a writer appends data."""
+    if deadline is not None:
+        remaining_seconds(deadline)
     with open_pinned(observations) as (stream, size):
-        return hash_generation(stream, size).hexdigest()
+        digest = hash_generation(stream, size, deadline=deadline).hexdigest()
+    if deadline is not None:
+        remaining_seconds(deadline)
+    return digest
 
 
 def confirm_recovery_digest(pin, expected, deadline):
@@ -81,6 +88,8 @@ def confirm_recovery_digest(pin, expected, deadline):
         with open_pinned([pin]) as (stream, size):
             for chunk in bounded_recovery_chunks(stream, size, deadline):
                 digest.update(chunk)
+    except InterruptedError:
+        raise
     except (OSError, ValueError) as exc:
         raise VerificationError("recovery file changed during verification") from exc
     if digest.hexdigest() != expected:
@@ -88,13 +97,15 @@ def confirm_recovery_digest(pin, expected, deadline):
 
 
 def read_bytes(observations, *, limit=None):
+    limit = operation_control.metadata_limit(limit)
     with open_pinned(observations) as (stream, size):
         if limit is not None and size > limit:
             raise ValueError("recovery metadata too large")
         raw = stream.read(size)
         if len(raw) != size:
             raise ValueError("short recovery file")
-        return raw
+    operation_control.check()
+    return raw
 
 
 def read_managed_proof(pins):
@@ -209,12 +220,14 @@ def load_recovery_profiles(path, field_names):
     return profiles, pins[0]
 
 
-def managed_inputs(profile, *, resolved_targets=None):
+def managed_inputs(profile, *, resolved_targets=None, reserve_metadata=None):
     """Resolve the same authority files for preflight and native restore."""
     config = Path(profile["options"]).absolute()
     operator = Path(profile["operator_secret"]).absolute()
     config_pins = pin_file(config)
     files = [config_pins, pin_file(operator)]
+    if reserve_metadata is not None:
+        reserve_metadata(config_pins[-1][1][2])
     options = read_document(config_pins)
     if not isinstance(options, dict):
         raise ValueError("expected protected table options")

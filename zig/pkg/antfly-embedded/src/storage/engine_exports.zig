@@ -309,6 +309,10 @@ fn runUntilIdle(self: *DB) engine.Outcome(void) {
     return .{ .value = self.runUntilIdle() catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn runUntilIdleWithCancellation(self: *DB, cancellation: types.CancellationToken) engine.Outcome(void) {
+    return .{ .value = self.runUntilIdleWithCancellation(cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn runUntilIdleWithoutWaitingForEnrichmentRetriesWithCancellation(
     self: *DB,
     cancellation: types.CancellationToken,
@@ -789,6 +793,10 @@ fn enrichmentCatchUpUntil(self: *@import("db/enrichment/enrichment_runtime.zig")
     return .{ .value = self.catchUpUntil(sequence) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn enrichmentCatchUpUntilForDrainWithCancellation(self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, cancellation: types.CancellationToken) engine.Outcome(void) {
+    return .{ .value = self.catchUpUntilForDrainWithCancellation(sequence, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn enrichmentCatchUpUntilWithVisibilityDeadline(self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, cancellation: types.CancellationToken, deadline_ns: ?u64) engine.Outcome(void) {
     return .{ .value = self.catchUpUntilWithVisibilityDeadline(sequence, cancellation, deadline_ns) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -809,8 +817,8 @@ fn waitForResolvedTransactionSyncTargetWithCancellation(self: *DB, sync_level: t
     return .{ .value = self.waitForResolvedTransactionSyncTargetWithCancellation(sync_level, sequence, phase, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn captureRelationalStatementSnapshotWithGraphs(self: *DB, names: []const []const u8) engine.Outcome(session_contract.Statement) {
-    return .{ .value = read_sessions.captureWithGraphs(self, names) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn captureRelationalStatementSnapshotWithIndexes(self: *DB, indexes: types.StatementIndexes) engine.Outcome(session_contract.Statement) {
+    return .{ .value = read_sessions.captureWithIndexes(self, indexes) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn relationalGraphSnapshotPage(self: *DB, cut: session_contract.Handle, alloc: Allocator, request: @import("graph_read_snapshot.zig").Request) engine.Outcome(@import("graph_read_snapshot.zig").Page) {
     return .{ .value = read_sessions.graphSnapshotPage(self, cut, alloc, request) catch |err| return .{ .failure = .init(@errorName(err)) } };
@@ -1213,6 +1221,10 @@ fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: ty
     return .{ .value = self.timelineMergeDocumentsPage(alloc, group, range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn timelineMergeCohort(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, query: @import("db/merge_contract.zig").TimelineMergeQuery) engine.Outcome(@import("db/merge_contract.zig").TimelineCohort) {
+    return .{ .value = self.timelineMergeCohort(alloc, group, range, query) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn timelineMergeProgress(self: *DB, alloc: Allocator, group: u64) engine.Outcome(?@import("db/merge_contract.zig").TimelineCopy) {
     return .{ .value = self.timelineMergeProgress(alloc, group) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1229,8 +1241,8 @@ fn repairVerifiedPrimarySnapshot(alloc: std.mem.Allocator, staged: *const @impor
     return .{ .value = DB.repairVerifiedPrimarySnapshot(alloc, staged, namespace, receipt, root_generation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool) engine.Outcome(void) {
-    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys, replicated_leann) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool, origin: ?@import("db/native_backup.zig").Origin, statement: ?@import("statement_range.zig").NativeMount) engine.Outcome(void) {
+    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys, replicated_leann, origin, statement) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn restoreSnapshotToStagedGeneration(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) engine.Outcome(void) {
@@ -2132,15 +2144,15 @@ fn importPortableRestoreFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Alloc
     return .{ .value = self.importPortableRestoreFileIntoUnpublishedEmpty(alloc, receiver.io(), file, file_size, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: @import("db/doc_identity.zig").Namespace, source_sha256: ?[32]u8) engine.Outcome(void) {
+fn importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: @import("db/doc_identity.zig").Namespace, source_sha256: ?[32]u8, cancellation: types.CancellationToken) engine.Outcome(void) {
     var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
-    return .{ .value = self.importEncryptedPortableFileIntoUnpublishedEmpty(alloc, receiver.io(), file, keyring_path, max_wire, max_plain, target_identity, source_sha256) catch |err| return .{ .failure = .init(@errorName(err)) } };
+    return .{ .value = self.importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation(alloc, receiver.io(), file, keyring_path, max_wire, max_plain, target_identity, source_sha256, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn importPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace) engine.Outcome(void) {
+fn importPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace, cancellation: types.CancellationToken) engine.Outcome(void) {
     var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
     const received_io = receiver.io();
-    return .{ .value = self.importPortableFileIntoUnpublishedEmpty(alloc, received_io, file, file_size, target_identity) catch |err| return .{ .failure = .init(@errorName(err)) } };
+    return .{ .value = self.importPortableFileIntoUnpublishedEmpty(alloc, received_io, file, file_size, target_identity, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn importCohortPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) engine.Outcome(void) {
@@ -2597,6 +2609,7 @@ const descriptor: engine.Descriptor = .{
     .read_reader_request_layout = engine.read_reader_request_layout,
     .read_reader_filter_layout = engine.read_reader_filter_layout,
     .read_reader_hydrated_layout = engine.read_reader_hydrated_layout,
+    .read_reader_lookup_budget_layout = engine.read_reader_lookup_budget_layout,
     .read_reader_typed_layout = engine.read_reader_typed_layout,
     .read_reader_ordinal_view_layout = engine.read_reader_ordinal_view_layout,
     .document_source_kind_layout = engine.document_source_kind_layout,

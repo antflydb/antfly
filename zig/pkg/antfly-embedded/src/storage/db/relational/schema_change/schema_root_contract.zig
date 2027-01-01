@@ -26,7 +26,6 @@ const history = @import("schema_apply_outcome.zig");
 const A = std.mem.Allocator;
 const Digest = [32]u8;
 const codec = @import("../../../../common/mldsa87.zig");
-const historical_magic = "ASRP\x01\x00\x00\x00";
 const magic = "ASRP\x02\x00\x00\x00";
 pub const PqPublicKey = codec.PqPublicKey;
 pub const image_context = "antfly/schema-validation-qualified-root-image/mldsa87/v2";
@@ -165,19 +164,17 @@ pub const Facts = struct {
     }
 };
 
-fn message(bytes: []const u8, qualified: bool) Digest {
+fn message(bytes: []const u8) Digest {
     var state = std.crypto.hash.Blake3.init(.{});
-    state.update(if (qualified) "antfly/schema-validation-qualified-root-image/v2" else "antfly/schema-validation-qualified-root-image/v1");
+    state.update("antfly/schema-validation-qualified-root-image/v2");
     state.update(bytes);
     var digest_out: Digest = undefined;
     state.final(&digest_out);
     return digest_out;
 }
 
-/// The classical signature commits to both the format and the exact second
-/// signature. Removing or replacing it cannot yield a historical receipt.
-fn commitment(digest: Digest, encoded: ?*const codec.EncodedSignature) Digest {
-    const pq = encoded orelse return digest;
+/// The classical signature commits to the format and exact countersignature.
+fn commitment(digest: Digest, pq: *const codec.EncodedSignature) Digest {
     var state = std.crypto.hash.Blake3.init(.{});
     state.update("antfly/schema-validation-qualified-root-image/dual/v2");
     state.update(&digest);
@@ -219,19 +216,19 @@ pub const Evidence = struct {
         if (self.value.signing_root != root.root_incarnation or pq.root_incarnation != root.root_incarnation)
             return error.InvalidSchemaValidationJob;
         var buffer: [max_body]u8 = undefined;
-        const digest = message(try self.body(&buffer), true);
+        const digest = message(try self.body(&buffer));
         const encoded = codec.encodeSignature(&try pq.sign(&digest, image_context));
         const signature = try root.sign(&commitment(digest, &encoded));
         self.image_mldsa87 = encoded;
         self.signature = signature;
     }
 
-    /// Classical component for lineage and released records. Admission
-    /// additionally requires the verifier from the metadata enrollment.
+    /// Lineage verification binds the countersignature. Admission also
+    /// checks it against the original metadata enrollment.
     pub fn signatureDigest(self: *const Evidence) !Digest {
+        const encoded = if (self.image_mldsa87) |*value| value else return error.InvalidSchemaValidationJob;
         var buffer: [max_body]u8 = undefined;
-        const digest = message(try self.body(&buffer), self.image_mldsa87 != null);
-        return commitment(digest, if (self.image_mldsa87) |*encoded| encoded else null);
+        return commitment(message(try self.body(&buffer)), encoded);
     }
     pub fn verify(self: *const Evidence, public_key: [32]u8) !void {
         verifySignature(public_key, &try self.signatureDigest(), self.signature) catch return error.InvalidSchemaValidationJob;
@@ -240,7 +237,7 @@ pub const Evidence = struct {
         const encoded = if (self.image_mldsa87) |*value| value else return error.InvalidSchemaValidationJob;
         const raw = codec.decodeSignature(encoded) catch return error.InvalidSchemaValidationJob;
         var buffer: [max_body]u8 = undefined;
-        codec.verify(public, &message(try self.body(&buffer), true), image_context, &raw) catch return error.InvalidSchemaValidationJob;
+        codec.verify(public, &message(try self.body(&buffer)), image_context, &raw) catch return error.InvalidSchemaValidationJob;
     }
     pub fn encode(self: *const Evidence, a: A) ![]u8 {
         const encoded = if (self.image_mldsa87) |*value| value else return error.InvalidSchemaValidationJob;
@@ -256,31 +253,16 @@ pub const Evidence = struct {
         return bytes;
     }
     pub fn decode(a: A, bytes: []const u8, public_key: [32]u8, public: *const codec.PqPublicKey) !Evidence {
-        return decodeFrame(a, bytes, public_key, public);
-    }
-    pub fn decodeHistorical(a: A, bytes: []const u8, public_key: [32]u8) !Evidence {
-        return decodeFrame(a, bytes, public_key, null);
-    }
-    pub fn isHistorical(bytes: []const u8) bool {
-        return std.mem.startsWith(u8, bytes, historical_magic);
-    }
-    fn decodeFrame(a: A, bytes: []const u8, public_key: [32]u8, public: ?*const codec.PqPublicKey) !Evidence {
-        const size: usize = if (public != null) overhead else classical_size;
-        if (bytes.len < size or bytes.len - size > max_body or !std.mem.eql(u8, bytes[0..8], if (public != null) magic else historical_magic) or
-            std.mem.readInt(u32, bytes[8..12], .little) != bytes.len - size) return error.InvalidSchemaValidationJob;
-        const end = bytes.len - size + 12;
+        if (bytes.len < overhead or bytes.len - overhead > max_body or !std.mem.eql(u8, bytes[0..8], magic) or
+            std.mem.readInt(u32, bytes[8..12], .little) != bytes.len - overhead) return error.InvalidSchemaValidationJob;
+        const end = bytes.len - overhead + 12;
         const json = bytes[12..end];
         const signature = bytes[end..][0..64].*;
-        const digest = message(json, public != null);
-        var encoded: ?codec.EncodedSignature = null;
-        if (public) |verifier| {
-            const raw = bytes[end + 64 ..][0..@sizeOf(codec.PqSignature)];
-            encoded = codec.encodeSignature(raw);
-            verifySignature(public_key, &commitment(digest, &encoded.?), signature) catch return error.InvalidSchemaValidationJob;
-            codec.verify(verifier, &digest, image_context, raw) catch return error.InvalidSchemaValidationJob;
-        } else {
-            verifySignature(public_key, &digest, signature) catch return error.InvalidSchemaValidationJob;
-        }
+        const digest = message(json);
+        const raw = bytes[end + 64 ..][0..@sizeOf(codec.PqSignature)];
+        const encoded = codec.encodeSignature(raw);
+        verifySignature(public_key, &commitment(digest, &encoded), signature) catch return error.InvalidSchemaValidationJob;
+        codec.verify(public, &digest, image_context, raw) catch return error.InvalidSchemaValidationJob;
         var parsed = record_reader.parseFromSlice(Facts, a, json, .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSchemaValidationJob,

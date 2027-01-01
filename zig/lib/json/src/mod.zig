@@ -1119,7 +1119,7 @@ test "record decoder frees partial collections and reused scanner stack on alloc
 
 test "vector decimals agree bit for bit with standard float parsing" {
     const input =
-        \\{"values":[-0,0.0,-0.00000,1.000001,-12.31,0.1234567,9999999,1234567.8,10.00001,0.000001,16777217,1e-20,-0.00000000001,"0.25"],"fixed":[-0.0625,1.4e-10]}
+        \\{"values":[-0, 0.0,  -0.00000,1.000001,-12.31,0.1234567,9999999,1234567.8,10.00001,0.000001,16777217,1e-20,-0.00000000001,"0.25"],"fixed":[-0.0625,1.4e-10]}
     ;
     inline for (.{ f32, f64 }) |F| {
         const T = struct { values: []const F, fixed: [2]F };
@@ -1131,6 +1131,7 @@ test "vector decimals agree bit for bit with standard float parsing" {
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected.value.values), std.mem.sliceAsBytes(actual.value.values));
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected.value.fixed), std.mem.asBytes(&actual.value.fixed));
         try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"values\":[0.000001]}", .{ .max_value_len = 6 }));
+        try std.testing.expectError(error.UnexpectedEndOfInput, openApi.parseFromSlice(T, a, "{\"values\":[0.25,", .{}));
         for ([_][]const u8{ "01", "1.", "1e", "--1", ".1", "1.2.3" }) |number| {
             const raw = try std.fmt.allocPrint(a, "{{\"values\":[{s}],\"fixed\":[1,2]}}", .{number});
             defer a.free(raw);

@@ -25,6 +25,7 @@ from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypedDict
 
 import pytest
 from test_file_encryption import write_ring
@@ -32,6 +33,11 @@ from test_protected_tables import _policy_hex, _proof, released_field_export
 
 import antfly_embedded as af
 from antfly_embedded._library import find_library
+
+
+class _ManagedProbePin(TypedDict):
+    managed_checks_sha256: str
+    probe_count: int
 
 
 @pytest.mark.parametrize("migrate", [False, True], ids=["current-writer", "released-plaintext-v0.3.10"])
@@ -764,7 +770,9 @@ def _drill_pinned_managed_rows(
     (scope,) = json.loads((archive.parent / "retirement-plan.json").read_bytes())["scopes"]
     retained = json.loads((archive.parent / "local-evidence.json").read_bytes())
     reports = {scope["id"]: (scope, retained, fleet.FleetEvidence(set()))}
-    local_pin = dict(managed_checks_sha256=hashlib.sha256(checks_path.read_bytes()).hexdigest(), probe_count=2)
+    local_pin = _ManagedProbePin(
+        managed_checks_sha256=hashlib.sha256(checks_path.read_bytes()).hexdigest(), probe_count=2
+    )
     recovery = dict(
         recovery_identity="local-drill",
         sha256=hashlib.sha256(raw).hexdigest(),
@@ -897,12 +905,14 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
         assert params["generation"] == params["ifGenerationMatch"] == "42"
         return dict(provider_copy)
 
+    class MediaResponse(io.BytesIO):
+        def getheader(self, name: str, default: str | None = None) -> str | None:
+            return request_id if name == "X-GUploader-UploadID" else default
+
     def media_response(token, path, selector, *, media, timeout):
         assert token == "test" and media and timeout > 0 and path == object_path
         assert selector == dict(generation="42", ifGenerationMatch="42", ifMetagenerationMatch="3", alt="media")
-        stream = io.BytesIO(ciphertext)
-        stream.getheader = {"X-GUploader-UploadID": request_id}.get
-        return stream
+        return MediaResponse(ciphertext)
 
     monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "test")
     monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: metadata)
@@ -1017,7 +1027,13 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
     (job,) = status["recovery_transport"]["recoveries"]
     assert job["archive_sha256"] == args.archive_sha256
     assert job["request_id_sha256"] == hashlib.sha256(request_id.encode()).hexdigest()
-    assert job["principal_sha256"] == route["hops"][0]["server_request"]["principal_sha256"]
+    hops = route["hops"]
+    assert isinstance(hops, list)
+    (hop,) = hops
+    assert isinstance(hop, dict)
+    server_request = hop["server_request"]
+    assert isinstance(server_request, dict)
+    assert job["principal_sha256"] == server_request["principal_sha256"]
     assert job["report_sha256"] == pin["report_sha256"]
     assert request_id not in json.dumps(result)
 
@@ -1208,14 +1224,18 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     plan_path.write_text(
         json.dumps(
             {
-                "version": 1,
+                "version": 3,
+                "fleet_retiring_keys": ["retained-field"],
                 "not_before": (now - timedelta(minutes=5)).strftime(utc),
                 "valid_until": (now + timedelta(minutes=5)).strftime(utc),
                 "scopes": [
                     {
                         "id": "retained-mixed",
                         "audit": "retained-backup-keys",
+                        "key_dependency_version": 1,
                         "scope": {"repository_roots": [], "directory_envelope_roots": []},
+                        "retained_roots": {str(archive): {"kind": "managed_afe", "refs": ["mixed"]}},
+                        "inventory": retained.name,
                         "inventory_sha256": hashlib.sha256(retained.read_bytes()).hexdigest(),
                         "report": "local-evidence.json",
                         "retiring_keys": ["retained-field"],

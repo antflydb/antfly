@@ -43,6 +43,8 @@ pub const test_receipts = if (@import("builtin").is_test) @import("db/apply_rece
 pub const max_statement_lag = types.max_statement_lag;
 pub const RankedRead = @import("ranked_read.zig").Read;
 
+/// A logical admission fence. Storage retains the physical dependencies of
+/// each issued snapshot or reader, independently of this short capture.
 pub const Fence = struct {
     /// Opt in only when a deferred graph cut's validate operation finalizes
     /// this fence's admission proof. Custom fences retain explicit validation.
@@ -56,7 +58,7 @@ pub const Fence = struct {
         native_sequence: ?*const fn (*anyopaque) anyerror!u64 = null,
         open: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, types.ScanOptions) anyerror!View,
         capture_snapshot: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!Snapshot = null,
-        capture_snapshot_with_graphs: ?*const fn (*anyopaque, std.mem.Allocator, []const []const u8) anyerror!Snapshot = null,
+        capture_snapshot_with_indexes: ?*const fn (*anyopaque, std.mem.Allocator, types.StatementIndexes) anyerror!Snapshot = null,
         capture_graph: ?*const fn (*anyopaque, std.mem.Allocator, @import("cypher_read.zig").Input) anyerror!@import("cypher_read.zig").Read = null,
         release: *const fn (*anyopaque) void,
         capture_ranked: ?*const fn (*anyopaque, std.mem.Allocator, RankedInput) anyerror!RankedRead = null,
@@ -94,10 +96,10 @@ pub const Fence = struct {
         return Abi.call("capture_graph", self.boundary_dispatch, capture, .{ self.ptr, alloc, input });
     }
 
-    pub fn captureSnapshotWithGraphs(self: Fence, alloc: std.mem.Allocator, indexes: []const []const u8) !Snapshot {
-        if (indexes.len == 0) return self.captureSnapshot(alloc);
-        const capture = self.vtable.capture_snapshot_with_graphs orelse return error.SqlStatementSnapshotRequired;
-        return Abi.call("capture_snapshot_with_graphs", self.boundary_dispatch, capture, .{ self.ptr, alloc, indexes });
+    pub fn captureSnapshotWithIndexes(self: Fence, alloc: std.mem.Allocator, indexes: types.StatementIndexes) !Snapshot {
+        if (indexes.empty()) return self.captureSnapshot(alloc);
+        const capture = self.vtable.capture_snapshot_with_indexes orelse return error.SqlStatementSnapshotRequired;
+        return Abi.call("capture_snapshot_with_indexes", self.boundary_dispatch, capture, .{ self.ptr, alloc, indexes });
     }
 
     pub fn deinit(self: Fence) void {

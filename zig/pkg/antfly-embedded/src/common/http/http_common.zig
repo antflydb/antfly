@@ -61,10 +61,15 @@ pub const RequestCancellation = struct {
         self.cancelled.store(true, .release);
     }
 
+    /// The owning caller also checks tokens with only a fallible checkpoint.
     pub fn isCancelled(self: *const RequestCancellation) bool {
+        return self.localCancellationRequested() or self.borrowed_token.isCancelled();
+    }
+
+    fn localCancellationRequested(self: *const RequestCancellation) bool {
         return self.cancelled.load(.acquire) or
             (self.borrowed != null and self.borrowed.?.load(.acquire)) or
-            self.isBorrowedCallbackCancelled() or self.borrowed_token.isCancelled();
+            self.isBorrowedCallbackCancelled();
     }
 
     fn isBorrowedCallbackCancelled(self: *const RequestCancellation) bool {
@@ -85,15 +90,16 @@ pub const RequestCancellation = struct {
             .is_cancelled_fn = struct {
                 fn call(raw: *const anyopaque) bool {
                     const cancellation: *const RequestCancellation = @ptrCast(@alignCast(raw));
-                    return cancellation.isCancelled();
+                    // Network tasks and watchdogs may poll this callback.
+                    // Never fall back to the owning task's checkpoint here.
+                    return cancellation.localCancellationRequested() or
+                        (cancellation.borrowed_token.is_cancelled_fn != null and cancellation.borrowed_token.isCancelled());
                 }
             }.call,
             .check_fn = struct {
                 fn call(raw: *const anyopaque) !void {
                     const cancellation: *const RequestCancellation = @ptrCast(@alignCast(raw));
-                    if (cancellation.cancelled.load(.acquire) or
-                        (cancellation.borrowed != null and cancellation.borrowed.?.load(.acquire)) or
-                        cancellation.isBorrowedCallbackCancelled()) return error.Canceled;
+                    if (cancellation.localCancellationRequested()) return error.Canceled;
                     try cancellation.borrowed_token.check();
                 }
             }.call,

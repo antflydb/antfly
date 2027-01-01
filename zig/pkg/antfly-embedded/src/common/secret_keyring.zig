@@ -122,12 +122,12 @@ pub const Keyring = struct {
             error.WrappingKeyNotFound => return error.InvalidArgument,
             else => return err,
         };
-        loaded.deinit(self.alloc);
+        loaded.deinit();
     }
 
     pub fn activeIdAlloc(self: *Keyring, alloc: std.mem.Allocator) ![]u8 {
         var loaded = try self.load(null);
-        defer loaded.deinit(self.alloc);
+        defer loaded.deinit();
         return alloc.dupe(u8, loaded.entry.id);
     }
 
@@ -140,8 +140,8 @@ pub const Keyring = struct {
 
     pub fn idByFingerprintAlloc(self: *Keyring, alloc: std.mem.Allocator, fingerprint: [32]u8) ![]u8 {
         var loaded = try self.load(null);
-        defer loaded.deinit(self.alloc);
-        for (loaded.parsed.value.keys) |item| {
+        defer loaded.deinit();
+        for (loaded.config.keys) |item| {
             if (std.crypto.timing_safe.eql([32]u8, idFingerprint(item.id), fingerprint))
                 return alloc.dupe(u8, item.id);
         }
@@ -152,33 +152,33 @@ pub const Keyring = struct {
         return .{ .ptr = self, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
     }
     const Loaded = struct {
-        raw: []u8,
-        parsed: std.json.Parsed(Config),
-        entry: Entry = undefined,
+        arena: std.heap.ArenaAllocator,
+        raw: []const u8,
+        config: Config,
+        entry: Entry,
 
-        fn deinit(self: *Loaded, alloc: std.mem.Allocator) void {
-            for (self.parsed.value.keys) |item| if (item.key) |key| std.crypto.secureZero(u8, @constCast(key));
-            self.parsed.deinit();
-            std.crypto.secureZero(u8, self.raw);
-            alloc.free(self.raw);
+        fn deinit(self: *Loaded) void {
+            self.arena.deinit();
+            self.* = undefined;
         }
     };
+
     fn load(self: *Keyring, requested: ?[]const u8) !Loaded {
-        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, self.alloc, .limited(64 * 1024)) catch return error.Unavailable;
-        const parsed = record_reader.parseFromSlice(Config, self.alloc, raw, .{ .allocate = .alloc_if_needed }) catch {
-            std.crypto.secureZero(u8, raw);
-            self.alloc.free(raw);
-            return error.CorruptInput;
-        };
-        var loaded = Loaded{ .parsed = parsed, .raw = raw };
-        errdefer loaded.deinit(self.alloc);
-        const id = requested orelse parsed.value.active;
-        try contract.validateName(parsed.value.active);
-        var found = false;
+        // The scanner can allocate unescaped strings before a later field
+        // fails. Keep file growth, parser scratch and decoded keys in the
+        // same erasing owner, including when no Config is returned.
+        var arena = @import("antfly_platform").scratch.erasingArena(&self.alloc);
+        errdefer arena.deinit();
+        const scratch = arena.allocator();
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, scratch, .limited(64 * 1024)) catch return error.Unavailable;
+        const config = record_reader.parseFromSliceLeaky(Config, scratch, raw, .{ .allocate = .alloc_if_needed }) catch return error.CorruptInput;
+        const id = requested orelse config.active;
+        try contract.validateName(config.active);
+        var selected: ?Entry = null;
         var has_active = false;
-        for (parsed.value.keys, 0..) |item, i| {
+        for (config.keys, 0..) |item, i| {
             try contract.validateName(item.id);
-            for (parsed.value.keys[0..i]) |previous| if (std.mem.eql(u8, previous.id, item.id)) return error.CorruptInput;
+            for (config.keys[0..i]) |previous| if (std.mem.eql(u8, previous.id, item.id)) return error.CorruptInput;
             if (item.key) |hex| {
                 if (item.aws_kms != null or hex.len != 64) return error.CorruptInput;
                 for (hex) |c| if (!std.ascii.isHex(c)) return error.CorruptInput;
@@ -186,15 +186,11 @@ pub const Keyring = struct {
                 if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
                 kms.validate(item.id, options) catch return error.CorruptInput;
             } else return error.CorruptInput;
-            has_active = has_active or std.mem.eql(u8, item.id, parsed.value.active);
-            if (std.mem.eql(u8, id, item.id)) {
-                loaded.entry = item;
-                found = true;
-            }
+            has_active = has_active or std.mem.eql(u8, item.id, config.active);
+            if (std.mem.eql(u8, id, item.id)) selected = item;
         }
         if (!has_active) return error.CorruptInput;
-        if (!found) return error.WrappingKeyNotFound;
-        return loaded;
+        return .{ .arena = arena, .raw = raw, .config = config, .entry = selected orelse return error.WrappingKeyNotFound };
     }
 
     fn loadForEnvelope(self: *Keyring, requested: ?[]const u8) !Loaded {
@@ -210,7 +206,7 @@ pub const Keyring = struct {
     fn wrap(ptr: *anyopaque, alloc: std.mem.Allocator, identity: record.Identity, key: *const record.DataKey) !record.WrappedKey {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
         var loaded = try self.loadForEnvelope(self.wrapping_key_id);
-        defer loaded.deinit(self.alloc);
+        defer loaded.deinit();
         const associated = try aad(alloc, identity, loaded.entry.id);
         defer alloc.free(associated);
         const owned_id = try alloc.dupe(u8, loaded.entry.id);
@@ -249,7 +245,7 @@ pub const Keyring = struct {
     fn unwrap(ptr: *anyopaque, identity: record.Identity, id: []const u8, bytes: []const u8, key: *record.DataKey) !void {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
         var loaded = try self.loadForEnvelope(id);
-        defer loaded.deinit(self.alloc);
+        defer loaded.deinit();
         const associated = try aad(self.alloc, identity, id);
         defer self.alloc.free(associated);
         if (loaded.entry.aws_kms) |options| {
@@ -360,4 +356,51 @@ test "secret record local keyring defaults to AES wrappers and opens released cr
     ring.wrapping_key_id = "missing";
     try std.testing.expectError(error.InvalidArgument, ring.validate());
     try std.testing.expectError(error.Unavailable, record.seal(a, io, ring.provider(), identity, &key));
+}
+
+test "secret record keyring erases parsed chunks after successful and interrupted decoding" {
+    const A = std.mem.Allocator;
+    const Probe = struct {
+        releases: usize = 0,
+        clean: bool = true,
+
+        fn alloc(_: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            return std.testing.allocator.rawAlloc(n, alignment, ra);
+        }
+        fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.clean = self.clean and std.mem.allEqual(u8, bytes, 0);
+            self.releases += 1;
+            std.testing.allocator.rawFree(bytes, alignment, ra);
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const file_name = try std.fs.path.join(std.testing.allocator, &.{ path, "ring" });
+    defer std.testing.allocator.free(file_name);
+    var probe: Probe = .{};
+    var ring = Keyring{
+        .alloc = .{ .ptr = &probe, .vtable = &.{ .alloc = Probe.alloc, .resize = A.noResize, .remap = A.noRemap, .free = Probe.free } },
+        .io = io,
+        .path = file_name,
+    };
+    // The escape forces a separate decoded key even with alloc_if_needed.
+    const entry =
+        \\{"id":"old","key":"\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    ;
+    const prefix = "{\"active\":\"old\",\"keys\":[" ++ entry;
+    for ([_][]const u8{ prefix ++ "]}", prefix ++ ",", prefix ++ "," ++ entry ++ "]}" }, 0..) |bytes, i| {
+        const before = probe.releases;
+        try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data = bytes });
+        if (i == 0) {
+            try ring.validate();
+        } else {
+            try std.testing.expectError(error.CorruptInput, ring.validate());
+        }
+        try std.testing.expect(probe.releases > before);
+        try std.testing.expect(probe.clean);
+    }
 }

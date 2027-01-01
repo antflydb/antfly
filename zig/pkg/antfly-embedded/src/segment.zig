@@ -39,6 +39,7 @@
 //! The section-based layout was originally inspired by Bleve's zapx.
 
 const std = @import("std");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const stable_sort = @import("common/stable_sort.zig");
 const Crc32 = @import("antfly_hash").Crc32;
 const Allocator = std.mem.Allocator;
@@ -581,7 +582,7 @@ pub const SegmentWriter = struct {
         const pairs = try self.alloc.alloc(u64, ordinals.len);
         defer self.alloc.free(pairs);
         for (ordinals, 0..) |ordinal, doc| pairs[doc] = (@as(u64, ordinal) << 32) | doc;
-        stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+        stable_sort.ids(u64, pairs);
         const bytes = try self.alloc.alloc(u8, inverse_header_size + pairs.len * inverse_pair_size);
         errdefer self.alloc.free(bytes);
         encodeInverseHeader(bytes[0..inverse_header_size], @intCast(pairs.len));
@@ -1778,6 +1779,18 @@ pub const SegmentReader = struct {
     }
 
     pub fn layoutStatsWithInvertedDetails(self: *const SegmentReader, detailed_inverted: bool) SegmentLayoutStats {
+        return self.collectLayout(if (detailed_inverted) .postings else .terms);
+    }
+
+    /// Section byte totals for admission and merge budgeting. Never walk
+    /// dictionary blocks or postings to estimate a byte reservation.
+    pub fn layoutBytes(self: *const SegmentReader) SegmentLayoutStats {
+        return self.collectLayout(.bytes);
+    }
+
+    const LayoutDetail = enum { bytes, terms, postings };
+
+    fn collectLayout(self: *const SegmentReader, detail: LayoutDetail) SegmentLayoutStats {
         var stats = SegmentLayoutStats{};
         var stored_end: usize = @intCast(self.index_offset);
         for (self.fields) |*field| {
@@ -1788,7 +1801,7 @@ pub const SegmentReader = struct {
                 switch (section.section_type) {
                     .inverted_text => {
                         stats.inverted_text_bytes +|= length;
-                        if (self.invertedLayoutStats(field.name, section, detailed_inverted)) |inverted_layout| {
+                        if (self.invertedLayoutStats(field.name, section, detail)) |inverted_layout| {
                             {
                                 stats.inverted_header_bytes +|= inverted_layout.header_bytes;
                                 stats.inverted_norm_bytes +|= inverted_layout.norm_bytes;
@@ -1830,20 +1843,24 @@ pub const SegmentReader = struct {
         return stats;
     }
 
-    fn invertedLayoutStats(self: *const SegmentReader, field: []const u8, section: *const SectionInfo, detailed: bool) !inverted.InvertedIndexReader.LayoutStats {
+    fn invertedLayoutStats(self: *const SegmentReader, field: []const u8, section: *const SectionInfo, detail: LayoutDetail) !inverted.InvertedIndexReader.LayoutStats {
         if (self.native != null) {
-            if (detailed) {
+            if (detail == .postings) {
                 var scoped = (try self.invertedIndexScoped(self.alloc, field)) orelse return .{};
                 defer scoped.deinit();
                 return scoped.detailedLayoutStats();
             }
             const view = try @import("segment_source.zig").View.init(self.source(), section.offset, section.length);
             const reader = try inverted.RangeInvertedIndexReader.init(self.alloc, view, 1024 * 1024);
-            return reader.layoutStats();
+            return if (detail == .bytes) reader.layoutBytes() else reader.layoutStats();
         }
         if (section.offset > self.data.len or section.length > self.data.len - section.offset) return .{};
         const reader = try inverted.InvertedIndexReader.init(self.alloc, self.data[@intCast(section.offset)..][0..@intCast(section.length)]);
-        return if (detailed) reader.detailedLayoutStats() catch reader.layoutStats() else reader.layoutStats();
+        return switch (detail) {
+            .bytes => reader.layoutBytes(),
+            .terms => reader.layoutStats(),
+            .postings => reader.detailedLayoutStats() catch reader.layoutStats(),
+        };
     }
 
     /// Get an inverted index reader for a field.
@@ -2668,6 +2685,8 @@ pub const SegmentReader = struct {
 /// and bounded range checksums for immutable payloads. A file-backed sink can
 /// implement the same contract without materializing the final segment.
 pub const SegmentSink = struct {
+    /// Borrowed only while writing an unpublished merge.
+    merge_cancellation: CancellationToken = .none,
     /// Optional synchronous side channel; views expire before the writer
     /// advances. Wrapping sinks forward it and identify the current field.
     term_observer: ?inverted.TermObserver = null,
@@ -2738,6 +2757,7 @@ pub const SegmentSink = struct {
 /// CRCs follow append traffic. Randomly patched pages alone are reread at
 /// finalization; immutable payload pages never need a second checksum scan.
 const PageChecksumSink = struct {
+    merge_cancellation: CancellationToken = .none,
     alloc: Allocator,
     inner: *SegmentSink,
     checksums: std.ArrayListUnmanaged(u32) = .empty,
@@ -2764,7 +2784,7 @@ const PageChecksumSink = struct {
         self.section_dirty.deinit(self.alloc);
     }
     fn sink(self: *PageChecksumSink) SegmentSink {
-        return .{ .ptr = self, .vtable = &vtable, .term_observer = self.inner.term_observer, .term_field = self.inner.term_field };
+        return .{ .ptr = self, .vtable = &vtable, .term_observer = self.inner.term_observer, .term_field = self.inner.term_field, .merge_cancellation = self.merge_cancellation };
     }
     fn owner(ptr: *anyopaque) *PageChecksumSink {
         return @ptrCast(@alignCast(ptr));
@@ -2797,6 +2817,7 @@ const PageChecksumSink = struct {
             self.partial_len += take;
             position += take;
             if (self.partial_len == integrity.page_size) {
+                try self.merge_cancellation.check();
                 try self.checksums.append(self.alloc, self.partial.final());
                 try self.dirty.append(self.alloc, self.partial_dirty);
                 self.partial = Crc32.init();
@@ -3321,6 +3342,7 @@ pub const MergeProvenance = struct {
 };
 
 pub const MergeOptions = struct {
+    cancellation: CancellationToken = .none,
     /// Explicitly sort physical inputs that do not advertise the requested
     /// index order. Value domains and source payloads are still validated.
     input_order: enum { index_sorted, arbitrary } = .index_sorted,
@@ -4008,6 +4030,7 @@ pub fn writeMergedSegmentToSink(alloc: Allocator, sink: *SegmentSink, inputs: []
 
 pub fn writeMergedSegmentToSinkWithOptions(alloc: Allocator, output: *SegmentSink, inputs_arg: []const MergeInput, options: MergeOptions) !void {
     if (inputs_arg.len == 0) return error.NoSegments;
+    try options.cancellation.check();
     // Freeze and validate deletion navigation before any output pass.
     const doc_counts = try alloc.alloc(u32, inputs_arg.len);
     defer alloc.free(doc_counts);
@@ -4025,6 +4048,7 @@ pub fn writeMergedSegmentToSinkWithOptions(alloc: Allocator, output: *SegmentSin
 
     var tracked = PageChecksumSink.init(alloc, output);
     defer tracked.deinit();
+    tracked.merge_cancellation = options.cancellation;
     var tracked_sink = tracked.sink();
     const sink = &tracked_sink;
     if (options.index_sort.len > 0) {
@@ -4039,6 +4063,7 @@ pub fn writeMergedSegmentToSinkWithOptions(alloc: Allocator, output: *SegmentSin
             plan.spans = prepared.spans;
         }
         try writeSortedMergedSegmentToSink(alloc, sink, inputs, options.index_sort, &plan);
+        try options.cancellation.check();
         // Typed merges already emitted coalesced provenance during preparation.
         // Source-only merges retain their allocation-free traversal.
         if (plan.statistics == null) if (options.provenance) |observer| {
@@ -4065,6 +4090,7 @@ pub fn writeMergedSegmentToSinkWithOptions(alloc: Allocator, output: *SegmentSin
         return;
     }
     try writeAppendMergedSegmentToSink(alloc, sink, inputs, doc_counts, rank_maps);
+    try options.cancellation.check();
     if (options.source_map != null or options.provenance != null) {
         var output_doc: u32 = 0;
         for (inputs, 0..) |input, input_idx| {
@@ -6936,7 +6962,7 @@ fn appendMergedDocVersions(alloc: Allocator, sink: *SegmentSink, built_fields: *
 
 fn appendMergedInverseOrdinals(alloc: Allocator, sink: *SegmentSink, field: *BuiltField, pairs: []u64) !void {
     for (pairs) |pair| if (pair >> 32 == 0) return;
-    stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+    stable_sort.ids(u64, pairs);
     const start = sink.len();
     sink.beginSection();
     var header: [inverse_header_size]u8 = undefined;

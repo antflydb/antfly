@@ -15,6 +15,12 @@
 
 pub const antfly_sources = @import("source_owner_physical.zig");
 
+comptime {
+    // Explicit roots also work with a narrow compiler test filter.
+    _ = @import("sql/plan_cache.zig");
+    _ = @import("antfly_local_sources").storage_lite_protected_documents;
+}
+
 test {
     _ = @import("antfly_local_sources").system_catalog_privileges;
     _ = @import("api/sql/execution/statistics_cache.zig");

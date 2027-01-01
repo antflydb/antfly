@@ -28,6 +28,7 @@ type searchScopeKey struct{}
 type searchScope struct {
 	source, subject, access, publication string
 	hosted                               bool
+	published                            bool
 }
 
 func (s *searchScope) headers(header http.Header) {
@@ -66,6 +67,6 @@ func (s *searchScope) observe(header http.Header) error {
 	s.subject, s.access, s.publication = subject, access, publication
 	return nil
 }
-func scopedSearchContext(ctx context.Context, binding Binding) context.Context {
-	return context.WithValue(ctx, searchScopeKey{}, &searchScope{source: binding.ID, access: binding.AccessID, hosted: binding.AccessID != ""})
+func scopedSearchContext(ctx context.Context, binding Binding, published bool) context.Context {
+	return context.WithValue(ctx, searchScopeKey{}, &searchScope{published: published, source: binding.ID, access: binding.AccessID, hosted: binding.AccessID != ""})
 }

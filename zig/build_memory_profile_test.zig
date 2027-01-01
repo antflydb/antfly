@@ -118,15 +118,19 @@ fn expectReservation(profile: Remote, name: []const u8, mode: std.lang.Optimize,
 test "stripped server compilers reserve twenty percent rounded to scheduler units" {
     try expectReservation(.darwin_debug, "antfly-runtime-api_kernel", .debug, 11_895_603_200);
     try expectReservation(.darwin_debug, "antfly-storage-engine", .debug, 11_000_000_000);
+    try expectReservation(.darwin_debug, "antfly-unicode-slug-tables", .debug, 117_000_000);
+    try expectReservation(.darwin_fast, "antfly-unicode-slug-tables", .fast, 115_000_000);
+    try expectReservation(.darwin_debug, "antfly-runtime-tables", .debug, 231_000_000);
+    try expectReservation(.darwin_fast, "antfly-runtime-tables", .fast, 242_000_000);
     try expectReservation(.darwin_debug, "antfly-debug-entry", .debug, 442_000_000);
-    try expectReservation(.darwin_debug, "antfly-native-executable-runtime", .fast, 169_000_000);
+    try expectReservation(.darwin_debug, "antfly-native-executable-runtime", .fast, 228_212_736);
     try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 25_020_006_400);
     try expectReservation(.darwin_fast, "antfly-storage-engine", .fast, 22_377_906_176);
     try expectReservation(.darwin_fast, "antfly-runtime-distributed", .fast, 16_098_738_176);
     try expectReservation(.darwin_fast, "antfly-runtime-serverless", .fast, 7_719_124_992);
     try expectReservation(.darwin_fast, "antfly-storage-kernel", .fast, 23_827_415_040);
     try expectReservation(.darwin_fast, "antfly-server-entry", .fast, 471_000_000);
-    try expectReservation(.darwin_fast, "antfly-native-executable-runtime", .fast, 168_000_000);
+    try expectReservation(.darwin_fast, "antfly-native-executable-runtime", .fast, 228_212_736);
     try expectReservation(.darwin_fast, "antfly-runtime-local_query", .fast, 145_000_000);
     try expectReservation(.darwin_fast, "antfly", .fast, 1_871_790_080);
     try expectReservation(.linux_debug, "antfly-runtime-local_query", .debug, 187_000_000);

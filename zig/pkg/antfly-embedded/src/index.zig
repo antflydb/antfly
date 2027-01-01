@@ -274,6 +274,8 @@ pub const SegmentShared = struct {
 
     /// Immutable streaming-column admission estimate; zero means uncomputed.
     typed_merge_estimate: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    // Includes deleted terms. All visibility masks share the same dictionary.
+    inverted_term_count: @import("antfly_platform").atomic.Value(u64) = .init(std.math.maxInt(u64)),
     /// Conservative per-mapping residency state. The virtual mapping remains
     /// intact when this transitions to cold; only clean file-backed pages are
     /// advised away. A subsequent query marks the segment resident again.
@@ -770,10 +772,9 @@ pub const SegmentEntry = struct {
     doc_end: u64 = 0,
     data: SegmentData,
     reader: SegmentView,
-    // Range-backed readers compute diagnostics only when requested. Counting
-    // dictionary terms at admission would turn a sparse cold query into a
-    // scan of every term block in every segment.
-    layout_stats: ?segment_mod.SegmentLayoutStats = null,
+    // Local readers cache only section sizes at admission. A range reader
+    // stays cold until a request explicitly needs its metadata.
+    layout_bytes: ?segment_mod.SegmentLayoutStats = null,
     shared: *SegmentShared,
     // Query-bound native readers borrow the same physical segment pin but own
     // their decoder/navigation state and capability-bound source separately.
@@ -1120,14 +1121,31 @@ pub const SegmentEntry = struct {
         };
     }
 
-    pub fn layoutStats(self: *const SegmentEntry, detailed_inverted: bool) segment_mod.SegmentLayoutStats {
-        if (!detailed_inverted) return self.layout_stats orelse self.reader.encoded().layoutStats();
-        return self.reader.encoded().layoutStatsWithInvertedDetails(true);
+    pub fn layoutBytes(self: *const SegmentEntry) segment_mod.SegmentLayoutStats {
+        return self.layout_bytes orelse self.reader.encoded().layoutBytes();
     }
 
-    fn admissionLayoutStats(data: SegmentData, reader: *const SegmentReader) ?segment_mod.SegmentLayoutStats {
+    pub fn layoutStats(self: *const SegmentEntry, detailed_inverted: bool) segment_mod.SegmentLayoutStats {
+        const reader = self.reader.encoded();
+        if (detailed_inverted) return reader.layoutStatsWithInvertedDetails(true);
+        // Range reads may fail transiently. Do not cache a partial result
+        // from a request-bound source on the shared physical reader.
+        var layout = self.layout_bytes orelse return reader.layoutStats();
+        if (layout.inverted_text_bytes == 0) return layout;
+        const count = &self.physicalShared().inverted_term_count;
+        const cached = count.load(.acquire);
+        if (cached == std.math.maxInt(u64)) {
+            const measured = reader.layoutStats();
+            count.store(measured.inverted_term_count, .release);
+            return measured;
+        }
+        layout.inverted_term_count = cached;
+        return layout;
+    }
+
+    fn admissionLayoutBytes(data: SegmentData, reader: *const SegmentReader) ?segment_mod.SegmentLayoutStats {
         if (data == .native and data.native == .ranges) return null;
-        return reader.layoutStats();
+        return reader.layoutBytes();
     }
 };
 
@@ -3456,7 +3474,7 @@ pub const IndexSnapshot = struct {
             try self.ensureSegments(alloc, snapshot.segments.len);
             const sorted = try alloc.dupe(u32, ordinals);
             defer alloc.free(sorted);
-            stable_sort.sort(u32, sorted, {}, std.sort.asc(u32));
+            stable_sort.ids(u32, sorted);
             var wanted: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer wanted.deinit(alloc);
             var newest_scanned: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -3554,7 +3572,7 @@ pub const IndexSnapshot = struct {
                 }
                 if (cache) |run| {
                     const pairs = run.pairs[0..run.used];
-                    stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+                    stable_sort.ids(u64, pairs);
                     try readCachedOrdinals(pairs, sorted, .{
                         .target = &out,
                         .shared = segment.shared,
@@ -5096,7 +5114,7 @@ pub const IndexWriter = struct {
             .id = seg_id,
             .data = data,
             .reader = .fromEncoded(reader),
-            .layout_stats = SegmentEntry.admissionLayoutStats(data, &reader),
+            .layout_bytes = SegmentEntry.admissionLayoutBytes(data, &reader),
             .shared = shared,
         };
 
@@ -5252,7 +5270,7 @@ pub const IndexWriter = struct {
             .id = seg_id,
             .data = owned.?,
             .reader = .fromEncoded(reader),
-            .layout_stats = SegmentEntry.admissionLayoutStats(owned.?, &reader),
+            .layout_bytes = SegmentEntry.admissionLayoutBytes(owned.?, &reader),
             .shared = shared,
         };
 
@@ -5498,7 +5516,7 @@ pub const IndexWriter = struct {
                 .id = replacement.id,
                 .data = replacement.data,
                 .reader = .fromEncoded(replacement_readers[i]),
-                .layout_stats = SegmentEntry.admissionLayoutStats(replacement.data, &replacement_readers[i]),
+                .layout_bytes = SegmentEntry.admissionLayoutBytes(replacement.data, &replacement_readers[i]),
                 .shared = shared,
             };
             cells_created += 1;
@@ -7835,6 +7853,21 @@ test "external lake range segment admission defers dictionary diagnostics across
     var contiguous = try SegmentReader.init(a, bytes);
     defer contiguous.deinit();
     const expected = contiguous.layoutStats();
+    var byte_totals = expected;
+    byte_totals.inverted_term_count = 0;
+    {
+        var local = try IndexWriter.init(a);
+        defer local.deinit();
+        try local.addSegment(bytes);
+        const segment = &local.snapshot().segments[0];
+        const count = &segment.physicalShared().inverted_term_count;
+        try std.testing.expectEqualDeep(byte_totals, segment.layoutBytes());
+        try std.testing.expectEqual(std.math.maxInt(u64), count.load(.acquire));
+        try std.testing.expectEqualDeep(expected, segment.layoutStats(false));
+        try std.testing.expectEqual(@as(u64, 16384), count.load(.acquire));
+        try std.testing.expectEqualDeep(expected, segment.layoutStats(false));
+        try std.testing.expectEqualDeep(byte_totals, segment.layoutBytes());
+    }
     const State = struct {
         bytes: []const u8,
         reads: usize = 0,
@@ -7855,6 +7888,9 @@ test "external lake range segment admission defers dictionary diagnostics across
     var entry = &writer.snapshot().segments[0];
     // Opening must stay bounded independently of dictionary term/block count.
     try std.testing.expect(state.reads < 32);
+    const opened_reads = state.reads;
+    try std.testing.expectEqualDeep(byte_totals, entry.layoutBytes());
+    try std.testing.expect(state.reads - opened_reads < 32);
     const admitted_reads = state.reads;
     try std.testing.expectEqualDeep(expected, entry.layoutStats(false));
     try std.testing.expect(state.reads > admitted_reads);

@@ -928,7 +928,26 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
             defer state.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), state.entries.items.len);
         }
+        // The first durable insertion preceded observer attachment. Both
+        // intents are at revision one, but only the second is a new wake.
+        const Observer = struct {
+            created: usize = 0,
+            replayed: usize = 0,
+
+            fn changed(ptr: *anyopaque, event: engine.QueryVisibilityEvent) void {
+                if (event.change != .index_repair_pending) return;
+                const repair = event.repair orelse return;
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (repair.created) self.created += 1 else self.replayed += 1;
+            }
+        };
+        var observer: Observer = .{};
+        db.setQueryVisibilityHook(.{ .ptr = &observer, .on_change = Observer.changed });
+        defer db.setQueryVisibilityHook(null);
+        try std.testing.expectEqual(@as(usize, 1), observer.replayed);
+        try std.testing.expectEqual(@as(usize, 0), observer.created);
         try engine.test_support.refreshArtifactProjections(engine.test_support.dbPointer(&db), alloc, "historic", plan.plan(), .{ .time_budget_ns = null });
+        try std.testing.expectEqual(@as(usize, 1), observer.created);
         var before = try db.loadIndexRepairState(alloc);
         defer before.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 2), before.entries.items.len);
@@ -941,6 +960,7 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
         var after = try db.loadIndexRepairState(alloc);
         defer after.deinit(alloc);
         try std.testing.expectEqual(before.control_revision, after.control_revision);
+        try std.testing.expectEqual(@as(usize, 1), observer.created);
     }
     const first = (try engine.test_support.indexRepairIdForIndex(engine.test_support.dbPointer(&db), alloc, "first")).?;
     const second = (try engine.test_support.indexRepairIdForIndex(engine.test_support.dbPointer(&db), alloc, "second")).?;
@@ -5188,6 +5208,8 @@ test "local transaction recovery outbox retirement preserves partial acknowledge
     const contract = @import("antfly_local_sources").storage_db_replication_contract;
     const Outbox = @import("antfly_local_sources").storage_db_durable_outbox;
     const Failure = enum { replay_reply_loss, fence_after_reply, fence_at_cleanup_apply };
+    const legacy_batch = "{\"schema_version\":1,\"request\":{}}";
+    const legacy_replay = "{\"sequence\":7}";
     const Fixture = struct {
         db: *DB,
         transition: *std.atomic.Mutex,
@@ -5200,11 +5222,11 @@ test "local transaction recovery outbox retirement preserves partial acknowledge
             return 1;
         }
         fn identity(_: *anyopaque) contract.Publisher.Identity {
-            return .{ .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+            return .{ .cluster_id = 1, .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
         }
         fn publish(mirror: contract.AsyncEffectMirror, kind: Outbox.Kind, payload: []const u8, _: doc_identity.Namespace) !u64 {
             const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
-            try std.testing.expectEqualStrings(if (kind == .batch) "batch-debt" else "replay-debt", payload);
+            try std.testing.expectEqualStrings(if (kind == .batch) legacy_batch else legacy_replay, payload);
             self.appended += 1;
             return if (kind == .batch) 1 else 2;
         }
@@ -5247,7 +5269,7 @@ test "local transaction recovery outbox retirement preserves partial acknowledge
         const batch_key = transactions_mod.makeTransactionReplicationBatchOutboxKey(txn);
         const replay_key = transactions_mod.makeTransactionReplicationReplayOutboxKey(txn);
         // Model durable obligations surviving a restart before notification.
-        try db.core.store.putBatch(&.{ .{ .key = &batch_key, .value = "batch-debt" }, .{ .key = &replay_key, .value = "replay-debt" } }, &.{});
+        try db.core.store.putBatch(&.{ .{ .key = &batch_key, .value = legacy_batch }, .{ .key = &replay_key, .value = legacy_replay } }, &.{});
         var transition: std.atomic.Mutex = .unlocked;
         var fixture: Fixture = .{ .db = &db, .transition = &transition, .failure = failure };
         const mirror: contract.AsyncEffectMirror = .{ .publisher = fixture.publisher(), .transition_mutex = &transition, .requirements = .{ .synchronous = true, .durable_outbox = true } };

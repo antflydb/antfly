@@ -251,6 +251,16 @@ pub const testing = if (builtin.is_test) struct {
         try std.testing.expectError(error.DuplicateField, encodeQueryResponses(a, "docs", request.req, .{}, .{ .alloc = a, .hits = &hits, .total_hits = 1 }));
     }
 
+    pub fn expectFieldCoverage() !void {
+        for (internal_shard_field_names) |name| {
+            const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"{s}\":null}}", .{name});
+            defer std.testing.allocator.free(body);
+            try std.testing.expect(isInternalShardFieldName(name));
+            try std.testing.expect(mentionsQueryField(body, .contract));
+            try std.testing.expect(mentionsQueryField(body, .forbidden));
+        }
+    }
+
     pub fn bodyHasInternalShardFields(alloc: std.mem.Allocator, body: []const u8) !bool {
         return queryBodyHasInternalShardFields(alloc, body);
     }
@@ -2374,7 +2384,7 @@ pub fn encodeNativeDocIdConstraintEnvelopeAlloc(
 /// Compact borrowed strings in place, subtracting a sorted exclusion
 /// set. Compare with the last retained ID even across long duplicate runs.
 fn normalizeDocIds(values: [][]const u8, excluded: []const []const u8) [][]const u8 {
-    stable_sort.sort([]const u8, values, {}, stringLessThan);
+    stable_sort.strings(values);
     var write: usize = 0;
     var skip: usize = 0;
     for (values) |value| {
@@ -2385,10 +2395,6 @@ fn normalizeDocIds(values: [][]const u8, excluded: []const []const u8) [][]const
         write += 1;
     }
     return values[0..write];
-}
-
-fn stringLessThan(_: void, left: []const u8, right: []const u8) bool {
-    return std.mem.lessThan(u8, left, right);
 }
 
 fn appendJsonFieldStringArray(
@@ -2471,7 +2477,7 @@ fn parseNativeDocIdConstraintEnvelopeValueAlloc(
             if (!@import("../storage/internal_keys.zig").isDocumentUnitArtifactRecordKey(key)) return error.InvalidQueryRequest;
         }
         // The member lookup binary-searches storage keys, not their wire encoding.
-        stable_sort.sort([]const u8, units, {}, stringLessThan);
+        stable_sort.strings(units);
         out.constraints.unit_keys = units;
     }
     return out;
@@ -3115,33 +3121,7 @@ const query_body_contract_fields_empty: QueryBodyContractFields = .{
 };
 
 fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBodyContractFields {
-    // perf/lwa-search-overhead: this runs on every query admission (see
-    // `parseQueryRequestWithDeadlineCore`) and today always pays for a
-    // full `std.json.Value` parse plus a graph-query validation pass,
-    // even for the overwhelmingly common plain query that uses none of
-    // these extensions. If the body contains none of the literal key
-    // texts this function ever looks at or rejects on ("lake_read",
-    // "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries",
-    // "with", "hierarchy", "timeout_ms", "graph_metric", and everything
-    // `isInternalShardFieldName` matches, which already covers
-    // "_embedding_limits"), none of them can be present as an object
-    // member, so every flag is exactly `false` and there is nothing for
-    // `validateRawGraphQueriesValueAlloc` to validate. Same "substring
-    // absent => skip the parse" idiom as `parseQueryTimeoutMs` and
-    // `queryBodyHasForbiddenPublicDocIdentityControlFields` above; a
-    // false positive on the check just falls through to the real parse.
-    // A `\uXXXX`-escaped member name (any backslash at all) also always
-    // falls through, never concluding "absent" from a substring miss.
-    only_fast_path: {
-        if (std.mem.indexOfScalar(u8, body, '\\') != null) break :only_fast_path;
-        inline for (.{ "lake_read", "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries", "\"with\"", "\"hierarchy\"", "\"timeout_ms\"", "\"graph_metric\"" }) |needle| {
-            if (std.mem.indexOf(u8, body, needle) != null) break :only_fast_path;
-        }
-        inline for (internal_shard_field_names) |field| {
-            if (std.mem.indexOf(u8, body, field) != null) break :only_fast_path;
-        }
-        return query_body_contract_fields_empty;
-    }
+    if (!mentionsQueryField(body, .contract)) return query_body_contract_fields_empty;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
@@ -5241,9 +5221,12 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         const empty = try alloc.alloc(u8, 0);
         errdefer alloc.free(empty);
         try checkResponseActivity(req);
-        try validateHandoff(validation, delivery);
+        try validateHandoff(&req, validation, delivery);
         try sink.start(plan.length);
-        var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
+        var output: @import("query_response.zig").Delivery.Writer = .{
+            .sink = sink,
+            .progress = .{ .ptr = &plan, .check = ColumnWirePlan.checkpoint },
+        };
         output.init(sink);
         plan.emit(&output.writer, req) catch |err| return deliveryFailure(output.failure orelse err);
         output.writer.flush() catch |err| return deliveryFailure(output.failure orelse err);
@@ -5514,15 +5497,23 @@ pub const DeliveryValidation = @import("query_response.zig").DeliveryValidation;
 // std.Io.Writer has collapsed the sink failure to WriteFailed.
 fn deliveryFailure(err: anyerror) anyerror {
     return switch (err) {
-        error.Forbidden, error.Unauthorized, error.Canceled, error.Cancelled, error.QueryCanceled, error.Timeout, error.DeadlineExceeded => err,
+        error.Forbidden, error.Unauthorized, error.Canceled, error.Cancelled, error.QueryCanceled, error.Timeout, error.DeadlineExceeded, error.HAReadRequiresPrimary => err,
         else => error.QueryDeliveryFailed,
     };
 }
 
-fn validateHandoff(validation: ?DeliveryValidation, delivery: ?@import("query_response.zig").Delivery) !void {
+fn validateHandoff(req: *const db_mod.types.SearchRequest, validation: ?DeliveryValidation, delivery: ?@import("query_response.zig").Delivery) !void {
     // Remote owner validation may block. Recheck the local principal last.
     if (validation) |owner| try owner.validate();
-    if (delivery) |sink| if (sink.authorization) |auth| try auth.revalidate();
+    if (delivery) |sink| {
+        if (sink.authorization) |auth| try auth.revalidate();
+        // A typed consumer may install its own validation. It cannot
+        // replace the source grant inherited by the query operator.
+        if (req.derived_release != null) try @import("query_response.zig").checkCoordinator(req);
+    }
+    // A successful owner or sink check may have spent the remaining
+    // request budget. Even an unfiltered typed or graph reply must stop.
+    if (validation != null or delivery != null) try checkResponseActivity(req.*);
 }
 
 pub fn encodeValidatedQueryResponses(
@@ -5536,7 +5527,7 @@ pub fn encodeValidatedQueryResponses(
 ) !QueryResponse {
     try checkResponseActivity(req);
     if (delivery) |sink| if (sink.native_graph_result) |target| {
-        try validateHandoff(validation, delivery);
+        try validateHandoff(&req, validation, delivery);
         try target.deliver(result.graph_results);
         // Native relations consume the authorized engine result directly.
         // Do not encode and parse a second public graph representation.
@@ -5629,7 +5620,7 @@ pub fn encodeValidatedQueryResponses(
         if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
             if (sink.hydrator != null) return error.InvalidArgument;
             try checkResponseActivity(req);
-            try validateHandoff(validation, delivery);
+            try validateHandoff(&req, validation, delivery);
             target.deliver(.{ .result = query_results[0], .encoded_sources = encoded_sources }) catch |err| return deliveryFailure(err);
             delivered = 0;
             break :blk try alloc.alloc(u8, 0);
@@ -5646,7 +5637,7 @@ pub fn encodeValidatedQueryResponses(
     // checks the principal after this function and the read source return.
     if (delivered == null) {
         try checkResponseActivity(req);
-        try validateHandoff(validation, null);
+        try validateHandoff(&req, validation, null);
     }
     return .{
         .delivered_bytes = delivered,
@@ -6233,8 +6224,8 @@ const HierarchyPayload = struct {
         "source_artifact_key", "resolution_artifact", "resolution_artifact_key", "resolver",
         "resolver_table",      "mention",             "canonical",
     };
-    const unit_names = [_][]const u8{ "unit_id", "_parent_unit_key", "_source_artifact_name", "_source_field", "provenance" };
-    const unit_keys = [_][]const u8{ "id", "key", "artifact_name", "source_field", "provenance" };
+    const unit_names = hierarchy_navigation.unit_names;
+    const unit_keys = hierarchy_navigation.unit_keys;
     const names = unit_names ++ [_][]const u8{ "_schema", "_parent_doc_key" } ++ evidence_names;
     const Fields = [names.len]?[]const u8;
 
@@ -8751,7 +8742,9 @@ fn buildProfileValue(
         // "Shared IR"); JSON, SQL and Cypher requests that agree share it.
         var plan_arena = std.heap.ArenaAllocator.init(alloc);
         defer plan_arena.deinit();
-        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), table_name, req);
+        // Expose the same catalog label as the response. Revision tokens and
+        // storage routing still bind the physical identity.
+        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), req.response_table_name orelse table_name, req);
         const plan_json = try @import("query_plan.zig").encodeAlloc(plan_arena.allocator(), plan);
         const plan_value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, plan_json, .{ .allocate = .alloc_always });
         try parsed.value.object.put(alloc, "plan", plan_value);
@@ -9030,12 +9023,10 @@ fn cloneTextMatrixAlloc(
 }
 
 fn canDeferStoredProjection(fields: []const []const u8) bool {
-    if (fields.len == 0) return false;
-    for (fields) |field| {
-        if (std.mem.eql(u8, field, "_chunks") or std.mem.eql(u8, field, "_chunks.*")) return false;
-        if (std.mem.eql(u8, field, "_embeddings") or std.mem.eql(u8, field, "_embeddings.*")) return false;
-    }
-    return true;
+    // The coordinator can project stored JSON, but only the owner can
+    // materialize derived fields. Match the loader for named subpaths too.
+    const projection = @import("../storage/db/query/projection.zig");
+    return fields.len != 0 and !projection.buildFieldSelectionPlan(fields, false).special.any();
 }
 
 /// Classify canonical query capabilities using the same normalization as execution.
@@ -13222,6 +13213,22 @@ fn captureGraphQueryTransportAlloc(
     };
 }
 
+// A single retriever takes the public filter path. With several lists,
+// accept the same row predicates (including public "ids") before binding
+// each filter to its scorer. Keep canonical worker predicates intact.
+fn listFilterJsonAlloc(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
+    if (db_mod.validateStructuredFilterValueAlloc(alloc, value)) |_| {
+        return std.json.Stringify.valueAlloc(alloc, value, .{});
+    } else |err| if (err == error.OutOfMemory) return err;
+
+    const json = try normalizePublicStoredFilterQueryAlloc(alloc, value);
+    errdefer alloc.free(json);
+    const canonical = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer canonical.deinit();
+    try db_mod.validateStructuredFilterValueAlloc(alloc, canonical.value);
+    return json;
+}
+
 /// Parses `_list_filters`: `{list: structured filter}`. Each filter must be a
 /// row-decidable structured filter; text-index clauses cannot narrow one list.
 fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]db_mod.types.ListFilter {
@@ -13240,13 +13247,12 @@ fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]db_mod.t
     var it = filters.object.iterator();
     while (it.next()) |entry| {
         if (entry.key_ptr.len == 0) return error.InvalidQueryRequest;
-        db_mod.validateStructuredFilterValueAlloc(alloc, entry.value_ptr.*) catch |err| return switch (err) {
+        const list = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(list);
+        const json = listFilterJsonAlloc(alloc, entry.value_ptr.*) catch |err| return switch (err) {
             error.OutOfMemory => err,
             else => error.UnsupportedQueryRequest,
         };
-        const list = try alloc.dupe(u8, entry.key_ptr.*);
-        errdefer alloc.free(list);
-        const json = try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{});
         errdefer alloc.free(json);
         try out.append(alloc, .{ .list = list, .filter_query_json = json });
     }
@@ -14378,22 +14384,39 @@ fn queryBodyHasForbiddenDocIdentityControlFields(alloc: std.mem.Allocator, body:
         parsed.value.object.get("allow_doc_identity_reassignment") != null;
 }
 
-/// Cheap substring pre-check for `objectHasForbiddenPublicQueryField`'s
-/// three named fields plus every name `isInternalShardFieldName` matches:
-/// true only if none of their literal key texts could possibly be an
-/// object member of `body` (none of the substrings occur at all). A false
-/// positive (a name appearing only inside unrelated string content) just
-/// falls through to the real parse below, same as every other guard of
-/// this shape in this file -- never a false negative.
-fn bodyCouldHaveForbiddenPublicQueryField(body: []const u8) bool {
-    // A `\uXXXX`-escaped member name defeats every substring check below,
-    // so any backslash at all must answer "could have", never "absent".
-    if (std.mem.indexOfScalar(u8, body, '\\') != null) return true;
-    inline for (.{ "\"source_projection\"", "\"identity_read_generation\"", "\"allow_doc_identity_reassignment\"" }) |needle| {
-        if (std.mem.indexOf(u8, body, needle) != null) return true;
+const QueryField = enum { internal, contract, forbidden };
+
+const query_fields = blk: {
+    const contract = [_][]const u8{ "lake_read", "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries", "with", "hierarchy", "timeout_ms", "graph_metric" };
+    const forbidden = [_][]const u8{ "source_projection", "identity_read_generation", "allow_doc_identity_reassignment" };
+    var pairs: [internal_shard_field_names.len + contract.len + forbidden.len]struct { []const u8, QueryField } = undefined;
+    var i: usize = 0;
+    for (internal_shard_field_names) |name| {
+        pairs[i] = .{ name, .internal };
+        i += 1;
     }
-    inline for (internal_shard_field_names) |field| {
-        if (std.mem.indexOfPos(u8, body, 0, field) != null) return true;
+    for (contract) |name| {
+        pairs[i] = .{ name, .contract };
+        i += 1;
+    }
+    for (forbidden) |name| {
+        pairs[i] = .{ name, .forbidden };
+        i += 1;
+    }
+    break :blk std.StaticStringMap(QueryField).initComptime(pairs);
+};
+
+// Negative prefilter only. Escapes or incomplete strings require the semantic
+// parser. A matching value or nested key can also conservatively request it.
+fn mentionsQueryField(body: []const u8, kind: QueryField) bool {
+    if (std.mem.indexOfScalar(u8, body, '\\') != null) return true;
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, body, pos, '"')) |start| {
+        const end = std.mem.indexOfScalarPos(u8, body, start + 1, '"') orelse return true;
+        if (query_fields.get(body[start + 1 .. end])) |found| {
+            if (found == .internal or found == kind) return true;
+        }
+        pos = end + 1;
     }
     return false;
 }
@@ -14403,7 +14426,7 @@ fn queryBodyHasForbiddenPublicDocIdentityControlFields(alloc: std.mem.Allocator,
     // internal-only or advanced control absent from an ordinary public
     // query; skip the full `std.json.Value` parse when none of their
     // literal key texts appear anywhere in the body at all.
-    if (!bodyCouldHaveForbiddenPublicQueryField(body)) return false;
+    if (!mentionsQueryField(body, .forbidden)) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
@@ -14491,10 +14514,7 @@ const internal_shard_field_names = [_][]const u8{
 };
 
 fn isInternalShardFieldName(name: []const u8) bool {
-    inline for (internal_shard_field_names) |field| {
-        if (std.mem.eql(u8, name, field)) return true;
-    }
-    return false;
+    return query_fields.get(name) == .internal;
 }
 
 fn objectHasInternalShardField(object: std.json.ObjectMap) bool {
@@ -18743,6 +18763,13 @@ fn consumerTests() type {
             );
         }
 
+        test "api query contract keeps derived projections on the storage owner" {
+            for ([_][]const u8{ "_embeddings", "_embeddings.*", "_embeddings.dense", "_chunks.body.text", "_artifacts.brief" }) |field| {
+                try std.testing.expect(!canDeferStoredProjection(&.{ "title", field }));
+            }
+            try std.testing.expect(canDeferStoredProjection(&.{ "_chunksx", "-_embeddings.dense" }));
+        }
+
         test "api query contract projects stored source when explicit fields are supplied" {
             const alloc = std.testing.allocator;
             const body =
@@ -22968,6 +22995,28 @@ test "api query contract per-index distances release rewritten list filters when
     try std.testing.expectEqual(2, calls);
     try std.testing.expectError(error.InvalidQueryRequest, parseListFiltersAlloc(std.testing.allocator,
         \\{"_list_filters":{"a":{"doc_id":["one"]},"":{"doc_id":["two"]}}}
+    ));
+}
+
+test "api query contract preserves public IDs on just the filtered semantic list across a worker hop" {
+    const a = std.testing.allocator;
+    var request = try parsePublicQueryRequest(a, null, "docs",
+        \\{"retrievers":{"t":{"text":{"query":{"match":{"field":"title","text":"x"}}}},
+        \\ "v":{"semantic":{"index":"vec","vector":[1,0]},"filter":{"ids":["k"]}}}}
+    );
+    defer request.deinit(a);
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, request.req);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    for ([_]db_mod.types.SearchRequest{ request.req, worker.req }) |req| {
+        try std.testing.expectEqual(0, req.filter_query_json.len);
+        try std.testing.expectEqual(1, req.list_filters.len);
+        try std.testing.expectEqualStrings("vec", req.list_filters[0].list);
+        try std.testing.expectEqualStrings("{\"doc_id\":[\"k\"]}", req.list_filters[0].filter_query_json);
+    }
+    try std.testing.expectError(error.UnsupportedQueryRequest, parseListFiltersAlloc(a,
+        \\{"_list_filters":{"vec":{"ids":[]}}}
     ));
 }
 

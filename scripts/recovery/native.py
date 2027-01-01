@@ -18,38 +18,309 @@
 import hashlib
 import heapq
 import json
+import os
 import re
+import selectors
 import subprocess
+import time
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import operation_control
 from .authority import pin_file, read_verified_document
 from .evidence import canonical_json_sha256 as document_digest
-from .evidence import process_ids, string_set, timestamp, unique_fields
+from .evidence import (
+    process_ids,
+    remaining_seconds,
+    string_set,
+    timestamp,
+    unique_fields,
+)
 from .generations import scratch_environment
 from .key_dependency import require_descriptors, valid_nonempty_pin, valid_source_pin
 from .manifest_trust import match_trust, policy_binding, trust_pin
 
 
-def native_report(command, timeout, *, request=None, scratch=None):
-    if timeout <= 0:
+def verification_deadline(args, now):
+    """Share a retained copy's cutoff or start a standalone verification."""
+    deadline = getattr(args, "copy_deadline", now + args.timeout)
+    if budget := operation_control.current():
+        deadline = budget.limit("deadline", deadline)
+    return deadline
+
+
+def verification_timeout(args):
+    """Charge inventory, pinning and staging to the same verifier budget."""
+    now = time.monotonic()
+    return verification_deadline(args, now) - now
+
+
+def _bounded_report(
+    command,
+    *,
+    timeout,
+    deadline=None,
+    memory_bytes,
+    input=None,
+    check=False,
+    read_check=None,
+    before_spawn=None,
+    report_limit=None,
+    **options,
+):
+    """Drain a private binary report while feeding the worker's optional request."""
+    # Leave room for decoded text, JSON containers, and the caller's inventory.
+    # This bounds the controller's report buffer, not the child process's RSS.
+    if type(memory_bytes) is not int or memory_bytes < 32:
+        raise ValueError("invalid native report memory budget")
+    limit = min(16 << 20, memory_bytes // 32)
+    if report_limit is not None:
+        if type(report_limit) is not int or report_limit < 1:
+            raise ValueError("invalid native report limit")
+        limit = min(limit, report_limit)
+    if (
+        options.get("stdout") != subprocess.PIPE
+        or options.get("stderr") not in (subprocess.DEVNULL, subprocess.PIPE)
+        or options.get("stdin") not in (None, subprocess.DEVNULL)
+    ):
+        raise ValueError("expected a private native report")
+    pending = memoryview(input or b"")
+    options["stdin"] = subprocess.PIPE if pending else subprocess.DEVNULL
+    output = bytearray()
+    # A verified negative probe must inspect *both* streams. Drain them
+    # concurrently and charge their combined size to one private budget.
+    diagnostic = bytearray() if options["stderr"] == subprocess.PIPE else None
+    available = limit
+    cutoff = time.monotonic() + timeout
+    if deadline is not None:
+        # The command may have waited for the interpreter or a disk probe
+        # after computing its relative timeout. Never restart the turn here.
+        cutoff = min(cutoff, deadline)
+
+    def remaining():
+        left = cutoff - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return left
+
+    # Limit the interval between checks even when a child has closed its
+    # output early, is waiting for stdin, or has a continuously readable
+    # pipe. Only disposable readers can be stopped at this boundary. A
+    # writer keeps its lease through completion or the hard deadline.
+    next_check = None
+
+    def poll_timeout():
+        nonlocal next_check
+        if read_check is None:
+            return remaining()
+        now = time.monotonic()
+        if next_check is None or now >= next_check:
+            remaining()
+            read_check()
+            now = time.monotonic()
+            next_check = now + 0.25
+        return min(remaining(), next_check - now)
+
+    def dispatch():
+        operation_control.check_interrupted()
+        poll_timeout()  # A revoked or expired request cannot dispatch.
+        if before_spawn is not None:
+            # The scratch probe or a durable dispatch record can consume a
+            # short admission lease. Check it only before the writer starts.
+            before_spawn()
+            operation_control.check_interrupted()
+            remaining()
+        return subprocess.Popen(command, bufsize=0, **options)
+
+    with (
+        selectors.DefaultSelector() as pipes,
+        dispatch() as worker,
+    ):
+        try:
+            pipes.register(worker.stdout, selectors.EVENT_READ, output)
+            if diagnostic is not None:
+                pipes.register(worker.stderr, selectors.EVENT_READ, diagnostic)
+            if pending:
+                os.set_blocking(worker.stdin.fileno(), False)
+                pipes.register(worker.stdin, selectors.EVENT_WRITE)
+            while pipes.get_map():
+                for key, event in pipes.select(poll_timeout()):
+                    if event & selectors.EVENT_WRITE:
+                        try:
+                            sent = os.write(key.fd, pending[:65536])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            # A worker may reject its inputs before reading stdin.
+                            sent = len(pending)
+                        pending = pending[sent:]
+                        if not pending:
+                            pipes.unregister(key.fd)
+                            worker.stdin.close()
+                    else:
+                        block = os.read(key.fd, min(65536, available + 1))
+                        if not block:
+                            pipes.unregister(key.fd)
+                        elif len(block) > available:
+                            raise ValueError("native report exceeds memory budget")
+                        else:
+                            key.data.extend(block)
+                            available -= len(block)
+            while True:
+                wait_for = poll_timeout()
+                try:
+                    status = worker.wait(timeout=wait_for)
+                    break
+                except subprocess.TimeoutExpired:
+                    remaining()
+            remaining()
+        except BaseException:
+            if worker.poll() is None:
+                worker.kill()
+            raise
+    if check and status:
+        raise subprocess.CalledProcessError(status, command)
+    return subprocess.CompletedProcess(
+        command, status, stdout=output, stderr=diagnostic
+    )
+
+
+def run_command(
+    command,
+    *,
+    deadline,
+    timeout=None,
+    memory_bytes=None,
+    read_check=None,
+    before_spawn=None,
+    report_limit=None,
+    **options,
+):
+    """Keep the per-command cap and charge every process to the same turn."""
+    explicit_deadline = deadline is not None
+    budget = operation_control.current()
+    if budget is not None:
+        budget.check()
+        deadline = budget.limit("deadline", deadline)
+        # Nested inventory probes do not always receive a budget argument.
+        # A report must still fit. Mutations with discarded output keep
+        # their lease and hard deadline without a report pipe.
+        if options.get("stdout") == subprocess.PIPE:
+            memory_bytes = budget.limit("memory_bytes", memory_bytes)
+            if read_check is not None:
+                # A generation or grant callback adds to the shared stop
+                # condition. It cannot turn off controller cancellation.
+                check_source = read_check
+
+                def read_check():
+                    budget.check()
+                    check_source()
+
+            elif budget.disposable_readers:
+                read_check = budget.check
+    if deadline is None:
+        if timeout is None:
+            raise ValueError("native command requires a time limit")
+    else:
+        left = remaining_seconds(deadline)
+        timeout = left if timeout is None else min(timeout, left)
+    try:
+        if memory_bytes is None:
+            if (
+                read_check is not None
+                or before_spawn is not None
+                or report_limit is not None
+            ):
+                raise ValueError("controlled native reports require a memory budget")
+            result = subprocess.run(command, timeout=timeout, **options)
+        else:
+            if read_check is not None:
+                options["read_check"] = read_check
+            if before_spawn is not None:
+                options["before_spawn"] = before_spawn
+            if report_limit is not None:
+                options["report_limit"] = report_limit
+            result = _bounded_report(
+                command,
+                timeout=timeout,
+                deadline=deadline,
+                memory_bytes=memory_bytes,
+                **options,
+            )
+    except subprocess.TimeoutExpired:
+        if not explicit_deadline:
+            raise
+        # The lifecycle journal only exposes the classified error to operators.
+        raise TimeoutError("native command expired") from None
+    # Process creation and final output collection can exceed communicate's
+    # timeout. A late mutation is reconciled from disk by the next turn.
+    if read_check is not None:
+        read_check()
+    if budget is not None:
+        budget.check()
+    if deadline is not None:
+        remaining_seconds(deadline)
+    return result
+
+
+def native_report(
+    command,
+    timeout=None,
+    *,
+    request=None,
+    scratch=None,
+    deadline=None,
+    memory_bytes=None,
+    read_check=None,
+    before_spawn=None,
+):
+    env = None
+    if scratch is not None and (timeout is None or timeout > 0):
+        # A filesystem probe on the staging mount can block before dispatch.
+        if deadline is not None:
+            remaining_seconds(deadline)
+        start = time.monotonic()
+        env = scratch_environment(scratch)
+        if timeout is not None:
+            timeout -= time.monotonic() - start
+    if timeout is not None and timeout <= 0:
+        if deadline is not None:
+            raise TimeoutError("native command expired")
         raise subprocess.TimeoutExpired(command, timeout)
-    run = subprocess.run(
+    run = run_command(
         command,
+        deadline=deadline,
+        memory_bytes=memory_bytes,
+        read_check=read_check,
+        before_spawn=before_spawn,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
-        env=scratch_environment(scratch) if scratch is not None else None,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         timeout=timeout,
         check=True,
     )
-    return json.loads(run.stdout, object_pairs_hook=unique_fields)
+    report = json.loads(run.stdout, object_pairs_hook=unique_fields)
+    operation_control.check()
+    if deadline is not None:
+        remaining_seconds(deadline)
+    return report
 
 
 def verify_directory_control(
-    binary, path, envelope, owner, ring, kind, digest, envelope_digest
+    binary,
+    path,
+    envelope,
+    owner,
+    ring,
+    kind,
+    digest,
+    envelope_digest,
+    *,
+    deadline=None,
+    memory_bytes=None,
 ):
     """Authenticate a direct directory control against its exact pinned envelope."""
     report = native_report(
@@ -66,6 +337,8 @@ def verify_directory_control(
             "0",
         ],
         30,
+        deadline=deadline,
+        memory_bytes=memory_bytes,
     )
     validate_directory_control(report, kind, digest, envelope_digest)
 

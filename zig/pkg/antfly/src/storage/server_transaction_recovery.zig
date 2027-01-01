@@ -260,23 +260,10 @@ fn runRecoveryPageWithConfig(
     transaction: for (page.items) |txn| {
         defer last_visited = txn.txn_id;
         summary.recovery.scanned_records += 1;
-        if (txn.timeline_recovery != .legacy) {
-            completion_scanned += 1;
-            const done = recoverTimeline(alloc, &manager, config, txn, &summary, now_ns) catch |err| blk: {
-                summary.record_failures += 1;
-                if (err == error.ResourceBudgetExceeded or err == error.OutOfMemory) {
-                    // The prefix used the available worker slots. Retry the
-                    // first unscheduled hint before wrapping to that prefix.
-                    summary.recovery.deferred_unresolved += 1;
-                    if (txn.timeline_recovery == .decision) summary.pending_delivery = txn.txn_id;
-                    summary.next_scan_after = last_visited;
-                    break :transaction;
-                }
-                break :blk false;
-            };
-            if (!done) summary.recovery.deferred_unresolved += 1;
-            continue :transaction;
-        }
+        // A completion can also carry a statement vote. Its retained
+        // admission owns delivery, certificate publication and release.
+        // Generic timeline recovery cannot interpret completion locators
+        // or prove that every history root has published the certificate.
         if (try manager.getCompletionAdmission(alloc, txn.txn_id)) |saved| {
             completion_scanned += 1;
             var retained = saved;
@@ -325,6 +312,23 @@ fn runRecoveryPageWithConfig(
             summary.notification_successes += 1;
             summary.recovery.deferred_unresolved += 1;
             continue;
+        }
+        if (txn.timeline_recovery != .legacy) {
+            completion_scanned += 1;
+            const done = recoverTimeline(alloc, &manager, config, txn, &summary, now_ns) catch |err| blk: {
+                summary.record_failures += 1;
+                if (err == error.ResourceBudgetExceeded or err == error.OutOfMemory) {
+                    // The prefix used the available worker slots. Retry the
+                    // first unscheduled hint before wrapping to that prefix.
+                    summary.recovery.deferred_unresolved += 1;
+                    if (txn.timeline_recovery == .decision) summary.pending_delivery = txn.txn_id;
+                    summary.next_scan_after = last_visited;
+                    break :transaction;
+                }
+                break :blk false;
+            };
+            if (!done) summary.recovery.deferred_unresolved += 1;
+            continue :transaction;
         }
         if (!config.replicated_metadata) legacy_records.appendAssumeCapacity(txn);
         if (txn.status == .pending) {
@@ -1757,6 +1761,11 @@ test "transaction recovery external terminal delivery preserves admission and un
 }
 
 test "transaction recovery completion enqueue preserves retained ownership and never uses legacy resolver" {
+    try checkCompletionRecoveryEnqueue(false);
+    try checkCompletionRecoveryEnqueue(true);
+}
+
+fn checkCompletionRecoveryEnqueue(ordered: bool) !void {
     const a = std.testing.allocator;
     const local = @import("antfly_local_sources");
     const completion = transactions_mod.completion;
@@ -1778,6 +1787,18 @@ test "transaction recovery completion enqueue preserves retained ownership and n
     const admission: completion.Admission = .{ .version = 3, .transaction_id = @splat(7), .admission_digest = @splat(8), .coordinator_namespace = namespace, .coordinator_fence = owner.digest(), .participants = &members };
     var manager = try transactions_mod.TxnManager.init(a, &store);
     defer manager.deinit();
+    if (ordered) {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        const receipts = local.storage_db_apply_receipts;
+        _ = try receipts.stageVisibility(&write, .{
+            .owner = .{ .lineage = @splat(3), .incarnation = @splat(4) },
+            .term = 1,
+            .index = 1,
+            .predecessor = 0,
+        }, .{ .baseline = local.storage_statement_read_fence.timeline.Time.tick(1) });
+        try write.commit();
+    }
     try manager.initTransactionWithCompletionAdmission(admission, 10, 11, true, .{});
     const Recorder = struct {
         enqueued: usize = 0,

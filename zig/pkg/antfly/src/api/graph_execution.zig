@@ -333,6 +333,7 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
         if (!duplicate) try tables.append(scratch, .{ .name = table.physical_name, .table_id = table.id, .schema_version = table.schema_version, .principal_proof = (try sql.rowPolicyProof(scratch, table)) orelse "", .database = target.database, .filter_query_json = (try server_mod.resolveEffectiveRowFilterJson(scratch, identity.*, table.physical_name)) orelse "" });
     }
     try cypher.binder.validate(scratch, graph, compiled.query);
+    if (writes) compiled.query = try cypher.dependencies.bindFixedEndpoints(scratch, compiled.query, graph);
     var metadata: Metadata = .{ .context = context };
     var provider = metadata.backend();
     var read: ?port.GraphRead = null;
@@ -729,6 +730,7 @@ pub const AuthorityChannel = struct {
     record_id: u64,
     tables: []const port.GraphTable,
     index_catalogs: []const local.sql_catalog.Table = &.{},
+    search_reads: ?server_mod.ApiHttpServer.StatementSearchReads = null,
     resolved_search_indexes: std.StringHashMapUnmanaged(void) = .empty,
     attribution_allocator: ?std.mem.Allocator = null,
     attribution_sink: ?cypher.backend.IndexObserver = null,
@@ -770,6 +772,16 @@ pub const AuthorityChannel = struct {
         try self.validateAuthority(false);
     }
     pub fn validateAuthority(self: *@This(), force: bool) !void {
+        try self.validateBoundary(if (force) .operation else .checkpoint);
+    }
+    // Provider attempts and owner handoffs must not reuse a recent page
+    // guard. A retry or a cache hit can follow revocation immediately.
+    fn validateSearch(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try self.validateBoundary(.search);
+        try self.context.ensureActive();
+    }
+    fn validateBoundary(self: *@This(), boundary: enum { checkpoint, operation, search }) !void {
         try self.context.ensureActive();
         const now = @import("antfly_platform").time.monotonicNs();
         if (self.role_revision) |revision| {
@@ -777,10 +789,13 @@ pub const AuthorityChannel = struct {
             const manager = principal.live_user_manager orelse return error.Forbidden;
             self.role_revision = try manager.validateRoleRevision(principal.username, principal.roles, revision);
         }
-        if (!force or self.guarded_operation) if (self.last_authority_check) |last| if (now -| last < 10 * std.time.ns_per_ms) return;
+        if (boundary == .checkpoint or (boundary == .operation and self.guarded_operation)) {
+            if (self.last_authority_check) |last| if (now -| last < 10 * std.time.ns_per_ms) return;
+        }
         var arena = std.heap.ArenaAllocator.init(self.server.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        if (self.search_reads) |*reads| try reads.revalidate(a, self.server, self.identity.*, try self.context.platformDeadline());
         if (self.catalog_guard) |guard| {
             try guard.call(guard.ptr, a);
             self.last_authority_check = @import("antfly_platform").time.monotonicNs();
@@ -807,15 +822,23 @@ pub const AuthorityChannel = struct {
         if (record.id != self.record_id) return error.CatalogGenerationChanged;
         self.last_authority_check = @import("antfly_platform").time.monotonicNs();
     }
+    fn ownerFailure(self: *@This(), op: cypher.rpc.Operation, failure: anyerror) anyerror {
+        if (op != .search or local.api_query_response.permissionFailure(failure)) return failure;
+        validateSearch(self) catch |err| return err;
+        return failure;
+    }
     pub fn invokeTyped(ptr: *anyopaque, a: std.mem.Allocator, request: cypher.rpc.Request) !cypher.rpc.Reply {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try self.validateAuthority(true);
         var arena = std.heap.ArenaAllocator.init(cypher.backend.reclaimingAllocator(a));
         defer arena.deinit();
         var prepared = request;
-        if (prepared.operation == .search) try self.prepareSearch(arena.allocator(), &prepared);
-        const result = try (self.read orelse return error.CypherSnapshotRequired).invokeTyped(a, prepared);
-        try self.validateAuthority(true);
+        if (prepared.operation == .search) {
+            try self.prepareSearch(arena.allocator(), &prepared);
+            try validateSearch(self);
+        }
+        const result = (self.read orelse return error.CypherSnapshotRequired).invokeTyped(a, prepared) catch |err| return self.ownerFailure(prepared.operation, err);
+        if (prepared.operation == .search) try validateSearch(self) else try self.validateAuthority(true);
         return result;
     }
     pub fn invoke(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]u8 {
@@ -831,10 +854,11 @@ pub const AuthorityChannel = struct {
             const owned = scratch.allocator();
             try self.prepareSearch(owned, &request.value);
             prepared_body = try std.json.Stringify.valueAlloc(a, request.value, .{});
+            try validateSearch(self);
         }
-        const result = try (self.read orelse return error.CypherSnapshotRequired).invoke(a, prepared_body orelse body);
+        const result = (self.read orelse return error.CypherSnapshotRequired).invoke(a, prepared_body orelse body) catch |err| return self.ownerFailure(request.value.operation, err);
         errdefer a.free(result);
-        try self.validateAuthority(true);
+        if (request.value.operation == .search) try validateSearch(self) else try self.validateAuthority(true);
         return result;
     }
     fn prepareSearch(self: *@This(), owned: std.mem.Allocator, request: *cypher.rpc.Request) !void {
@@ -864,15 +888,19 @@ pub const AuthorityChannel = struct {
             }
             if (std.mem.eql(u8, mode.string, "semantic") or std.mem.eql(u8, mode.string, "hybrid")) try json.object.put(owned, "semantic_search", query) else if (!std.mem.eql(u8, mode.string, "text")) return error.InvalidQueryRequest;
         }
-        const scope = server_mod.ApiHttpServer.queryEmbeddingSecurityScope(self.identity.*);
-        var resolver = self.server.semanticStatusResolver(scope.domain, scope.value);
-        resolver.statement_indexes_json = for (self.index_catalogs) |table| {
-            if (std.mem.eql(u8, table.physical_name, request.table)) break table.index_catalog_json;
+        const binding = for (self.index_catalogs) |*table| {
+            if (std.mem.eql(u8, table.physical_name, request.table)) break table;
         } else return error.CatalogGenerationChanged;
-        const normalized = try self.context.platformDeadline();
-        resolver.query_embedding_deadline_ns = normalized.deadline_ns;
-        resolver.query_cancellation = normalized.cancellation;
-        var parsed = try local.api_query.parsePublicQueryRequestWithDeadline(owned, resolver.iface(), request.table, try std.json.Stringify.valueAlloc(owned, json, .{}), normalized.deadline_ns);
+        if (self.search_reads == null) self.search_reads = .init(self.attribution_allocator orelse return error.CypherSearchPreparationRequired);
+        var parsed = try self.search_reads.?.prepare(
+            self.server,
+            owned,
+            binding,
+            self.identity.*,
+            try self.context.platformDeadline(),
+            local.storage_db_types.SearchRequest.DerivedRelease.init(self, validateSearch),
+            try std.json.Stringify.valueAlloc(owned, json, .{}),
+        );
         defer parsed.deinit(owned);
         request.prepared_search_json = try local.api_local_query_contract.encodeQueryRequest(owned, parsed.req);
         for (try local.api_query.resolvedIndexNames(owned, parsed.req) orelse &.{}) |name| {
@@ -1344,6 +1372,122 @@ test "graph admission batches SQL operation guards from completed authority chec
     try channel.validateAuthority(true);
     try std.testing.expect(fixture.calls >= 2);
     try std.testing.expect(channel.last_authority_check.? >= fixture.completed);
+}
+
+test "Cypher SEARCH checks graph authority across semantic planning and typed and JSON owner delivery" {
+    const metadata_api = @import("../metadata/api.zig");
+    const Scenario = enum { allowed, planning, before_owner, revoked, canceled, denied, unavailable };
+    const Fixture = struct {
+        scenario: Scenario,
+        guards: u32 = 0,
+        snapshots: u32 = 0,
+        dispatches: u32 = 0,
+        revoked: bool = false,
+        stopped: bool = false,
+
+        fn guard(ptr: *anyopaque, _: std.mem.Allocator) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.guards += 1;
+            if (self.revoked or (self.scenario == .before_owner and self.guards == 2)) return error.Forbidden;
+        }
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return self.stopped;
+        }
+        fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.snapshots += 1;
+            self.revoked = true;
+            return error.MetadataUnavailable;
+        }
+        fn freeSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn dispatch(self: *@This(), request: cypher.rpc.Request) !void {
+            try std.testing.expect(request.operation == .search and request.prepared_search_json.len != 0);
+            self.dispatches += 1;
+            switch (self.scenario) {
+                .allowed => {},
+                .planning, .before_owner => return error.TestUnexpectedResult,
+                .revoked => self.revoked = true,
+                .canceled => self.stopped = true,
+                .denied => {
+                    self.stopped = true;
+                    return error.RowPolicyDenied;
+                },
+                .unavailable => {
+                    self.revoked = true;
+                    return error.StorageReadTemporarilyUnavailable;
+                },
+            }
+        }
+        fn invoke(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var decoded = try record_reader.parseFromSlice(cypher.rpc.Request, a, body, .{});
+            defer decoded.deinit();
+            try self.dispatch(decoded.value);
+            return a.dupe(u8, "{}");
+        }
+        fn typed(ptr: *anyopaque, _: std.mem.Allocator, _: std.mem.Allocator, request: cypher.rpc.Request) !cypher.rpc.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.dispatch(request);
+            return .{};
+        }
+        fn release(_: *anyopaque) void {}
+        fn run(self: *@This(), use_typed: bool) !void {
+            const a = std.testing.allocator;
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var server = server_mod.ApiHttpServer.init(a, .{}, .{ .ptr = self, .vtable = &.{ .status = undefined, .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot } }, null, null);
+            defer server.deinit();
+            var identity: ?server_mod.AuthenticatedIdentity = null;
+            var owner: port.GraphRead = .{ .ptr = self, .vtable = &.{ .invoke = invoke, .invoke_typed = typed, .release = release } };
+            var channel: AuthorityChannel = .{
+                .server = &server,
+                .identity = &identity,
+                .context = .{ .cancellation = .{ .ptr = self, .is_cancelled_fn = canceled } },
+                .name = "g",
+                .record_id = 1,
+                .tables = &.{},
+                .index_catalogs = &.{.{ .id = 7, .physical_name = "docs", .schema_version = 1, .columns = &.{} }},
+                .attribution_allocator = arena.allocator(),
+                .writes = false,
+                .read = &owner,
+                .guarded_operation = true,
+                .catalog_guard = .{ .ptr = self, .call = guard },
+            };
+            const parameters = if (self.scenario == .planning)
+                \\{"type":"map","value":{"text":{"type":"string","value":"needle"},"mode":{"type":"string","value":"hybrid"},"indexes":{"type":"list","value":[{"type":"string","value":"vectors"}]}}}
+            else
+                \\{"type":"map","value":{"text":{"type":"string","value":"needle"}}}
+            ;
+            const request: cypher.rpc.Request = .{
+                .operation = .search,
+                .graph_incarnation = 1,
+                .graph_revision = 1,
+                .table = "docs",
+                .search = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), parameters, .{}),
+            };
+            if (use_typed) {
+                _ = try AuthorityChannel.invokeTyped(&channel, arena.allocator(), request);
+            } else {
+                const response = try AuthorityChannel.invoke(&channel, a, try std.json.Stringify.valueAlloc(arena.allocator(), request, .{}));
+                a.free(response);
+            }
+        }
+    };
+    for ([_]bool{ true, false }) |use_typed| {
+        for (std.enums.values(Scenario)) |scenario| {
+            var fixture = Fixture{ .scenario = scenario };
+            const outcome = fixture.run(use_typed);
+            switch (scenario) {
+                .allowed => try outcome,
+                .planning, .before_owner, .revoked, .unavailable => try std.testing.expectError(error.Forbidden, outcome),
+                .canceled => try std.testing.expectError(error.Canceled, outcome),
+                .denied => try std.testing.expectError(error.RowPolicyDenied, outcome),
+            }
+            try std.testing.expectEqual(@as(u32, @intFromBool(scenario == .planning)), fixture.snapshots);
+            try std.testing.expectEqual(@as(u32, @intFromBool(scenario != .planning and scenario != .before_owner)), fixture.dispatches);
+        }
+    }
 }
 
 test "graph privacy availability retains retryable HTTP outcomes" {

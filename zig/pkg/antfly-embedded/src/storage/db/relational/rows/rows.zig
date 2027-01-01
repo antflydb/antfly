@@ -104,6 +104,7 @@ pub const Reader = struct {
     owned_lower: []const u8,
     owned_upper: []const u8,
     fields: []const []const u8,
+    typed_page_fields: ?[]const []const u8 = null,
     now_ns: u64,
     authenticated: bool,
     include_primary_digest: bool,
@@ -163,6 +164,7 @@ pub const Reader = struct {
         arena: std.heap.ArenaAllocator,
         view: registry.SchemaView,
         projection: codec.OrdinalProjectionPlan,
+        typed_page_projection: ?codec.OrdinalProjectionPlan,
         conditions: []predicates.Source,
 
         fn destroy(self: *SourceBinding, alloc: Allocator) void {
@@ -199,6 +201,10 @@ pub const Reader = struct {
         if (request.fields.len > 256 or request.conditions.len > 256 or request.expression_equalities.len > 256 or (request.index == null and (request.lower != null or request.upper != null)))
             return error.InvalidRelationalRowsRequest;
         if (request.index != null and (request.primary_lower != null or request.primary_upper != null)) return error.InvalidRelationalRowsRequest;
+        if (request.primary_ordered_equality and
+            (!request.auto_index or request.allowed_indexes == null or request.index != null or request.reverse or
+                request.include_cursor or request.row_filter != null or request.expression_equalities.len != 0))
+            return error.InvalidRelationalRowsRequest;
         if (request.after != null and request.index == null) return error.InvalidRelationalRowsRequest;
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
@@ -210,6 +216,25 @@ pub const Reader = struct {
             for (fields[0..i]) |prior| if (std.mem.eql(u8, field, prior)) return error.InvalidRelationalRowsRequest;
             copy.* = try owned.dupe(u8, field);
         }
+        // A page can omit a requested column but cannot expand authority.
+        // Borrow the owned names, never the invoking statement's buffers.
+        const typed_page_fields: ?[]const []const u8 = if (request.typed_page_fields) |names| blk: {
+            if (names.len > fields.len or request.index != null or (request.auto_index and !request.primary_ordered_equality) or
+                request.cypher_projection_json.len != 0 or request.cypher_presence_fields.len != 0)
+                return error.InvalidRelationalRowsRequest;
+            const subset = try owned.alloc([]const u8, names.len);
+            var included: std.StaticBitSet(256) = .empty;
+            for (names, subset) |name, *entry| {
+                for (fields, 0..) |field, i| {
+                    if (!std.mem.eql(u8, name, field)) continue;
+                    if (included.isSet(i)) return error.InvalidRelationalRowsRequest;
+                    included.set(i);
+                    entry.* = field;
+                    break;
+                } else return error.InvalidRelationalRowsRequest;
+            }
+            break :blk subset;
+        } else null;
         const range_raw = read.get(range_state.range_key) catch |err| switch (err) {
             error.NotFound => &(@as([8]u8, @splat(0))),
             else => return err,
@@ -290,7 +315,9 @@ pub const Reader = struct {
         var planner_records: usize = 0;
         const has_allowed_candidates = if (request.allowed_indexes) |allowed| allowed.len != 0 else true;
         const scoped = request.auto_index and tenantSpan(request) and !conditions[0].tuple.keys[0].fold_ascii;
-        if (request.auto_index and has_allowed_candidates and (scoped or (request.primary_lower == null and request.primary_upper == null))) {
+        const retain_primary_span = scoped or request.primary_ordered_equality;
+        const prefer_primary = request.primary_ordered_equality and (std.mem.order(u8, primary_lower, primary_upper) != .lt or exclusiveSuccessor(primary_lower, primary_upper));
+        if (request.auto_index and has_allowed_candidates and !prefer_primary and (retain_primary_span or (request.primary_lower == null and request.primary_upper == null))) {
             if (indexes) |pinned| {
                 if (pinned.plan.schemaView().epoch != active_view.epoch) return error.PreparedGenerationChanged;
                 const raw_head = try read.get(catalog.head_key);
@@ -352,6 +379,10 @@ pub const Reader = struct {
                         };
                     }
                     if (equality_count == 0 and !has_range) continue;
+                    // Only an exact full tuple has the document component
+                    // as its first varying key. A range or partial prefix
+                    // could reorder rows within a retained owner page.
+                    if (request.primary_ordered_equality and (has_range or equality_count != candidate.tuple.keys.len)) continue;
                     // A tenant-only prefix does no better than the routed
                     // primary scan and would add a lookup per visible row.
                     if (scoped and equality_count < 2 and !has_range) continue;
@@ -363,7 +394,7 @@ pub const Reader = struct {
                     }
                     var covering = false;
                     if (candidate.cover) |cover| {
-                        covering = request.row_filter == null and !request.include_primary_digest;
+                        covering = request.row_filter == null and !request.include_primary_digest and typed_page_fields == null;
                         for (fields) |field| {
                             if (!cover.contains(field)) covering = false;
                         }
@@ -395,7 +426,7 @@ pub const Reader = struct {
                         // An oversized search value is legal SQL data, even
                         // when it cannot be represented as a stored index key.
                         // Keep the residual predicate and use the primary scan.
-                        const bounds = candidate.bounds(scratch.allocator(), request.conditions, conditions) catch |err| switch (err) {
+                        const tuple_bounds = candidate.bounds(scratch.allocator(), request.conditions, conditions) catch |err| switch (err) {
                             error.RelationalIndexKeyTooLarge => continue,
                             else => return err,
                         };
@@ -404,6 +435,10 @@ pub const Reader = struct {
                             best_candidate = candidate;
                             break;
                         }
+                        const bounds = if (request.primary_ordered_equality)
+                            try tuple_bounds.intersectPrimary(scratch.allocator(), primary_lower, primary_upper)
+                        else
+                            tuple_bounds;
                         var count: usize = 0;
                         var complete = std.mem.order(u8, bounds.lower, bounds.upper) != .lt;
                         if (std.mem.order(u8, bounds.lower, bounds.upper) == .lt) {
@@ -446,7 +481,10 @@ pub const Reader = struct {
         if (selected_index) |index| if (index.predicate) |condition| {
             if (!condition.impliedByAndMark(conditions, implied_conditions)) return error.PartialIndexPredicateNotImplied;
         };
-        var index_only = selected_index != null and request.row_filter == null and !request.include_primary_digest;
+        // A narrow scoring page binds its selected ordinals against the
+        // authoritative row layout. A covering payload has a different
+        // layout and cannot establish the winner's primary version.
+        var index_only = selected_index != null and request.row_filter == null and !request.include_primary_digest and typed_page_fields == null;
         if (selected_index) |index| {
             if (index.cover) |cover| {
                 for (fields) |field| if (!cover.contains(field)) {
@@ -458,6 +496,13 @@ pub const Reader = struct {
             } else index_only = false;
         }
         const exact_index_tuple = if (full_tuple_equality) try exactTuple(selected_index.?, lower, upper) else null;
+        if (request.primary_ordered_equality and selected_index != null) {
+            if (exact_index_tuple == null) return error.InvalidRelationalRowsRequest;
+            const tuple_bounds: IndexBounds = .{ .lower = lower, .upper = upper };
+            const bounded = try tuple_bounds.intersectPrimary(owned, primary_lower, primary_upper);
+            lower = bounded.lower;
+            upper = bounded.upper;
+        }
         if (request.reverse and selected_index == null) return error.InvalidRelationalRowsRequest;
         if (selected_index) |index| if (request.include_cursor) {
             cursor_identity = row_cursor_codec.orderedIdentity(active_view.version(), index.name, index.tuple.fingerprint, request.reverse);
@@ -478,9 +523,10 @@ pub const Reader = struct {
             .exact_index_tuple = exact_index_tuple,
             .lower = lower,
             .upper = upper,
-            .owned_lower = if (scoped and selected_index != null) primary_lower else owned_lower,
-            .owned_upper = if (scoped and selected_index != null) primary_upper else owned_upper,
+            .owned_lower = if (retain_primary_span and selected_index != null) primary_lower else owned_lower,
+            .owned_upper = if (retain_primary_span and selected_index != null) primary_upper else owned_upper,
             .fields = fields,
+            .typed_page_fields = typed_page_fields,
             .cypher_presence_fields = presence,
             .cypher_projection = projection,
             .now_ns = now_ns,
@@ -498,6 +544,29 @@ pub const Reader = struct {
         };
     }
 
+    const IndexBounds = struct {
+        lower: []const u8,
+        upper: []const u8,
+
+        /// A full equality posting is tuple ++ encoded document component
+        /// ++ footer. Primary endpoints already encode exclusivity and shard
+        /// ownership. Replace their namespace with the tuple prefix, keeping
+        /// the same half-open interval for both costing and cursor seeks.
+        fn intersectPrimary(self: IndexBounds, alloc: Allocator, lo: []const u8, hi: []const u8) !IndexBounds {
+            if (!exclusiveSuccessor(self.lower, self.upper) or lo.len == 0 or hi.len == 0 or
+                lo[0] != internal.user_namespace) return error.InvalidRelationalRowsRequest;
+            return .{
+                .lower = try std.mem.concat(alloc, u8, &.{ self.lower, lo[1..] }),
+                .upper = if (hi[0] == internal.user_namespace)
+                    try std.mem.concat(alloc, u8, &.{ self.lower, hi[1..] })
+                else if (hi.len == 1 and hi[0] == internal.user_namespace + 1)
+                    self.upper
+                else
+                    return error.InvalidRelationalRowsRequest,
+            };
+        }
+    };
+
     const Candidate = struct {
         index: plans.BoundIndex,
         score: usize,
@@ -506,7 +575,7 @@ pub const Reader = struct {
         has_range: bool,
         values: [32]Value,
 
-        fn bounds(self: *Candidate, alloc: Allocator, requested: []const Condition, compiled: []const predicates.Plan) !struct { lower: []const u8, upper: []const u8 } {
+        fn bounds(self: *Candidate, alloc: Allocator, requested: []const Condition, compiled: []const predicates.Plan) !IndexBounds {
             var lower = try boundKey(alloc, self.index, .{ .values = self.values[0..self.equality_count] }, false);
             var upper = try boundKey(alloc, self.index, .{ .values = self.values[0..self.equality_count] }, true);
             if (self.has_range) {
@@ -710,6 +779,12 @@ pub const Reader = struct {
             const selected = try codec.OrdinalProjectionPlan.init(alloc, source.tableSchema().*, source.physicalLayout(), self.fields);
             binding.view = source;
             binding.projection = selected;
+            // Bind the narrow projection to each historical row layout,
+            // in the same snapshot-local cache as the full projection.
+            binding.typed_page_projection = if (self.typed_page_fields) |names|
+                try codec.OrdinalProjectionPlan.init(alloc, source.tableSchema().*, source.physicalLayout(), names)
+            else
+                null;
             binding.conditions = source_conditions;
             const bytes = binding.arena.queryCapacity();
             self.evictSourceBinding(self.bindings.len - 1);
@@ -798,11 +873,12 @@ pub const Reader = struct {
     /// Bounded ranked microbatch. Sorted physical lookups share source probes;
     /// rows are decoded in ranking order and stop at the delivery byte target.
     /// Returned payloads own their bytes independently of the temporary batch.
-    pub fn lookupSqlBatch(self: *Reader, alloc: Allocator, documents: []const []const u8, layout: *const Source.catalog.Row.TypedLayout, max_bytes: usize) !Hydrated {
-        return self.lookupBatchFormat(alloc, documents, max_bytes, true, layout);
+    pub fn lookupSqlBatch(self: *Reader, alloc: Allocator, documents: []const []const u8, layout: *const Source.catalog.Row.TypedLayout, budget: Types.reader_values.LookupBudget) !Hydrated {
+        return self.lookupBatchFormat(alloc, documents, budget, true, layout);
     }
 
-    fn lookupBatchFormat(self: *Reader, alloc: Allocator, documents: []const []const u8, max_bytes: usize, comptime native_cells: bool, layout: ?*const Source.catalog.Row.TypedLayout) !Hydrated {
+    fn lookupBatchFormat(self: *Reader, alloc: Allocator, documents: []const []const u8, budget: Types.reader_values.LookupBudget, comptime native_cells: bool, layout: ?*const Source.catalog.Row.TypedLayout) !Hydrated {
+        const max_bytes = budget.target_bytes;
         if (self.index != null or documents.len == 0 or documents.len > 64 or max_bytes == 0) return error.InvalidRelationalRowsRequest;
         if (self.row_policy_lease) |*lease| try lease.checkAt(@intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s)));
         const SourceBudget = Source.sql_memory_budget;
@@ -824,8 +900,11 @@ pub const Reader = struct {
         var predicate_scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer predicate_scratch.deinit();
         var requested = documents.len;
+        var attempted: usize = 0;
         var source_limit: usize = 2 * 1024 * 1024;
         while (true) {
+            requested = @min(requested, budget.records - attempted);
+            if (requested == 0) return error.SqlProgramLimitExceeded;
             var source_budget: SourceBudget = .{ .backing = self.alloc, .limit = source_limit };
             var scratch = std.heap.ArenaAllocator.init(source_budget.allocator());
             defer scratch.deinit();
@@ -850,6 +929,9 @@ pub const Reader = struct {
                 return err;
             };
             defer scope.close();
+            // The provider may have probed every key before returning an
+            // allocation failure. Never refund a dispatched read on retry.
+            attempted += requested;
             scope.getManySorted(keys[0..requested], sorted[0..requested]) catch |err| {
                 if (err == error.OutOfMemory and source_budget.isExhausted()) {
                     if (Retry.shrink(&requested, &source_limit)) continue;
@@ -876,19 +958,28 @@ pub const Reader = struct {
                 }
                 if (bytes >= max_bytes) break;
             }
-            return .{ .rows = rows[0..count], .consumed = count, .output_bytes = bytes };
+            return .{ .rows = rows[0..count], .consumed = count, .primary_lookups = attempted, .output_bytes = bytes };
         }
     }
 
     fn lookupRowFormat(self: *Reader, alloc: Allocator, document: []const u8, native_cells: bool, shared: ?*?*const Source.catalog.Row.TypedLayout) !?Row {
         if (self.nullability_projection != null) return error.InvalidNullabilityProjection;
-        if (self.index != null) return error.InvalidRelationalRowsRequest;
+        // An exact posting list can score through the pinned primary.
+        // Only after its final page may the caller hydrate selected keys.
+        // owned_lower/upper are the shard intersected with the statement,
+        // whereas lower/upper bound the posting list itself. hydratePrimary
+        // re-evaluates all conditions, including index-implied predicates.
+        const scored_index = self.index != null;
+        if (scored_index and (native_cells or !self.done or self.typed_page_fields == null or
+            self.exact_index_tuple == null or self.index_only)) return error.InvalidRelationalRowsRequest;
         if (self.row_policy_lease) |*lease| try lease.checkAt(@intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s)));
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const temporary = scratch.allocator();
         const key = try internal.relationalRowKeyAlloc(temporary, document);
-        if (std.mem.order(u8, key, self.lower) == .lt or std.mem.order(u8, key, self.upper) != .lt) return null;
+        const lower = if (scored_index) self.owned_lower else self.lower;
+        const upper = if (scored_index) self.owned_upper else self.upper;
+        if (std.mem.order(u8, key, lower) == .lt or std.mem.order(u8, key, upper) != .lt) return null;
         const raw = self.read.get(key) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
@@ -1081,6 +1172,8 @@ pub const Reader = struct {
 
     fn nextPageFormat(self: *Reader, alloc: Allocator, io: ?std.Io, budget: Budget, typed_output: bool, validation: ?*ValidationVisit, visitor: ?Types.types.ScanVisitor) !Page {
         try budget.validate();
+        if (self.typed_page_fields != null and (!typed_output or budget.native_cells or validation != null or visitor != null))
+            return error.InvalidRelationalRowsRequest;
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         var result = Page{ .arena = undefined, .rows = &.{}, .more = false, .records_examined = 0, .output_bytes = 0 };
@@ -1110,6 +1203,7 @@ pub const Reader = struct {
         const start = if (self.after.items.len == 0) (if (self.reverse) self.upper else self.lower) else if (self.index != null) self.after.items else try internal.documentPrefixSuccessor(alloc, &successor, self.after.items);
         var entry = if (self.reverse) try cursor.seekAtOrBefore(start) else try cursor.seekAtOrAfter(start);
         var exhausted = true;
+        var row_deferred = false;
         const time_sliced = if (validation) |visit| visit.replay == null else true;
         const started = if (time_sliced) time.monotonicNs() else 0;
         while (entry) |kv| : (entry = if (self.reverse) try cursor.prev() else if (self.index != null) try cursor.next() else try cursor.seekAtOrAfter(try internal.documentPrefixSuccessor(alloc, &successor, continuation.items))) {
@@ -1239,7 +1333,12 @@ pub const Reader = struct {
                             try row.projectSqlDatumsAlloc(page, projection)
                         else
                             try row.projectSqlDatumsMappedAlloc(page, projection, native_layout);
-                        const typed_projection = if (typed_output and !native) try row.projectSqlTypedAlloc(page, projection) else null;
+                        const typed_projection = if (typed_output and !native) blk: {
+                            // rowView keeps the current source at the front of
+                            // the binding cache, including after a cache hit.
+                            const page_plan = if (self.typed_page_fields != null) self.bindings[0].?.typed_page_projection.? else projection;
+                            break :blk try row.projectSqlTypedAlloc(page, page_plan);
+                        } else null;
                         const typed = if (typed_projection) |projected| projected.value else null;
                         const json = if (typed_output) "" else if (self.cypher_presence_fields.len == 0 and self.cypher_projection.len == 0) try row.projectAlloc(temporary, projection) else projected: {
                             var context: Source.streamed_projection.Context = .{ .scratch = temporary, .property_projection = self.cypher_projection, .value = .{ .row = .{ .plan = .{ .base = projection, .arena = .init(temporary) }, .row = row } } };
@@ -1266,6 +1365,7 @@ pub const Reader = struct {
                         }
                         const target = if (budget.target_bytes == 0) budget.output_bytes else budget.target_bytes;
                         if (size > budget.output_bytes - result.output_bytes or (output.items.len != 0 and size > target -| result.output_bytes)) {
+                            row_deferred = true;
                             exhausted = false;
                             break;
                         }
@@ -1303,6 +1403,14 @@ pub const Reader = struct {
                 exhausted = false;
                 break;
             }
+        }
+        // A primary continuation names a document family, not the current
+        // cursor key. The locator may already have consumed a companion.
+        // Use the same successor and exclusive upper bound as the next
+        // page, without decoding another row or advancing the saved cut.
+        if (!exhausted and !row_deferred and self.index == null and budget.resolve_primary_end and validation == null and visitor == null) {
+            const bound = try internal.documentPrefixSuccessor(alloc, &successor, continuation.items);
+            exhausted = std.mem.order(u8, bound, self.upper) != .lt or (try cursor.seekAtOrAfter(bound)) == null;
         }
         // A page limit can coincide with the final index entry. Establish
         // range exhaustion while the index cursor is still open; otherwise a
@@ -1359,7 +1467,7 @@ pub const Reader = struct {
 /// Owner-only storage hydration behind DB.getCypherPinnedDocuments. This is
 /// never an additional consumer Reader method or a cross-runtime callback.
 pub fn lookupCypherBatch(reader: *Reader, alloc: Allocator, documents: []const []const u8, max_bytes: usize) anyerror!Reader.Hydrated {
-    return reader.lookupBatchFormat(alloc, documents, max_bytes, false, null);
+    return reader.lookupBatchFormat(alloc, documents, .{ .target_bytes = max_bytes }, false, null);
 }
 
 /// Owner-only synchronous consumption: page and primary borrows never cross the

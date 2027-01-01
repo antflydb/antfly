@@ -151,8 +151,6 @@ pub const JoinContext = struct {
     require_authoritative_routing: bool = true,
     fanout_io: ?@import("antfly_runtime_abi").io_abi.Borrow = null,
 
-    response_label: ?[]const u8 = null,
-
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Absolute deadline in monotonicNowNs(), not the native query clock.
@@ -174,12 +172,6 @@ pub const JoinContext = struct {
         build: @FieldType(VTable, "build_owned_search_request"),
         authorize_workers: bool,
     };
-
-    pub fn withResponseLabel(self: @This(), label: ?[]const u8) @This() {
-        var out = self;
-        out.response_label = label;
-        return out;
-    }
 
     pub const VTable = struct {
         acquire_planning: *const fn (*anyopaque, std.mem.Allocator, RouteBudget) anyerror!?*join_planning.Generation,
@@ -1097,7 +1089,6 @@ pub const JoinJobStore = struct {
         self.ctx.?.routing_session = null;
         self.ctx.?.execution_deadline_ns = null;
         self.ctx.?.cancellation = null;
-        self.ctx.?.response_label = null;
     }
 
     pub fn hasDurableStore(self: *const JoinJobStore) bool {
@@ -1846,6 +1837,11 @@ fn executeJoinedAttempt(
     // Reserve both inputs before any owner acquires a reader. The binding
     // owns the right snapshot through final validation, even on failure.
     const native = if (!uses_foreign) binding.view else null;
+    // Nothing retaining this stack allocator may outlive the statement.
+    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = backing, .limit = 64 * 1024 * 1024 };
+    var filter_arena = std.heap.ArenaAllocator.init(memory.allocator());
+    defer filter_arena.deinit();
+    var filters: std.ArrayList(StatementFilter) = .empty;
     var targets: std.ArrayList(table_reads.RelationalSnapshotTarget) = .empty;
     defer targets.deinit(backing);
     defer if (native) |view| {
@@ -1858,9 +1854,21 @@ fn executeJoinedAttempt(
             try ctx.ensureExecutionDeadline();
             if (depth == 256) return error.InvalidQueryRequest;
             depth += 1;
-            for (targets.items) |target| {
-                if (std.mem.eql(u8, target.table, current.right_table)) break;
-            } else try targets.append(backing, .{ .table = current.right_table, .schema_version = 0 });
+            const a = filter_arena.allocator();
+            const filter = StatementFilter.prepare(a, current.right_filters) catch |err| {
+                if (err != error.OutOfMemory) return error.InvalidQueryRequest;
+                if (memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+                return error.OutOfMemory;
+            };
+            filters.append(a, filter) catch {
+                if (memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+                return error.OutOfMemory;
+            };
+            for (targets.items) |*target| {
+                if (!std.mem.eql(u8, target.table, current.right_table)) continue;
+                target.text_index = target.text_index or filter.text.len != 0;
+                break;
+            } else try targets.append(backing, .{ .table = current.right_table, .schema_version = 0, .text_index = filter.text.len != 0 });
         }
         view.join_targets = targets.items;
     }
@@ -1910,21 +1918,12 @@ fn executeJoinedAttempt(
     try ctx.ensureExecutionDeadline();
 
     // Charge the scan, repeated projections and final encoding together.
-    // Nothing retaining this stack allocator may outlive the statement.
-    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = backing, .limit = 64 * 1024 * 1024 };
     const alloc = if (native != null) memory.allocator() else backing;
     var owned_response = json_helpers.parseOwnedJsonValueAlloc(alloc, primary_result.json) catch |err| {
         if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
         return error.InternalFailure;
     };
     defer deinitJsonValue(alloc, &owned_response);
-    if (ctx.response_label) |label| {
-        if (owned_response.object.getPtr("responses")) |responses| for (responses.array.items) |*response| {
-            if (response.object.getPtr("table")) |name| {
-                try replaceJoinedLabel(alloc, &memory, name, label);
-            }
-        };
-    }
     const hits_ptr = queryHitsArrayPtr(&owned_response) catch return error.InternalFailure;
     if (hits_ptr.items.len == 0 and (native == null or join.join_type != .right)) {
         if (native) |view| {
@@ -1939,11 +1938,9 @@ fn executeJoinedAttempt(
         try ctx.ensureExecutionDeadline();
         return empty_response;
     }
-    // No second planner or stats lookup may reopen a table after capture.
-    const plan = if (native != null) PlannedJoinExecution{
-        .strategy = .broadcast,
-        .estimated_rows = @intCast(hits_ptr.items.len),
-    } else planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
+    // Plan a captured statement after reading both sides. No stats lookup
+    // or lookup worker may reopen a table after snapshot capture.
+    var plan = if (native != null) PlannedJoinExecution{} else planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
         error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
         error.Forbidden => return error.Forbidden,
@@ -1956,7 +1953,7 @@ fn executeJoinedAttempt(
         },
     };
 
-    if (!uses_foreign and plan.strategy == .shuffle and join.nested_join == null) {
+    if (native == null and !uses_foreign and plan.strategy == .shuffle and join.nested_join == null) {
         if (executeSupportedDistributedJoinFinalized(ctx, job_store, alloc, source, join, hits_ptr.items, requested_left_fields, appended_left_field, plan) catch |err| switch (err) {
             error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
             error.TableNotFound => return error.NotFound,
@@ -1990,7 +1987,7 @@ fn executeJoinedAttempt(
     var arena = std.heap.ArenaAllocator.init(memory.allocator());
     defer arena.deinit();
     var right_result = if (native) |view|
-        readJoinedSnapshot(ctx, memory.allocator(), arena.allocator(), view, join, hits_ptr.items) catch |err| {
+        readJoinedSnapshot(ctx, memory.allocator(), arena.allocator(), view, join, hits_ptr.items, filters.items) catch |err| {
             std.log.warn("join statement scan failed captured={} err={s}", .{ view.joined_snapshot != null, @errorName(err) });
             if (err == error.InvalidQueryRequest or err == error.UnsupportedQueryRequest) return error.InvalidQueryRequest;
             if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
@@ -2014,8 +2011,9 @@ fn executeJoinedAttempt(
             },
         };
     defer right_result.deinit(alloc);
-    if (native != null and join.operator == .eq and std.mem.eql(u8, join.strategy_hint orelse "", "shuffle")) {
-        applyStatementShuffle(ctx, job_store, alloc, memory.allocator(), source, &owned_response, join, hits_ptr.items, right_result.hits, requested_left_fields, appended_left_field) catch |err| {
+    if (native != null) plan = planStatementJoin(join, hits_ptr.items.len, right_result.hits.len, right_result.strategy_used == .index_lookup);
+    if (native != null and plan.strategy == .shuffle) {
+        applyStatementShuffle(ctx, job_store, alloc, memory.allocator(), source, &owned_response, join, hits_ptr.items, right_result.hits, requested_left_fields, appended_left_field, plan) catch |err| {
             if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
             return normalizeDistributedJoinBindingError(err);
         };
@@ -2054,30 +2052,6 @@ fn executeJoinedAttempt(
         try ctx.ensureExecutionDeadline();
     }
     return response_json;
-}
-
-fn replaceJoinedLabel(alloc: std.mem.Allocator, memory: *@import("antfly_local_sources").sql_memory_budget, name: *std.json.Value, label: []const u8) error{ CapacityUnavailable, OutOfMemory }!void {
-    // Parent cleanup visits every child even if the statement budget runs out.
-    const replacement = alloc.dupe(u8, label) catch {
-        if (memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
-        return error.OutOfMemory;
-    };
-    deinitJsonValue(alloc, name);
-    name.* = .{ .string = replacement };
-}
-
-test "distributed join pinned shuffle preserves owned labels on budget exhaustion" {
-    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = std.testing.allocator, .limit = 65536 };
-    const alloc = memory.allocator();
-    {
-        var parent = try json_helpers.parseOwnedJsonValueAlloc(alloc, "{\"table\":\"docs\"}");
-        defer deinitJsonValue(alloc, &parent);
-        const name = parent.object.getPtr("table").?;
-        memory.limit = memory.live;
-        try std.testing.expectError(error.CapacityUnavailable, replaceJoinedLabel(alloc, &memory, name, "documents"));
-        try std.testing.expectEqualStrings("docs", name.string);
-    }
-    try std.testing.expectEqual(0, memory.live);
 }
 
 fn encodeJoinedResponse(backing: std.mem.Allocator, memory: ?*@import("antfly_local_sources").sql_memory_budget, response: std.json.Value) error{ CapacityUnavailable, OutOfMemory, InternalFailure }![]u8 {
@@ -2125,6 +2099,65 @@ test "distributed join retained document keys compare like left response JSON" {
     try std.testing.expect(jsonValuesEqual(left.value, retained.value));
 }
 
+/// Keep analyzer-dependent membership on the pinned text index. Separate
+/// only conjunctions. In particular a stored row grant conjoined with a
+/// user search must still be enforced on the primary and at the coordinator.
+const StatementFilter = struct {
+    stored: []const u8 = "",
+    text: []const u8 = "",
+
+    fn prepare(a: std.mem.Allocator, filters: ?SupportedJoinFilters) !StatementFilter {
+        const query = (filters orelse return .{}).filter_query orelse return .{};
+        const json = try query_contract.normalizePublicStoredFilterQueryAlloc(a, query);
+        if (json.len == 0) return error.InvalidQueryRequest;
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false });
+        var stored = std.json.Array.init(a);
+        var text = std.json.Array.init(a);
+        try separate(root, &stored, &text, 0);
+        if (text.items.len == 0) return .{ .stored = json };
+        const analyzed = if (stored.items.len == 0) json else try encode(a, text.items);
+        if (analyzed.len > 64 * 1024) return error.InvalidQueryRequest;
+        return .{ .stored = try encode(a, stored.items), .text = analyzed };
+    }
+
+    fn separate(node: std.json.Value, stored: *std.json.Array, text: *std.json.Array, depth: u8) anyerror!void {
+        if (node != .object or depth >= 64) return error.InvalidQueryRequest;
+        // Normalization can rewrite a public conjunction as bool.must.
+        // Only mandatory, positive clauses can be evaluated independently.
+        if (node.object.count() == 1) {
+            if (node.object.get("conjuncts")) |items| {
+                return separateAll(items, stored, text, depth);
+            }
+            if (node.object.get("bool")) |clauses| {
+                if (clauses != .object or clauses.object.count() == 0) return error.InvalidQueryRequest;
+                const must = clauses.object.get("must");
+                const filter = clauses.object.get("filter");
+                const required = @as(usize, @intFromBool(must != null)) + @intFromBool(filter != null);
+                if (required == clauses.object.count()) {
+                    if (must) |items| try separateAll(items, stored, text, depth);
+                    if (filter) |items| try separateAll(items, stored, text, depth);
+                    return;
+                }
+            }
+        }
+        if (try @import("antfly_local_sources").storage_db_query_search_exec.patternFilterContainsMatch(node, depth))
+            try text.append(node)
+        else
+            try stored.append(node);
+    }
+
+    fn separateAll(items: std.json.Value, stored: *std.json.Array, text: *std.json.Array, depth: u8) !void {
+        if (items != .array or items.array.items.len == 0) return error.InvalidQueryRequest;
+        for (items.array.items) |item| try separate(item, stored, text, depth + 1);
+    }
+
+    fn encode(a: std.mem.Allocator, nodes: []const std.json.Value) ![]const u8 {
+        if (nodes.len == 0) return "";
+        if (nodes.len == 1) return std.json.Stringify.valueAlloc(a, nodes[0], .{});
+        return std.json.Stringify.valueAlloc(a, .{ .conjuncts = nodes }, .{});
+    }
+};
+
 /// Read the primary document projection on the statement's retained owners.
 /// The input pages are short-lived. Hits borrow only the bounded merge arena,
 /// never the current page or a mutable owner response.
@@ -2135,6 +2168,7 @@ fn readJoinedSnapshot(
     view: *table_reads.JoinReadView,
     join: SupportedJoinRequest,
     left: []const std.json.Value,
+    prepared: []const StatementFilter,
 ) anyerror!RightJoinQueryResult {
     try ctx.ensureExecutionDeadline();
     const snapshot = view.joined_snapshot orelse return error.SqlStatementSnapshotRequired;
@@ -2143,20 +2177,13 @@ fn readJoinedSnapshot(
     } else return error.SqlStatementSnapshotRequired;
     const version = target.schema_version;
     const deadline = ctx.nativeExecutionDeadline();
-    // At this point the right predicate already includes the authenticated
-    // row policy. Push it to the retained owner and check the same predicate
-    // before retaining any projected result, including unmatched right rows.
     const filters = join.right_filters orelse SupportedJoinFilters{};
     const prefix: []const u8 = filters.filter_prefix orelse "";
     const limit = filters.limit orelse std.math.maxInt(usize);
-    const filter_json: []const u8 = if (filters.filter_query) |query|
-        query_contract.normalizePublicStoredFilterQueryAlloc(arena, query) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidQueryRequest,
-        }
-    else
-        "";
-    if (filters.filter_query != null and filter_json.len == 0) return error.InvalidQueryRequest;
+    if (prepared.len == 0) return error.InvalidQueryRequest;
+    const filter_json = prepared[0].stored;
+    const text = prepared[0].text;
+    if (text.len > 0 and !target.text_index) return error.SqlStatementSnapshotRequired;
     const Pattern = @import("antfly_local_sources").search_pattern_filter.PreparedPatternFilter;
     var predicate = if (filter_json.len != 0) Pattern.init(scratch, filter_json) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -2169,22 +2196,33 @@ fn readJoinedSnapshot(
             policy = try authorize(execution.ptr, join.right_table, target.table_id, version);
         }
     }
+    var candidates = try EqualityJoinIndex.init(scratch, left, join.left_field, deadline, ctx.cancellation);
+    defer candidates.deinit(scratch);
+    // Several left rows can refer to one document. Use the same exact
+    // half-open key range as a SQL point read, on the captured snapshot.
+    const point = statementLookupKey(join, &candidates);
     const cursor = try snapshot.open(scratch, .{
         .table = join.right_table,
         .table_id = target.table_id,
+        .from = point orelse "",
+        .to = if (point) |key| try std.mem.concat(arena, u8, &.{ key, &.{0} }) else "",
         .opts = .{
+            .inclusive_from = point != null,
+            .exclusive_to = point != null,
             .execution_deadline_ns = deadline,
             .cancellation = ctx.cancellation,
             .row_policy_principal_proof = policy.proof,
             .row_policy_database = policy.database,
             .include_documents = true,
             .filter_query_json = filter_json,
-            .relational_query = .{ .fields = &.{"_doc"}, .schema_version = version },
+            .relational_query = .{
+                .fields = &.{"_doc"},
+                .schema_version = version,
+                .text_filter = if (text.len != 0) .{ .query = text, .format = .statement_pattern } else null,
+            },
         },
     });
     defer cursor.deinit();
-    var candidates = try EqualityJoinIndex.init(scratch, left, join.left_field, deadline, ctx.cancellation);
-    defer candidates.deinit(scratch);
     var hits = std.json.Array.init(arena);
     var poller: JoinDeadlinePoller = .{ .deadline_ns = deadline, .cancellation = ctx.cancellation };
     var pages: usize = 0;
@@ -2238,7 +2276,7 @@ fn readJoinedSnapshot(
     try ctx.ensureExecutionDeadline();
     if (join.nested_join) |nested| {
         if (hits.items.len != 0 or nested.join_type == .right) {
-            const next = try readJoinedSnapshot(ctx, scratch, arena, view, nested.*, hits.items);
+            const next = try readJoinedSnapshot(ctx, scratch, arena, view, nested.*, hits.items, prepared[1..]);
             // Nested edges use the ordinary join algebra too. Enriching rows
             // in place would silently turn a filtered inner edge into a left
             // join and drop unmatched rows of a right edge. The entire shell
@@ -2247,7 +2285,15 @@ fn readJoinedSnapshot(
             return .{ .hits = merged.hits, .strategy_used = .broadcast, .distributed_execution = true, .groups_queried = cursor.groups_queried };
         }
     }
-    return .{ .hits = hits.items, .strategy_used = .broadcast, .distributed_execution = true, .groups_queried = cursor.groups_queried };
+    return .{ .hits = hits.items, .strategy_used = if (point != null) .index_lookup else .broadcast, .distributed_execution = true, .groups_queried = cursor.groups_queried };
+}
+
+fn statementLookupKey(join: SupportedJoinRequest, candidates: *const EqualityJoinIndex) ?[]const u8 {
+    if (join.operator != .eq or !join_model.joinSupportsIndexLookup(join) or
+        !std.mem.eql(u8, join.strategy_hint orelse "", "index_lookup") or candidates.strings.count() != 1) return null;
+    var keys = candidates.strings.keyIterator();
+    const key = keys.next().?.*;
+    return if (key.len == 0) null else key;
 }
 
 fn statementPartitionRows(
@@ -2302,6 +2348,27 @@ fn encodeStatementPartition(
     return bytes;
 }
 
+// The pinned reader has already enforced the predicates and row policy.
+// Use the actual inputs to the merge, including a filtered or empty RHS.
+fn planStatementJoin(join: SupportedJoinRequest, left_rows: usize, right_rows: usize, point: bool) PlannedJoinExecution {
+    const left: JoinTableStats = .{ .row_count = left_rows, .row_count_known = true };
+    const right: JoinTableStats = .{ .row_count = right_rows, .row_count_known = true };
+    var plan: PlannedJoinExecution = .{ .used_stats = true };
+    if (join_model.resolveJoinStrategyHint(RightJoinQueryResult.StrategyUsed, join, point)) |hint| {
+        plan.strategy = hint.strategy;
+        if (hint.shuffle_requested and join.operator == .eq) {
+            plan.strategy = .shuffle;
+            plan.shuffle_candidate = true;
+        } else {
+            plan.forced_broadcast_fallback = hint.forced_broadcast_fallback;
+        }
+    } else if (join.operator == .eq) {
+        chooseJoinExecutionStrategyWithStats(&plan, join, false, left_rows, 0, left, right);
+    }
+    estimateJoinPlanCosts(&plan, plan.strategy, left_rows, right_rows, right.estimatedSizeBytes());
+    return plan;
+}
+
 /// Workers receive the statement's materialized inputs only. Durable shuffle
 /// caches and independently acquired unmatched-row queries cannot serve a
 /// pinned statement. The coordinator validates the lease before delivery.
@@ -2317,6 +2384,7 @@ fn applyStatementShuffle(
     right: []const std.json.Value,
     fields: []const std.json.Value,
     appended: bool,
+    estimated: PlannedJoinExecution,
 ) !void {
     if (ctx.routing_session == null) return error.SqlStatementSnapshotRequired;
     var groups = (try DistributedRightJoinGroups.init(ctx, scratch, join.right_table, 1)) orelse return error.TopologyChanged;
@@ -2361,8 +2429,67 @@ fn applyStatementShuffle(
     result.hits = merged.items;
     try ctx.ensureExecutionDeadline();
     try join_model.applyJoinShellToResponse(alloc, response, result);
-    try maybeAttachJoinProfile(alloc, response, result.stats, .{ .strategy = .shuffle, .shuffle_partitions = count, .shuffle_candidate = true, .estimated_rows = @intCast(left.len) }, .shuffle, true, result.groups_queried);
+    var plan = estimated;
+    plan.shuffle_partitions = count;
+    estimateJoinPlanCosts(&plan, .shuffle, left.len, right.len, 0);
+    try maybeAttachJoinProfile(alloc, response, result.stats, plan, .shuffle, true, result.groups_queried);
     try maybeAttachJoinWorkerExecution(alloc, response, result);
+}
+
+test "distributed join pinned shuffle splits text membership from a mandatory stored grant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"conjuncts":[{"query":"tier:gold"},{"term":{"path":"tenant","term":"owned"}}]}
+    , .{});
+    const filter = try StatementFilter.prepare(a, .{ .filter_query = value });
+    errdefer std.debug.print("filter stored={s} text={s}\n", .{ filter.stored, filter.text });
+    try std.testing.expect(std.mem.indexOf(u8, filter.stored, "owned") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filter.text, "gold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filter.text, "owned") == null);
+    const mixed = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"disjuncts":[{"match":{"path":"tier","text":"gold"}},{"term":{"path":"tier","term":"silver"}}]}
+    , .{});
+    const either = try StatementFilter.prepare(a, .{ .filter_query = mixed });
+    try std.testing.expect(either.stored.len == 0);
+    try std.testing.expect(std.mem.indexOf(u8, either.text, "silver") != null);
+
+    const excluded = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"bool":{"must":[{"term":{"path":"tenant","term":"owned"}}],"must_not":[{"match":{"path":"tier","text":"silver"}}]}}
+    , .{});
+    const negative = try StatementFilter.prepare(a, .{ .filter_query = excluded });
+    try std.testing.expect(negative.stored.len == 0);
+    try std.testing.expect(std.mem.indexOf(u8, negative.text, "must_not") != null);
+    try std.testing.expect(std.mem.indexOf(u8, negative.text, "owned") != null);
+}
+
+test "distributed join pinned shuffle uses captured cardinalities without reopening a table" {
+    var join: SupportedJoinRequest = .{ .right_table = @constCast("customers"), .left_field = @constCast("customer_id"), .right_field = @constCast("_id") };
+    const large = join_model.join_broadcast_threshold_bytes / join_model.join_estimated_row_bytes + 1;
+    const small = planStatementJoin(join, 3, 2, false);
+    try std.testing.expect(small.used_stats and small.estimated_cost > 0);
+    try std.testing.expectEqual(.broadcast, small.strategy);
+    try std.testing.expectEqual(.broadcast, planStatementJoin(join, large, 0, false).strategy);
+    try std.testing.expectEqual(.shuffle, planStatementJoin(join, large, large, false).strategy);
+    join.strategy_hint = @constCast("broadcast");
+    try std.testing.expectEqual(.broadcast, planStatementJoin(join, large, large, false).strategy);
+    join.strategy_hint = @constCast("shuffle");
+    try std.testing.expectEqual(.shuffle, planStatementJoin(join, 3, 0, false).strategy);
+    join.strategy_hint = @constCast("index_lookup");
+    var keys = EqualityJoinIndex{};
+    defer keys.deinit(std.testing.allocator);
+    try keys.strings.put(std.testing.allocator, "customer", 0);
+    try std.testing.expectEqualStrings("customer", statementLookupKey(join, &keys).?);
+    try std.testing.expectEqual(.index_lookup, planStatementJoin(join, 3, 1, true).strategy);
+    join.join_type = .right;
+    try std.testing.expect(statementLookupKey(join, &keys) == null);
+    join.join_type = .inner;
+    try keys.strings.put(std.testing.allocator, "customer2", 1);
+    try std.testing.expect(statementLookupKey(join, &keys) == null);
+    const fallback = planStatementJoin(join, 3, 2, false);
+    try std.testing.expect(fallback.forced_broadcast_fallback);
+    try std.testing.expectEqual(.broadcast, fallback.strategy);
 }
 
 test "distributed join pinned shuffle carries empty right input without a legacy lookup target" {

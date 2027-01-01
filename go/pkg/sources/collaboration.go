@@ -443,6 +443,10 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	var removed map[string]bool
 	var providerState map[string]string
 	incremental := false
+	gmailCheckKey := ""
+	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "gmail" && !r.Preview && len(r.RetrySourceKeys) == 0 {
+		gmailCheckKey = "gmail-pending-parent/v1/" + workspaceSelectionKey(r)
+	}
 	switch c.ProviderName {
 	case ProviderSlack:
 		// Consume live history bodies while the page is in memory. A cached
@@ -457,6 +461,11 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	case ProviderDiscord:
 		refs, err = c.discordRefs(ctx, config)
 	case ProviderGoogleWorkspace:
+		if gmailCheckKey != "" && c.Cache != nil {
+			if err := c.pendingGmailParent(ctx, config, gmailCheckKey, nil); err != nil {
+				return Inventory{}, err
+			}
+		}
 		refs, removed, providerState, incremental, err = c.workspaceSelection(ctx, r, config)
 	}
 	if err != nil {
@@ -484,6 +493,12 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	for _, ref := range refs {
 		items, err := c.hydrate(ctx, r, config, ref, nil)
 		if err != nil {
+			// A parent can disappear before there is a manifest to audit.
+			// A 404 by itself cannot distinguish removal from lost access.
+			if changed, ok := err.(*ParentChangeError); ok && gmailCheckKey != "" &&
+				changed.account == ref.Container && changed.parent == ref.ID && changed.SelectionKey() != "" {
+				return Inventory{}, c.pendingGmailParent(ctx, config, gmailCheckKey, changed)
+			}
 			return Inventory{}, err
 		}
 
@@ -784,7 +799,15 @@ func (c *CollaborationConnector) Read(ctx context.Context, r Request, item Item)
 	for _, input := range items {
 		if input.ID == item.ID && (attachment == "" || configString(input.Metadata, "attachment_id") == attachment) {
 			if input.Revision != item.Revision {
-				return nil, &RevisionChangedError{Expected: item.Revision, Actual: input.Revision}
+				changed := &RevisionChangedError{Expected: item.Revision, Actual: input.Revision}
+				// A difference in extracted text alone cannot establish mailbox churn.
+				if c.ProviderName == ProviderGoogleWorkspace && ref.Resource == "gmail" {
+					old, current := configString(item.Metadata, "history_id"), configString(input.Metadata, "history_id")
+					if old != "" && current != "" && old != current {
+						return nil, &ParentChangeError{cause: changed, account: ref.Container, parent: ref.ID}
+					}
+				}
+				return nil, changed
 			}
 			return input.Bytes, nil
 		}

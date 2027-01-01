@@ -75,11 +75,11 @@ fn commitGeneratedGraphPublication(source: *Registry, input: Input, cohort: *con
     const a = input.allocator;
     const transaction = input.transaction;
     var transport: ParticipantTransport = undefined;
-    try transport.init(source.server);
+    const normalized = try source.context.platformDeadline();
+    try transport.init(source.server, normalized.deadline_ns);
     const worker = transport.worker();
     var authority = source.authority();
     authority.generated_source_seal = input.source_seal;
-    const normalized = try source.context.platformDeadline();
     const options: distributed.ExecuteOptions = .{ .fanout_io = source.server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
     const now = @import("antfly_platform").time.realtimeNs();
     const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);

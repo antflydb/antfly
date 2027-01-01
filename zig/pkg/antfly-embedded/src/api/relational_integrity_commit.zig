@@ -372,7 +372,7 @@ const Builder = struct {
     command_lists: std.ArrayList(std.ArrayList(planner.storage.Command)) = .empty,
     predicate_lists: std.ArrayList(std.ArrayList(types.TransactionVersionPredicate)) = .empty,
     work: std.ArrayList(*Work) = .empty,
-    by_row: std.StringHashMapUnmanaged(*Work) = .empty,
+    by_row: @import("../common/string_pointer_map.zig").StringPointerMap(Work) = .empty,
     queue: std.ArrayList(*Work) = .empty,
     final_references: std.ArrayList(FinalReference) = .empty,
     partial_rechecks: std.ArrayList(FinalPartial) = .empty,
@@ -2548,6 +2548,9 @@ pub fn preparationError(err: anyerror) anyerror {
         error.CatalogRoutingSnapshotTimeout,
         error.CatalogRoutingUnavailable,
         error.CatalogProjectionRefreshRequired,
+        // The FK directory can still be publishing when a new table first
+        // becomes visible. A failed preparation read has not sent a write.
+        error.CatalogOccupancyNotReady,
         error.MetadataSnapshotHeadMismatch,
         error.Timeout,
         error.NotLeader,
@@ -2580,7 +2583,7 @@ fn prepareWithCoverageOnce(alloc: Allocator, source: reads.TableReadSource, meta
 }
 
 test "distributed txn integrity preparation read barrier failure is precommit unavailability" {
-    inline for (.{ error.ReadUnavailable, error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.MetadataSnapshotHeadMismatch, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
+    inline for (.{ error.ReadUnavailable, error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogOccupancyNotReady, error.MetadataSnapshotHeadMismatch, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
         try std.testing.expectEqual(error.IntegrityCatalogUnavailable, preparationError(err));
     }
     try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, preparationError(error.DeadlineExceeded));

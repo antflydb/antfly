@@ -18,6 +18,8 @@
 //! runs after releasing it, including when a peer calls back concurrently.
 const std = @import("std");
 const snapshot_files = @import("../storage/snapshot_files.zig");
+const SnapshotFile = @import("../storage/retained_receipt.zig").SnapshotFile;
+const Snapshot = @import("application_snapshot.zig").Snapshot;
 const http = @import("antfly_local_sources").common_http_http_common;
 const replicated = @import("../common/replicated_write.zig");
 const route = @import("router.zig").peer_route;
@@ -55,8 +57,20 @@ pub fn Peer(comptime Log: type) type {
         };
 
         const VoterSnapshotTransfer = struct {
+            const Source = union(enum) {
+                data: Snapshot.TransferFile,
+                catalog: *SnapshotFile,
+
+                fn transfer(self: Source) Snapshot.TransferFile {
+                    return switch (self) {
+                        .data => |image| image,
+                        .catalog => |image| .{ .file = image.file },
+                    };
+                }
+            };
+
             mutex: std.Io.Mutex = .init,
-            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96, sent_until: u64 = 0 } = null,
+            image: ?struct { source: Source, index: u64, expires_ns: i96, sent_until: u64 = 0 } = null,
 
             // An active transfer can take longer than a minute. Only a new
             // high-water mark extends the pin, so duplicate requests and
@@ -69,7 +83,10 @@ pub fn Peer(comptime Log: type) type {
             }
 
             fn close(self: *VoterSnapshotTransfer, io: std.Io) void {
-                if (self.image) |image| image.file.close(io);
+                if (self.image) |image| switch (image.source) {
+                    .data => |image_file| image_file.file.close(io),
+                    .catalog => |source| source.release(),
+                };
                 self.image = null;
             }
         };
@@ -225,12 +242,20 @@ pub fn Peer(comptime Log: type) type {
         transport: http.RequestExecutor,
         handoff_application: ?*Checkpoint = null,
         handoff_archive_dir: ?std.Io.Dir = null,
+        /// Captured from the live projection or the retained archive when
+        /// mounting. Catalog transfers use their authenticated file owner.
+        native_policy: Snapshot.NativePolicy = .allow_native,
         learner_snapshot: ?LearnerSnapshot = null,
         /// Borrowed from the mounted replica for the life of the peer route.
         voter_snapshot_dir: ?std.Io.Dir = null,
+        catalog_snapshot: ?*SnapshotFile = null,
         voter_snapshot_transfers: [n]VoterSnapshotTransfer = @splat(.{}),
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
+        // Nonzero only inside applyProjectionLocked. The mutex excludes
+        // changes to the recorder for that entire interval.
+        applying_vote_bound: std.atomic.Value(u64) = .init(0),
+        projection_retry_after_ns: ?i96 = null,
         transport_mutex: std.Io.Mutex = .init,
         read_probes: ReadProbeBatch = .{},
         capability_probes: ReadProbeBatch = .{},
@@ -302,6 +327,14 @@ pub fn Peer(comptime Log: type) type {
             var range_storage: std.Io.Writer.Allocating = .init(a);
             defer range_storage.deinit();
             const message: Wire.Message = blk: {
+                // A fresh ordinary probe needs only the recorder's durable
+                // upper bound. It can linearize at this load while the
+                // application is busy. The reader still has to recover and
+                // apply the quorum prefix before it can serve a snapshot.
+                if (receiver == null and req.message == .read_probe) {
+                    const upper = self.applying_vote_bound.load(.seq_cst);
+                    if (upper != 0) break :blk .{ .read_bound = upper };
+                }
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
                 if (receiver) |node| {
@@ -476,11 +509,11 @@ pub fn Peer(comptime Log: type) type {
                 break :transfer .{
                     .key = key,
                     .request = req,
-                    .file = try image.dir.openFile(self.io, learner_snapshot_name, .{ .follow_symlinks = false }),
+                    .image = try self.native_policy.openTransfer(self.io, image.dir, learner_snapshot_name),
                 };
             };
-            defer transfer.file.close(self.io);
-            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file, null);
+            defer transfer.image.file.close(self.io);
+            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.image, null);
         }
 
         // Called with the peer mutex held, including for archived pieces.
@@ -508,7 +541,7 @@ pub fn Peer(comptime Log: type) type {
             };
         }
 
-        fn retainedSnapshot(self: *Self, a: std.mem.Allocator, req: Wire.Frame, inherited: bool) !?std.Io.File {
+        fn retainedSnapshot(self: *Self, a: std.mem.Allocator, req: Wire.Frame, inherited: bool) !?Snapshot.TransferFile {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const location: struct { std.Io.Dir, []const u8 } = if (inherited) resolved: {
@@ -521,8 +554,8 @@ pub fn Peer(comptime Log: type) type {
                 try self.authorizeSnapshot(a, req);
                 break :resolved .{ self.handoff_archive_dir orelse return null, archive_name };
             };
-            return location[0].openFile(self.io, location[1], .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => null,
+            return self.native_policy.openTransfer(self.io, location[0], location[1]) catch |err| switch (err) {
+                error.FileNotFound => return null,
                 else => return err,
             };
         }
@@ -530,13 +563,15 @@ pub fn Peer(comptime Log: type) type {
         fn handleHandoffSnapshot(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
             const limit = @min(req.message.handoff_snapshot, self.config.max_frame_bytes -| Wire.handoff_image_overhead, Wire.max_inline_handoff_snapshot_bytes);
             const image = if (inherited or self.handoff_archive_dir != null) blk: {
-                const file = (try self.retainedSnapshot(a, req, inherited)) orelse break :blk null;
+                const held = (try self.retainedSnapshot(a, req, inherited)) orelse break :blk null;
+                const file = held.file;
                 defer file.close(self.io);
                 const length = try file.length(self.io);
                 if (length > limit) break :blk null;
                 const bytes = try a.alloc(u8, @intCast(length));
                 errdefer a.free(bytes);
                 if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
+                try held.requireImage(bytes);
                 break :blk bytes;
             } else if (try self.handoffSnapshotPin(a, req, limit)) |pin| blk: {
                 defer pin.deinit();
@@ -555,7 +590,7 @@ pub fn Peer(comptime Log: type) type {
             });
         }
 
-        fn handoffArchive(self: *Self, a: std.mem.Allocator, req: Wire.Frame, inherited: bool) !?std.Io.File {
+        fn handoffArchive(self: *Self, a: std.mem.Allocator, req: Wire.Frame, inherited: bool) !?Snapshot.TransferFile {
             if (inherited or self.handoff_archive_dir != null) return self.retainedSnapshot(a, req, inherited);
             {
                 try self.mutex.lock(self.io);
@@ -568,7 +603,7 @@ pub fn Peer(comptime Log: type) type {
             try self.handoff_archive_mutex.lock(self.io);
             defer self.handoff_archive_mutex.unlock(self.io);
 
-            if (dir.openFile(self.io, archive_name, .{})) |archive| {
+            if (self.native_policy.openTransfer(self.io, dir, archive_name)) |archive| {
                 return archive;
             } else |err| switch (err) {
                 error.FileNotFound => {},
@@ -580,29 +615,41 @@ pub fn Peer(comptime Log: type) type {
             defer pin.deinit();
 
             const file = try snapshot_files.create(self.io, dir, archive_partial, .replace);
-            errdefer file.close(self.io);
-            defer dir.deleteFile(self.io, archive_partial) catch {};
+            var transferred = false;
+            defer if (!transferred) {
+                snapshot_files.discardStaging(self.io, dir, archive_partial, file);
+                file.close(self.io);
+            };
             pin.writeFile(self.io, file, self.config.key, limit) catch |err| switch (err) {
-                error.SnapshotTooLarge, error.ApplicationSnapshotUnavailable => {
-                    file.close(self.io);
-                    return null;
-                },
+                error.SnapshotTooLarge, error.ApplicationSnapshotUnavailable => return null,
                 else => return err,
             };
             try file.sync(self.io);
-            try std.Io.Dir.renamePreserve(dir, archive_partial, dir, archive_name, self.io);
+            const publication = try snapshot_files.pinStaging(self.io, dir, archive_partial, file);
+            const held = try self.native_policy.inspectTransfer(self.io, file);
+            _ = try snapshot_files.moveStaging(self.io, dir, publication, dir, archive_name, .preserve);
             try fs.syncDirectoryHandlePortable(self.io, dir);
-            return file;
+            transferred = true;
+            return held;
         }
 
         fn handleHandoffChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
             const file = try self.handoffArchive(a, req, inherited);
-            defer if (file) |archive| archive.close(self.io);
+            defer if (file) |archive| archive.file.close(self.io);
             return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file, null);
         }
 
+        /// Only during startup, while holding the peer mutex, or after
+        /// draining the router. Existing transfers retain their old file.
+        pub fn selectCatalogSnapshot(self: *Self, source: ?*SnapshotFile) void {
+            std.debug.assert(self.voter_snapshot_dir == null);
+            const prior = self.catalog_snapshot;
+            self.catalog_snapshot = if (source) |image| image.retain() else null;
+            if (prior) |old| old.release();
+        }
+
         fn voterSnapshotAnchor(self: *Self) !?@FieldType(Log.Compaction, "snapshot") {
-            if (self.voter_snapshot_dir == null or self.log.sealed != null) return null;
+            if ((self.voter_snapshot_dir == null and self.catalog_snapshot == null) or self.log.sealed != null) return null;
             _ = try self.log.voterHistoryConfig();
             return self.log.compacted_snapshot;
         }
@@ -627,19 +674,22 @@ pub fn Peer(comptime Log: type) type {
         /// Pin one immutable image per requesting voter. The open file
         /// survives unlink after a newer catalog checkpoint is published.
         /// Lock order is the requesting voter's transfer, then the peer.
-        fn openVoterSnapshot(self: *Self, transfer: *VoterSnapshotTransfer, index: u64, now: i96) !?std.Io.File {
+        fn openVoterSnapshot(self: *Self, transfer: *VoterSnapshotTransfer, index: u64, now: i96) !?Snapshot.TransferFile {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const snapshot = (try self.voterSnapshotAnchor()) orelse return null;
-            if (transfer.image) |image| if (image.index == index) return image.file;
+            if (transfer.image) |image| if (image.index == index) return image.source.transfer();
             if (snapshot.index != index) return null;
-            const file = self.voter_snapshot_dir.?.openFile(self.io, compaction_snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return null,
-                else => return err,
-            };
+            const source: VoterSnapshotTransfer.Source = if (self.catalog_snapshot) |image|
+                .{ .catalog = image.retain() }
+            else
+                .{ .data = self.native_policy.openTransfer(self.io, self.voter_snapshot_dir.?, compaction_snapshot_name) catch |err| switch (err) {
+                    error.FileNotFound => return null,
+                    else => return err,
+                } };
             transfer.close(self.io);
-            transfer.image = .{ .file = file, .index = index, .expires_ns = now + std.time.ns_per_min };
-            return file;
+            transfer.image = .{ .source = source, .index = index, .expires_ns = now + std.time.ns_per_min };
+            return source.transfer();
         }
 
         /// Called by background maintenance outside the peer mutex.
@@ -657,17 +707,19 @@ pub fn Peer(comptime Log: type) type {
             for (&self.voter_snapshot_transfers) |*transfer| transfer.close(self.io);
         }
 
-        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File, transfer: ?*VoterSnapshotTransfer) ![]u8 {
+        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?Snapshot.TransferFile, transfer: ?*VoterSnapshotTransfer) ![]u8 {
             var owned: ?[]u8 = null;
             defer if (owned) |bytes| a.free(bytes);
             const message: Wire.Message = piece: {
-                const file = archive orelse break :piece .handoff_snapshot_unavailable;
+                const held = archive orelse break :piece .handoff_snapshot_unavailable;
+                const file = held.file;
                 const total = try file.length(self.io);
                 const len = @min(chunk.limit, self.config.max_frame_bytes -| Wire.handoff_piece_overhead, total -| chunk.offset);
                 if (total > chunk.max_total or len == 0) break :piece .handoff_snapshot_unavailable;
                 var id: @TypeOf(correlation) = undefined;
                 if (total < id.len or try file.readPositionalAll(self.io, &id, total - id.len) != id.len)
                     return error.InvalidApplicationSnapshot;
+                try held.requireTrailer(total, id);
                 if (chunk.image_id) |expected| if (!std.meta.eql(expected, id)) break :piece .handoff_snapshot_unavailable;
                 const bytes = try a.alloc(u8, @intCast(len));
                 owned = bytes;
@@ -1246,6 +1298,61 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
         }
 
+        pub const FreshRequest = union(enum) { identified: u128, slot_bound: u64 };
+
+        /// The caller owns a fresh, private request ID or slot nonce. Identified
+        /// retries must use submitAfter so a prior attempt is never ruled out here.
+        /// Keep the binding check and the start of a new proposal under one
+        /// lock. If an earlier writer has bound this slot, only help that
+        /// writer. No bytes for the new request reach the WAL or the wire.
+        pub fn submitFreshAfter(self: *Self, prefix: u64, request: FreshRequest, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: ?*bool) !u64 {
+            try self.validateProposalSize(bytes.len);
+            const index = try std.math.add(u64, prefix, 1);
+            const value = switch (request) {
+                .identified => |id| Log.digest(id, bytes),
+                .slot_bound => |nonce| Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes),
+            };
+            const prior = if (submitted) |sent| sent.* else false;
+            var helping = false;
+            const started: Start = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (self.log.committed != prefix) return error.PrefixChanged;
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                if (try self.log.resumePreferred(index)) |bound| {
+                    if (bound.proposal.value != value) {
+                        helping = true;
+                        break :blk .{ .proposal = bound };
+                    }
+                }
+                if (submitted) |sent| sent.* = true;
+                break :blk switch (request) {
+                    .identified => |id| self.startLocked(prefix, id, bytes, false, value) catch |err| {
+                        if (err == error.PrefixChanged) if (submitted) |sent| {
+                            sent.* = prior;
+                        };
+                        return err;
+                    },
+                    .slot_bound => |nonce| switch (try self.log.proposeSlotBoundAfter(prefix, nonce, bytes)) {
+                        .committed => |at| .{ .committed = at },
+                        .proposal => |proposal| .{ .proposal = proposal.pending },
+                    },
+                };
+            };
+            const chosen = self.finishAfter(started, value, random, max_rounds) catch |err| {
+                if (err == error.PrefixChanged) if (submitted) |sent| {
+                    sent.* = prior;
+                };
+                if (helping) switch (err) {
+                    error.ProposalBudgetExhausted, error.QuorumUnavailable, error.PayloadUnavailable => return error.ProposalNotStarted,
+                    else => {},
+                };
+                return err;
+            };
+            if (submitted) |sent| sent.* = true;
+            return chosen;
+        }
+
         /// Submit within the authenticated key's original shard and
         /// incarnation. The log checks expiry at the slot that can execute.
         pub fn submitWindowedAfter(self: *Self, prefix: u64, key: WindowedKey, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
@@ -1317,6 +1424,10 @@ pub fn Peer(comptime Log: type) type {
                 defer self.unlockAfterMutation(protection);
                 const cfg = self.log.config;
                 const incarnation = cfg.incarnation orelse return error.ConflictingHandoff;
+                if (plan.protected_native) {
+                    if (plan.image_source != cfg.node) return error.InvalidHandoffPlan;
+                    try plan.requireCapture(raft_handoff.voterKey(self.config.key, cfg.group, cfg.node));
+                }
                 if (!cfg.ordered_membership or cfg.group != plan.source_group or cfg.epoch != plan.source_epoch or
                     cfg.application != plan.source_application or !std.mem.eql(u8, &incarnation, &plan.source_incarnation) or
                     !std.mem.eql(u64, &cfg.members, plan.source_voters))
@@ -1336,7 +1447,9 @@ pub fn Peer(comptime Log: type) type {
                 defer self.mutex.unlock(self.io);
                 break :blk try return_export.pin(self.alloc, self.log, application, destination, limits.entries);
             };
-            return capture.materialize(limits.snapshot_bytes);
+            const plan = capture.draft.plan;
+            const key = if (plan.protected_native) raft_handoff.voterKey(self.config.key, plan.source_group, plan.image_source.?) else null;
+            return capture.materializeForSource(limits.snapshot_bytes, key);
         }
 
         /// Verify the sealed log, application image and local receipts under
@@ -1898,7 +2011,7 @@ pub fn Peer(comptime Log: type) type {
                     else => return error.ApplicationDecoderUnavailable,
                 };
                 defer got.response.deinit(self.alloc);
-                if (!protocol.isMountedStatementFloor(got.message.statement_capability))
+                if (!protocol.supportsStatementDecoder(got.message.statement_capability))
                     return error.ApplicationDecoderUnavailable;
             }
         }
@@ -2018,6 +2131,8 @@ pub fn Peer(comptime Log: type) type {
 
         /// A staging hint only. Cutover obtains a new proof after marking.
         pub fn checkMaintenanceQuorum(self: *Self) !void {
+            // The only voter cannot leave a serving quorum behind.
+            if (n == 1) return error.ApplicationDecoderUnavailable;
             var others: [n - 1]u64 = undefined;
             var count: usize = 0;
             for (self.log.config.members) |node| {
@@ -2180,20 +2295,38 @@ pub fn Peer(comptime Log: type) type {
         /// A retained snapshot no longer freezes the owner. Complete a fresh
         /// read quorum, then check the historical hash in the applied history.
         pub fn validateRetainedPrefix(self: *Self, sink: anytype, expected: FrozenPrefix, random: std.Random, max_entries: usize, max_rounds: usize) !void {
+            return self.validateRetainedPrefixAt(sink, expected, null, random, max_entries, max_rounds);
+        }
+
+        /// For a surviving statement owner, prove the sealed handoff and
+        /// the original position under the same fresh successor quorum.
+        pub fn validateRetainedPrefixAt(self: *Self, sink: anytype, expected: FrozenPrefix, seal: ?@import("quepaxa").membership.Anchor, random: std.Random, max_entries: usize, max_rounds: usize) !void {
             const Capture = struct {
                 log: *Log,
                 expected: FrozenPrefix,
+                seal: ?@import("quepaxa").membership.Anchor,
 
-                pub fn open(capture: *@This(), applied: u64) !void {
-                    if (applied < capture.expected.index) return error.ReadUnavailable;
-                    const hash = capture.log.prefixHash(capture.expected.index) catch |err| switch (err) {
+                fn requireHash(capture: *@This(), index: u64, expected_hash: [32]u8) !void {
+                    const hash = capture.log.prefixHash(index) catch |err| switch (err) {
                         error.SnapshotRequired => return error.SqlRelationOwnerChanged,
                         else => return err,
                     };
-                    if (!std.mem.eql(u8, &hash, &capture.expected.hash)) return error.SqlRelationOwnerChanged;
+                    if (!std.mem.eql(u8, &hash, &expected_hash)) return error.SqlRelationOwnerChanged;
+                }
+
+                pub fn open(capture: *@This(), applied: u64) !void {
+                    if (applied < capture.expected.index) return error.ReadUnavailable;
+                    if (capture.seal) |parent| {
+                        if (!std.meta.eql(capture.log.config.parent, capture.seal) or
+                            capture.expected.index == 0 or capture.expected.index >= parent.index)
+                            return error.SqlRelationOwnerChanged;
+                        if (applied < parent.index) return error.ReadUnavailable;
+                        try capture.requireHash(parent.index, parent.hash);
+                    }
+                    try capture.requireHash(capture.expected.index, capture.expected.hash);
                 }
             };
-            var capture: Capture = .{ .log = self.log, .expected = expected };
+            var capture: Capture = .{ .log = self.log, .expected = expected, .seal = seal };
             // A fresh quorum may force application of a newer entry. A
             // busy writer cannot certify the prefix yet. Leave the old pin
             // in place for the caller's bounded authority check, without
@@ -2421,7 +2554,7 @@ pub fn Peer(comptime Log: type) type {
             // recoverable apply attempt. Cancellation resumes between entries.
             const protection = self.io.swapCancelProtection(.blocked);
             defer _ = self.io.swapCancelProtection(protection);
-            if (!try self.log.applyOneRetained(self.alloc, sink, retained)) return error.MissingReadyEntry;
+            if (!try self.applyProjectionLocked(sink, retained)) return error.MissingReadyEntry;
             if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
             remaining.* -= 1;
             return .advanced;
@@ -2437,7 +2570,31 @@ pub fn Peer(comptime Log: type) type {
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
             if (try self.resumeApplicationCompletion(sink)) return true;
-            return self.log.applyOne(self.alloc, sink);
+            return self.applyProjectionLocked(sink, null);
+        }
+
+        // All follower lanes, read repairs and proposal completions contend
+        // for the same apply lock. Re-decoding a large committed entry on
+        // every lane under ENOSPC can starve the voter's quorum probes.
+        // Share the cooldown without sleeping under the lock. Only the
+        // projection's replayable failure qualifies, never a WAL error.
+        fn applyProjectionLocked(self: *Self, sink: anytype, retained: ?*const Log.LearnedFrame) !bool {
+            if (self.projection_retry_after_ns) |deadline| {
+                if (std.Io.Clock.now(.awake, self.io).nanoseconds < deadline) return error.ApplyStorageFull;
+                self.projection_retry_after_ns = null;
+            }
+            // Application can take seconds while a cold index is being
+            // rebuilt. The log is read-only here. Publish the highest vote
+            // (which can exceed the committed and applied cursors), then
+            // withdraw it before releasing the lock, including on error.
+            const upper = if (self.log.sealed == null) self.log.readUpperBound() catch 0 else 0;
+            self.applying_vote_bound.store(upper, .seq_cst);
+            defer self.applying_vote_bound.store(0, .seq_cst);
+            return self.log.applyOneRetained(self.alloc, sink, retained) catch |err| {
+                if (@as(anyerror, err) == error.ApplyStorageFull)
+                    self.projection_retry_after_ns = std.Io.Clock.now(.awake, self.io).nanoseconds + 250 * std.time.ns_per_ms;
+                return err;
+            };
         }
     };
 }

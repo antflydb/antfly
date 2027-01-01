@@ -107,6 +107,30 @@ pub const Approval = struct {
 
     pub const encoded_size = @sizeOf(proof.ClassicalSignature) + @sizeOf(proof.Signature);
 
+    /// All approval routes use the enrolled voter and its typed cut. No
+    /// caller can select the signing domain or receive a partial approval.
+    pub fn issue(
+        a: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        voter: Voter,
+        cut: Cut,
+        root: *const @import("antfly_local_sources").storage_db_root_signing_identity.State,
+    ) !Approval {
+        if (root.root_incarnation != voter.physical_root or
+            !std.crypto.timing_safe.eql([32]u8, root.public_key, voter.classical_key))
+            return error.StoreRootEnrollmentChanged;
+        const message = try voter.message(cut);
+        const signer: @import("managed_checkpoint_signer.zig").Owner = .{
+            .incarnation = voter.physical_root,
+            .classical_public_key = voter.classical_key,
+        };
+        // The checkpoint signer checks the physical owner both before and
+        // after reading the PQ identity, including on membership retries.
+        const pq = try signer.sign(a, io, path, voter.pq_key_id, &message, .raft_checkpoint_policy_activation);
+        return .{ .classical = try root.sign(&message), .pq = pq };
+    }
+
     pub fn encode(self: *const Approval) [encoded_size]u8 {
         return self.classical ++ self.pq;
     }

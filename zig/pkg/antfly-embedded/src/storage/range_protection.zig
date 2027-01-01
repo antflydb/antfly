@@ -65,6 +65,16 @@ pub fn proofLess(a: Proof, b: Proof) bool {
     return if (id_order == .eq) std.mem.order(u8, &ai.digest, &bi.digest) == .lt else id_order == .lt;
 }
 
+/// Only the isolated capability marker may advance a statement owner's
+/// control position without a row timestamp. Legacy local activation also
+/// accepts a schema hint or write timestamp, which cannot enter this lane.
+pub fn requireStatementActivation(req: anytype) !void {
+    if (!req.activate_range_tracking or req.sync_level != .write or
+        req.timestamp_ns != 0 or req.schema_version != null)
+        return error.InvalidBatchRequest;
+    try validateRequest(req);
+}
+
 pub fn validateRequest(req: anytype) !void {
     if (req.range_guards.len != 0 and (req.transaction == null or req.transaction.? != .prepare)) {
         if (req.transaction != null) return error.InvalidBatchRequest;

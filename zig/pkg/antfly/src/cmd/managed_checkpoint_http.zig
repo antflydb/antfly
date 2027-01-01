@@ -148,15 +148,22 @@ pub const owner_limit = wire.checkpoint_owner_max_bytes;
 
 /// One HTTP attempt per local action. This endpoint never enters the
 /// metadata command client's retry and journal state machine.
-pub fn owner(a: A, io: std.Io, origin: []const u8, token: ?[]const u8, raw: []const u8) ![]u8 {
+pub fn owner(a: A, io: std.Io, context: Context, origin: []const u8, token: ?[]const u8, raw: []const u8) ![]u8 {
+    context.ensureActive() catch return error.CheckpointOwnerRequestNotSent;
     if (!wire.checkpointOwnerObject(a, raw)) return error.InvalidCheckpointOwnerRequest;
+    context.ensureActive() catch return error.CheckpointOwnerRequestNotSent;
     var source = try Source.initFor(a, io, origin, token, wire.checkpoint_owner, owner_limit);
     defer source.deinit(a);
-    return postOwner(&source.client.?, a, source.url, source.authorization, raw);
+    return postOwner(&source.client.?, a, context, source.url, source.authorization, raw);
 }
 
-fn postOwner(client: anytype, a: A, url: []const u8, authorization: []const u8, raw: []const u8) ![]u8 {
-    var response = requestOnce(client, .{}, url, authorization, raw, owner_limit) catch return error.CheckpointOwnerOutcomeUnknown;
+fn postOwner(client: anytype, a: A, context: Context, url: []const u8, authorization: []const u8, raw: []const u8) ![]u8 {
+    // Only pre-dispatch cancellation proves the owner did not act. Once the
+    // POST starts, retain its confirmed response or report an unknown outcome.
+    var response = requestOnce(client, context, url, authorization, raw, owner_limit) catch |err| switch (err) {
+        error.RaftMutationRequestNotSent => return error.CheckpointOwnerRequestNotSent,
+        else => return error.CheckpointOwnerOutcomeUnknown,
+    };
     defer response.deinit();
     switch (response.status.code) {
         200 => {},
@@ -304,6 +311,49 @@ test "managed checkpoint activation operator binds exact command, retries once a
     try t.expectError(error.MetadataMutationOutcomeUnknown, client.submit(&stub, a, context, &command));
 }
 
+test "managed checkpoint activation owner refuses expired requests without sending or retrying" {
+    const t = std.testing;
+    const Stub = struct {
+        attempts: usize = 0,
+        timeout_ms: u64 = 0,
+        stop: *std.atomic.Value(bool),
+        lose_reply: bool = false,
+
+        fn request(self: *@This(), _: httpx.Method, _: []const u8, options: httpx.RequestOptions) !httpx.Response {
+            self.attempts += 1;
+            self.timeout_ms = options.timeout_ms orelse 0;
+            try t.expect(!options.cancellation.?.isCancelled());
+            self.stop.store(true, .release);
+            try t.expect(options.cancellation.?.isCancelled());
+            if (self.lose_reply) return error.Canceled;
+            var result = httpx.Response.init(t.allocator, 200);
+            result.body = "{\"verified\":true}";
+            return result;
+        }
+    };
+    var signal = std.atomic.Value(bool).init(true);
+    var client: Stub = .{ .stop = &signal };
+    var context: Context = .{ .cancellation = local.api_operation.CancellationToken.fromAtomic(&signal) };
+    const url = "https://db" ++ wire.checkpoint_owner;
+    const body = "{\"inspect\":true}";
+    try t.expectError(error.CheckpointOwnerRequestNotSent, postOwner(&client, t.allocator, context, url, "Bearer sample", body));
+    signal.store(false, .release);
+    context.deadline_ns = 0;
+    try t.expectError(error.CheckpointOwnerRequestNotSent, postOwner(&client, t.allocator, context, url, "Bearer sample", body));
+    try t.expectEqual(0, client.attempts);
+    context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 10 * std.time.ns_per_s;
+    const reply = try postOwner(&client, t.allocator, context, url, "Bearer sample", body);
+    defer t.allocator.free(reply);
+    try t.expectEqualStrings("{\"verified\":true}", reply);
+    try t.expectEqual(1, client.attempts);
+    try t.expect(client.timeout_ms > 0 and client.timeout_ms <= 10_000);
+    try t.expect(context.isCancellationRequested());
+    signal.store(false, .release);
+    client.lose_reply = true;
+    try t.expectError(error.CheckpointOwnerOutcomeUnknown, postOwner(&client, t.allocator, context, url, "Bearer sample", body));
+    try t.expectEqual(2, client.attempts);
+}
+
 test "managed checkpoint activation owner sends exactly one pinned request and bounds both JSON objects" {
     const t = std.testing;
     const a = t.allocator;
@@ -311,8 +361,8 @@ test "managed checkpoint activation owner sends exactly one pinned request and b
     const url = try endpointFor(a, "https://db:443", wire.checkpoint_owner);
     defer a.free(url);
     try t.expectEqualStrings("https://db/db/v1/raft/checkpoint-policy/replacement/owner", url);
-    try t.expectError(error.InvalidCheckpointOrigin, owner(a, t.io, "http://db", "sample", valid));
-    try t.expectError(error.MissingApiKey, owner(a, t.io, "https://db", null, valid));
+    try t.expectError(error.InvalidCheckpointOrigin, owner(a, t.io, .{}, "http://db", "sample", valid));
+    try t.expectError(error.MissingApiKey, owner(a, t.io, .{}, "https://db", null, valid));
     const Stub = struct {
         count: usize = 0,
         status: u16 = 200,
@@ -335,13 +385,13 @@ test "managed checkpoint activation owner sends exactly one pinned request and b
         }
     };
     var client = Stub{};
-    const accepted = try postOwner(&client, a, url, "Bearer sample", valid);
+    const accepted = try postOwner(&client, a, .{}, url, "Bearer sample", valid);
     defer a.free(accepted);
     try t.expectEqualStrings(client.reply, accepted);
     try t.expectEqual(1, client.count);
     for ([_]u16{ 0, 202, 301, 307, 308, 409, 503 }) |code| {
         client = .{ .status = code };
-        try t.expectError(error.CheckpointOwnerOutcomeUnknown, postOwner(&client, a, url, "Bearer sample", valid));
+        try t.expectError(error.CheckpointOwnerOutcomeUnknown, postOwner(&client, a, .{}, url, "Bearer sample", valid));
         try t.expectEqual(1, client.count);
     }
     const large = try a.alloc(u8, owner_limit + 1);
@@ -350,9 +400,9 @@ test "managed checkpoint activation owner sends exactly one pinned request and b
     @memcpy(large[0..2], "{}");
     try t.expect(wire.checkpointOwnerObject(a, large[0..owner_limit]));
     for ([_][]const u8{ "[]", "", "{", "{}{}", large }) |invalid| {
-        try t.expectError(error.InvalidCheckpointOwnerRequest, owner(a, t.io, "https://db", null, invalid));
+        try t.expectError(error.InvalidCheckpointOwnerRequest, owner(a, t.io, .{}, "https://db", null, invalid));
         client = .{ .reply = invalid };
-        try t.expectError(error.CheckpointOwnerOutcomeUnknown, postOwner(&client, a, url, "Bearer sample", valid));
+        try t.expectError(error.CheckpointOwnerOutcomeUnknown, postOwner(&client, a, .{}, url, "Bearer sample", valid));
         try t.expectEqual(1, client.count);
     }
 }

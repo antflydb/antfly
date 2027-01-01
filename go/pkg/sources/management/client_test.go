@@ -56,6 +56,28 @@ func TestClientKeepsExplicitMountAndDoesNotRetryOrFollowRedirects(t *testing.T) 
 	}
 }
 
+func TestClientRejectsIncompleteRankedResponses(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusPartialContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"revision":"partial","hits":[{"item_id":"partial"}]}`)
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL+"/sources/v1", "token")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if catalog, err := client.RankedCatalog(t.Context(), 10, ""); err == nil || catalog.Revision != "" {
+				t.Errorf("accepted incomplete catalog: %#v, %v", catalog, err)
+			}
+			if result, err := client.RankedSearch(t.Context(), RankedRequest{}); err == nil || len(result.Hits) != 0 {
+				t.Errorf("accepted incomplete results: %#v, %v", result, err)
+			}
+		})
+	}
+}
+
 func TestClientRejectsUnsafeEndpoints(t *testing.T) {
 	for _, endpoint := range []string{"http://remote.example/sources/v1", "https://user:secret@example.com/sources/v1", "https://example.com?token=secret"} {
 		if _, err := NewClient(endpoint, "token"); err == nil {

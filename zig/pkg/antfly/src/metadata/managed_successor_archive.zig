@@ -536,7 +536,7 @@ fn retainedKeys(owner: A, scratch: A, reader: anytype, group: u64, members: coho
     const keys = try owner.alloc(signing.PqPublicKey, members.replicas.len);
     errdefer owner.free(keys);
     for (members.replicas, keys) |*member, *key| {
-        const public = (try hybrid.retainedRootVerifier(scratch, reader, group, member.identity, true)) orelse return error.InvalidCheckpointVerifier;
+        const public = try hybrid.retainedRootVerifier(scratch, reader, group, member.identity);
         key.* = public.*;
     }
     return keys;
@@ -1336,7 +1336,7 @@ pub fn requireArchivedFile(a: A, values: anytype, group: u64, floor: policy.Acti
     const where: Location = .{ .group = group, .data = floor.scope.data_group, .revision = index.published.revision };
     const slot = try Slot.decode(try reader.get(try where.at(&buf, first_slot + @as(u16, @intCast(plan.replica_id - 1)))));
     const next = try table_file.validateStored(a, group, try plan.key(&buf), slot.previous);
-    const public = (try hybrid.retainedRootVerifier(a, reader, group, plan.identity, true)) orelse return error.InvalidCheckpointVerifier;
+    const public = try hybrid.retainedRootVerifier(a, reader, group, plan.identity);
     try next.requireRetainedInstallation(&old, public);
 }
 
@@ -1812,6 +1812,40 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectError(error.NotFound, client.ArchiveDependencies.collect(&owner, a, context, &receipt));
         txn.removed = try parent.prior(0).at(&buf, index_part);
         try t.expectError(error.NotFound, client.ArchiveDependencies.collect(&owner, a, context, &receipt));
+
+        // Rejoining voter 3 displaced voter 2. The live keys still verify,
+        // but both cold admission and retirement inventory must resolve
+        // voter 2's original ML-DSA-87 binding for the signed transitions.
+        const enrollment = @import("store_root_enrollment.zig");
+        const retired = prior.replicas[1].identity;
+        const group = terminal.metadata_group;
+        const cluster = published.scope.metadata_incarnation;
+        const count = 1 + previous.row_count + second.row_count;
+        var root_buf: [256]u8 = undefined;
+        var pq_buf: [256]u8 = undefined;
+        const root_key = try enrollment.key(&root_buf, group, retired.store_id, retired.root_incarnation);
+        const pq_key = try enrollment.pqKey(&pq_buf, group, retired.store_id, retired.root_incarnation);
+        const Missing = enum { root, verifier, binding };
+        for (std.meta.tags(Missing)) |missing| {
+            txn.removed = switch (missing) {
+                .root => root_key,
+                .verifier => pq_key,
+                .binding => removed,
+            };
+            if (missing == .binding)
+                try owner.put(root_key, try std.json.Stringify.valueAlloc(owner.a, retired.legacy(), .{}));
+            const live = try retainedKeys(a, a, &owner, group, current.successor);
+            defer a.free(live);
+            for (keys, live) |*expected, *actual| try t.expectEqualSlices(u8, expected, actual);
+            try t.expectError(error.InvalidCatalogRecord, validateSnapshotRange(a, &owner, group, cluster, terminal.snapshot_index, data, count));
+            try t.expectError(error.InvalidCatalogRecord, client.ArchiveDependencies.collect(&owner, a, context, &receipt));
+            if (missing == .binding) try t.expect(owner.rows.remove(root_key));
+        }
+        txn.removed = removed;
+        try validateSnapshotRange(a, &owner, group, cluster, terminal.snapshot_index, data, count);
+        const restored = try client.ArchiveDependencies.collect(&owner, a, context, &receipt);
+        defer restored.deinit(a);
+        try t.expectEqualDeep(entries.pages, restored.pages);
         try t.expectEqual(1, owner.publications);
     }
 } else struct {};

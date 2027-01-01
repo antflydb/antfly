@@ -443,8 +443,12 @@ fn classifyError(err: anyerror) ErrorCode {
         error.ProtectedFieldKeyRequired,
         error.ProtectedFieldRequired,
         error.ProtectedFieldTooLarge,
+        error.ProtectedReadLimitExceeded,
         error.UndefinedColumn,
         error.UnknownColumn,
+        error.InvalidSqlSyntax,
+        error.InvalidSqlParameters,
+        error.SqlTypeMismatch,
         error.LiteFileKeyRequired,
         error.InvalidLiteWriteCipherPolicy,
         error.LiteWriteCipherPolicyMismatch,
@@ -457,7 +461,14 @@ fn classifyError(err: anyerror) ErrorCode {
         error.LsmDirectoryKeyRequired,
         error.LsmWalKeyRequired,
         error.InvalidArgument,
+        error.SqlResultTooLarge,
+        error.SqlProgramLimitExceeded,
+        error.SqlLimitExceeded,
+        error.SqlWorkingMemoryLimitExceeded,
+        error.RelationalRowResultTooLarge,
         error.SqlArraySubscriptError,
+        error.SqlCardinalityViolation,
+        error.SqlDivisionByZero,
         error.SqlInvalidTextRepresentation,
         error.RelationalExpressionOverflow,
         error.RelationalExpressionDivisionByZero,
@@ -575,6 +586,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.Busy,
         error.ContextSourceTableUnavailable,
         error.ResolverCurationConflict,
+        error.IndexRebuilding,
         error.IndexArtifactCleanupPending,
         error.WouldBlock,
         error.WriterLocked,
@@ -595,6 +607,8 @@ fn classifyError(err: anyerror) ErrorCode {
         error.FileLocksUnsupported,
         error.HardLinkedDatabase,
         error.GenerationFileLocksUnsupported,
+        error.UnsupportedSqlShape,
+        error.UnsupportedSqlExecution,
         error.RowPolicyAuthenticationRequired,
         error.RowPolicyAuthorityUnavailable,
         error.RowPolicyDenied,
@@ -661,6 +675,21 @@ test "run until idle no-progress error maps to a dedicated stalled ABI code, not
     );
 }
 
+test "managed SQL parameter and capability errors keep their public ABI classes" {
+    inline for (.{ error.InvalidSqlSyntax, error.InvalidSqlParameters, error.SqlTypeMismatch, error.SqlCardinalityViolation, error.SqlDivisionByZero }) |err| {
+        try std.testing.expectEqual(ErrorCode.invalid_argument, mapError(err));
+        try std.testing.expectEqualStrings(@errorName(err), std.mem.span(lastErrorDetail()));
+    }
+    inline for (.{ error.UnsupportedSqlExecution, error.UnsupportedSqlShape }) |err|
+        try std.testing.expectEqual(ErrorCode.unsupported, mapError(err));
+}
+
+test "embedded SQL work and result limits surface a bounded request error" {
+    inline for (.{ error.SqlResultTooLarge, error.SqlProgramLimitExceeded, error.SqlLimitExceeded, error.SqlWorkingMemoryLimitExceeded, error.RelationalRowResultTooLarge }) |err| {
+        try std.testing.expectEqual(ErrorCode.invalid_argument, mapError(err));
+    }
+}
+
 test "unauthenticated Lite access to an RLS table is a nonretryable capability error" {
     try std.testing.expectEqual(ErrorCode.unsupported, mapError(error.RowPolicyAuthenticationRequired));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.RowPolicyCatalogChanged));
@@ -671,6 +700,7 @@ test "unauthenticated Lite access to an RLS table is a nonretryable capability e
 }
 
 test "bounded Lite retirement admission is retryable while uncertain publication is not" {
+    try std.testing.expectEqual(ErrorCode.busy, mapError(error.IndexRebuilding));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.LiteRetirementBacklogExceeded));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.FileBusy));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.QueuedDependencyRejected));

@@ -28,6 +28,8 @@ test {
     _ = @import("api/schema_validation/plan_builder.zig");
     _ = @import("metadata/schema_validation/plan.zig");
     _ = @import("metadata/schema_validation/attestation.zig");
+    _ = @import("metadata/detached_proof.zig");
+    _ = @import("metadata/standalone_native_owner.zig");
     _ = @import("metadata/schema_validation/bootstrap.zig");
     _ = @import("api/logical_replication_publisher_attestation.zig");
     _ = @import("system_catalog/replication/installation.zig");
@@ -93,4 +95,5 @@ test "index alias metadata HTTP discovery" {
 // Activation coverage must be explicit in the focused worker target.
 test "statement recovery discovery" {
     _ = service;
+    _ = @import("metadata/quepaxa_catalog_runtime.zig");
 }

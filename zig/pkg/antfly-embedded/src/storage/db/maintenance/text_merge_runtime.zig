@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const write_stage_profile = @import("../../write_stage_profile.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -249,7 +250,9 @@ const PlatformTextMergeRuntime = struct {
     active_manual_turns: usize = 0,
     desired_running: std.atomic.Value(bool) = .init(false),
     paused: bool = false,
-    shutdown: bool = false,
+    // Changed under mutex. The merge borrows this flag until stopLocked
+    // joins every turn, including any foreground assistance.
+    shutdown: std.atomic.Value(bool) = .init(false),
     notified: bool = false,
     backpressure_events: u64 = 0,
     draining_producers: std.atomic.Value(usize) = .init(0),
@@ -434,7 +437,7 @@ const PlatformTextMergeRuntime = struct {
         } else {
             const io = self.io orelse return;
             self.mutex.lockUncancelable(io);
-            self.shutdown = false;
+            self.shutdown.store(false, .release);
             self.mutex.unlock(io);
             self.signalProducerAdmissionChanged();
         }
@@ -464,7 +467,7 @@ const PlatformTextMergeRuntime = struct {
         const io = self.io orelse return error.MissingBackendRuntimeIo;
         if (builtin.is_test and consumeTestStartFailure()) return error.TestTransientMaintenanceRestart;
         self.mutex.lockUncancelable(io);
-        self.shutdown = false;
+        self.shutdown.store(false, .release);
         self.notified = true;
         self.mutex.unlock(io);
         self.future = try (try self.backend_runtime.?.maintenanceScheduler()).register(self, workerStep);
@@ -475,7 +478,7 @@ const PlatformTextMergeRuntime = struct {
         const had_work = self.future != null or self.assisted_merges != null;
         if (builtin.is_test) test_stop_entered.store(true, .release);
         self.mutex.lockUncancelable(io);
-        self.shutdown = true;
+        self.shutdown.store(true, .release);
         self.notified = true;
         self.cond.broadcast(io);
         self.mutex.unlock(io);
@@ -532,7 +535,7 @@ const PlatformTextMergeRuntime = struct {
             // the lifecycle lock while draining active producer calls.
             if (!self.lifecycle_mutex.tryLock()) return false;
             defer self.lifecycle_mutex.unlock();
-            if (self.paused or self.shutdown) return false;
+            if (self.paused or isShutdown(self)) return false;
             // Retain at most the active/last cohort, rather than accumulating
             // one group allocation per historical merge until shutdown.
             var link = &self.assisted_merges;
@@ -580,7 +583,7 @@ const PlatformTextMergeRuntime = struct {
             registered.release();
             self.mutex.lockUncancelable(io);
             self.active_assistance -= 1;
-            if (self.shutdown) self.cond.broadcast(io);
+            if (isShutdown(self)) self.cond.broadcast(io);
             self.mutex.unlock(io);
         }
         const waited = registered.done.wait(io);
@@ -609,7 +612,7 @@ const PlatformTextMergeRuntime = struct {
         // Never acquire lifecycle_mutex here: an assisting producer's fallback
         // must be able to exit while stop() holds it waiting for producers.
         self.mutex.lockUncancelable(io);
-        if (self.shutdown) {
+        if (isShutdown(self)) {
             self.mutex.unlock(io);
             return false;
         }
@@ -618,7 +621,7 @@ const PlatformTextMergeRuntime = struct {
         defer {
             self.mutex.lockUncancelable(io);
             self.active_manual_turns -= 1;
-            if (self.shutdown) self.cond.broadcast(io);
+            if (isShutdown(self)) self.cond.broadcast(io);
             self.mutex.unlock(io);
         }
         // Explicit manual turns retain their caller's I/O/cancellation context,
@@ -637,7 +640,7 @@ const PlatformTextMergeRuntime = struct {
         while (!self.apply_mutex.tryLockExclusive()) {
             if (started.* == null) started.* = self.backpressureNowNs();
             self.mutex.lockUncancelable(io);
-            const urgent = self.shutdown or self.admission_closed or self.producer_admission_head != null;
+            const urgent = isShutdown(self) or self.admission_closed or self.producer_admission_head != null;
             self.mutex.unlock(io);
             if (urgent or self.draining_producers.load(.acquire) != 0 or self.backpressureExpired(started.*.?)) break;
             if (builtin.is_test) test_publication_grace.store(true, .release);
@@ -713,6 +716,9 @@ const PlatformTextMergeRuntime = struct {
             while (!test_release_after_task_begin.load(.acquire)) std.testing.io.sleep(.fromNanoseconds(1), .awake) catch {};
         }
 
+        // Cancel only for lifecycle shutdown. Normal scheduler wakeups
+        // can cancel I/O independently while this owner is still serving.
+        task.cancellation = CancellationToken.fromAtomic(&self.shutdown);
         const execute_fd_epoch = self.native_storage_pool.admissionEpoch();
         var result = executeTextMergeTaskForRuntime(work_alloc, &task) catch |err| {
             // Once a task has borrowed an index runtime it must retire its
@@ -945,7 +951,7 @@ const PlatformTextMergeRuntime = struct {
         defer if (producer_io) |io| {
             self.mutex.lockUncancelable(io);
             self.active_producers -= 1;
-            if (self.shutdown) self.cond.broadcast(io);
+            if (isShutdown(self)) self.cond.broadcast(io);
             self.mutex.unlock(io);
         };
         if (builtin.is_test and test_wait_for_producer_shutdown.swap(false, .acq_rel)) {
@@ -1423,10 +1429,7 @@ fn workerStep(runtime: *TextMergeRuntime) ?u64 {
 }
 
 fn isShutdown(runtime: *TextMergeRuntime) bool {
-    const io = runtime.io orelse return runtime.shutdown;
-    runtime.mutex.lockUncancelable(io);
-    defer runtime.mutex.unlock(io);
-    return runtime.shutdown;
+    return runtime.shutdown.load(.acquire);
 }
 
 fn lockApplyExclusive(lock: *apply_rw_lock_mod.ApplyRwLock) void {

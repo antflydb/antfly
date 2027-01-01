@@ -807,7 +807,7 @@ pub const Server = struct {
         try self.server.start();
     }
 
-    pub fn writeAgentBackup(self: *Server, dir: std.Io.Dir, name: []const u8, limit: u64, request: @import("antfly_local_sources").api_operation.RequestContext) !void {
+    pub fn writeAgentBackup(self: *Server, dir: std.Io.Dir, name: []const u8, limit: u64, request: @import("antfly_local_sources").api_operation.RequestContext) !@import("agent_backup.zig").Registration {
         const host = self.agent_host orelse return error.MissingAgentPlacement;
         const peer = &host.voter.peer;
         for (0..3) |_| {
@@ -817,10 +817,10 @@ pub const Server = struct {
                 else => return err,
             };
             defer cut.deinit();
-            try cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
+            const published = try cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
             const grant = cut.catalog.grant;
             std.log.info("paired agent backup cut index={d} metadata_group={d} metadata_incarnation={s} agent_group={d} agent_incarnation={s}", .{ cut.catalog.index, grant.metadata_group, &grant.metadata_incarnation, grant.agent_group, &grant.agent_incarnation });
-            return;
+            return published;
         }
         return error.AgentBackupCatalogChanged;
     }
@@ -1586,6 +1586,7 @@ pub fn runFromIterator(
         // cancellation alone only reaches the next cancellable I/O call.
         activation.stopping.store(true, .release);
         activation_tasks.cancel(setup_io.io());
+        if (activation.publication) |*registration| registration.deinit();
     }
     if (server.agent_host) |v| try activation_tasks.concurrent(setup_io.io(), AgentActivation.run, .{ &activation, v });
 
@@ -1890,6 +1891,7 @@ test "QuePaxa merge recovery starts after changing initial placement to Raft" {
 const AgentActivation = struct {
     server: *Server,
     backup_path: ?[]const u8,
+    publication: ?@import("agent_backup.zig").Registration = null,
     stopping: std.atomic.Value(bool) = .init(false),
     failure: std.atomic.Value(u16) = .init(0),
 
@@ -1951,7 +1953,7 @@ const AgentActivation = struct {
             .cancellation = .fromAtomic(&self.stopping),
         };
         while (true) {
-            self.server.writeAgentBackup(parent, std.fs.path.basename(path), limit, request) catch |err| switch (err) {
+            self.publication = self.server.writeAgentBackup(parent, std.fs.path.basename(path), limit, request) catch |err| switch (err) {
                 error.AgentBackupCatalogChanged,
                 error.MetadataLinearizableReadTimeout,
                 error.QuorumUnavailable,

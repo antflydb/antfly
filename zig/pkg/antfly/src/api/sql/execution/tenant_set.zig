@@ -162,12 +162,7 @@ pub const State = struct {
             if (self.route.op == .insert) {
                 if (!item.unique_absence or item.expected_version != 0 or item.row == null) return error.Forbidden;
             } else if (item.unique_absence or item.expected_version == 0 or (x.table.storage_mode == .document and item.expected_content_digest == null) or (item.row == null) != (self.route.op == .delete)) return error.Forbidden;
-            guard.* = .{ .key = item.key, .unique_absence = item.unique_absence, .expected_version = item.expected_version, .expected_content_digest = item.expected_content_digest, .expected_mutation_revision = item.expected_mutation_revision, .row_policy_requirement = switch (self.route.op) {
-                .insert => .insert_select,
-                .update => .update_select,
-                .delete => .delete_select,
-                else => unreachable,
-            } };
+            guard.* = .{ .key = item.key, .unique_absence = item.unique_absence, .expected_version = item.expected_version, .expected_content_digest = item.expected_content_digest, .expected_mutation_revision = item.expected_mutation_revision, .row_policy_requirement = try self.route.sqlRequirement() };
             if (item.row) |row| {
                 if (data.inserts.object.contains(item.key)) return error.VersionConflict;
                 try data.inserts.object.put(a, item.key, row);
@@ -205,7 +200,7 @@ pub const State = struct {
         try tx.pinOwners(a, self.cuts, control, null);
         for (self.sources.values()) |source| try tx.pin(a, source);
         const Request = local.api_distributed_txn_contract.TableCommitRequest;
-        var target: Request = .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
+        var target: Request = .{ .source_producer = .ordinary, .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
         // Resolve relational UNIQUE owner claims through normal integrity
         // preparation. The private grant is a predicate-only participant,
         // never a primary mutation or a table available to the SQL binder.
@@ -219,11 +214,9 @@ pub const State = struct {
                 parts[0].row_policy_principal_proof.len == 0) return error.Forbidden;
             target = parts[0];
         }
-        const cut = self.cuts.cuts.get(table.id) orelse return error.Forbidden;
-        if (table.storage_mode == .document or cut.writer_version == 1) {
-            target.row_policy_principal_proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, if (cut.writer_version == 1) .tenant_sql_v1 else .sql_write) orelse return error.Forbidden;
-            target.row_policy_database = "default";
-            target.row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s));
+        const purpose = try docs.writerPurpose(self.cuts, table.id, .sql_dml);
+        if (table.storage_mode == .document or purpose == .tenant_sql_v1) {
+            try x.bindWriteProof(a, &target, purpose);
         }
         try authorizeNative(self.adapter, x, self.route.op);
         if (checkpoint != null) try authorizeNative(self.adapter, x, .delete);
@@ -231,10 +224,25 @@ pub const State = struct {
         try x.grant.recheck(try grants.capture(a, x.server, x.caller.*, x.context));
         try x.context.ensureActive();
         const writer = x.server.table_writes orelse return error.ReadUnavailable;
-        const receipt = try writer.commitTransactionWithCancellation(a, &.{
+        if (table.storage_mode == .document) target.source_producer = .ordinary;
+        const tables = [_]Request{
             target,
-            .{ .table_name = control, .predicates = tx.guards.items, .writes = tx.writes.items, .deletes = tx.deletes },
-        }, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
+            tx.participant(control),
+        };
+        const mixed = if (table.storage_mode == .relational and x.server.cfg.deployment_mode != .standalone) blk: {
+            // Gateway users have no local SQL role. The service may coordinate
+            // this one authorized statement only with the signed row proof and
+            // the live grant pinned in the same transaction, including deletes.
+            const actor: @import("../../../system_catalog/prepared_transactions.zig").Actor = if (x.caller.gateway_policy) |gateway| gateway_actor: {
+                if (gateway.admitted_table != table.id or !x.grant.gateway_sql_writes or target.row_policy_principal_proof.len == 0)
+                    return error.Forbidden;
+                try requireGrantPin(x.grant, tx.guards.items);
+                break :gateway_actor .{ .session_user = .bootstrap, .credential = "" };
+            } else try @import("../recovery/authorization_recovery.zig").actor(x.server, x.caller.*);
+            break :blk try @import("../../mutation_constraints.zig").commitMixedIfNeeded(x.server, a, x.context, actor, &tables);
+        } else null;
+        const receipt = mixed orelse (try writer.commitTransactionWithCancellation(a, &tables, .write, x.context.cancellation)) orelse
+            return error.SqlMutationOutcomeUnknown;
         const commit = switch (receipt) {
             .conflict => return error.VersionConflict,
             .committed => |c| c,
@@ -257,6 +265,43 @@ pub const State = struct {
 
     const callbacks: catalog.Backend.VTable = .{ .resolve = resolve, .generate_row_id = generateRowId, .scan = scan, .open_scan = cursor, .open_statement = statement, .prepare_mutations = prepare, .mutate = publish, .mutate_prepared = publish, .checkpoint = check };
 };
+
+pub fn requireGrantPin(grant: @import("tenant_grant.zig").Cut, predicates: []const local.storage_db_types.TransactionVersionPredicate) !void {
+    if (grant.version == 0 or grant.grant_key.len == 0 or grant.grant_digest == null) return error.Forbidden;
+    for (predicates) |guard| {
+        if (!std.mem.eql(u8, guard.key, grant.grant_key)) continue;
+        if (guard.unique_absence or guard.expected_version != grant.version or
+            !std.meta.eql(guard.expected_content_digest, grant.grant_digest)) return error.Forbidden;
+        return;
+    }
+    return error.Forbidden;
+}
+
+test "mounted SQL original prepared transactions require the authorized gateway grant version and digest" {
+    const grant: @import("tenant_grant.zig").Cut = .{
+        .grant_key = "tenant/grant",
+        .grant_digest = @splat(2),
+        .version = 4,
+        .revision = 1,
+        .audience_id = "tenant",
+    };
+    const valid: local.storage_db_types.TransactionVersionPredicate = .{
+        .key = grant.grant_key,
+        .expected_version = grant.version,
+        .expected_content_digest = grant.grant_digest,
+    };
+    try requireGrantPin(grant, &.{valid});
+    try std.testing.expectError(error.Forbidden, requireGrantPin(grant, &.{}));
+    var invalid = valid;
+    invalid.expected_version += 1;
+    try std.testing.expectError(error.Forbidden, requireGrantPin(grant, &.{invalid}));
+    invalid = valid;
+    invalid.expected_content_digest = @splat(3);
+    try std.testing.expectError(error.Forbidden, requireGrantPin(grant, &.{invalid}));
+    invalid = valid;
+    invalid.key = "other/grant";
+    try std.testing.expectError(error.Forbidden, requireGrantPin(grant, &.{invalid}));
+}
 
 // Resolved SQL privilege information also exists on tables where the
 // caller holds explicit native permissions. Require both the live native

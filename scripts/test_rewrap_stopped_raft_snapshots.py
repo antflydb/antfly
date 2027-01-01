@@ -168,6 +168,61 @@ def test_resume_each_retained_name(stopped):
     assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
 
 
+@pytest.mark.parametrize("fault", [None, "drop", "reply", "retry"])
+def test_return_approval_persists_across_snapshot_rewrap(
+    stopped, tmp_path, monkeypatch, fault
+):
+    from test_verify_retained_backup_keys import history_transfer
+
+    _, args, writes = stopped
+    original = rotation.native_report
+    binding = dict(
+        cut=25, plan_sha256="ef" * 32, receipt_set_sha256="cd" * 32, receipt_count=3
+    )
+
+    def native(command, timeout):
+        row = original(command, timeout)
+        row.update(
+            history_transfer(
+                group=17,
+                backend="raft",
+                index=row["index"],
+                scope=row["transfer_scope"],
+            )
+        )
+        for role, descriptor in row["transfer_dependencies"].items():
+            row[f"{role}_key_id"] = descriptor["key_reference"] = "transfer"
+        row["native_return"] = dict(binding)
+        if fault == "reply" and row["changed"]:
+            row["native_return"]["receipt_count"] += 1
+        if writes and not row["changed"] and row["wrapping_key_id"] == "new":
+            if fault == "drop":
+                row.pop("native_return")
+            elif fault == "retry":
+                row["native_return"]["receipt_set_sha256"] = "ff" * 32
+        return row
+
+    monkeypatch.setattr(rotation, "native_report", native)
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(rotation.run(args[: args.index("--plan")])))
+    args[-1] = hashlib.sha256(plan.read_bytes()).hexdigest()
+    if fault == "reply":
+        with pytest.raises(ValueError, match="rewrap changed snapshot identity"):
+            rotation.run([*args, "--advance"])
+    else:
+        assert len(rotation.run([*args, "--advance"])["pending"]) == 1
+        if fault:
+            with pytest.raises(ValueError, match="snapshot differs from approved cut"):
+                rotation.run([*args, "--advance"])
+        else:
+            done = rotation.run([*args, "--advance"])
+            assert not done["pending"] and rotation.run(args) == done
+            assert all(
+                row["native_return"] == binding for row in done["snapshots"].values()
+            )
+    assert len(writes) == (1 if fault else 2)
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -318,6 +373,51 @@ def test_snapshot_retry_rechecks_approval_before_next_name(
         with pytest.raises(ValueError, match="changed"):
             rotation.run([*args, "--advance"])
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize("change", ["contents", "relink"])
+def test_recheck_installed_snapshot_before_next_name(
+    stopped, monkeypatch, tmp_path, change
+):
+    root, args, writes = stopped
+    native = rotation.native_report
+    advance = [*args, "--advance", "--batch-size", "2"]
+    live = root / "snapshots/state-27-2.snap"
+    original = live.read_bytes()
+    expected = None
+
+    def disturb(command, timeout):
+        nonlocal expected
+        receipt = native(command, timeout)
+        if receipt["changed"] and len(writes) == 1:
+            target = writes[0]
+            expected = target.read_bytes()
+            # The installed path still has the expected size and frame header.
+            if change == "contents":
+                target.write_bytes(expected[:-1] + b"!")
+        return receipt
+
+    pin = rotation.pin_inventory_file
+
+    def relink(path, generation, cache):
+        result = pin(path, generation, cache)
+        if change == "relink" and path == writes[0]:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(expected)
+            replacement.replace(path)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rotation, "native_report", disturb)
+        patch.setattr(rotation, "pin_inventory_file", relink)
+        with pytest.raises(ValueError, match="changed during rotation"):
+            rotation.run(advance)
+    assert len(writes) == 1
+    assert live.read_bytes() == original
+    # Once the verified retained image is back, resume at the untouched name.
+    writes[0].write_bytes(expected)
+    assert rotation.run(advance)["pending"] == []
+    assert len(writes) == 2 and writes[1] == live
 
 
 def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
@@ -664,3 +764,35 @@ def test_snapshot_approval_withdrawn_during_scan(
     assert len(rotation.run(args)["pending"]) == 2 - committed
     assert rotation.run(advance)["pending"] == []
     assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
+
+
+@pytest.mark.parametrize(
+    "flags,reason",
+    [
+        (["--batch-size", "2", "--max-rows", "1"], "row limit"),
+        (["--max-bytes", "1"], "byte limit"),
+        (["--memory-bytes", "1048576"], "maintenance limits"),
+        (["--timeout-seconds", "-1"], "lifecycle timeout"),
+    ],
+)
+def test_stopped_snapshot_admits_limits_before_replacement(stopped, flags, reason):
+    _, args, writes = stopped
+    with pytest.raises(ValueError, match=reason):
+        rotation.run([*args, "--advance", *flags])
+    assert not writes
+
+
+def test_snapshot_commands_spend_the_remaining_turn(stopped, monkeypatch):
+    _, args, writes = stopped
+    native = rotation.native_report
+    timeouts = []
+
+    def report(command, timeout):
+        timeouts.append(timeout)
+        return native(command, timeout)
+
+    monkeypatch.setattr(rotation, "native_report", report)
+    rotation.run([*args, "--advance", "--timeout-seconds", "10"])
+    assert len(writes) == 1 and len(timeouts) > 1
+    assert all(0 < value <= 10 for value in timeouts)
+    assert sorted(timeouts, reverse=True) == timeouts

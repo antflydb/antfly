@@ -2169,7 +2169,7 @@ test "storage.hot_standby pending acknowledgement preserves batch and replay tai
     try std.testing.expectEqualStrings("{\"title\":\"pending-tail\"}", local.json);
 }
 
-test "db transaction HA retry drains durable mirror outbox" {
+test "storage.hot_standby db transaction HA retry drains durable mirror outbox" {
     const alloc = std.testing.allocator;
     var db_path_tmp = try TestDirectory.init("db");
     defer db_path_tmp.cleanup();
@@ -2184,15 +2184,27 @@ test "db transaction HA retry drains durable mirror outbox" {
     const replication_slots_path = replication_slots_path_tmp.path().ptr;
     defer cleanupTempDir(replication_slots_path);
 
-    var primary = try hot_standby_primary_mod.Primary.open(alloc, replication_log_path, replication_slots_path, .{
-        .cluster_id = 263,
-        .shard_id = 4,
-        .table_id = 10,
-        .timeline_id = 1,
-        .epoch = 1,
-    }, .{});
-    defer primary.close();
-    try primary.createSlot("standby-a", 0);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"source","keys":[{"id":"source","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "keys.json", alloc);
+    defer alloc.free(path);
+    var writer = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = alloc, .io = io, .path = path };
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 10, .shard_id = 4, .range_id = 4 },
+        .primary_backend = .{ .lsm = .{ .directory_key = .{ .io = io, .owner = "tx-table", .provider = writer.provider(), .index_format = .graph } } },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+    };
+    const identity: hot_standby_primary_mod.Identity = .{ .cluster_id = 263, .shard_id = 4, .table_id = 10, .timeline_id = 1, .epoch = 1 };
+    const log_options: hot_standby_primary_mod.OpenOptions = .{
+        .replication_log_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = path, .owner = "tx-log" } } },
+        .slot_store_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = path, .owner = "tx-slots" } } },
+    };
     const AckOnRetry = struct {
         calls: usize = 0,
         fn wait(ctx: *anyopaque, active_primary_ctx: *anyopaque, target_lsn: u64, _: hot_standby_primary_mod.SyncPolicy) !void {
@@ -2205,39 +2217,73 @@ test "db transaction HA retry drains durable mirror outbox" {
     };
     var ack = AckOnRetry{};
     const standby_names = [_][]const u8{"standby-a"};
-    var db = try DB.open(alloc, std.mem.span(db_path), .{
-        .replication_async_batch_mirror = hot_standby_publisher_adapter.bindMirror(&primary, .{
-            .sync_policy = .{
-                .mode = .remote_write,
-                .standby_names = &standby_names,
-                .failure_policy = .block,
-            },
-            .sync_wait_ctx = &ack,
-            .sync_wait_fn = AckOnRetry.wait,
-        }),
-        .start_index_workers = false,
-    });
+    const config: hot_standby_publisher_adapter.Options = .{
+        .sync_policy = .{ .mode = .remote_apply, .standby_names = &standby_names, .failure_policy = .block },
+        .sync_wait_ctx = &ack,
+        .sync_wait_fn = AckOnRetry.wait,
+    };
+
+    const txn_id = pending: {
+        var stream = try hot_standby_primary_mod.Primary.open(alloc, replication_log_path, replication_slots_path, identity, log_options);
+        defer stream.close();
+        try stream.createSlot("standby-a", 0);
+        var configured = options;
+        configured.replication_async_batch_mirror = hot_standby_publisher_adapter.bindMirror(&stream, config);
+        var owner = try DB.open(alloc, std.mem.span(db_path), configured);
+        defer owner.close();
+        const id = try owner.beginTransaction(20_000);
+        try owner.writeTransaction(id, .{ .writes = &.{.{
+            .key = "doc:ha-txn",
+            .value = "{\"title\":\"committed\"}",
+        }} });
+        try std.testing.expectError(error.InjectedMirrorWaitFailure, owner.commitTransaction(id, 20_001));
+        try std.testing.expectEqual(transactions_mod.TxnStatus.committed, try owner.getTransactionStatus(id));
+        try std.testing.expectEqual(@as(u64, 1), stream.lastLsn());
+        break :pending id;
+    };
+
+    // A cold retry must retain the original publisher, managed directories
+    // and acknowledgement requirement even though the local commit succeeded.
+    var primary = try hot_standby_primary_mod.Primary.open(alloc, replication_log_path, replication_slots_path, identity, log_options);
+    defer primary.close();
+    var db = try DB.open(alloc, std.mem.span(db_path), options);
     defer db.close();
+    const mirror = hot_standby_publisher_adapter.bindMirror(&primary, config);
+    const key = transactions_mod.makeTransactionReplicationBatchOutboxKey(txn_id);
+    const raw = try db.core.store.get(alloc, &key);
+    defer alloc.free(raw);
+    const pending = try durable_outbox.decodeDurableReplicationOutbox(raw);
+    try std.testing.expectEqual(@as(u64, 1), pending.from_lsn);
+    try std.testing.expectEqualDeep(mirror.publisher.identity(), pending.authority.?);
+    try std.testing.expect(pending.authority.?.log_store_id != null and pending.authority.?.slot_store_id != null);
+    try std.testing.expect(pending.acknowledgement.?.level == .applied);
+    var entry = (try primary.log.entryAt(alloc, 1)) orelse return error.TestExpectedEqual;
+    defer entry.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, entry.record.payload, pending.payload);
 
-    const txn_id = try db.beginTransaction(20_000);
-    try db.writeTransaction(txn_id, .{ .writes = &.{.{
-        .key = "doc:ha-txn",
-        .value = "{\"title\":\"committed\"}",
-    }} });
-    try std.testing.expectError(error.InjectedMirrorWaitFailure, db.commitTransaction(txn_id, 20_001));
-    try std.testing.expectEqual(transactions_mod.TxnStatus.committed, try db.getTransactionStatus(txn_id));
-    try std.testing.expectEqual(@as(u64, 1), primary.lastLsn());
-
-    const configured_mirror = db.local_execution.replication_async_batch_mirror;
-    db.local_execution.replication_async_batch_mirror = null;
     try std.testing.expectError(error.ReplicationPublisherUnavailable, db.commitTransaction(txn_id, 20_001));
+    var weaker = config;
+    weaker.sync_policy.mode = .remote_write;
+    db.local_execution.replication_async_batch_mirror = hot_standby_publisher_adapter.bindMirror(&primary, weaker);
+    try std.testing.expectError(error.SyncPolicyUnsatisfied, db.commitTransaction(txn_id, 20_001));
+    db.local_execution.replication_async_batch_mirror = mirror;
+    primary.identity.epoch += 1;
+    try std.testing.expectError(error.PrimaryFenced, db.commitTransaction(txn_id, 20_001));
+    primary.identity = identity;
+    const unchanged = try db.core.store.get(alloc, &key);
+    defer alloc.free(unchanged);
+    try std.testing.expectEqualSlices(u8, raw, unchanged);
+    try db.core.store.put(&key, raw[0 .. raw.len - 1]);
+    try std.testing.expectError(error.InvalidHAOutbox, db.commitTransaction(txn_id, 20_001));
+    try db.core.store.put(&key, raw);
+    try std.testing.expectEqual(@as(usize, 1), ack.calls);
     try std.testing.expectEqual(@as(u64, 1), primary.lastLsn());
-    db.local_execution.replication_async_batch_mirror = configured_mirror;
 
     try db.commitTransaction(txn_id, 20_001);
-    try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, &key));
     try db.commitTransaction(txn_id, 20_001);
-    try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
+    try std.testing.expectEqual(@as(usize, 2), ack.calls);
+    try std.testing.expectEqual(@as(u64, 1), primary.lastLsn());
 }
 
 test "storage.hot_standby db primary progress sync wait survives primary restart before ack" {
@@ -3527,6 +3573,7 @@ test "db graph ttl HA retirement preserves different replay progress" {
         .{ .shared_edge = false, .ahead = false, .owner_expiration = true },
         .{ .shared_edge = false, .ahead = true, .delayed_source = true },
     }) |case| {
+        errdefer std.debug.print("HA graph TTL retirement failed for {any}\n", .{case});
         const alloc = std.testing.allocator;
         var primary_tmp = try TestDirectory.init("review-ttl-primary");
         defer primary_tmp.cleanup();
@@ -3559,13 +3606,22 @@ test "db graph ttl HA retirement preserves different replay progress" {
         defer alloc.free(prefix);
         const due = try primary.core.store.scanPrefix(alloc, &internal_keys.graph_edge_expiration_index_prefix);
         defer docstore_mod.DocStore.freeResults(alloc, due);
-        // Materialize independently: matching revisions can have different
-        // server-assigned lifetimes and therefore different local due keys.
+        try std.testing.expectEqual(@as(usize, 1), due.len);
+        // A retained lifetime belongs to this replica. Pin the skew before
+        // materializing so the two deadlines differ even on a coarse clock.
         if (!case.delayed_source) {
+            const source = (try graph_edge_ttl_expiration.decodeDue(due[0].value)).source;
+            const life_key = try internal_keys.graphEdgeTtlLifetimeKeyAlloc(alloc, source.edge_key, source.index_name, source.generation, source.state_key);
+            defer alloc.free(life_key);
+            const local_deadline = source.deadline_ns + std.time.ns_per_s;
+            var life: [8]u8 = undefined;
+            std.mem.writeInt(u64, &life, local_deadline - std.time.ns_per_hour, .big);
+            try replica.core.store.put(life_key, &life);
             _ = try applyDerivedBatchToIndexAsync(replica.async_context, .{ .changed_artifact_keys = &.{a} }, .{ .name = "g", .kind = .graph }, .{});
             const local_due = try replica.core.store.scanPrefix(alloc, &internal_keys.graph_edge_expiration_index_prefix);
             defer docstore_mod.DocStore.freeResults(alloc, local_due);
             try std.testing.expectEqual(@as(usize, 1), local_due.len);
+            try std.testing.expectEqual(local_deadline, (try graph_edge_ttl_expiration.decodeDue(local_due[0].value)).source.deadline_ns);
             try std.testing.expect(!std.mem.eql(u8, due[0].key, local_due[0].key));
         }
         // Model an existing overdue source on both nodes before the update.
@@ -3630,6 +3686,11 @@ test "db graph ttl HA retirement preserves different replay progress" {
             // must wait for a fresh candidate before it can emit a record.
             try std.testing.expect(try primary.core.loadAppliedSequence(alloc, "g") < source_sequence);
             const before_lsn = last_lsn.load(.acquire);
+            // Probe one admission separately to assert it cannot retire before source replay.
+            var pending: u64 = 0;
+            try std.testing.expectEqual(false, try engine.test_support.attemptGraphTtlExpiry(&ttl, candidate, &pending));
+            try std.testing.expectEqual(source_sequence, pending);
+            try std.testing.expectEqual(before_lsn, last_lsn.load(.acquire));
             try std.testing.expectEqual(!case.changed_revision, try expireGraphTtlCandidateContext(&ttl, candidate));
             try std.testing.expect(try primary.core.loadAppliedSequence(alloc, "g") >= source_sequence);
             const after_lsn = last_lsn.load(.acquire);
@@ -3650,6 +3711,9 @@ test "db graph ttl HA retirement preserves different replay progress" {
                 try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, current));
                 try std.testing.expect(last_lsn.load(.acquire) > after_lsn);
             }
+            try std.testing.expectEqual(before_lsn + 1, last_lsn.load(.acquire));
+            try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
+            try std.testing.expectEqual(before_lsn + 1, last_lsn.load(.acquire));
         }
         var expiration_record = (try stream.log.entryAt(alloc, last_lsn.load(.acquire))) orelse return error.TestUnexpectedResult;
         defer expiration_record.deinit(alloc);

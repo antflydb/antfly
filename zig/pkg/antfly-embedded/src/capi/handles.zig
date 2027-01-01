@@ -325,7 +325,7 @@ pub fn closeHandle(handle: *Handle) void {
     // Uncertain directory-handle commits settle on the next open.
     handle.outcome_writer.deinit();
     if (handle.lite_connection) |connection| {
-        connection.close();
+        connection.close(handle);
         handle.alloc.destroy(handle);
         return;
     }

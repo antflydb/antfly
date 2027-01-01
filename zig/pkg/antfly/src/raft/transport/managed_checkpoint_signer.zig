@@ -102,6 +102,36 @@ test "hosted checkpoint signer uses the prepared enrolled physical root" {
     const signature = try owner.signOffer(a, io, source, transcript);
     try root_signing.verifyPq(&public, &transcript.digest(), transcript.purpose.context(), &signature);
 
+    const activation = @import("managed_checkpoint_activation.zig");
+    var voter: activation.Voter = .{
+        .node = 1,
+        .store = 2,
+        .physical_root = ed.root_incarnation,
+        .classical_key = ed.public_key,
+        .reporter = 3,
+        .pq_key_id = pq.key_id,
+    };
+    var cut: activation.Cut = .{
+        .metadata_incarnation = @splat(1),
+        .data_group = 37,
+        .catalog_revision = 9,
+        .leader_term = 4,
+        .leader = voter.node,
+        .cohort = @splat(2),
+        .nonce = @splat(3),
+    };
+    const issued = try activation.Approval.issue(a, io, source, voter, cut, &ed);
+    const restored = try activation.Approval.decode(&issued.encode());
+    const approval = try activation.verify(cut, voter, &public, &restored);
+    try activation.requireAll(cut, &.{voter}, &.{approval});
+    cut.leader_term += 1;
+    try t.expectError(error.InvalidCheckpointActivation, activation.requireAll(cut, &.{voter}, &.{approval}));
+    try t.expectError(error.CheckpointSigningRootChanged, activation.Approval.issue(a, io, other, voter, cut, &ed));
+    voter.pq_key_id[0] ^= 1;
+    try t.expectError(error.InvalidCheckpointVerifier, activation.Approval.issue(a, io, source, voter, cut, &ed));
+    voter.classical_key[0] ^= 1;
+    try t.expectError(error.StoreRootEnrollmentChanged, activation.Approval.issue(a, io, source, voter, cut, &ed));
+
     try t.expectError(error.CheckpointSigningRootChanged, owner.signOffer(a, io, other, transcript));
     var wrong_owner = owner;
     wrong_owner.classical_public_key[0] ^= 1;

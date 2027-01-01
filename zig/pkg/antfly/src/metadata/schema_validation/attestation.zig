@@ -82,8 +82,8 @@ pub fn ReceiptEvidence(comptime Receipt: type, comptime family: detached.Family)
         }
 
         pub fn verifyCountersignature(self: Receipt, _: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
-            if (try family.admit(public, &self.schema_validation_mldsa87)) |evidence|
-                try evidence.verify(&try self.proof.commitment(try self.evidenceDigest()));
+            const evidence = try family.admit(public, &self.schema_validation_mldsa87);
+            try evidence.verify(&try self.proof.commitment(try self.evidenceDigest()));
         }
     };
 }
@@ -559,7 +559,7 @@ fn expectHybridReceipt(original: anytype) !void {
     var pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = original.proof.identity.root_incarnation, .key_id = signing.pqKeyId(&public) };
     const classical = try std.json.Stringify.valueAlloc(a, original, .{});
     try std.testing.expect(std.mem.indexOf(u8, classical, "schema_validation_mldsa87") == null);
-    try original.verifyCountersignature(a, null);
+    try std.testing.expectError(error.Forbidden, original.verifyCountersignature(a, null));
     try std.testing.expectError(error.Forbidden, original.verifyCountersignature(a, &public));
     var hybrid = original;
     pq.root_incarnation ^= 1;

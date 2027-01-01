@@ -289,13 +289,16 @@ pub const ArtifactStore = struct {
         return .{ .phase = self.io_phase };
     }
 
-    // The artifact owner and pgwire can be built in separate archives.
-    // Never return an owner-local Zig error number across that boundary.
+    // Pgwire and the artifact owner can have different Zig error tables.
+    // Translate I/O failures on the way in as well as the status on the
+    // way out. A plaintext mount must recognize FileNotFound for each
+    // protection marker without treating other stat failures as absence.
+    pub const SpoolMountIo = @import("antfly_runtime_abi").io_abi.Borrow;
     pub const SpoolMountStatus = enum(u8) { unavailable = 0, mounted = 1, canceled = 2 };
 
     pub fn requireSpoolMounted(self: *const ArtifactStore, io: std.Io, namespace: [32]u8) !void {
         const check = self.vtable.check_spool_mount orelse return;
-        switch (check(self.ptr, io, namespace)) {
+        switch (check(self.ptr, SpoolMountIo.init(&io), namespace)) {
             .mounted => {},
             .unavailable => return error.PgSpoolStorageUnsupported,
             .canceled => return error.Canceled,
@@ -308,7 +311,7 @@ pub const ArtifactStore = struct {
         /// unrecognized authorization/provider wrappers remain intact.
         optional_read_view: ?*const fn (*anyopaque) ArtifactStore = null,
         /// Revalidate a live mount before admitting a replication slot or build.
-        check_spool_mount: ?*const fn (*anyopaque, std.Io, [32]u8) SpoolMountStatus = null,
+        check_spool_mount: ?*const fn (*anyopaque, SpoolMountIo, [32]u8) SpoolMountStatus = null,
         object_store: ?*const fn (*anyopaque) *@import("object_store.zig").ObjectStore = null,
         retention_witness: ?*const fn (*anyopaque, UploadScope, CancellationToken) anyerror!?RetentionWitness = null,
         retained_closure: ?*const fn (*anyopaque, []const u8, CancellationToken) anyerror!bool = null,

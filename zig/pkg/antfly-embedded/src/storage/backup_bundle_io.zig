@@ -27,6 +27,7 @@ const backup_codec = @import("backup_codec.zig");
 const bundle = @import("backup_bundle.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const native_backup = @import("db/native_backup.zig");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const io_buffer_bytes: usize = 256 * 1024;
@@ -110,6 +111,7 @@ pub const VerifiedNativeManifest = struct {
 pub const PortableShardFile = struct { path: []const u8, size: u64, digest: []const u8 };
 
 pub const PackOptions = struct {
+    cancellation: CancellationToken = .none,
     header_backup_id: [16]u8 = @as([16]u8, @splat(0)),
     backup_id: []const u8 = "",
     table_name: []const u8 = "",
@@ -270,6 +272,8 @@ pub fn packFilePathsToWriter(
     sink: *std.Io.Writer,
     options: PackOptions,
 ) !void {
+    const cancellation = options.cancellation;
+    try cancellation.check();
     const snapshot_mode: bundle.SnapshotMode = switch (options.capture) {
         .full => .full,
         .delta => |base| blk: {
@@ -289,14 +293,15 @@ pub fn packFilePathsToWriter(
     if (portable and (selected_roots.len != 0 or options.verified_trees.len != 0)) return error.InvalidBackupManifest;
     var files = if (portable) try collectPortableShardFiles(alloc, io, source_root, options) else native: {
         for (selected_roots, 0..) |path, index| {
+            try cancellation.check();
             try bundle.validateRelativePath(path);
             for (selected_roots[0..index]) |previous| {
                 if (std.mem.eql(u8, path, previous)) return error.InvalidBackupManifest;
             }
         }
-        var native_inventory = try loadNativeDigestInventory(alloc, io, source_root, selected_roots);
+        var native_inventory = try loadNativeDigestInventory(alloc, io, source_root, selected_roots, cancellation);
         defer native_inventory.deinit(alloc);
-        break :native try collectSourceFiles(alloc, io, source_root, selected_roots, &native_inventory);
+        break :native try collectSourceFiles(alloc, io, source_root, selected_roots, &native_inventory, cancellation);
     };
     defer {
         for (files.items) |*file| file.deinit(alloc);
@@ -310,11 +315,12 @@ pub fn packFilePathsToWriter(
             !std.mem.eql(u8, &files.items[index].sha256, &expected.sha256))
             return error.BackupArtifactIntegrityMismatch;
     }
-    for (options.verified_trees) |tree| try verifyNativeTreeGeneration(alloc, files.items, tree);
+    for (options.verified_trees) |tree| try verifyNativeTreeGeneration(alloc, files.items, tree, cancellation);
 
     const objects = try alloc.alloc(bundle.ObjectDescriptor, files.items.len);
     defer alloc.free(objects);
     for (files.items, 0..) |*file, index| {
+        if (index % 256 == 0) try cancellation.check();
         objects[index] = .{
             .logical_path = file.logical_path,
             .role = if (!portable) "native_file" else if (std.mem.eql(u8, file.logical_path, options.verified_manifest.?.path)) "table_manifest" else "portable_shard",
@@ -326,6 +332,7 @@ pub fn packFilePathsToWriter(
     defer source_blobs.deinit(alloc);
     try source_blobs.ensureTotalCapacity(alloc, files.items.len);
     for (files.items, 0..) |*file, source_index| {
+        if (source_index % 256 == 0) try cancellation.check();
         source_blobs.appendAssumeCapacity(.{
             .sha256 = file.sha256,
             .size_bytes = file.size_bytes,
@@ -343,6 +350,7 @@ pub fn packFilePathsToWriter(
     }.lessThan);
     var unique_len: usize = 0;
     for (source_blobs.items) |candidate| {
+        try cancellation.check();
         if (unique_len > 0 and std.mem.eql(u8, &source_blobs.items[unique_len - 1].sha256, &candidate.sha256)) {
             if (source_blobs.items[unique_len - 1].size_bytes != candidate.size_bytes or
                 source_blobs.items[unique_len - 1].included != candidate.included)
@@ -354,7 +362,7 @@ pub fn packFilePathsToWriter(
                 const file = try openBundleSource(io, source_root, duplicate.logical_path);
                 defer file.close(io);
                 var hash = Sha256.init(.{});
-                try @import("../api/backups.zig").hashFileContents(io, file, duplicate.stat, &hash);
+                try @import("../api/backups.zig").hashFileContentsCancellable(io, file, duplicate.stat, &hash, cancellation);
                 if (!std.mem.eql(u8, &hash.finalResult(), &candidate.sha256)) return error.BackupArtifactIntegrityMismatch;
             }
             continue;
@@ -367,6 +375,7 @@ pub fn packFilePathsToWriter(
     const blobs = try alloc.alloc(bundle.BlobDescriptor, source_blobs.items.len);
     defer alloc.free(blobs);
     for (source_blobs.items, 0..) |blob, index| {
+        if (index % 256 == 0) try cancellation.check();
         blobs[index] = .{
             .sha256 = &files.items[blob.source_index].sha256_hex,
             .logical_size_bytes = blob.size_bytes,
@@ -374,6 +383,7 @@ pub fn packFilePathsToWriter(
             .included = blob.included,
         };
     }
+    try cancellation.check();
     const manifest_bytes = try bundle.encodeManifestAlloc(alloc, .{
         .backup_id = options.backup_id,
         .table_name = options.table_name,
@@ -387,6 +397,7 @@ pub fn packFilePathsToWriter(
     });
     defer alloc.free(manifest_bytes);
 
+    try cancellation.check();
     var out: CountingOutput = .{ .writer = sink };
     try out.header(.{
         .format_version = backup_codec.format_version,
@@ -406,8 +417,11 @@ pub fn packFilePathsToWriter(
     );
     var chunk_buffer = try alloc.alloc(u8, bundle.native_chunk_target_bytes);
     defer alloc.free(chunk_buffer);
+    var touched: usize = 0;
+    defer std.crypto.secureZero(u8, chunk_buffer[0..touched]);
 
     for (source_blobs.items, 0..) |blob, ordinal| {
+        try cancellation.check();
         if (!blob.included) continue;
         const source = files.items[blob.source_index];
         try footer_entries.append(alloc, .{
@@ -434,7 +448,9 @@ pub fn packFilePathsToWriter(
         var offset: u64 = 0;
         var emitted_hasher = Sha256.init(.{});
         while (offset < blob.size_bytes) {
+            try cancellation.check();
             const wanted: usize = @intCast(@min(@as(u64, chunk_buffer.len), blob.size_bytes - offset));
+            touched = @max(touched, wanted);
             const read = try file.readPositionalAll(io, chunk_buffer[0..wanted], offset);
             if (read != wanted) return error.SourceFileChanged;
             emitted_hasher.update(chunk_buffer[0..wanted]);
@@ -448,6 +464,7 @@ pub fn packFilePathsToWriter(
         if (!sameFileGeneration(source.stat, final_stat)) return error.SourceFileChanged;
     }
 
+    try cancellation.check();
     const footer = try bundle.encodeFooterIndexAlloc(alloc, footer_entries.items);
     defer alloc.free(footer);
     const footer_offset = out.offset;
@@ -456,6 +473,7 @@ pub fn packFilePathsToWriter(
         .footer_offset = footer_offset,
         .footer_payload_size = footer.len,
     });
+    try cancellation.check();
     try sink.writeAll(&trailer);
 }
 
@@ -487,6 +505,7 @@ fn collectPortableShardFiles(alloc: std.mem.Allocator, io: std.Io, root: []const
     }
     try files.ensureTotalCapacity(alloc, options.portable_shards.len + 1);
     for (0..options.portable_shards.len + 1) |i| {
+        try options.cancellation.check();
         const shard = if (i == 0) null else options.portable_shards[i - 1];
         const path = if (shard) |entry| entry.path else metadata.path;
         var digest = metadata.sha256;
@@ -522,7 +541,8 @@ fn sourceFileLowerBound(files: []const SourceFile, key: []const u8) usize {
     return lo;
 }
 
-fn verifyNativeTreeGeneration(alloc: std.mem.Allocator, files: []const SourceFile, tree: VerifiedNativeTree) !void {
+fn verifyNativeTreeGeneration(alloc: std.mem.Allocator, files: []const SourceFile, tree: VerifiedNativeTree, cancellation: CancellationToken) !void {
+    try cancellation.check();
     const backups = @import("../api/backups.zig");
     const prefix = try std.fmt.allocPrint(alloc, "{s}/", .{tree.path});
     defer alloc.free(prefix);
@@ -531,7 +551,8 @@ fn verifyNativeTreeGeneration(alloc: std.mem.Allocator, files: []const SourceFil
     while (end < files.len and std.mem.startsWith(u8, files[end].logical_path, prefix)) : (end += 1) {}
     var hasher = Sha256.init(.{});
     backups.hashArtifactU64(&hasher, @intCast(end - start));
-    for (files[start..end]) |file| {
+    for (files[start..end], 0..) |file, index| {
+        if (index % 256 == 0) try cancellation.check();
         backups.hashArtifactBytes(&hasher, file.logical_path[prefix.len..]);
         backups.hashLocalArtifactStat(&hasher, file.stat);
     }
@@ -546,7 +567,9 @@ fn collectSourceFiles(
     root: []const u8,
     selected_roots: []const []const u8,
     native_inventory: *const NativeDigestInventory,
+    cancellation: CancellationToken,
 ) !std.ArrayListUnmanaged(SourceFile) {
+    try cancellation.check();
     var result = std.ArrayListUnmanaged(SourceFile).empty;
     errdefer {
         for (result.items) |*file| file.deinit(alloc);
@@ -564,6 +587,7 @@ fn collectSourceFiles(
     // of collecting an arbitrarily large file list only to fail encoding.
     var manifest_budget_used: usize = 16 * 1024;
     while (try walker.next(io)) |entry| {
+        try cancellation.check();
         switch (entry.kind) {
             .directory => {},
             .file => {
@@ -594,21 +618,12 @@ fn collectSourceFiles(
                 var digest: [Sha256.digest_length]u8 = undefined;
                 if (inventory_entry) |known| {
                     digest = known.sha256;
+                    if (!sameFileGeneration(stat, try file.stat(io))) return error.SourceFileChanged;
                 } else {
                     var hasher = Sha256.init(.{});
-                    var buffer: [io_buffer_bytes]u8 = undefined;
-                    var offset: u64 = 0;
-                    while (offset < stat.size) {
-                        const wanted: usize = @intCast(@min(@as(u64, buffer.len), stat.size - offset));
-                        const read = try file.readPositionalAll(io, buffer[0..wanted], offset);
-                        if (read != wanted) return error.SourceFileChanged;
-                        hasher.update(buffer[0..wanted]);
-                        offset += wanted;
-                    }
+                    try @import("../api/backups.zig").hashFileContentsCancellable(io, file, stat, &hasher, cancellation);
                     hasher.final(&digest);
                 }
-                const final_stat = try file.stat(io);
-                if (!sameFileGeneration(stat, final_stat)) return error.SourceFileChanged;
                 try result.append(alloc, .{
                     .logical_path = logical_path,
                     .size_bytes = stat.size,
@@ -638,14 +653,15 @@ fn loadNativeDigestInventory(
     io: std.Io,
     root: []const u8,
     selected_roots: []const []const u8,
+    cancellation: CancellationToken,
 ) !NativeDigestInventory {
     var result = NativeDigestInventory{};
     errdefer result.deinit(alloc);
     if (selected_roots.len == 0) {
-        try loadOneNativeDigestInventory(alloc, io, root, "", &result);
+        try loadOneNativeDigestInventory(alloc, io, root, "", &result, cancellation);
     } else {
         for (selected_roots) |selected| {
-            try loadOneNativeDigestInventory(alloc, io, root, selected, &result);
+            try loadOneNativeDigestInventory(alloc, io, root, selected, &result, cancellation);
         }
     }
     return result;
@@ -657,7 +673,9 @@ fn loadOneNativeDigestInventory(
     root: []const u8,
     relative_root: []const u8,
     result: *NativeDigestInventory,
+    cancellation: CancellationToken,
 ) !void {
+    try cancellation.check();
     const manifest_path = if (relative_root.len == 0)
         try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, native_backup.manifest_file_name })
     else
@@ -679,11 +697,19 @@ fn loadOneNativeDigestInventory(
         return error.InvalidNativeBackupManifest;
     const raw = try alloc.alloc(u8, @intCast(stat.size));
     defer alloc.free(raw);
-    if (try file.readPositionalAll(io, raw, 0) != raw.len) return error.SourceFileChanged;
+    var offset: usize = 0;
+    while (offset < raw.len) {
+        try cancellation.check();
+        const chunk = raw[offset..][0..@min(raw.len - offset, io_buffer_bytes)];
+        if (try file.readPositionalAll(io, chunk, offset) != chunk.len) return error.SourceFileChanged;
+        offset += chunk.len;
+    }
+    try cancellation.check();
     if (!sameFileGeneration(stat, try file.stat(io))) return error.SourceFileChanged;
     var loaded = try native_backup.parseManifestBytes(alloc, raw);
     defer loaded.deinit();
     for (loaded.value().artifacts) |artifact| {
+        try cancellation.check();
         const logical_path = if (relative_root.len == 0)
             try normalizedPathAlloc(alloc, artifact.path)
         else blk: {
@@ -1332,6 +1358,60 @@ fn pathExists(io: std.Io, path: []const u8) bool {
         std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
     dir.close(io);
     return true;
+}
+
+test "AFB2 native and portable exports stop between blob chunks and retry the same source" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const size = bundle.native_chunk_target_bytes + io_buffer_bytes;
+    var digest: [32]u8 = undefined;
+    {
+        const payload = try a.alloc(u8, size);
+        defer a.free(payload);
+        @memset(payload, 'b');
+        Sha256.hash(payload, &digest, .{});
+        try tmp.dir.writeFile(io, .{ .sub_path = "first.afb", .data = payload });
+    }
+    const meta = "table metadata";
+    try tmp.dir.writeFile(io, .{ .sub_path = "test-metadata.json", .data = meta });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.afb", .data = "shard" });
+    var meta_hash: [32]u8 = undefined;
+    var second: [32]u8 = undefined;
+    Sha256.hash(meta, &meta_hash, .{});
+    Sha256.hash("shard", &second, .{});
+    const shards = [_]PortableShardFile{
+        .{ .path = "first.afb", .size = size, .digest = &std.fmt.bytesToHex(digest, .lower) },
+        .{ .path = "second.afb", .size = 5, .digest = &std.fmt.bytesToHex(second, .lower) },
+    };
+    const Stop = struct {
+        sink: *std.Io.Writer.Discarding,
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.sink.fullCount() >= bundle.native_chunk_target_bytes) return error.DeadlineExceeded;
+        }
+    };
+    for ([_]bool{ false, true }) |portable| {
+        var sink = std.Io.Writer.Discarding.init(&.{});
+        const stop: Stop = .{ .sink = &sink };
+        var options: PackOptions = .{
+            .backup_id = "test",
+            .table_name = "docs",
+            .portable_shards = if (portable) &shards else &.{},
+            .verified_manifest = .{ .path = "test-metadata.json", .sha256 = meta_hash },
+            .cancellation = .{ .ptr = &stop, .check_fn = Stop.check },
+        };
+        try std.testing.expectError(error.DeadlineExceeded, packFilePathsToWriter(a, io, root, &.{}, &sink.writer, options));
+        try std.testing.expect(sink.fullCount() >= bundle.native_chunk_target_bytes and sink.fullCount() < size);
+        var retry = std.Io.Writer.Discarding.init(&.{});
+        options.cancellation = .none;
+        try packFilePathsToWriter(a, io, root, &.{}, &retry.writer, options);
+        try std.testing.expect(retry.fullCount() > size);
+    }
 }
 
 test "AFB2 portable shard export verifies every deduplicated source and seals the reader floor" {

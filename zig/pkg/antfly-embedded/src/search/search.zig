@@ -3267,7 +3267,7 @@ const StreamingBoolNode = struct {
                 maximum = @max(maximum, doc);
             }
             const pivot = if (required == 1) minimum else if (required == live) maximum else blk: {
-                stable_sort.sort(u32, self.pivots[0..live], {}, std.sort.asc(u32));
+                stable_sort.ids(u32, self.pivots[0..live]);
                 break :blk self.pivots[required - 1];
             };
             if (minimum == pivot) return pivot;

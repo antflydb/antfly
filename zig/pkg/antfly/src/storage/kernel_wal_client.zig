@@ -338,6 +338,17 @@ pub const WAL = struct {
         }
     }
 
+    pub fn directoryStoreId(self: *const WAL) !?[16]u8 {
+        var present: u8 = 0;
+        var id: [16]u8 = undefined;
+        try statusToError(abi.antfly_storage_wal_directory_store_id(self.handle, abi.abi_version, &present, &id));
+        return switch (present) {
+            0 => null,
+            1 => id,
+            else => error.StorageKernelFailure,
+        };
+    }
+
     pub fn lastLsn(self: *const WAL) u64 {
         var last_lsn: u64 = 0;
         statusToError(abi.antfly_storage_wal_last_lsn(self.handle, &last_lsn)) catch |err|

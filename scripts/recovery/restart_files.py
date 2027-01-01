@@ -31,7 +31,12 @@ from .evidence import (
     pin_inventory_file,
     unique_fields,
 )
-from .generations import ReservedDirectories, current_generations, path_absent
+from .generations import (
+    DirectoryListing,
+    ReservedDirectories,
+    current_generations,
+    path_absent,
+)
 from .index_controls import (
     WAL_CONTROLS,
     WAL_RECEIPTS,
@@ -70,6 +75,17 @@ from .retained_inventory import (
 )
 
 
+def _members(directory, observed):
+    # Reuse the enumeration that validated the members. A separate walk
+    # here could capture a new name we never classified. The directory's
+    # device, inode and timestamps are still pinned by the caller.
+    names = set()
+    for path in directory.iterdir():
+        names.add(path.name)
+        yield path
+    observed.add((directory, DirectoryListing(frozenset(names))))
+
+
 def _check_raft_directory(directory, files, observed, *, retained=False):
     """An empty audited set also rules out newly published snapshots."""
     try:
@@ -80,33 +96,76 @@ def _check_raft_directory(directory, files, observed, *, retained=False):
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("invalid Raft restart snapshot directory")
     observed.add((directory, file_generation(info)))
-    for path in directory.iterdir():
+    for path in _members(directory, observed):
         if not retained and path.name == "retained":
             _check_raft_directory(path, files, observed, retained=True)
         elif path not in files:
             raise ValueError("unlisted Raft restart snapshot")
 
 
-def _sealed_predecessor(root, owner, histories, expect, packages):
-    """A sealed WAL on a different disk cannot account for this directory."""
+def _archive_index(base, copies):
+    """Index approved history once per scope, including older sealed cuts."""
+    by_group = {}
+    for row in copies.values():
+        if "quepaxa_history" not in row or row["format"] != "directory_key":
+            continue
+        ready = row["quepaxa_history"]["ready"]
+        group, epoch = ready["group"], ready["predecessor_epoch"]
+        # Only an approved on-disk archive can account for a voter sibling.
+        # A portable copy of its key or a copy on a different disk cannot.
+        folder = (base / row["path"]).parent.parent
+        if folder.name != f"{group}-{epoch}":
+            continue
+        archives = by_group.setdefault((folder.parent, group), {})
+        if epoch in archives:
+            raise ValueError("duplicate QuePaxa restart archive")
+        archives[epoch] = row
+    return by_group
+
+
+def _sealed_predecessor(root, owner, histories, expect, packages, observed):
+    """Pin this group's sealed history before allowing a reclaimed predecessor."""
     incarnation, app, group, epoch, node, _ = parse_consensus_owner(owner)
-    if epoch == 1:
-        return None
-    prior = Shard(group, app, epoch - 1)
     disk = root.parent.parent
-    folder = disk / "quepaxa-history-archives" / incarnation / f"{group}-{prior.epoch}"
-    key = folder / "wal/directory.key"
-    archive = histories.get((prior.history_owner(node, incarnation), key))
-    if archive is None:
+    catalog = disk / "quepaxa-history-archives" / incarnation
+    archives = histories.get((catalog, group), {})
+
+    # A pending publication can hold a separate key before it has a WAL.
+    # Reclamation moves an archive to .reclaimed-* before removal. Pin the
+    # whole roster for this group without observing unrelated serving WALs.
+    if path_absent(catalog):
+        if archives:
+            raise ValueError("missing QuePaxa restart archive catalog")
+        observed.add((catalog, None))
         return None
-    expect(key, archive["sha256"])
-    expect(folder / "archive.v1.json", archive["quepaxa_history"]["manifest_sha256"])
-    # The archive's transfer image has its own wrapping key. A full WAL
-    # may omit it, in which case its absence must survive until restart.
-    for name in TRANSFER_NAMES:
-        digest = packages.get(archive["ref"]) if name == HISTORY_PACKAGE else None
-        expect(folder / name, digest)
-    return (disk / prior.wal_path(group, node, prior.epoch)).parent
+    observed.add(
+        (catalog.parent, ReservedDirectories(incarnation, frozenset({incarnation})))
+    )
+    boundary = ReservedDirectories(
+        rf"(?:\.(?:pending|reclaimed)-)?{group}-[1-9][0-9]*",
+        frozenset(f"{group}-{cut}" for cut in archives),
+    )
+    if (catalog, boundary) not in observed and not boundary.matches(catalog):
+        raise ValueError("unlisted or missing QuePaxa restart archive publication")
+    observed.add((catalog, boundary))
+
+    previous = None
+    for cut, archive in archives.items():
+        prior = Shard(group, app, cut)
+        if cut >= epoch or archive["owner"] != prior.history_owner(node, incarnation):
+            raise ValueError("QuePaxa archive differs from active voter history")
+        folder = catalog / f"{group}-{cut}"
+        observed.add((folder, ReservedDirectories("wal", frozenset({"wal"}))))
+        expect(folder / "wal/directory.key", archive["sha256"])
+        expect(
+            folder / "archive.v1.json", archive["quepaxa_history"]["manifest_sha256"]
+        )
+        for name in TRANSFER_NAMES:
+            digest = packages.get(archive["ref"]) if name == HISTORY_PACKAGE else None
+            expect(folder / name, digest)
+        if cut == epoch - 1:
+            previous = (disk / prior.wal_path(group, node, cut)).parent
+    return previous
 
 
 def _reclaimed_epoch(directory, observed):
@@ -116,7 +175,7 @@ def _reclaimed_epoch(directory, observed):
         raise ValueError("invalid reclaimed QuePaxa epoch")
     observed.add((directory, file_generation(info)))
     names = set()
-    for path in directory.iterdir():
+    for path in _members(directory, observed):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("unexpected file in reclaimed QuePaxa epoch")
@@ -159,7 +218,7 @@ def _check_quepaxa_group(directory, roots, observed, reclaimed):
     # Include the listing generation even when the group has no spool yet.
     # Ordinary voter writes below the WAL do not change this directory.
     observed.add((directory, file_generation(info)))
-    for item in directory.iterdir():
+    for item in _members(directory, observed):
         if transfer_member(item.name):
             raise ValueError("unlisted QuePaxa restart transfer")
         # An incoming epoch can contain a snapshot before it has a WAL.
@@ -179,7 +238,7 @@ def _check_table_group(group, files, observed):
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError("invalid restart table directory")
         observed.add((directory, file_generation(info)))
-        for path in directory.iterdir():
+        for path in _members(directory, observed):
             name = path.name
             if (
                 directory == group
@@ -256,7 +315,7 @@ def _check_table_group(group, files, observed):
                     continue
                 if suffix == "-cleanup-v1" and stat.S_ISDIR(info.st_mode):
                     observed.add((path, file_generation(info)))
-                    if not any(path.iterdir()):
+                    if not any(_members(path, observed)):
                         continue
                 raise ValueError("unresolved restart table generation control")
             _, role = replica_table_path(path)
@@ -351,7 +410,7 @@ class RestartFiles:
             raise ValueError("invalid frozen restart WAL directory")
         observed.add((wal, file_generation(info)))
         if mode == "unlogged_protection":
-            if any(wal.iterdir()):
+            if any(_members(wal, observed)):
                 raise ValueError("unexpected restart WAL in unlogged store")
             return
         for name in WAL_CONTROLS:
@@ -635,18 +694,14 @@ class RestartFiles:
                     quepaxa_groups.add(root.parent)
                     scope = use["scope_id"]
                     if scope not in histories:
-                        histories[scope] = {
-                            (row["owner"], base / row["path"]): row
-                            for row in copies.values()
-                            if "quepaxa_history" in row
-                            and row["format"] == "directory_key"
-                        }
+                        histories[scope] = _archive_index(base, copies)
                     prior = _sealed_predecessor(
                         root,
                         item["owner"],
                         histories[scope],
                         expect,
                         self.packages[scope],
+                        observed,
                     )
                     if prior is not None:
                         reclaimed.add(prior)

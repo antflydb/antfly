@@ -721,6 +721,19 @@ test "SQL MERGE compiles ordered matched and unmatched mutation arms" {
     try std.testing.expectEqual(@as(usize, 2), merge_statement.returning.?.len);
 }
 
+test "SQL MERGE keeps matched available as a relation alias outside WHEN arms" {
+    const a = std.testing.allocator;
+    var derived = try compile(a, "SELECT count(*) FROM (SELECT payload FROM records INTERSECT ALL SELECT tag FROM labels) matched", .{});
+    defer derived.deinit();
+    try std.testing.expectEqualStrings("matched", derived.statement.select.source.?.derived.alias);
+
+    var merge = try compile(a, "MERGE INTO records matched USING labels l ON matched.id = l.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN DO NOTHING", .{});
+    defer merge.deinit();
+    try std.testing.expectEqualStrings("matched", merge.statement.merge.alias.?);
+    try std.testing.expect(merge.statement.merge.arms[0].matched);
+    try std.testing.expect(!merge.statement.merge.arms[1].matched);
+}
+
 test "SQL MERGE rejects invalid arm/action and insert shapes before execution" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{
@@ -2242,7 +2255,11 @@ const Parser = struct {
 
     fn sourceAlias(self: *Parser) Error!?[]const u8 {
         if (self.keyword(.as)) return try self.identifier();
-        if (self.peek(.identifier) and (self.tokens[self.pos].keyword == null or self.tokens[self.pos].owned)) return try self.identifier();
+        if (!self.peek(.identifier)) return null;
+        const next = self.tokens[self.pos];
+        // MATCHED has grammar significance only after WHEN [NOT] in
+        // MERGE. Existing unquoted relation aliases can use it.
+        if (next.keyword == null or next.owned or next.isKeyword(.matched)) return try self.identifier();
         return null;
     }
 
@@ -2379,10 +2396,14 @@ const Parser = struct {
             const materialized = try self.alloc.create(ast.Select);
             materialized.* = .{
                 .source = try self.relationNode(.{ .table = .{ .name = .{ .table = "$record_output\x00" } } }),
+                // The required (name type, ...) declaration above fixes the
+                // output list. A caller's wildcard still binds outside it.
+                .forward_bound_outputs = true,
                 .ctes = try self.alloc.dupe(ast.Cte, &.{.{
                     .name = "$record_output\x00",
                     .query = query,
                     .materialization = .materialized,
+                    .construct_all_fields = true,
                 }}),
             };
             return self.relationNode(.{ .derived = .{ .query = materialized, .alias = alias, .lateral = true } });
@@ -3160,14 +3181,7 @@ const Parser = struct {
         }
         const numeric_modifier = if (element == .numeric) try self.numericModifier() else null;
         if (!self.take(.lbracket)) {
-            if (element) |resolved| return .{ .type = switch (resolved) {
-                .text => .string,
-                .uuid => .uuid,
-                .int16, .int32, .int64 => .integer,
-                .float32, .float64, .numeric => .number,
-                .boolean => .boolean,
-                .jsonb => .json,
-            }, .element_type = resolved, .numeric_modifier = numeric_modifier };
+            if (element) |resolved| return .{ .type = ast.scalarTypeOf(resolved), .element_type = resolved, .numeric_modifier = numeric_modifier };
             self.pos = start;
             return .{ .type = try self.columnType() };
         }
@@ -5763,7 +5777,7 @@ const Parser = struct {
             query.* = nested.select;
             const source = try self.alloc.create(ast.Relation);
             source.* = .{ .derived = .{ .query = query, .alias = "$parenthesized" } };
-            return .{ .select = try self.selectFinish(.{ .source = source }) };
+            return .{ .select = try self.selectFinish(.{ .source = source, .forward_bound_outputs = true }) };
         }
         if (self.keyword(.match)) return .{ .select = try self.graphMatch() };
         if (self.keyword(.select)) {

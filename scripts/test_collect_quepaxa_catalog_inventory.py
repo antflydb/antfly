@@ -71,6 +71,7 @@ def test_pins_retained_and_live_copies_of_the_same_owner(tmp_path):
         "noncanonical",
         "profile",
         "snapshot",
+        "pending-repair",
     ],
 )
 def test_refuses_incomplete_catalog_inventory(tmp_path, fault):
@@ -99,6 +100,8 @@ def test_refuses_incomplete_catalog_inventory(tmp_path, fault):
     elif fault == "snapshot":
         (root / "snapshots").mkdir()
         (root / "snapshots/untracked").touch()
+    elif fault == "pending-repair":
+        (root / "quepaxa-voter-snapshot.partial").write_bytes(b"retained catalog image")
     voters = [(node, root, wal, projection)] * (2 if fault == "duplicate" else 1)
     with pytest.raises(ValueError):
         collector.collect(scope, members, voters, retained)

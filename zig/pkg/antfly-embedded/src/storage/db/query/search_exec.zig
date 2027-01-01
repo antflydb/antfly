@@ -369,7 +369,7 @@ pub const PublishedText = struct {
         try checkSearchRequestDeadline(req);
         try reader.pin.validate();
         if (reader.pin.view().source.selected_field) |field| {
-            result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+            result.read_projection = try @import("../../../common/full_text_projection.zig").encode(result.alloc, field);
         }
         result.read_revision = reader.pin.observation.read_revision;
         result.target_revision = reader.pin.observation.target_revision;
@@ -1998,6 +1998,12 @@ fn orderIsScoreOnly(order_by: []const types.SortField) bool {
     return order_by.len == 1 or (sortFieldIsId(order_by[1]) and !order_by[1].desc);
 }
 
+fn scoreThenId(_: void, lhs: types.SearchHit, rhs: types.SearchHit) bool {
+    const left = lhs.score orelse 0;
+    const right = rhs.score orelse 0;
+    return if (left == right) std.mem.lessThan(u8, lhs.id, rhs.id) else left > right;
+}
+
 fn sortFieldIsId(field: types.SortField) bool {
     return std.mem.eql(u8, field.field, "_id");
 }
@@ -2277,14 +2283,7 @@ fn appendGraphRetrieverSets(
         result.hits = &.{};
         result.hits = try kept.toOwnedSlice(result.alloc);
         const kept_len = result.hits.len;
-        stable_sort.sort(types.SearchHit, result.hits, {}, struct {
-            fn less(_: void, left: types.SearchHit, right: types.SearchHit) bool {
-                const l = left.score orelse 0;
-                const r = right.score orelse 0;
-                if (l != r) return l > r;
-                return std.mem.lessThan(u8, left.id, right.id);
-            }
-        }.less);
+        stable_sort.sort(types.SearchHit, result.hits, {}, scoreThenId);
         result.total_hits = @intCast(kept_len);
         result.total_hits_relation = .exact;
         const resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, owned_resolved_sets, result.hits);
@@ -8598,6 +8597,26 @@ test "sort collector window uses bounded heap replacement for next and previous 
     try std.testing.expectEqual(@as(u64, 1), previous_profile.discarded_count);
 }
 
+test "api query contract stored sort documents preserve scanner semantics across the SIMD threshold" {
+    const a = std.testing.allocator;
+    const threshold = comptime @import("antfly-json").defaultSliceConfig(std.json.Value).simd_min_input_len;
+    const raw =
+        \\{"rank":-7,"label":"a\\b","big":18446744073709551617}
+    ;
+    var storage: [threshold + 64]u8 = @splat(' ');
+    @memcpy(storage[0..raw.len], raw);
+    for ([_]usize{ raw.len, threshold - 1, threshold, storage.len }) |len| {
+        var parsed = try parseSearchDocument(a, storage[0..len]);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(-7, obj.get("rank").?.integer);
+        try std.testing.expectEqualStrings("a\\b", obj.get("label").?.string);
+        try std.testing.expectEqualStrings("18446744073709551617", obj.get("big").?.number_string);
+    }
+    storage[threshold] = '!';
+    try std.testing.expectError(error.SyntaxError, parseSearchDocument(a, &storage));
+}
+
 fn searchHitSortStoredJsonAlloc(
     alloc: Allocator,
     hit: *types.SearchHit,
@@ -8607,7 +8626,15 @@ fn searchHitSortStoredJsonAlloc(
     if (hit.stored_data == null) {
         hit.stored_data = (try load_stored(load_ctx, alloc, hit.id)) orelse return error.StoredDocMissing;
     }
-    return try std.json.parseFromSlice(std.json.Value, alloc, hit.stored_data.?, .{});
+    return parseSearchDocument(alloc, hit.stored_data.?);
+}
+
+inline fn parseSearchDocument(alloc: Allocator, data: []const u8) !std.json.Parsed(std.json.Value) {
+    const json = @import("antfly-json");
+    // Keep the short-document path direct in this per-hit loop.
+    if (data.len < comptime json.defaultSliceConfig(json.Value).simd_min_input_len)
+        return std.json.parseFromSlice(json.Value, alloc, data, .{});
+    return json.parseFromSlice(json.Value, alloc, data, .{});
 }
 
 const TextDocValueSortContext = struct {
@@ -11208,7 +11235,7 @@ const IndexedPredicateEvaluator = struct {
             for (self.batches.items[start..]) |batch| try copyBatch(batch, &merged, &used, control);
             try copyBatch(incoming, &merged, &used, control);
             if (used != total) merged.pairs = try alloc.realloc(merged.pairs, used);
-            stable_sort.sort(u64, merged.pairs, {}, std.sort.asc(u64));
+            stable_sort.ids(u64, merged.pairs);
             try control.check();
             for (self.batches.items[start..]) |*batch| batch.deinit(alloc);
             var owned = incoming;
@@ -11272,7 +11299,7 @@ const IndexedPredicateEvaluator = struct {
             try self.control.check();
             pairs[n] = (@as(u64, entry.value_ptr.*) << 32) | entry.key_ptr.*;
         }
-        stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+        stable_sort.ids(u64, pairs);
         try self.control.check();
 
         var combined: ?roaring.RoaringBitmap = null;
@@ -13939,17 +13966,18 @@ pub fn pinnedParentOrdinals(alloc: Allocator, req: types.SearchRequest, parent: 
 pub fn pinnedTextPredicate(alloc: Allocator, req: types.SearchRequest, source: *const PinnedTextSource, json: []const u8) !IndexedTextPredicate {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json)) orelse return error.UnsupportedQueryRequest;
+    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json, .require_postings)) orelse return error.UnsupportedQueryRequest;
     return .{ .bitmap = try source.snapshot.executeFilterBitmap(alloc, filter) };
 }
 
-fn exactTextFilter(
+pub fn exactTextFilter(
     arena_alloc: Allocator,
     req: types.SearchRequest,
     snapshot: *const index_mod.IndexSnapshot,
     analysis: introducer_mod.TextAnalysisConfig,
     schema: ?runtime_schema_mod.TableSchema,
     filter_query_json: []const u8,
+    coverage: enum { require_postings, complete_projection },
 ) !?query_mod.Filter {
     const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
     const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
@@ -13964,13 +13992,14 @@ fn exactTextFilter(
 
     if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
 
-    if (!(try searchQueryCanUseSnapshotWithControl(
+    if (!(try searchQueryCanUseSnapshotWithCoverage(
         snapshot,
         search_query,
         analysis,
         schema,
         false,
         .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+        coverage == .complete_projection,
     ))) return null;
 
     const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch |err| switch (err) {
@@ -13989,7 +14018,7 @@ fn collectStructuredFilterTextDocNumsAlloc(
 ) !?TextDocNumSet {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const filter = (try exactTextFilter(arena.allocator(), req, snapshot, text_entry.text_analysis, text_entry.runtime_schema, filter_query_json)) orelse return null;
+    const filter = (try exactTextFilter(arena.allocator(), req, snapshot, text_entry.text_analysis, text_entry.runtime_schema, filter_query_json, .require_postings)) orelse return null;
     const doc_nums = try snapshot.executeFilter(alloc, filter);
     if (doc_nums.len == 0) {
         alloc.free(doc_nums);
@@ -14362,7 +14391,7 @@ fn unionDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32) ![
     errdefer alloc.free(out);
     @memcpy(out[0..left.len], left);
     @memcpy(out[left.len..], right);
-    stable_sort.sort(u32, out, {}, u32LessThan);
+    stable_sort.ids(u32, out);
     const unique_len = uniqueSortedU32(out);
     return try alloc.realloc(out, unique_len);
 }
@@ -14371,12 +14400,12 @@ fn intersectDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32
     if (left.len == 0 or right.len == 0) return try alloc.alloc(u32, 0);
     var sorted_right = try alloc.dupe(u32, right);
     defer alloc.free(sorted_right);
-    stable_sort.sort(u32, sorted_right, {}, u32LessThan);
+    stable_sort.ids(u32, sorted_right);
     const unique_right = sorted_right[0..uniqueSortedU32(sorted_right)];
 
     var sorted_left = try alloc.dupe(u32, left);
     defer alloc.free(sorted_left);
-    stable_sort.sort(u32, sorted_left, {}, u32LessThan);
+    stable_sort.ids(u32, sorted_left);
     const unique_left = sorted_left[0..uniqueSortedU32(sorted_left)];
 
     var out = std.ArrayListUnmanaged(u32).empty;
@@ -14385,10 +14414,6 @@ fn intersectDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32
         if (containsSortedU32(unique_right, doc_num)) try out.append(alloc, doc_num);
     }
     return try out.toOwnedSlice(alloc);
-}
-
-fn u32LessThan(_: void, left: u32, right: u32) bool {
-    return left < right;
 }
 
 fn uniqueSortedU32(values: []u32) usize {
@@ -16558,12 +16583,12 @@ fn intersectVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u
     if (left.len == 0 or right.len == 0) return try alloc.alloc(u64, 0);
     var sorted_right = try alloc.dupe(u64, right);
     defer alloc.free(sorted_right);
-    stable_sort.sort(u64, sorted_right, {}, u64LessThan);
+    stable_sort.ids(u64, sorted_right);
     const unique_right = sorted_right[0..uniqueSortedU64(sorted_right)];
 
     var sorted_left = try alloc.dupe(u64, left);
     defer alloc.free(sorted_left);
-    stable_sort.sort(u64, sorted_left, {}, u64LessThan);
+    stable_sort.ids(u64, sorted_left);
     const unique_left = sorted_left[0..uniqueSortedU64(sorted_left)];
 
     var out = std.ArrayListUnmanaged(u64).empty;
@@ -16579,7 +16604,7 @@ fn unionVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u64) 
     errdefer alloc.free(out);
     @memcpy(out[0..left.len], left);
     @memcpy(out[left.len..], right);
-    stable_sort.sort(u64, out, {}, u64LessThan);
+    stable_sort.ids(u64, out);
     const unique_len = uniqueSortedU64(out);
     return try alloc.realloc(out, unique_len);
 }
@@ -16587,10 +16612,6 @@ fn unionVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u64) 
 fn containsVectorId(items: []const u64, id: u64) bool {
     for (items) |item| if (item == id) return true;
     return false;
-}
-
-fn u64LessThan(_: void, left: u64, right: u64) bool {
-    return left < right;
 }
 
 fn uniqueSortedU64(values: []u64) usize {
@@ -17813,7 +17834,7 @@ const ProvenTextPage = struct {
         for (result.hits, docs) |hit, *doc| {
             doc.* = hit.native_text_doc_id orelse return error.InvalidData;
         }
-        stable_sort.sort(u32, docs, {}, std.sort.asc(u32));
+        stable_sort.ids(u32, docs);
         for (docs, 0..) |doc, i| if (i != 0 and docs[i - 1] == doc) return error.InvalidData;
         return .{ .snapshot = snapshot, .score_query = score_query, .docs = docs, .result = result };
     }
@@ -17884,13 +17905,7 @@ pub fn searchFusionText(a: Allocator, req: types.SearchRequest, term: types.Text
             page.deinit();
             continue;
         }
-        stable_sort.sort(types.SearchHit, page.hits, {}, struct {
-            fn less(_: void, lhs: types.SearchHit, rhs: types.SearchHit) bool {
-                const l = lhs.score orelse 0;
-                const r = rhs.score orelse 0;
-                return if (l == r) std.mem.lessThan(u8, lhs.id, rhs.id) else l > r;
-            }
-        }.less);
+        stable_sort.sort(types.SearchHit, page.hits, {}, scoreThenId);
         if (page.hits.len > req.limit) try pageCapturedWindow(&page, 0, req.limit);
         return page;
     }
@@ -19139,7 +19154,7 @@ fn normalizeNativeDocNumSliceAlloc(
         owned.* = true;
         break :blk copy;
     };
-    stable_sort.sort(u32, mutable, {}, u32LessThan);
+    stable_sort.ids(u32, mutable);
     const unique_len = uniqueSortedU32(mutable);
     if (unique_len != mutable.len) {
         items.* = try alloc.realloc(mutable, unique_len);
@@ -19770,7 +19785,7 @@ fn collectFilteredExplicitTextStats(
         if (loaded.len != selected_doc_keys.items.len) return error.InvalidData;
         for (loaded) |maybe_stored| {
             const stored = maybe_stored orelse continue;
-            var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
+            var parsed = parseSearchDocument(alloc, stored) catch continue;
             defer parsed.deinit();
             const value = extractJsonValueAtPath(parsed.value, request.field) orelse continue;
             global_total_field_len +|= try countAnalyzedTokensInJsonValue(alloc, value);
@@ -20258,7 +20273,7 @@ fn collectPatternFilterQueryTerms(
     runtime_schema: ?runtime_schema_mod.TableSchema,
 ) !void {
     if (cached) |parsed| if (parsed.matches(filter_query_json)) return collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, filter_query_json, .{}) catch return;
+    var parsed = parseSearchDocument(alloc, filter_query_json) catch return;
     defer parsed.deinit();
     try collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);
 }
@@ -22680,7 +22695,7 @@ fn countActiveDenseVectorIdsAlloc(
 
     var sorted = try alloc.dupe(u64, vector_ids);
     defer alloc.free(sorted);
-    stable_sort.sort(u64, sorted, {}, u64LessThan);
+    stable_sort.ids(u64, sorted);
     const unique = sorted[0..uniqueSortedU64(sorted)];
 
     const metadata = try alloc.alloc(?[]const u8, unique.len);
@@ -28548,26 +28563,24 @@ fn appendFoundHighlightFragments(alloc: Allocator, fragments: *std.ArrayListUnma
 
             var combined = std.ArrayListUnmanaged(types.HighlightSpan).empty;
             defer combined.deinit(alloc);
-            try combined.appendSlice(alloc, existing.spans);
-            for (fragment.highlights) |span| {
-                const candidate: types.HighlightSpan = .{ .start = span.start, .end = span.end };
-                var seen = false;
-                for (combined.items) |prior| {
-                    if (prior.start == candidate.start and prior.end == candidate.end) {
-                        seen = true;
-                        break;
-                    }
+            // Different analyzers often return identical windows. Keep the
+            // original allocation until the first genuinely new span.
+            next_span: for (fragment.highlights) |span| {
+                const prior_spans = if (combined.items.len == 0) existing.spans else combined.items;
+                for (prior_spans) |prior| {
+                    if (prior.start == span.start and prior.end == span.end) continue :next_span;
                 }
-                if (!seen) try combined.append(alloc, candidate);
+                if (combined.items.len == 0) {
+                    try combined.ensureTotalCapacityPrecise(alloc, existing.spans.len + fragment.highlights.len);
+                    combined.appendSliceAssumeCapacity(existing.spans);
+                }
+                combined.appendAssumeCapacity(.{ .start = span.start, .end = span.end });
             }
+            if (combined.items.len == 0) continue :fragment_loop;
             const merged = try combined.toOwnedSlice(alloc);
             alloc.free(existing.spans);
             existing.spans = merged;
-            stable_sort.sort(types.HighlightSpan, existing.spans, {}, struct {
-                fn lessThan(_: void, a: types.HighlightSpan, b: types.HighlightSpan) bool {
-                    return if (a.start == b.start) a.end < b.end else a.start < b.start;
-                }
-            }.lessThan);
+            // Finalization orders and coalesces all spans after the last merge.
             continue :fragment_loop;
         }
         const owned_text = try alloc.dupe(u8, fragment.text);
@@ -28586,6 +28599,11 @@ fn appendFoundHighlightFragments(alloc: Allocator, fragments: *std.ArrayListUnma
 }
 
 fn normalizeHighlightSpans(alloc: Allocator, fragment: *PendingHighlightFragment) !void {
+    // A single analyzer usually emits disjoint spans in document order.
+    if (fragment.spans.len < 2) return;
+    for (fragment.spans[1..], 0..) |span, i| {
+        if (span.start <= fragment.spans[i].end) break;
+    } else return;
     stable_sort.sort(types.HighlightSpan, fragment.spans, {}, struct {
         fn lessThan(_: void, a: types.HighlightSpan, b: types.HighlightSpan) bool {
             return if (a.start == b.start) a.end > b.end else a.start < b.start;
@@ -28607,6 +28625,17 @@ fn normalizeHighlightSpans(alloc: Allocator, fragment: *PendingHighlightFragment
     }
 }
 
+const HighlightOrder = enum { rank, location, untrimmed };
+
+fn lessHighlight(order: HighlightOrder, a: PendingHighlightFragment, b: PendingHighlightFragment) bool {
+    if (order == .rank and a.spans.len != b.spans.len) return a.spans.len > b.spans.len;
+    if (a.source_id != b.source_id) return a.source_id < b.source_id;
+    if (a.offset != b.offset) return a.offset < b.offset;
+    // When all windows survive, reproduce the tie order of the old two
+    // stable passes. After clipping, retain the original ranking instead.
+    return order == .untrimmed and a.spans.len > b.spans.len;
+}
+
 fn finalizeHighlightFragments(
     alloc: Allocator,
     fragments: *std.ArrayListUnmanaged(PendingHighlightFragment),
@@ -28616,49 +28645,96 @@ fn finalizeHighlightFragments(
 
     // Each query and each array item selected its own windows. Apply the
     // public limit once per field after all query windows have been combined.
-    stable_sort.sort(PendingHighlightFragment, fragments.items, {}, struct {
-        fn lessThan(_: void, a: PendingHighlightFragment, b: PendingHighlightFragment) bool {
-            if (a.spans.len != b.spans.len) return a.spans.len > b.spans.len;
-            if (a.source_id != b.source_id) return a.source_id < b.source_id;
-            return a.offset < b.offset;
-        }
-    }.lessThan);
-    const keep = @min(fragments.items.len, @as(usize, @intCast(max_fragments)));
+    if (fragments.items.len <= max_fragments) {
+        stable_sort.sort(PendingHighlightFragment, fragments.items, HighlightOrder.untrimmed, lessHighlight);
+        return;
+    }
+    stable_sort.sort(PendingHighlightFragment, fragments.items, HighlightOrder.rank, lessHighlight);
+    const keep: usize = max_fragments;
     // A discarded window can overlap a retained one even when the two came
     // from different analyzers. Carry its visible spans into the retained
     // window before freeing it, so the limit does not hide nearby matches.
-    if (keep < fragments.items.len) {
-        for (fragments.items[0..keep]) |*selected| {
-            var combined = std.ArrayListUnmanaged(types.HighlightSpan).empty;
-            defer combined.deinit(alloc);
-            try combined.appendSlice(alloc, selected.spans);
-            const selected_end = selected.offset + @as(u32, @intCast(selected.text.len));
-            for (fragments.items[keep..]) |other| {
-                if (other.source_id != selected.source_id) continue;
-                for (other.spans) |span| {
-                    const start = other.offset + span.start;
-                    const end = other.offset + span.end;
-                    if (start >= selected_end or end <= selected.offset) continue;
-                    try combined.append(alloc, .{
-                        .start = @max(start, selected.offset) - selected.offset,
-                        .end = @min(end, selected_end) - selected.offset,
-                    });
-                }
+    for (fragments.items[0..keep]) |*selected| {
+        var combined = std.ArrayListUnmanaged(types.HighlightSpan).empty;
+        defer combined.deinit(alloc);
+        const selected_end = selected.offset + @as(u32, @intCast(selected.text.len));
+        for (fragments.items[keep..]) |other| {
+            if (other.source_id != selected.source_id) continue;
+            for (other.spans) |span| {
+                const start = other.offset + span.start;
+                const end = other.offset + span.end;
+                if (start >= selected_end or end <= selected.offset) continue;
+                if (combined.items.len == 0) try combined.appendSlice(alloc, selected.spans);
+                try combined.append(alloc, .{
+                    .start = @max(start, selected.offset) - selected.offset,
+                    .end = @min(end, selected_end) - selected.offset,
+                });
             }
-            const merged = try combined.toOwnedSlice(alloc);
-            alloc.free(selected.spans);
-            selected.spans = merged;
-            try normalizeHighlightSpans(alloc, selected);
         }
+        if (combined.items.len == 0) continue;
+        const merged = try combined.toOwnedSlice(alloc);
+        alloc.free(selected.spans);
+        selected.spans = merged;
+        try normalizeHighlightSpans(alloc, selected);
     }
     for (fragments.items[keep..]) |*fragment| freePendingHighlightFragment(alloc, fragment);
     fragments.items.len = keep;
-    stable_sort.sort(PendingHighlightFragment, fragments.items, {}, struct {
-        fn lessThan(_: void, a: PendingHighlightFragment, b: PendingHighlightFragment) bool {
-            if (a.source_id != b.source_id) return a.source_id < b.source_id;
-            return a.offset < b.offset;
+    stable_sort.sort(PendingHighlightFragment, fragments.items, HighlightOrder.location, lessHighlight);
+}
+
+test "api query contract repeated highlight windows retain only distinct merged spans" {
+    const a = std.testing.allocator;
+    var fragments: std.ArrayListUnmanaged(PendingHighlightFragment) = .empty;
+    defer {
+        for (fragments.items) |*fragment| freePendingHighlightFragment(a, fragment);
+        fragments.deinit(a);
+    }
+    const first = highlight_mod.Span{ .start = 0, .end = 1 };
+    const last = highlight_mod.Span{ .start = 4, .end = 6 };
+    try appendFoundHighlightFragments(a, &fragments, &.{
+        .{ .text = "abcdef", .offset = 0, .highlights = &.{first} },
+        .{ .text = "abcdef", .offset = 0, .highlights = &.{ first, last, last } },
+    }, null, 0);
+    try std.testing.expectEqual(1, fragments.items.len);
+    try std.testing.expectEqual(2, fragments.items[0].spans.len);
+    try finalizeHighlightFragments(a, &fragments, 1);
+    try std.testing.expectEqualSlices(types.HighlightSpan, &.{
+        .{ .start = 0, .end = 1 }, .{ .start = 4, .end = 6 },
+    }, fragments.items[0].spans);
+}
+
+test "api query contract highlight ranking preserves ties and clipped overlaps" {
+    const a = std.testing.allocator;
+    const single = [_]highlight_mod.Span{.{ .start = 1, .end = 2 }};
+    const pair = [_]highlight_mod.Span{ .{ .start = 4, .end = 5 }, .{ .start = 0, .end = 1 } };
+    for ([_]u32{ 0, 1, 2, 4 }) |limit| {
+        var fragments: std.ArrayListUnmanaged(PendingHighlightFragment) = .empty;
+        defer {
+            for (fragments.items) |*fragment| freePendingHighlightFragment(a, fragment);
+            fragments.deinit(a);
         }
-    }.lessThan);
+        try appendFoundHighlightFragments(a, &fragments, &.{
+            .{ .text = "first", .offset = 2, .highlights = &single },
+            .{ .text = "second", .offset = 2, .highlights = &pair },
+            .{ .text = "earlier", .offset = 0, .highlights = &single },
+        }, null, 0);
+        try appendFoundHighlightFragments(a, &fragments, &.{.{ .text = "third", .offset = 0, .highlights = &single }}, null, 1);
+        var no_space = std.heap.FixedBufferAllocator.init(&.{});
+        try appendFoundHighlightFragments(no_space.allocator(), &fragments, &.{
+            .{ .text = "second", .offset = 2, .highlights = &pair },
+        }, null, 0);
+        try finalizeHighlightFragments(a, &fragments, limit);
+        try std.testing.expectEqual(limit, fragments.items.len);
+        if (limit == 0) continue;
+        const second = fragments.items[if (limit == 1) @as(usize, 0) else 1];
+        try std.testing.expectEqualStrings("second", second.text);
+        try std.testing.expectEqual(@as(usize, 2), second.spans.len);
+        try std.testing.expectEqual(@as(u32, if (limit < 4) 2 else 1), second.spans[0].end);
+        if (limit == 4) {
+            try std.testing.expectEqualStrings("first", fragments.items[2].text);
+            try std.testing.expectEqualStrings("third", fragments.items[3].text);
+        }
+    }
 }
 
 /// Attach `_highlights` to every hit that carries stored source. Matchers are

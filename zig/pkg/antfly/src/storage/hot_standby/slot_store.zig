@@ -144,6 +144,7 @@ pub const UpdateProgressBeforeReadHook = struct {
 pub const SlotStore = struct {
     alloc: Allocator,
     wal: wal_mod.WAL,
+    directory_store_id: ?[16]u8 = null,
     slots: std.ArrayListUnmanaged(OwnedSlot) = .empty,
     update_progress_before_read_hook: if (builtin.is_test) ?UpdateProgressBeforeReadHook else void = if (builtin.is_test) null else {},
 
@@ -155,6 +156,9 @@ pub const SlotStore = struct {
         };
         errdefer store.close();
         try store.replay();
+        store.directory_store_id = try store.wal.directoryStoreId();
+        if (options.wal_options.directory_keyring != null and store.directory_store_id == null)
+            return error.LsmDirectoryKeyRequired;
         return store;
     }
 

@@ -23,14 +23,19 @@ const State = struct {
 };
 
 pub fn create(context: *const bridge.CreateContext) callconv(.c) c_int {
-    return createWithKey(context, null);
+    return createWithKey(context, null, .none);
 }
 
 pub fn createArchive(context: *const bridge.CreateContext, key: [*]const u8, len: usize) callconv(.c) c_int {
-    return createWithKey(context, key[0..len]);
+    return createWithKey(context, key[0..len], .none);
 }
 
-fn createWithKey(context: *const bridge.CreateContext, archive_keyring: ?[]const u8) c_int {
+pub fn createControlled(context: *const bridge.CreateContext, key: ?[*]const u8, len: usize, checkpoint: *const bridge.StageCheckpoint) callconv(.c) c_int {
+    if (key == null and len != 0) return bridge.Status.invalid_arguments;
+    return createWithKey(context, if (key) |ptr| ptr[0..len] else null, checkpoint.token());
+}
+
+fn createWithKey(context: *const bridge.CreateContext, archive_keyring: ?[]const u8, cancellation: @import("antfly_cancellation").CancellationToken) c_int {
     context.result.* = .{};
     const allocator = std.heap.c_allocator;
     const state = allocator.create(State) catch return bridge.Status.out_of_memory;
@@ -46,6 +51,8 @@ fn createWithKey(context: *const bridge.CreateContext, archive_keyring: ?[]const
         .staged = restore_staging.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{
             .archive_keyring = archive_keyring,
             .source_sha256 = if (context.source_sha256) |pin| pin.* else null,
+            .replay_manifest = context.replay_manifest,
+            .cancellation = cancellation,
             .staging_dir = if (context.staging_dir_ptr) |ptr| ptr[0..context.staging_dir_len] else null,
         }) catch |err| switch (err) {
             error.OutOfMemory => return bridge.Status.out_of_memory,
@@ -63,6 +70,7 @@ fn createWithKey(context: *const bridge.CreateContext, archive_keyring: ?[]const
         .backup_id_len = state.staged.backup_id.len,
         .location_ptr = state.staged.location.ptr,
         .location_len = state.staged.location.len,
+        .table_manifest_sha256 = state.staged.table_manifest_sha256,
         .snapshot_path_ptr = state.staged.snapshot_path.ptr,
         .snapshot_path_len = state.staged.snapshot_path.len,
         .table_name_ptr = state.staged.table_name.ptr,

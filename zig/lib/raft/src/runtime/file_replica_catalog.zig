@@ -328,6 +328,7 @@ fn writeFileAtomicallyDurable(
     var file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
         .truncate = true,
         .exclusive = true,
+        .permissions = .fromMode(0o600),
     });
     var tmp_exists = true;
     defer if (tmp_exists) std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
@@ -342,6 +343,7 @@ fn writeFileAtomicallyDurable(
         const backup_path = try std.fmt.allocPrint(alloc, "{s}.bak", .{path});
         defer alloc.free(backup_path);
         std.Io.Dir.copyFile(std.Io.Dir.cwd(), path, std.Io.Dir.cwd(), backup_path, io, .{
+            .permissions = .fromMode(0o600),
             .replace = true,
         }) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -792,6 +794,12 @@ test "file replica catalog detects torn primary and restores last-known-good gen
         record.raft.applied = 12;
         try catalog.catalog().upsertReplica(record);
         try std.testing.expectEqual(@as(u64, 2), catalog.generation);
+        if (comptime @import("builtin").os.tag != .windows) {
+            for ([_][]const u8{ "replica-catalog.bin", "replica-catalog.bin.bak" }) |name| {
+                const stat = try tmp.dir.statFile(std.testing.io, name, .{});
+                try std.testing.expectEqual(0, stat.permissions.toMode() & 0o077);
+            }
+        }
     }
 
     var io_instance: std.Io.Threaded = .init(std.testing.allocator, .{});

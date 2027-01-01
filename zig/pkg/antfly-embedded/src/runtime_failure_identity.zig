@@ -308,6 +308,7 @@ const mappings = [_]Mapping{
     .{ .status = .ha_sync_commit_wait_limit_exceeded, .err = error.HASyncCommitWaitLimitExceeded },
     .{ .status = .ha_sync_commit_wait_standby_not_in_policy, .err = error.HASyncCommitWaitStandbyNotInPolicy },
     .{ .status = .ha_fenced_primary, .err = error.HAFencedPrimary },
+    .{ .status = .primary_fenced, .err = error.PrimaryFenced },
     .{ .status = .ha_promoted_standby_requires_primary_open, .err = error.HAPromotedStandbyRequiresPrimaryOpen },
     .{ .status = .ha_primary_not_configured, .err = error.HAPrimaryNotConfigured },
     .{ .status = .integrity_topology_cutover_required, .err = error.IntegrityTopologyCutoverRequired },
@@ -411,6 +412,7 @@ const mappings = [_]Mapping{
     .{ .status = .integrity_record_too_large, .err = error.IntegrityRecordTooLarge },
     .{ .status = .invalid_range, .err = error.InvalidRange },
     .{ .status = .backup_seal_backend_unsupported, .err = error.BackupSealBackendUnsupported },
+    .{ .status = .backup_seal_wal_budget_exceeded, .err = error.BackupSealWalBudgetExceeded },
     .{ .status = .relational_topology_migration_unsupported, .err = error.RelationalTopologyMigrationUnsupported },
     .{ .status = .foreign_key_coordination_required, .err = error.ForeignKeyCoordinationRequired },
     .{ .status = .constraint_not_found, .err = error.ConstraintNotFound },
@@ -437,6 +439,8 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_timeline_baseline, .err = error.InvalidTimelineBaseline },
     .{ .status = .capacity_unavailable, .err = error.CapacityUnavailable },
     .{ .status = .timeline_version_conflict, .err = error.TimelineVersionConflict },
+    .{ .status = .timeline_topology_busy, .err = error.TimelineTopologyBusy },
+    .{ .status = .timeline_unique_constraint_violation, .err = error.TimelineUniqueConstraintViolation },
     .{ .status = .timeline_artifact_epoch_changed, .err = error.TimelineArtifactEpochChanged },
     .{ .status = .timeline_artifact_scope_changed, .err = error.TimelineArtifactScopeChanged },
     .{ .status = .timeline_artifact_invalid_command, .err = error.TimelineArtifactInvalidCommand },
@@ -448,6 +452,12 @@ const mappings = [_]Mapping{
     .{ .status = .timeline_dag_busy, .err = error.TimelineDagBusy },
     .{ .status = .timeline_dag_attempt_conflict, .err = error.TimelineDagAttemptConflict },
     .{ .status = .timeline_dag_invalid_mutation, .err = error.TimelineDagInvalidMutation },
+    .{ .status = .timeline_row_policy_denied, .err = error.TimelineRowPolicyDenied },
+    .{ .status = .timeline_row_policy_authentication_required, .err = error.TimelineRowPolicyAuthenticationRequired },
+    .{ .status = .timeline_row_policy_catalog_changed, .err = error.TimelineRowPolicyCatalogChanged },
+    .{ .status = .timeline_row_policy_forbidden, .err = error.TimelineRowPolicyForbidden },
+    .{ .status = .timeline_row_policy_mutation_unsupported, .err = error.TimelineRowPolicyMutationUnsupported },
+    .{ .status = .timeline_row_policy_unsupported, .err = error.TimelineRowPolicyUnsupported },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
     .{ .status = .intent_conflict, .err = error.IntentConflict },
@@ -1213,6 +1223,7 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_protected_field_policy, .err = error.InvalidProtectedFieldPolicy },
     .{ .status = .invalid_replica_state, .err = error.InvalidReplicaState },
     .{ .status = .invalid_encrypted_backup, .err = error.InvalidEncryptedBackup },
+    .{ .status = .native_snapshot_superseded, .err = error.NativeSnapshotSuperseded },
     .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
@@ -1243,17 +1254,34 @@ pub fn statusFromError(err: anyerror) abi.Status {
     return .internal;
 }
 
+// Status ordinals are stable on the wire. Build the reverse lookup in each
+// archive so the values use that archive's own Zig error identities.
+const errors_by_status = blk: {
+    @setEvalBranchQuota(100_000);
+    var last: usize = 0;
+    for (mappings) |entry| last = @max(last, @backingInt(entry.status));
+    if (last >= mappings.len * 2) @compileError("use a sparse status lookup");
+    var table: [last + 1]?anyerror = @splat(null);
+    for (mappings) |entry| {
+        const slot = &table[@backingInt(entry.status)];
+        if (slot.* != null) @compileError("duplicate runtime status");
+        slot.* = entry.err;
+    }
+    break :blk table;
+};
+
+fn registeredError(status: abi.Status) ?anyerror {
+    const id = @backingInt(status);
+    return if (id < errors_by_status.len) errors_by_status[id] else null;
+}
+
 pub fn statusToError(status: abi.Status) !void {
-    @setEvalBranchQuota(100000);
     if (status == .ok) return;
     // ABI 27 used this broad status for all backup-integrity failures. Keep it
     // readable for mixed-version diagnostics; ABI 28 providers emit the exact
     // identities above.
     if (status == .backup_integrity) return error.BackupArtifactIntegrityMismatch;
-    inline for (mappings) |mapping| {
-        if (status == mapping.status) return mapping.err;
-    }
-    return error.StorageKernelFailure;
+    return registeredError(status) orelse error.StorageKernelFailure;
 }
 
 /// Build the wire identity for a provider error. Declared errors retain their
@@ -1356,11 +1384,7 @@ pub const CallbackErrorRelay = struct {
 };
 
 fn hasRegisteredIdentity(status: abi.Status) bool {
-    @setEvalBranchQuota(100000);
-    inline for (mappings) |mapping| {
-        if (status == mapping.status) return true;
-    }
-    return false;
+    return registeredError(status) != null;
 }
 
 pub fn validateForTest() !void {
@@ -1374,6 +1398,11 @@ pub fn validateForTest() !void {
     }
     try std.testing.expectEqual(abi.Status.internal, statusFromError(error.UnregisteredKernelError));
     try std.testing.expectError(error.StorageKernelFailure, statusToError(.internal));
+    try statusToError(.ok);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, statusToError(.backup_integrity));
+    for ([_]abi.Status{ .ok, .internal, .backup_integrity }) |sentinel| {
+        try std.testing.expect(!hasRegisteredIdentity(sentinel));
+    }
 
     // Adding a Status without adding its inverse mapping must break this test.
     // The three exceptions are protocol sentinels rather than domain-error
@@ -1531,6 +1560,21 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
+    try std.testing.expectEqual(@as(u32, 102), abi.abi_version);
+    const superseded = failureFromError(error.NativeSnapshotSuperseded, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(superseded.status, &superseded, abi.abi_version);
+    try std.testing.expectError(error.InvalidBoundaryFailureIdentity, validateFailureEnvelope(superseded.status, &superseded, 101));
+    try std.testing.expectEqual(@as(u32, 1254), @backingInt(superseded.status));
+    try std.testing.expectError(error.NativeSnapshotSuperseded, statusToError(superseded.status));
+    const fenced = failureFromError(error.PrimaryFenced, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(fenced.status, &fenced, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1245), @backingInt(fenced.status));
+    try std.testing.expectError(error.PrimaryFenced, statusToError(fenced.status));
+    try std.testing.expectError(error.HAFencedPrimary, statusToError(.ha_fenced_primary));
+    const budget = failureFromError(error.BackupSealWalBudgetExceeded, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(budget.status, &budget, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1244), @backingInt(budget.status));
+    try std.testing.expectError(error.BackupSealWalBudgetExceeded, statusToError(budget.status));
     const capacity = failureFromError(error.CapacityUnavailable, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(capacity.status, &capacity, abi.abi_version);
     try std.testing.expectEqual(@as(u32, 1179), @backingInt(abi.Status.checkpoint_policy_already_activated));
@@ -1787,6 +1831,31 @@ test "ordered merge identity failures survive owner callbacks without a generic 
     }
 }
 
+test "recorded duplicate-key refusal stays distinct from a raw storage error" {
+    const recorded = statusFromError(error.TimelineUniqueConstraintViolation);
+    try std.testing.expectEqual(@as(u32, 1253), @backingInt(recorded));
+    try std.testing.expect(recorded != statusFromError(error.UniqueConstraintViolation));
+    try std.testing.expectError(error.TimelineUniqueConstraintViolation, statusToError(recorded));
+}
+
+test "ordered policy rejections retain distinct identities across the storage owner boundary" {
+    const errors = [_]anyerror{
+        error.TimelineRowPolicyDenied,
+        error.TimelineRowPolicyAuthenticationRequired,
+        error.TimelineRowPolicyCatalogChanged,
+        error.TimelineRowPolicyForbidden,
+        error.TimelineRowPolicyMutationUnsupported,
+        error.TimelineRowPolicyUnsupported,
+    };
+    for (errors, 1246..) |err, number| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(wire));
+        try std.testing.expectError(err, statusToError(wire));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 17);
+        try validateFailureEnvelope(wire, &failure, abi.abi_version);
+    }
+}
+
 test "ordered DAG rejections retain distinct identities across the storage owner boundary" {
     const errors = [_]anyerror{
         error.TimelineDagCycle,
@@ -1808,7 +1877,6 @@ test "ordered DAG rejections retain distinct identities across the storage owner
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 101), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));

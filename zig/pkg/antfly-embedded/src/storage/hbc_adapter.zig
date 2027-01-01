@@ -8811,6 +8811,28 @@ const ExperimentalPostingCheckpointBuild = struct {
 
     // Only applies to unpublished background work. Synchronous rebases
     // during a durable handoff have no worker and must finish normally.
+    // A backup may seal more extents while this build runs. Its immutable
+    // input is still a prefix only if CURRENT retains the same segment set,
+    // all captured extents and the captured append target, in that order.
+    fn matchesWal(self: *const ExperimentalPostingCheckpointBuild, store: *const posting_segment_store_mod.Store) bool {
+        if (store.wal_generation == self.wal_generation) return true;
+        const before = self.staging_store.checkpoint orelse return false;
+        const live = store.checkpoint orelse return false;
+        if (live.wal_generation <= self.wal_generation or live.wal_generation != store.wal_generation or
+            before.wal_generation != self.wal_generation or live.segmentCount() != before.segmentCount() or
+            live.covered_source_sequence != before.covered_source_sequence or
+            live.sealed_wal_count <= before.sealed_wal_count or
+            live.sealed_wals[before.sealed_wal_count].generation != self.wal_generation or
+            live.sealedWalBytes() < self.flattened_wal_bytes) return false;
+        for (0..before.segmentCount()) |i| {
+            if (!std.meta.eql(before.segment(i), live.segment(i))) return false;
+        }
+        for (0..before.sealed_wal_count) |i| {
+            if (!std.meta.eql(before.sealed_wals[i], live.sealed_wals[i])) return false;
+        }
+        return true;
+    }
+
     fn stopping(self: *const ExperimentalPostingCheckpointBuild) bool {
         return self.pacing.stopping(self.resource_manager);
     }
@@ -10591,14 +10613,66 @@ pub const HBCIndex = struct {
         alloc: Allocator,
         expected_source_sequence: u64,
     ) !?NativeBackupGeneration {
+        return self.nativeBackupGenerationForSeal(alloc, expected_source_sequence, null);
+    }
+
+    /// The caller excludes replay and checkpoint publication. Rotate the
+    /// live writer, never an independent copy of its append cursor.
+    pub fn nativeBackupGenerationForSeal(
+        self: *HBCIndex,
+        alloc: Allocator,
+        expected_source_sequence: u64,
+        copy_budget: ?u64,
+    ) !?NativeBackupGeneration {
         if (!self.nativeBackupUsesPostingFiles()) return null;
         if (self.experimentalPostingMutationCaptureActive() or self.write_session_depth != 0)
             return error.NativeBackupProjectionNotQuiescent;
-        var store = try self.openExperimentalPostingStore();
-        defer store.deinit();
+        var cold: ?posting_segment_store_mod.Store = null;
+        defer if (cold) |*opened| opened.deinit();
+        const store = if (self.experimental_posting_write_store) |*writer| writer else blk: {
+            // A cold capture must never repair a tail, create the source
+            // directory or publish a new floor just because it opened.
+            const location = try self.experimentalPostingStoreLocation();
+            const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
+            defer self.alloc.free(posting_root);
+            cold = try posting_segment_store_mod.Store.openScopedForBackup(
+                self.alloc,
+                location.storage,
+                posting_root,
+                self.posting_scope,
+                copy_budget != null and !location.read_only,
+            );
+            break :blk &cold.?;
+        };
+        if (store.poisoned) return error.PostingStoreRequiresReopen;
         if (self.leann == null and store.covered_source_sequence != expected_source_sequence)
             return error.NativeBackupProjectionNotQuiescent;
         var checkpoint = store.checkpoint orelse return error.MissingPostingCheckpoint;
+        const active = store.wal_committed_bytes - checkpoint.sealedWalBytes();
+        // Protected frames can only increase the wire length. If the logical
+        // prefix is already over budget, authenticate once during rollover.
+        var wire = if (copy_budget != null and active > copy_budget.?) active else try store.activeWireBytes(active);
+        if (copy_budget) |limit| if (wire > limit) {
+            const live = self.retainCurrentExperimentalPostingReadGeneration();
+            defer if (live) |generation| generation.release();
+            if (live) |generation| {
+                if (generation.wal_generation.load(.acquire) != store.wal_generation or
+                    generation.wal_committed_bytes.load(.acquire) != store.wal_committed_bytes or
+                    generation.covered_source_sequence.load(.acquire) != store.covered_source_sequence)
+                    return error.NativeBackupProjectionNotQuiescent;
+            }
+            // sealWalForCheckpoint verifies the authenticated boundary for
+            // protected files. Plain files need the same exact length check.
+            if (store.wal_protection == null) {
+                const path = try posting_segment_store_mod.checkpointWalPathAlloc(alloc, store.root_dir, store.wal_generation);
+                defer alloc.free(path);
+                if (try store.storage.fileSize(path) != wire) return error.InvalidPostingWalBoundary;
+            }
+            if (!try store.sealWalForBackup()) return error.BackupSealWalBudgetExceeded;
+            if (live) |generation| generation.advanceDurableBoundary(store.covered_source_sequence, store.wal_generation, store.wal_committed_bytes);
+            checkpoint = store.checkpoint.?;
+            wire = 0;
+        };
         checkpoint.wal_committed_bytes = store.wal_committed_bytes;
         // The manifest sequence describes the base, not the tip represented
         // by its WAL. Raising it would make retained older WAL batches overlap
@@ -10620,7 +10694,7 @@ pub const HBCIndex = struct {
             .authority = posting_segment_store_mod.authorityReceipt(self.posting_scope),
             .segment_generations = segment_generations,
             .wal_generation = store.wal_generation,
-            .wal_committed_bytes = try store.activeWireBytes(store.wal_committed_bytes - checkpoint.sealedWalBytes()),
+            .wal_committed_bytes = wire,
             .sealed_wal_count = checkpoint.sealed_wal_count,
             .sealed_wals = checkpoint.sealed_wals,
         };
@@ -14588,11 +14662,22 @@ pub const HBCIndex = struct {
         return posting_segment_store_mod.Store.openScoped(self.alloc, location.storage, posting_root, location.read_only, self.posting_scope);
     }
 
-    fn openExperimentalPostingStoreWithSegment(self: *HBCIndex, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
+    const PostingReadOpen = enum { serving, observer, fence_recovery };
+
+    fn openExperimentalPostingStoreWithSegment(self: *HBCIndex, mode: PostingReadOpen) !posting_segment_store_mod.OpenedWithSegment {
         const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        return posting_segment_store_mod.Store.openScopedWithSegments(self.alloc, location.storage, posting_root, location.read_only, authoritative, self.posting_scope);
+        // A catalog observer may borrow a writable adapter. It cannot repair
+        // a torn suffix or create a directory on the owner's behalf.
+        return posting_segment_store_mod.Store.openScopedWithSegments(
+            self.alloc,
+            location.storage,
+            posting_root,
+            location.read_only or mode == .observer,
+            mode == .fence_recovery,
+            self.posting_scope,
+        );
     }
 
     fn discardExperimentalPostingCheckpointBuild(self: *HBCIndex) void {
@@ -14642,7 +14727,7 @@ pub const HBCIndex = struct {
             if (self.experimentalPostingWalAuthoritative() and
                 !(builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT")) and
                 store.checkpoint != null and !store.poisoned and
-                store.wal_generation == build.wal_generation and
+                build.matchesWal(store) and
                 store.wal_committed_bytes >= build.flattened_wal_bytes and
                 store.wal_committed_bytes < managedPostingOverlayCollapseBytes and
                 store.covered_source_sequence >= build.covered_source_sequence and
@@ -15083,7 +15168,7 @@ pub const HBCIndex = struct {
             // checkpoint state.
             return err;
         }
-        if (posting_store.wal_generation != build.wal_generation) {
+        if (!build.matchesWal(posting_store)) {
             std.log.warn("dense posting checkpoint background build discarded after WAL generation changed expected={} actual={}", .{
                 build.wal_generation,
                 posting_store.wal_generation,
@@ -15549,7 +15634,11 @@ pub const HBCIndex = struct {
         // A bounded chain alone is not a reason to rewrite it; measured dead
         // serving rows, however, must eventually be reclaimed even if no new
         // WAL traffic arrives. That build still yields to foreground work.
-        const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
+        const extent_pressure = if (posting_store.checkpoint) |checkpoint|
+            checkpoint.sealed_wal_count + 1 >= vectorindex_posting_wal.Checkpoint.max_sealed_wals
+        else
+            false;
+        const idle_wal = extent_pressure or shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent()) {
             const trigger: ?CheckpointTrigger = if (compact_obsolete_scans)
                 .obsolete
@@ -15672,7 +15761,7 @@ pub const HBCIndex = struct {
         // Close and explicit recovery retain their synchronous contract.
         if (opportunistic and !capturing and self.posting_wal_rejected.load(.acquire) and
             build.build_error == null and build.staged != null and build.rebase_source == null and
-            store.wal_generation == build.wal_generation and store.wal_committed_bytes > build.flattened_wal_bytes)
+            build.matchesWal(store) and store.wal_committed_bytes > build.flattened_wal_bytes)
         {
             switch (self.replayCheckpointAction(store, build, true)) {
                 .prepare => |live| if (startReplayRebase(build, live, store)) {
@@ -16171,7 +16260,7 @@ pub const HBCIndex = struct {
         const build = self.experimental_posting_checkpoint_build orelse return;
         const store = if (self.experimental_posting_write_store) |*s| s else return;
         if (!build.completed.load(.acquire) or build.build_error != null or build.staged == null or
-            build.wal_generation != store.wal_generation or build.flattened_wal_bytes == 0 or
+            !build.matchesWal(store) or build.flattened_wal_bytes == 0 or
             self.experimental_posting_capture_enabled or self.experimental_posting_maintenance_capture_active or
             self.write_session_depth != 0 or store.poisoned or !self.experimental_posting_sidecar_managed or
             !self.experimental_posting_wal_authoritative.load(.acquire)) return;
@@ -16225,7 +16314,7 @@ pub const HBCIndex = struct {
         // a different generation. Even an empty-prefix build has to vacate
         // the slot before capacity recovery can start a full checkpoint.
         const hard = self.posting_wal_rejected.load(.acquire);
-        if (build.wal_generation != store.wal_generation or (!hard and build.flattened_wal_bytes == 0)) return .capture;
+        if (!build.matchesWal(store) or (!hard and build.flattened_wal_bytes == 0)) return .capture;
         const completed = build.completed.load(.acquire);
         // Consume a failed mandatory builder via normal publication so its
         // error is visible and it cannot occupy the slot forever.
@@ -18969,7 +19058,7 @@ pub const HBCIndex = struct {
     }
 
     fn loadExperimentalPostingState(self: *HBCIndex, expected_source_sequence: ?u64) !*ExperimentalPostingReadState {
-        return self.loadExperimentalPostingStateFromOpened(try self.openExperimentalPostingStoreWithSegment(false), expected_source_sequence);
+        return self.loadExperimentalPostingStateFromOpened(try self.openExperimentalPostingStoreWithSegment(.serving), expected_source_sequence);
     }
 
     /// Consumes the owned store and mappings, including on failure. Prepared
@@ -19196,12 +19285,12 @@ pub const HBCIndex = struct {
         return state;
     }
 
-    fn takePostingActivationSnapshot(self: *HBCIndex, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
+    fn takePostingActivationSnapshot(self: *HBCIndex, mode: PostingReadOpen) !posting_segment_store_mod.OpenedWithSegment {
         if (self.native_posting_startup_snapshot) |snapshot| {
             self.native_posting_startup_snapshot = null;
             return snapshot;
         }
-        return self.openExperimentalPostingStoreWithSegment(authoritative);
+        return self.openExperimentalPostingStoreWithSegment(mode);
     }
 
     /// The scratch owner has no DB resource manager. Only enable the
@@ -19256,8 +19345,23 @@ pub const HBCIndex = struct {
     /// readable, then atomically publish a delta overlay after commit. Leased
     /// old generations remain valid for transactions already in flight.
     pub fn activateExperimentalPostingReads(self: *HBCIndex, expected_source_sequence: u64) !void {
+        return self.activatePostingReads(expected_source_sequence, if (self.experimentalPostingWalAuthoritative()) .fence_recovery else .serving);
+    }
+
+    /// A privately opening writer owns its encrypted WAL even when the LSM
+    /// still owns mutations. Recover the authenticated floor in the existing
+    /// startup scan. A quiescent replica may never open an append handle.
+    /// This neither promotes the sidecar nor changes its required sequence.
+    pub fn activateMountedPostingSidecar(self: *HBCIndex, expected_source_sequence: u64, read_only: bool) !void {
+        if (read_only or (try self.experimentalPostingStoreLocation()).read_only)
+            return self.activatePostingReads(expected_source_sequence, .observer);
+        const recover = self.posting_scope != null and self.experimental_posting_write_store == null;
+        return self.activatePostingReads(expected_source_sequence, if (recover) .fence_recovery else .serving);
+    }
+
+    fn activatePostingReads(self: *HBCIndex, expected_source_sequence: u64, mode: PostingReadOpen) !void {
         if (self.experimentalPostingReadGenerationLoaded()) return error.ExperimentalPostingReadsAlreadyLoaded;
-        const opened = try self.takePostingActivationSnapshot(self.experimentalPostingWalAuthoritative());
+        const opened = try self.takePostingActivationSnapshot(mode);
         const state = try self.loadExperimentalPostingStateFromOpened(opened, expected_source_sequence);
         try self.activateExperimentalPostingReadState(state);
     }
@@ -19268,7 +19372,7 @@ pub const HBCIndex = struct {
     /// is valid prepared state. Falling behind the catalog is never valid.
     pub fn activateExperimentalPostingReadsAtOrAfter(self: *HBCIndex, minimum_source_sequence: u64) !u64 {
         if (self.experimentalPostingReadGenerationLoaded()) return error.ExperimentalPostingReadsAlreadyLoaded;
-        var opened = try self.takePostingActivationSnapshot(true);
+        var opened = try self.takePostingActivationSnapshot(.fence_recovery);
         var store_owned = true;
         defer if (store_owned) opened.store.deinit();
         const state = try loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, null, true, null);
@@ -38943,6 +39047,16 @@ test "native posting initial acceleration is distinct from later consolidation" 
         try std.testing.expect(try idx.tryPublishForNativeAcceleration() == .deferred);
         try std.testing.expect(queued.pacing.forced.load(.acquire));
     }
+    {
+        var active = (try idx.nativeBackupGeneration(alloc, 1)).?;
+        defer active.deinit();
+        try std.testing.expect(active.wal_committed_bytes > 0);
+        var rotated = (try idx.nativeBackupGenerationForSeal(alloc, 1, active.wal_committed_bytes - 1)).?;
+        defer rotated.deinit();
+        try std.testing.expectEqual(active.wal_generation + 1, rotated.wal_generation);
+        try std.testing.expectEqual(@as(u64, 0), rotated.wal_committed_bytes);
+        try std.testing.expectEqual(@as(u8, 1), rotated.sealed_wal_count);
+    }
     try std.testing.expect(try idx.requestInitialNativePostingBase());
     const build = idx.experimental_posting_checkpoint_build orelse return error.TestUnexpectedResult;
     try std.testing.expect(build.pacing.forced.load(.acquire));
@@ -38955,8 +39069,31 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try std.testing.expectEqual(@as(u8, 1), backup.sealed_wal_count);
     try std.testing.expectEqual(@as(u64, 0), backup.wal_committed_bytes);
     try std.testing.expect(backup_checkpoint.sealedWalBytes() > 0);
+    // A second seal after a same-sequence append must not strand or discard
+    // the in-flight checkpoint. A different segment set must still fail.
+    const tail_store = &idx.experimental_posting_write_store.?;
+    try idx.appendExperimentalPostingBatchDurably(try tail_store.nextBatchId(), &.{.{
+        .kind = .coverage,
+        .posting_id = 0,
+        .source_sequence = 1,
+        .payload = &.{},
+    }}, 1, .{}, null);
+    const tail_bytes = tail_store.wal_committed_bytes - build.flattened_wal_bytes;
+    try std.testing.expect(tail_bytes > 0);
+    build.source_generation.advanceDurableBoundary(1, tail_store.wal_generation, tail_store.wal_committed_bytes);
+    var second = (try idx.nativeBackupGenerationForSeal(alloc, 1, 0)).?;
+    defer second.deinit();
+    try std.testing.expectEqual(@as(u8, 2), second.sealed_wal_count);
+    try std.testing.expect(build.matchesWal(tail_store));
+    var unrelated = tail_store.*;
+    unrelated.checkpoint.?.segment_generation += 1;
+    try std.testing.expect(!build.matchesWal(&unrelated));
+    unrelated = tail_store.*;
+    unrelated.checkpoint.?.sealed_wals[0].last_batch += 1;
+    try std.testing.expect(!build.matchesWal(&unrelated));
     build.awaitCompletion();
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+    try std.testing.expectEqual(tail_bytes, idx.experimental_posting_write_store.?.wal_committed_bytes);
     try std.testing.expect(idx.nativePostingBaseHasVectors());
 
     try idx.beginExperimentalPostingMutationCapture();

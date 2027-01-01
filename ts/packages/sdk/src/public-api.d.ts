@@ -8874,10 +8874,10 @@ export interface components {
              */
             retryable: true;
         };
-        /** @description A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies. */
+        /** @description A stable error for query policy, embeddings, reranking, generation, or decisions. */
         QueryDependencyError: {
             /** @enum {string} */
-            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
+            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "generator_transport_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
             message: string;
             /** @description The index the request named that the table does not declare (`index_not_found` only). */
             index?: string;
@@ -13269,6 +13269,8 @@ export interface components {
              *     paths resolve beneath the connection root.
              */
             connection: string;
+            /** @description SHA-256 of the exact independent table manifest. Excludes cohorts and native restores. */
+            table_manifest_sha256?: string;
         };
         /**
          * @description Native cluster backups pin a common transaction cut across a dependency-complete
@@ -13525,6 +13527,8 @@ export interface components {
             manifest_mldsa_key_sha256?: string;
             /** @description SHA-256 of the pinned SLH-DSA-SHA2-256s public key. */
             manifest_slhdsa_key_sha256?: string;
+            /** @description SHA-256 of the independent table manifest pinned at restore admission. */
+            table_manifest_sha256?: string;
         };
         RestoreJobList: {
             jobs: components["schemas"]["RestoreJob"][];
@@ -35271,7 +35275,7 @@ export interface components {
                 "application/json": components["schemas"]["QueryDependencyError"];
             };
         };
-        /** @description A query embedding or reranking provider returned an unusable response */
+        /** @description A query provider returned an unusable response or the connection to the generator failed. A generator transport failure does not establish whether the provider processed the request. */
         QueryBadGateway: {
             headers: {
                 [name: string]: unknown;
@@ -38314,6 +38318,15 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            /** @description The generator connection failed or the generator returned an unusable response. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryDependencyError"] | components["schemas"]["Error"];
+                };
+            };
             503: components["responses"]["AgentTemporarilyUnavailable"];
         };
     };
@@ -39434,6 +39447,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {
@@ -42304,6 +42330,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {

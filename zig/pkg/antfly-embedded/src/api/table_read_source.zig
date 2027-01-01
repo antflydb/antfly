@@ -31,6 +31,41 @@ const runtime_status = @import("runtime_status.zig");
 const runtime_callback_abi = @import("../runtime_callback_abi.zig");
 const metadata_api = @import("../metadata/catalog_route_contract.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
+const visuals = @import("page_visuals.zig");
+
+/// The ordered unit and its visual description are independent publication
+/// streams. Catalog admission and the physical child reader must agree on
+/// both producers even when one no longer has a current declaration.
+pub const HierarchyInputs = struct {
+    primary: ?[]const u8,
+    companion: ?[]const u8,
+
+    pub fn select(req: db_types.SearchRequest) !?HierarchyInputs {
+        const children = req.hierarchy_children orelse return null;
+        return .{
+            .primary = children.artifact_name orelse children.unit_artifact_name,
+            .companion = try visuals.companion(req),
+        };
+    }
+
+    fn requireAudience(self: HierarchyInputs, req: db_types.SearchRequest) !void {
+        const audience = req.recorded_context_audience orelse {
+            // An unscoped embedded invocation has no external principal.
+            // A scoped coordinator may never omit the producer admission.
+            if (req.derived_release != null or req.authorization_filter_query_json.len != 0) return error.Forbidden;
+            return;
+        };
+        try audience.validate();
+        if (audience.all_artifacts) return;
+        const primary = self.primary orelse return error.Forbidden;
+        for ([_]?[]const u8{ primary, self.companion }) |input| {
+            const name = input orelse continue;
+            for (audience.artifacts) |allowed| {
+                if (std.mem.eql(u8, name, allowed)) break;
+            } else return error.Forbidden;
+        }
+    }
+};
 
 pub const LookupResponse = struct {
     json: []u8,
@@ -317,6 +352,7 @@ pub const RelationalSnapshotTarget = struct {
     /// Union of graph indexes used by all aliases of this physical table.
     /// Captured under its row fence before the statement cut is published.
     graph_indexes: []const []const u8 = &.{},
+    text_index: bool = false,
 };
 
 pub const PrivateLookup = @import("private_lookup_controls.zig");
@@ -1237,7 +1273,27 @@ pub const TableReadSource = struct {
         return result;
     }
 
-    const visuals = @import("page_visuals.zig");
+    /// Every page, including a nested cursor prefix, is a new synchronous
+    /// read. Guard dispatch and the owned response on either side of the
+    /// runtime boundary. A synchronous sink spends its grant at delivery
+    /// and cannot be validated a second time after the callback returns.
+    fn queryPage(self: TableReadSource, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.SearchRequest, consistency: read_gate.ReadConsistency, delivery: ?query_api.Delivery) !?query_api.QueryResponse {
+        const scoped = req.derived_release != null or req.hierarchy_children != null;
+        if (scoped) try query_api.checkCoordinator(&req);
+        const callback = if (delivery != null) self.vtable.query_with_delivery else null;
+        var page = if (callback) |deliver|
+            try BoundaryAbi.call("query_with_delivery", self.boundary_dispatch, deliver, .{ self.ptr, alloc, table_name, req, consistency, delivery })
+        else
+            BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, req, consistency }) catch |err|
+                return if (scoped) query_api.coordinatorFailure(&req, err) else err;
+        errdefer if (page) |*value| value.deinit(alloc);
+        if (page) |value| if (value.delivered_bytes != null) {
+            if (callback == null or value.json.len != 0) return error.QueryDeliveryFailed;
+            return page;
+        };
+        if (scoped) try query_api.checkCoordinator(&req);
+        return page;
+    }
 
     // The same routed query path enforces parent authorization, privacy,
     // publication fences and deadlines for both reads. Never use a raw key
@@ -1262,7 +1318,7 @@ pub const TableReadSource = struct {
         }
         base.fields = fields.items;
         base.include_stored = true;
-        var response = (try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, base, consistency })) orelse return null;
+        var response = (try self.queryPage(alloc, table_name, base, consistency, null)) orelse return null;
         errdefer response.deinit(alloc);
         if (response.json.len > 16 * 1024 * 1024) return error.QueryCandidateBudgetExceeded;
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, response.json, .{ .parse_numbers = false });
@@ -1279,7 +1335,7 @@ pub const TableReadSource = struct {
         while (skip > 0) {
             other.limit = @intCast(@min(skip, 100));
             other.fields = &.{"unit_id"};
-            var prefix = (try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, other, consistency })) orelse return error.HierarchyCursorStale;
+            var prefix = (try self.queryPage(alloc, table_name, other, consistency, null)) orelse return error.HierarchyCursorStale;
             defer prefix.deinit(alloc);
             var temp = std.heap.ArenaAllocator.init(alloc);
             defer temp.deinit();
@@ -1293,7 +1349,7 @@ pub const TableReadSource = struct {
         }
         other.limit = @intCast(rows.len);
         other.fields = &.{ "unit_id", "text", "provenance.method", "provenance.extraction_status", "provenance.page_number", "provenance.page_bbox", "provenance.page_rotation", "provenance.text_regions", "provenance.source_sha256", "provenance.reader_model", "provenance.reader_revision" };
-        var companion = (try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, other, consistency })) orelse return error.HierarchyCursorStale;
+        var companion = (try self.queryPage(alloc, table_name, other, consistency, null)) orelse return error.HierarchyCursorStale;
         defer companion.deinit(alloc);
         if (companion.json.len > 8 * 1024 * 1024) return error.QueryCandidateBudgetExceeded;
         const images = try visuals.hits(try std.json.parseFromSliceLeaky(std.json.Value, a, companion.json, .{}));
@@ -1302,6 +1358,7 @@ pub const TableReadSource = struct {
         const encoded = try std.json.Stringify.valueAlloc(alloc, root, .{});
         alloc.free(response.json);
         response.json = encoded;
+        try query_api.checkCoordinator(&req);
         return response;
     }
 
@@ -1332,10 +1389,11 @@ pub const TableReadSource = struct {
         fenced.telemetry_preparation = req.telemetry_preparation.withIngress(clock.monotonicNs() -| policy_start);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
-        if (try visuals.companion(fenced)) |name| return self.queryVisuals(alloc, table_name, fenced, consistency, name);
-        if (delivery != null) if (self.vtable.query_with_delivery) |callback|
-            return try BoundaryAbi.call("query_with_delivery", self.boundary_dispatch, callback, .{ self.ptr, alloc, table_name, fenced, consistency, delivery });
-        return try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, fenced, consistency });
+        if (try HierarchyInputs.select(fenced)) |inputs| {
+            try inputs.requireAudience(fenced);
+            if (inputs.companion) |name| return self.queryVisuals(alloc, table_name, fenced, consistency, name);
+        }
+        return self.queryPage(alloc, table_name, fenced, consistency, delivery);
     }
 
     pub const HydratedDocuments = struct {
@@ -1376,6 +1434,7 @@ pub const TableReadSource = struct {
             };
             if (!found) return error.UnexpectedToken;
         }
+        if (req.derived_release != null) try query_api.checkCoordinator(&req);
         return .{ .arena = arena, .rows = result };
     }
 
@@ -1388,11 +1447,48 @@ pub const TableReadSource = struct {
         max_work: u32,
     ) !?runtime_preflight.RuntimePreflightSummary {
         var fenced = req;
+        if (try HierarchyInputs.select(req)) |inputs| try inputs.requireAudience(req);
         fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
         const fn_ptr = self.vtable.preflight_query orelse return null;
-        return try BoundaryAbi.call("preflight_query", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, fenced, consistency, max_work });
+        if (req.derived_release != null) try query_api.checkCoordinator(&req);
+        const summary = BoundaryAbi.call("preflight_query", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, fenced, consistency, max_work }) catch |err|
+            return if (req.derived_release != null) query_api.coordinatorFailure(&req, err) else err;
+        errdefer if (summary) |value| value.deinit(alloc);
+        if (req.derived_release != null) try query_api.checkCoordinator(&req);
+        return summary;
+    }
+
+    /// A physical reader gets the same policy and publication membership
+    /// on a local call as on the wire. Only the coordinator may access the
+    /// borrowed release callback, including during read-only preflight.
+    fn groupRequest(self: TableReadSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, input: db_types.SearchRequest) !db_types.SearchRequest {
+        if (try HierarchyInputs.select(input)) |inputs| try inputs.requireAudience(input);
+        var req = query_api.ownerRequest(input);
+        req.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
+        if (req.native_query_cut) |cut| if (cut.create) {
+            req.native_query_cut = try cut.forGroup(group_id);
+        };
+        if (input.derived_release != null) try query_api.checkCoordinator(&input);
+        return req;
+    }
+
+    /// Fanout workers have already detached the coordinator callback. Direct
+    /// reads still own it on this stack and must release a late-denied reply.
+    fn receiveGroup(
+        comptime Reply: type,
+        alloc: std.mem.Allocator,
+        input: *const db_types.SearchRequest,
+        outcome: anyerror!?Reply,
+    ) !?Reply {
+        if (input.derived_release == null) return outcome;
+        var result = outcome catch |err| return query_api.coordinatorFailure(input, err);
+        errdefer if (result) |*reply| {
+            if (Reply == db_types.SearchResult) reply.deinit() else reply.deinit(alloc);
+        };
+        try query_api.checkCoordinator(input);
+        return result;
     }
 
     pub fn preflightQueryGroupLocal(
@@ -1404,17 +1500,13 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
         max_work: u32,
     ) !?runtime_preflight.RuntimePreflightSummary {
-        var req = input;
-        req.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
-        if (req.native_query_cut) |cut| if (cut.create) {
-            req.native_query_cut = try cut.forGroup(group_id);
-        };
+        const req = try self.groupRequest(alloc, group_id, table_name, input);
         if (self.route_fence) |fence| {
             const routed = self.vtable.preflight_query_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("preflight_query_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency, max_work });
+            return receiveGroup(runtime_preflight.RuntimePreflightSummary, alloc, &input, BoundaryAbi.call("preflight_query_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency, max_work }));
         }
         const fn_ptr = self.vtable.preflight_query_group_local orelse return null;
-        return try BoundaryAbi.call("preflight_query_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency, max_work });
+        return receiveGroup(runtime_preflight.RuntimePreflightSummary, alloc, &input, BoundaryAbi.call("preflight_query_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency, max_work }));
     }
 
     /// A fanout already selected its ranges. Resolve the serving replica
@@ -1548,17 +1640,13 @@ pub const TableReadSource = struct {
         input: db_types.SearchRequest,
         consistency: read_gate.ReadConsistency,
     ) !?query_api.QueryResponse {
-        var req = input;
-        req.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
-        if (req.native_query_cut) |cut| if (cut.create) {
-            req.native_query_cut = try cut.forGroup(group_id);
-        };
+        const req = try self.groupRequest(alloc, group_id, table_name, input);
         if (self.route_fence) |fence| {
             const routed = self.vtable.query_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("query_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency });
+            return receiveGroup(query_api.QueryResponse, alloc, &input, BoundaryAbi.call("query_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency }));
         }
         const fn_ptr = self.vtable.query_group_local orelse return null;
-        return try BoundaryAbi.call("query_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+        return receiveGroup(query_api.QueryResponse, alloc, &input, BoundaryAbi.call("query_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency }));
     }
 
     pub fn searchResultGroupLocal(
@@ -1569,17 +1657,13 @@ pub const TableReadSource = struct {
         input: db_types.SearchRequest,
         consistency: read_gate.ReadConsistency,
     ) !?db_types.SearchResult {
-        var req = input;
-        req.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
-        if (req.native_query_cut) |cut| if (cut.create) {
-            req.native_query_cut = try cut.forGroup(group_id);
-        };
+        const req = try self.groupRequest(alloc, group_id, table_name, input);
         if (self.route_fence) |fence| {
             const routed = self.vtable.search_result_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("search_result_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency });
+            return receiveGroup(db_types.SearchResult, alloc, &input, BoundaryAbi.call("search_result_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency }));
         }
         const fn_ptr = self.vtable.search_result_group_local orelse return null;
-        return try BoundaryAbi.call("search_result_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+        return receiveGroup(db_types.SearchResult, alloc, &input, BoundaryAbi.call("search_result_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency }));
     }
 
     pub fn textStatsGroupLocal(
@@ -2260,6 +2344,15 @@ test "graph statements bind privacy versions before capturing owners" {
 pub fn testVisualHierarchy() !void {
     const Fixture = struct {
         stale: bool = false,
+        calls: usize = 0,
+        revoke_after: ?usize = null,
+        transient: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            if (fixture.revoke_after) |limit| if (fixture.calls >= limit) return error.Forbidden;
+        }
+
         fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_types.LookupOptions, _: read_gate.ReadConsistency) anyerror!?LookupResponse {
             return null;
         }
@@ -2268,9 +2361,12 @@ pub fn testVisualHierarchy() !void {
         }
         fn query(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, req: db_types.SearchRequest, _: read_gate.ReadConsistency) anyerror!?query_api.QueryResponse {
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            fixture.calls += 1;
+            if (fixture.transient and fixture.revoke_after == fixture.calls) return error.StorageReadTemporarilyUnavailable;
             const name = req.hierarchy_children.?.unit_artifact_name.?;
             const image = std.mem.eql(u8, name, "pictures");
-            const token = try @import("../storage/hierarchy_navigation.zig").positionAlloc(a, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name, 7, 0, "fingerprint");
+            const ordinal: usize = if (req.derived_release != null and (!image or req.search_after.len != 0)) 1 else 0;
+            const token = try @import("../storage/hierarchy_navigation.zig").positionAlloc(a, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name, 7, ordinal, "fingerprint");
             defer a.free(token);
             const digest: []const u8 = if (fixture.stale and image) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" else "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             const method: []const u8 = if (image) "visual_description" else "native";
@@ -2292,4 +2388,28 @@ pub fn testVisualHierarchy() !void {
     try std.testing.expect(std.mem.indexOf(u8, result.json, "\"ocr\":\"partial\"") != null);
     fixture.stale = true;
     try std.testing.expectError(error.HierarchyCursorStale, source.query(a, "docs", req, .read_index));
+
+    fixture = .{};
+    var guarded = req;
+    guarded.derived_release = db_types.SearchRequest.DerivedRelease.init(&fixture, Fixture.check);
+    try std.testing.expectError(error.Forbidden, source.query(a, "docs", guarded, .read_index));
+    for ([_][]const u8{ "pages", "pictures" }) |partial| {
+        guarded.recorded_context_audience = .{ .artifacts = &.{partial}, .allowed_source_ids = &.{} };
+        try std.testing.expectError(error.Forbidden, source.query(a, "docs", guarded, .read_index));
+    }
+    try std.testing.expectEqual(0, fixture.calls);
+    guarded.recorded_context_audience = .{ .artifacts = &.{ "pages", "pictures" }, .allowed_source_ids = &.{} };
+    var complete = (try source.query(a, "docs", guarded, .read_index)).?;
+    defer complete.deinit(a);
+    try std.testing.expectEqual(3, fixture.calls);
+    try std.testing.expect(std.mem.indexOf(u8, complete.json, "\"caption\":\"disk\"") != null);
+    // Revoke after the literal, an identity-only cursor prefix or the
+    // companion itself. Partial data and retryable failures stay private.
+    for (1..4) |limit| {
+        for ([_]bool{ false, true }) |transient| {
+            fixture = .{ .revoke_after = limit, .transient = transient };
+            try std.testing.expectError(error.Forbidden, source.query(a, "docs", guarded, .read_index));
+            try std.testing.expectEqual(limit, fixture.calls);
+        }
+    }
 }

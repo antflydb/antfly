@@ -47,12 +47,31 @@ class VerificationError(Exception):
     """Provider or recovery evidence could not be verified."""
 
 
+class RecoveryDeadlineExceeded(VerificationError):
+    """An expired recovery budget, distinct from invalid evidence."""
+
+
 def remaining_seconds(deadline):
     """Never start a new step or accept evidence after the monotonic deadline."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise VerificationError("recovery deadline exceeded")
+        raise RecoveryDeadlineExceeded("recovery deadline exceeded")
     return remaining
+
+
+def _read_guard(deadline):
+    """Inherit cancellation and the earliest deadline even in nested inventory scans."""
+    from . import operation_control
+
+    if budget := operation_control.current():
+        deadline = budget.limit("deadline", deadline)
+
+    def check():
+        operation_control.check_interrupted()
+        if deadline is not None:
+            remaining_seconds(deadline)
+
+    return check
 
 
 def bounded_recovery_chunks(reader, size, deadline, *, block_size=1024 * 1024):
@@ -64,21 +83,22 @@ def bounded_recovery_chunks(reader, size, deadline, *, block_size=1024 * 1024):
         or block_size <= 0
     ):
         raise VerificationError("invalid recovery stream bounds")
+    check = _read_guard(deadline)
     remaining = size
     while remaining:
         limit = min(remaining, block_size)
         # read1 makes at most one raw read. Reject late data before handing
         # it to the archive writer, hash function or encrypted ZIP spool.
-        remaining_seconds(deadline)
+        check()
         chunk = reader.read1(limit)
-        remaining_seconds(deadline)
+        check()
         if not chunk or len(chunk) > limit:
             raise VerificationError("recovery stream differs from pinned size")
         remaining -= len(chunk)
         yield chunk
-    remaining_seconds(deadline)
+    check()
     trailing = reader.read(1)
-    remaining_seconds(deadline)
+    check()
     if trailing != b"":
         raise VerificationError("recovery stream exceeds pinned size")
 
@@ -493,22 +513,27 @@ def verify_checkpoint_publication(
     return generation
 
 
-def hash_generation(stream, size, *, prefix=b""):
+def hash_generation(stream, size, *, prefix=b"", deadline=None):
     """Hash a file of exactly the observed size, including any header already read."""
     if len(prefix) > size:
         raise ValueError("pinned recovery file grew")
+    check = _read_guard(deadline)
     digest = hashlib.sha256(prefix)
     remaining = size - len(prefix)
     buffer = memoryview(bytearray(min(remaining, 256 * 1024)))
     while remaining:
+        check()
         window = buffer[:remaining]
         count = stream.readinto1(window)
+        check()
         if not count or not 0 < count <= len(window):
             raise ValueError("short pinned recovery file")
         digest.update(window[:count])
         remaining -= count
+    check()
     if stream.read(1) != b"":
         raise ValueError("pinned recovery file grew")
+    check()
     return digest
 
 

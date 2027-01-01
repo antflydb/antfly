@@ -5,6 +5,18 @@ on:
     paths:
       - '.github/workflows/zig-json-wire.yml'
       - 'zig/build_support/json_wire.build.zig'
+      - 'zig/build_support/runtime_tables.build.zig'
+      - 'zig/lib/runtime_tables*.zig'
+      - 'zig/lib/runtime_aacplus_probe.zig'
+      - 'zig/lib/runtime_mp3_probe.zig'
+      - 'zig/lib/audio/src/mp3/synthesis.zig'
+      - 'zig/lib/audio/src/aacplus/*.zig'
+      - 'zig/pkg/antfly-embedded/src/runtime_functions_probe.zig'
+      - 'zig/pkg/antfly-embedded/src/common/full_text_projection.zig'
+      - 'zig/lib/httpx/src/tls_prefix_root.zig'
+      - 'zig/lib/httpx/src/tls/client_compat.zig'
+      - 'zig/tools/*analyze_server_size.py'
+      - 'zig/tools/measure_runtime_tables.py'
       - 'zig/build_support/openapi.zig'
       - 'zig/build_support/build.zig.zon'
       - 'zig/lib/json/bench/*.zig'
@@ -63,6 +75,15 @@ jobs:
           zig_path="$(nix-build '<nixpkgs>' -A "$ZIG_NIX_ATTRIBUTE" --no-out-link)"
           test "$("$zig_path/bin/zig" version)" = "$ZIG_VERSION"
           echo "$zig_path/bin" >> "$GITHUB_PATH"
+      - name: Check binary size reports and measure shared runtime tables
+        shell: bash
+        working-directory: zig
+        run: |
+          python3 tools/test_analyze_server_size.py
+          python3 tools/measure_runtime_tables.py | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/measure_runtime_tables.py --aacplus | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/measure_runtime_tables.py --mp3 | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/measure_runtime_tables.py --functions | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Test native JSON readers
         working-directory: zig
         run: python3 tools/run_bounded_zig_build.py -- build --build-file build_support/json_wire.build.zig --cache-dir "$PWD/.zig-cache" --prefix "$PWD/zig-out" test --summary all

@@ -447,6 +447,21 @@ as with another in-flight call. Those references keep the connection and budget
 owner alive, not a foreground runtime generation; API/path locks are released
 during backoff so runtime refresh and competing publications can proceed.
 
+A public full-text search without an explicit consistency mode on a
+native Lite writer may arrive before a compatible index publication.
+`antfly_db_search_json` allows up to one second for publication. A
+positive busy timeout limits this wait to the remaining admission budget.
+Zero still disables retries for file lease contention. Between attempts,
+the call retains the handle reference and releases the reader slot, path
+gate and request allocations so the background writer can publish. Close
+can wait for this call. Retries stop when storage selects a statement
+snapshot. Evaluation and hydration always use that snapshot.
+
+An unavailable publication returns `ANTFLY_BUSY` (`IndexRebuilding`).
+An explicit `published` request skips this wait. Hosted writers advance
+maintenance with `antfly_db_run_until_idle` before retrying. Explicit
+`at_least` requests keep their own revision and deadline semantics.
+
 `antfly_db_pending_work_stats_json` exposes process-owner lifetime totals under
 `background_publications`: `allocator_proof_walks`, `allocator_proof_failures`,
 `allocator_proof_ns`, and `allocator_proof_max_ns`. These count completed detached
@@ -722,6 +737,17 @@ secret, the historical file and field wrapping keys, and current principal
 and catalog revisions. A plaintext backup selecting a managed table fails.
 [Managed named-table backup and recovery](ENCRYPTION.md#named-managed-tables-in-an-embedded-directory)
 
+The authority can set `document_limits` for point reads on named managed
+documents. Both limits are local to the open handle and default to
+268,435,456 bytes, their maximum. `memory_bytes` must be positive. It covers
+the primary result, document parsing, projection, decryption and the
+returned JSON buffer. It excludes the host buffers, grant verification,
+the storage cache and the key provider. `decryption_bytes` covers the
+selected plaintext and the largest decoded envelope, including its salt
+and authentication tag. Set it to zero to permit only public output.
+An authorized read over either limit fails with
+`ProtectedReadLimitExceeded`. A denied grant still fails before data access.
+
 For a named relational table, `antfly_db_protected_select_json` reads
 only public columns. Use `antfly_db_protected_select_decrypted_json`
 to query private columns with a current signed read and decrypt proof.
@@ -733,6 +759,61 @@ PostgreSQL hex text. Treat the entire result as plaintext and release it
 with `antfly_buffer_free_zero`. On error the output buffer stays empty.
 Request a new proof after advancing the authorization revision or catalog
 epoch, including on the restored handle.
+
+Both entry points accept `EXPLAIN` and `EXPLAIN ANALYZE` for an
+eligible SELECT. Use `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)`
+to inspect the [physical work counters](ENCRYPTION.md#how-managed-queries-select-and-decrypt-values).
+The first cell of the response contains the JSON plan as text. Execution
+drains the SELECT under the same read, spill and memory limits. Only
+the single plan row counts toward the output limit. A read grant still
+cannot bind an ungranted protected column, even for a plan without
+`ANALYZE`. Locks, sequence operations and writes are unavailable.
+
+The trusted authority can supply an optional `sql_limits` object. The
+following example permits up to 1,024 output rows per embedded SELECT.
+The host creates the private scratch directory on an encrypted volume.
+
+```json
+{
+  "sql_limits": {
+    "memory_bytes": 33554432,
+    "result_rows": 1024,
+    "owner_pages": 4096,
+    "records": 1000000,
+    "encrypted_spill": {
+      "directory": "/srv/antfly/query-scratch",
+      "max_bytes": 134217728
+    }
+  }
+}
+```
+
+Omit `encrypted_spill` to keep execution in memory. If enabled, the
+directory must be absolute and already exist when spill starts. Each
+statement owns a private directory, authenticated scratch files and a
+byte quota. A missing directory or exhausted quota cannot select a
+plaintext fallback. The authority is process-local. Set these limits
+again when opening a restored copy.
+
+| Limit | Default | Maximum |
+| --- | ---: | ---: |
+| `memory_bytes` | 268,435,456 | 268,435,456 |
+| `result_rows` | 128 | 4,096 |
+| `owner_pages` | 65,536 | 65,536 |
+| `records` | 20,000,000 | 20,000,000 |
+| `encrypted_spill.max_bytes` | Required with directory | 2⁶³ − 1 |
+
+All counts must be positive. Physical page and record limits cover all
+aliases, including misses, public scoring and hydration. A sparse or
+ranked lookup charges every primary key dispatched to storage, including
+an undelivered suffix or a retried batch. Wide private values can therefore
+cost more than one probe per result. After a short page the reader reduces
+its next batch to limit repeated work. The C entry
+points charge parameter decoding, compilation, execution and result
+encoding to the same memory allowance. Keep space for the reply even
+when an intermediate join can spill. The budget excludes the caller's
+input buffers, the storage cache and memory owned by the host language.
+Grant changes can stop a query before or after serialization.
 
 To check which keys a recovered managed table still needs, call
 `antfly_db_protected_key_dependencies` or the Python method
@@ -780,12 +861,14 @@ Use `antfly_db_protected_verify_retired_file` with the writer root and
 operator secret to authenticate a recorded predecessor. Pass the inventory
 suffix or an empty slice for the original filename. The owner checks the
 file ID, cipher and both wrapping keys, and compares the authenticated file
-envelope with its cutover digest when present. Python exposes this as
+envelope with its cutover digest when present. Verification also walks
+the committed Lite image. Python exposes this as
 `table.verify_retired_file(version, operator_secret=secret)`, where
 `version=None` selects the original file.
 
 `antfly_db_protected_retired_key_dependencies` takes the same arguments
-and a final `antfly_buffer *out_json`. It performs those checks and returns
+and a final `antfly_buffer *out_json`. Inventory authenticates the file
+and its key identities without walking every page. It returns
 the same descriptor schema as `antfly_db_protected_key_dependencies` for
 that exact retained file. Free the result with `antfly_buffer_free`. Use
 `table.retired_key_dependencies(version, operator_secret=secret)` in Python.
@@ -803,6 +886,23 @@ already absent and its directory has been synced. Release the response
 with `antfly_buffer_free`. Python exposes
 `table.reclaim_retired_file(version, envelope_sha256=digest, operator_secret=secret)`.
 
+Use `antfly_db_protected_retired_file` for timed predecessor operations.
+Pass the same table and secret, a JSON request up to 1,024 bytes and
+`antfly_buffer *out_json`. Required fields are `action`, `version` and
+`timeout_ms` (a positive unsigned 32-bit integer). Set `version` to null
+for the original file, otherwise supply its nonzero 32-character lowercase
+hex suffix. Each action shares the checks of its individual API.
+
+| Action | Extra request fields | JSON result |
+| --- | --- | --- |
+| `verify` | None | `true` after the integrity check |
+| `dependencies` | None | Key dependency descriptors |
+| `reclaim` | `envelope_sha256` as 64 lowercase hex digits, omitted for a cancelled rewrap | Whether removal occurred |
+
+Free the response with `antfly_buffer_free`. Once removal begins, the
+owner completes unlink and directory sync together. After a lost reply,
+check the generation inventory and retry the same authorized request.
+
 `antfly_db_protected_rewrap_key` takes a JSON request with `scope` set to
 `file` or `field` and a staged `key_id`. Retry a pending file rewrap with
 the same key ID after reopening the directory. Use optional `cancel: true`
@@ -811,6 +911,32 @@ catalog records it as cancelled for authenticated reclamation. The response
 is a JSON boolean. `true` means the request completed a rotation or
 cancellation. `false` means the wrapping key is already active or there is
 no reservation to cancel. Release the response with `antfly_buffer_free`.
+An optional positive `timeout_ms` has the same range as the timed
+predecessor API. It covers a single call. A provider, system call or
+catalog commit already in progress can finish after the deadline.
+
+For staged file rewrap, also supply a fresh nonzero `operation_id`
+(32 lowercase hex digits). Keep it and `key_id` unchanged. The optional
+positive unsigned 64-bit `max_file_bytes` caps the successor image during
+staging, verification and publication. It excludes the source file.
+
+1. Send `stage_only: true` to reserve and verify a private image. Read
+   `file_rewrap` in the protected table policy. Check its `operation_id`
+   and encode the byte arrays `successor.version` and
+   `verified_envelope_sha256` as lowercase hex.
+2. Send the same request with a `verified_successor` object containing
+   these two strings under `version` and `file_envelope_sha256`. The
+   owner must reopen the exact image and authenticate it again.
+3. To publish, set `stage_only` to false and retain the verified object.
+   A lost success reply can be retried. A completed retry returns `false`
+   only for the matching authenticated publication.
+4. To cancel before publication, use `cancel: true` with the operation
+   ID and omit the stage, receipt and file-size options. A retained
+   candidate is recorded for separate reclamation.
+
+A new stage, a repeated stage and successful cold verification each return
+`true`. Missing sealed files, stale receipts and attempts to adopt a staged
+operation through a one-shot call fail. Field rewrap commits atomically.
 
 `antfly_db_protected_migrate_plaintext` imports a closed, single-table
 plaintext Lite image or portable `.afb` export into a new protected table
@@ -831,6 +957,23 @@ with the original schema and digest to publish. Once staging has committed,
 recovery needs the digest and both wrapping keys. The source path argument
 must be nonempty but the source file may be offline.
 
+For resumable work use `antfly_db_protected_stage_plaintext_page` with
+the same inputs plus a JSON window. Choose a fresh nonzero 32-character
+lowercase hexadecimal `operation_id` for the job. Keep `max_rows` between
+1 and 256 and start with `after_rows` set to zero. Save the last acknowledged
+`rows` as the next offset. Retry the same window on a lost reply. A true
+`verified` in the response means the candidate passed the complete source
+comparison. A page does not publish the table.
+
+An optional `copy_limits` object can set `timeout_ms` (1 through 4,294,967,295)
+and `max_batch_bytes` (1 through 2,097,152). The latter covers pending keys
+and encoded records. One record must fit. These per-call limits can change
+on retry. They do not change the identity of a batch. Field rotation
+accepts the same object for copy and verification work. Cancellation
+accepts only `timeout_ms`. If the signed cancellation is durable and file
+verification runs out of time, `cleanup` is `deferred`. Retry cancellation
+with the same operation ID, source and wrapping keys to finish cleanup.
+
 `antfly_db_protected_pending_migrations` takes the operator secret and
 an output buffer. It returns a JSON array of authenticated catalog
 reservations ordered by table ID. Each item contains `state`, `table`, `table_id`,
@@ -838,6 +981,17 @@ reservations ordered by table ID. Each item contains `state`, `table`, `table_id
 fields each contain 32 lowercase hexadecimal characters. The candidate file
 has a `file_id`. The recovery worker uses `stage_id` to track its private
 staging directory across retries and confirm cleanup after cancellation.
+A bounded conversion includes its `operation_id`. A one-shot import uses
+a null operation ID.
+
+To resume a verified reservation without a source path, call
+`antfly_db_protected_finish_plaintext` with the table name, operator secret,
+original schema and a request containing the approved `table_id`, `rows`,
+`file_id`, `stage_id`, `operation_id`, `source_sha256` and `file_sha256`.
+Set `publish` to false for a cold check or true to verify again and publish.
+An optional positive `timeout_ms` limits this call. The operation can only
+finish the specified reservation. After an uncertain publication, check
+the active file identity and the pending inventory before retrying.
 
 While `state` is `copying`, `rows` is zero and `file_sha256` is null.
 Repeat `antfly_db_protected_stage_plaintext` with the original source

@@ -140,13 +140,7 @@ pub fn evaluatePromotedPrimary(
     request: Request,
 ) !Decision {
     try validateIdentity(primary.identity, handoff.identity);
-    if (handoff.switch_lsn == 0 or
-        handoff.switch_lsn == std.math.maxInt(u64) or
-        handoff.next_lsn != handoff.switch_lsn + 1)
-    {
-        return error.InvalidPromotionHandoff;
-    }
-    if (primary.lastLsn() < handoff.switch_lsn) return error.PromotedLogMismatch;
+    try handoff.requireLog(&primary.log);
     if (request.expected_identity) |expected| try validateIdentity(handoff.identity, expected);
     return .{
         .role = .promoted_standby,

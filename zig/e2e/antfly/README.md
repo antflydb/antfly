@@ -333,7 +333,7 @@ mkdir -p zig/zig-out/bin
 cd zig/e2e/antfly
 ANTFLY_TENANT_SDK_PROBE="$PWD/../../zig-out/bin/tenant-sdk-probe" \
   ANTFLY_E2E_QUEPAXA=1 uv run --locked --with PyYAML python -m pytest -n0 \
-  test_tenant_failover.py -k 'streamed_snapshot or snapshot_and_log or operator_cluster_restore or rolling_upgrade'
+  test_tenant_failover.py -k 'streamed_snapshot or plaintext_snapshot_migration or snapshot_and_log or operator_cluster_restore or rolling_upgrade'
 ```
 
 The stream check transfers a snapshot and log to a fresh deployment.
@@ -345,7 +345,7 @@ known plaintext markers. These cases exercise engine encryption. To test
 filesystem remounts separately, run `test_encrypted_tenant_streamed_snapshot`
 with `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` on an encrypted-volume test host.
 
-To produce a JSON report for all four protected restore routes, run the
+To produce a JSON report for both protected restore routes, run the
 following from the repository root after building the probe above.
 
 ```bash
@@ -354,17 +354,20 @@ PYTHONPATH="$PWD/scripts" zig/e2e/antfly/.venv/bin/python -m recovery.local_tran
   --focus protected-tenant-recovery --binary zig/zig-out/bin/antfly
 ```
 
-The runner fingerprints the server and probe and requires all four
-source and destination combinations of Raft and QuePaxa. Cross-backend
-cases start by migrating a nine-row in-memory plaintext backup to an
-encrypted stream. They add the same 129-row increment as the direct
-streaming cases and never stage the plaintext archive on disk.
+The runner fingerprints the server and probe. Each route preserves
+the consensus backend, with one Raft case and one QuePaxa case. The
+source exports nine rows and a 129-row increment. The separate
+`test_tenant_plaintext_snapshot_migration` case converts a pinned
+nine-row plaintext backup in memory and restores the encrypted stream
+and increment on the original backend.
 Each deployment has three metadata and three data voters. Each data
 voter has two shared directory keys and four keys per table for the
-grants, source and destination tables. The
-test authenticates all 42 data stores and six catalog stores on each
-side, moves the source keyrings out of their configured paths before
-restoring and checks that no store ID survives the transfer. The report
+grants, source and destination tables. On each side the test authenticates
+42 data stores, six catalog stores and six process-local account stores.
+It opens each account database with the deployment's independent auth
+keyring and checks the owner, directory receipt and account records.
+It takes the source keyrings offline before restoring and checks that
+no store ID survives the transfer. The report
 records the cold read count, process restarts, source access denial and
 verified store counts for each route.
 It records zero filesystem remounts.
@@ -400,13 +403,16 @@ The Go memory limit is soft. The benchmark reports cumulative allocations
 per operation. Measure peak resident memory separately with a compiled
 test binary and include fixture creation in the process measurement.
 
-To reconcile one archive across all three generations, use the same
-command with `--focus tenant-fleet-recovery`. The runner records each
-generation under `tenant_fleet_recovery` and fingerprints both binaries.
-CI retains the resulting JSON alongside the candidate test results.
-The test starts a new
-protected deployment per generation, restarts all six processes on each
-destination and submits three receipts to the fleet recovery verifier.
+To reconcile all three generations, use the same command with
+`--focus tenant-fleet-recovery`. The runner fingerprints both binaries
+and records the results under `raft_tenant_fleet_recovery` and
+`quepaxa_tenant_fleet_recovery`. CI retains this JSON with the candidate
+test results.
+
+Raft and QuePaxa run independently. For each backend, the test starts
+a new protected deployment per generation, restarts all six processes
+on each destination and submits three receipts to the fleet recovery
+verifier. Every generation records the source and destination backends.
 Omitting any one receipt must prevent verification. The four original
 key versions remain required while those files are retained.
 
@@ -525,6 +531,15 @@ The catalog lifecycle scenario requires seven metadata operations and four
 data gateway operations on both engines. Exercising a route only through
 one listener cannot satisfy the other listener's check.
 
+The [graph and resolution scenarios](test_resolution.py) run ranked graph
+queries through every data gateway on one and three shards. Only one
+document has a vector. The text list in the hybrid query matches only
+its neighbors. Starting the traversal from the wrong list changes the
+final order. The tests check that a filter can remove the only seed,
+that a list filter cannot restore an excluded row and that MATCH bindings
+and stored projections agree. The recovery case repeats the graph lookup
+after restarting the data processes.
+
 The [artifact model replacement tests](test_distributed_artifact_replay.py)
 require both engines to accept a model change through the data gateway
 and advance its reprocessing job. The base case restarts the accepting
@@ -540,6 +555,13 @@ report can pass the checks above.
 Add new scenarios using pytest node IDs with `{engine}` in place of the
 fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
 separate fault, SQL semantics and durability suites.
+
+The paired [catalog scenarios](test_catalog_resilience.py) run on three
+metadata and three data voters with production election timing. They submit
+10,000 groups through the resumable reporting protocol, then check that
+control reads stay below 1 MiB while diagnostic reads retain all 10,000
+runtime reports. They also exercise schema progress replay, concurrent
+tenant migrations and foreground traffic during a skewed migration.
 
 For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
 library and add `--include-recovery` to the same command. This also runs
@@ -559,6 +581,22 @@ successful catalog reply. The gateway must confirm the original physical
 binding or report an unknown outcome if the observation is unavailable.
 Neither case allows resubmission. Both recover the original table ID on a
 cold quorum without the responding metadata process.
+
+The recovery matrix also runs the distributed cases from the
+[shared conformance suite](test_replication_conformance.py). These check
+concurrent reads during a batch, duplicate increments across cold restart
+and replay of the original receipt after schema or graph changes. The
+[graph tests](test_graph.py) also remove a DAG index while a request is
+reserved. Retrying that request must leave the counter unchanged. Run the
+conformance file directly to include standalone restart, hot standby
+promotion and the QuePaxa windowed receipt case.
+
+The [sorted query tests](test_distributed_query_finalization.py) check
+page boundaries and recheck access after a reader loses its grant.
+The [statement merge tests](test_statement_merge.py) recover a cold
+quorum with the donor on either side. After a lost acknowledgment the
+test observes the merge without resubmitting it. The report requires
+successful batch and query requests on a data gateway for each engine.
 
 The [partition tests](test_relational_integrity_recovery.py) create an
 UNLOGGED child under either an UNLOGGED or a replicated parent. The fault
@@ -592,11 +630,17 @@ and verifies that neither the insert nor the delete took effect.
 The store-report tests in [catalog resilience](test_catalog_resilience.py)
 run separately because they use internal endpoints.
 
-Add `--include-loopback-s3` to the matrix command to require 16 more
+Add `--include-loopback-s3` to the matrix command to require 24 more
 [backup publication cases](test_backup_publication.py). Install `minio` and
 `aws` on `PATH`. Each case starts an empty bucket on a new loopback server
 with a temporary identity. The proxy loses a successful conditional decision
 or aggregate write reply, or returns 503 while the write is unavailable.
+The cleanup cases replace an orphaned lease between the gateway's read and
+conditional release. MinIO must reject the stale PUT with 412. A second
+gateway can then reclaim the replacement using its own ETag.
+The storage capacity cases reject the conditional attempt marker PUT with
+HTTP 507. The server must log `InsufficientStorage`. After the catalog
+restarts, only the successor's backup may appear in the repository.
 Both Raft and QuePaxa must reconcile native and portable backups after a
 cold catalog restart. The report records whether this group was required.
 For a targeted pytest run, set `ANTFLY_E2E_LOOPBACK_S3=1` and
@@ -636,8 +680,10 @@ apply to every added case. Check
 The optional `replication_coverage` pytest plugin lists the database operations
 in the root `openapi.yaml`. It records successful HTTP requests through
 the active data gateways and metadata endpoints in passing tests. The
-recovery matrix includes manual splits, size-triggered splits and requested
-merges on three-replica scaling clusters. Single-replica runs are excluded.
+recovery matrix covers manual and size-triggered splits, requested merges,
+scale-out with live or cold-restarted metadata, and node drain through final
+removal on three-replica clusters. It tracks the data listeners as membership
+changes. Single-replica runs are excluded.
 The managed relational pair moves metadata ownership with two DELETE tickets
 on one pgwire connection. One has been acknowledged and the other has only
 been prepared. The original connection must recover the first receipt and
@@ -899,11 +945,18 @@ report.
 
 To exercise the released plaintext transfer paths, pass
 `--focus released-encrypted-transfer --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256"`.
-Supply the SHA-256 of the extracted executable. The 28 cases cover four
-transfers into QuePaxa, eight into keyed Raft and sixteen rolling upgrades
-with each service order. Use `--focus released-indexed-upgrade` with the
-same release arguments to check document and relational indexes after
-restore, voter loss and rejoin.
+Supply the SHA-256 of the extracted executable. The 16 cases keep Raft
+throughout. Eight direct transfers exercise primary and full replica
+protection with native and encrypted portable backups. Eight rolling
+upgrades exercise four service orders for document and relational tables.
+Use `--focus released-indexed-upgrade` with the same release arguments
+to check both table types after restore, voter loss and rejoin.
+
+For current writers, `test_same_backend_table_recovery` restores plaintext
+document and relational tables into protected stores using portable,
+native and encrypted portable backups. Set `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1`
+on an encrypted volume test host for Raft. Set `ANTFLY_E2E_QUEPAXA=1`
+to include QuePaxa.
 
 The four native archive cases mount separate encrypted source and destination
 filesystems. Run on macOS with `hdiutil` or a Linux host with LUKS2 and mount

@@ -505,7 +505,7 @@ pub const JsonApiClient = struct {
         if (expected.len == 0) return error.InvalidArgument;
         var metadata = try self.statObjectVersion(alloc, bucket, key, version, cancellation);
         defer metadata.deinit(alloc);
-        if (metadata.etag == null or !std.mem.eql(u8, expected, metadata.etag.?)) {
+        if (!types.sameEntityTag(expected, metadata.etag)) {
             if (metadata.content_length > 64 * 1024) return error.ObjectOperationUnsupported;
             var verified = try self.getObject(alloc, bucket, key, .{ .version_id = metadata.version_id orelse return error.MissingObjectRevision, .if_match_etag = expected, .skip_metadata_probe = true, .max_response_bytes = 64 * 1024, .cancellation = cancellation });
             defer verified.deinit(alloc);
@@ -840,6 +840,39 @@ pub const JsonApiClient = struct {
             return mapUnexpectedStatus(response.status);
     }
 
+    /// A successful status alone does not establish that a compatible
+    /// endpoint honored If-Match. Compare the media tag first. If the JSON
+    /// representation differs, it must describe this exact object generation.
+    fn verifyReadTag(
+        self: *JsonApiClient,
+        alloc: Allocator,
+        bucket: []const u8,
+        key: []const u8,
+        opts: types.GetOptions,
+        meta: *const types.ObjectMetadata,
+        response: *const TransportResponse,
+        expected: []const u8,
+    ) !void {
+        if (types.sameEntityTag(expected, response.etag)) return;
+
+        const generation = opts.version_id orelse meta.version_id orelse response.generation orelse return error.PreconditionFailed;
+        validateGeneration(generation) catch return error.PreconditionFailed;
+        // Normally the initial metadata lookup already supplied the JSON
+        // tag. On the direct path, only an ambiguous response needs another
+        // request. Never consult the current head to verify a past range.
+        var captured: ?types.ObjectMetadata = null;
+        defer if (captured) |*value| value.deinit(alloc);
+        if (meta.version_id == null) {
+            if (opts.cancellation) |token| try token.check();
+            captured = self.statObjectVersion(alloc, bucket, key, generation, opts.cancellation) catch |err| switch (err) {
+                error.FileNotFound => return error.PreconditionFailed,
+                else => return err,
+            };
+        }
+        const evidence = if (captured) |*value| value else meta;
+        if (!types.sameEntityTag(expected, evidence.etag)) return error.PreconditionFailed;
+    }
+
     fn getObject(
         self: *JsonApiClient,
         alloc: Allocator,
@@ -916,9 +949,7 @@ pub const JsonApiClient = struct {
         if (response.generation) |actual| if (effective_generation) |expected| {
             if (!std.mem.eql(u8, actual, expected)) return error.PreconditionFailed;
         };
-        if (opts.version_id) |expected| if (meta.version_id) |actual| {
-            if (!std.mem.eql(u8, actual, expected)) return error.PreconditionFailed;
-        };
+        if (effective_if_match) |expected| try self.verifyReadTag(alloc, bucket, key, opts, &meta, &response, expected);
         meta.content_length = @intCast(response.body.len);
         if (opts.skip_metadata_probe) {
             if (response.etag) |value| meta.etag = try alloc.dupe(u8, value);
@@ -997,7 +1028,17 @@ pub const JsonApiClient = struct {
         defer response.deinit(alloc);
 
         switch (response.status) {
-            200 => return try parseObjectMetadataResponse(alloc, bucket, response.body),
+            200 => {
+                // A probe may authorize a later range, publication or delete.
+                // Validate its identity here, before any caller can consume it.
+                var metadata = try parseObjectMetadataResponse(alloc, bucket, response.body);
+                errdefer metadata.deinit(alloc);
+                if (!std.mem.eql(u8, metadata.bucket, bucket) or !std.mem.eql(u8, metadata.key, key)) return error.PreconditionFailed;
+                if (generation) |expected| {
+                    if (!std.mem.eql(u8, metadata.version_id orelse return error.PreconditionFailed, expected)) return error.PreconditionFailed;
+                }
+                return metadata;
+            },
             404 => return error.FileNotFound,
             else => return mapUnexpectedStatus(response.status),
         }
@@ -1973,6 +2014,7 @@ fn mapUnexpectedStatus(status: u16) anyerror {
         412 => error.PreconditionFailed,
         429 => error.RateLimited,
         500, 502, 503, 504 => error.RemoteUnavailable,
+        507 => error.InsufficientStorage,
         else => error.UnexpectedHttpStatus,
     };
 }
@@ -2331,6 +2373,12 @@ fn testGenerationPinnedReads(alloc: Allocator, client_alloc: Allocator) !void {
                         .content_type = try request_alloc.dupe(u8, "text/plain"),
                     };
                 },
+                3 => {
+                    try std.testing.expectEqual(HttpMethod.GET, method);
+                    try std.testing.expectEqualStrings("https://storage.googleapis.com/storage/v1/b/bucket/o/folder%2Fdoc.txt?generation=42", url);
+                    try std.testing.expectEqual(@as(?usize, metadata_response_limit), max_response_size);
+                    return .{ .status = 200, .body = try request_alloc.dupe(u8, "{\"name\":\"folder/doc.txt\",\"etag\":\"etag-1\",\"generation\":\"42\",\"size\":\"11\"}") };
+                },
                 else => return error.UnexpectedCall,
             }
         }
@@ -2374,7 +2422,7 @@ fn testGenerationPinnedReads(alloc: Allocator, client_alloc: Allocator) !void {
     try std.testing.expect(direct.conditional_etag_verified);
     try std.testing.expectEqualStrings("42", direct.metadata.version_id.?);
     try std.testing.expectEqualStrings("text/plain", direct.metadata.content_type.?);
-    try std.testing.expectEqual(@as(usize, 3), state.calls);
+    try std.testing.expectEqual(@as(usize, 4), state.calls);
 }
 
 test "json api metadata falls back to the always-available crc32c checksum" {
@@ -2701,21 +2749,29 @@ test "gcs unexpected status mapping covers auth and availability failures" {
     try std.testing.expectEqual(error.RemoteUnavailable, mapUnexpectedStatus(503));
 }
 
-test "json api client round-trips against env-configured endpoint" {
+// Keep content metadata and revision preconditions independently runnable.
+// Emulators can implement one contract without supporting the other.
+test "json api client round-trips against env-configured endpoint with simple media content type" {
+    try exerciseJsonEndpoint(.content_type);
+}
+
+test "json api client round-trips against env-configured endpoint with generation preconditions" {
+    try exerciseJsonEndpoint(.generation);
+}
+
+fn exerciseJsonEndpoint(comptime contract: enum { content_type, generation }) !void {
     const alloc = std.testing.allocator;
     try test_support.requireIntegrationEnabled("OBJECTSTORE_GCS_INTEGRATION");
 
     const bucket = try test_support.requiredOwned(alloc, "OBJECTSTORE_GCS_TEST_BUCKET");
     defer alloc.free(bucket);
 
-    const cfg = jsonApiClientConfigFromEnvAlloc(alloc) catch return error.SkipZigTest;
+    const cfg = try jsonApiClientConfigFromEnvAlloc(alloc);
     var json_client = try JsonApiClient.init(alloc, cfg);
     var client = json_client.client();
     defer client.deinit();
 
-    if (!(try client.bucketExists(bucket))) {
-        client.makeBucket(bucket) catch return error.SkipZigTest;
-    }
+    if (!(try client.bucketExists(bucket))) try client.makeBucket(bucket);
 
     const key = try std.fmt.allocPrint(alloc, "zig-objectstore-gcs/{d}.txt", .{test_support.integrationNonce()});
     defer alloc.free(key);
@@ -2730,15 +2786,20 @@ test "json api client round-trips against env-configured endpoint" {
     var meta = try client.statObject(bucket, key);
     defer meta.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 9), meta.content_length);
-    try std.testing.expectEqualStrings("text/plain", meta.content_type.?);
+    if (contract == .content_type) {
+        try client.compareAndDelete(bucket, key, meta.writeRevision() orelse return error.MissingObjectRevision, .{});
+        try std.testing.expectEqualStrings("text/plain", meta.content_type orelse return error.MissingObjectContentType);
+        return;
+    }
 
     var get = try client.getObject(bucket, key, .{});
     defer get.deinit(alloc);
     try std.testing.expectEqualStrings("hello-gcs", get.body);
 
+    const generation = meta.version_id orelse return error.MissingObjectGeneration;
     var pinned = try client.getObject(bucket, key, .{
-        .version_id = meta.version_id.?,
-        .if_match_etag = meta.etag.?,
+        .version_id = generation,
+        .if_match_etag = meta.etag orelse return error.MissingObjectEtag,
         .range = .{ .offset = 0, .length = 5 },
         .skip_metadata_probe = true,
         .max_response_bytes = 5,
@@ -2746,7 +2807,7 @@ test "json api client round-trips against env-configured endpoint" {
     defer pinned.deinit(alloc);
     try std.testing.expectEqualStrings("hello", pinned.body);
     try std.testing.expect(pinned.conditional_etag_verified);
-    try std.testing.expectEqualStrings(meta.version_id.?, pinned.metadata.version_id.?);
+    try std.testing.expectEqualStrings(generation, pinned.metadata.version_id orelse return error.MissingObjectGeneration);
     try std.testing.expectError(error.PreconditionFailed, client.getObject(bucket, key, .{
         .if_match_etag = "definitely-not-the-current-etag",
         .range = .{ .offset = 0, .length = 5 },
@@ -2876,6 +2937,88 @@ test "gcs upload generation ownership survives allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+test "gcs conditional reads require matching media or generation-bound JSON evidence" {
+    const a = std.testing.allocator;
+    const State = struct {
+        media: ?[]const u8 = "\"actual\"",
+        generation: ?[]const u8 = "7",
+        metadata: []const u8 = "{\"name\":\"row\",\"etag\":\"json\",\"generation\":\"7\"}",
+        probes: usize = 0,
+
+        fn request(raw: ?*anyopaque, alloc: Allocator, _: HttpMethod, url: []const u8, headers: []const HeaderPair, _: ?[]const u8, _: ?[]const u8, limit: ?usize, _: ?types.CancellationToken, _: TransportOptions) !TransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.indexOf(u8, url, "alt=media") == null) {
+                try std.testing.expect(std.mem.endsWith(u8, url, "/o/row?generation=7") or std.mem.endsWith(u8, url, "/o/row"));
+                try std.testing.expectEqual(@as(?usize, metadata_response_limit), limit);
+                self.probes += 1;
+                return .{ .status = 200, .body = try alloc.dupe(u8, self.metadata) };
+            }
+            try expectHeader(headers, "Range", "bytes=0-0");
+            try std.testing.expectEqual(@as(?usize, 1), limit);
+            // Reproduce a compatible endpoint returning 206 even on a stale
+            // If-Match. The payload may only be handed off after verification.
+            var result = TransportResponse{ .status = 206, .body = try alloc.dupe(u8, "x") };
+            errdefer result.deinit(alloc);
+            if (self.media) |value| result.etag = try alloc.dupe(u8, value);
+            if (self.generation) |value| result.generation = try alloc.dupe(u8, value);
+            return result;
+        }
+    };
+    var state = State{};
+    var provider = JsonApiClient.initWithRequestFn(a, try jsonApiClientConfigAlloc(a), &state, State.request);
+    var client = provider.client();
+    defer client.deinit();
+    var opts = types.GetOptions{
+        .range = .{ .offset = 0, .length = 1 },
+        .max_response_bytes = 1,
+        .if_match_etag = "actual",
+        .skip_metadata_probe = true,
+    };
+    var direct = try client.getObject("bucket", "row", opts);
+    defer direct.deinit(a);
+    try std.testing.expect(direct.conditional_etag_verified);
+    try std.testing.expectEqual(@as(usize, 0), state.probes);
+
+    opts.if_match_etag = "stale";
+    try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+    try std.testing.expectEqual(@as(usize, 1), state.probes);
+    state.generation = null;
+    try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+    try std.testing.expectEqual(@as(usize, 1), state.probes);
+
+    opts.if_match_etag = "json";
+    opts.version_id = "7";
+    for ([_]bool{ true, false }) |skip| {
+        opts.skip_metadata_probe = skip;
+        const before = state.probes;
+        var pinned = try client.getObject("bucket", "row", opts);
+        defer pinned.deinit(a);
+        try std.testing.expect(pinned.conditional_etag_verified);
+        try std.testing.expectEqual(before + 1, state.probes);
+    }
+    state.media = "\"json\"";
+    state.metadata = "{\"name\":\"other\",\"etag\":\"json\",\"generation\":\"7\"}";
+    try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+
+    // The same metadata must never authorize publication or deletion for
+    // another key. The transport would reject a write in place of this GET.
+    try std.testing.expectError(error.PreconditionFailed, client.putObject("bucket", "row", "update", .{ .if_match_etag = "json" }));
+    try std.testing.expectError(error.PreconditionFailed, client.deleteObject("bucket", "row", .{ .version_id = "7", .if_match_etag = "json" }));
+
+    state.media = "\"actual\"";
+    opts.skip_metadata_probe = true;
+    for ([_][]const u8{
+        "{\"name\":\"row\",\"etag\":\"json\",\"generation\":\"8\"}",
+        "{\"name\":\"other\",\"etag\":\"json\",\"generation\":\"7\"}",
+        "{\"name\":\"row\",\"bucket\":\"other\",\"etag\":\"json\",\"generation\":\"7\"}",
+        "{\"name\":\"row\",\"etag\":\"json\"}",
+        "{\"name\":\"row\",\"etag\":\"W/\\\"json\\\"\",\"generation\":\"7\"}",
+    }) |bad| {
+        state.metadata = bad;
+        try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+    }
 }
 
 test "gcs exact reads reject contradictory response generations with and without metadata probes" {
@@ -3300,6 +3443,7 @@ test "gcs conditional media creates retry ambiguous responses without widening o
         .{ .create_only = false, .truncate = true, .expected = error.UnexpectedEof, .attempts = 1 },
         .{ .first_status = 503 },
         .{ .first_status = 403, .expected = error.AccessDenied, .attempts = 1 },
+        .{ .first_status = 507, .expected = error.InsufficientStorage, .attempts = 1 },
         .{ .first_status = 503, .retries = 0, .expected = error.RemoteUnavailable, .attempts = 1 },
         .{ .first_status = 503, .second_status = 503, .retries = 1, .expected = error.RemoteUnavailable },
         .{ .first_status = 503, .timeout_ms = 1000, .retry_delay_ms = 10000, .expected = error.Timeout, .attempts = 1 },

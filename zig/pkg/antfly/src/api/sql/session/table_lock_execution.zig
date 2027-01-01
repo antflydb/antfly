@@ -44,6 +44,18 @@ pub const Owner = struct {
         self.arena.deinit();
         a.destroy(self);
     }
+    /// A read may release its lazy lock transaction only when every
+    /// enrolled participant belongs to it and holds exactly ACCESS SHARE.
+    /// A queued acquisition without a grant is not a completed read.
+    pub fn onlyAccessShare(self: *const Owner, transaction: [16]u8) bool {
+        if (self.participants.items.len == 0) return false;
+        const share = @as(u8, 1) << @as(u3, @intCast(@backingInt(locks.TableMode.access_share)));
+        for (self.participants.items) |part| {
+            if (part.table_modes != share or !std.mem.eql(u8, &part.value.admission.transaction, &transaction)) return false;
+        }
+        return true;
+    }
+
     fn init(root: *Root) !*Owner {
         if (root.data_lock_owner) |owner| return owner;
         const result = try root.server.alloc.create(Owner);
@@ -212,6 +224,28 @@ pub fn explicit(raw: *anyopaque) !void {
     const root: *Root = @ptrCast(@alignCast(raw));
     if (root.active_transaction == null) return error.SqlTransactionNotActive;
 }
+test "SQL implicit lock cleanup requires ACCESS SHARE from every original participant" {
+    const a = std.testing.allocator;
+    var owner: Owner = .{ .root = undefined, .arena = undefined };
+    defer owner.participants.deinit(a);
+    const id: [16]u8 = @splat(4);
+    try std.testing.expect(!owner.onlyAccessShare(id));
+    var peers: [2]Owner.Participant = undefined;
+    for (&peers) |*peer| {
+        peer.value.admission.transaction = id;
+        peer.table_modes = @as(u8, 1) << @as(u3, @intCast(@backingInt(locks.TableMode.access_share)));
+        try owner.participants.append(a, peer);
+    }
+    try std.testing.expect(owner.onlyAccessShare(id));
+    peers[1].value.admission.transaction[0] ^= 1;
+    try std.testing.expect(!owner.onlyAccessShare(id));
+    peers[1].value.admission.transaction = id;
+    peers[1].table_modes |= @as(u8, 1) << @as(u3, @intCast(@backingInt(locks.TableMode.row_share)));
+    try std.testing.expect(!owner.onlyAccessShare(id));
+    peers[1].table_modes = 0;
+    try std.testing.expect(!owner.onlyAccessShare(id));
+}
+
 pub fn maintenanceAdmission(root: *Root, table_id: u64, group: u64) !local.storage_pessimistic_lock_participant.Admission {
     const owner = root.data_lock_owner orelse return error.LockOwnerNotRegistered;
     try owner.checkpoint();
@@ -253,7 +287,7 @@ pub fn authorize(raw: *anyopaque, a: A, target: catalog.Table, mode: locks.Table
 pub fn table(raw: *anyopaque, _: A, target: catalog.Table, mode: locks.TableMode, wait: ast.LockWait) !void {
     const root: *Root = @ptrCast(@alignCast(raw));
     if (mode != .access_share) {
-        root.notePopulationTransactionalEffect();
+        root.noteTransactionalEffect();
         _ = try root.lockingTransaction();
     }
     const owner = try Owner.init(root);
@@ -286,7 +320,7 @@ pub fn table(raw: *anyopaque, _: A, target: catalog.Table, mode: locks.TableMode
 
 pub fn row(raw: *anyopaque, a: A, target: catalog.Table, identity: local.sql_locking.Identity, captured: catalog.Row, mode: locks.RowMode, wait: ast.LockWait, fields: []const []const u8) !?catalog.Row {
     const root: *Root = @ptrCast(@alignCast(raw));
-    root.notePopulationTransactionalEffect();
+    root.noteTransactionalEffect();
     const owner = try Owner.init(root);
     const part = for (owner.participants.items) |item| {
         if (item.value.spec.route.table_id == target.id and item.range.contains(identity.key)) break item;

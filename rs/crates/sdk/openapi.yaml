@@ -5232,6 +5232,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          description: The generator connection failed or the generator returned an unusable response.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/QueryDependencyError'
+                  - $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/AgentTemporarilyUnavailable'
         '500':
@@ -6890,6 +6898,34 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: filter_query
+          in: query
+          required: false
+          x-go-type-skip-optional-pointer: false
+          description: >
+            Optional URL-encoded JSON filter for a managed document key.
+
+            Use an exact term such as `{"term":{"visits":7}}` or
+
+            `{"term":{"path":"patient.ward","value":14}}`.
+
+            Combine up to 16 terms on distinct public paths with `conjuncts`.
+
+            Values must be strings, booleans or signed 64-bit integers.
+
+            The decoded JSON may contain at most 2048 bytes.
+
+            The owner checks all paths before lookup and evaluates the filter
+
+            before decryption. Protected paths and overlapping paths return
+
+            403 even for missing keys. A nonmatch returns 404. Unsupported
+
+            filters and lookups on other table types return 400.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
       responses:
         '200':
           description: Record found
@@ -10387,6 +10423,34 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: filter_query
+          in: query
+          required: false
+          x-go-type-skip-optional-pointer: false
+          description: >
+            Optional URL-encoded JSON filter for a managed document key.
+
+            Use an exact term such as `{"term":{"visits":7}}` or
+
+            `{"term":{"path":"patient.ward","value":14}}`.
+
+            Combine up to 16 terms on distinct public paths with `conjuncts`.
+
+            Values must be strings, booleans or signed 64-bit integers.
+
+            The decoded JSON may contain at most 2048 bytes.
+
+            The owner checks all paths before lookup and evaluates the filter
+
+            before decryption. Protected paths and overlapping paths return
+
+            403 even for missing keys. A nonmatch returns 404. Unsupported
+
+            filters and lookups on other table types return 400.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
       responses:
         '200':
           description: Record found
@@ -28175,8 +28239,7 @@ components:
     QueryDependencyError:
       type: object
       additionalProperties: false
-      description: A stable failure envelope for query execution policy and embedding, reranking, and
-        decision dependencies.
+      description: A stable error for query policy, embeddings, reranking, generation, or decisions.
       required:
         - code
         - message
@@ -28197,6 +28260,7 @@ components:
             - query_embedding_upstream_failure
             - reranker_rate_limited
             - reranker_upstream_failure
+            - generator_transport_failure
             - decision_limit_exceeded
             - invalid_decision_evaluation
             - value_verification_requires_scan
@@ -35560,6 +35624,10 @@ components:
             Object locations enforce bucket and prefix scopes; filesystem URI
 
             paths resolve beneath the connection root.
+        table_manifest_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the exact independent table manifest. Excludes cohorts and native restores.
     ClusterBackupRequest:
       type: object
       description: >
@@ -36012,6 +36080,10 @@ components:
           type: string
           pattern: ^[0-9a-f]{64}$
           description: SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
+        table_manifest_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the independent table manifest pinned at restore admission.
     RestoreJobList:
       type: object
       additionalProperties: false
@@ -79503,7 +79575,8 @@ components:
           schema:
             $ref: '#/components/schemas/QueryDependencyError'
     QueryBadGateway:
-      description: A query embedding or reranking provider returned an unusable response
+      description: A query provider returned an unusable response or the connection to the generator failed.
+        A generator transport failure does not establish whether the provider processed the request.
       content:
         application/json:
           schema:

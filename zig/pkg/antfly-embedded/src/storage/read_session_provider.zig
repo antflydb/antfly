@@ -81,10 +81,10 @@ pub fn capture(db: anytype) !contract.Statement {
     retained.* = .{ .alloc = db.alloc, .db = db, .value = try db.captureRelationalStatementSnapshot() };
     return .{ .handle = issue(.statement, retained), .schema_version = retained.value.schema_version, .document = retained.value.document };
 }
-pub fn captureWithGraphs(db: anytype, names: []const []const u8) !contract.Statement {
+pub fn captureWithIndexes(db: anytype, indexes: types.StatementIndexes) !contract.Statement {
     const retained = try db.alloc.create(StatementOwner);
     errdefer db.alloc.destroy(retained);
-    retained.* = .{ .alloc = db.alloc, .db = db, .value = try db.captureRelationalStatementSnapshotWithGraphs(names) };
+    retained.* = .{ .alloc = db.alloc, .db = db, .value = try db.captureRelationalStatementSnapshotWithIndexes(indexes) };
     return .{ .handle = issue(.statement, retained), .schema_version = retained.value.schema_version, .document = retained.value.document };
 }
 pub fn graphSnapshotPage(db: anytype, handle: contract.Handle, a: A, request: Types.graph_snapshot.Request) !Types.graph_snapshot.Page {
@@ -237,8 +237,8 @@ pub fn readerNextTyped(handle: contract.Handle, alloc: A, io: ?std.Io, budget: R
     errdefer page.deinit();
     return ownPage(page, alloc);
 }
-pub fn readerLookupBatch(handle: contract.Handle, alloc: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) !ReaderValues.Hydrated {
-    const result = try (try handle.resolve(.reader, ReaderOwner)).value.lookupSqlBatch(alloc, keys, layout, max_bytes);
+pub fn readerLookupBatch(handle: contract.Handle, alloc: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, budget: ReaderValues.LookupBudget) !ReaderValues.Hydrated {
+    const result = try (try handle.resolve(.reader, ReaderOwner)).value.lookupSqlBatch(alloc, keys, layout, budget);
     for (result.rows) |row| if (row) |value| try validateExportedRow(value);
     return result;
 }
@@ -262,7 +262,7 @@ fn issue(comptime kind: contract.Kind, value: anytype) contract.Handle {
 }
 const Outcome = @import("read_session_types").types.contract.NativeOutcome;
 const statement_ops: contract.Operations = .{ .close = Adapters.closeStatement };
-const relational_ops: contract.Operations = .{ .normalize_domains = Adapters.normalizeDomains, .metadata = Adapters.metadata, .set_read_time = Adapters.setReadTime, .next_page = Adapters.relationalNextPage, .seek_prefix = Adapters.seekPrefix, .visit_cypher = Adapters.visitCypher, .close = Adapters.closeRelational, .checkpoint = Adapters.checkpoint, .range_proofs = Adapters.relationalProofs, .normalize = Adapters.normalizeRelational, .next_typed = Adapters.nextTyped, .next_view = Adapters.nextView };
+const relational_ops: contract.Operations = .{ .lookup_batch = Adapters.relationalLookupBatch, .normalize_domains = Adapters.normalizeDomains, .metadata = Adapters.metadata, .set_read_time = Adapters.setReadTime, .next_page = Adapters.relationalNextPage, .seek_prefix = Adapters.seekPrefix, .visit_cypher = Adapters.visitCypher, .close = Adapters.closeRelational, .checkpoint = Adapters.checkpoint, .range_proofs = Adapters.relationalProofs, .normalize = Adapters.normalizeRelational, .next_typed = Adapters.nextTyped, .next_view = Adapters.nextView };
 const reader_ops: contract.Operations = .{ .nullability_page = Adapters.nullability_page, .nullability_replay = Adapters.nullability_replay, .foreign_validation_page = Adapters.foreign_validation_page, .foreign_validation_replay = Adapters.foreign_validation_replay, .resume_nullability = Adapters.resume_nullability, .resume_foreign_validation = Adapters.resume_foreign_validation, .reader_seek_prefix = Adapters.readerSeekPrefix, .close = Adapters.closeReader, .next_page = Adapters.readerNextPage, .next_typed = Adapters.readerNextTyped, .lookup_batch = Adapters.readerLookupBatch, .lookup_one = Adapters.readerLookupOne, .reader_ordered_apply_receipt = Adapters.readerOrderedApplyReceipt };
 const document_ops: contract.Operations = .{ .document_metadata = Adapters.documentMetadata, .close = Adapters.closeDocument, .range_proofs = Adapters.documentProofs, .normalize = Adapters.normalizeDocument, .count_document_rows = Adapters.countDocumentRows, .next_view = Adapters.nextDocument };
 const provider = @This();
@@ -369,8 +369,14 @@ const Adapters = struct {
         var receiver: ?contract.IoReceiver = if (io) |borrow| borrow.receive() catch |err| return failure(Rows.Page, err) else null;
         return .{ .value = provider.readerNextTyped(h, a, if (receiver) |*value| value.io() else null, budget) catch |err| return failure(Rows.Page, err) };
     }
-    fn readerLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) Outcome(ReaderValues.Hydrated) {
-        return .{ .value = provider.readerLookupBatch(h, a, keys, layout, max_bytes) catch |err| return failure(ReaderValues.Hydrated, err) };
+    fn relationalLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, budget: ReaderValues.LookupBudget) Outcome(ReaderValues.Hydrated) {
+        const session = h.resolve(.relational, Relational) catch |err| return failure(ReaderValues.Hydrated, err);
+        const batch = session.lookupSqlBatch(a, keys, layout, budget) catch |err| return failure(ReaderValues.Hydrated, err);
+        for (batch.rows) |row| if (row) |value| validateExportedRow(value) catch |err| return failure(ReaderValues.Hydrated, err);
+        return .{ .value = batch };
+    }
+    fn readerLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, budget: ReaderValues.LookupBudget) Outcome(ReaderValues.Hydrated) {
+        return .{ .value = provider.readerLookupBatch(h, a, keys, layout, budget) catch |err| return failure(ReaderValues.Hydrated, err) };
     }
     fn readerOrderedApplyReceipt(h: contract.Handle) Outcome(?types.OrderedApplyReceipt) {
         const owner = h.resolve(.reader, ReaderOwner) catch |err| return failure(?types.OrderedApplyReceipt, err);

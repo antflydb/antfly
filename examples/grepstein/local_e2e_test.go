@@ -182,15 +182,19 @@ func nativeImageFixture(t *testing.T, variant uint8, asJPEG ...bool) []byte {
 	return data.Bytes()
 }
 
+func TestLocalNativeGCSGroundedLoad(t *testing.T) {
+	testLocalNativeGCSExtraction(t, nativeCorpusSmokeOptions{OCR: true, GroundedLoad: true})
+}
+
 func TestLocalNativeGCSMigration(t *testing.T) {
 	testLocalNativeGCSExtraction(t, nativeCorpusSmokeOptions{OCR: true, Migration: true})
 }
 
 type nativeCorpusSmokeOptions struct {
-	Search                                       bool
-	Migration                                    bool
-	Profile                                      string
-	OCR, HostedSTT, JPEG, FramedSTT, PolicyRetry bool
+	Search                                                     bool
+	Migration                                                  bool
+	Profile                                                    string
+	OCR, HostedSTT, JPEG, FramedSTT, PolicyRetry, GroundedLoad bool
 }
 
 func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions) {
@@ -221,6 +225,11 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	pdf := nativeGCSFixturePDF()
 	if ocr {
 		pdf = createMinimalPDF()
+		if options.GroundedLoad {
+			// Painted content with no text layer must reach the reader even
+			// when the content-aware router can skip an empty page.
+			pdf = nativeContentPDF("0.3 g 25 120 530 510 re f 0.6 g 65 270 220 500 re f")
+		}
 	}
 	newPDF := bytes.Replace(nativeGCSFixturePDF(), []byte("evidence"), []byte("appendix"), -1)
 	if speech {
@@ -234,7 +243,7 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	newDigest := fmt.Sprintf("%x", sha256.Sum256(newPDF))
 	newKey := "objects/sha256/" + newDigest + extension
 	var ocrCalls atomic.Int64
-	readerServer := nativeAppendReaderFixture(t, &ocrCalls, pictures)
+	readerServer := nativeAppendReaderFixture(t, &ocrCalls, pictures || options.GroundedLoad)
 	digest := fmt.Sprintf("%x", sha256.Sum256(pdf))
 	key := "objects/sha256/" + digest + extension
 	objects := map[string][]byte{key: pdf, newKey: newPDF}
@@ -341,7 +350,7 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		readerConfig = filepath.Join(root, "reader.json")
 		inferenceURL = readerServer.URL
 		model := "e2e-reader"
-		if options.Migration {
+		if options.Migration || options.GroundedLoad {
 			model = "test/e2e-reader@" + strings.Repeat("a", 40)
 		}
 		if pictures {
@@ -372,7 +381,7 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	source := "gs://e2e-originals/" + key + "?generation=123"
 	indexedAt := time.Now().Unix()
 	document := map[string]any{"url": source, "original_url": source, "filename": "evidence" + extension, "mime_type": mime, "version": digest + ":123", "indexed_at": indexedAt, "permissions": map[string]any{"public": false, "readers": []string{"user:self"}}, "metadata": map[string]any{"page_start": 1, "page_end": 1, "source_locator": map[string]any{"modified": json.Number("1794400000000000001")}}}
-	legacyPDF := ocr && !options.PolicyRetry
+	legacyPDF := ocr && !options.PolicyRetry && !options.GroundedLoad
 	if legacyPDF {
 		delete(document, "indexed_at")
 		delete(document, "permissions")
@@ -411,7 +420,11 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	if err := atomicCorpusJSON(filepath.Join(root, "sources.json"), corpusConfig{Profile: profile, IndexedAt: indexedAt, PagesPerRecord: 25}); err != nil {
 		t.Fatal(err)
 	}
-	loadArgs := []string{"--state", root, "--url", endpoint, "--table", "gcs_e2e", "--source-connection", "gcs-e2e", "--reader-config", readerConfig, "--transcriber-config", transcriberConfig, "--inference-secret", inferenceSecret, "--inference-url", inferenceURL}
+	commonArgs := []string{"--url", endpoint, "--table", "gcs_e2e", "--source-connection", "gcs-e2e", "--reader-config", readerConfig, "--transcriber-config", transcriberConfig, "--inference-secret", inferenceSecret, "--inference-url", inferenceURL}
+	if options.GroundedLoad {
+		commonArgs = append(commonArgs, "--grounding", "--recovery-model", "test/recovery@"+strings.Repeat("b", 40))
+	}
+	loadArgs := append([]string{"--state", root}, commonArgs...)
 	createArgs := append(append([]string{}, loadArgs...), "--create-table")
 	if !pictures && !ocr && !hostedSTT {
 		createArgs = append(createArgs, "--substring-index")
@@ -538,7 +551,7 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	}
 	newDocument["url"], newDocument["original_url"], newDocument["version"], newDocument["filename"] = newSource, newSource, newDigest+":123", "appendix"+extension
 	writeAppendState(t, appendState, []corpusRecord{record, {ID: "appendix", Document: newDocument}}, corpusConfig{Profile: profile, IndexedAt: indexedAt, PagesPerRecord: 25})
-	appendArgs := []string{"--state", appendState, "--url", endpoint, "--table", "gcs_e2e", "--source-connection", "gcs-e2e", "--reader-config", readerConfig, "--transcriber-config", transcriberConfig, "--inference-secret", inferenceSecret, "--inference-url", inferenceURL, "--append-only", "--accepted-state", root}
+	appendArgs := append([]string{"--state", appendState, "--append-only", "--accepted-state", root}, commonArgs...)
 	if err := corpusLoadCmd(append(append([]string{}, appendArgs...), "--plan-only")); err != nil {
 		t.Fatal("append preflight", err)
 	}
@@ -788,6 +801,10 @@ func nativeTextPDF(title string) []byte {
 	content := "BT /F1 12 Tf 40 700 Td (" + title + ") Tj\n" +
 		"0 -18 Td (This digital document contains ordinary readable evidence text.) Tj\n" +
 		"0 -18 Td (Its native units and chunks retain the original source identity.) Tj ET\n"
+	return nativeContentPDF(content)
+}
+
+func nativeContentPDF(content string) []byte {
 	objects := []string{"<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(content), content)}
 	var out bytes.Buffer
 	out.WriteString("%PDF-1.4\n")

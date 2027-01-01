@@ -675,13 +675,8 @@ const Change = union(enum) {
 };
 fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change, context: RequestContext) !void {
     if (!store.supportsSharedMutations()) return error.SqlConnectionUnavailable;
-    const mutex = store.mutationMutex();
-    while (!mutex.tryLock()) {
-        try context.ensureActive();
-        @import("antfly_platform").time.yieldBriefly();
-    }
+    const mutex = try @import("connections.zig").lockMutation(store, context);
     defer mutex.unlock();
-    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     switch (store.backend) {
         .docstore => |backend| {
@@ -859,13 +854,28 @@ fn checkPublication(store: *transactions.DurableSessionStore, expected: Record, 
     }
     context.ensureActive() catch return .unknown;
     const a = store.alloc;
-    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return .unknown) orelse return .unknown;
+    const id = expected.registration.connection;
+    // A failover may interrupt both a FINISH reply and its first probe.
+    // Reopen the coherent record and work-index read once. Missing or
+    // conflicting evidence must never authorize a second submission.
+    var observed = (loadModeControlled(store, a, id, true, context) catch |err| retry: {
+        if (expected.phase != .finishing or !retryHandoffRead(err)) return .unknown;
+        break :retry loadModeControlled(store, a, id, true, context) catch return .unknown;
+    }) orelse return .unknown;
     defer observed.deinit();
     const wanted = digest(a, expected) catch return .unknown;
     const actual = digest(a, observed.value) catch return .unknown;
     if (std.mem.eql(u8, &wanted, &actual)) return .confirmed;
     if (prior_digest) |prior| if (std.mem.eql(u8, &prior, &actual)) return .unchanged;
     return .unknown;
+}
+
+/// Only for an interrupted journal observation. Submitted control writes
+/// preserve their typed unknown outcome until the exact receipt is found.
+pub fn retryHandoffRead(err: anyerror) bool {
+    if (err != error.QuorumUnavailable and !@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return false;
+    @import("antfly_platform").time.yieldBriefly();
+    return true;
 }
 
 fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {
@@ -891,9 +901,21 @@ fn renewalOf(a: A, prior: Record, current: Record, observed_expiry: ?u64) !bool 
     var normalized = current;
     if (current.pending != null and current.pending.?.operation == .renew) {
         const renewal = current.pending.?.operation.renew;
-        if (renewal.expected_expiry != prior.registration.lease.expires_at_ms or
-            current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
-        if (observed_expiry) |expiry| if (renewal.expires_at_ms != expiry) return false;
+        const previous_expiry = prior.registration.lease.expires_at_ms;
+        const acknowledged_expiry = current.registration.lease.expires_at_ms;
+        if (renewal.expected_expiry != acknowledged_expiry or renewal.expires_at_ms <= acknowledged_expiry) return false;
+        if (acknowledged_expiry != previous_expiry) {
+            // A slow admission read can span the stage and acknowledgement
+            // of one renewal, then the staging of another. The pending
+            // request must start at exactly the last acknowledged expiry.
+            if (advances < 3 or acknowledged_expiry < previous_expiry) return false;
+            normalized.registration.lease.expires_at_ms = previous_expiry;
+        }
+        if (observed_expiry) |expiry| {
+            // During FINISH the native cut must prove either the exact
+            // acknowledged renewal or the one still in the outbox.
+            if (expiry != renewal.expires_at_ms and expiry != acknowledged_expiry) return false;
+        }
     } else {
         if (advances < 2 or
             current.registration.lease.expires_at_ms <= prior.registration.lease.expires_at_ms) return false;
@@ -1221,7 +1243,7 @@ pub const Port = struct {
                     // Upkeep may have renewed while the next request helped
                     // FINISH. Discard this cut only for a proven renewal of
                     // this exact command. The controller reloads before acting.
-                    var current = (try load(mode.progress, a, value.registration.connection)) orelse return error.InvalidSqlBackendResponse;
+                    var current = (try loadControlled(mode.progress, a, value.registration.connection, self.journalContext())) orelse return error.InvalidSqlBackendResponse;
                     defer current.deinit();
                     if (try renewalOf(a, value, current.value, scope.registration.lease.expires_at_ms)) return error.SqlConnectionChanged;
                 }

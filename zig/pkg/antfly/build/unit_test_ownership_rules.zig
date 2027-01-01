@@ -248,7 +248,7 @@ pub const rules: []const @import("unit_test_ownership.zig").Rule = &.{
     .{
         .source = "pkg/antfly/src/common_http_test_root.zig",
         .artifact = "test",
-        .selection = "all",
+        .selection = "common.http.",
         .skip = &.{
             "common.threaded_connect_io.test.",
         },
@@ -366,6 +366,7 @@ pub const rules: []const @import("unit_test_ownership.zig").Rule = &.{
         .selection = "host restores through an explicitly authorized bootstrap owner",
         .skip = &.{
             "storage.backup_restore.test.native manifest copies invalidate only the projections with a bad artifact",
+            "storage.backup_restore.test.portable restore staging honors cancellation and retries from an intact repository",
             "storage.backup_restore.test.prepared native restore repair reuses target backend admission",
             "storage.backup_restore.test.restore binding pins the authenticated native generation manifest",
             "raft.host.test.",
