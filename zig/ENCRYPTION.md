@@ -2351,14 +2351,24 @@ from that record to check the saved results.
 python3 scripts/bench/verify_embedded_archive_restore.py \
   --prepare-report "$REPORTS/prepare.json" --prepare-sha256 "$PREPARE_SHA256" \
   --restore-report "$REPORTS/restore.json" --restore-sha256 "$RESTORE_SHA256" \
-  --library-sha256 "$LIBRARY_SHA256"
+  --library-sha256 "$LIBRARY_SHA256" \
+  --min-archive-bytes 2147483648 --max-peak-rss-bytes 1073741824 \
+  --max-verification-rss-bytes 1073741824 --max-cold-reopen-rss-bytes 1073741824
 ```
 
 The [offline check](../scripts/bench/verify_embedded_archive_restore.py)
 matches the source archive, workload, library, restored rows and cold
 reader to the measurements. It recomputes throughput, peak growth and
-the recorded memory and size checks. The total retry count includes
-the cold reader. The check reports each worker's retries separately.
+the recorded memory and size checks. Each optional limit on the verification
+command adds an independent check against the measurements. The example
+requires at least 2 GiB of archive data and at most 1 GiB RSS for each
+phase. For a text merge workload, `--max-merge-task-bytes` also requires
+a completed merge and bounds its peak task allocation. The verifier
+reports these additional checks under `review_checks`. A failed original
+check still fails verification.
+
+The total retry count includes the cold reader. The check reports each
+worker's retries separately.
 A consistent report establishes agreement with the pinned measurements.
 It cannot establish how the library was built, repeat a recovery or
 validate a hosted environment. Use this check for single profiled runs

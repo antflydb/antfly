@@ -146,6 +146,57 @@ def test_audit_only_needs_reports_and_three_pins(tmp_path, monkeypatch, capsys):
     assert summary["restore_worker_retries"] == 1
     assert summary["cold_worker_retries"] == 2
 
+    assert "review_checks" not in summary
+    command.extend(
+        [
+            "--min-archive-bytes",
+            "200",
+            "--max-peak-rss-bytes",
+            "12",
+            "--max-verification-rss-bytes",
+            "20",
+            "--max-cold-reopen-rss-bytes",
+            "10",
+        ]
+    )
+    audit.main()
+    checks = json.loads(capsys.readouterr().out)["review_checks"]
+    assert checks["archive_size_check"]["min_archive_bytes"] == 200
+    assert checks["memory_check"]["max_peak_rss_bytes"] == 12
+    assert checks["verification_memory_check"]["max_peak_rss_bytes"] == 20
+    assert checks["cold_reopen_memory_check"]["max_peak_rss_bytes"] == 10
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "check"),
+    [
+        ("min_archive_bytes", 201, "archive_size_check"),
+        ("max_peak_rss_bytes", 11, "memory_check"),
+        ("max_verification_rss_bytes", 19, "verification_memory_check"),
+        ("max_cold_reopen_rss_bytes", 9, "cold_reopen_memory_check"),
+    ],
+)
+def test_independent_limits_apply_to_samples_after_verifying_producer(
+    tmp_path, option, value, check
+):
+    args = save(tmp_path, reports())
+    with pytest.raises(ValueError, match=f"independent {check} failed"):
+        audit.verify(**args, **{option: value})
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.0, "1"])
+def test_review_requires_positive_byte_counts(tmp_path, limit):
+    with pytest.raises(ValueError, match="positive integer"):
+        audit.verify(**save(tmp_path, reports()), min_archive_bytes=limit)
+
+
+def test_strict_producer_failure_survives_looser_review(tmp_path):
+    pair = reports()
+    report = pair["restore"]
+    report.update(bench.measurement_checks(report, 11))
+    with pytest.raises(ValueError, match="failed memory_check"):
+        audit.verify(**save(tmp_path, pair), max_peak_rss_bytes=1000)
+
 
 def test_mixed_index_measurement_needs_both_readers(tmp_path):
     pair = reports(indexed=True)
@@ -170,6 +221,11 @@ def test_zero_peak_growth_and_retries_are_valid(tmp_path):
     assert result["restore_worker_retries"] == result["cold_worker_retries"] == 0
 
 
+def test_review_cannot_bound_merge_memory_without_completed_work(tmp_path):
+    with pytest.raises(ValueError, match="merge"):
+        audit.verify(**save(tmp_path, reports()), max_merge_task_bytes=1000)
+
+
 def test_optional_merge_limit_recomputed_from_samples(tmp_path):
     pair = reports(indexed=True)
     report = pair["restore"]
@@ -183,6 +239,12 @@ def test_optional_merge_limit_recomputed_from_samples(tmp_path):
                 merge_output_bytes=180,
                 merge_peak_task_alloc_bytes=9,
             )
+    args = save(tmp_path, pair)
+    result = audit.verify(**args, max_merge_task_bytes=9)
+    merge = result["review_checks"]["merge_memory_check"]
+    assert merge == {"limit_bytes": 9, "max_peak_task_alloc_bytes": 9, "passed": True}
+    with pytest.raises(ValueError, match="independent merge_memory_check failed"):
+        audit.verify(**args, max_merge_task_bytes=8)
     report.update(bench.measurement_checks(report, None, merge_limit=9))
     assert audit.verify(**save(tmp_path, pair))["status"] == "consistent"
     report["merge_memory_check"]["limit_bytes"] = 8

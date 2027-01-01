@@ -17,7 +17,8 @@
 """Recheck independently pinned encrypted-source and profiled cold restore JSON.
 
 The producer must use --source-sha256, --min-archive-bytes and the three RSS
-limits. Recompute the recorded limits without loading any SDK, key or archive.
+limits. Recompute the recorded checks and apply any independently supplied
+review limits without loading an SDK, key or archive.
 """
 
 import argparse
@@ -235,8 +236,30 @@ def _measurements(source, report, library_sha256):
     }
 
 
+def _review_limits(report, **limits):
+    """Independently assess the measured samples against the caller's limits."""
+    for name, value in limits.items():
+        if value is not None and (type(value) is not int or value <= 0):
+            raise ValueError(f"expected a positive integer for {name}")
+    checks = bench.measurement_checks(report, **limits)
+    for name, result in checks.items():
+        if not result["passed"]:
+            raise ValueError(f"independent {name} failed: {result}")
+    return checks
+
+
 def verify(
-    prepare_report, restore_report, *, prepare_sha256, restore_sha256, library_sha256
+    prepare_report,
+    restore_report,
+    *,
+    prepare_sha256,
+    restore_sha256,
+    library_sha256,
+    min_archive_bytes=None,
+    max_peak_rss_bytes=None,
+    max_verification_rss_bytes=None,
+    max_cold_reopen_rss_bytes=None,
+    max_merge_task_bytes=None,
 ):
     source = PinnedInventory.load(prepare_report, _decode)
     restored = PinnedInventory.load(restore_report, _decode)
@@ -244,6 +267,16 @@ def verify(
         raise ValueError("benchmark report differs from approved digest")
     try:
         metrics = _measurements(source.document, restored.document, library_sha256)
+        checks = _review_limits(
+            restored.document,
+            minimum=min_archive_bytes,
+            limit=max_peak_rss_bytes,
+            verification_limit=max_verification_rss_bytes,
+            cold_limit=max_cold_reopen_rss_bytes,
+            merge_limit=max_merge_task_bytes,
+        )
+        if checks:
+            metrics["review_checks"] = checks
     except (TypeError, AttributeError, KeyError, OverflowError, IndexError) as exc:
         raise ValueError("malformed benchmark measurement") from exc
     if not current_generations((*source.pins, *restored.pins)):
@@ -262,6 +295,17 @@ def main():
         parser.add_argument(f"--{phase}-report", type=Path, required=True)
         parser.add_argument(f"--{phase}-sha256", required=True)
     parser.add_argument("--library-sha256", required=True)
+    review = parser.add_argument_group(
+        "independent review limits", "Apply these in addition to the recorded checks."
+    )
+    for option in (
+        "min-archive-bytes",
+        "max-peak-rss-bytes",
+        "max-verification-rss-bytes",
+        "max-cold-reopen-rss-bytes",
+        "max-merge-task-bytes",
+    ):
+        review.add_argument(f"--{option}", type=int)
     try:
         result = verify(**vars(parser.parse_args()))
     except (OSError, ValueError) as exc:
