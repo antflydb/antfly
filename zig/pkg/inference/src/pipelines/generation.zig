@@ -2814,6 +2814,55 @@ const PlainKvDecode = struct {
     }
 };
 
+/// A request-local paged KV pool for a decode state that arrived without
+/// one: planned steps read only paged views. `detach` returns the state to
+/// contiguous before the pool goes, so its owner's `deinit` stays valid.
+const RequestPagedKv = struct {
+    manager: runtime.kv.manager.KvManager,
+    storage: runtime.kv.storage_runtime.KvStorageRuntime,
+    state: *NativeDecodeState,
+
+    fn attach(pipeline: *NativeGenerationPipeline, state: *NativeDecodeState) !*RequestPagedKv {
+        const allocator = pipeline.allocator;
+        const backend: runtime.kv.pool.BackendKind = switch (pipeline.cb.kind()) {
+            .native => .native,
+            .metal => .metal,
+            .cuda => .cuda,
+            else => return error.PlannedDecodeUnavailable,
+        };
+        const dtype = pipeline.kv_dtype orelse return error.PlannedDecodeUnavailable;
+        const pool_config = decoder_storage.generationPoolPlan(backend, dtype, &pipeline.gpt_config);
+        const self = try allocator.create(RequestPagedKv);
+        errdefer allocator.destroy(self);
+        self.manager = runtime.kv.manager.KvManager.init(allocator);
+        errdefer self.manager.deinit();
+        const pool_id = try self.manager.addPool(decoder_storage.requestMetadataPool(pool_config));
+        self.storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, pool_config);
+        errdefer self.storage.deinit();
+        try pipeline.cb.provisionKvDeviceWriteHook(&self.storage);
+        const shared_moe_cache = state.shared_moe_cache;
+        state.deinit();
+        state.* = NativeDecodeState.initPaged(state.allocator, &self.manager, pool_id, shared_moe_cache);
+        state.kv_storage = &self.storage;
+        self.state = state;
+        return self;
+    }
+
+    fn detach(self: *RequestPagedKv, pipeline: *NativeGenerationPipeline) void {
+        const state = self.state;
+        const allocator = state.allocator;
+        const shared_moe_cache = state.shared_moe_cache;
+        pipeline.releasePlainKv();
+        if (pipeline.execution_cleanup_owner) |owner| {
+            state.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = pipeline.cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
+        } else state.deinit();
+        state.* = .{ .allocator = allocator, .moe_runtime = runtime.moe.runtime.MoeRuntime.init(allocator, shared_moe_cache), .shared_moe_cache = shared_moe_cache };
+        self.storage.deinit();
+        self.manager.deinit();
+        pipeline.allocator.destroy(self);
+    }
+};
+
 pub const NativeGenerationPipeline = struct {
     /// Token publication is bounded; GPU steps reuse two frame/logit banks.
     pub const max_gpu_token_burst_width: usize = pending_step.AcceptedTokens.max_count;
@@ -3336,6 +3385,11 @@ pub const NativeGenerationPipeline = struct {
         defer if (self.execution_cleanup_owner) |owner| {
             fallback_decode_state.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = self.cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
         } else fallback_decode_state.deinit();
+        // Planned steps read only paged KV views: a request handed a
+        // contiguous state (the batch API, callers without a KV manager)
+        // decodes over a request-local pool, returned before the state is.
+        var request_kv: ?*RequestPagedKv = null;
+        defer if (request_kv) |owned| owned.detach(self);
         // A cached whole-model executor can leave its next decode frame
         // submitted. Settle it on EOS, length, cancellation and errors before
         // request KV/provider cleanup consumes that physical frame behind it.
@@ -3347,6 +3401,8 @@ pub const NativeGenerationPipeline = struct {
             self.request_finish = previous_finish;
         }
         const decode_state = self.decode_state orelse &fallback_decode_state;
+        if (decode_state.kv_manager == null and decode_state.total_tokens == 0 and self.plannedStepServes() and self.graph_cache == null and !self.usesPjrtSession())
+            request_kv = try RequestPagedKv.attach(self, decode_state);
         decode_state.configureForGptConfig(self.gpt_config);
         try self.rejectUnsupportedDeepSeekV4GraphMode();
         try decode_state.ensureDeepSeekV4CompressedCache(self.gpt_config);
