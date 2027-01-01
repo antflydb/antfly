@@ -254,43 +254,47 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
     const digest = base.digest();
     const store = try features_store.Store.prepare(a, arena, io, world, opts.storage, opts.cache, temp.path, output, model, digest, input, opts.eval);
     defer store.deinit();
-    var ctx = try Context.initDefault();
-    defer ctx.deinit();
+    // The trainer's context is the plan backend's: its step runs on plans.
+    const compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    var backend = compute.computeBackend();
+    defer backend.deinit();
+    const ctx = &compute.ctx;
     var group = try parallel.Group.init(world, ctx.stream);
     defer if (group) |*g| g.deinit();
     errdefer if (group) |*g| {
         g.failed = true;
     };
-    if (group) |*g| try store.assemble(&ctx, g);
+    if (group) |*g| try store.assemble(ctx, g);
     var data = try Dataset.open(a, store.paths);
     defer data.deinit(a);
     try world.validate(data.order.len, opts.batch_size);
     var eval: ?Dataset = if (store.eval_path) |path| try Dataset.open(a, &.{path}) else null;
     defer if (eval) |*d| d.deinit(a);
     const train_hash = data.digest(opts.cache != null);
-    if (group) |*g| try g.agree(&ctx, train_hash);
+    if (group) |*g| try g.agree(ctx, train_hash);
     try store.commit(arena, train_hash, if (eval) |d| d.digest(opts.cache != null) else null);
     const identity = trainingDigest(opts, world, store.inputs, train_hash);
-    if (group) |*g| try g.agree(&ctx, identity);
+    if (group) |*g| try g.agree(ctx, identity);
     if (world.rank == 0) std.debug.print("features={s} tokens={}\n", .{ if (store.hit != null) "reused" else "captured", data.order.len });
-    var blas = try Blas.open(&ctx);
+    var blas = try Blas.open(ctx);
     defer blas.deinit();
-    var weights = try uploadHead(&ctx, base.raw);
-    defer weights.free(&ctx);
+    var weights = try uploadHead(ctx, base.raw);
+    defer weights.free(ctx);
     const batch_size: u32 = @intCast(@min(opts.batch_size, data.order.len) / world.size);
-    var trainer = try training.Trainer.initWithProjection(a, &ctx, &blas, weights, width, vocab, opts.rank, batch_size, .uncapped_f32, opts.seed);
+    var trainer = try training.Trainer.initWithProjection(a, ctx, &blas, weights, width, vocab, opts.rank, batch_size, .uncapped_f32, opts.seed);
     defer trainer.deinit();
-    var batches = try Batcher.init(a, &ctx, batch_size);
-    defer batches.deinit(a, &ctx);
+    try trainer.enablePlan(a, compute);
+    var batches = try Batcher.init(a, ctx, batch_size);
+    defer batches.deinit(a, ctx);
     errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     trainer.world = world;
     if (group) |*g| trainer.group = g;
-    const completed = if (opts.resume_state) |path| try state.restore(a, io, path, &ctx, state.headSlots(&trainer), opts.steps, identity) else 0;
+    const completed = if (opts.resume_state) |path| try state.restore(a, io, path, ctx, state.headSlots(&trainer), opts.steps, identity) else 0;
     if (group) |*g| {
         var restored = state.Hasher.init(.{});
         restored.update(&identity);
         state.hashInt(&restored, u32, completed);
-        try g.agree(&ctx, state.finish(restored));
+        try g.agree(ctx, state.finish(restored));
         if (completed > 0) try trainer.verifyState();
     }
     var quantized = if (opts.quantization != null) try qat.Head.init(a, &trainer, opts.quantization.?) else null;
@@ -302,7 +306,7 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
     var first = data.order.len;
     // Replay only the deterministic host permutations. This preserves the
     // original in-place shuffles, even at a partial tail across many epochs.
-    const update_window = try @import("finetune/cuda_training_window.zig").Window.begin(&ctx);
+    const update_window = try @import("finetune/cuda_training_window.zig").Window.begin(ctx);
     for (1..opts.steps + 1) |step| {
         if (first == data.order.len) {
             rng.random().shuffle(usize, data.order);
@@ -316,10 +320,10 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
         const local = world.slice(first, end);
         var shard = data;
         shard.order = data.order[local.start..local.end];
-        const batch = try batches.gather(&ctx, shard, 0);
+        const batch = try batches.gather(ctx, shard, 0);
         if (quantized) |*q| try q.bind(&trainer, opts.quantization.?.active(step - 1));
         const result = try trainer.train(batch, @intCast(step), opts.learning_rate);
-        const loss = if (trainer.group) |g| try g.meanLoss(&ctx, result.loss) else result.loss;
+        const loss = if (trainer.group) |g| try g.meanLoss(ctx, result.loss) else result.loss;
         if (world.rank == 0) std.debug.print("step={} tokens={} nll={d} grad_norm={d}\n", .{ step, end - first, loss, result.gradient_norm });
         first = end;
         if (opts.checkpoint_every != 0 and step % opts.checkpoint_every == 0 and step < opts.steps) {
@@ -327,12 +331,12 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
             if (world.rank == 0) {
                 const path = try std.fmt.allocPrint(a, "{s}.checkpoints/step-{d}", .{ output, step });
                 defer a.free(path);
-                try state.save(a, io, path, &ctx, state.headSlots(&trainer), @intCast(step), identity);
+                try state.save(a, io, path, ctx, state.headSlots(&trainer), @intCast(step), identity);
             }
-            if (group) |*g| try g.agree(&ctx, identity);
+            if (group) |*g| try g.agree(ctx, identity);
         }
     }
-    try update_window.finish(&ctx, opts.steps - completed);
+    try update_window.finish(ctx, opts.steps - completed);
     try trainer.verifyState();
     if (world.rank != 0) return;
     try checkpoint.saveAndVerify(a, io, stage, model, &trainer, null);
@@ -341,7 +345,7 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
         try q.save(a, io, stage, &trainer);
     }
     const save = opts.save_state or opts.checkpoint_every > 0;
-    if (save) try state.save(a, io, stage, &ctx, state.headSlots(&trainer), opts.steps, identity);
+    if (save) try state.save(a, io, stage, ctx, state.headSlots(&trainer), opts.steps, identity);
     try checkpoint.writeResult(a, io, stage, .{
         .qat = opts.quantization,
         .qat_updates = if (opts.quantization) |q| q.count(opts.steps) else 0,

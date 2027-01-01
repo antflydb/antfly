@@ -843,7 +843,9 @@
     "entry": "antfly_adamw_f32_fused_moments",
     "producer": "adamw_f32.cu",
     "exports": [
-      "antfly_adamw_f32_fused_moments"
+      "antfly_adamw_f32_fused_moments",
+      "antfly_adamw_f32_step_gate",
+      "antfly_adamw_f32_fused_moments_device_step"
     ],
     "nvcc_flags": [
       "--fmad=false",

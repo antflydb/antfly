@@ -929,6 +929,77 @@ pub const TrainingSumSquaresManyRequest = struct {
     }
 };
 
+/// One vendor GEMM of a frozen-readout training step, writing `output`
+/// (row-major F32). `weight_f32`/`weight_bf16`: `output[m, n] = lhs[m, k] ·
+/// rhs[n, k]ᵀ` with an F32 or BF16 weight (`lhs` F32, or BF16 for
+/// `weight_bf16`). `contract`: the low-rank adjoint product
+/// `output[m, n] = op(lhs) · rhs` where `op` transposes a `[k, m]` lhs when
+/// `transpose_left`. `zero`: `output` (m·n values) is zeroed and the inputs
+/// are unused. `workspace` is the caller's vendor workspace; its size selects
+/// the GEMM algorithm, so a planned step and a direct one choose the same.
+pub const TrainingGemmKind = enum { weight_f32, weight_bf16, contract, zero };
+pub const TrainingGemmRequest = struct {
+    output: CT,
+    lhs: CT,
+    rhs: CT,
+    workspace: CT,
+    kind: TrainingGemmKind,
+    m: usize,
+    n: usize,
+    k: usize,
+    transpose_left: bool = false,
+};
+
+/// Per-row vocabulary cross-entropy of `base + seed` logits (softcapped by
+/// `cap` unless `uncapped`), written to `losses[rows]`; `seed` is replaced by
+/// the gradient of the mean loss. `targets` holds `rows` u32 class ids.
+pub const TrainingLossSchedule = enum { uncapped, fused, wide_log_softmax };
+pub const TrainingVocabularyLossRequest = struct {
+    seed: CT,
+    losses: CT,
+    base: CT,
+    targets: CT,
+    rows: usize,
+    width: usize,
+    cap: f32 = 1,
+    schedule: TrainingLossSchedule,
+};
+
+/// The L2 norm of each gradient, written to `results[i]` on the device.
+/// `workspace` holds the partial sums.
+pub const TrainingNormsRequest = struct {
+    gradients: []const CT,
+    results: CT,
+    workspace: CT,
+};
+
+/// AdamW over parameters whose step lives on the device. `state` holds
+/// three u32 words: applied steps, whether the current step is skipped, and
+/// skipped steps. The step first checks `checks[0..check_count]` (gradient
+/// norms, per-row losses): when all are finite it advances the step and
+/// updates every parameter with bias corrections derived from it, otherwise
+/// it marks the step skipped and changes no slot. Nothing is read on the
+/// host, so a recorded step serves every later step.
+pub const TrainingAdamWStepRequest = struct {
+    weights: []const CT,
+    grads: []const CT,
+    m: []const CT,
+    v: []const CT,
+    state: CT,
+    checks: CT,
+    check_count: usize,
+    rate: f32,
+    beta1: f32 = 0.9,
+    beta2: f32 = 0.999,
+    eps: f32 = 1e-8,
+    weight_decay: f32 = 0,
+
+    pub fn validate(self: *const TrainingAdamWStepRequest) !void {
+        const n = self.weights.len;
+        if (n == 0 or self.grads.len != n or self.m.len != n or self.v.len != n or self.check_count == 0) return error.InvalidTrainingGradient;
+    }
+};
+
 pub const TrainingAdamWBatchOptions = struct {
     lr: f32,
     beta1: f32,
@@ -5513,6 +5584,12 @@ pub const ComputeBackend = struct {
         /// outputs; see the request.
         trainingAdamWIntoManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWIntoManyRequest) anyerror!void = null,
         trainingSumSquaresManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingSumSquaresManyRequest) anyerror!f32 = null,
+        /// Frozen-readout training kernels with device-resident status; see
+        /// the requests. All write their tensor operands.
+        trainingGemmF32: ?*const fn (ctx: *anyopaque, request: *const TrainingGemmRequest) anyerror!void = null,
+        trainingVocabularyLossF32: ?*const fn (ctx: *anyopaque, request: *const TrainingVocabularyLossRequest) anyerror!void = null,
+        trainingNormsF32: ?*const fn (ctx: *anyopaque, request: *const TrainingNormsRequest) anyerror!void = null,
+        trainingAdamWStepF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWStepRequest) anyerror!void = null,
         synchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
         /// Return the argmax token id from the last row of a [rows, dim] tensor.
@@ -8510,6 +8587,30 @@ pub const ComputeBackend = struct {
 
     pub fn trainingSumSquaresManyF32(self: *const ComputeBackend, request: *const TrainingSumSquaresManyRequest) !f32 {
         const op = self.vtable.trainingSumSquaresManyF32 orelse return error.DeviceTrainingUnavailable;
+        try request.validate();
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingGemmF32(self: *const ComputeBackend, request: *const TrainingGemmRequest) !void {
+        const op = self.vtable.trainingGemmF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.m == 0 or request.n == 0 or (request.kind != .zero and request.k == 0)) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingVocabularyLossF32(self: *const ComputeBackend, request: *const TrainingVocabularyLossRequest) !void {
+        const op = self.vtable.trainingVocabularyLossF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.rows == 0 or request.width == 0) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingNormsF32(self: *const ComputeBackend, request: *const TrainingNormsRequest) !void {
+        const op = self.vtable.trainingNormsF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.gradients.len == 0) return error.InvalidTrainingGradient;
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingAdamWStepF32(self: *const ComputeBackend, request: *const TrainingAdamWStepRequest) !void {
+        const op = self.vtable.trainingAdamWStepF32 orelse return error.DeviceTrainingUnavailable;
         try request.validate();
         return op(self.ptr, request);
     }

@@ -47,4 +47,41 @@ pub const Module = struct {
         try self.program.init(ctx);
         try self.program.launch(ctx, .update, (count - 1) / 256 + 1, 1, 256, &args);
     }
+
+    fn validConfig(rate: f32, config: Config) bool {
+        return std.math.isFinite(rate) and rate >= 0 and
+            std.math.isFinite(config.beta1) and config.beta1 >= 0 and config.beta1 < 1 and
+            std.math.isFinite(config.beta2) and config.beta2 >= 0 and config.beta2 < 1 and
+            std.math.isFinite(config.eps) and config.eps > 0 and std.math.isFinite(config.weight_decay);
+    }
+
+    /// Advance the device step in `state` (u32 words: applied steps, current
+    /// step skipped, skipped steps) when every value of `checks` is finite;
+    /// otherwise mark the step skipped. One block; no host value depends on
+    /// the step, so a recorded launch serves every step.
+    pub fn gate(self: *Module, ctx: *Context, state: buffer.DeviceBuffer, checks: buffer.DeviceBuffer, check_count: u32) !void {
+        if (check_count == 0) return error.InvalidShape;
+        try buffer.validateRegions(2, .{ state, checks }, .{ 3 * 4, @as(usize, check_count) * 4 }, @splat(4), 0);
+        var ptrs = [2]u64{ state.ptr, checks.ptr };
+        var count = check_count;
+        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &count };
+        try self.program.init(ctx);
+        try self.program.launch(ctx, .step_gate, 1, 1, 256, &args);
+    }
+
+    /// `update` with the step read from `state` after `gate`; a skipped step
+    /// leaves every slot unchanged. Same arithmetic as `update`.
+    pub fn updateDeviceStep(self: *Module, ctx: *Context, tensors: [4]buffer.DeviceBuffer, state: buffer.DeviceBuffer, rate: f32, config: Config) !void {
+        if (!validConfig(rate, config)) return error.InvalidOptimizerState;
+        const bytes = tensors[0].len;
+        if (bytes == 0 or bytes % 4 != 0 or bytes / 4 > std.math.maxInt(u32)) return error.InvalidShape;
+        try buffer.validateRegions(4, tensors, @splat(bytes), @splat(4), 0);
+        _ = try buffer.validateRegion(state, 3 * 4, 4);
+        var ptrs = [5]u64{ tensors[0].ptr, tensors[1].ptr, tensors[2].ptr, tensors[3].ptr, state.ptr };
+        var count: u32 = @intCast(bytes / 4);
+        var scalars = [5]f32{ rate, config.beta1, config.beta2, config.eps, config.weight_decay };
+        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &count, &scalars[0], &scalars[1], &scalars[2], &scalars[3], &scalars[4], &ptrs[4] };
+        try self.program.init(ctx);
+        try self.program.launch(ctx, .update_device_step, (count - 1) / 256 + 1, 1, 256, &args);
+    }
 };
