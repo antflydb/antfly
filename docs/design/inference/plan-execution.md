@@ -3499,9 +3499,20 @@ passes, two rounds:
 | kept, released per prompt (086b4beb40) | 206–284 | 20,762–20,866 |
 | no keep, reused scratch (probe 1bb547423c, the policy of 0bb26692c4) | 179–191 | 19,856–20,226 |
 
-On the invoice, cdf9da9c77 took 241–254 ms. The release tests (vLLM first
-token on five images, image prompt in one wide append, 35,000 tokens back
-to back, prompt rows at once) passed on 12933b7ff1 and on 086b4beb40.
+On the invoice, cdf9da9c77 took 241–254 ms.
+
+The head (0bb26692c4) against cdf9da9c77, interleaved, three passes, two
+rounds:
+
+| Image | cdf9da9c77 TTFT ms / peak MiB | 0bb26692c4 TTFT ms / peak MiB |
+| --- | --- | --- |
+| 640×480 | 190–200 / 19,897–19,910 | 179–195 / 19,788–20,206 |
+| invoice | 245–251 / 20,084–20,206 | 227–240 / 19,941–20,226 |
+| 4096×4096 | 5,962–6,011 / 28,231 | 5,864–5,912 / 27,878 |
+
+Its release tests pass: vLLM's first token on five images (distances
+unchanged), an image prompt in one wide append, 35,000 tokens back to
+back, and prompt rows at once.
 
 **132k memory is still over the bar.** Served at 132,634 tokens
 (`--kv-budget-mb 25088`), cdf9da9c77's second request peaked at 26,369
