@@ -767,8 +767,16 @@ concurrent agent requests it answers 503 `reranker_temporarily_unavailable`
 although no reranker is configured. With a generator that takes 8 seconds per
 call, 8 concurrent requests all succeed, 16 give 11 successes and 5 such 503s,
 and 32 give 11 and 21. This is a real capacity limit on outbound model calls
-reported under the wrong code, and it extends antflydb/antfly#2345, which
-covered only the mislabelled connection failure.
+reported under the wrong code.
+
+antflydb/antfly#2345 was fixed by #2346, which reports generator connection
+failures as 502 `generator_transport_failure`. After merging that fix the
+limit is still there under the new code: 8 concurrent requests all succeed, 16
+give 14 successes and 2 failures, and 32 give 14 and 18. Each failure is a 502
+`generator_transport_failure` with `retryable: false` and no `Retry-After`,
+although the generator was reachable and never received those requests. A
+saturated server therefore tells clients not to retry a request that is safe
+to retry.
 
 Limits: 20 questions; a stand-in model reached through subagents instead of a
 pinned API model, with no control over sampling; gold paragraphs are 39% of the
