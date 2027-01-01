@@ -709,7 +709,7 @@ pub const Runtime = struct {
             original.deinit();
         };
         const source_host_bytes = try original.state.residentBytes();
-        if (probe_options.prepare_request == null) try self.dumpAttentionMatchFitFixture(original.state, queries);
+        try self.dumpAttentionMatchFitFixture(original.state, queries);
         const snapshot_ns = mtpProfileElapsedNs(true, self.context.io, started);
         var query_heads: [256]u32 = undefined;
         @memset(query_heads[0..original.state.layer_donors.len], self.context.model.num_attention_heads);
