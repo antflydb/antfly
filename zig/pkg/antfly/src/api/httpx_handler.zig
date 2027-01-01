@@ -7354,7 +7354,12 @@ pub const AntflyApiHandler = struct {
             error.TransactionTooLarge => textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.DecisionNotProposed => textResponse(ctx, 409, "decision not proposed"),
             error.DecisionConflict => textResponse(ctx, 409, "decision conflict"),
-            error.TransactionConflict => textResponse(ctx, 409, "transaction conflict"),
+            error.VersionConflict, error.IntentConflict => blk: {
+                if (phase != .prepare) break :blk textResponse(ctx, 500, "internal server error");
+                if (err == error.VersionConflict)
+                    try ctx.setHeader(distributed_txn_contract.prepare_conflict_header, distributed_txn_contract.prepare_version_conflict_v1);
+                break :blk textResponse(ctx, 409, distributed_txn_contract.prepare_conflict_body);
+            },
             error.TopologyChanged => textResponse(ctx, 409, "topology changed"),
             error.DocIdentityNamespaceMismatch => textResponse(ctx, 409, "doc identity namespace mismatch"),
             error.Unsupported => textResponse(ctx, 405, "method not allowed"),
@@ -19079,6 +19084,24 @@ test "public transaction preparation generation transition is retryable without 
     var unknown = try AntflyApiHandler.statelessPreflightResponse(try handler.transactionPreparationError(&unknown_ctx, error.SessionWriteOutcomeUnknown), error.SessionWriteOutcomeUnknown);
     defer unknown.deinit();
     try std.testing.expect(unknown.header(distributed_txn_contract.pre_decision_outcome_header) == null);
+}
+
+test "internal transaction prepare preserves the version conflict without proving non-admission" {
+    var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/prepare");
+    defer request.deinit();
+    inline for (.{ error.VersionConflict, error.IntentConflict }) |failure| {
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, failure, .prepare);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 409), response.status.code);
+        try std.testing.expectEqualStrings("transaction conflict", response.body.?);
+        try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
+        const detail = response.headers.get(distributed_txn_contract.prepare_conflict_header);
+        if (failure == error.VersionConflict) {
+            try std.testing.expectEqualStrings(distributed_txn_contract.prepare_version_conflict_v1, detail.?);
+        } else try std.testing.expect(detail == null);
+    }
 }
 
 test "internal transaction HTTP size rejection is actionable without claiming not proposed" {

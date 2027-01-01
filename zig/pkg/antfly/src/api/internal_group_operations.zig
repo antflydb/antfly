@@ -109,7 +109,6 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     OnlineMergeArtifactCatalogUncoordinated,
     DecisionConflict,
     DecisionNotProposed,
-    TransactionConflict,
     TransactionTooLarge,
     EnrichmentWaitCanceled,
     EnrichmentWaitTimeout,
@@ -1229,7 +1228,8 @@ pub const Operations = struct {
                 return error.PreDecisionDeadlineExceeded;
             },
             error.TopologyChanged => return error.TopologyChanged,
-            error.VersionConflict, error.IntentConflict => return error.TransactionConflict,
+            error.VersionConflict => return error.VersionConflict,
+            error.IntentConflict => return error.IntentConflict,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,

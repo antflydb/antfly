@@ -24,6 +24,12 @@ const db_types = @import("../storage/db/types.zig");
 /// and lets clients fail closed across proxies and rolling upgrades.
 pub const pre_decision_outcome_header = "X-Antfly-Txn-Pre-Decision-Outcome";
 pub const pre_decision_not_proposed_v1 = "not-proposed-v1";
+/// Keep the existing prepare rejection body for rolling upgrades. A version
+/// predicate mismatch carries extra detail so the coordinator can identify
+/// the failed guard. Neither signal authorizes retry before a proven abort.
+pub const prepare_conflict_body = "transaction conflict";
+pub const prepare_conflict_header = "X-Antfly-Txn-Prepare-Conflict";
+pub const prepare_version_conflict_v1 = "version-v1";
 /// Relative server-side budget. Monotonic clocks are process-local, so the
 /// coordinator sends a duration and ingress establishes the absolute deadline
 /// before authentication and request dispatch consume it.

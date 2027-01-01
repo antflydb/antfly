@@ -691,7 +691,29 @@ def test_replicated_stale_occ_recovers_lost_abort_and_status(
     participants = set()
     aborts = []
     proofs = []
+    started = threading.Event()
+    resume = threading.Event()
+    pending = None
+    on_request = fault.observe_request
     observe = fault.observe_response
+
+    def pause_after_preflight(body):
+        nonlocal pending
+        on_request(body)
+        identity = fault.transaction_identity(body)
+        if not identity or not body["_fault_path"].endswith("/txn-begin"):
+            return
+        with fault.lock:
+            if pending is None:
+                pending = identity[0]
+            if identity[0] != pending:
+                return
+        # The stateless gateway has validated the read set. Hold every
+        # participant of this transaction before it can acquire an intent.
+        # The competing transaction must be free to use the same links.
+        started.set()
+        if not resume.wait(30):
+            raise requests.ConnectionError("timed out waiting for winning write")
 
     def lose_replies(index, body, response):
         observe(index, body, response)
@@ -700,6 +722,8 @@ def test_replicated_stale_occ_recovers_lost_abort_and_status(
             return
         path = body["_fault_path"]
         with fault.lock:
+            if identity[0] != pending:
+                return
             if path.endswith("/txn-begin"):
                 participants.add(identity)
             elif path.endswith("/txn-resolve") and body.get("status") == "aborted":
@@ -713,13 +737,19 @@ def test_replicated_stale_occ_recovers_lost_abort_and_status(
                 if withhold_decision or len(proofs) == 1:
                     raise requests.ConnectionError("lost authoritative status reply")
 
-    def reject(read_set, tables, conflict):
+    def reject(read_set, tables, conflict, win):
         # A frontend without voters must go through the owner link for both
         # proofs. Send the conflicting public request exactly once.
         with cluster.additional_data_frontend() as (url, _, gateway):
-            with monkeypatch.context() as patch:
+            with (
+                monkeypatch.context() as patch,
+                requests.Session() as client,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                patch.setattr(fault, "observe_request", pause_after_preflight)
                 patch.setattr(fault, "observe_response", lose_replies)
-                reply = replicated_api.s.post(
+                future = pool.submit(
+                    client.post,
                     f"{url}/transactions/commit",
                     json={
                         "read_set": read_set,
@@ -729,6 +759,12 @@ def test_replicated_stale_occ_recovers_lost_abort_and_status(
                     timeout=40,
                     allow_redirects=False,
                 )
+                try:
+                    assert started.wait(10), "commit never reached the owner"
+                    win()
+                finally:
+                    resume.set()
+                reply = future.result(timeout=40)
             assert gateway.poll() is None
         with fault.lock:
             assert len(participants) == 2
@@ -740,6 +776,12 @@ def test_replicated_stale_occ_recovers_lost_abort_and_status(
         assert_stateless_commit_outcome(
             reply, conflict=None if withhold_decision else conflict
         )
+        if not withhold_decision:
+            detail = reply.json()["conflict"]
+            assert str(detail["expected_version"]) == str(read_set[0]["version"])
+            assert str(detail["participant"]["group_id"]) in {
+                group for _, group in participants
+            }
 
     _assert_stale_occ_abort(cluster, replicated_api, reject)
 
@@ -789,17 +831,20 @@ def _assert_stale_occ_abort(cluster, api, reject_before_restart=None):
                 return False
             raise
 
-    assert_committed_response(
-        *winner.commit(transfer("accepted", 1), sync_level="write")
-    )
-    rejected = transfer("rejected", 2)
-    if reject_before_restart is not None:
-        # Wait out asynchronous propagation before arming the reply loss.
-        # Both groups must already show the winner's changes.
+    def win():
+        assert_committed_response(
+            *winner.commit(transfer("accepted", 1), sync_level="write")
+        )
         assert wait_until(
             lambda: transfer_visible(other.url, "accepted", 1), timeout_s=30
         ), cluster.debug_logs()
-        reject_before_restart(stale.read_set, rejected, (users, "account"))
+
+    rejected = transfer("rejected", 2)
+    if reject_before_restart is None:
+        win()
+    else:
+        reject_before_restart(stale.read_set, rejected, (users, "account"), win)
+
     cluster.restart_cold_majority(metadata=True)
     cluster.restart_cold_majority(metadata=False)
 

@@ -5369,7 +5369,7 @@ pub const ApiHttpClient = struct {
         if (resp.status == 503 and std.mem.eql(u8, resp.body, "storage read temporarily unavailable")) return error.StorageReadTemporarilyUnavailable;
         switch (resp.status) {
             200 => return .applied,
-            409 => return remoteGroupTxnPrepareConflictError(resp.body),
+            409 => return remoteGroupTxnPrepareRejection(resp),
             400 => return error.InvalidBatchRequest,
             413 => return error.TransactionTooLarge,
             else => {
@@ -7158,16 +7158,31 @@ test "unrecognized routing responses never authorize a second identified proposa
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
 }
 
+fn hasTxnNonAdmissionProof(resp: http_common.HttpResponse) bool {
+    if (resp.header(txn_contract.prepare_conflict_header) != null) return false;
+    const outcome = (resp.singleHeader(txn_contract.pre_decision_outcome_header) catch return false) orelse return false;
+    return std.mem.eql(u8, outcome, txn_contract.pre_decision_not_proposed_v1);
+}
+
 fn isRetainedPreDecisionPressure(resp: http_common.HttpResponse) bool {
     if (resp.status != 429 or !std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), "RetainedEffectsFull")) return false;
-    const outcome = resp.header(txn_contract.pre_decision_outcome_header) orelse return false;
-    return std.mem.eql(u8, outcome, txn_contract.pre_decision_not_proposed_v1);
+    return hasTxnNonAdmissionProof(resp);
 }
 
 fn isTxnPreDecisionNotProposedResponse(resp: http_common.HttpResponse) bool {
     if (resp.status != 404 and resp.status != 503 and resp.status != 504) return false;
-    const outcome = resp.header(txn_contract.pre_decision_outcome_header) orelse return false;
-    return std.mem.eql(u8, outcome, txn_contract.pre_decision_not_proposed_v1);
+    return hasTxnNonAdmissionProof(resp);
+}
+
+fn remoteGroupTxnPrepareRejection(resp: http_common.HttpResponse) anyerror {
+    if (resp.header(txn_contract.pre_decision_outcome_header) != null) return error.UnexpectedHttpStatus;
+    const detail = resp.singleHeader(txn_contract.prepare_conflict_header) catch return error.UnexpectedHttpStatus;
+    if (detail) |value| {
+        if (!std.mem.eql(u8, resp.body, txn_contract.prepare_conflict_body) or
+            !std.mem.eql(u8, value, txn_contract.prepare_version_conflict_v1)) return error.UnexpectedHttpStatus;
+        return error.VersionConflict;
+    }
+    return remoteGroupTxnPrepareConflictError(resp.body);
 }
 
 fn remoteGroupTxnPrepareConflictError(body: []const u8) anyerror {
@@ -7177,8 +7192,48 @@ fn remoteGroupTxnPrepareConflictError(body: []const u8) anyerror {
     if (isDocIdentityNamespaceMismatchConflictMessage(body)) return error.DocIdentityNamespaceMismatch;
     if (transactions_api.isTopologyChangedConflictMessage(body)) return error.TopologyChanged;
     if (std.mem.eql(u8, body, "TopologyChanged")) return error.TopologyChanged;
-    if (std.mem.eql(u8, body, "transaction conflict")) return error.IntentConflict;
+    if (std.mem.eql(u8, body, txn_contract.prepare_conflict_body)) return error.IntentConflict;
     return error.UnexpectedHttpStatus;
+}
+
+test "internal transaction prepare requires unambiguous conflict and non-admission evidence" {
+    const conflict: http_common.Header = .{
+        .name = @constCast(txn_contract.prepare_conflict_header),
+        .value = @constCast(txn_contract.prepare_version_conflict_v1),
+    };
+    var headers = [_]http_common.Header{ conflict, conflict };
+    var resp: http_common.HttpResponse = .{ .status = 409, .body = @constCast(txn_contract.prepare_conflict_body) };
+    try std.testing.expectEqual(error.IntentConflict, remoteGroupTxnPrepareRejection(resp));
+    resp.headers = headers[0..1];
+    try std.testing.expectEqual(error.VersionConflict, remoteGroupTxnPrepareRejection(resp));
+    resp.headers = &headers;
+    try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteGroupTxnPrepareRejection(resp));
+    resp.headers = headers[0..1];
+    resp.body = @constCast("topology changed");
+    try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteGroupTxnPrepareRejection(resp));
+    resp.body = @constCast(txn_contract.prepare_conflict_body);
+    headers[0].value = @constCast("unknown");
+    try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteGroupTxnPrepareRejection(resp));
+
+    const proof: http_common.Header = .{
+        .name = @constCast(txn_contract.pre_decision_outcome_header),
+        .value = @constCast(txn_contract.pre_decision_not_proposed_v1),
+    };
+    headers = .{ proof, conflict };
+    resp.headers = &headers;
+    try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteGroupTxnPrepareRejection(resp));
+    resp.status = 503;
+    try std.testing.expect(!isTxnPreDecisionNotProposedResponse(resp));
+    headers = .{ proof, proof };
+    resp.headers = headers[0..1];
+    try std.testing.expect(isTxnPreDecisionNotProposedResponse(resp));
+    resp.headers = &headers;
+    try std.testing.expect(!isTxnPreDecisionNotProposedResponse(resp));
+    resp.status = 429;
+    resp.body = @constCast("RetainedEffectsFull");
+    try std.testing.expect(!isRetainedPreDecisionPressure(resp));
+    resp.headers = headers[0..1];
+    try std.testing.expect(isRetainedPreDecisionPressure(resp));
 }
 
 fn remoteGroupTxnResolveConflictError(body: []const u8) anyerror {
