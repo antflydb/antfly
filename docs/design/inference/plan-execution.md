@@ -1005,7 +1005,7 @@ Decisions by region:
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
   can run through `plan.runDetached`. `plan_safe_architectures` in
   `architecture_session.zig` lists architecture and backend pairs planned
-  by default (BERT on Metal, see Tier 1 encoders on plans), for every
+  by default (BERT on Metal and CUDA, see Tier 1 encoders on plans), for every
   forward of the architecture (2026-12-31); any other encoder stays eager
   until it is measured and listed (the environment lists that named
   architectures for trials are gone). Their plans are kept
@@ -26146,6 +26146,88 @@ word for word the F32 transcript. whisper.cpp with float16 weights peaked at
 `parakeet-cli` is not built on stinkbug, so it was not rerun): F16 brings
 ours from 40 to 80% over it to within about 8% at 60 min and 18% at 5 s,
 where F32 was 2.0 times.
+
+### BERT on CUDA plans
+
+all-MiniLM-L6-v2 (embed) and ms-marco-MiniLM-L-6-v2 (rerank, the classifier
+task) on the GB10 (glowworm), ReleaseFast `-Dstrip=true`, warm server per
+arm, interleaved head (BERT eager on CUDA) and planned (BERT on
+`plan_safe_architectures` for CUDA), exclusive GPU lock, medians of 20 warm
+requests in ms, two rounds. The response hash is the same in both arms for
+every shape (bit-identical embeddings and scores).
+
+| Request | Eager | Planned |
+|---------|-------|---------|
+| embed, 32 texts | 7.03 / 7.38 | 9.17 / 6.53 |
+| embed, 8 x 56 tokens | 6.45 / 6.32 | 6.53 / 5.93 |
+| embed, 1 text | 4.11 / 3.82 | 3.67 / 3.67 |
+| embed, 8 x 512 tokens | 17.11 / 17.33 | 16.46 / 16.73 |
+| rerank, 32 documents | 4.86 / 4.87 | 4.89 / 4.94 |
+| rerank, 8 x 56 tokens | 4.58 / 4.70 | 4.57 / 4.30 |
+| rerank, 1 document | 2.64 / 2.73 | 3.04 / 2.57 |
+| rerank, 8 x 512 tokens | 15.11 / 15.10 | 14.46 / 14.20 |
+
+The 2026-12-26 finding that BERT's guided CUDA segments ran unframed no
+longer holds on this head: with `ANTFLY_INFERENCE_PLAN_STATS=1` the guided
+embedding forwards go as one submission and relaunch their recorded frames
+(`cuda plan frames: relaunchable executable of 101 nodes; 4 of 4 relaunchable
+frames hold one`). The 32-text rerank forward still splits into three
+segments around three eager calls and is not framed. Planned is level on
+that row (+1%) and level or faster on the others, so BERT on CUDA is now on
+the list for every forward. First requests are level (446 to 460 ms for the
+model's first forward in both arms).
+
+### CUDA references (sweep, GB10)
+
+`scripts/reference/sweep/sweep.py --groups parakeet,diarizer,gliner25`,
+ours (ReleaseFast `-Dstrip=true` of this branch before the plan-2106 merge
+at e1b8a8a8db, so without the audio branch's conformer and Sortformer cache
+changes), PyTorch 2.14 f32 and bf16 in process, each group under one
+priority GPU hold. NeMo is not installed on the host, so the NeMo runtime
+was not measured. Medians in ms.
+
+| Parakeet | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 65.2 | 104 | 79.2 | 0.82 |
+| 60 s | 210 | 338 | 308 | 0.68 |
+| 180 s | 563 | 1,240 | 999 | 0.56 |
+| 30 s, one | 127 | 176 | 178 | 0.72 |
+| 30 s, four at once | 448 | 379 | 248 | 1.80 |
+| 30 s, eight at once | 796 | 658 | 353 | 2.26 |
+
+Words agree with both references on 100% at 10 s and 30 s, 98.8% at 60 s and
+97.4% at 180 s (PyTorch runs one pass). Peaks: ours 3,870 MiB device and
+2,900 MiB RSS, PyTorch f32 5,829 / 3,372, bf16 3,085 / 4,723.
+
+| Diarizer | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 17.6 | 26.0 | 63.5 | 0.68 |
+| 60 s | 61.0 | 87.5 | 52.9 | 1.15 |
+| 180 s | 168 | 220 | 121 | 1.39 |
+| 300 s | 356 | 355 | 210 | 1.70 |
+| 600 s | 759 | 692 | 577 | 1.32 |
+
+Diarization error against the turns: 6.5 to 9.3% for all three arms, equal
+to 0.01 points. Peaks: ours 689 MiB device, 677 MiB RSS; PyTorch f32 821 /
+2,379; bf16 555 / 2,472.
+
+| GLiNER2.5 base (served extraction) | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 80 words, 4 labels | 5.9 | 12.5 | 8.7 | 0.67 |
+| 384 words, 32 labels | 13.5 | 34.0 | 18.0 | 0.75 |
+| 4,096 words, 4 labels | 200 | 2,195 | 1,359 | 0.15 |
+| 8 x 384 words | 96.9 | 226 | 108 | 0.90 |
+
+Entities equal PyTorch f32's on every case (F1 1.000); bf16 differs by one
+entity on two. Peaks: ours 1,176 MiB device and 847 MiB RSS, PyTorch f32
+7,943 / 1,998, bf16 4,951 / 2,059.
+
+Concurrent Parakeet requests and the diarizer from 60 s up trail PyTorch
+bfloat16 on CUDA: both are F32 encoders against bfloat16 tensor cores, and
+the four- and eight-request rows are slower than the 2026-12-27 F16-decode,
+captured-segment runs (343 and 638 ms). The diarizer rows predate the
+Sortformer cache warming merged at e1b8a8a8db, which removed plan re-records
+as the speaker cache filled; they need a rerun on the merged head.
 
 ## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
 
