@@ -280,7 +280,65 @@ At `c06e4d947b`, all 481 focused native cases passed without skips
 or leaks. They include the sparse predicate, deleted-parent visibility
 and named embedding grant tests. Two additional test inventories had
 duplicate owners at `867fb08e01`. Each moved into its existing consumer
-suite at `c4a6b6ed17`. Those tests still require a separate execution.
+suite at `c4a6b6ed17`. At `f0ce27ae14` the combined API, data runtime and
+statement run passed all 1,152 cases in 175 steps. The 21 targeted
+cases were present and passed. The combined log starts with SHA-256
+`540df738f6d3`.
+
+### January 1 UTC checkpoint reads and projected highlights
+
+At `d559213404`, the branch includes [#2344](https://github.com/antflydb/antfly/pull/2344).
+The Go sources module passed. The three-page checkpoint read passed
+against the stripped Debug CLI `722529ef08c2` in local and Lite modes.
+The test reads 130 records. The local client reuses the first snapshot
+token and Lite reports a live read on each page.
+
+| Check on CLI `722529ef08c2` | Passed | Seconds | Report SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| v0.3.12 Raft restore jobs, portable and native | 2 | 157.44 | `121b7e40414c` |
+| v0.3.12 authentication store upgrade | 1 | 10.72 | `37e65d07b079` |
+| QuePaxa drain and outage replacements, generated and chunked | 4 | 137.33 | `96eba67897a1` |
+
+The same CLI and library passed all 256 packaged embedded tests in
+321.58 seconds. In a separate QuePaxa run, all three embedding cases
+passed. Four generated graph cases still failed. The multi-shard
+analyzed filter fix landed after that CLI was built.
+
+At `fbbbf4dd88`, all 381 statement tests passed in 42 steps. The new
+case changes a named scalar after capture. The authorized snippet
+must still use the original field. Neither the snippet text nor a
+sibling field may appear in the body-only source. A changed grant must
+stop delivery. This test and the named passage case both passed in log
+`0914e5586109`. The graph cases require live verification on a new CLI.
+
+The first v0.3.12 transfer run on `cb83377ba091` passed 16 workloads
+but produced no accepted report. A rolling document source has a
+separate control table on the same three voters. Each table has three
+shards, so the verifier must observe 18 plaintext primaries. A rolling
+relational source has nine. Direct recovery still expects one table.
+All 35 focused roll and transfer checks passed after correcting the
+report contract. The full report requires a new run.
+
+### January 1 UTC controller receipts
+
+Migration copy and sealed replay use the earlier of the member and
+controller deadlines. A late copy can resume from its verified staging
+receipt even if the source export has been removed. The original
+controller allowance does not change.
+
+After syncing an archive cancellation or a restore cleanup receipt,
+the controller rechecks the relevant staging inventory before replacing
+its durable claim. An inventory change or loss of authority keeps the
+claim available for retry. Replaying a completed receipt requires no
+new access to a detached directory. The four controller, archive, fleet
+and restore test modules passed all 864 cases with CLI `722529ef08c2`
+and library `9afff8fcd115` in 248.87 seconds.
+
+The broader offline run passed 8,503 tests and 327 subtests in 671.83
+seconds. It began before the final staging changes. The two separate
+schema suites passed 19 tests. These runs overlap. The 236-case engine
+contract and ladder passed 416 focused Python tests. The latter check
+validates the contract independently of the native build.
 
 ### Earlier checkpoint
 
@@ -306,7 +364,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-227 engine regressions. They include separate 4,096-range proof recovery
+236 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -319,12 +377,16 @@ fences. Grouped passage scoring and expansion must exclude deleted
 parents. A named embedding read must pin the selected producer and
 recheck its dependencies and incarnation. The gates also cover voter journal and checkpoint publication,
 rewrap cleanup, graph denials at cutover, canceled point reads and
-native restore evidence across cold reopen. Five hot standby checks
+native restore evidence across cold reopen. Five promotion checks
 require the promoted primary to preserve its log through two restarts and
 a key rewrap, refuse a substituted slot store, reject malformed ownership
 records and preserve any suffix whose ownership is uncertain. A switch
 without a progress receipt must prevent adoption until a cold reopen
-reconciles the two logs. Four Raft tests cover a draining voter whose
+reconciles the two logs. The other standby checks cover the seed parent,
+paired generation collection after interruption, outbox identity,
+retention of acknowledged client receipts and a final primary check
+before releasing results. QuePaxa enrollment must verify the cut and
+publish independent directory keys. Four Raft tests cover a draining voter whose
 last reported applied position can still be checked against the mounted
 statement, compacted boundary and exact learner entry. The MCP
 restore check requires a supplied manifest digest to reach restore
