@@ -436,10 +436,14 @@ export const QUERY_TEMPORARILY_UNAVAILABLE_CODES = [
   "doc_identity_unavailable",
   "read_requires_primary",
   "standby_read_unavailable",
+  "distributed_query_unavailable",
   "storage_read_temporarily_unavailable",
   "index_rebuilding",
   "query_embedding_temporarily_unavailable",
-] as const;
+  "reranker_temporarily_unavailable",
+  "generator_outbound_overloaded",
+  "decision_provider_unavailable",
+] as const satisfies readonly components["schemas"]["QueryTemporarilyUnavailableError"]["code"][];
 
 export type QueryTemporarilyUnavailableCode = (typeof QUERY_TEMPORARILY_UNAVAILABLE_CODES)[number];
 
