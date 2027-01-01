@@ -41,6 +41,7 @@ from recovery.evidence import RecoveryDeadlineExceeded
 from recovery.operation_fleet import MAX_MEMBERS, FleetAdapter
 from recovery.operation_managed import Migration
 from recovery.operations import Step
+from test_operations import after_receipt_sync
 from test_managed_lifecycle import (
     managed_operation_fixture,
     rewrap_plan,
@@ -1958,6 +1959,45 @@ def test_cancel_rechecks_each_restore_stage_before_completion(
     assert proof["private_staging_retained"] is retained
     assert not proof["unclaimed_staging_present"]
     assert not any(p.exists() for p in turn.targets)
+
+
+@pytest.mark.parametrize("final", [True, False])
+def test_fleet_restore_cancel_rechecks_staging_at_receipt_sync(
+    restoring, monkeypatch, final
+):
+    turn = restoring
+    advance_to(turn, "execute")
+    first, second = [next(t.parent.glob(".antfly-restore-*")) for t in turn.targets]
+    if final:
+        assert turn("cancel")["phase"] == "cancel"
+    sibling = first.parent / f".antfly-restore-{turn.keys[0]}-unknown"
+
+    def late():
+        # A fresh cancellation also syncs its initial intent before cleanup.
+        if not first.exists():
+            changed = sibling if final else first
+            changed.mkdir(mode=0o700)
+            (changed / "unowned").write_bytes(b"foreign")
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "cancelled" if final else "cancel", late)
+        with pytest.raises(operations.OperationFailed) as failure:
+            turn("cancel")
+    pending = turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == "cancel" and pending["claimed"]
+    assert "cancel" not in pending["evidence"]
+    if not final:
+        assert second.is_dir()
+        first.rename(sibling)
+        assert turn("cancel")["phase"] == "cancel"
+    result = turn("cancel")
+    assert result["phase"] == "cancelled"
+    proof = result["evidence"]["cancel"]["receipts"][turn.keys[0]]
+    assert not proof["private_staging_retained"]
+    assert proof["unclaimed_staging_present"]
+    assert (sibling / "unowned").read_bytes() == b"foreign"
+    assert not any(target.exists() for target in turn.targets)
 
 
 def test_restore_import_and_cleanup_lose_independent_replies(restoring, monkeypatch):

@@ -31,6 +31,7 @@ import pytest
 import encryption_operation
 from recovery import operation_archive as archive, operations
 from recovery.evidence import canonical_json_sha256 as digest
+from test_operations import after_receipt_sync
 
 
 def _sha(path):
@@ -298,6 +299,43 @@ def test_cancel_retains_private_writes_and_both_keys(case, phase):
     assert receipt.get("private_staging_retained", False) == bool(h.mutations)
     assert prior == {p: _sha(p) for p in prior}
     assert not h.target.exists()
+
+
+@pytest.mark.parametrize("change", ["arrive", "remove", "replace"])
+def test_archive_cancel_rechecks_partial_inventory_at_receipt_sync(
+    case, monkeypatch, change
+):
+    h = case
+    h.until("execute")
+    stage = json.loads(h.slot.read_bytes())["state"]["data"]["stage"]
+    partial = h.out / (stage + ".partial-" + "ab" * 16)
+    if change != "arrive":
+        _write(partial, b"old")
+
+    def change_partial():
+        if change != "arrive":
+            partial.unlink()
+        if change != "remove":
+            _write(partial, b"next")
+
+    calls = list(h.calls)
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "cancelled", change_partial)
+        with pytest.raises(operations.OperationFailed) as failure:
+            h.turn("cancel")
+    pending = h.turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == "cancel" and pending["claimed"]
+    assert not pending["evidence"] and pending["error"] == "rejected"
+    result = h.turn("cancel")
+    proof = result["evidence"]["cancel"]
+    retained = change != "remove"
+    assert proof["private_staging_retained"] is retained
+    assert proof["private_partials"]["files"] == int(retained)
+    assert proof["private_partials"]["bytes"] == (4 if retained else 0)
+    assert partial.is_file() is retained
+    assert result == h.turn("cancel")
+    assert h.calls == calls and not h.mutations and not h.target.exists()
 
 
 @pytest.mark.parametrize(

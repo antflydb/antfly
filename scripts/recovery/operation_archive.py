@@ -605,17 +605,30 @@ class ArchiveAdapter:
 
     def cancel(self, ctx, data):
         retained = {}
+        check_receipt = None
         if data:
             with self._lease(ctx, data):
-                names, partials, alias = self._inventory(ctx, data)
+                inventory = self._inventory(ctx, data)
+                names, partials, alias = inventory
                 require(self.target.name not in names, "archive publication observed")
                 retained = dict(
                     private_partials=partials,
                     interrupted_link=alias is not None,
                     private_staging_retained=bool(names or partials["files"]),
                 )
+
+            def check_receipt():
+                # Reacquire the same directory and key bindings. Check
+                # generations as well as counts, without repeating cleanup.
+                with self._lease(ctx, data):
+                    require(
+                        self._inventory(ctx, data) == inventory,
+                        "archive staging changed during cancellation",
+                    )
+
         return Step(
             data,
+            check_receipt=check_receipt,
             evidence=dict(
                 published=False,
                 key_retirement_authorized=False,

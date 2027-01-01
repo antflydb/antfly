@@ -977,12 +977,25 @@ class RestoreAdapter:
 
     def _cleanup_receipt(self, ctx, progress, retained, *, published):
         evidence = self._cleanup_evidence(progress, retained, published=published)
-        if progress and not self.defer_stage_inventory:
+        if not progress or self.defer_stage_inventory:
+            ctx.check()
+            return Step(progress, evidence=evidence)
+
+        def staging():
             unclaimed = self.has_unclaimed_stage(ctx, progress, progress["parent"])
             self.check_cleanup(ctx, progress, evidence)
-            evidence["unclaimed_staging_present"] = unclaimed
-        ctx.check()
-        return Step(progress, evidence=evidence)
+            return unclaimed
+
+        unclaimed = staging()
+
+        def check_receipt():
+            _require(staging() == unclaimed, "unclaimed restore staging changed")
+
+        return Step(
+            progress,
+            evidence=dict(evidence, unclaimed_staging_present=unclaimed),
+            check_receipt=check_receipt,
+        )
 
 
 if __name__ == "__main__":

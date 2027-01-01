@@ -104,6 +104,9 @@ class Step:
     data: dict
     done: bool = True
     evidence: dict | None = None
+    # Read-only, turn-local validation after receipt sync. Never persisted
+    # or required to replay an already committed receipt after detachment.
+    check_receipt: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -730,6 +733,7 @@ def _dispatch(cursor, adapter, deadline, check_current):
             isinstance(step, Step)
             and type(step.data) is dict
             and _DISPATCH not in step.data
+            and (step.check_receipt is None or callable(step.check_receipt))
             and type(step.done) is bool,
             "invalid operation step",
         )
@@ -772,9 +776,19 @@ def _dispatch(cursor, adapter, deadline, check_current):
                 require(
                     original.get("stopped_verified") is True, "missing stopped recovery"
                 )
+
+        def check_receipt():
+            # A final inventory scan may block. Keep the live admission
+            # fence last, including when the inventory check succeeds.
+            if step.check_receipt is not None:
+                step.check_receipt()
+            if admission_check is not None:
+                admission_check()
+
         ctx.check()
+        fence = check_receipt if step.check_receipt is not None else admission_check
         cursor.save(
-            before_replace=admission_check,
+            before_replace=fence,
             phase=next_phase,
             data=step.data,
             claimed=False,

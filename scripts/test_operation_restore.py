@@ -31,6 +31,7 @@ from recovery import operation_control, operation_restore as restore
 from recovery import operations
 from recovery.evidence import canonical_json_sha256 as digest
 from recovery.key_dependency import MANAGED_CIPHERS, primary_identity
+from test_operations import after_receipt_sync
 
 
 class Context:
@@ -1040,6 +1041,50 @@ def test_cancel_retains_partial_worker_and_never_needs_source_keys(
     assert cancelled.evidence["private_staging_retained"]
     assert not h.adapter.target.exists()
     assert (h.attempts[0] / "database/wal").read_bytes() == b"active"
+
+
+@pytest.mark.parametrize("phase", ["cancel", "retire"])
+@pytest.mark.parametrize("claimed", [True, False])
+def test_restore_cleanup_rechecks_staging_at_receipt_sync(
+    harness, monkeypatch, phase, claimed
+):
+    h = harness
+    advance = _runner(h.adapter.parent, h.spec)
+    if phase == "cancel":
+        assert advance()["phase"] == "prepare"
+        assert advance()["phase"] == "execute"
+        Path(h.spec["archive_keyring"]).unlink()
+        action, terminal = "cancel", "cancelled"
+    else:
+        _advance_verified(advance)
+        assert advance()["phase"] == "retire"
+        action, terminal = "advance", "complete"
+    (stage,) = h.adapter.parent.glob(".antfly-restore-*")
+    sibling = h.adapter.parent / f".antfly-restore-{Context.operation_id}-unknown"
+    changed = stage if claimed else sibling
+
+    def add_stage():
+        assert not stage.exists()
+        changed.mkdir(mode=0o700)
+        (changed / "unowned").write_bytes(b"foreign")
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, terminal, add_stage)
+        with pytest.raises(operations.OperationFailed) as failure:
+            advance(action)
+    pending = advance("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == phase and pending["claimed"]
+    assert phase not in pending["evidence"]
+    if claimed:
+        stage.rename(sibling)
+    result = advance(action)
+    assert result["phase"] == terminal
+    proof = result["evidence"][phase]
+    assert not proof["private_staging_retained"]
+    assert proof["unclaimed_staging_present"]
+    assert (sibling / "unowned").read_bytes() == b"foreign"
+    assert h.adapter.target.exists() is (phase == "retire")
 
 
 def test_cancel_only_releases_empty_owned_stage(harness):
