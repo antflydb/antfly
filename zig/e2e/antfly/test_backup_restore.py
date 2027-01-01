@@ -12440,20 +12440,24 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
 
     replay_offsets = {}
 
-    def check(voters, expected, *, initial=False):
-        apis = [cluster.data_api_urls[n - 4] for n in voters]
+    def check_rows(voters, rows, *, consistency="stale"):
         _assert_local_rows_at(
             cluster,
             cluster.last_metadata_snapshots[0],
             [cluster.data_urls[n - 4] for n in voters],
             topology,
-            expected | profile_rows,
+            rows,
+            consistency=consistency,
             replay_logs=dict(
                 zip(cluster.data_urls, cluster.data_log_paths, strict=True)
             ),
             # Cold replicas replay both projection streams before local reads.
             timeout_s=120 if mixed and cluster.backend == "quepaxa" else 30,
         )
+
+    def check(voters, expected, *, initial=False):
+        apis = [cluster.data_api_urls[n - 4] for n in voters]
+        check_rows(voters, expected | profile_rows)
         # The mixed fixture must settle both projections over the initial
         # load. Subsequent checks keep the normal recovery budget.
         _check_vector_probes(
@@ -13008,6 +13012,11 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
     majority = {incoming, min(original)}
     cluster.restart_crashed_nodes(metadata=False, indices=[n - 4 for n in majority])
     offline = tuple(n - 4 for n in cluster.data_node_ids if n not in majority)
+    # Process health can precede replay of the replacement's local indexes.
+    # Read the original rows on both cold owners with quorum before sending
+    # the first new mutation. Never use an uncertain write as a readiness probe.
+    check_rows(sorted(majority), docs, consistency="read_index")
+    assert provider.stats() == cut
     new_target = secrets.token_hex(24)
     fresh = {new_target: {"body": secrets.token_hex(24)}}
     if graph:
@@ -13878,7 +13887,7 @@ def _exercise_raft_replacement(
         MultiNodeScalingCluster,
         _all_metadata_snapshots,
         _assert_docs_readable,
-        _insert_docs,
+        _data_api_urls_for_table,
         _wait_for_group_count,
         _wait_node_shutdown_phase,
     )
@@ -13955,7 +13964,61 @@ def _exercise_raft_replacement(
                     ("generated", [1.0, 0.0, 0.0], "0:seed"),
                     ("generated", [0.0, 1.0, 0.0], "0:second"),
                 ]
-            _insert_docs(cluster, table, initial)
+            nodes = {node["id"]: node for node in cluster.data_nodes}
+            written = set()
+
+            def append_new(live, rows):
+                # Every stage uses fresh IDs. Readback can then distinguish
+                # a committed append from data that predated this attempt.
+                assert live and set(live) <= nodes.keys()
+                assert not written.intersection(rows)
+                offline = tuple(
+                    i
+                    for i, node in enumerate(cluster.data_nodes)
+                    if node["id"] not in live
+                )
+                active = {cluster.data_api_url_for_node(nodes[n]) for n in live}
+
+                def route():
+                    cluster.assert_processes_alive(offline_data=offline)
+                    try:
+                        urls = _data_api_urls_for_table(
+                            cluster,
+                            table,
+                            require_all_group_leaders=True,
+                            min_group_count=shards,
+                        )
+                    except (AssertionError, requests.RequestException, ValueError):
+                        return None
+                    return next(
+                        (
+                            url
+                            for url in urls
+                            if url in active and wait_for_server(url, timeout=1)
+                        ),
+                        None,
+                    )
+
+                endpoint = wait_until(route, timeout_s=90, interval_s=0.5)
+                assert endpoint, cluster.debug_logs()
+                with requests.Session() as session:
+                    result = _batch_cluster_docs_when_writable(
+                        cluster,
+                        session,
+                        table,
+                        inserts=rows,
+                        timeout_s=90,
+                        observation_timeout_s=30,
+                        api_url=endpoint,
+                        offline_data=offline,
+                    )
+                if result is not None:
+                    assert type(result.get("inserted")) is int and result[
+                        "inserted"
+                    ] == len(rows)
+                written.update(rows)
+
+            append_new(nodes, initial)
             if graph:
                 _create_graph_index(
                     requests, cluster.live_data_api_urls[0], table, with_field=True
@@ -13988,7 +14051,6 @@ def _exercise_raft_replacement(
             # Two RF3 groups on four nodes share at least two voters.
             before = set.intersection(*original.values())
             outgoing = max(before)
-            nodes = {node["id"]: node for node in cluster.data_nodes}
             after = nodes.keys() - {outgoing}
             expected = dict.fromkeys(groups, after)
             snapshot = cluster.metadata_snapshot()
@@ -13996,13 +14058,14 @@ def _exercise_raft_replacement(
                 r["table_id"] for r in snapshot["ranges"] if r["group_id"] in groups
             }
 
-            def check_local(voters, docs):
+            def check_local(voters, docs, *, consistency="stale"):
                 _assert_local_rows_at(
                     cluster,
                     snapshot,
                     [cluster.data_base_url_for_node(nodes[node]) for node in voters],
                     (table_id, groups),
                     docs,
+                    consistency=consistency,
                 )
 
             # Keep edges in the same group. Cross-shard traversal has a
@@ -14108,7 +14171,7 @@ def _exercise_raft_replacement(
                 proc.kill()
                 proc.wait(timeout=10)
                 missed = documents("missed")
-                _insert_docs(cluster, table, missed)
+                append_new(after, missed)
                 initial.update(missed)
                 check_local(before & after, initial)
             cluster.request_node_shutdown(outgoing)
@@ -14144,11 +14207,6 @@ def _exercise_raft_replacement(
             assert wait_until(lambda: roster() == expected, timeout_s=60), (
                 cluster.debug_logs()
             )
-            _insert_docs(cluster, table, fresh)
-            _assert_docs_readable(
-                cluster, table, initial | fresh, consistency="read_index"
-            )
-            check_local(after, initial | fresh)
 
             def replacement_applied():
                 snapshots = _all_metadata_snapshots(cluster)
@@ -14157,6 +14215,12 @@ def _exercise_raft_replacement(
                 )
 
             assert wait_until(replacement_applied, timeout_s=60), cluster.debug_logs()
+            check_local(after, initial, consistency="read_index")
+            append_new(after, fresh)
+            _assert_docs_readable(
+                cluster, table, initial | fresh, consistency="read_index"
+            )
+            check_local(after, initial | fresh)
             if provider:
                 check_generated(after)
                 assert provider.stats() == provider_cut, "replacement"
@@ -14171,7 +14235,8 @@ def _exercise_raft_replacement(
             for node in majority:
                 cluster._start_data_node(nodes[node])
             tail = documents("cold")
-            _insert_docs(cluster, table, tail)
+            check_local(majority, initial | fresh, consistency="read_index")
+            append_new(majority, tail)
             check_local(majority, initial | fresh | tail)
             _assert_docs_readable(
                 cluster, table, initial | fresh | tail, consistency="read_index"
@@ -14213,7 +14278,7 @@ def _exercise_raft_replacement(
                 before_admission = published()
                 for i in range(30):
                     batch = documents(f"admit-{i}")
-                    _insert_docs(cluster, table, batch)
+                    append_new(after, batch)
                     tail.update(batch)
                     if published() - before_admission:
                         break
@@ -14262,7 +14327,7 @@ def _exercise_raft_replacement(
                 scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
                 for i in range(28):
                     batch = documents(f"missed-{i}")
-                    _insert_docs(cluster, table, batch)
+                    append_new(majority, batch)
                     tail.update(batch)
                 check_local(majority, initial | fresh | tail)
                 assert wait_until(lambda: published() - missed_cut, timeout_s=30), (
@@ -14461,7 +14526,7 @@ def _exercise_raft_replacement(
                         cluster._start_data_node(nodes[node])
                     check_local(after, initial | fresh | tail)
                     post = documents("successor")
-                    _insert_docs(cluster, table, post)
+                    append_new(after, post)
                     check_local(after, initial | fresh | tail | post)
                     tail.update(post)
                 if rotate:
@@ -14526,7 +14591,7 @@ def _exercise_raft_replacement(
                         rotate_stopped(node)
                         # Commit under the other two voters before rejoining.
                         batch = documents(f"rolling-{node}")
-                        _insert_docs(cluster, table, batch)
+                        append_new(after - {node}, batch)
                         rows.update(batch)
                         cluster._start_data_node(nodes[node])
                         check_local(after, rows)
@@ -14559,8 +14624,9 @@ def _exercise_raft_replacement(
                     def recover(reconcile, stage):
                         for node in after:
                             cluster._start_data_node(nodes[node])
+                        check_local(after, rows, consistency="read_index")
                         batch = documents(stage)
-                        _insert_docs(cluster, table, batch)
+                        append_new(after, batch)
                         rows.update(batch)
                         check_local(after, rows)
                         _assert_docs_readable(
