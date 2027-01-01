@@ -40,11 +40,12 @@ pub const Snapshot = struct {
     graphs: []Graph,
     hierarchy_enrichments: []Enrichment = &.{},
     ttl_duration_ns: u64 = 0,
-    /// The default search index at the cut, retained only when it had applied
-    /// every write the primary snapshot holds. Null gives no value anchors.
+    /// A reader of the default search index with its own deletion cells,
+    /// pinned only when it covered every search write the primary snapshot
+    /// holds. Null gives no value anchors.
     text: ?*@import("../../index.zig").IndexSnapshot = null,
     text_instance: u64 = 0,
-    /// The search index existed but had not replayed through the target.
+    /// The search index existed but did not cover the primary snapshot.
     text_lagging: bool = false,
     pub const Graph = struct { name: []const u8, identity: cypher.catalog.IndexIdentity, context: graph.GraphIndex.EdgeReadContext, owner: *@import("catalog/index_manager.zig").IndexManager.GraphReadOwner };
     pub fn deinit(self: *Snapshot) void {

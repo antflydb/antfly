@@ -45891,39 +45891,36 @@ pub const DB = struct {
         }
         var cut = try @import("cypher_pinned_read.zig").captureSelected(self, alloc, fence, names, now);
         errdefer cut.deinit();
-        try self.pinCypherTextSnapshot(alloc, &cut, target);
+        try self.pinCypherTextSnapshot(alloc, &cut);
         try cancellation.check();
         return cut;
     }
-    /// Retain the search index beside the primary snapshot when it is exactly
-    /// as current: fully built and replayed through the statement's target.
-    /// The statement fence holds primary and replay admission, so an index at
-    /// the target has the content of the pinned primary. Otherwise leave it
-    /// unset; value anchors are an optimization and the scan remains correct.
+    /// Retain the search index beside the primary snapshot when the two hold
+    /// the same writes. The statement fence stops primary and replay
+    /// admission, and the index apply lock stops a batch already admitted, so
+    /// the pair is the one a ranked statement would publish as a text cut:
+    /// the pinned transaction's journal head, with no search record between
+    /// the index cursor and that head. The retained reader owns its deletion
+    /// cells; later writes cannot hide a posting the pinned primary still has.
+    /// Otherwise leave it unset and record the lag.
     /// Above this population a property scan cannot finish inside the default
     /// statement budgets, so waiting for the search index is the useful answer.
     const cypher_scan_fallback_documents = 10_000;
-    fn pinCypherTextSnapshot(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, target: u64) !void {
-        var name_buffer: [256]u8 = undefined;
-        const name, const instance = identity: {
-            self.core.lockApplyShared();
-            defer self.core.unlockApplyShared();
-            const entry = self.core.textIndexEntry(null) orelse return;
-            if (entry.backfill_active.load(.acquire) != 0 or entry.config.name.len > name_buffer.len) return;
-            @memcpy(name_buffer[0..entry.config.name.len], entry.config.name);
-            break :identity .{ name_buffer[0..entry.config.name.len], entry.instance_id };
-        };
-        const applied = self.core.loadAppliedSequence(alloc, name) catch return;
-        if (applied < target) {
-            cut.text_lagging = true;
-            return;
-        }
+    fn pinCypherTextSnapshot(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot) !void {
         self.core.lockApplyShared();
         defer self.core.unlockApplyShared();
         const entry = self.core.textIndexEntry(null) orelse return;
-        if (entry.instance_id != instance or entry.backfill_active.load(.acquire) != 0 or !std.mem.eql(u8, entry.config.name, name)) return;
-        cut.text = entry.persistent.acquireQuerySnapshot();
-        cut.text_instance = instance;
+        if (entry.backfill_active.load(.acquire) != 0) return;
+        cut.text_lagging = true;
+        if (!entry.apply_mutex.tryLock()) return;
+        defer entry.apply_mutex.unlock();
+        const head = try self.core.store.lastReplaySequenceFromTxn(&cut.primary, 0);
+        const name = entry.config.name;
+        const applied = @max(self.executor.appliedSequence(name) orelse 0, self.core.loadAppliedSequence(alloc, name) catch return);
+        if (applied > head or !try textCutCovered(entry, &cut.primary, applied, head)) return;
+        cut.text = try entry.persistent.writer.acquireStatementSnapshot();
+        cut.text_instance = entry.instance_id;
+        cut.text_lagging = false;
     }
     /// Keys of every document whose keyword representation of a top-level
     /// property holds the value, read at the pinned search snapshot. The keys
