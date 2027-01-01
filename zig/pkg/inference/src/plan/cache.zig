@@ -40,6 +40,9 @@ pub const Cache = struct {
     clock: u64 = 0,
     limits: Limits,
     stats: Stats = .{},
+    /// The entry that made the last forward unrepresentable
+    /// (`root.requireSupported` names it in the error it logs).
+    last_unsupported: ?[]const u8 = null,
 
     pub const Limits = struct {
         /// Idle plans kept; 0 makes a plan per request, as before.

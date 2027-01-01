@@ -36,11 +36,6 @@ const safetensors = @import("safetensors.zig");
 const tensor_mod = @import("../backends/tensor.zig");
 const c_file = @import("../util/c_file.zig");
 
-/// Opt-in host-resident NF4 projections for joint CUDA inference.
-pub fn deciderNf4Enabled(decider: bool) bool {
-    return decider and @import("antfly_platform").env.getenvBool("ANTFLY_DECIDER_CUDA_NF4");
-}
-
 /// CUDA packing and QLoRA export must select the same decoder matrices.
 pub fn isProjectionWeight(name: []const u8, rank: usize) bool {
     return rank == 2 and (std.mem.startsWith(u8, name, "model.layers.") or

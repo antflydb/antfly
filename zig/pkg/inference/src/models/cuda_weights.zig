@@ -1024,10 +1024,8 @@ pub fn prepareWithOptions(
         gliner_decide_qualification.qualifiedVariant(identity) == .decide_deberta
     else
         false;
-    const decider_nf4 = options.decider_nf4 orelse @import("decider.zig").deciderNf4Enabled(model_manifest.decider_declared);
+    const decider_nf4 = options.decider_nf4 orelse false;
     if (decider_nf4 and !model_manifest.decider_declared) return error.ExpectedDeciderModel;
-    const decider_fp32 = model_manifest.decider_declared and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_FP32");
-    if (decider_nf4 and decider_fp32) return error.IncompatibleDeciderPrecision;
     cuda_compute.decider.cuda = model_manifest.decider_declared;
     // Readout requests and LightOnOCR-3 pages reuse their per-layer
     // temporaries under their own in-use peak (`request_high_water.zig`):
@@ -1037,14 +1035,14 @@ pub fn prepareWithOptions(
     cuda_compute.request_high_water.enabled = model_manifest.decider_declared or cuda_profile == .lightonocr3;
     cuda_compute.decider.grouped_chunk16 = model_manifest.decider_declared and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
-    cuda_compute.decider.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.decider_declared and !decider_fp32;
+    cuda_compute.decider.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.decider_declared;
     if (model_manifest.memorilla_profile != null and
         (cuda_compute.kernels.gqa_prefill_profile != .automatic or
             cuda_compute.kernels.attention_match_repeat_scratch.ptr != 0)) return error.UnsupportedMemorillaCudaPolicy;
     if (model_manifest.memorilla_profile != null and
         (cuda_compute.ctx.info.compute_major != 12 or cuda_compute.ctx.info.compute_minor != 1))
         return error.UnsupportedMemorillaDevice;
-    cuda_compute.strict_f32_weights = required_profile_override == .causal_transformer or required_profile_override == .qwen3_embedding or model_manifest.memorilla_profile != null or decider_fp32 or (!model_manifest.decider_declared and (strictF32UploadForProfile(cuda_profile, &model_manifest) or decide_fp32));
+    cuda_compute.strict_f32_weights = required_profile_override == .causal_transformer or required_profile_override == .qwen3_embedding or model_manifest.memorilla_profile != null or (!model_manifest.decider_declared and (strictF32UploadForProfile(cuda_profile, &model_manifest) or decide_fp32));
     // The qualified managed path owns fresh KV and eager request state. The
     // generic SM121 capture defaults are for other serving profiles.
     if (model_manifest.memorilla_profile != null) cuda_compute.capture_gates = .{};
@@ -1160,7 +1158,7 @@ pub fn prepareWithOptions(
             dense_mmap_weight_count,
         });
     }
-    const packed_decider = model_manifest.decider_declared and !decider_nf4 and !decider_fp32 and
+    const packed_decider = model_manifest.decider_declared and !decider_nf4 and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         try uploadPackedDeciderWeights(cuda_compute, resident_uploads.items);
     if (packed_decider) std.log.info("inference_model_load backend=cuda phase=packed_dense_weights weights={d} bytes={d}", .{ resident_uploads.items.len, cuda_compute.packed_dense_weight_storage.len });
@@ -1189,7 +1187,7 @@ pub fn prepareWithOptions(
             nf4_bytes += try cuda_compute.insertOffloadedNf4(upload.key, &upload.loaded.tensor);
             nf4_count += 1;
         } else if (model_manifest.decider_declared)
-            try uploadDeciderCudaWeight(cuda_compute, try allocator.dupe(u8, upload.key), upload.loaded, !decider_fp32)
+            try uploadDeciderCudaWeight(cuda_compute, try allocator.dupe(u8, upload.key), upload.loaded)
         else if (research_bf16)
             try uploadMemorillaBf16Matrix(cuda_compute, upload.key, upload.loaded)
         else if (cuda_profile == .transformer_seq2seq)
@@ -1572,12 +1570,12 @@ fn uploadPackedDeciderWeights(compute: *cuda_compute_mod.CudaCompute, uploads: [
     };
 }
 
-fn uploadDeciderCudaWeight(compute: *cuda_compute_mod.CudaCompute, name: []const u8, loaded: *const LoadedWeight, mixed: bool) !void {
+fn uploadDeciderCudaWeight(compute: *cuda_compute_mod.CudaCompute, name: []const u8, loaded: *const LoadedWeight) !void {
     var transferred = false;
     errdefer if (!transferred) compute.allocator.free(name);
     if (loaded.quantized or loaded.quantized_storage != null) return error.UnsupportedDeciderCheckpoint;
-    const projection = mixed and isDeciderProjectionWeight(name, loaded.tensor.shape.len);
-    if (mixed and !projection and loaded.tensor.shape.len >= 2 and loaded.tensor.dtype == .bf16) {
+    const projection = isDeciderProjectionWeight(name, loaded.tensor.shape.len);
+    if (!projection and loaded.tensor.shape.len >= 2 and loaded.tensor.dtype == .bf16) {
         transferred = true;
         return compute.insertDeciderWeightFromTensor(name, &loaded.tensor);
     }

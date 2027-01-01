@@ -270,7 +270,7 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
     try control.check();
     const c = self.model.config;
     const result, const name, const width: usize = switch (selected.op) {
-        // Through the model's plan (`ANTFLY_INFERENCE_PLAN=0` runs eagerly):
+        // Through the model's plan:
         // a forward is then a few command frames instead of one submission
         // per operation, each waited for.
         .embed => .{ try self.model.embed(a, values, selected.rows), "embeds", c.hidden_size },

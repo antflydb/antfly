@@ -482,12 +482,22 @@ fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, opti
         switch (failure) {
             error.PlanDiverged => if (attempt != 0) return failure,
             error.PlanUnsupportedOp => {
-                if (stats_requested()) std.log.info("plan: unsupported entry {s}; running eagerly", .{plan.unsupported orelse "?"});
+                cache.last_unsupported = plan.unsupported;
+                if (stats_requested()) std.log.info("plan: unsupported entry {s}", .{plan.unsupported orelse "?"});
                 return null;
             },
             else => return failure,
         }
     }
+}
+
+/// For a model with no route off plans: the result of a `runOnce` family
+/// call, or `PlanUnsupportedOp` naming the entry the plan could not
+/// represent, instead of running the forward on the wrapped backend.
+pub fn requireSupported(cache: *const Cache, comptime what: []const u8, result: anytype) !@typeInfo(@TypeOf(result)).optional.child {
+    if (result) |value| return value;
+    std.log.warn("plan: " ++ what ++ " needs entry {s}, which plans cannot represent", .{cache.last_unsupported orelse "?"});
+    return error.PlanUnsupportedOp;
 }
 
 /// `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts.

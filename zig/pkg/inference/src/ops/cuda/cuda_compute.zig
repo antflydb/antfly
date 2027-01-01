@@ -5421,10 +5421,6 @@ pub const CudaCompute = struct {
             self.temp_arena_planner.active or self.temp_arena_planner.ready_for_capture or
             cudaEffectiveTempSlotPeriod(self) != 0) return;
         defer beginHighWaterRequest(self);
-        if (platform.env.getenvBool("ANTFLY_DECIDER_CUDA_RETAIN_SHAPES")) {
-            self.decider.request_shape = shape;
-            return;
-        }
         if (self.decider.request_shape) |previous| {
             if (std.mem.eql(usize, &previous, &shape)) return;
             while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -61724,7 +61720,7 @@ test "Decider CUDA tiled FFN matches separate operations across tile tails" {
             };
             defer cb.free(actual);
             if (rows == 2048 and @import("gated_projection.zig").supported(&compute.ctx, &compute.cublaslt.?) and
-                compute.runtime_policy.workspace_bytes == 0 and platform.env.getenvUsize("ANTFLY_DECIDER_CUDA_FFN_TILE_ROWS") == null)
+                compute.runtime_policy.workspace_bytes == 0)
             {
                 // The separate path is numerically equivalent. Verify that
                 // the intended 18 panel epilogues actually ran.

@@ -402,7 +402,8 @@ fn deviceValues(cb: *const ComputeBackend, allocator: std.mem.Allocator, values:
 /// A decoder serves one caller at a time. Its tensors belong to `cb`; the
 /// forwards run through `plan` (one recording per iteration count and batch
 /// width, relaunched where the backend can), or eagerly with
-/// `ANTFLY_INFERENCE_PLAN=0` or `Options.planned = false`.
+/// `Options.planned = false` or when a test or the browser host turns plans
+/// off (`plan.requested()`).
 pub const DeviceDecoder = struct {
     pub const Window = struct {
         /// Encoder hidden states `[frames, hidden]`.

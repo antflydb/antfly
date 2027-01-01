@@ -138,7 +138,6 @@ pub const getGlinerSpanConfig = implementation.getGlinerSpanConfig;
 pub const getGlinerBoundaryIdentity = implementation.getGlinerBoundaryIdentity;
 pub const getGlinerBoundaryPlanCache = implementation.getGlinerBoundaryPlanCache;
 pub const getEmbeddingGemma2PlanCache = implementation.getEmbeddingGemma2PlanCache;
-pub const disableSessionPlans = implementation.disableSessionPlans;
 pub const setCudaQ8ActivationTiles = implementation.setCudaQ8ActivationTiles;
 pub const sealGlinerDecisionTokenizerDigest = implementation.sealGlinerDecisionTokenizerDigest;
 pub const getGlinerDecisionIdentity = implementation.getGlinerDecisionIdentity;

@@ -3001,9 +3001,6 @@ const ArchSession = struct {
     /// sequences they share, made by the first one (`planCache`).
     plan_cache: ?*plan_mod.Cache = null,
     plan_cache_lock: std.atomic.Mutex = .unlocked,
-    /// A planned forward needed an entry plans cannot represent: this
-    /// model's requests run eagerly from then on.
-    plans_unsupported: std.atomic.Value(bool) = .init(false),
     model_lifetime: Session.ModelLifetime = .{ .owner = undefined, .destroy_fn = archClose, .destroy_with_boundary_fn = archCloseWithBoundary, .quiesce_fn = archQuiesce },
     // Independent of the model execution lane: preparation can overlap model
     // work. Session close follows worker shutdown, like the borrowed device.
@@ -4195,8 +4192,7 @@ fn archRunResidentWithControl(
     cb.* = try makeComputeBackend(self, allocator, null);
     cb.execution_control = control;
     errdefer cb.deinit();
-    const planned_hidden = if (planEnabled(self)) try plannedResidentEncoder(self, cb, allocator, bert_inputs, inputs, control) else null;
-    const hidden = planned_hidden orelse try bert_arch.forwardCtWithControl(
+    const hidden = if (planSafe(self)) try plannedResidentEncoder(self, cb, allocator, bert_inputs, inputs, control) else try bert_arch.forwardCtWithControl(
         cb,
         allocator,
         cfg,
@@ -4613,8 +4609,7 @@ fn archRunResidentImpl(ptr: *anyopaque, inputs: []const Tensor, allocator: std.m
     }
     // A planned encoder hands its output back on `cb`, so the resident
     // handoff below sees the request's own backend either way.
-    const planned_hidden = if (current_context == null and planEnabled(self)) try plannedResidentEncoder(self, cb, allocator, bert_inputs, inputs, null) else null;
-    const hidden = planned_hidden orelse try residentEncoderForward(self, cb, allocator, bert_inputs, null);
+    const hidden = if (current_context == null and planSafe(self)) try plannedResidentEncoder(self, cb, allocator, bert_inputs, inputs, null) else try residentEncoderForward(self, cb, allocator, bert_inputs, null);
     errdefer cb.free(hidden);
     const outputs = try allocator.alloc(ops.CT, 1);
     errdefer allocator.free(outputs);
@@ -4667,9 +4662,9 @@ fn residentEncoderForward(self: *ArchSession, cb: *const ops.ComputeBackend, all
 }
 
 /// The resident encoder forward through a plan made for this request, its
-/// output detached back to `cb`. Null when the forward needs an entry plans
-/// cannot represent: this model's requests run eagerly from then on.
-fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, bert_inputs: BertRunInputs, inputs: []const Tensor, control: ?InferenceExecutionControl) !?ops.CT {
+/// output detached back to `cb`. A forward that needs an entry plans cannot
+/// represent fails with `PlanUnsupportedOp`.
+fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, bert_inputs: BertRunInputs, inputs: []const Tensor, control: ?InferenceExecutionControl) !ops.CT {
     const cache = try planCache(self);
     const Forward = struct {
         session: *ArchSession,
@@ -4682,9 +4677,7 @@ fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .bert_inputs = bert_inputs, .control = control };
-    if (try plan_mod.runDetached(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward)) |hidden| return hidden;
-    self.plans_unsupported.store(true, .monotonic);
-    return null;
+    return plan_mod.requireSupported(cache, "the resident encoder", try plan_mod.runDetached(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward));
 }
 
 fn archRunResidentTextEmbedding(
@@ -4730,7 +4723,7 @@ fn archRunResidentTextEmbeddingImpl(
         const embedding = switch (encoder_request.input) {
             .token_ids => |ids| planned: {
                 if (control) |active| cb.execution_control = active;
-                const rows = try @import("../pipelines/embedding_gemma2.zig").preparedTextsPlanned(cb, allocator, self.arch_config.embedding_gemma2, ids, encoder_request.attention_mask, encoder_request.batch, encoder_request.sequence, cfg.outputDim(), if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) null else try planCache(self));
+                const rows = try @import("../pipelines/embedding_gemma2.zig").preparedTextsPlanned(cb, allocator, self.arch_config.embedding_gemma2, ids, encoder_request.attention_mask, encoder_request.batch, encoder_request.sequence, cfg.outputDim(), try planCache(self));
                 defer {
                     for (rows) |row| allocator.free(row);
                     allocator.free(rows);
@@ -5765,8 +5758,9 @@ pub const WhisperNativeDecoder = struct {
 
     /// One step as a keyed plan forward: the cache writes, attention and
     /// projections are deferred into segments up to the logits readback.
-    /// Null when plans are off for this decoder (`ANTFLY_INFERENCE_PLAN=0`,
-    /// or a cache that grows by concatenation); the caller runs it eagerly.
+    /// Null when plans are off for this decoder (a test or the browser host
+    /// turned them off, or a cache that grows by concatenation); the caller
+    /// runs it eagerly.
     /// A failed planned step wrote only the rows a rerun writes again.
     fn plannedStep(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput, workspace: ?usize) !?whisper_arch.StepResult {
         if (self.plan_off) return null;
@@ -7309,18 +7303,15 @@ pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
     return cache;
 }
 
-/// EmbeddingGemma 2's text plans, kept between requests; null when plans
-/// are off (`ANTFLY_INFERENCE_PLAN=0`) or a forward needed an entry plans
-/// cannot represent.
+/// EmbeddingGemma 2's text plans, kept between requests; null for a session
+/// that is not an EmbeddingGemma 2 architecture session.
 pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (std.meta.activeTag(self.arch_config) != .embedding_gemma2 or self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
+    if (std.meta.activeTag(self.arch_config) != .embedding_gemma2) return null;
     return try planCache(self);
 }
 
-/// Development off arm (`gpt rerank --eager`): later forwards of this
-/// session run eagerly instead of through plans. Not reachable from serving.
 /// Dev arm: several-row Q8_0 projections of a CUDA session keep the F16
 /// tensor-core kernel instead of the int8 activation tiles.
 pub fn setCudaQ8ActivationTiles(session: Session, enabled: bool) void {
@@ -7331,12 +7322,6 @@ pub fn setCudaQ8ActivationTiles(session: Session, enabled: bool) void {
         .cuda => self.backend_data.cuda.compute.q8_i8_tiles = enabled,
         else => {},
     }
-}
-
-pub fn disableSessionPlans(session: Session) void {
-    if (session.vtable != &arch_vtable) return;
-    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    self.plans_unsupported.store(true, .monotonic);
 }
 
 pub fn getGlinerBoundaryIdentity(session: Session) !boundary_bundle.Identity {
@@ -8607,9 +8592,7 @@ fn runDeciderReadout(
     errdefer allocator.free(result);
     const logits = blk: {
         if (std.meta.activeTag(self.arch_config) != .gpt) return error.UnsupportedDeciderBackbone;
-        if (try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index)) |planned| break :blk planned;
-        if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
-        break :blk try decider_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
+        break :blk try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index);
     };
     errdefer allocator.free(logits);
     decider_mod.trace.mark("readout head");
@@ -8621,11 +8604,10 @@ fn runDeciderReadout(
 /// (one per input shape): every call is a backend op, the plan defers them
 /// into segments and replays a shape's device allocations from its arena
 /// once it has seen that shape; its temporaries otherwise stay cached under
-/// the forward's in-use peak (`plan_segment.begin_temporaries`). Null when
-/// plans are off (`ANTFLY_INFERENCE_PLAN=0`) or the forward needed an entry
-/// plans cannot represent; the caller then runs the same forward on `cb`.
-fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, comptime Forward: type, forward: Forward) !?[]f32 {
-    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
+/// the forward's in-use peak (`plan_segment.begin_temporaries`). A forward
+/// that needs an entry plans cannot represent fails with
+/// `PlanUnsupportedOp`: the Decider has no route off plans.
+fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, comptime Forward: type, forward: Forward) ![]f32 {
     const cache = try planCache(self);
     decider_mod.trace.mark("plan cache");
     // The decoder's projections read immutable checkpoint-mapped weights:
@@ -8633,17 +8615,13 @@ fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std
     MetalCompute.keepMappedModelSlotsOnProvider(cb, true);
     // A long forward gains nothing from CUDA graphs, and its chunked
     // recurrence and staged projections run outside captures.
-    if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
-        decider_mod.trace.mark("planned forward");
-        if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
-        return result;
-    }
-    if (plan_mod.stats_requested()) std.debug.print("decider plan: unsupported entry; the forward runs on the backend directly\n", .{});
-    self.plans_unsupported.store(true, .monotonic);
-    return null;
+    const result = try plan_mod.requireSupported(cache, "the Decider forward", try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward));
+    decider_mod.trace.mark("planned forward");
+    if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
+    return result;
 }
 
-fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const decider_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
+fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const decider_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) ![]f32 {
     const batch, const seq_len, const rows = shape;
     const Forward = struct {
         config: @import("../models/gpt.zig").Config,
@@ -8734,8 +8712,7 @@ fn deciderReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
             };
             const forward = Forward{ .config = cfg, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .readout = readout_index, .last_ffn_input = last_ffn_input };
             const key = plan_mod.key("decider-readout", &.{ batch, seq_len, readout_index.len, @intFromBool(last_ffn_input) });
-            if (try runPlannedDecoder(self, cb, allocator, key, Forward, forward)) |rows| return rows;
-            return forward.run(cb);
+            return runPlannedDecoder(self, cb, allocator, key, Forward, forward);
         },
         else => return error.UnsupportedDeciderBackbone,
     }
@@ -9297,11 +9274,9 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         return archRunWhisperEncoderHost(self, &cb, allocator, inputs[0]);
     if (self.memorilla_profile) |profile| {
         if (memorilla_qualification.role(profile) == .encoder)
-            return try runPlannedDispatch(self, &cb, allocator, inputs, control, false) orelse error.PlanUnsupportedOp;
+            return runPlannedDispatch(self, &cb, allocator, inputs, control, false);
     }
-    if (planEnabledForDispatch(self)) {
-        if (try runPlannedDispatch(self, &cb, allocator, inputs, control, false)) |result| return result;
-    }
+    if (planEnabledForDispatch(self)) return runPlannedDispatch(self, &cb, allocator, inputs, control, false);
     return archDispatch(self, &cb, allocator, inputs, control, false);
 }
 
@@ -9353,7 +9328,6 @@ fn runPlannedHiddenStates(self: *ArchSession, cb: *ops.ComputeBackend, allocator
 /// branches. An entry goes on only when its outputs equal the eager path's
 /// and it is not slower warm or cold on that backend
 /// (docs/design/inference/plan-execution.md, "Tier 1 encoders on plans").
-/// `ANTFLY_INFERENCE_PLAN=0` turns plans off.
 const PlanSafeArchitecture = struct { arch: []const u8, backend: BackendType };
 const plan_safe_architectures = [_]PlanSafeArchitecture{
     // all-MiniLM-L6-v2 on an M4 Max: bit-identical embeddings, 7.1 against
@@ -9362,26 +9336,15 @@ const plan_safe_architectures = [_]PlanSafeArchitecture{
     .{ .arch = "bert", .backend = .cuda },
 };
 
-/// On the built-in list for this backend (resident encoder forward only),
-/// and the model is one whose planned forward was measured equal to the
-/// eager one.
-fn planSafeByDefault(self: *const ArchSession) bool {
+/// On the built-in list for this backend. Every BERT on it plans, whatever
+/// its projections' mirrors (BGE-M3 included): a forward plans cannot
+/// represent fails instead of running eagerly.
+fn planSafe(self: *const ArchSession) bool {
     const name = @tagName(self.arch_config);
     for (plan_safe_architectures) |safe| {
-        if (safe.backend != self.backend_type or !std.mem.eql(u8, safe.arch, name)) continue;
-        return switch (self.arch_config) {
-            // The rewrites take F16 mirrors; a BERT the eager encoder runs
-            // another way (BGE-M3's exact F32, an environment override,
-            // mirrors past their budget) stays eager.
-            .bert => |cfg| self.backend_type != .metal or bert_arch.metalPlannedSlotsMatchEager(cfg),
-            else => true,
-        };
+        if (safe.backend == self.backend_type and std.mem.eql(u8, safe.arch, name)) return true;
     }
     return false;
-}
-
-fn planSafe(self: *const ArchSession) bool {
-    return planSafeByDefault(self);
 }
 
 /// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal,
@@ -9399,15 +9362,8 @@ fn qwen3RerankerPlanned(self: *const ArchSession) bool {
     };
 }
 
-/// Whether the resident encoder forward runs through a plan.
-fn planEnabled(self: *ArchSession) bool {
-    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
-    return planSafe(self);
-}
-
 /// Whether every other forward (`archRunImpl`) runs through a plan.
 fn planEnabledForDispatch(self: *ArchSession) bool {
-    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
     return planSafe(self) or qwen3RerankerPlanned(self);
 }
 
@@ -9434,10 +9390,10 @@ fn planKey(self: *const ArchSession, inputs: []const Tensor) u64 {
     return hasher.final();
 }
 
-/// Run the architecture's forward through a plan made for this request.
-/// Null when the forward needs an entry plans cannot represent: later
-/// requests of this model run eagerly.
-fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, control: ?InferenceExecutionControl, debug_cuda_session: bool) !?[]Tensor {
+/// Run the architecture's forward through a plan made for this request. A
+/// forward that needs an entry plans cannot represent fails with
+/// `PlanUnsupportedOp`.
+fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, control: ?InferenceExecutionControl, debug_cuda_session: bool) ![]Tensor {
     const cache = try planCache(self);
     const Forward = struct {
         session: *ArchSession,
@@ -9455,21 +9411,14 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
             f.allocator.free(result);
         }
     };
-    if (qwen3RerankerPlanned(self)) {
-        if (try runReranker(self, cb, allocator, inputs, cache)) |result| return result;
-        // Native has no unplanned reranker forward to fall back to.
-        if (self.backend_type == .native) return error.UnsupportedOperation;
-        self.plans_unsupported.store(true, .monotonic);
-        return null;
-    }
+    if (qwen3RerankerPlanned(self))
+        return plan_mod.requireSupported(cache, "the Qwen3 reranker forward", try runReranker(self, cb, allocator, inputs, cache));
     const forward = Forward{ .session = self, .allocator = allocator, .inputs = inputs, .control = control, .debug = debug_cuda_session };
     // Both pooled and tapped Qwen forwards run under a per-request
     // physical allocation fence. No CUDA recording may pin that scratch.
     if (self.memorilla_profile != null)
-        return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
-    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward)) |result| return result;
-    self.plans_unsupported.store(true, .monotonic);
-    return null;
+        return plan_mod.requireSupported(cache, "the Memorilla encoder forward", try plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward));
+    return plan_mod.requireSupported(cache, "the encoder forward", try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward));
 }
 
 /// A Qwen3 or Qwen3-VL generative reranker request
@@ -9711,7 +9660,7 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
                 // media rows still take the resident encoder.
                 const values = switch (request.input) {
                     .token_ids => |ids| planned: {
-                        const cache = if (cb.vtable.wraps or self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) null else try planCache(self);
+                        const cache = if (cb.vtable.wraps) null else try planCache(self);
                         const rows = try @import("../pipelines/embedding_gemma2.zig").preparedTextsPlanned(cb, allocator, cfg, ids, request.attention_mask, request.batch, request.sequence, resident.outputDim(), cache);
                         defer {
                             for (rows) |row| allocator.free(row);
