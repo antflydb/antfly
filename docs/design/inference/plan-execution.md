@@ -25165,3 +25165,218 @@ six prompts): base 0.0073, head 0.0068, top-1 36/36 both.
   are still gathered from the mapping. The one-row GGUF-block program
   improved this round, so the repack's one-row form would need the same
   changes before it is compared again.
+
+## Native CPU kernels, round 9, 2027-01-01
+
+stinkbug M4 Max CPU (`-Dmetal=false`), ReleaseFast pruned dev CLI
+(`-Ddev-architectures=gpt`). Base is plan-2106 2480d9acaa (round 8 with the
+tower and reranker default flip reverted). Base and head ran in two interleaved
+rounds, each model's pair in one hold of the host's GPU lock and the timing
+slot. Head is the branch's kernels in an unstripped build of the same code
+(`-Dstrip=false`, used for `sample` profiles too; the codegen is the same). Every
+number of ours is a planned route unless a row says "eager". llama.cpp is
+`llama-server -ngl 0 --device none -t 10` in the same session.
+
+### Gemma 4 vision tower: planned, less memory, eager route deleted
+
+The planned native tower loaded every layer's matrices as F32 copies
+(`loadTensorF32`), so it held the whole tower where the eager route held one
+layer's converted weights at a time. That was round 8's +120 MB. The E2B mmproj
+stores the tower as BF16. Native now binds each `v.blk.*` and
+`mm.input_projection` matrix in place over the mapped GGUF extent
+(`borrowNativeTowerMatrix`, a typed source tensor). The native linear widens it
+in bounded 8 MiB blocks per call, as the eager route's per-layer conversion did,
+so holding every layer costs no F32 copy. The tower always loads every layer and
+runs through its plan. The per-layer eager loop (`layers` empty,
+`releaseCompletedNativeLayer`) is deleted.
+
+With `ANTFLY_INFERENCE_PLAN_STATS=1` the planned tower spent, of 1,774 ms
+(1440 px invoice, 270 tokens, 2,430 rows a layer):
+
+| Op | before | after |
+|---|---|---|
+| attention (`scaledDotProductAttention`, flash lanes) → `unmaskedAttentionReduced` | 982 ms | 842 ms |
+| `clampScalar` x224 | 355 ms | 61 ms |
+| `linearNoBias` x113 | 292 ms | 286 ms |
+| `rmsNorm` x81 | 31 ms | 12 ms |
+
+- `clampScalar` ran on one core with a scalar loop. It is now split over the
+  pool (`ElementwiseChunks` `.clamp`), with bit-identical outputs (NaN
+  included).
+- Native had no `unmaskedAttentionReduced`, so the tower's reduced-contract
+  attention took `sdpaOp`'s flash lanes. It now takes the BLAS score and value
+  tiles of EmbeddingGemma 2's tower (`denseAttentionHostWithGemmIo`,
+  `native.SegmentAttentionGemm`) for token-major `[rows, heads*dim]` operands of
+  32 rows or more. Other shapes keep `sdpaOp`. The summation order changes, so
+  the tower rows change (`rows_sha256` 04911664 → ed8211c5). The 64 greedy ids
+  of an E2B description of the invoice are identical to base.
+
+| Gemma 4 E2B tower, 1440 px invoice | base (eager) | head (planned) |
+|---|---|---|
+| `gpt gemma4-vision` encode, passes 1-3, round 1 | 1,627 / 1,613 / 1,605 ms | 1,318 / 1,300 / 1,298 ms |
+| round 2 | 1,628 / 1,608 / 1,612 ms | 1,318 / 1,295 / 1,294 ms |
+| peak RSS | 715-716 MiB | 684-685 MiB |
+| `gpt generate --image`, `multimodal_prepare` | 1,674 ms | 1,335 ms |
+| 64 generated ids | | identical |
+
+### Qwen3 rerankers: planned by default, unplanned native route deleted
+
+Qwen3-Reranker-0.6B (safetensors BF16 from the Hub), batch 8, warm medians of
+passes 1-3, in one process:
+
+| Arm | 16 docs (89 tokens) | 8 docs (561 tokens) |
+|---|---|---|
+| base, eager | 977 / 977 ms | 2,604 / 2,512 ms |
+| round 8 flip: planned vs eager in one process, before the kernels | 1,008-1,024 vs 1,000-1,005 ms | 2,741-2,799 vs 2,668-2,681 ms |
+| head, planned | 926 / 911 ms | 2,457 / 2,370 ms |
+
+The scores hash is the same in every arm (`7d510fb72702b558`,
+`9b1cbaf35fd367d5`). The plan's own cost on native is its recording pass
+(29 ms of 2.8 s at 561 tokens). Head closes that gap and goes further because
+two of the forward's entries ran on one core:
+
+- `ropePerItem`: 56 calls, 173 ms. It is now split over the pool in 64-chunk
+  ranges (`RopeChunks`).
+- `rmsNorm`: 113 calls, 137 ms. It is now split over row ranges
+  (`RmsNormRows`). `rmsNormConsumeInput` uses the same split.
+
+Both are bit-identical. Test: "native clamp, RMS norm and per-item rotation
+split over the pool give the serial bits". With the default flipped
+(`qwen3RerankerPlanned` admits native), `runPlannedDispatch` on native no longer
+falls back to an unplanned forward, and `archDispatch`'s reranker branch
+refuses native. `gpt rerank --eager` and `--compare` skip the eager arm on
+native.
+
+### LightOnOCR-3 0.8B prefill: attributed, not fixed
+
+Round 7's base (76664c16da) against plan-2106 (2480d9acaa), same session, two
+rounds, second pass:
+
+| Prompt | round 7 | plan-2106 |
+|---|---|---|
+| short (28) | 339-344 ms | 363-364 ms |
+| ~1k | 1,499-1,506 ms | 1,564-1,582 ms |
+| ~3k | 3,482-3,500 ms | 3,562-3,579 ms |
+
+Token ids are identical.
+
+- **~1k and ~3k.** `tryGqaTiledPagedPrefill` has a BF16 attention schedule for a
+  whole causal prefix of 512 rows or more (8 heads, 2 KV heads, head width 256:
+  Qwen 3.5's full-attention layers). Round 8 laid every chunk on aligned blocks
+  (`aligned = attn_or_mask == null`), and the BF16 schedule admits only
+  `!aligned`, so it never runs now. Re-admitting it for one-chunk prompts would
+  bring back the chunking dependence that round 8 fixed: a cold prompt and its
+  warm suffix would attend through different arithmetic. It needs a BF16 schedule
+  on the same fixed 64/256 blocks. Not done.
+- **Short prompts.** Each request's planned chunk diverged from the shared
+  guides and recorded again. Its recurrent slots are new tensors per sequence and
+  were read by address (`diverged at trace[8]: op=gatedDeltaStep ...
+  conv_in=#...`, 37 ms of "record" in a 377 ms chunk). The slots are now named by
+  layer, plane and parity (`nameForeign`, as the KV views are), and the chunks
+  are guided (0 divergences). This did not change the wall time: the recording
+  ran inside the same pass as execution (head 389-392 against base 385-396 ms).
+  A `sample` profile of the planned chunk puts most of the time in the BF16
+  projections (`linearNoBiasSourceTensorWithWorkspace`: blocked widening plus
+  BLAS, and the few-row tiles). The round 7 binary was not profiled, so the
+  remaining 20-25 ms is not attributed further.
+
+`nameForeign` no longer asserts that the address is new: a slot made again at a
+freed slot's address takes the new role on the existing wrap.
+
+### Remaining eager native decode routes
+
+- **Scheduler planned batch over trimmed views.** `PlannedBatch.serves` admits
+  items with `kv_position_offset != 0` when
+  `kv_sequence_len + kv_position_offset == total_sequence_len` (non-recurrent).
+  Each cache row is written at `kv_sequence_len - 1` and rotated
+  `rope_shift` (the dropped rows) ahead (`PlainKvCache.rope_shift`,
+  `plainKvBatchAttention` rotates at `positions + rope_shift`). A shifted batch
+  takes its rotary positions as further step dynamics. Test: "GPT plain KV
+  batch rows rotate ahead of their cache rows by the rows a trim dropped"
+  (shifted against unshifted rows of one batch, each against its single planned
+  step at the same `position_delta`).
+- **Qwen 3.5 prompt lookup.** A recurrent state cannot step back over a
+  rejected draft. A native lookup round now runs the newest token, then each
+  draft the target chose, as the planned greedy steps (`lookupStepsPlanned`),
+  stopping at the first rejected draft or an end token. The bonus row runs only
+  when it would be kept, and no step runs past an accepted row. The ids are greedy
+  decoding's by construction, but this verify has no multi-row gain.
+  `lookupVerifiesPlanned` admits Qwen 3.5, so its steps between rounds are
+  planned too.
+- **`select_v1`.** `validateSelectedRoute` refuses it on any backend but Metal,
+  so native has no eager `select_v1` route.
+- **Not deleted.** The eager decoder itself (`decoder_forward.Runtime.eagerStep`,
+  `gpt_arch.forward` on the raw backend) is still reached on native by:
+  sequences without paged KV (contiguous states, as several generation tests
+  use); a step `plainKvStepServes` declines; and the scheduler's mixed batches
+  with prefill items (`runScheduledDecodeBatch` runs `gpt_arch.forward` or
+  `forwardHiddenOnly` on the wrapped backend). Those need their own planned
+  forms first.
+
+### Short prompts against llama.cpp
+
+Same session (head is the unstripped build; llama.cpp tokenizes the raw prompt
+to 15 tokens for Qwen3 and 17 for E2B):
+
+| Model / prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp |
+|---|---|---|
+| Qwen3 0.6B Q4_K_M short (15) | 30-31 / 31 / 13.4-13.5 | 245-249 / 225-231 / 328-330 |
+| Qwen3 0.6B Q4_K_M ~1k | 1,321-1,325 / 1,228-1,376 / 1,081-1,182 | 143-147 / 143-147 / 109-116 |
+| Gemma 4 E2B short (17) | 61-63 / 61-63 / 20.2-21.5 | 95.5-96.2 / 87.8-89.5 / 112-123 |
+| Gemma 4 E2B ~1k | 1,042-1,107 / 1,012-1,045 / 879-947 | 82-83 / 76 / 89-94 |
+
+Token ids are identical between base and head on every row. The head decode
+loss is the "four columns at once" one-row change (Q4_0 and K-quant), which is
+reverted on the branch; the final build's rows are in the hand-back. Plan
+profiles of the short prefills:
+
+- **Qwen3, 15 rows, 34 ms.** `linearNoBias` 18.6 ms and `linearNoBiasPair`
+  8.3 ms (K-quant GGUF-block row pairs), `cacheAttention` 2.9, `silu` 1.3,
+  `rmsNorm` 0.9, `rope` 0.8.
+- **E2B, 15 rows, 71 ms executed.** Q4_0 projections 64 ms (`linearNoBias`
+  37, `linearNoBiasPair` 27).
+
+The short-prompt gap is the quantized projections at a handful of rows.
+llama.cpp repacks Q4_0 and Q4_K into interleaved 4x8/8x8 SMMLA tiles at load;
+our programs widen or interleave per call. An unpaired last row now pairs with
+itself in both row-pair programs (Q4_0Raw, KRawQ8K) instead of taking the one-row
+form. The bits are the same, because each element is one expression in both
+forms, but the time did not change measurably (31 against 30-31 ms; E2B 61-63 on
+both arms). Decode profiles were not taken this round.
+
+### Q8_0
+
+Releasing the mapped GGUF blocks after preparation (`adviseBytesDontNeed`)
+did not lower peak RSS (Qwen3 0.6B Q8_0 at ~1k: 2.94 against 2.98 GiB; the peak
+comes while raw and prepared copies coexist). It is reverted. The one-copy
+four-column-panel layout was not started: about 300 readers of the
+prepared layouts in `native_compute.zig` would have to move to the panels.
+
+### Held repack branch
+
+`plan-2106-native7-repack` stays unmerged. In E2B the only K-quant tensors
+are `token_embd` (the tied head, Q6_K) and `per_layer_token_embd` (Q6_K,
+8,960 x 262,144, gathered only). The branch repacks both and releases their
+mapped pages, so every decode step's per-layer-embedding gather and the head's
+one-row GEMV read through the repacked, re-faulted path. This is the likely
+cause of its 1-2.5% E2B decode loss (inferred, not measured). A fix would
+repack only `blk.*` projections. The branch's one-row form
+(`foldRep`) also predates round 8's one-row changes, so it would need them
+before any comparison.
+
+### Filtered tests
+
+Debug test binary, `-Dtest-architectures=gpt,whisper`, branch before the two
+reverts: filters "native clamp, RMS norm", "native reduced unmasked
+attention", "GPT plain KV", "PlannedBatch", "prompt lookup", "K-quant",
+"Q4_0", "Q4_K", "Q5_K", "Q6_K", "rmsNorm", "ropePerItem", "ropeCore", "sdpaOp",
+"clamp", "vision tower", "reranker", "Reranker", "Qwen3", "recurrent",
+"LightOnOCR", "native shared requests", "plain steps", "paged prefill",
+"Native chunked paged decode", "speculative", "select_v1", "foreign". All
+passed except four, none in code this round touched:
+
+- three `backends.metal_runtime` tests in a `-Dmetal=false` build:
+  `FileNotFound`;
+- "native model cache retirement and foreign dequant payload unwind every
+  allocation failure": the Q4_K prepared-panel case on ARM, where Q4_K builds
+  no prepared copies.
