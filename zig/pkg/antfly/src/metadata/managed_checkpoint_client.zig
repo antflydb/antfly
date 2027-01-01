@@ -329,7 +329,7 @@ pub fn submitPinned(source: anytype, a: A, context: Context, command: *const Com
         try context.ensureActive();
         binding.dispatched.* = true;
     }
-    const raw = source.systemCatalog(a, context, request) catch |err| switch (err) {
+    const raw = source.systemCatalog(a, context, request) catch |err| switch (@as(anyerror, err)) {
         error.NotLeader => retry: {
             // A voter status probe reads the current, authenticated roster.
             // Repeat just the inspection once across a catalog election. Never
