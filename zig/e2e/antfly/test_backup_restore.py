@@ -24767,6 +24767,11 @@ class _VoterDrain:
         snapshots = [None] * len(cluster.metadata_admin_urls)
 
         def drained():
+            # A shutdown receipt covers the departing node's local debt.
+            # The metadata reconciler can clear the replicated placement
+            # request in a later round. Do not combine partial observations
+            # from different polls, even if the replacement is serving.
+            confirmed = []
             for peer, admin in enumerate(cluster.metadata_admin_urls):
                 try:
                     progress = requests.get(
@@ -24787,22 +24792,24 @@ class _VoterDrain:
                     group = int(record["group_id"])
                     if group in groups and intent["serving_state"] == "serving":
                         rosters[group].add(int(record["local_node_id"]))
-                observations[peer] = (shutdown_status, rosters)
-                if shutdown_status["safe_to_terminate"] and all(
-                    nodes == survivors for nodes in rosters.values()
+                pending = snapshot.get("reallocation_request")
+                observations[peer] = (shutdown_status, rosters, pending)
+                if (
+                    shutdown_status["safe_to_terminate"] is True
+                    and pending is None
+                    and all(nodes == survivors for nodes in rosters.values())
                 ):
-                    assert not snapshot.get("reallocation_request"), snapshot.get(
-                        "reallocation_request"
-                    )
-                    self.placements.append(
-                        sorted(
-                            [group, node]
-                            for group, nodes in rosters.items()
-                            for node in nodes
-                        )
-                    )
-                    return True
-            return False
+                    confirmed.append(rosters)
+            if not confirmed or len(confirmed) != len(snapshots):
+                return False
+            self.placements.append(
+                sorted(
+                    [group, node]
+                    for group, nodes in confirmed[0].items()
+                    for node in nodes
+                )
+            )
+            return True
 
         if not wait_until(drained, timeout_s=120, interval_s=0.5):
             membership = {

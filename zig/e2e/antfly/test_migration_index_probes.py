@@ -1603,6 +1603,83 @@ def _reader_reply(status=200, **body):
     )
 
 
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+def test_replacement_requires_clear_matching_metadata_in_one_poll(backend, monkeypatch):
+    from contextlib import ExitStack
+
+    import test_backup_restore as backup
+    import test_scaling
+
+    pending, unsafe, removed, unavailable = set(), set(), set(), set()
+    admins = ["first", "second", "third"]
+    groups = {31, 32}
+
+    def snapshot(peer, **_):
+        return {
+            "stores": [{"node_id": 7}],
+            "reallocation_request": {"request_id": 9} if peer in pending else None,
+            "placement_intents": [
+                {
+                    "record": {"group_id": group, "local_node_id": node},
+                    "serving_state": "serving",
+                }
+                for group in groups
+                for node in (4, 5, 7)
+                if not (peer in removed and group == 32 and node == 7)
+            ],
+        }
+
+    def progress(url, **_):
+        peer = admins.index(url.split("/", 1)[0])
+        if peer in unavailable:
+            raise backup.requests.Timeout()
+        return SimpleNamespace(
+            ok=True, json=lambda: {"safe_to_terminate": peer not in unsafe}
+        )
+
+    frontend = ("replacement", None, object())
+    cluster = SimpleNamespace(
+        backend=backend,
+        data_node_ids=range(4, 7),
+        metadata_admin_urls=admins,
+        metadata_snapshot=snapshot,
+        additional_data_frontend=lambda **_: nullcontext(frontend),
+        _enroll_store_roots=lambda nodes: None,
+        debug_logs=lambda: "",
+    )
+    drain = backup._VoterDrain(cluster, groups)
+
+    def poll(predicate, *, timeout_s, **_):
+        if timeout_s == 30:
+            return predicate()
+        assert timeout_s == 120
+        # Serving replacement and zero shutdown debt can precede the
+        # replicated clear. Rotating the lagging peer must not combine
+        # receipts from different polls into one successful handoff.
+        for delayed, peer in (
+            (pending, 0),
+            (pending, 1),
+            (unavailable, 2),
+            (removed, 1),
+            (unsafe, 0),
+        ):
+            delayed.add(peer)
+            assert not predicate()
+            assert not drain.placements
+            delayed.clear()
+        return predicate()
+
+    monkeypatch.setattr(backup, "wait_until", poll)
+    monkeypatch.setattr(backup.requests, "get", progress)
+    monkeypatch.setattr(backup, "internal_service_headers", lambda: {})
+    monkeypatch.setattr(test_scaling, "_metadata_mutation_once", lambda *a, **kw: None)
+    with ExitStack() as stack:
+        assert drain.replace_voter(stack, 0, 6) == frontend
+    assert drain.placements == [
+        [[group, node] for group in sorted(groups) for node in (4, 5, 7)]
+    ]
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize("backend", ("raft", "quepaxa"))
 @pytest.mark.parametrize("fault", ("capture", "rewrap"))
