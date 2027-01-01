@@ -178,8 +178,6 @@ pub const MediaTimings = struct {
     stage_copy_bytes: usize = 0,
     stage_yields: usize = 0,
     stage_acquisitions: usize = 0,
-    prepared_vision_attempts: usize = 0,
-    vision_plan_fallbacks: usize = 0,
     resident_cohorts: usize = 0,
     host_cohorts: usize = 0,
     preparation_jobs: usize = 0,
@@ -956,7 +954,7 @@ fn embedScoped(bounded: *@import("../runtime/bounded_allocator.zig").BoundedAllo
         const vector = if (session.backend() == .pjrt)
             try preparedTextProgram(&permit, a, prepared.ids, mask, options.dimensions, effective)
         else
-            try preparedText(cb, a, cfg, prepared.ids, mask, options.dimensions);
+            try preparedTextThroughPlans(cb, a, cfg, prepared.ids, mask, options.dimensions, try factory.getEmbeddingGemma2PlanCache(session));
         errdefer a.free(vector);
         try effective.check();
         return .{ .vector = vector, .input_tokens = count };
@@ -964,7 +962,7 @@ fn embedScoped(bounded: *@import("../runtime/bounded_allocator.zig").BoundedAllo
     const input = prepared.tensor orelse try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(prepared.embeddings.?, &.{ @intCast(count), 512 }));
     defer if (prepared.tensor == null) cb.free(input);
     const encoder_started = mediaNow();
-    const output = try encoder.forwardPooledEmbeddingsCT(cb, a, cfg, input, mask, 1, count, options.dimensions);
+    const output = try pooledRowsPlanned(cb, a, cfg, input, mask, 1, count, options.dimensions, false);
     defer cb.free(output);
     if (options.timings) |timing| timing.encoder_ns += mediaNow() - encoder_started;
     const readback_started = mediaNow();
@@ -1458,7 +1456,7 @@ pub fn embedVideos(out: std.mem.Allocator, session: Session, tokenizer: Tokenize
     try lane.retain(.{ .batch = if (batch_inputs.compact_input) 1 else items.len, .sequence = if (batch_inputs.compact_input) encoder_rows else batch_inputs.sequence, .backend_input_bytes = if (session.backend() == .metal) encoder_rows * 512 * 4 else null, .preprocessing_complete = session.backend() == .metal, .workspace_planned = session.backend() == .metal, .host_preprocess_bytes = phase_host, .workspace_bytes = phase.workspace, .output_bytes = items.len * options.dimensions * 4 });
     bounded.limit = phase_host;
     if (options.video_prepared) |hook| try hook.ready(hook.context);
-    const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, batch_inputs.embeddings, batch_inputs.mask, items.len, batch_inputs.sequence, options.dimensions, batch_inputs.compact_input);
+    const output = try pooledRowsPlanned(cb, a, cfg, batch_inputs.embeddings, batch_inputs.mask, items.len, batch_inputs.sequence, options.dimensions, batch_inputs.compact_input);
     defer cb.free(output);
     const counts = try out.alloc(usize, items.len);
     errdefer out.free(counts);
@@ -1800,7 +1798,7 @@ const CohortReady = struct {
                 var packed_rows = try packVideoRows(a, cb, rows[offset..][0..take]);
                 defer packed_rows.deinit(a, cb);
                 const compact = if (@import("build_options").enable_cuda and cb.kind() == .cuda) try runCudaPackedGroups(a, out, self.lane, cfg, &packed_rows, take, options.dimensions) else read: {
-                    const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, packed_rows.embeddings, packed_rows.mask, take, packed_rows.sequence, options.dimensions, packed_rows.compact_input);
+                    const output = try pooledRowsPlanned(cb, a, cfg, packed_rows.embeddings, packed_rows.mask, take, packed_rows.sequence, options.dimensions, packed_rows.compact_input);
                     defer cb.free(output);
                     break :read try readPooledBatch(a, out, cb, output, take, options.dimensions);
                 };
@@ -2156,7 +2154,7 @@ fn prepareCudaProjectedGroup(a: std.mem.Allocator, cb: *const ComputeBackend, to
 }
 fn runCudaPackedGroups(a: std.mem.Allocator, out: std.mem.Allocator, lane: *StageLane, cfg: encoder.Config, rows: *ResidentPackedGroups, batch: usize, dimensions: usize) ![][]f32 {
     try lane.prepareCudaInputHandoff(&rows.embeddings);
-    const values = try lane.runResidentEmbeddingEncoder(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, rows.embeddings, rows.mask, batch, rows.sequence, dimensions, true);
+    const values = try lane.runPlannedEmbeddingEncoder(a, cfg, rows.embeddings, rows.mask, batch, rows.sequence, dimensions, true);
     return takePooledRows(a, out, values, batch, dimensions, false);
 }
 
@@ -2383,7 +2381,7 @@ fn embedVideo(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer, byte
         logCudaVideoAdmission(session, encoder_request, "encoder_retain", err, null);
         return err;
     };
-    const vector = try stage.runResidentEmbeddingEncoder(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, video_input.embeddings, video_input.mask, 1, length, options.dimensions, false);
+    const vector = try stage.runPlannedEmbeddingEncoder(a, cfg, video_input.embeddings, video_input.mask, 1, length, options.dimensions, false);
     errdefer a.free(vector);
     if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
     try effective.check();
@@ -2545,7 +2543,7 @@ fn embedCudaGroupResult(a: std.mem.Allocator, session: Session, tokenizer: Token
     if (prepared.resident_embeddings) |*input| try stage.prepareCudaInputHandoff(input);
     try stage.retain(.{ .batch = 1, .sequence = prepared.sequence, .input_bytes = input_bytes, .host_preprocess_bytes = prepared.sequence * 2 * @sizeOf(i64), .workspace_bytes = try cudaEncoderWorkspace(prepared.sequence, 1), .preprocessing_complete = true, .output_bytes = options.dimensions * @sizeOf(f32) });
     const cfg = factory.getEmbeddingGemma2Config(session) orelse return error.UnsupportedEmbeddingGemma2Backend;
-    const output = try stage.runResidentEmbeddingEncoder(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, prepared.resident_embeddings.?, prepared.attention_mask, 1, prepared.sequence, options.dimensions, false);
+    const output = try stage.runPlannedEmbeddingEncoder(a, cfg, prepared.resident_embeddings.?, prepared.attention_mask, 1, prepared.sequence, options.dimensions, false);
     if (owned) {
         defer a.free(output);
         return .{ .vectors = try stage.publishHostOutputs(&.{output}), .input_tokens = prepared.sequence };
@@ -3608,10 +3606,7 @@ fn isPreparationPressure(failure: anyerror) bool {
     return failure == error.MemoryBudgetExceeded or failure == error.ResourceLimitExceeded or failure == error.ResourceTemporarilyUnavailable;
 }
 
-/// The prepared contract prevents unreserved dense attention/FFN fallback.
-/// Any declined plan drains its frames and partial results before this catch.
-/// An independent supplement owns the legacy peak until projection completes;
-/// never release/reacquire the base or reclaim model caches under its provider.
+/// The planned tower within the run's admitted scratch.
 fn projectPreparedImages(comptime resident: bool, cb: *const ComputeBackend, a: std.mem.Allocator, pixels: []const projector.PreparedImage, scratch: usize, permit: *RunPermit, control: Control, timings: ?*MediaTimings, bounded: ?*@import("../runtime/bounded_allocator.zig").BoundedAllocator, retained_workspace: usize, credit: ?*const RunPermit, lane: *StageLane) !(if (resident) projector.ResidentProjectedImages else projector.ProjectedImages) {
     const Run = struct {
         fn call(backend: *const ComputeBackend, allocator: std.mem.Allocator, images: []const projector.PreparedImage, options: projector.ImageBatchOptions) !(if (resident) projector.ResidentProjectedImages else projector.ProjectedImages) {
@@ -3619,32 +3614,17 @@ fn projectPreparedImages(comptime resident: bool, cb: *const ComputeBackend, a: 
             return projector.encodePreparedEmbeddingGemma2Images(backend, allocator, images, options);
         }
     };
+    _ = control;
+    _ = timings;
     const previous_limit = if (bounded) |allocator| allocator.limit else 0;
     defer if (bounded) |allocator| {
         allocator.limit = previous_limit;
-    };
-    const prepared = boundedVision(permit.session.backend());
-    if (prepared) if (timings) |t| {
-        t.prepared_vision_attempts += 1;
     };
     var request = permit.request orelse return error.InvalidAdmissionLeaseReduction;
     request.workspace_bytes = @max(request.workspace_bytes, try std.math.add(usize, scratch, retained_workspace));
     var phase = if (permit.session.run_admission) |admission| try lane.admitPhaseScoped(try admission.estimateRequest(request, permit.session.outputInfo()), credit) else lane.emptyPhase();
     defer phase.deinit();
-    var result = Run.call(cb, a, pixels, .{ .max_scratch_bytes = scratch, .require_prepared_vision = prepared }) catch |err| fallback: {
-        if (err != error.PreparedVisionUnavailable) return err;
-        if (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return error.PreparedVisionFallbackBusy;
-        if (timings) |t| t.vision_plan_fallbacks += 1;
-        try control.check();
-        const legacy = try projector.embeddingGemma2PreparedScratch(pixels, 2 * 1024 * 1024 * 1024);
-        phase.deinit();
-        request.workspace_bytes = @max(request.workspace_bytes, try std.math.add(usize, legacy, retained_workspace));
-        request.host_preprocess_bytes = @max(request.host_preprocess_bytes, 512 * 1024 * 1024);
-        var supplement = if (permit.session.run_admission) |admission| try lane.admitPhaseScoped(try admission.estimateRequest(request, permit.session.outputInfo()), credit) else lane.emptyPhase();
-        defer supplement.deinit();
-        if (bounded) |allocator| allocator.limit = @max(allocator.limit, @as(usize, 512 * 1024 * 1024));
-        break :fallback try Run.call(cb, a, pixels, .{ .max_scratch_bytes = legacy });
-    };
+    var result = try Run.call(cb, a, pixels, .{ .max_scratch_bytes = scratch });
     errdefer result.deinit();
     if (resident) try lane.retainProjectedOutput(&result);
     return result;
@@ -3654,31 +3634,13 @@ fn boundedGroupPlanning(backend: @import("../backends/backends.zig").BackendType
     return boundedVision(backend) and options.prepare_ahead and options.resident_images and options.resident_audio;
 }
 fn preparedVisionScratch(session: Session, images: []const projector.PreparedImage, limit: usize, control: Control) !usize {
+    _ = control;
     const backend = session.backend();
-    const tower = if (boundedVision(backend)) try projector.embeddingGemma2PreparedPlanScratch(images) else try projector.embeddingGemma2PreparedScratch(images, limit);
-    // CUDA source projections may pad tower rows and keep a separate pooling
-    // bank live. Use both bounds for receivers without an authenticated policy.
-    var source_pool = backend == .cuda;
-    var source_padded = source_pool;
-    if (comptime @import("build_options").enable_cuda) if (source_pool) {
-        if (try @import("../backends/cold_compute_target.zig").Retained.acquire(session, control)) |value| {
-            var retained = value;
-            defer retained.deinit();
-            const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-            if (try CudaCompute.sourceVisionGeometryForTarget(retained.target)) |geometry|
-                source_padded = geometry == .source_padded;
-            if (try CudaCompute.sourceScalarStorageForTarget(retained.target, .linear)) |linear|
-                source_pool = projector.embeddingGemma2SourcePoolSelected(.cuda, linear);
-        }
-    };
-    const pool = try projector.embeddingGemma2SourcePoolScratch(images, source_pool);
-    const source_tower = if (source_padded) try projector.embeddingGemma2SourceVisionScratch(images) else 0;
-    if (source_tower > limit) return error.ImageBatchBudgetExceeded;
-    return std.math.add(usize, @max(tower, source_tower), pool);
+    return if (boundedVision(backend)) try projector.embeddingGemma2PreparedPlanScratch(images) else try projector.embeddingGemma2PreparedScratch(images, limit);
 }
 
 pub fn boundedVision(backend: @import("../backends/backends.zig").BackendType) bool {
-    return backend == .metal and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN");
+    return backend == .metal;
 }
 fn consumePreparedMedia(out: std.mem.Allocator, slot: *PreparationSlot, tokenizer: Tokenizer, cfg: encoder.Config, lookahead: ?*PreparationSlot, lock: ?*std.atomic.Mutex) ![][]f32 {
     const a = slot.allocator();
@@ -4044,13 +4006,13 @@ fn runResidentMediaBatch(a: std.mem.Allocator, out: std.mem.Allocator, cb: *cons
     }
     if (comptime @import("build_options").enable_cuda) {
         if (cb.kind() == .cuda) {
-            const flat = try stage.?.runResidentEmbeddingEncoder(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, batch_inputs.embeddings, batch_inputs.mask, batch, batch_inputs.sequence, options.dimensions, false);
+            const flat = try stage.?.runPlannedEmbeddingEncoder(a, cfg, batch_inputs.embeddings, batch_inputs.mask, batch, batch_inputs.sequence, options.dimensions, false);
             const vectors = try takePooledRows(a, out, flat, batch, options.dimensions, false);
             if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
             return vectors;
         }
     }
-    const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, batch_inputs.embeddings, batch_inputs.mask, batch, batch_inputs.sequence, options.dimensions, batch_inputs.compact_input);
+    const output = try pooledRowsPlanned(cb, a, cfg, batch_inputs.embeddings, batch_inputs.mask, batch, batch_inputs.sequence, options.dimensions, batch_inputs.compact_input);
     defer cb.free(output);
     if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
     const pool_started = mediaNow();
@@ -4329,7 +4291,7 @@ fn runPreparedBatchTimed(a: std.mem.Allocator, out: std.mem.Allocator, cb: *cons
         const packed_rows = try packCompactPreparedRows(a, cb, rows);
         defer packed_rows.deinit(a, cb);
         try retainPackedPhase(permit, rows.len, packed_rows);
-        const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, packed_rows.embeddings, packed_rows.mask, rows.len, packed_rows.sequence, options.dimensions, true);
+        const output = try pooledRowsPlanned(cb, a, cfg, packed_rows.embeddings, packed_rows.mask, rows.len, packed_rows.sequence, options.dimensions, true);
         defer cb.free(output);
         return readPooledBatch(a, out, cb, output, rows.len, options.dimensions);
     }
@@ -4342,7 +4304,7 @@ fn runPreparedBatchTimed(a: std.mem.Allocator, out: std.mem.Allocator, cb: *cons
     if (options.timings) |t| t.pack_ns += mediaNow() - started;
     const encoder_started = mediaNow();
     try retainPreparedPhase(permit, rows.len, batch_inputs.sequence);
-    const output = try encoder.forwardPooledEmbeddingsCT(cb, a, cfg, input, batch_inputs.mask, rows.len, batch_inputs.sequence, options.dimensions);
+    const output = try pooledRowsPlanned(cb, a, cfg, input, batch_inputs.mask, rows.len, batch_inputs.sequence, options.dimensions, false);
     defer cb.free(output);
     if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
     const pool_started = mediaNow();
@@ -4525,6 +4487,13 @@ fn preparedTextProgram(permit: *RunPermit, allocator: std.mem.Allocator, ids: []
     return outputs[0].takeOrCopyFloat32(allocator);
 }
 
+/// One text through the session's plans (`cache`), as the served text path.
+fn preparedTextThroughPlans(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, dimensions: usize, cache: ?*plan_mod.Cache) ![]f32 {
+    const vectors = try preparedTextsPlanned(cb, a, cfg, ids, mask, 1, ids.len, dimensions, cache);
+    defer a.free(vectors);
+    return vectors[0];
+}
+
 pub fn preparedText(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, dimensions: usize) ![]f32 {
     const vectors = try preparedTexts(cb, a, cfg, ids, mask, 1, ids.len, dimensions);
     defer a.free(vectors);
@@ -4634,6 +4603,69 @@ const PooledText = struct {
         const input = (try cb.multiplyScalar(raw, @sqrt(@as(f32, 512)))) orelse return error.EmbeddingGemma2OperationUnavailable;
         defer cb.free(input);
         return encoder.forwardPackedPooledEmbeddingsCT(cb, self.a, self.cfg, input, self.mask, self.batch, self.sequence, self.dimensions, self.compact_input);
+    }
+};
+
+/// The encoder over prepared embedding rows (media and text composed by the
+/// caller) through the model's plans: recorded once per cohort shape, later
+/// cohorts replay it with their own rows. `input` stays the caller's. A
+/// declined plan is an error, never an eager forward.
+pub fn pooledRowsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, input: CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, compact_input: bool) !CT {
+    if (!encoder.validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
+    if (batch == 0 or sequence == 0 or mask.len != std.math.mul(usize, batch, sequence) catch return error.InvalidEmbeddingInputLength) return error.InvalidEmbeddingInputLength;
+    var active: usize = 0;
+    for (mask) |value| {
+        if (value != 0 and value != 1) return error.InvalidAttentionMask;
+        active += @intFromBool(value != 0);
+    }
+    if (active == 0) return error.EmptyEmbeddingInput;
+    var rows = PooledRows{ .a = a, .cfg = cfg, .input = input, .mask = mask, .batch = batch, .sequence = sequence, .active = active, .dimensions = dimensions, .compact_input = compact_input };
+    // Already inside a plan (a compiled program's frame): it records this.
+    if (cb.vtable.wraps) return rows.run(cb);
+    var scalars: [encoder.Config.max_layers]f32 = undefined;
+    try encoder.prepareBackend(cb, cfg, if (compact_input) active else mask.len, &scalars);
+    rows.cfg.layer_scalars = &scalars;
+    var options = PooledText.options(cb);
+    // The rows are a new tensor each request: named by first use, so one
+    // recording guides every cohort of the shape.
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    return (try plan_mod.runDetachedWith(cb.*, pooledRowPlans(), rows.planKey(cb), options, PooledRows, rows)) orelse {
+        std.log.err("embedding_gemma2 media encoder: the plan declined an entry (ANTFLY_INFERENCE_PLAN_STATS=1 names it)", .{});
+        return error.PlanUnsupportedOp;
+    };
+}
+
+/// Plans of the media encoder, one per cohort shape, kept between requests.
+var pooled_row_plans: ?plan_mod.Cache = null;
+var pooled_row_plans_lock: std.atomic.Mutex = .unlocked;
+
+fn pooledRowPlans() *plan_mod.Cache {
+    platform.sync.lockYielding(&pooled_row_plans_lock);
+    defer pooled_row_plans_lock.unlock();
+    if (pooled_row_plans == null) pooled_row_plans = .init(if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator, .{});
+    return &pooled_row_plans.?;
+}
+
+/// `pooledRowsPlanned`'s forward: the prepared rows through the normalized,
+/// truncated embeddings.
+const PooledRows = struct {
+    a: std.mem.Allocator,
+    cfg: encoder.Config,
+    input: CT,
+    mask: []const i64,
+    batch: usize,
+    sequence: usize,
+    active: usize,
+    dimensions: usize,
+    compact_input: bool,
+
+    fn planKey(self: PooledRows, cb: *const ComputeBackend) u64 {
+        return plan_mod.key("embedding_gemma2:pooled_rows", &.{ self.batch, self.sequence, self.active, self.dimensions, @intFromBool(self.compact_input), @backingInt(cb.kind()) });
+    }
+
+    pub fn run(self: PooledRows, cb: *const ComputeBackend) !CT {
+        return encoder.forwardPackedPooledEmbeddingsCT(cb, self.a, self.cfg, self.input, self.mask, self.batch, self.sequence, self.dimensions, self.compact_input);
     }
 };
 

@@ -51800,92 +51800,6 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
         defer freeDirectDenseVectors(a, single.vectors);
         for (vector, single.vectors[0]) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, @as(f32, if (metal) 1e-3 else 1e-4));
     }
-    if (metal and (platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_PIPELINED_VISION") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_FOLLOWUP") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_IMAGE_PREPARATION") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_PLAN"))) {
-        const Env = struct {
-            extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-            extern "c" fn unsetenv([*:0]const u8) c_int;
-        };
-        const followup = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_FOLLOWUP");
-        const image_preparation = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_IMAGE_PREPARATION");
-        const vision_plan = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_PLAN");
-        const flag = if (vision_plan) "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN" else if (image_preparation) "ANTFLY_EMBEDDINGGEMMA2_DISABLE_DEVICE_IMAGE_PREPARATION" else if (followup) "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP" else "ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_VISION";
-        const saved = if (platform.env.getenv(flag)) |old| try a.dupeSentinel(u8, old, 0) else null;
-        defer if (saved) |old| a.free(old);
-        defer {
-            if (saved) |old| {
-                _ = Env.setenv(flag, old, 1);
-            } else {
-                _ = Env.unsetenv(flag);
-            }
-        }
-        const plan_rasters: [4]readers_api.RasterImage = @splat(rasters[0]);
-        const benchmark_rasters = if (vision_plan) plan_rasters[0..] else rasters[0..2];
-        var samples: [2][7]u64 = undefined;
-        var reference: ?[][]f32 = null;
-        defer if (reference) |vectors| freeDirectDenseVectors(a, vectors);
-        for (0..9) |iteration| for (0..2) |phase| {
-            const route = phase ^ (iteration & 1);
-            try std.testing.expect(Env.setenv(flag, if (route == 0) "1" else "0", 1) == 0);
-            const started = platform.time.monotonicNs();
-            var timings = grouped.MediaTimings{};
-            const result = try grouped.embedRasters(a, loaded.session, loaded.getTokenizer(), benchmark_rasters, .{ .dimensions = 128, .timings = &timings }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-            if (vision_plan and route == 1) {
-                try std.testing.expect(timings.prepared_vision_attempts > 0);
-                try std.testing.expectEqual(@as(usize, 0), timings.vision_plan_fallbacks);
-            }
-            if (iteration >= 2) samples[route][iteration - 2] = platform.time.monotonicNs() -| started;
-            if (reference) |vectors| {
-                defer freeDirectDenseVectors(a, result.vectors);
-                for (vectors, result.vectors) |x, y| for (x, y) |u, v| try std.testing.expectApproxEqAbs(u, v, 1e-3);
-            } else reference = result.vectors;
-        };
-        for (&samples) |*values| std.mem.sort(u64, values, {}, std.sort.asc(u64));
-        std.debug.print("embeddinggemma2 vision_{s} reference_ns={d} optimized_ns={d} samples=7 parity=true\n", .{ if (vision_plan) "bounded_plan" else if (image_preparation) "image_preparation" else if (followup) "followup" else "pipeline", samples[0][3], samples[1][3] });
-    }
-    if (comptime @import("build_options").enable_metal) {
-        if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_FOLLOWUP")) {
-            var permit = try loaded.session.admit(.{ .batch = 1, .sequence = 8192, .host_preprocess_bytes = 64 * 1024 * 1024, .workspace_bytes = 2 * 1024 * 1024 * 1024, .output_bytes = 8192 * 512 * 4 });
-            defer permit.deinit();
-            const control = node.extractionExecutionControl(null);
-            const gate = loaded.embeddingExecutionLock();
-            if (gate) |mutex| try control.lock(mutex);
-            defer if (gate) |mutex| mutex.unlock();
-            var managed = try session_factory.getManagedComputeBackend(loaded.session, a, null, control);
-            defer managed.deinit();
-            try @import("../architectures/gemma4_projector.zig").qualifyEmbeddingGemma2VisionCancellation(&managed.backend, a, rasters[0]);
-        }
-    }
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_PLAN")) {
-        const pages: [4]readers_api.RasterImage = @splat(rasters[0]);
-        {
-            const Env = struct {
-                extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-                extern "c" fn unsetenv([*:0]const u8) c_int;
-            };
-            const flag = "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_WORKSPACE";
-            const saved = if (platform.env.getenv(flag)) |v| try a.dupeSentinel(u8, v, 0) else null;
-            defer if (saved) |v| a.free(v);
-            defer {
-                if (saved) |v| {
-                    _ = Env.setenv(flag, v, 1);
-                } else {
-                    _ = Env.unsetenv(flag);
-                }
-            }
-            try std.testing.expectEqual(@as(c_int, 0), Env.setenv(flag, "1", 1));
-            var timings = grouped.MediaTimings{};
-            const fallback = try grouped.embedRasters(a, loaded.session, loaded.getTokenizer(), pages[0..1], .{ .prepare_ahead = false, .timings = &timings }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-            defer freeDirectDenseVectors(a, fallback.vectors);
-            try std.testing.expectEqual(@as(usize, 1), timings.vision_plan_fallbacks);
-            for (fallback.vectors[0], batched.vectors[0]) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-        }
-        const direct = try grouped.embedRasters(a, loaded.session, loaded.getTokenizer(), &pages, .{ .prepare_ahead = false }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-        defer freeDirectDenseVectors(a, direct.vectors);
-        for (direct.vectors) |vector| for (vector, batched.vectors[0]) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-        const encoded = try grouped.embedImages(a, loaded.session, loaded.getTokenizer(), pngs[0..2], .{ .prepare_ahead = false }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null), null);
-        defer freeDirectDenseVectors(a, encoded.vectors);
-        for (encoded.vectors, batched.vectors[0..2]) |vector, original| for (vector, original) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-    }
     if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_STAGE_FOLLOWUP")) {
         const pages: [4]readers_api.RasterImage = @splat(rasters[0]);
         const brokered = (try node.tryEmbedImagesViaBroker(a, std.testing.io, loaded, &.{}, &pages, node.extractionExecutionControl(null), .RETRIEVAL_DOCUMENT, null)) orelse return error.ExpectedImageBroker;
@@ -51900,14 +51814,13 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
             freeDirectDenseVectors(a, mixed.vectors);
             a.free(mixed.input_tokens);
         }
-        try std.testing.expectEqual(@as(usize, 0), timings.vision_plan_fallbacks);
-        try std.testing.expect(timings.prepared_vision_attempts > 0 and timings.stage_yields >= 3 and timings.stage_acquisitions >= 2);
+        try std.testing.expect(timings.stage_yields >= 3 and timings.stage_acquisitions >= 2);
         for (mixed.vectors, errors) |vector, failure| {
             try std.testing.expectEqual(@as(?anyerror, null), failure);
             const expected = parsed.value.object.get("cases").?.array.items[4].object.get("embedding").?.array.items;
             for (vector, expected) |actual, value| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value.float)), actual, 1e-3);
         }
-        std.debug.print("embeddinggemma2 stage_followup broker_parity=true mixed_parity=true stage_yields={d} stage_acquisitions={d} prepared_attempts={d} fallbacks={d} retire_ns={d} rebind_ns={d} copy_ns={d} copy_bytes={d}\n", .{ timings.stage_yields, timings.stage_acquisitions, timings.prepared_vision_attempts, timings.vision_plan_fallbacks, timings.stage_retire_ns, timings.stage_rebind_ns, timings.stage_copy_ns, timings.stage_copy_bytes });
+        std.debug.print("embeddinggemma2 stage_followup broker_parity=true mixed_parity=true stage_yields={d} stage_acquisitions={d} retire_ns={d} rebind_ns={d} copy_ns={d} copy_bytes={d}\n", .{ timings.stage_yields, timings.stage_acquisitions, timings.stage_retire_ns, timings.stage_rebind_ns, timings.stage_copy_ns, timings.stage_copy_bytes });
         // Alternate aspect ratios in one mixed wave. The prepared order may
         // change, while each public vector must keep its original group slot.
         const tall_bytes = try a.alloc(u8, 48 * 96 * 4);
@@ -52680,10 +52593,6 @@ test "embeddinggemma2 pretrained video matches official F32 oracle" {
             const serving_samples = policy.frameSamplesForTesting(true);
             try std.testing.expect(serving_samples[0] >= 2);
             std.debug.print("embeddinggemma2 video_serving_calibration singleton_samples={d} pair_samples={d} prepared=true\n", .{ serving_samples[0], serving_samples[1] });
-            const Env = struct {
-                extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-                extern "c" fn unsetenv([*:0]const u8) c_int;
-            };
             {
                 // Exercise a full eight-frame tower independent of decode queue
                 // arrival. A repeated frame must match singleton projection.
@@ -52747,78 +52656,6 @@ test "embeddinggemma2 pretrained video matches official F32 oracle" {
                 };
                 for (&costs) |*samples| std.mem.sort(u64, samples, {}, std.sort.asc(u64));
                 std.debug.print("embeddinggemma2 video_exact_ceiling frames=6 four_ns={d} six_ns={d} four_per_frame_ns={d} six_per_frame_ns={d} samples=7 parity=true\n", .{ costs[0][3], costs[1][3], costs[0][3] / 4, costs[1][3] / 6 });
-            }
-            const flag = "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN";
-            const saved = if (platform.env.getenv(flag)) |old| try a.dupeSentinel(u8, old, 0) else null;
-            defer if (saved) |old| a.free(old);
-            defer {
-                if (saved) |old| {
-                    _ = Env.setenv(flag, old, 1);
-                } else {
-                    _ = Env.unsetenv(flag);
-                }
-            }
-            const fallback_flag = "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP";
-            const saved_fallback = if (platform.env.getenv(fallback_flag)) |old| try a.dupeSentinel(u8, old, 0) else null;
-            defer if (saved_fallback) |old| a.free(old);
-            {
-                defer {
-                    if (saved_fallback) |old| {
-                        _ = Env.setenv(fallback_flag, old, 1);
-                    } else {
-                        _ = Env.unsetenv(fallback_flag);
-                    }
-                }
-                try std.testing.expect(Env.setenv(flag, "0", 1) == 0);
-                try std.testing.expect(Env.setenv(fallback_flag, "1", 1) == 0);
-                const fallback = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = parts.items }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(fallback.vector);
-                for (fallback.vector, expected) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 1e-3);
-                std.debug.print("embeddinggemma2 video_plan required_decline_legacy_retry_parity=true\n", .{});
-                // A denser sampling policy exercises more than one legacy
-                // cohort. Compare the same eight-picture input across routes.
-                const dense_parts = [_]grouped.Part{.{ .sampled_video = .{ .bytes = bytes.items[0], .sampling = .{ .timestamps = .{ .step_ns = 125_000_000, .max_frames = 8 } } } }};
-                const dense_fallback = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &dense_parts }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(dense_fallback.vector);
-                try std.testing.expect(dense_fallback.input_tokens > 3 * 100);
-                try std.testing.expect(Env.setenv(fallback_flag, "0", 1) == 0);
-                const dense_prepared = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &dense_parts }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(dense_prepared.vector);
-                try std.testing.expectEqual(dense_fallback.input_tokens, dense_prepared.input_tokens);
-                for (dense_prepared.vector, dense_fallback.vector) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 1e-3);
-                std.debug.print("embeddinggemma2 video_plan dense_sampling_tokens={d} bounded_legacy_retry_parity=true\n", .{dense_prepared.input_tokens});
-            }
-            var samples: [2][7]u64 = undefined;
-            var stage_samples: [2][7]grouped.MediaTimings = undefined;
-            var stage_totals = grouped.MediaTimings{};
-            for (0..9) |iteration| for (0..2) |phase| {
-                const route = phase ^ (iteration & 1);
-                try std.testing.expect(Env.setenv(flag, if (route == 0) "1" else "0", 1) == 0);
-                var timing = grouped.MediaTimings{};
-                const started = platform.time.monotonicNs();
-                const measured = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = parts.items }, .{ .timings = &timing }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(measured.vector);
-                const elapsed = platform.time.monotonicNs() -| started;
-                for (measured.vector, expected) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 1e-3);
-                if (iteration >= 2) {
-                    samples[route][iteration - 2] = elapsed;
-                    stage_samples[route][iteration - 2] = timing;
-                }
-                if (route == 1) stage_totals = timing;
-            };
-            for (&samples) |*values| std.mem.sort(u64, values, {}, std.sort.asc(u64));
-            std.debug.print("embeddinggemma2 video_plan reference_ns={d} optimized_ns={d} samples=7 parity=true retire_ns={d} rebind_ns={d} copy_ns={d} copy_bytes={d}\n", .{ samples[0][3], samples[1][3], stage_totals.stage_retire_ns, stage_totals.stage_rebind_ns, stage_totals.stage_copy_ns, stage_totals.stage_copy_bytes });
-            for (0..2) |route| {
-                inline for (.{ "inspection_ns", "media_prepare_ns", "pack_ns", "encoder_ns", "pool_readback_ns" }) |field| {
-                    var values: [7]u64 = undefined;
-                    for (stage_samples[route], &values) |timing, *value| value.* = @field(timing, field);
-                    std.mem.sort(u64, &values, {}, std.sort.asc(u64));
-                    std.debug.print("embeddinggemma2 video_stage route={d} stage={s} median_ns={d} samples=7\n", .{ route, field, values[3] });
-                }
-            }
-            if ((try session_factory.videoPreparationContext(loaded.session, false)).coefficients) |coefficients| {
-                const stats = coefficients.statistics();
-                std.debug.print("embeddinggemma2 video_coefficient_cache hits={d} inserts={d} bytes={d} entries={d}\n", .{ stats.hits, stats.inserts, stats.bytes, stats.entries });
             }
         }
 

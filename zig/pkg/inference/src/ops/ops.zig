@@ -2389,7 +2389,6 @@ pub const EmbeddingRotarySpec = struct {
         return try std.math.mul(usize, try std.math.add(usize, self.x, self.y), self.dim / (if (self.vision) @as(u32, 4) else 2) * 2);
     }
 };
-pub const VisionWorkspaceSpec = struct { rows: usize, hidden: usize, intermediate: usize };
 pub const RelativeScoreSoftmax = struct {
     probabilities: CT,
     /// Per head and query row, log of the unnormalized probability mass.
@@ -3714,17 +3713,6 @@ pub const ComputeBackend = struct {
         return op(self.ptr, tensor, axis, exclusive, reverse);
     }
 
-    /// Bind an admitted vision workspace for this invocation, or clear its binding.
-    pub fn setVisionWorkspace(self: *const ComputeBackend, spec: ?VisionWorkspaceSpec) !bool {
-        const set = self.vtable.regions.vision.setWorkspace orelse return false;
-        return set(self.ptr, spec);
-    }
-
-    pub fn requireVisionWorkspace(self: *const ComputeBackend, required: bool) bool {
-        const set = self.vtable.regions.vision.requireWorkspace orelse return false;
-        return set(self.ptr, required);
-    }
-
     /// Publish an eager BF16 storage boundary while retaining an F32 physical
     /// representation for a following source operation. The input is borrowed;
     /// a selected backend returns a new owning tensor and never mutates it.
@@ -4347,15 +4335,8 @@ pub const ComputeBackend = struct {
     };
 
     pub const VisionRegion = struct {
-        setWorkspace: ?*const fn (ctx: *anyopaque, spec: ?VisionWorkspaceSpec) anyerror!bool = null,
-        requireWorkspace: ?*const fn (ctx: *anyopaque, required: bool) bool = null,
         tryUnmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
-        /// Complete official EmbeddingGemma2 HF vision encoder. The input and
-        /// output are token-major F32 `[sequence, 768]`. A backend may decline
-        /// before queueing work; errors after submission must propagate.
-        encoderTower: ?*const fn (ctx: *anyopaque, input: CT, sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT = null,
         sourceGeometry: ?*const fn (ctx: *anyopaque) SourceVisionGeometry = null,
-        sourceEncoderTower: ?*const fn (ctx: *anyopaque, input: CT, sequence: usize, source_sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT = null,
         /// Exact Pillow RGB8 resize and official 16x16 patch packing. Returns
         /// F32 `[patch_count, 768]` scaled pixels; decline before queueing work.
         imagePatches: ?*const fn (ctx: *anyopaque, rgb: []const u8, width: u32, height: u32, stride: usize, target_width: u32, target_height: u32) anyerror!?CT = null,
@@ -4608,9 +4589,6 @@ pub const ComputeBackend = struct {
         rmsNormClamped: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, params: NormClampParams) anyerror!?CT = null,
         clippedLinear: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, params: ClippedLinearParams) anyerror!?CT = null,
         embeddingRotaryPrepare: ?*const fn (ctx: *anyopaque, spec: EmbeddingRotarySpec) anyerror!void = null,
-        embeddingVisionNorm: ?*const fn (ctx: *anyopaque, input: CT, residual: ?CT, eps: f32, slot: usize) anyerror!?CT = null,
-        embeddingVisionQKV: ?*const fn (ctx: *anyopaque, input: CT, layer: usize, params: VisionNormRopeParams) anyerror!?SplitLastDim3Result = null,
-        embeddingVisionFFN: ?*const fn (ctx: *anyopaque, input: CT, layer: usize) anyerror!?CT = null,
         embeddingCompactVisibility: ?*const fn (ctx: *anyopaque, mask: []const i64, batch: usize, seq: usize, window: u32) anyerror!?EmbeddingCompactVisibility = null,
         embeddingModelVisibility: ?*const fn (ctx: *anyopaque, mask: []const i64, batch: usize, seq: usize, window: u32) anyerror!?EmbeddingModelVisibility = null,
         embeddingWorkspacePrepare: ?*const fn (ctx: *anyopaque, spec: EmbeddingWorkspaceSpec) anyerror!void = null,
@@ -7621,20 +7599,6 @@ pub const ComputeBackend = struct {
         return op(self.ptr, input, bias, scale, params);
     }
 
-    pub fn runEmbeddingGemma2SourceVisionTower(self: *const ComputeBackend, input: CT, sequence: usize, source_sequence: usize, grid_x: usize, grid_y: usize, batch: usize) !?CT {
-        const services = self.vtable.operation_services orelse return error.UnsupportedSourceArithmeticReceiver;
-        if (!services.accepts(self.vtable)) return error.UnsupportedSourceArithmeticReceiver;
-        _ = try @import("kernel_geometry.zig").SourceGemmRows.resolve(sequence, source_sequence);
-        if (batch == 0 or batch > 8 or grid_x == 0 or grid_y == 0 or try std.math.mul(usize, grid_x, grid_y) != sequence) return error.InvalidShape;
-        const op = self.vtable.regions.vision.sourceEncoderTower orelse return error.SourceStorageUnavailable;
-        return op(self.ptr, input, sequence, source_sequence, grid_x, grid_y, batch, self.execution_control);
-    }
-
-    pub fn runEmbeddingGemma2VisionTower(self: *const ComputeBackend, input: CT, sequence: usize, grid_x: usize, grid_y: usize, batch: usize) !?CT {
-        const op = self.vtable.regions.vision.encoderTower orelse return null;
-        return op(self.ptr, input, sequence, grid_x, grid_y, batch, self.execution_control);
-    }
-
     pub fn preprocessEmbeddingGemma2ImagePatchesInto(self: *const ComputeBackend, destination: CT, row_offset: usize, rgb: []const u8, width: u32, height: u32, stride: usize, target_width: u32, target_height: u32) !bool {
         const op = self.vtable.regions.vision.imagePatchesInto orelse return false;
         try self.checkExecutionControl();
@@ -8440,21 +8404,6 @@ pub const ComputeBackend = struct {
         const joined = try self.concat(rotated, tail, rows, rotary_dim, head_dim - rotary_dim);
         defer self.free(joined);
         return (try self.reshape2d(joined, token_count, try std.math.mul(usize, heads, head_dim))) orelse error.UnsupportedOperation;
-    }
-
-    pub fn runEmbeddingVisionFFN(self: *const ComputeBackend, input: CT, layer: usize) !?CT {
-        const run = self.vtable.embeddingVisionFFN orelse return null;
-        try self.checkExecutionControl();
-        const previous = if (self.vtable.regions.audio_execution.setControl) |set| set(self.ptr, self.execution_control) else null;
-        defer if (self.vtable.regions.audio_execution.setControl) |set| {
-            _ = set(self.ptr, previous);
-        };
-        const output = try run(self.ptr, input, layer);
-        self.checkExecutionControl() catch |err| {
-            if (output) |ct| self.free(ct);
-            return err;
-        };
-        return output;
     }
 
     pub fn visionNormRope(self: *const ComputeBackend, input: CT, weight: CT, params: VisionNormRopeParams) !?CT {
@@ -10560,7 +10509,7 @@ test "embeddinggemma2 streamed FFN restores controls and releases post-cancel ou
 
 test {
     _ = kernel_descriptor;
-    _ = @import("embedding_vision_plan.zig");
+    _ = @import("vision_tower_budget.zig");
 }
 
 test "MTP shared verify decision covers correction bonus EOS and checked geometry" {

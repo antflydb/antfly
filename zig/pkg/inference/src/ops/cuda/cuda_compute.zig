@@ -62,7 +62,6 @@ const debertaDisentangledAttentionPacked = deberta_family.debertaDisentangledAtt
 const debertaDisentangledAttentionBackwardPacked = deberta_family.debertaDisentangledAttentionBackwardPacked;
 const embeddingGemma2Projection = embedding_gemma2_family.embeddingGemma2Projection;
 const embeddingGemma2Attention = embedding_gemma2_family.embeddingGemma2Attention;
-const runEmbeddingGemma2VisionTowerImpl = embedding_gemma2_family.runEmbeddingGemma2VisionTowerImpl;
 const sdpaEmbeddingGemma2Vision = embedding_gemma2_family.sdpaEmbeddingGemma2Vision;
 const cachedFlorenceImageProjectionTransposedF32 = florence_family.cachedFlorenceImageProjectionTransposedF32;
 const florenceVisionTailSourcesOp = florence_family.florenceVisionTailSourcesOp;
@@ -3934,6 +3933,17 @@ pub const CudaCompute = struct {
 
     pub fn embeddingGemma2Bf16Weight(self: *CudaCompute, name: []const u8) !buffer_mod.DeviceBuffer {
         return self.embeddingGemma2Bf16WeightStorage(try self.embeddingGemma2Weight(name));
+    }
+
+    /// Give an F32 EmbeddingGemma 2 weight its BF16 mirror, so that
+    /// `linearNoBias` over several rows takes the BF16 tensor-core GEMM (the
+    /// media towers' projections). A no-op for other backends and weights
+    /// already in BF16; the caller keeps `weight`.
+    pub fn ensureEmbeddingGemma2Bf16Mirror(cb: *const ops.ComputeBackend, weight: CT) !void {
+        if (cb.kind() != .cuda or cb.vtable.wraps) return;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.capability_profile != .embedding_gemma2) return;
+        _ = try self.embeddingGemma2Bf16WeightStorage(tensorFromCt(weight));
     }
 
     fn embeddingGemma2Bf16WeightStorage(self: *CudaCompute, lookup: *CudaTensor) !buffer_mod.DeviceBuffer {
@@ -8154,7 +8164,6 @@ pub const CudaCompute = struct {
     pub const validateEmbeddingGemma2WeightShape = embedding_gemma2_family.validateEmbeddingGemma2WeightShape;
     pub const validateEmbeddingGemma2Weights = embedding_gemma2_family.validateEmbeddingGemma2Weights;
     pub const evictEmbeddingGemma2Caches = embedding_gemma2_family.evictEmbeddingGemma2Caches;
-    pub const runEmbeddingGemma2 = embedding_gemma2_family.runEmbeddingGemma2;
     pub const florenceBartFfn = florence_family.florenceBartFfn;
     pub const florenceMlp = florence_family.florenceMlp;
     pub const florenceAppendSelfCachePair = florence_family.florenceAppendSelfCachePair;
@@ -32465,16 +32474,9 @@ fn sourceSpatialPool(self: *CudaCompute, input: *const CudaTensor, bias: buffer_
     return output.intoTensor();
 }
 
-fn runEmbeddingGemma2VisionTowerOp(ctx: *anyopaque, input_ct: CT, sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT {
-    return runEmbeddingGemma2VisionTowerImpl(ctx, input_ct, sequence, null, grid_x, grid_y, batch, control);
-}
 fn sourceVisionGeometryOp(ctx: *anyopaque) ops.SourceVisionGeometry {
     const self: *const CudaCompute = @ptrCast(@alignCast(ctx));
     return if (self.visionExecutionAvailable()) .source_padded else .legacy_dense;
-}
-
-fn runEmbeddingGemma2SourceVisionTowerOp(ctx: *anyopaque, input_ct: CT, sequence: usize, source_sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT {
-    return runEmbeddingGemma2VisionTowerImpl(ctx, input_ct, sequence, source_sequence, grid_x, grid_y, batch, control);
 }
 
 /// Shared reduced BSHD encoder schedule: optional cuDNN then the existing
@@ -37034,9 +37036,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
         },
         .vision = .{
             .tryUnmaskedRetrieval = &sdpaEmbeddingGemma2Vision,
-            .encoderTower = &runEmbeddingGemma2VisionTowerOp,
             .sourceGeometry = &sourceVisionGeometryOp,
-            .sourceEncoderTower = &runEmbeddingGemma2SourceVisionTowerOp,
             .imagePatchesInto = &preprocessEmbeddingGemma2ImagePatchesIntoOp,
             .imagePatches = &preprocessEmbeddingGemma2ImagePatchesOp,
         },
@@ -39494,120 +39494,6 @@ test "embeddinggemma2 CUDA tuned BF16 GEMM caches and replays fresh inputs" {
     try compute.ctx.synchronize();
     try std.testing.expectEqualSlices(u16, &inputs, &actual);
     try std.testing.expectEqual(plans, blas.tensor_core_plans.count());
-}
-
-test "embeddinggemma2 CUDA vision graphs replay fresh batches with bounded geometry ownership" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = CudaCompute.initWithKernelJitForProfile(a, .{}, .embedding_gemma2) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer compute.deinit();
-    if (!cuda_artifact.hasBf16WmmaCodeFor(compute.ctx.info.compute_major, compute.ctx.info.compute_minor) or compute.cublaslt == null) return error.SkipZigTest;
-    // Preserve actual cold source arithmetic/library selection. These are
-    // only the four historical opt-ins this graph fixture intends to test.
-    compute.embedding_gemma2.policy.native_vision = true;
-    compute.embedding_gemma2.policy.packed_projections = true;
-    compute.embedding_gemma2.policy.fused_backbone = true;
-    compute.embedding_gemma2.policy.graph_replay = true;
-    // The source receiver below compares the tiled BF16 schedule's funded
-    // score workspace with the online native one; pin the tiled schedule
-    // over the configured register default (which funds none).
-    compute.embedding_gemma2.policy.prefix_rf_q64_k64 = false;
-    var zero = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 3072 * 768 * 2);
-    defer zero.free(&compute.ctx);
-    var ones = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 768 * 2);
-    defer ones.free(&compute.ctx);
-    defer {
-        compute.ctx.synchronize() catch {};
-        // Graphs must retire before their fixture weights.
-        compute.embedding_gemma2.execution.clear(a, &compute.ctx) catch {};
-        // These resident slots alias the two fixture-owned allocations below.
-        // Model teardown owns every resident slot regardless of owns_buffer;
-        // detach the aliases before zero/ones free their shared storage.
-        var weights = compute.resident_weights.valueIterator();
-        while (weights.next()) |weight| weight.buffer = .{};
-    }
-    const host = try a.alloc(u16, 3072 * 768);
-    defer a.free(host);
-    @memset(host, 0);
-    try zero.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(host));
-    @memset(host[0..768], 0x3f80);
-    try ones.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(host[0..768]));
-    const put = struct {
-        fn f(c: *CudaCompute, name: []const u8, shape: []const i64, buffer: buffer_mod.DeviceBuffer) !void {
-            const key = try c.allocator.dupe(u8, name);
-            errdefer c.allocator.free(key);
-            const owned_shape = try c.allocator.dupe(i64, shape);
-            errdefer c.allocator.free(owned_shape);
-            var count: usize = 1;
-            for (shape) |dim| count *= @intCast(dim);
-            try c.resident_weights.put(c.allocator, key, .{ .buffer = buffer, .dtype = .bf16, .shape = owned_shape, .elem_count = count, .owns_buffer = false });
-        }
-    }.f;
-    var names: embedding_gemma2_vision.WeightNameStorage = .{};
-    for (0..16) |layer| {
-        const w = try embedding_gemma2_vision.layerWeights(&names, layer);
-        inline for (.{ w.input_norm, w.post_attention_norm, w.pre_ffn_norm, w.post_ffn_norm }) |name| try put(&compute, name, &.{768}, ones);
-        inline for (.{ w.q_norm, w.k_norm }) |name| try put(&compute, name, &.{64}, ones);
-        inline for (.{ w.q, w.k, w.v, w.out }) |name| try put(&compute, name, &.{ 768, 768 }, zero);
-        inline for (.{ w.gate, w.up }) |name| try put(&compute, name, &.{ 3072, 768 }, zero);
-        try put(&compute, w.down, &.{ 768, 3072 }, zero);
-    }
-    const cb = compute.computeBackend();
-    var values: [18 * 768]f32 = undefined;
-    for (0..3) |iteration| {
-        @memset(&values, @as(f32, @floatFromInt(iteration + 1)) / 4);
-        const input = try cb.fromFloat32Shape(&values, &.{ 18, 768 });
-        defer cb.free(input);
-        const output = (try runEmbeddingGemma2VisionTowerOp(&compute, input, 9, 3, 3, 2, null)).?;
-        defer cb.free(output);
-        const actual = try cb.toFloat32(output, a);
-        defer a.free(actual);
-        // Zero branches leave the BF16 residual unchanged across all 16 layers.
-        try std.testing.expectEqualSlices(f32, &values, actual);
-    }
-    try std.testing.expectEqual(@as(u64, 2), compute.embedding_gemma2.vision_graph_replays);
-    try std.testing.expect(compute.embedding_gemma2.execution.arenas[0].geometry_ready);
-
-    // Exercise the actual sixteen-layer source receiver and its complete
-    // vendor/native graph lifecycles, not a fabricated graph or an alternate
-    // callback. Nonzero padded states must survive until the real pool boundary.
-    for ([_]bool{ false, true }) |source_native| {
-        try compute.embedding_gemma2.execution.clear(a, &compute.ctx);
-        compute.embedding_gemma2.policy.native_vision = source_native;
-        compute.embedding_gemma2.policy.packed_projections = !source_native;
-        compute.embedding_gemma2.policy.fused_backbone = false;
-        const replay_before = compute.embedding_gemma2.vision_graph_replays;
-        var source_values: [24 * 768]f32 = undefined;
-        for (0..3) |iteration| {
-            for (&source_values, 0..) |*value, index| {
-                const row = index / 768;
-                value.* = if (row % 12 >= 9) -@as(f32, @floatFromInt(iteration + 1)) / 4 else @as(f32, @floatFromInt(iteration + 1)) / 2;
-            }
-            const input = try cb.fromFloat32Shape(&source_values, &.{ 24, 768 });
-            defer cb.free(input);
-            const output = (try runEmbeddingGemma2SourceVisionTowerOp(&compute, input, 9, 12, 3, 3, 2, null)).?;
-            defer cb.free(output);
-            const actual = try cb.toFloat32(output, a);
-            defer a.free(actual);
-            try std.testing.expectEqualSlices(f32, &source_values, actual);
-        }
-        try std.testing.expectEqual(replay_before + 2, compute.embedding_gemma2.vision_graph_replays);
-        const source_arena = &compute.embedding_gemma2.execution.arenas[0];
-        try std.testing.expectEqual(@as(usize, 12), source_arena.sequence);
-        try std.testing.expectEqual(@as(u8, 1), source_arena.mask_kind);
-        try std.testing.expect(source_arena.geometry_ready);
-        try std.testing.expectEqual(!source_native, source_arena.buffers[10].len != 0);
-        const backing = source_arena.buffers[0];
-        try std.testing.expect(!backing.borrowed and backing.allocation_bytes == source_arena.bytes());
-        for (source_arena.buffers[1..]) |view| {
-            if (view.len == 0) continue;
-            try std.testing.expect(view.borrowed and view.allocation_token == null);
-            try std.testing.expect(view.ptr >= backing.ptr and view.ptr + view.len <= backing.ptr + backing.allocation_bytes);
-        }
-    }
 }
 
 test "embeddinggemma2 CUDA model constants keep independent admission through borrowers and allocation failures" {
@@ -61431,27 +61317,6 @@ test "CUDA source audio cold metadata requires retained convolution without prob
     try std.testing.expectEqual(ops.SourceScalarStorage.full_f32, sourceScalarStorageOp(&compute, .audio));
     // Complete-audio fallback does not alter independent text arithmetic.
     try std.testing.expectEqual(ops.SourceScalarStorage.bf16, sourceScalarStorageOp(&compute, .linear));
-}
-
-test "efficient prefix vision capture preflight precedes weights allocation and provider access" {
-    var compute = metadataOnlyTestCompute();
-    compute.capability_profile = .embedding_gemma2;
-    compute.cublaslt = @as(@import("cublaslt.zig").CublasLt, undefined);
-    compute.ctx.info.compute_major = 8;
-    compute.ctx.info.compute_minor = 0;
-    compute.embedding_gemma2.policy = .{ .prefix_rf_q64_k64 = true };
-    var shape = [_]i64{ 2, 768 };
-    var input = CudaTensor{ .buffer = .{ .ptr = 0x1000, .len = 2 * 768 * 4 }, .dtype = .f32, .shape = &shape, .elem_count = 2 * 768 };
-    const ct: CT = @ptrCast(&input);
-    // The allocator, weight maps, module and driver remain poison. Each debug
-    // flag independently refuses external capture without reading any of them.
-    for ([_]bool{ false, true }) |context_flag| {
-        compute.debug_cuda_graph_capture_active = !context_flag;
-        compute.ctx.debug_graph_capture_active = context_flag;
-        try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, runEmbeddingGemma2SourceVisionTowerOp(&compute, ct, 1, 2, 1, 1, 1, null));
-        // Geometry errors retain precedence over capture/provider inspection.
-        try std.testing.expectError(error.InvalidEmbeddingGemma2VisionShape, runEmbeddingGemma2SourceVisionTowerOp(&compute, ct, 2, 2, 1, 1, 1, null));
-    }
 }
 
 test "efficient prefix source vision funds only the selected arena workspace" {

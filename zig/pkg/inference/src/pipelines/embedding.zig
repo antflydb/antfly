@@ -856,7 +856,7 @@ pub const EmbeddingPipeline = struct {
                 expanded.sequence = prepared.sequence;
                 expanded.preprocessing_complete = true;
                 try stage.retain(expanded);
-                const result = try stage.runResidentEmbeddingEncoder(allocator, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, prepared.resident_embeddings.?, prepared.attention_mask, 1, prepared.sequence, 768, false);
+                const result = try stage.runPlannedEmbeddingEncoder(allocator, cfg, prepared.resident_embeddings.?, prepared.attention_mask, 1, prepared.sequence, 768, false);
                 self.last_input_tokens +|= prepared.sequence;
                 return result;
             }

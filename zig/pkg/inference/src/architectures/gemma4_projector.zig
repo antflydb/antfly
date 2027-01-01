@@ -194,7 +194,6 @@ const Config = struct {
     head_count: usize,
     direct_unified: bool = false,
     embedding_gemma2_f32_attention: bool = false,
-    require_prepared_vision: bool = false,
     video_batch_after_first: bool = false,
     image_size: usize,
     patch_size: usize,
@@ -891,7 +890,7 @@ pub fn encodeEmbeddingGemma2VideoResident(cb: *const ComputeBackend, allocator: 
             try self.cb.checkExecutionControl();
             const g = self.geometry.?;
             const count = self.pending_count;
-            const sequence = (try sourceVisionSequence(self.cb, self.cfg, g)) orelse g.grid_x * g.grid_y;
+            const sequence = g.grid_x * g.grid_y;
             // Position/tower ownership consumes this combined input. Stage
             // slots remain owned until all reads have entered the stream.
             const input = if (count == 1) self.pending[0].hidden.? else (try self.cb.allocUninitF32Shape(&.{ @intCast(count * sequence), @intCast(self.cfg.vision_hidden) })) orelse return error.UnsupportedVideoBackend;
@@ -1014,11 +1013,6 @@ pub const ProjectorStore = struct {
     gguf: *tensor_store_mod.GgufStore,
     owns_gguf: bool = true,
     diffusion_checkpoint: bool = false,
-    /// Run the tower on the shared vision encoder block's RMS sandwich
-    /// layers through a plan; null takes the backend's default
-    /// (`sandwichTowerDefault`). The dev CLI sets it for its `--tower`
-    /// qualification arms.
-    sandwich_tower: ?bool = null,
     /// Run the audio encoder's layers and output projection as one planned
     /// forward over the ops; null takes the backend's default
     /// (`plannedAudioDefault`). The dev CLI sets it for its `--tower`
@@ -1618,19 +1612,19 @@ pub fn embeddingGemma2VideoBatchCapacityForBackend(width: u32, height: u32, budg
     const scratch = if (metal) try imageScratchBytes(embeddingGemma2ImageConfig(), patches) else try imageLayerScratchBytes(embeddingGemma2ImageConfig(), patches);
     if (scratch > budget) return error.ImageBatchBudgetExceeded;
     const count = @min(@as(usize, 8), budget / @max(@as(usize, 1), scratch));
-    return if (metal) @import("../ops/embedding_vision_plan.zig").capacity(patches, count) else count;
+    return if (metal) @import("../ops/vision_tower_budget.zig").capacity(patches, count) else count;
 }
 
 /// Prepared-video geometry uses the same arena and transient contract as images.
 pub fn embeddingGemma2VideoPreparedScratch(width: u32, height: u32, frames: usize) !usize {
     if (width == 0 or height == 0 or width % 48 != 0 or height % 48 != 0 or frames == 0 or frames > 8) return error.InvalidTensorShape;
-    return @import("../ops/embedding_vision_plan.zig").transientBytes(@as(usize, width / 16) * (height / 16) * frames);
+    return @import("../ops/vision_tower_budget.zig").transientBytes(@as(usize, width / 16) * (height / 16) * frames);
 }
 pub fn embeddingGemma2VideoPreparedCapacity(width: u32, height: u32, budget: usize) !usize {
     var frames: usize = 8;
     while (frames > 0) : (frames -= 1) {
         const scratch = embeddingGemma2VideoPreparedScratch(width, height, frames) catch |err| {
-            if (err == error.InvalidVisionPlan) continue;
+            if (err == error.ImageBatchBudgetExceeded) continue;
             return err;
         };
         if (scratch <= budget) return frames;
@@ -1659,15 +1653,13 @@ pub const VideoBatchInput = union(enum) {
 pub fn encodeVideoBatchInput(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: VideoBatchInput, width: u32, height: u32, frames: usize, required: bool, output: ?CT) !EncodedDeviceImage {
     var cfg = embeddingGemma2ImageConfig();
     cfg.max_image_tokens = 140;
-    cfg.require_prepared_vision = required;
+    _ = required;
     if (frames == 0 or frames > 8) return error.InvalidTensorShape;
     if (source == .gather and source.gather.len != frames) return error.InvalidTensorShape;
     if (width == 0 or height == 0 or width % 48 != 0 or height % 48 != 0) return error.InvalidTensorShape;
     const g = Geometry{ .batches = frames, .width = width, .height = height, .grid_x = width / 16, .grid_y = height / 16, .pooled_x = width / 48, .pooled_y = height / 48 };
     if (g.tokenCount() / frames > 140) return error.InvalidTensorShape;
-    if (required) {
-        if (!try cb.setVisionWorkspace(.{ .rows = frames * g.grid_x * g.grid_y, .hidden = cfg.vision_hidden, .intermediate = cfg.intermediate_size })) return error.PreparedVisionUnavailable;
-    }
+    // The planned tower owns its arena: no prepared vision workspace.
     var store = ProjectorWeights.initHuggingFace(cb, allocator);
     defer store.deinit();
     // Input-only weights and temporaries must drain before the tower: a CPU
@@ -1690,9 +1682,9 @@ pub fn encodeVideoBatchInput(cb: *const ComputeBackend, allocator: std.mem.Alloc
             .gather => |sources| try @import("../ops/metal_compute.zig").MetalCompute.gatherVideoInputs(cb, sources, g.grid_x * g.grid_y, 768),
         };
         defer if (source == .gather) cb.free(input);
-        const projected = if (try sourceVisionSequence(cb, cfg, singleGeometry(g))) |_| try sourcePatchProjection(cb, cfg, input, weight, singleGeometry(g), frames) else try cb.linearNoBias(input, weight, frames * g.grid_x * g.grid_y, 768, cfg.vision_hidden);
+        const projected = try cb.linearNoBias(input, weight, frames * g.grid_x * g.grid_y, 768, cfg.vision_hidden);
         defer cb.free(projected);
-        const positioned = if (try sourceVisionSequence(cb, cfg, singleGeometry(g))) |_| try addPositionEmbeddingsBatchTensor(cb, allocator, &store, cfg, projected, singleGeometry(g), frames) else try addPositionEmbeddingsDevice(cb, allocator, projected, positions, cfg.vision_hidden, g);
+        const positioned = try addPositionEmbeddingsDevice(cb, allocator, projected, positions, cfg.vision_hidden, g);
         errdefer cb.free(positioned);
         try input_frame.finishWithActivationViews();
         break :input_phase positioned;
@@ -1870,81 +1862,6 @@ test "audio cache recipe shares exact execution key and original HF packed names
         var actual: [128]u8 = undefined;
         try std.testing.expectEqualStrings(expected, try AudioCacheRecipe.qkvWeightName(&actual, layer, index));
     };
-}
-
-fn audioCacheRecipe(cb: *const ComputeBackend, cfg: AudioConfig, prepared: []const *const PreparedAudio) !AudioCacheRecipe {
-    if (cb.kind() != .cuda or prepared.len == 0 or prepared.len > audio_schedule.GroupedRows.max_clips) return error.UnsupportedPreparedAudioCache;
-    var recipe = audioCacheConfig(try audioConfigForBackend(cb, cfg));
-    recipe.count = @intCast(prepared.len);
-    for (prepared, 0..) |audio_input, index| {
-        if (audio_input.mel_bins != recipe.mel_bins) return error.InvalidTensorShape;
-        recipe.frames[index] = audio_input.frames;
-    }
-    try recipe.validate();
-    const host = audioHostOps();
-    recipe.frontend_device = !host.features and supportsGemma4LogMel(cb);
-    recipe.force_dft = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_AUDIO_DFT");
-    recipe.force_unfused = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_AUDIO_UNFUSED");
-    recipe.host_ops_empty = std.meta.eql(host, AudioHostOps{});
-    recipe.depthwise_cached = !host.dwconv and !host.resident and (cb.vtable.depthwiseCausalConv1d != null or (prepared.len > 1 and cb.vtable.depthwiseCausalConv1dSegmented != null));
-    recipe.graph_allowed = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null;
-    if (recipe.source_bf16 or !cb.supportsLinearPackedNamed() or host.clamp or !audioQkvFits(try recipe.rows(), recipe.hidden)) return recipe;
-    for (0..recipe.blocks) |layer| {
-        var specs: [3]ClampSpec = undefined;
-        var supported = true;
-        for ([_][]const u8{ "q", "k", "v" }, 0..) |component, index| {
-            var prefix_buffer: [128]u8 = undefined;
-            const prefix = try std.fmt.bufPrint(&prefix_buffer, "a.blk.{d}.attn_{s}", .{ layer, component });
-            switch (try loadResidentScalarClampSpec(cb, prefix)) {
-                .spec => |spec| specs[index] = spec,
-                .unsupported => {
-                    supported = false;
-                    break;
-                },
-            }
-        }
-        if (!supported) continue;
-        for (specs[1..]) |spec| if (spec.input_min != specs[0].input_min or spec.input_max != specs[0].input_max) {
-            supported = false;
-            break;
-        };
-        if (supported) recipe.packed_layers |= @as(u16, 1) << @intCast(layer);
-    }
-    return recipe;
-}
-
-const AudioCacheLease = struct {
-    scope: ops.EmbeddingCacheScope = .{},
-    recipe: ?AudioCacheRecipe = null,
-
-    fn close(self: *AudioCacheLease, allocator: std.mem.Allocator) void {
-        self.scope.close();
-        if (self.recipe) |recipe| if (recipe.workspace) |workspace| allocator.free(workspace.events);
-        self.* = .{};
-    }
-
-    fn admitted(self: *const AudioCacheLease) ?*const AudioCacheRecipe {
-        return if (self.recipe) |*recipe| recipe else null;
-    }
-};
-
-fn beginAudioCache(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: AudioConfig, prepared: []const *const PreparedAudio) !AudioCacheLease {
-    if (cb.kind() != .cuda) return .{};
-    const stage = cb.embedding_stage orelse return .{}; // explicit legacy/nonStage route
-    if (stage.audio_cache_fn == null) return .{};
-    // Invalid/empty input keeps its original numerical validation result and
-    // creates no cache payload. Supported actual prepared inputs have rows.
-    for (prepared) |value| if (value.frames == 0) return .{};
-    var recipe = try audioCacheRecipe(cb, cfg, prepared);
-    if (!platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_AUDIO_OBSERVE_WORKSPACE")) {
-        recipe.workspace = GroupedAudioDeclaration.compile(cb, allocator, recipe) catch |err| switch (err) {
-            error.UnsupportedGroupedAudioWorkspace => null,
-            else => return err,
-        };
-    }
-    errdefer if (recipe.workspace) |workspace| allocator.free(workspace.events);
-    const scope = try stage.audioCache(cb, recipe, &.{});
-    return .{ .scope = scope, .recipe = recipe };
 }
 
 fn audioConfigForBackend(cb: *const ComputeBackend, declared: AudioConfig) !AudioConfig {
@@ -2136,8 +2053,6 @@ pub const ResidentEncodedAudio = struct {
 };
 pub fn encodePreparedEmbeddingGemma2AudioBatchResident(cb: *const ComputeBackend, a: std.mem.Allocator, prepared: []const *const PreparedAudio) !ResidentProjectedImages {
     if (prepared.len == 0 or prepared.len > audio_schedule.GroupedRows.max_clips) return error.InvalidInputShape;
-    var cache = try beginAudioCache(cb, a, embeddingGemma2AudioConfig(), prepared);
-    defer cache.close(a);
     var storage = try ops.AudioStorageScope.begin(cb);
     errdefer storage.close();
     const lengths = try a.alloc(usize, prepared.len);
@@ -2152,7 +2067,7 @@ pub fn encodePreparedEmbeddingGemma2AudioBatchResident(cb: *const ComputeBackend
         count = try audioFeatureCohort(cb, a, prepared, &features);
         for (pointers[0..count], 0..) |*pointer, i| pointer.* = &features[i];
         // The outer storage lease also covers feature preparation; the cohort borrows it.
-        break :encode try encodeAudioFeatureCohortResidentWithinStorage(cb, a, &weights, try audioConfigForBackend(cb, embeddingGemma2AudioConfig()), pointers[0..count], lengths, &storage, cache.admitted());
+        break :encode try encodeAudioFeatureCohortResidentWithinStorage(cb, a, &weights, try audioConfigForBackend(cb, embeddingGemma2AudioConfig()), pointers[0..count], lengths, &storage);
     };
     errdefer cb.free(result.embeddings);
     try storage.finish();
@@ -2174,13 +2089,11 @@ fn audioFeatureCohort(cb: *const ComputeBackend, a: std.mem.Allocator, prepared:
 }
 
 pub fn encodePreparedEmbeddingGemma2AudioResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, prepared: *const PreparedAudio) !ResidentEncodedAudio {
-    var cache = try beginAudioCache(cb, allocator, embeddingGemma2AudioConfig(), &.{prepared});
-    defer cache.close(allocator);
     var weights = ProjectorWeights.initHuggingFace(cb, allocator);
     defer weights.deinit();
     var features = try audioFeaturesFromPrepared(cb, allocator, prepared);
     defer features.deinit();
-    return encodeAudioFeatureCohortResident(cb, allocator, &weights, embeddingGemma2AudioConfig(), &.{&features}, null, cache.admitted());
+    return encodeAudioFeatureCohortResident(cb, allocator, &weights, embeddingGemma2AudioConfig(), &.{&features}, null);
 }
 
 const ClampSpec = struct {
@@ -2600,30 +2513,27 @@ pub fn encodeEmbeddingGemma2AudioResidentBounded(cb: *const ComputeBackend, allo
 }
 
 fn encodeSingleAudioResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, audio_bytes: []const u8) !ResidentEncodedAudio {
-    var cache = AudioCacheLease{};
-    defer cache.close(allocator);
     var features = if (store.huggingface and cb.kind() == .cuda) bounded: {
         var prepared = try prepareAudioCpuBounded(allocator, audio_bytes, cfg.audio_decode_options, cfg.mel_bins, cfg.reject_audio_truncation, !audioHostOps().features and supportsGemma4LogMel(cb), cfg.max_audio_samples, cfg.max_audio_decode_working_bytes, true);
         defer prepared.deinit();
-        cache = try beginAudioCache(cb, allocator, cfg, &.{&prepared});
         break :bounded try audioFeaturesFromPrepared(cb, allocator, &prepared);
     } else try prepareGemma4AudioFeatures(cb, allocator, audio_bytes, cfg);
     defer features.deinit();
-    return encodeAudioFeatureCohortResident(cb, allocator, store, cfg, &.{&features}, null, cache.admitted());
+    return encodeAudioFeatureCohortResident(cb, allocator, store, cfg, &.{&features}, null);
 }
 
 /// Each conformer sees one clip's mask/context. Only its compact projected rows
 /// escape, still resident for a subsequent multi-row embedding encoder call.
 fn encodeAudioFeaturesResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, features: *AudioFeatures) !ResidentEncodedAudio {
-    return encodeAudioFeatureCohortResident(cb, allocator, store, cfg, &.{features}, null, null);
+    return encodeAudioFeatureCohortResident(cb, allocator, store, cfg, &.{features}, null);
 }
 
-fn encodeAudioFeatureCohortResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, declared_cfg: AudioConfig, features_list: []const *AudioFeatures, lengths: ?[]usize, admitted_recipe: ?*const AudioCacheRecipe) !ResidentEncodedAudio {
+fn encodeAudioFeatureCohortResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, declared_cfg: AudioConfig, features_list: []const *AudioFeatures, lengths: ?[]usize) !ResidentEncodedAudio {
     const cfg = try audioConfigForBackend(cb, declared_cfg);
     if (features_list.len == 0 or features_list.len > 4 or (lengths != null and lengths.?.len != features_list.len)) return error.InvalidInputShape;
     var storage = try ops.AudioStorageScope.begin(cb);
     errdefer storage.close();
-    const resident = try encodeAudioFeatureCohortResidentWithinStorage(cb, allocator, store, cfg, features_list, lengths, &storage, admitted_recipe);
+    const resident = try encodeAudioFeatureCohortResidentWithinStorage(cb, allocator, store, cfg, features_list, lengths, &storage);
     errdefer cb.free(resident.embeddings);
     try storage.finish();
     return resident;
@@ -2631,7 +2541,10 @@ fn encodeAudioFeatureCohortResident(cb: *const ComputeBackend, allocator: std.me
 
 // Only the owning wrapper above and the prepared-batch lexical storage owner
 // call this helper. It borrows their bank and never begins or retires storage.
-fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, features_list: []const *AudioFeatures, lengths: ?[]usize, storage: *ops.AudioStorageScope, admitted_recipe: ?*const AudioCacheRecipe) !ResidentEncodedAudio {
+fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, features_list: []const *AudioFeatures, lengths: ?[]usize, storage: *ops.AudioStorageScope) !ResidentEncodedAudio {
+    // The caller's audio storage scope spans the forward; nothing here
+    // parks or retires it.
+    _ = storage;
     if (features_list.len == 0 or features_list.len > 4 or (lengths != null and lengths.?.len != features_list.len)) return error.InvalidInputShape;
     const features = features_list[0];
     const cohort = features_list.len > 1;
@@ -2657,7 +2570,9 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     // runtime submits once instead of committing and waiting after every
     // op. The frame is owned only here; a caller that already composes one
     // keeps it.
-    const planned_audio = if (store.owner) |owner| (owner.planned_audio orelse plannedAudioDefault(cb.kind())) and store.gguf != null and !cohort else false;
+    // Every store (GGUF, EmbeddingGemma 2's checkpoint, a compiled
+    // program's resident weights) and every cohort takes the planned encoder.
+    const planned_audio = if (store.owner) |owner| owner.planned_audio orelse plannedAudioDefault(cb.kind()) else plannedAudioDefault(cb.kind());
     var frame = try Submission.beginIfNeeded(cb, !cohort and cb.kind() == .metal and gemma4AudioEncoderFrameEnabled());
     errdefer frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
 
@@ -2686,103 +2601,26 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     var layer_inputs = try AudioLayerInputs.initCached(cb, allocator, store, cfg, subsampled.valid_mask, subsampled.segments);
     defer layer_inputs.deinit(cb);
 
-    const grouped_frames = cohort and cb.kind() == .metal and store.huggingface and cfg.exclude_farthest_key and
-        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame() and !profile_enabled and std.meta.eql(audioHostOps(), AudioHostOps{}) and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null and
-        !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_AUDIO");
-    const frame_plan = if (grouped_frames) audio_schedule.audioFramePlan(subsampled.seq_len, cfg.audio_hidden, cfg.intermediate_size) else audio_schedule.AudioFramePlan{};
-    const cohort_layer_span = if (grouped_frames) frame_plan.layers else 1;
-    var defer_audio_arena = false;
-    const schedule_span = if (cohort) cohort_layer_span else @max(cfg.block_count, 1);
-    const schedule_count = if (cohort) @divCeil(cfg.block_count, schedule_span) else @as(usize, @intFromBool(cfg.block_count != 0));
-    const fits_retained_schedules = schedule_count <= audio_schedule.retained_plan_capacity;
-    if (!planned_audio and cb.kind() == .metal and fits_retained_schedules and audioExecutionEligible(cb, store, cfg, &layer_inputs)) {
-        if (cb.embedding_stage) |stage| if (stage.audio_scratch_fn) |prepare| {
-            const Boundary = struct {
-                store: *ProjectorWeights,
-                frame: *Submission,
-
-                fn quiesce(raw: *anyopaque) !void {
-                    const self: *@This() = @ptrCast(@alignCast(raw));
-                    try self.frame.finish();
-                    // The completed subsampler's weight handles belong to the
-                    // current compute owner. Only independent tensors cross.
-                    self.store.deinit();
-                }
-            };
-            var boundary = Boundary{ .store = store, .frame = &frame };
-            const restart_frame = frame.owns;
-            var keys: [audio_schedule.retained_plan_capacity]u64 = undefined;
-            const recipe = audioCacheConfig(cfg);
-            for (keys[0..schedule_count], 0..) |*key, index| {
-                const start = index * schedule_span;
-                const end = start + @min(cfg.block_count - start, schedule_span);
-                key.* = recipe.key(layer_inputs.segments, start, end);
-            }
-            const values = audioExecutionInputs(hidden, &layer_inputs);
-            defer_audio_arena = try prepare(stage.ptr, cb, keys[0..schedule_count], &values, .{
-                .storage = storage,
-                .owns_active_frame = frame.owns,
-                .context = &boundary,
-                .quiesce = Boundary.quiesce,
-            });
-            if (restart_frame and !frame.owns) frame = try Submission.begin(cb);
-        };
-    }
-    const pipelined = grouped_frames and frame_plan.in_flight == 2 and cb.decoderRuntimeSetPipelinedFrames(true);
-    var pending: PendingSubmission = .{ .backend = cb };
     var frame_snapshot: ?CT = null;
     errdefer if (frame_snapshot) |snapshot| cb.free(snapshot);
     // Drain before publishing or releasing a snapshot, layer inputs, or cached weights.
-    defer {
-        frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
-        pending.wait() catch {
-            if (pending.active) platform.inference_process_supervisor.restartWorker();
-        };
-        if (pipelined) _ = cb.decoderRuntimeSetPipelinedFrames(false);
-    }
+    defer frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
 
     // The planned forward runs the layers and the output projection as one
     // submission. The subsampler's ops share the encoder frame, which
-    // completes before the plan reads their rows.
+    // completes before the plan reads their rows. The unplanned arm (a
+    // store's `planned_audio = false`, a reference) runs the same ops.
     const planned_projection: ?CT = if (planned_audio) planned: {
         try frame.finish();
         break :planned try plannedAudioEncoder(cb, allocator, store, cfg, hidden, &layer_inputs, subsampled.segments, subsampled.seq_len);
     } else null;
-    const planned = if (planned_audio)
-        null
-    else if (cb.kind() == .metal and cohort) null else try tryAudioExecutionRange(cb, allocator, store, cfg, hidden, &layer_inputs, 0, cfg.block_count, defer_audio_arena, admitted_recipe);
-    if (planned) |next| {
+    if (planned_projection == null) {
+        const next = try runAudioLayers(cb, allocator, store, cfg, hidden, &layer_inputs, 0, cfg.block_count);
         cb.free(hidden);
         hidden = next;
     }
-    var layer: usize = 0;
-    if (planned == null and planned_projection == null) while (layer < cfg.block_count) {
-        try cb.checkExecutionControl();
-        const end = @min(cfg.block_count, layer + cohort_layer_span);
-        if (cohort and cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame()) frame = if (pipelined) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-        const grouped = if (cohort and cb.kind() == .metal and fits_retained_schedules) try tryAudioExecutionRange(cb, allocator, store, cfg, hidden, &layer_inputs, layer, end, defer_audio_arena, null) else null;
-        const next = grouped orelse try runAudioLayers(cb, allocator, store, cfg, hidden, &layer_inputs, layer, end);
-        cb.free(hidden);
-        hidden = next;
-        layer = end;
-        // One frame holds the whole encoder: stream each layer so the device
-        // starts while the host encodes the next.
-        if (!cohort and frame.owns) cb.decoderRuntimeStreamFrame();
-        if (cohort and frame.owns and (layer % frame_plan.layers == 0 or layer == cfg.block_count)) {
-            if (pipelined) {
-                try frame.submitWithActivationViews(&pending);
-            } else {
-                try frame.finishWithActivationViews();
-            }
-        }
-        store.releaseCompletedNativeLayer();
-        if (@import("builtin").is_test) {
-            var name_buf: [128]u8 = undefined;
-            try embeddingGemma2StageTensor(cb, allocator, try fmt(&name_buf, "audio_layer_{d}", .{layer - 1}), hidden);
-        }
-    };
 
-    if (cohort and cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame()) frame = if (pipelined) try Submission.beginPipelined(cb) else try Submission.begin(cb);
+    if (cohort and cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame()) frame = try Submission.begin(cb);
     const projected = planned_projection orelse try audioOutputProjection(cb, allocator, store, cfg, hidden, layer_inputs.ones, subsampled.segments, subsampled.seq_len, true);
     cb.free(hidden);
     hidden_live = false;
@@ -2820,10 +2658,6 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
                 frame_snapshot = try cb.takeRows(projected, rows, rows.len, cfg.text_hidden);
             }
         }
-    }
-    if (pending.active) {
-        if (frame.owns) try cb.detachFrameActivationViews();
-        try pending.wait();
     }
     if (frame.owns) {
         try frame.finish();
@@ -4351,7 +4185,6 @@ pub fn prepareEmbeddingGemma2RasterForBackend(a: std.mem.Allocator, raster: antf
 pub const ImageBatchOptions = struct {
     max_batch: usize = 4,
     max_patch_tokens: usize = 10080,
-    require_prepared_vision: bool = false,
     max_scratch_bytes: usize = 768 * 1024 * 1024,
     pub fn validate(self: ImageBatchOptions) !void {
         if (self.max_batch == 0 or self.max_batch > 8 or self.max_patch_tokens == 0 or self.max_scratch_bytes == 0) return error.InvalidImageBatch;
@@ -4376,227 +4209,6 @@ fn imageLayerScratchBytes(cfg: Config, patches: usize) !usize {
     const attention = std.math.mul(usize, std.math.mul(usize, patches, patches) catch return error.InvalidImageBatch, @min(cfg.head_count, cfg.source_score_planes)) catch return error.InvalidImageBatch;
     const activations_count = std.math.mul(usize, patches, (std.math.add(usize, std.math.mul(usize, cfg.vision_hidden, 12) catch return error.InvalidImageBatch, std.math.mul(usize, cfg.intermediate_size, 3) catch return error.InvalidImageBatch) catch return error.InvalidImageBatch)) catch return error.InvalidImageBatch;
     return std.math.mul(usize, std.math.add(usize, attention, activations_count) catch return error.InvalidImageBatch, 4) catch return error.InvalidImageBatch;
-}
-
-/// Scratch a tower layer may hold while the layer ahead of it is still in
-/// flight (see `encodePositionedBatchResidentInto`). On an M4 Max a 2,520-patch
-/// image through a 768-wide, 12-head tower (estimate 490 MB) gained 16 ms of
-/// 180 for 64 to 110 MB of peak footprint; through a 1,152-wide, 16-head
-/// tower (estimate 676 MB) it gained nothing measurable for 390 MB.
-const chained_layer_scratch_limit: usize = 512 * 1024 * 1024;
-
-fn chainedLayerFits(cfg: Config, patches: usize, batch: usize) !bool {
-    const scratch = std.math.mul(usize, try imageLayerScratchBytes(cfg, patches), batch) catch return error.InvalidImageBatch;
-    return scratch <= chained_layer_scratch_limit;
-}
-
-fn deferTowerFrameWait(cb: *const ComputeBackend) bool {
-    if (comptime !@import("build_options").enable_metal) return false;
-    return @import("../ops/metal_compute.zig").MetalCompute.deferSubmittedFrameWait(cb);
-}
-
-/// Submit a tower's last frame behind the layer still in flight and leave
-/// its wait to the runtime; a backend that cannot defer a wait is waited
-/// for here. Either way `pending` holds nothing when this returns.
-fn submitTowerTail(cb: *const ComputeBackend, tail: *Submission, pending: *PendingSubmission) !void {
-    try tail.submitWithActivationViews(pending);
-    if (deferTowerFrameWait(cb)) pending.active = false else try pending.wait();
-}
-
-test "a tower's tail frame is submitted behind the layer in flight and waited for where no wait can be deferred" {
-    try built_architectures.skipUnless(.gpt);
-    const Probe = struct {
-        active: bool = false,
-        submitted: bool = false,
-        log: [8]u8 = undefined,
-        len: usize = 0,
-        fn note(self: *@This(), what: u8) void {
-            self.log[self.len] = what;
-            self.len += 1;
-        }
-        fn begin(ptr: *anyopaque) !bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.active = true;
-            return true;
-        }
-        fn activeFrame(ptr: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.active;
-        }
-        fn submittedFrame(ptr: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.submitted;
-        }
-        fn submit(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try std.testing.expect(self.active and !self.submitted);
-            self.active = false;
-            self.submitted = true;
-            self.note('s');
-        }
-        fn wait(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.submitted = false;
-            self.note('w');
-        }
-        fn cancel(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.active = false;
-            self.note('c');
-        }
-        fn detach(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.note('d');
-        }
-        fn backendKind(_: *anyopaque) ops.BackendKind {
-            return .native;
-        }
-    };
-    var probe = Probe{};
-    var table: ComputeBackend.VTable = undefined;
-    table.backendKind = Probe.backendKind;
-    table.regions = .{ .commands = .{ .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .submitAndWaitFrame = Probe.submit, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .hasSubmittedFrame = Probe.submittedFrame, .cancelFrame = Probe.cancel, .detachActivationViews = Probe.detach } };
-    const backend = ComputeBackend{ .ptr = &probe, .vtable = &table };
-
-    // The layer ahead is in flight; the tail holds the last layer and the
-    // projection in one open frame.
-    var layer = try Submission.beginPipelined(&backend);
-    var pending = PendingSubmission{ .backend = &backend };
-    try layer.submitInto(&pending);
-    var tail = try Submission.beginPipelined(&backend);
-    try std.testing.expect(tail.owns and pending.active);
-    try submitTowerTail(&backend, &tail, &pending);
-    // Views detached, the layer ahead waited for, the tail submitted, and
-    // (this backend defers nothing) the tail waited for.
-    try std.testing.expectEqualStrings("sdwsw", probe.log[0..probe.len]);
-    try std.testing.expect(!pending.active and !tail.owns and !probe.active and !probe.submitted);
-    tail.deinit();
-    try std.testing.expectEqualStrings("sdwsw", probe.log[0..probe.len]);
-}
-
-/// Whether a tower runs as chained one-layer frames, as far as the request
-/// decides it: the runtime's frame state is the caller's to check.
-fn chainedTowerSelected(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, patches: usize, batch: usize) !bool {
-    if (cb.kind() != .metal or store.gguf == null or store.metalDiffusionSource()) return false;
-    // A tower that groups its own frames is not chained.
-    if (cfg.embedding_gemma2_f32_attention and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null) return false;
-    return try chainedLayerFits(cfg, patches, batch) and
-        !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE");
-}
-
-/// The first frame of a chained tower, opened before the patch projection
-/// and the position rows so that they are encoded into it. Each of them was
-/// a command buffer the host waited for (ten for one image), with the device
-/// idle between them.
-const TowerLead = struct {
-    frame: Submission,
-
-    fn begin(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, geometry: Geometry, batch: usize) !TowerLead {
-        var lead = TowerLead{ .frame = .{ .backend = cb } };
-        // The sandwich tower's plan owns its frames.
-        if (sandwichTowerSelected(store, cfg)) return lead;
-        if (!try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) or
-            cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
-            !cb.decoderRuntimeSetPipelinedFrames(true)) return lead;
-        errdefer _ = cb.decoderRuntimeSetPipelinedFrames(false);
-        lead.frame = try Submission.beginPipelined(cb);
-        if (!lead.frame.owns) _ = cb.decoderRuntimeSetPipelinedFrames(false);
-        return lead;
-    }
-
-    /// The tower takes the open frame as its first layer's.
-    fn take(self: *TowerLead) Submission {
-        const frame = self.frame;
-        self.frame = .{ .backend = frame.backend };
-        return frame;
-    }
-
-    /// Cancel a frame the tower never took.
-    fn deinit(self: *TowerLead) void {
-        if (!self.frame.owns) return;
-        const cb = self.frame.backend;
-        self.frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
-        _ = cb.decoderRuntimeSetPipelinedFrames(false);
-    }
-};
-
-test "a tower lead frame is cancelled once unless the tower takes it" {
-    try built_architectures.skipUnless(.gpt);
-    const Probe = struct {
-        active: bool = false,
-        pipelined: bool = false,
-        starts: usize = 0,
-        cancels: usize = 0,
-        fn begin(ptr: *anyopaque) !bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.starts += 1;
-            self.active = true;
-            return true;
-        }
-        fn activeFrame(ptr: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.active;
-        }
-        fn submittedFrame(_: *anyopaque) bool {
-            return false;
-        }
-        fn submit(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.active = false;
-        }
-        fn wait(_: *anyopaque) !void {}
-        fn cancel(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.cancels += 1;
-            self.active = false;
-        }
-        fn setPipelined(ptr: *anyopaque, enabled: bool) bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.pipelined = enabled;
-            return true;
-        }
-    };
-    var probe = Probe{};
-    var table: ComputeBackend.VTable = undefined;
-    table.regions = .{ .commands = .{ .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .submitAndWaitFrame = Probe.submit, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .hasSubmittedFrame = Probe.submittedFrame, .cancelFrame = Probe.cancel, .setPipelinedFrames = Probe.setPipelined } };
-    const backend = ComputeBackend{ .ptr = &probe, .vtable = &table };
-
-    // A setup failure before the tower: the frame is cancelled and frames
-    // stop being pipelined.
-    probe.pipelined = true;
-    var abandoned = TowerLead{ .frame = try Submission.beginPipelined(&backend) };
-    try std.testing.expect(abandoned.frame.owns and probe.active);
-    abandoned.deinit();
-    abandoned.deinit();
-    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
-    try std.testing.expect(!probe.active and !probe.pipelined);
-
-    // The tower takes the frame: the lead has nothing left to cancel, and
-    // the pipelined setting is the tower's to clear.
-    probe.pipelined = true;
-    var taken = TowerLead{ .frame = try Submission.beginPipelined(&backend) };
-    var frame = taken.take();
-    try std.testing.expect(frame.owns and !taken.frame.owns);
-    taken.deinit();
-    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
-    try std.testing.expect(probe.active and probe.pipelined);
-    try frame.finish();
-    try std.testing.expect(!probe.active);
-    try std.testing.expectEqual(@as(usize, 2), probe.starts);
-}
-
-test "a queued vision layer is bounded by its scratch estimate" {
-    try built_architectures.skipUnless(.gpt);
-    // The 768-wide, 12-head generation tower at its largest image.
-    var cfg = embeddingGemma2ImageConfig();
-    try std.testing.expect(try chainedLayerFits(cfg, 2520, 1));
-    try std.testing.expect(!try chainedLayerFits(cfg, 2520, 2));
-    // The 1,152-wide, 16-head tower at the same image.
-    cfg.vision_hidden = 1152;
-    cfg.intermediate_size = 4304;
-    cfg.head_count = 16;
-    try std.testing.expect(!try chainedLayerFits(cfg, 2520, 1));
-    try std.testing.expect(try chainedLayerFits(cfg, 1024, 1));
 }
 
 fn visionLayerGroup(cfg: Config, patches: usize) !usize {
@@ -4627,40 +4239,14 @@ pub fn embeddingGemma2PreparedScratch(images: []const PreparedImage, limit: usiz
     return @min(sum, limit);
 }
 
-/// Minimum tower budget for one source-padded image. The batch slicer can
-/// split a cohort, but cannot split the source GEMM rows of an individual image.
-pub fn embeddingGemma2SourceVisionScratch(images: []const PreparedImage) !usize {
-    const cfg = embeddingGemma2ImageConfig();
-    var peak: usize = 0;
-    for (images) |item| {
-        const physical = try sourceVisionPhysicalRows(cfg, item.geometry);
-        peak = @max(peak, try imageScratchBytes(cfg, physical));
-    }
-    return peak;
-}
-
-/// Additional CUDA source pooling bank: physical source rows, full pooled
-/// output and original BLAS workspace. Serialized images reuse one bank.
-pub fn embeddingGemma2SourcePoolScratch(images: []const PreparedImage, selected: bool) !usize {
-    if (!selected) return 0;
-    var peak: usize = 0;
-    const cfg = embeddingGemma2ImageConfig();
-    for (images) |prepared| {
-        const g = prepared.geometry;
-        const plan = try @import("../ops/cuda/spatial_pool_f32.zig").Plan.resolve(.{ .batch = 1, .grid_x = @intCast(g.grid_x), .grid_y = @intCast(g.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .physical_rows = @intCast(cfg.maxPatchCount()), .publication = .bf16_mean_scaled });
-        peak = @max(peak, plan.bytes);
-    }
-    return peak;
-}
-
 /// Shared header/execution estimate for a uniform geometry. Includes all
 /// retained projections and the largest bounded tower cohort, never a dense
 /// score matrix. Header planners may use maximum axes/count conservatively.
 pub fn embeddingGemma2GeometryPlanScratch(patches: usize, tokens: usize, count: usize) !usize {
     if (count == 0 or count > 8) return error.InvalidImageBatch;
-    const take = @import("../ops/embedding_vision_plan.zig").capacity(patches, @min(count, 4));
-    if (take == 0) return error.PreparedVisionUnavailable;
-    return try std.math.add(usize, try @import("../ops/embedding_vision_plan.zig").transientBytes(take * patches), try std.math.mul(usize, try std.math.mul(usize, count, tokens), 512 * 4));
+    const take = @import("../ops/vision_tower_budget.zig").capacity(patches, @min(count, 4));
+    if (take == 0) return error.ImageBatchBudgetExceeded;
+    return try std.math.add(usize, try @import("../ops/vision_tower_budget.zig").transientBytes(take * patches), try std.math.mul(usize, try std.math.mul(usize, count, tokens), 512 * 4));
 }
 
 pub fn embeddingGemma2PreparedPlanScratch(images: []const PreparedImage) !usize {
@@ -4670,11 +4256,11 @@ pub fn embeddingGemma2PreparedPlanScratch(images: []const PreparedImage) !usize 
     while (first < images.len) {
         const g = images[first].geometry;
         const patches = g.grid_x * g.grid_y;
-        const capacity = @import("../ops/embedding_vision_plan.zig").capacity(patches, 4);
-        if (capacity == 0) return error.PreparedVisionUnavailable;
+        const capacity = @import("../ops/vision_tower_budget.zig").capacity(patches, 4);
+        if (capacity == 0) return error.ImageBatchBudgetExceeded;
         var count: usize = 0;
         while (first + count < images.len and count < capacity and std.meta.eql(g, images[first + count].geometry)) : (count += 1) {}
-        peak = @max(peak, try @import("../ops/embedding_vision_plan.zig").transientBytes(count * patches));
+        peak = @max(peak, try @import("../ops/vision_tower_budget.zig").transientBytes(count * patches));
         output = try std.math.add(usize, output, count * g.tokenCount() * 512 * 4);
         first += count;
     }
@@ -4715,12 +4301,15 @@ fn imageCohortCapacity(cfg: Config, g: Geometry, options: ImageBatchOptions, met
     if (patches == 0) return error.InvalidImageBatch;
     // Conservative dense-attention and activation estimate; providers may use
     // less scratch, but a larger batch must fit this bound before execution.
-    const scratch = if (options.require_prepared_vision) try @import("../ops/embedding_vision_plan.zig").transientBytes(patches) else try imageScratchBytes(cfg, patches);
-    const model_capacity = if (metal and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN") and cfg.embedding_gemma2_f32_attention and cfg.vision_hidden == 768 and cfg.intermediate_size == 3072) @import("../ops/embedding_vision_plan.zig").capacity(patches, options.max_batch) else options.max_batch;
+    // EmbeddingGemma 2's planned tower on Metal is bounded by its activation
+    // budget (`vision_tower_budget`); other towers by the dense estimate.
+    const budget = @import("../ops/vision_tower_budget.zig");
+    const bounded = metal and cfg.embedding_gemma2_f32_attention and cfg.vision_hidden == 768 and cfg.intermediate_size == 3072;
+    const model_capacity = if (bounded) budget.capacity(patches, options.max_batch) else options.max_batch;
     var capacity = @min(model_capacity, options.max_patch_tokens / patches);
-    if (options.require_prepared_vision) {
-        while (capacity > 0 and try @import("../ops/embedding_vision_plan.zig").transientBytes(capacity * patches) > options.max_scratch_bytes) capacity -= 1;
-    } else capacity = @min(capacity, options.max_scratch_bytes / @max(scratch, 1));
+    if (bounded) {
+        while (capacity > 0 and try budget.transientBytes(capacity * patches) > options.max_scratch_bytes) capacity -= 1;
+    } else capacity = @min(capacity, options.max_scratch_bytes / @max(try imageScratchBytes(cfg, patches), 1));
     if (capacity == 0) return error.ImageBatchBudgetExceeded;
     return capacity;
 }
@@ -4790,23 +4379,13 @@ pub fn imageCohortPlan(source: *const ProjectorStore, geometries: []const Geomet
     return peak;
 }
 
-/// Split only the selected source cohort by its actual full-plane footprint.
-/// The original valid-row admission remains an additional independent bound.
 fn sourceImageBatchCount(cb: *const ComputeBackend, cfg: Config, prepared: []const PreparedImage, options: ImageBatchOptions) !usize {
-    const old = try imageBatchCount(cfg, prepared[0..@min(prepared.len, options.max_batch)], options, cb.kind() == .metal);
-    if (old == 0) return 0;
-    const physical = try sourceVisionSequence(cb, cfg, prepared[0].geometry) orelse return old;
-    const scratch = try imageScratchBytes(cfg, physical);
-    const pool = if (try cb.sourceScalarStorage(.linear) == .bf16) try embeddingGemma2SourcePoolScratch(prepared[0..1], true) else 0;
-    const capacity = @min(old, @min(options.max_patch_tokens / physical, (options.max_scratch_bytes -| pool) / @max(scratch, 1)));
-    if (capacity == 0) return error.ImageBatchBudgetExceeded;
-    return capacity;
+    return imageBatchCount(cfg, prepared[0..@min(prepared.len, options.max_batch)], options, cb.kind() == .metal);
 }
 
 fn encodePreparedImagesWithWeights(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, prepared: []const PreparedImage, options: ImageBatchOptions) !ProjectedImages {
     try options.validate();
-    var execution_cfg = cfg;
-    execution_cfg.require_prepared_vision = options.require_prepared_vision;
+    const execution_cfg = cfg;
     var embeddings = std.ArrayList(f32).empty;
     errdefer embeddings.deinit(allocator);
     const lengths = try allocator.alloc(usize, prepared.len);
@@ -4915,8 +4494,7 @@ fn qualifyPortableVideoProjection(backend: @import("../backends/backends.zig").B
 fn projectPreparedSequence(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *ProjectorWeights, cfg: Config, prepared: []const PreparedImage, options: ImageBatchOptions, reuse_batches: bool) !ResidentProjectedImages {
     try options.validate();
     if (prepared.len == 0) return error.InvalidImageBatch;
-    var execution_cfg = cfg;
-    execution_cfg.require_prepared_vision = options.require_prepared_vision;
+    const execution_cfg = cfg;
     const lengths = try a.alloc(usize, prepared.len);
     errdefer a.free(lengths);
     var total: usize = 0;
@@ -5042,10 +4620,6 @@ fn encodePreparedImageBatchResident(cb: *const ComputeBackend, allocator: std.me
     if (cfg.direct_unified) return encodePreparedUnifiedBatchResident(cb, allocator, store, cfg, prepared);
     const batch = prepared.len;
     const geometry = prepared[0].geometry;
-    if (cfg.require_prepared_vision) {
-        const ready = try cb.setVisionWorkspace(.{ .rows = batch * geometry.grid_x * geometry.grid_y, .hidden = cfg.vision_hidden, .intermediate = cfg.intermediate_size });
-        if (!ready) return error.PreparedVisionUnavailable;
-    }
     var deferred = false;
     for (prepared) |item| {
         if (!std.meta.eql(geometry, item.geometry)) return error.IncompatibleImageBatch;
@@ -5053,7 +4627,7 @@ fn encodePreparedImageBatchResident(cb: *const ComputeBackend, allocator: std.me
     }
     if (deferred) {
         if ((cb.kind() != .cuda and cb.kind() != .metal) or !store.huggingface or cb.vtable.concatRows2D == null) return error.UnsupportedResidentGemma4Vision;
-        const sequence = (try sourceVisionSequence(cb, cfg, geometry)) orelse geometry.grid_x * geometry.grid_y;
+        const sequence = geometry.grid_x * geometry.grid_y;
         if ((batch > 1 or cb.kind() == .metal) and cb.vtable.allocUninitF32Shape != null and cb.supportsCopyRows2D()) {
             const patches = try prepareDeviceBatchPatches(cb, allocator, cfg, prepared);
             defer cb.free(patches);
@@ -5085,10 +4659,8 @@ fn encodePreparedImageBatchResident(cb: *const ComputeBackend, allocator: std.me
         if (!std.meta.eql(geometry, item.geometry) or item.pixels.len != pixel_count) return error.IncompatibleImageBatch;
         @memcpy(pixel_values[b * pixel_count ..][0..pixel_count], item.pixels);
     }
-    var lead = try TowerLead.begin(cb, store, cfg, geometry, batch);
-    defer lead.deinit();
     const hidden = try patchEmbedBatchTensor(cb, allocator, store, cfg, pixel_values, geometry, batch);
-    return encodeVisionHiddenResidentLed(cb, allocator, store, cfg, hidden, geometry, batch, &lead);
+    return encodeVisionHiddenResident(cb, allocator, store, cfg, hidden, geometry, batch);
 }
 
 /// One bounded patch matrix. CUDA writes final row spans; Metal imports a
@@ -5134,7 +4706,7 @@ fn prepareDeviceBatchPatches(cb: *const ComputeBackend, a: std.mem.Allocator, cf
         }
         const pixels = if (item.source) |view| try image.preprocessImageViewRectScaledWithResample(a, view, @intCast(geometry.width), @intCast(geometry.height), cfg.image_mean, cfg.image_std, 1.0 / 255.0, if (cb.kind() == .metal) .torchvision_bicubic else .pillow_bicubic) else try a.dupe(f32, item.pixels);
         defer a.free(pixels);
-        const host = try hfPatchRows(a, pixels, cfg, geometry, 1, sourcePixelStorage(cb.kind(), cfg));
+        const host = try hfPatchRows(a, pixels, cfg, geometry, 1, .f32);
         defer a.free(host);
         const patches = try deviceResidentFromFloat32(cb, host, &.{ @intCast(sequence), @intCast(dim) });
         defer cb.free(patches);
@@ -5198,10 +4770,6 @@ fn diffusionVisionTestStage(cb: *const ComputeBackend, a: std.mem.Allocator, sto
 }
 
 fn encodeVisionHiddenResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize) !ResidentImage {
-    return encodeVisionHiddenResidentLed(cb, allocator, store, cfg, input, geometry, batch, null);
-}
-
-fn encodeVisionHiddenResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize, lead: ?*TowerLead) !ResidentImage {
     var hidden = input;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
@@ -5214,20 +4782,16 @@ fn encodeVisionHiddenResidentLed(cb: *const ComputeBackend, allocator: std.mem.A
 
     try diffusionVisionTestStage(cb, allocator, store, "positioned", hidden);
     hidden_live = false;
-    return encodePositionedBatchResidentLed(cb, allocator, store, cfg, hidden, geometry, batch, null, lead);
+    return encodePositionedBatchResidentInto(cb, allocator, store, cfg, hidden, geometry, batch, null);
 }
 
 fn encodePositionedBatchResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     return encodePositionedBatchResidentInto(cb, allocator, store, cfg, positioned, geometry, batch, null);
 }
 
-fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT) !ResidentImage {
-    return encodePositionedBatchResidentLed(cb, allocator, store, cfg, positioned, geometry, batch, output, null);
-}
-
 const AxialRotaryTables = @import("diffusion_gemma_vision.zig").AxialRotaryTables;
 
-fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT, lead: ?*TowerLead) !ResidentImage {
+fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT) !ResidentImage {
     if (sandwichTowerSelected(store, cfg)) {
         const projected = try encodeSandwichTower(cb, allocator, store, cfg, positioned, geometry, batch);
         const target = output orelse return projected;
@@ -5235,172 +4799,47 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
         if (!try cb.copyRows2D(allocator, target, 0, projected.embeddings, 0, batch * geometry.tokenCount(), cfg.text_hidden)) return error.UnsupportedBackendOp;
         return .{ .embeddings = target, .tokens = projected.tokens };
     }
+    // Every other tower is planned; only DiffusionGemma's Metal source
+    // arithmetic runs layer by layer here.
+    if (!store.metalDiffusionSource()) {
+        cb.free(positioned);
+        return error.UnsupportedResidentGemma4Vision;
+    }
     var hidden = positioned;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
-    const source_sequence = try sourceVisionSequence(cb, cfg, geometry);
-    var cache_scope = ops.EmbeddingCacheScope{};
-    if (cb.kind() == .cuda) if (cb.embedding_stage) |stage| {
-        cache_scope = try stage.visionCache(cb, .{ .batch = batch, .grid_x = geometry.grid_x, .grid_y = geometry.grid_y, .source_sequence = source_sequence, .allow_yield = output == null }, &.{&hidden});
-    };
-    defer cache_scope.close();
-    if (cfg.embedding_gemma2_f32_attention) if (cb.vtable.embeddingRotaryPrepare) |prepare| try prepare(cb.ptr, .{ .vision = true, .dim = @intCast(cfg.vision_hidden / cfg.head_count), .x = @intCast(geometry.grid_x), .y = @intCast(geometry.grid_y), .theta = cfg.rope_theta });
-    const previous = cb.requireVisionWorkspace(cfg.require_prepared_vision);
-    defer _ = cb.requireVisionWorkspace(previous);
-
-    if (visionFollowup(cb, store, cfg))
-        _ = try cb.setVisionWorkspace(.{ .rows = batch * geometry.grid_x * geometry.grid_y, .hidden = cfg.vision_hidden, .intermediate = cfg.intermediate_size });
-    defer _ = cb.setVisionWorkspace(null) catch false;
-
-    // Group only our own frames. External frame owners keep their lifetime
-    // boundary; stage diagnostics keep their synchronized per-layer behavior.
-    // A lead frame is this tower's own: it opened as the chained tower's
-    // first frame before the patch projection.
-    const led = if (lead) |open| open.frame.owns else false;
-    const can_group = !led and cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
-        platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null and
-        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
-    const policy = @import("../pipelines/media_batch_policy.zig");
-    const admitted_layers = try visionLayerGroup(cfg, geometry.grid_x * geometry.grid_y);
-    // Two live one-layer groups fit the same admitted two-layer envelope.
-    // Larger images that admit only one layer keep the synchronous route.
-    const pipeline = can_group and admitted_layers >= 2 and store.gguf == null and
-        !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_VISION") and
-        cb.decoderRuntimeSetPipelinedFrames(true);
-    const group = if (pipeline) @max(@as(usize, 1), admitted_layers / 2) else if (can_group) policy.layerCapacity(@intCast(geometry.width), @intCast(geometry.height), batch, admitted_layers) else 1;
-    // A generation tower keeps one frame a layer. Each layer is encoded
-    // while the device runs the one before it, and its commands queue behind
-    // that one's: waiting for a layer before encoding the next left the
-    // device idle between every two layers, and an idle device clocks down.
-    // The queued layer holds its own scratch while the one ahead still
-    // holds its, so a layer whose scratch estimate is above
-    // `chained_layer_scratch_limit` keeps the wait.
-    // The profile keeps the wait, because it flushes at every phase.
-    const chained = led or (!can_group and try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) and
-        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame() and
-        cb.decoderRuntimeSetPipelinedFrames(true));
-    // Rows that stay on the device need no wait before this returns. The
-    // last layer's frame then stays open for the pooling and projection, so
-    // one frame is left in flight; the caller's host work runs under it, and
-    // the next frame's submit (or the next command buffer that reads the
-    // rows) waits for it.
-    const defer_tail = chained and output == null;
-    const started = platform.time.monotonicNs();
-    var frame: Submission = if (led) lead.?.take() else .{ .backend = cb };
-    var pending: PendingSubmission = .{ .backend = cb };
-    defer {
-        frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
-        pending.wait() catch {
-            if (pending.active) platform.inference_process_supervisor.restartWorker();
-        };
-        if (pipeline) {
-            _ = cb.decoderRuntimeSetPipelinedFrames(false);
-            cb.releaseFrameActivationViews() catch {};
-        }
-        if (chained) _ = cb.decoderRuntimeSetPipelinedFrames(false);
-    }
-    const resident_tower = if (store.huggingface and cb.kind() == .cuda)
-        if (source_sequence) |physical| try cb.runEmbeddingGemma2SourceVisionTower(hidden, geometry.grid_x * geometry.grid_y, physical, geometry.grid_x, geometry.grid_y, batch) else try cb.runEmbeddingGemma2VisionTower(hidden, geometry.grid_x * geometry.grid_y, geometry.grid_x, geometry.grid_y, batch)
-    else
-        null;
-    if (resident_tower) |tower| {
-        cb.free(hidden);
-        hidden = tower;
-    } else {
-        if (source_sequence != null) return error.SourceStorageUnavailable;
-        var rotary: ?AxialRotaryTables = if (store.metalDiffusionSource())
-            try AxialRotaryTables.init(cb, allocator, geometry.grid_x, geometry.grid_y, cfg.vision_hidden / cfg.head_count, cfg.rope_theta)
-        else
-            null;
-        defer if (rotary) |*tables| tables.deinit(cb);
+    {
+        var rotary = try AxialRotaryTables.init(cb, allocator, geometry.grid_x, geometry.grid_y, cfg.vision_hidden / cfg.head_count, cfg.rope_theta);
+        defer rotary.deinit(cb);
         for (0..cfg.block_count) |layer| {
             try cb.checkExecutionControl();
-            if ((can_group or chained) and !frame.owns) frame = if (pipeline or chained) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, if (rotary) |*tables| tables else null);
+            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, &rotary);
             cb.free(hidden);
             hidden = next;
-            if (frame.owns and ((layer + 1) % group == 0 or layer + 1 == cfg.block_count)) {
-                if (chained) cb.decoderRuntimeStreamFrameAhead();
-                // A chained tower's last layer stays in flight under the
-                // pooling and projection that follow it: streamed and still
-                // open when they share its frame, submitted otherwise.
-                if (defer_tail and layer + 1 == cfg.block_count) {
-                    // Streamed above; the projection is encoded behind it.
-                } else if (chained or (pipeline and layer + 1 < cfg.block_count)) {
-                    try frame.submitWithActivationViews(&pending);
-                } else {
-                    try pending.wait();
-                    try frame.finish();
-                    if (store.gguf == null) try cb.releaseFrameActivationViews();
-                }
-            }
             if (@import("builtin").is_test) {
                 var stage_buf: [24]u8 = undefined;
                 try diffusionVisionTestStage(cb, allocator, store, try std.fmt.bufPrint(&stage_buf, "layer_{d}", .{layer}), hidden);
             }
-            store.releaseCompletedNativeLayer();
-            if (store.gguf == null) {
-                var name_buf: [128]u8 = undefined;
-                try embeddingGemma2StageTensor(cb, allocator, try fmt(&name_buf, "image_layer_{d}", .{layer}), hidden);
-            }
         }
     }
-    if (can_group and !pipeline) policy.layerCompleted(@intCast(geometry.width), @intCast(geometry.height), batch, group, cfg.block_count, platform.time.monotonicNs() - started);
-    var projector_frame = if (defer_tail and frame.owns) tail: {
-        const open = frame;
-        frame = .{ .backend = cb };
-        break :tail open;
-    } else if (chained) try Submission.beginPipelined(cb) else try beginVisionBoundary(cb, store, cfg);
-    defer projector_frame.deinit();
-    // Preserve the source GEMM's physical reduction extent until pooling.
-    const source_bf16 = sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear));
-    if (@import("build_options").enable_cuda and !source_bf16) if (source_sequence) |physical| {
-        const logical = geometry.grid_x * geometry.grid_y;
-        const compact = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.sourceImageRows(cb, hidden, batch, physical, logical, logical, cfg.vision_hidden, 0);
-        cb.free(hidden);
-        hidden = compact;
-    };
-    const pool_physical = if (source_bf16) source_sequence else null;
-    const standardized = try prepareSpatialProjector(cb, allocator, store, hidden, cfg, geometry, batch, source_bf16, pool_physical);
+    const standardized = try prepareSpatialProjector(cb, allocator, store, hidden, cfg, geometry, batch, false, null);
     cb.free(hidden);
     hidden_live = false;
     defer cb.free(standardized);
     try diffusionVisionTestStage(cb, allocator, store, "standardized", standardized);
-    const normed_pooled = if (store.metalDiffusionSource())
-        try @import("diffusion_gemma_vision.zig").normalize(cb, standardized, null, cfg.vision_hidden, cfg.layer_norm_eps)
-    else
-        try normalizeSpatialTensor(cb, allocator, standardized, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.layer_norm_eps, source_bf16);
+    const normed_pooled = try @import("diffusion_gemma_vision.zig").normalize(cb, standardized, null, cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normed_pooled);
     try diffusionVisionTestStage(cb, allocator, store, "normalized_pooled", normed_pooled);
-
     const projection_w = try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
-    const projected = if (store.metalDiffusionSource()) projected: {
-        const rows = batch * geometry.tokenCount();
-        const value = try @import("diffusion_gemma_arithmetic.zig").linear(cb, normed_pooled, projection_w, rows, cfg.vision_hidden, cfg.text_hidden);
-        if (output) |target| {
-            defer cb.free(value);
-            if (!try cb.copyRows2D(allocator, target, 0, value, 0, rows, cfg.text_hidden)) return error.SourceArithmeticUnavailable;
-            break :projected target;
-        }
-        break :projected value;
-    } else try projectSpatialTensor(cb, allocator, normed_pooled, projection_w, output, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.text_hidden, source_bf16);
-    errdefer if (output == null) cb.free(projected);
+    const rows = batch * geometry.tokenCount();
+    const value = try @import("diffusion_gemma_arithmetic.zig").linear(cb, normed_pooled, projection_w, rows, cfg.vision_hidden, cfg.text_hidden);
+    const projected = if (output) |target| copied: {
+        defer cb.free(value);
+        if (!try cb.copyRows2D(allocator, target, 0, value, 0, rows, cfg.text_hidden)) return error.SourceArithmeticUnavailable;
+        break :copied target;
+    } else value;
     try diffusionVisionTestStage(cb, allocator, store, "embeddings", projected);
-    if (chained) {
-        cb.decoderRuntimeStreamFrameAhead();
-        if (defer_tail and projector_frame.owns) {
-            try submitTowerTail(cb, &projector_frame, &pending);
-        } else {
-            try pending.wait();
-            try projector_frame.finish();
-        }
-    } else try projector_frame.finishWithActivationViews();
-    if (store.gguf == null) try embeddingGemma2StageTensor(cb, allocator, "image_projected", projected);
-
-    return .{
-        .embeddings = projected,
-        .tokens = geometry.tokenCount(),
-    };
+    return .{ .embeddings = projected, .tokens = geometry.tokenCount() };
 }
 
 fn encodeUnifiedDirectImage(
@@ -6402,88 +5841,6 @@ fn runAudioLayers(cb: *const ComputeBackend, a: std.mem.Allocator, store: *Proje
         owned = true;
     }
     return state;
-}
-fn tryAudioExecutionRange(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs, start: usize, end: usize, defer_arena: bool, admitted_recipe: ?*const AudioCacheRecipe) !?CT {
-    if (!audioExecutionEligible(cb, store, cfg, inputs)) return null;
-    if (cb.kind() == .cuda and inputs.segments.len == 0 and admitted_recipe == null) return null;
-    const local_recipe = audioCacheConfig(cfg);
-    const key = local_recipe.key(inputs.segments, start, end);
-    const recipe = if (admitted_recipe) |candidate| recipe: {
-        if (!(try candidate.matchesCudaDispatch(key, inputs.segments, inputs.valid_mask.len, start, end))) return null;
-        break :recipe candidate;
-    } else &local_recipe;
-    var relative_keys: [audio_schedule.ExecutionInputs.scale_count]CT = undefined;
-    var relative_count: usize = 0;
-    defer for (relative_keys[0..relative_count]) |ct| cb.free(ct);
-    if (cb.kind() == .cuda) {
-        const query = cb.vtable.regions.audio_execution.workspaceBytes orelse return null;
-        if (try query(cb.ptr, .{ .admit = .{ .source_bf16 = recipe.source_bf16 } }) == null) return null;
-        // Both allocation policies execute the same block using prepared
-        // constants. An unfunded constant may still leave the eager path in
-        // charge before any arena dispatch.
-        for (start..end) |layer| {
-            try cb.checkExecutionControl();
-            relative_keys[relative_count] = (try audioRelativeKey(cb, a, store, cfg, inputs.rel_in, layer, true)) orelse return null;
-            relative_count += 1;
-            if (recipe.source_bf16 or recipe.workspace != null) {
-                var name: [128]u8 = undefined;
-                _ = try depthwiseConvWeightCt(cb, a, store, try AudioCacheRecipe.depthwiseWeightName(&name, layer), cfg.conv_kernel_size, cfg.audio_hidden);
-            }
-        }
-    }
-    const Run = struct {
-        cb: *const ComputeBackend,
-        a: std.mem.Allocator,
-        store: *ProjectorWeights,
-        cfg: AudioConfig,
-        inputs: *AudioLayerInputs,
-        relative_keys: []const CT,
-        start: usize,
-        end: usize,
-        fn call(raw: *anyopaque, values: []const CT) !CT {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            var layer_inputs = self.inputs.*;
-            layer_inputs.relative_keys = self.relative_keys;
-            layer_inputs.relative_key_start = self.start;
-            const Input = audio_schedule.ExecutionInputs;
-            if (self.relative_keys.len == 0) layer_inputs.rel_in = values[Input.relative];
-            layer_inputs.segment_valid = if (self.inputs.segment_valid != null and values.len > Input.segment_valid) values[Input.segment_valid] else null;
-            layer_inputs.valid_ct = values[audio_schedule.ExecutionInputs.valid];
-            layer_inputs.segment_starts = if (self.inputs.segment_starts != null) values[audio_schedule.ExecutionInputs.segment_start] else null;
-            var scales: [audio_schedule.ExecutionInputs.scale_count]CT = undefined;
-            if (self.relative_keys.len == 0) {
-                @memcpy(&scales, values[Input.scales..Input.relative]);
-                layer_inputs.scales = &scales;
-            }
-            return runAudioLayers(self.cb, self.a, self.store, self.cfg, values[audio_schedule.ExecutionInputs.hidden], &layer_inputs, self.start, self.end);
-        }
-    };
-    var run = Run{ .cb = cb, .a = a, .store = store, .cfg = cfg, .inputs = inputs, .relative_keys = relative_keys[0..relative_count], .start = start, .end = end };
-    const values = audioExecutionInputs(hidden, inputs);
-    const input_count = if (cb.kind() == .cuda) audio_schedule.ExecutionInputs.cudaCount(@max(inputs.segments.len, 1)) else values.len;
-    return cb.audioExecutionWithArenaFunding(key, values[0..input_count], &run, Run.call, defer_arena, .{ .recipe = recipe, .segments = inputs.segments, .rows = inputs.valid_mask.len });
-}
-
-fn audioExecutionEligible(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: AudioConfig, inputs: *const AudioLayerInputs) bool {
-    switch (cb.kind()) {
-        .cuda => if (!audio_schedule.supportsCudaAudioGraph(@max(inputs.segments.len, 1), cfg.attention_context_right) or
-            !inputs.scales_cached or (inputs.segments.len != 0 and inputs.segment_starts == null)) return false,
-        .metal => {},
-        else => return false,
-    }
-    return cb.supportsAudioExecution() and store.huggingface and std.meta.eql(audioHostOps(), AudioHostOps{}) and
-        cfg.block_count == 12 and inputs.scales.len == 12 and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null;
-}
-
-fn audioExecutionInputs(hidden: CT, inputs: *const AudioLayerInputs) [audio_schedule.ExecutionInputs.count]CT {
-    var values: [audio_schedule.ExecutionInputs.count]CT = undefined;
-    values[audio_schedule.ExecutionInputs.hidden] = hidden;
-    values[audio_schedule.ExecutionInputs.relative] = inputs.rel_in;
-    values[audio_schedule.ExecutionInputs.valid] = inputs.valid_ct;
-    values[audio_schedule.ExecutionInputs.segment_start] = inputs.segment_starts orelse inputs.valid_ct;
-    values[audio_schedule.ExecutionInputs.segment_valid] = inputs.segment_valid orelse inputs.valid_ct;
-    @memcpy(values[audio_schedule.ExecutionInputs.scales..audio_schedule.ExecutionInputs.relative], inputs.scales);
-    return values;
 }
 const AudioLayer = struct {
     pub const Value = CT;
@@ -7916,56 +7273,6 @@ fn patchEmbedTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, sto
     return patchEmbedBatchTensor(cb, allocator, store, cfg, pixel_values, geometry, 1);
 }
 
-/// Source row geometry follows the actual cold arithmetic capability, including
-/// the separately identified full-F32 source fallback. Unselected paths stay dense.
-fn sourceVisionSequence(cb: *const ComputeBackend, cfg: Config, geometry: Geometry) !?usize {
-    if (sourcePixelStorage(cb.kind(), cfg) == .f32) return null;
-    if (try cb.sourceVisionGeometry() != .source_padded) return null;
-    _ = try cb.sourceScalarStorage(.linear);
-    return try sourceVisionPhysicalRows(cfg, geometry);
-}
-
-fn sourceVisionPhysicalRows(cfg: Config, geometry: Geometry) !usize {
-    const rows = try @import("../ops/kernel_geometry.zig").SourceGemmRows.resolve(try std.math.mul(usize, geometry.grid_x, geometry.grid_y), cfg.maxPatchCount());
-    return rows.physical;
-}
-
-fn sourcePatchProjection(cb: *const ComputeBackend, cfg: Config, patches: CT, weight: CT, geometry: Geometry, batch: usize) !CT {
-    if (comptime !@import("build_options").enable_cuda) return cb.linearNoBias(patches, weight, batch * geometry.grid_x * geometry.grid_y, cfg.patch_size * cfg.patch_size * 3, cfg.vision_hidden);
-    const logical = try std.math.mul(usize, geometry.grid_x, geometry.grid_y);
-    const width = cfg.patch_size * cfg.patch_size * 3;
-    const physical = try sourceVisionSequence(cb, cfg, geometry) orelse return sourceLinearNoBias(cb, cfg, patches, weight, batch * logical, width, cfg.vision_hidden);
-    // HF pads raw pixels with zero BEFORE affine 2*(x-.5), hence -1.
-    // This happens once, before the full source-M projection, never per layer.
-    const padded = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.sourceImageRows(cb, patches, batch, logical, physical, logical, width, -1);
-    defer cb.free(padded);
-    return sourceLinearNoBiasSelectedRows(cb, try cb.sourceScalarStorage(.linear), padded, weight, batch * logical, batch * physical, width, cfg.vision_hidden);
-}
-
-/// The actual cold capability, rather than a raw budget or backend tag,
-/// selects source BF16 GEMM. Inputs/weights remain synchronous borrowers.
-fn sourceLinearNoBias(cb: *const ComputeBackend, cfg: Config, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
-    if (sourcePixelStorage(cb.kind(), cfg) == .f32) return cb.linearNoBias(input, weight, rows, width, columns);
-    const actual_storage = try cb.sourceScalarStorage(.linear);
-    return sourceLinearNoBiasSelected(cb, actual_storage, input, weight, rows, width, columns);
-}
-
-fn sourceLinearNoBiasSelected(cb: *const ComputeBackend, actual_storage: ops.SourceScalarStorage, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
-    return sourceLinearNoBiasSelectedRows(cb, actual_storage, input, weight, rows, null, width, columns);
-}
-
-fn sourceLinearNoBiasSelectedRows(cb: *const ComputeBackend, actual_storage: ops.SourceScalarStorage, input: CT, weight: CT, rows: usize, source_rows: ?usize, width: usize, columns: usize) !CT {
-    const shape = try @import("../ops/kernel_geometry.zig").SourceGemmRows.resolve(rows, source_rows);
-    if (actual_storage == .bf16) {
-        try @import("../ops/kernel_geometry.zig").SourcePatchProjectionLimits.validate(shape.physical, width, columns);
-        const request = ops.Bf16SourceOperation{ .linear = .{ .input = input, .weight = weight, .rows = rows, .source_rows = source_rows, .width = width, .columns = columns, .reference_input_layout = .row_major } };
-        return (try cb.tryBf16SourceOperation(&request)) orelse error.SourceStorageUnavailable;
-    }
-    // Library-off/unavailable keeps its separately identified full-F32
-    // accumulation contract; eager output storage is still explicitly BF16.
-    return publishSourceStoredTensor(cb, .bf16, try cb.linearNoBias(input, weight, shape.physical, width, columns));
-}
-
 /// Consume one owned numerical result, publishing the source's eager storage
 /// boundary. The optional operation borrows its input and returns a NEW owner;
 /// no source tensor or backend/request callback escapes this synchronous call.
@@ -7975,17 +7282,9 @@ fn publishSourceStoredTensor(cb: *const ComputeBackend, storage: @import("../ops
     return (try cb.tryRoundBf16F32(owned)) orelse error.SourceStorageUnavailable;
 }
 
-/// Admission uses the same image preset and precision selection as execution.
-pub fn embeddingGemma2SourcePoolSelected(kind: ops.BackendKind, linear: ops.SourceScalarStorage) bool {
-    return sourceSpatialPoolSelected(kind, embeddingGemma2ImageConfig(), linear);
-}
-
-pub fn sourceSpatialPoolSelected(kind: ops.BackendKind, cfg: Config, linear: ops.SourceScalarStorage) bool {
-    return sourcePixelStorage(kind, cfg) == .bf16 and linear == .bf16;
-}
-
-fn sourcePixelStorage(kind: ops.BackendKind, cfg: Config) @import("../ops/kernel_geometry.zig").PixelScaleStorage {
-    return if (kind == .cuda and cfg.embedding_gemma2_f32_attention) .bf16 else .f32;
+/// The patch projection: `[batch * patches, 3 * patch^2]` rows into the tower width.
+fn sourcePatchProjection(cb: *const ComputeBackend, cfg: Config, patches: CT, weight: CT, geometry: Geometry, batch: usize) !CT {
+    return cb.linearNoBias(patches, weight, batch * geometry.grid_x * geometry.grid_y, cfg.patch_size * cfg.patch_size * 3, cfg.vision_hidden);
 }
 
 fn hfPatchRows(a: std.mem.Allocator, pixel_values: []const f32, cfg: Config, geometry: Geometry, batch: usize, storage: @import("../ops/kernel_geometry.zig").PixelScaleStorage) ![]f32 {
@@ -8032,7 +7331,7 @@ fn patchEmbedBatchTensor(
         // layout instead of reinterpreting a same-size matrix.
         const patch_count = batch * geometry.grid_x * geometry.grid_y;
         const patch_dim = cfg.patch_size * cfg.patch_size * 3;
-        const pixels = try hfPatchRows(allocator, pixel_values, cfg, geometry, batch, sourcePixelStorage(cb.kind(), cfg));
+        const pixels = try hfPatchRows(allocator, pixel_values, cfg, geometry, batch, .f32);
         defer allocator.free(pixels);
         try embeddingGemma2Stage(allocator, "image_patches", pixels);
         const input = try deviceResidentFromFloat32(cb, pixels, &.{ @intCast(patch_count), @intCast(patch_dim) });
@@ -8146,8 +7445,7 @@ test "embeddinggemma2 resident position rows preserve asymmetric x y order" {
 /// HF positions are axis-first. Gather only the x/y rows needed by this
 /// frame and add their sum on device, preserving the host addition order.
 fn beginVisionBoundary(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config) !Submission {
-    return Submission.beginIfNeeded(cb, cb.kind() == .metal and visionFollowup(cb, store, cfg) and
-        !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_BOUNDARY_FRAMES"));
+    return Submission.beginIfNeeded(cb, cb.kind() == .metal and store.gguf == null and cfg.embedding_gemma2_f32_attention);
 }
 
 fn addPositionEmbeddingsDevice(cb: *const ComputeBackend, allocator: std.mem.Allocator, patches: CT, positions: CT, hidden: usize, geometry: Geometry) !CT {
@@ -8188,9 +7486,7 @@ fn addPositionEmbeddingsDevice(cb: *const ComputeBackend, allocator: std.mem.All
         x[i] = @intCast(i % geometry.grid_x);
         y[i] = std.math.cast(i64, per_axis + (i / geometry.grid_x) % geometry.grid_y) orelse return error.InvalidPositionEmbeddingShape;
     }
-    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and
-        !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP") and
-        !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_BOUNDARY_FRAMES"));
+    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal);
     defer frame.deinit();
     const xp = try cb.embeddingLookup(positions, x, rows, hidden);
     defer cb.free(xp);
@@ -8383,15 +7679,7 @@ const VisionProfile = struct {
     }
 };
 
-fn visionFollowup(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config) bool {
-    return cb.kind() == .metal and store.gguf == null and cfg.embedding_gemma2_f32_attention and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP") and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_FOLLOWUP");
-}
-
 fn visionNorm(cb: *const ComputeBackend, cfg: Config, store: *ProjectorWeights, input: CT, residual: ?CT, index: usize) !CT {
-    if (visionFollowup(cb, store, cfg)) {
-        if (cb.vtable.embeddingVisionNorm) |run| if (try run(cb.ptr, input, residual, cfg.layer_norm_eps, index)) |out| return out;
-    }
-    if (cfg.require_prepared_vision) return error.PreparedVisionUnavailable;
     var name: [128]u8 = undefined;
     const suffix = switch (index % 4) {
         0 => "ln1",
@@ -8400,10 +7688,7 @@ fn visionNorm(cb: *const ComputeBackend, cfg: Config, store: *ProjectorWeights, 
         else => "ffn_post_norm",
     };
     const weight = try store.cachedWeightCt(try std.fmt.bufPrint(&name, "v.blk.{d}.{s}.weight", .{ index / 4, suffix }));
-    if (visionFollowup(cb, store, cfg)) {
-        if (residual) |res| if (try cb.rmsNormResidual(input, weight, res, cfg.vision_hidden, cfg.layer_norm_eps, 1, 1)) |out| return out;
-    }
-    if (store.metalDiffusionSource()) {
+    {
         const normed = try @import("diffusion_gemma_vision.zig").normalize(cb, input, weight, cfg.vision_hidden, cfg.layer_norm_eps);
         if (residual) |res| {
             defer cb.free(normed);
@@ -8411,12 +7696,6 @@ fn visionNorm(cb: *const ComputeBackend, cfg: Config, store: *ProjectorWeights, 
         }
         return normed;
     }
-    const normalized = try cb.rmsNorm(input, weight, cfg.vision_hidden, cfg.layer_norm_eps);
-    if (residual) |res| {
-        defer cb.free(normalized);
-        return cb.add(res, normalized);
-    }
-    return normalized;
 }
 
 fn encoderBlockBatch(
@@ -8428,18 +7707,10 @@ fn encoderBlockBatch(
     geometry: Geometry,
     layer: usize,
     batch: usize,
-    rotary: ?*AxialRotaryTables,
+    rotary: *AxialRotaryTables,
 ) !CT {
     const total = batch * geometry.grid_x * geometry.grid_y;
     var buf: [128]u8 = undefined;
-
-    // One owned command frame per vision layer amortizes dispatch/wait costs.
-    // Existing active-frame owners retain their boundary. Runtime frame leases
-    // keep freed producer buffers alive until completion or cancellation. The
-    // frame streams at each phase, so the device starts on the layer while
-    // the host encodes the rest of it.
-    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and !store.metalDiffusionSource());
-    defer frame.deinit();
     var profile = VisionProfile.init(cb, layer);
 
     const normed1 = try visionNorm(cb, cfg, store, input, null, layer * 4);
@@ -8447,7 +7718,6 @@ fn encoderBlockBatch(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_norm", normed1);
 
     try profile.phase(cb, "attention_pre_norm");
-    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const attn = try selfAttentionBatch(cb, allocator, store, cfg, normed1, geometry, layer, &buf, batch, &profile, rotary);
     defer cb.free(attn);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_out", attn);
@@ -8460,22 +7730,13 @@ fn encoderBlockBatch(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_norm", normed2);
 
     try profile.phase(cb, "attention_post_norm_residual");
-    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const ffn = try feedForward(cb, allocator, store, cfg, normed2, total, layer, &buf);
     defer cb.free(ffn);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_out", ffn);
     try profile.phase(cb, "ffn");
-    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const res2 = try visionNorm(cb, cfg, store, ffn, res1, layer * 4 + 3);
     errdefer cb.free(res2);
     try profile.phase(cb, "ffn_post_norm_residual");
-    if (frame.owns) {
-        try frame.finish();
-        // HF model-owned slots retain immutable weights, not each completed
-        // layer's activations. Retire MPS views at the same boundary as the
-        // backbone; otherwise every vision layer pins its large MLP buffers.
-        if (store.gguf == null) try cb.releaseFrameActivationViews();
-    }
     cb.free(res1);
     return res2;
 }
@@ -8491,13 +7752,13 @@ fn selfAttentionBatch(
     buf: *[128]u8,
     batch: usize,
     profile: *VisionProfile,
-    rotary: ?*AxialRotaryTables,
+    tables: *AxialRotaryTables,
 ) !CT {
     const sequence = geometry.grid_x * geometry.grid_y;
     const total = batch * sequence;
     const head_dim = cfg.vision_hidden / cfg.head_count;
 
-    if (rotary) |tables| {
+    {
         const source = @import("diffusion_gemma_vision.zig");
         var projected: [3]CT = undefined;
         var count: usize = 0;
@@ -8529,73 +7790,6 @@ fn selfAttentionBatch(
         try diffusionVisionLayerStage(cb, allocator, store, layer, "attention_mixed", mixed);
         return linearNoBiasMaybeClipped(cb, allocator, store, mixed, try fmt(buf, "v.blk.{d}.attn_out", .{layer}), total, cfg.vision_hidden, cfg.vision_hidden);
     }
-    // EmbeddingGemma2 vision linears have no clipping or biases. The backend
-    // may cache one admitted packed QKV projection for this immutable model.
-    const direct_heads = if (visionFollowup(cb, store, cfg) and cb.vtable.embeddingVisionQKV != null) blk: {
-        const params = visionNormRopeParams(total, cfg.vision_hidden, head_dim, geometry, cfg.layer_norm_eps, cfg.rope_theta, true) orelse break :blk null;
-        break :blk try cb.vtable.embeddingVisionQKV.?(cb.ptr, input, layer, params);
-    } else null;
-    if (cfg.require_prepared_vision and direct_heads == null) return error.PreparedVisionUnavailable;
-    var packed_qkv: ?@import("../ops/ops.zig").LinearTripleResult = if (direct_heads) |heads| .{ .first = heads.first, .second = heads.second, .third = heads.third } else null;
-    if (direct_heads == null and cfg.embedding_gemma2_f32_attention and store.gguf == null) {
-        var names: [3][128]u8 = undefined;
-        const q_name = try std.fmt.bufPrint(&names[0], "vision_tower.encoder.layers.{d}.self_attn.q_proj.linear.weight", .{layer});
-        const k_name = try std.fmt.bufPrint(&names[1], "vision_tower.encoder.layers.{d}.self_attn.k_proj.linear.weight", .{layer});
-        const v_name = try std.fmt.bufPrint(&names[2], "vision_tower.encoder.layers.{d}.self_attn.v_proj.linear.weight", .{layer});
-        packed_qkv = try cb.linearTripleNoBiasNamed(input, .{ q_name, k_name, v_name }, total, cfg.vision_hidden, cfg.vision_hidden);
-    }
-    var remaining_k = if (packed_qkv) |triple| @as(?CT, triple.second) else null;
-    defer if (remaining_k) |tensor| cb.free(tensor);
-    var remaining_v = if (packed_qkv) |triple| @as(?CT, triple.third) else null;
-    defer if (remaining_v) |tensor| cb.free(tensor);
-    var q = if (packed_qkv) |triple| triple.first else try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.attn_q", .{layer}), total, cfg.vision_hidden, cfg.vision_hidden);
-    defer cb.free(q);
-    if (direct_heads == null) {
-        const q_norm_w = try store.cachedWeightCt(try fmt(buf, "v.blk.{d}.attn_q_norm.weight", .{layer}));
-        const normed = try rmsNormHeadChunksAnd2dRope(cb, allocator, q, q_norm_w, total, cfg.vision_hidden, head_dim, geometry, cfg.layer_norm_eps, cfg.rope_theta, true);
-        cb.free(q);
-        q = normed;
-    }
-
-    try profile.phase(cb, "q_projection_norm_rope");
-    var k = remaining_k orelse try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.attn_k", .{layer}), total, cfg.vision_hidden, cfg.vision_hidden);
-    remaining_k = null;
-    defer cb.free(k);
-    if (direct_heads == null) {
-        const k_norm_w = try store.cachedWeightCt(try fmt(buf, "v.blk.{d}.attn_k_norm.weight", .{layer}));
-        const normed = try rmsNormHeadChunksAnd2dRope(cb, allocator, k, k_norm_w, total, cfg.vision_hidden, head_dim, geometry, cfg.layer_norm_eps, cfg.rope_theta, false);
-        cb.free(k);
-        k = normed;
-    }
-
-    try profile.phase(cb, "k_projection_norm_rope");
-    var v = remaining_v orelse try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.attn_v", .{layer}), total, cfg.vision_hidden, cfg.vision_hidden);
-    remaining_v = null;
-    defer cb.free(v);
-    if (direct_heads == null) {
-        const normed = try rmsNormHeadChunksNoScale(cb, allocator, v, total, cfg.vision_hidden, head_dim, cfg.layer_norm_eps);
-        cb.free(v);
-        v = normed;
-    }
-
-    try profile.phase(cb, "v_projection_norm");
-    // Cohorts have equal grids and no padded patch rows. An all-valid mask
-    // unnecessarily prevents Metal's model-scoped Flash dispatch.
-    const attn = if (store.huggingface and cb.kind() == .cuda)
-        (try cb.tryScaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, batch, sequence, cfg.head_count, head_dim)) orelse
-            try cb.scaledDotProductAttentionQwen3VlVision(q, k, v, batch, sequence, cfg.head_count, head_dim)
-    else if (cfg.embedding_gemma2_f32_attention)
-        try cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, batch, sequence, cfg.head_count, head_dim)
-    else if (cb.kind() == .cuda and cfg.video_batch_after_first)
-        try cb.scaledDotProductAttentionUnmaskedVideoBatch(q, k, v, batch, sequence, cfg.head_count, head_dim)
-    else if (cb.kind() == .cuda)
-        try cb.scaledDotProductAttentionUnmaskedReduced(q, k, v, batch, sequence, cfg.head_count, head_dim)
-    else
-        try cb.scaledDotProductAttentionUnmaskedF32(q, k, v, batch, sequence, cfg.head_count, head_dim);
-    defer cb.free(attn);
-    try profile.phase(cb, "attention");
-
-    return linearNoBiasMaybeClipped(cb, allocator, store, attn, try fmt(buf, "v.blk.{d}.attn_out", .{layer}), total, cfg.vision_hidden, cfg.vision_hidden);
 }
 
 fn visionNormRopeParams(rows: usize, hidden: usize, head_dim: usize, geometry: Geometry, eps: f32, theta: f32, compensate: bool) ?@import("../ops/ops.zig").VisionNormRopeParams {
@@ -8731,23 +7925,8 @@ fn apply2dRope(
 }
 
 // The CUDA paired BF16 path packs the shared input once for both GEMMs.
-fn tryVisionGateUpPair(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, total: usize, layer: usize) !?ops.LinearNoBiasPairResult {
-    if (cb.kind() != .cuda or store.gguf == null or cfg.embedding_gemma2_f32_attention or
-        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP") or audioHostOps().clamp) return null;
-    const owner = store.owner orelse return null;
-    var names: [2][128]u8 = undefined;
-    var weights: [2]CT = undefined;
-    for ([_][]const u8{ "ffn_gate", "ffn_up" }, 0..) |projection, index| {
-        var prefix_buf: [128]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.{s}", .{ layer, projection });
-        const bounds = (try owner.clampSpec(prefix)) orelse return null;
-        if (bounds.clipsInput() or bounds.clipsOutput()) return null;
-        const name = try std.fmt.bufPrint(&names[index], "{s}.weight", .{prefix});
-        weights[index] = try projectorLinearWeightCt(cb, allocator, store, name, cfg.vision_hidden, cfg.intermediate_size);
-    }
-    return try cb.linearNoBiasPair(input, weights[0], weights[1], total, cfg.vision_hidden, cfg.intermediate_size);
-}
-
+/// DiffusionGemma's Metal source arithmetic MLP: each stage rounded to BF16
+/// as its reference does.
 fn feedForward(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -8758,59 +7937,19 @@ fn feedForward(
     layer: usize,
     buf: *[128]u8,
 ) !CT {
-    const cuda = @import("../ops/cuda/cuda_compute.zig");
-    const select_cuda_layer = @import("build_options").enable_cuda and cb.kind() == .cuda and
-        total == 2268 and cfg.vision_hidden == 1152 and cfg.intermediate_size == 4304;
-    const previous_layer = if (select_cuda_layer) cuda.setVideoFfnProjectionLayer(layer) else null;
-    defer if (select_cuda_layer) {
-        _ = cuda.setVideoFfnProjectionLayer(previous_layer);
-    };
-    if (visionFollowup(cb, store, cfg)) if (try cb.runEmbeddingVisionFFN(input, layer)) |out| return out;
-    if (cfg.require_prepared_vision) return error.PreparedVisionUnavailable;
-    if (cfg.embedding_gemma2_f32_attention and store.gguf == null) {
-        var names: [2][128]u8 = undefined;
-        if (try cb.linearPackedNamed(input, &.{
-            try std.fmt.bufPrint(&names[0], "vision_tower.encoder.layers.{d}.mlp.gate_proj.linear.weight", .{layer}),
-            try std.fmt.bufPrint(&names[1], "vision_tower.encoder.layers.{d}.mlp.up_proj.linear.weight", .{layer}),
-        }, &.{ cfg.intermediate_size, cfg.intermediate_size }, total, cfg.vision_hidden)) |packed_rows| {
-            defer cb.free(packed_rows);
-            const product = blk: {
-                if (cb.vtable.packedGeluMultiply) |op| if (try op(cb.ptr, packed_rows, total, cfg.intermediate_size)) |result| break :blk result;
-                const gate = try cb.sliceLastDim(packed_rows, 0, cfg.intermediate_size);
-                defer cb.free(gate);
-                const up = try cb.sliceLastDim(packed_rows, cfg.intermediate_size, cfg.intermediate_size * 2);
-                defer cb.free(up);
-                break :blk (try cb.activationMultiply(gate, up, .gelu)) orelse return error.UnsupportedResidentGemma4Vision;
-            };
-            defer cb.free(product);
-            return linearNoBiasMaybeClipped(cb, allocator, store, product, try fmt(buf, "v.blk.{d}.ffn_down", .{layer}), total, cfg.intermediate_size, cfg.vision_hidden);
-        }
-    }
-    const projections = (try tryVisionGateUpPair(cb, allocator, store, cfg, input, total, layer)) orelse separate: {
-        const gate = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_gate", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
-        errdefer cb.free(gate);
-        const up = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_up", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
-        break :separate ops.LinearNoBiasPairResult{ .first = gate, .second = up };
-    };
-    const gate = projections.first;
+    const gate = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_gate", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
     defer cb.free(gate);
-    const up = projections.second;
+    const up = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_up", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
     defer cb.free(up);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_gate", gate);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_up", up);
-
-    const gated = if (store.metalDiffusionSource()) source: {
+    const gated = source: {
         const activated = try publishSourceStoredTensor(cb, .bf16, try cb.geluNew(gate));
         defer cb.free(activated);
         break :source try publishSourceStoredTensor(cb, .bf16, try cb.multiply(activated, up));
-    } else (try cb.activationMultiply(gate, up, .gelu)) orelse blk: {
-        const activated = try cb.gelu(gate);
-        defer cb.free(activated);
-        break :blk try cb.multiply(activated, up);
     };
     defer cb.free(gated);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_gated", gated);
-
     return linearNoBiasMaybeClipped(cb, allocator, store, gated, try fmt(buf, "v.blk.{d}.ffn_down", .{layer}), total, cfg.intermediate_size, cfg.vision_hidden);
 }
 
@@ -8875,15 +8014,9 @@ fn addPositionEmbeddingsBatchTensor(cb: *const ComputeBackend, allocator: std.me
         for (ids, 0..) |*id, row| id.* = @intCast(cfg.position_embeddings_per_axis + (row % sequence) / geometry.grid_x);
         const y = try cb.embeddingLookup(table, ids, ids.len, cfg.vision_hidden);
         defer cb.free(y);
-        const storage = sourcePixelStorage(cb.kind(), cfg);
-        const offsets = try publishSourceStoredTensor(cb, storage, try cb.add(x, y));
+        const offsets = try cb.add(x, y);
         defer cb.free(offsets);
-        if (@import("build_options").enable_cuda) if (try sourceVisionSequence(cb, cfg, geometry)) |physical| {
-            const source_offsets = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.sourceImageRows(cb, offsets, batch, sequence, physical, sequence, cfg.vision_hidden, 0);
-            defer cb.free(source_offsets);
-            return publishSourceStoredTensor(cb, storage, try cb.add(input, source_offsets));
-        };
-        return publishSourceStoredTensor(cb, storage, try cb.add(input, offsets));
+        return cb.add(input, offsets);
     }
     if ((cb.kind() == .cuda or cb.kind() == .metal or cb.kind() == .graph) and cb.vtable.takeRows != null and cb.vtable.reshapeOp != null and cb.vtable.transposeOp != null) {
         const request_cuda_table = cb.kind() == .cuda and store.owner != null and store.owner.?.owns_gguf and !store.require_resident_weights;
@@ -9603,6 +8736,18 @@ fn projectorLinearWeightCt(
         in_dim: usize,
         out_dim: usize,
         fn call(self: @This()) !CT {
+            const weight = try self.load();
+            // EmbeddingGemma 2's CUDA weights are F32; their BF16 mirror gives
+            // the tower's projections the tensor-core GEMM (one copy, made once
+            // per model, as the resident tower made it).
+            if (comptime @import("build_options").enable_cuda) if (self.store.huggingface)
+                @import("../ops/cuda/cuda_compute.zig").CudaCompute.ensureEmbeddingGemma2Bf16Mirror(self.cb, weight) catch |err| {
+                    self.cb.free(weight);
+                    return err;
+                };
+            return weight;
+        }
+        fn load(self: @This()) !CT {
             if (!audioHostOps().resident) {
                 if (self.store.residentWeight(self.name)) |resident| {
                     const expected = [_]i64{ @intCast(self.out_dim), @intCast(self.in_dim) };
@@ -11355,92 +10500,6 @@ fn singleGeometry(g: Geometry) Geometry {
     return single;
 }
 
-fn populateVisionViewLifetimeWeights(store: *@import("../ops/native_compute.zig").WeightStore) !void {
-    const fixture = @import("../ops/media_residency_test.zig");
-    const a = store.allocator;
-    for (0..2) |layer| {
-        for ([_][]const u8{ "ln1", "ln2", "attn_post_norm", "ffn_post_norm", "attn_q_norm", "attn_k_norm", "attn_q", "attn_k", "attn_v", "attn_out", "ffn_gate", "ffn_up", "ffn_down" }) |suffix| {
-            const source = try std.fmt.allocPrint(a, "v.blk.{d}.{s}.weight", .{ layer, suffix });
-            defer a.free(source);
-            const mapped = try @import("embedding_gemma2_media_weights.zig").name(a, source);
-            defer a.free(mapped);
-            const head_norm = std.mem.eql(u8, suffix, "attn_q_norm") or std.mem.eql(u8, suffix, "attn_k_norm");
-            const norm = std.mem.indexOf(u8, suffix, "norm") != null or std.mem.startsWith(u8, suffix, "ln");
-            const shape: []const i64 = if (head_norm) &.{32} else if (norm) &.{64} else if (std.mem.eql(u8, suffix, "ffn_down")) &.{ 64, 128 } else if (std.mem.startsWith(u8, suffix, "ffn_")) &.{ 128, 64 } else &.{ 64, 64 };
-            try fixture.putWeight(store, mapped, shape, if (norm) @as(f32, 1) else null);
-        }
-    }
-}
-
-fn checkVisionViewLifetimeEncoderTile(cb: ComputeBackend, reference: ComputeBackend) !void {
-    try checkVisionViewLifetime(cb, reference, .encoder_tile);
-}
-
-fn checkVisionViewLifetimeVendorMatrix(cb: ComputeBackend, reference: ComputeBackend) !void {
-    try checkVisionViewLifetime(cb, reference, .vendor_matrix);
-}
-
-fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend, route: @import("../backends/metal_runtime.zig").TestF32LinearRoute) !void {
-    const a = std.testing.allocator;
-    const metal = @import("../ops/metal_compute.zig");
-    const runtime = @import("../backends/metal_runtime.zig");
-    const route_env = try route.apply();
-    defer route_env.restore();
-    const compute: *metal.MetalCompute = @ptrCast(@alignCast(cb.ptr));
-    compute.require_f32_linears = true;
-    const raw = compute.provider_impl.raw_decode_runtime;
-    const cfg = Config{ .text_hidden = 64, .vision_hidden = 64, .intermediate_size = 128, .block_count = 2, .head_count = 2, .image_size = 0, .patch_size = 2, .layer_norm_eps = 1e-6, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 }, .position_embeddings_per_axis = 6, .spatial_merge_size = 2 };
-    const geometry = Geometry{ .width = 12, .height = 8, .grid_x = 6, .grid_y = 4, .pooled_x = 3, .pooled_y = 2 };
-    var values: [24 * 64]f32 = undefined;
-    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 97)) - 48)) / 97;
-    var actual = try deviceResidentFromFloat32(&cb, &values, &.{ 24, 64 });
-    defer cb.free(actual);
-    var expected = try reference.fromFloat32Shape(&values, &.{ 24, 64 });
-    defer reference.free(expected);
-    var weights = ProjectorWeights.initHuggingFace(&cb, a);
-    defer weights.deinit();
-    var reference_weights = ProjectorWeights.initHuggingFace(&reference, a);
-    defer reference_weights.deinit();
-    for (0..2) |layer| {
-        const before = runtime.runtimeMemorySnapshot(raw);
-        const next = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, layer, 1, null);
-        cb.free(actual);
-        actual = next;
-        const reference_next = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, layer, 1, null);
-        reference.free(expected);
-        expected = reference_next;
-        // A layer's projections are vendor products with cached views, or
-        // encoder tiles (24 rows) with neither.
-        const vendor_calls = runtime.runtimeMemorySnapshot(raw).mps_dense_linear_active_frame_calls - before.mps_dense_linear_active_frame_calls;
-        if (route == .vendor_matrix) try std.testing.expect(vendor_calls >= 7) else try std.testing.expectEqual(@as(u64, 0), vendor_calls);
-        try std.testing.expectEqual(@as(u64, 0), runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity));
-    }
-    // An external frame owns its completion boundary. Its views must remain
-    // valid through all queued consumers and may only retire after that wait.
-    try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-    errdefer cb.decoderRuntimeCancelFrame() catch {};
-    const external = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, 0, 1, null);
-    defer cb.free(external);
-    try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
-    try std.testing.expectEqual(route == .vendor_matrix, runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
-    try cb.decoderRuntimeSubmitAndWaitFrame();
-    try cb.releaseFrameActivationViews();
-    const external_reference = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, 0, 1, null);
-    defer reference.free(external_reference);
-    const got = try cb.toFloat32(external, a);
-    defer a.free(got);
-    const want = try reference.toFloat32(external_reference, a);
-    defer a.free(want);
-    try std.testing.expectEqual(want.len, got.len);
-    for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-4);
-}
-
-test "embeddinggemma2 Metal video vision layers retire completed MPS views and preserve external frame ownership" {
-    try built_architectures.skipUnless(.gpt);
-    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeEncoderTile);
-    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeVendorMatrix);
-}
-
 test "model aware media audio preflight matches independently prepared feature masks" {
     try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
@@ -11635,29 +10694,10 @@ fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
     defer ref_weights.deinit();
     var lengths: [2]usize = undefined;
     const transfers = @import("../ops/media_residency_test.zig").Transfers.snapshot(cb);
-    const submits_before = cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits;
-    const combined = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths, null);
+    // The cohort runs as one planned forward (no pipelined layer frames).
+    const combined = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths);
     defer cb.free(combined.embeddings);
     try transfers.expectUnchanged(cb);
-    if (cb.kind() == .metal and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_AUDIO") and !gemma4AudioMetalProfileEnabled() and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null) {
-        const submits = cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits - submits_before;
-        try std.testing.expect(submits > 0 and submits < cfg.block_count + 3);
-        std.debug.print("embeddinggemma2 audio_cohort layers={} frame_submits={}\n", .{ cfg.block_count, submits });
-        try std.testing.expect(!cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame());
-        const Pending = struct {
-            fn check(raw: ?*anyopaque) !void {
-                const backend: *const ComputeBackend = @ptrCast(@alignCast(raw.?));
-                if (backend.decoderRuntimeHasSubmittedFrame()) return error.Cancelled;
-            }
-        };
-        var interrupted = cb;
-        interrupted.execution_control = .{ .ptr = @constCast(&cb), .check_fn = Pending.check };
-        var interrupted_weights = ProjectorWeights.initHuggingFace(&interrupted, a);
-        defer interrupted_weights.deinit();
-        try std.testing.expectError(error.Cancelled, encodeAudioFeatureCohortResident(&interrupted, a, &interrupted_weights, cfg, &.{ &first, &second }, &lengths, null));
-        try std.testing.expect(!cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame());
-    }
-
     const actual = try cb.toFloat32(combined.embeddings, a);
     defer a.free(actual);
     var offset: usize = 0;
@@ -11683,41 +10723,13 @@ fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
     var canceled_weights = ProjectorWeights.initHuggingFace(&canceled, a);
     defer canceled_weights.deinit();
     Cancel.calls = 0;
-    try std.testing.expectError(error.Cancelled, encodeAudioFeatureCohortResident(&canceled, a, &canceled_weights, cfg, &.{ &first, &second }, &lengths, null));
+    try std.testing.expectError(error.Cancelled, encodeAudioFeatureCohortResident(&canceled, a, &canceled_weights, cfg, &.{ &first, &second }, &lengths));
     try std.testing.expect(!cb.decoderRuntimeHasActiveFrame());
-    const retry = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths, null);
+    const retry = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths);
     defer cb.free(retry.embeddings);
     const retried = try cb.toFloat32(retry.embeddings, a);
     defer a.free(retried);
     for (actual, retried) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
-    if (cb.kind() == .metal) {
-        try std.testing.expect(cb.decoderRuntimeSetPipelinedFrames(true));
-        defer _ = cb.decoderRuntimeSetPipelinedFrames(false);
-        var external_pending = false;
-        defer if (external_pending) cb.decoderRuntimeWaitSubmittedFrame() catch {};
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        const precursor = (try cb.multiplyScalar(combined.embeddings, 1)).?;
-        defer cb.free(precursor);
-        try cb.detachFrameActivationViews();
-        try cb.decoderRuntimeSubmitFrame();
-        external_pending = true;
-        var external_active = try cb.decoderRuntimeBeginFrame();
-        try std.testing.expect(external_active);
-        defer if (external_active) cb.decoderRuntimeCancelFrame() catch {};
-        const external = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths, null);
-        defer cb.free(external.embeddings);
-        try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
-        try std.testing.expect(cb.decoderRuntimeHasSubmittedFrame());
-        try cb.detachFrameActivationViews();
-        try cb.decoderRuntimeWaitSubmittedFrame();
-        external_pending = false;
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        external_active = false;
-        try cb.releaseFrameActivationViews();
-        const external_values = try cb.toFloat32(external.embeddings, a);
-        defer a.free(external_values);
-        for (actual, external_values) |x, y| try std.testing.expectApproxEqAbs(x, y, 3e-4);
-    }
 }
 
 test "embeddinggemma2 native conformer cohort preserves clip boundaries and cancellation retry" {
@@ -12222,42 +11234,20 @@ fn checkBatchedPatchPreparation(cb: ComputeBackend, _: ComputeBackend) !void {
         };
     }
     try std.testing.expect(source_boundary_differences > 0);
+    // One batched projection gives each image's singleton projection.
     const weight = try projectorLinearWeightCt(&cb, a, &weights, "v.patch_embd.weight", 768, 16);
-    // Both sides must use the same declared source recipe. The explicit
-    // unselected arm retains the original full-F32 projection behavior.
-    for ([_]bool{ true, false }) |source_projection| {
-        var route_cfg = cfg;
-        route_cfg.embedding_gemma2_f32_attention = source_projection;
-        const projection_patches = if (source_projection) patches else try deviceResidentFromFloat32(&cb, legacy_patch_values, &.{ 18, 768 });
-        defer if (!source_projection) cb.free(projection_patches);
-        const phase_sequence = (try sourceVisionSequence(&cb, route_cfg, geometry)) orelse 6;
-        const batch = try sourcePatchProjection(&cb, route_cfg, projection_patches, weight, geometry, prepared.len);
-        defer cb.free(batch);
-        const actual = try cb.toFloat32(batch, a);
-        defer a.free(actual);
-        var f32_projection_non_bf16: usize = 0;
-        for (actual) |value| {
-            if (source_projection) try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(value)) & 0xffff) else if ((@as(u32, @bitCast(value)) & 0xffff) != 0) f32_projection_non_bf16 += 1;
-        }
-        if (!source_projection) try std.testing.expect(f32_projection_non_bf16 > 0);
-        for (prepared, 0..) |item, i| {
-            const singleton = if (source_projection)
-                try prepareCudaImageHidden(&cb, a, &weights, route_cfg, item, null)
-            else legacy: {
-                // Unselected projection receives the same explicit historical
-                // F32-affine CPU pixels as its batched control, not source-BF16
-                // pixels or a policy-dependent image-preparation fallback.
-                const rows = try deviceResidentFromFloat32(&cb, legacy_patch_values[i * 6 * 768 ..][0 .. 6 * 768], &.{ 6, 768 });
-                defer cb.free(rows);
-                break :legacy try sourceLinearNoBias(&cb, route_cfg, rows, weight, 6, 768, 16);
-            };
-            defer cb.free(singleton);
-            const expected = try cb.toFloat32(singleton, a);
-            defer a.free(expected);
-            try std.testing.expectEqual(prepared.len * phase_sequence * 16, actual.len);
-            try std.testing.expectEqual(phase_sequence * 16, expected.len);
-            for (actual[i * phase_sequence * 16 ..][0 .. phase_sequence * 16], expected) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
-        }
+    const batch = try sourcePatchProjection(&cb, cfg, patches, weight, geometry, prepared.len);
+    defer cb.free(batch);
+    const actual = try cb.toFloat32(batch, a);
+    defer a.free(actual);
+    for (prepared, 0..) |item, i| {
+        const singleton = try prepareCudaImageHidden(&cb, a, &weights, cfg, item, null);
+        defer cb.free(singleton);
+        const expected = try cb.toFloat32(singleton, a);
+        defer a.free(expected);
+        try std.testing.expectEqual(prepared.len * 6 * 16, actual.len);
+        try std.testing.expectEqual(@as(usize, 6 * 16), expected.len);
+        for (actual[i * 6 * 16 ..][0 .. 6 * 16], expected) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
     }
     const destination = (try cb.allocUninitF32Shape(&.{ 18, 768 })).?;
     defer cb.free(destination);
@@ -13508,42 +12498,6 @@ pub fn qualifyEmbeddingGemma2VisionCancellation(cb: *const ComputeBackend, a: st
     std.debug.print("embeddinggemma2 vision_active_cancellation checks={d} retry_parity=true\n", .{stop.checks});
 }
 
-fn checkLazyVisionNormWeights(cb: ComputeBackend, _: ComputeBackend) !void {
-    const Probe = struct {
-        fn metal(_: *anyopaque) @import("../ops/ops.zig").BackendKind {
-            return .metal;
-        }
-        fn prepared(_: *anyopaque, input: CT, _: ?CT, _: f32, _: usize) !?CT {
-            return input;
-        }
-        fn decline(_: *anyopaque, _: CT, _: ?CT, _: f32, _: usize) !?CT {
-            return null;
-        }
-        fn missing(_: *anyopaque, _: []const u8) !CT {
-            return error.MissingVisionFallbackCoefficient;
-        }
-    };
-    var vtable = cb.vtable.*;
-    vtable.backendKind = Probe.metal;
-    vtable.embeddingVisionNorm = Probe.prepared;
-    vtable.getWeight = Probe.missing;
-    const backend = ComputeBackend{ .ptr = cb.ptr, .vtable = &vtable };
-    const a = std.testing.allocator;
-    var weights = ProjectorWeights.initHuggingFace(&backend, a);
-    defer weights.deinit();
-    const input = try cb.fromFloat32Shape(&.{1}, &.{ 1, 1 });
-    defer cb.free(input);
-    const cfg = embeddingGemma2ImageConfig();
-    for (0..64) |index| try std.testing.expectEqual(input, try visionNorm(&backend, cfg, &weights, input, null, index));
-    try std.testing.expectEqual(@as(u32, 0), weights.entries.count());
-    vtable.embeddingVisionNorm = Probe.decline;
-    try std.testing.expectError(error.MissingVisionFallbackCoefficient, visionNorm(&backend, cfg, &weights, input, null, 0));
-}
-test "embeddinggemma2 prepared vision norms bypass all fallback coefficient loads and load only on decline" {
-    try built_architectures.skipUnless(.gpt);
-    try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkLazyVisionNormWeights);
-}
-
 test "embeddinggemma2 FLAC duration admission rejects forged counts on every preparation path" {
     try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
@@ -13849,31 +12803,6 @@ test "native GGUF layer retirement survives every request allocation failure" {
     try platform.allocator.checkAllAllocationFailures(a, nativeGgufLayerRetirementCase, .{projector});
 }
 
-fn sourcePixelFallbackAllocationCase(a: std.mem.Allocator) !void {
-    const cfg = Config{ .patch_size = 1, .vision_hidden = 3, .text_hidden = 3, .intermediate_size = 0, .block_count = 0, .head_count = 1, .image_size = 1, .layer_norm_eps = 1e-6, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 } };
-    const geometry = Geometry{ .width = 1, .height = 1, .grid_x = 1, .grid_y = 1, .pooled_x = 1, .pooled_y = 1 };
-    const pixels = [_]f32{ @as(f32, 64) / 255, 0, 1 };
-    var selected_cfg = cfg;
-    selected_cfg.embedding_gemma2_f32_attention = true;
-    const source = try hfPatchRows(a, &pixels, selected_cfg, geometry, 1, sourcePixelStorage(.cuda, selected_cfg));
-    defer a.free(source);
-    try std.testing.expectEqualSlices(f32, &.{ -0.49609375, -1, 1 }, source);
-    const legacy = try hfPatchRows(a, &pixels, cfg, geometry, 1, sourcePixelStorage(.cuda, cfg));
-    defer a.free(legacy);
-    try std.testing.expectEqual(@import("../ops/kernel_geometry.zig").PixelScaleStorage.f32, sourcePixelStorage(.cuda, cfg));
-    for ([_]ops.BackendKind{ .native, .metal }) |kind| {
-        try std.testing.expectEqual(@import("../ops/kernel_geometry.zig").PixelScaleStorage.f32, sourcePixelStorage(kind, selected_cfg));
-    }
-    try std.testing.expect(source[0] != legacy[0]);
-    try std.testing.expectEqualSlices(f32, &.{ @as(f32, 64) / 255, 0, 1 }, &pixels);
-}
-
-test "CUDA source pixel host fallback preserves layout input and exact allocation unwind" {
-    try built_architectures.skipUnless(.gpt);
-    try sourcePixelFallbackAllocationCase(std.testing.allocator);
-    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sourcePixelFallbackAllocationCase, .{});
-}
-
 fn sourceStoredPublicationOwnershipCase(a: std.mem.Allocator) !void {
     const native = @import("../ops/native_compute.zig");
     var weights = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -13950,128 +12879,6 @@ test "source image publication consumes exactly one owner on copy refusal error 
     try built_architectures.skipUnless(.gpt);
     try sourceStoredPublicationOwnershipCase(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sourceStoredPublicationOwnershipCase, .{});
-}
-
-fn sourcePatchLinearBorrowCase(a: std.mem.Allocator) !void {
-    const native = @import("../ops/native_compute.zig");
-    var weights = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    var compute = native.NativeCompute.init(a, &weights, null);
-    defer compute.deinit();
-    const actual = compute.computeBackend();
-    const Probe = struct {
-        actual: *const ComputeBackend,
-        allocator: std.mem.Allocator,
-        expected_input: CT,
-        expected_weight: CT,
-        mode: enum { run, unavailable, fail },
-        source_calls: usize = 0,
-        compatibility_calls: usize = 0,
-        round_calls: usize = 0,
-        storage_calls: usize = 0,
-        fn kind(_: *anyopaque) ops.BackendKind {
-            return .graph;
-        }
-        fn free(ctx: *anyopaque, value: CT) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.actual.free(value);
-        }
-        fn storage(ctx: *anyopaque, _: ops.SourceScalarProgram) ops.SourceScalarStorage {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.storage_calls += 1;
-            return .bf16;
-        }
-        fn compatibility(ctx: *anyopaque, input: CT, weight: CT, rows: usize, width: usize, columns: usize) anyerror!CT {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.compatibility_calls += 1;
-            return self.actual.linearNoBias(input, weight, rows, width, columns);
-        }
-        fn round(ctx: *anyopaque, input: CT) anyerror!?CT {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.round_calls += 1;
-            const values = try self.actual.toFloat32(input, self.allocator);
-            defer self.allocator.free(values);
-            return try self.actual.fromFloat32Shape(values, &.{ 2, 2 });
-        }
-        fn sourceOperation(ctx: *anyopaque, request: *const ops.Bf16SourceOperation) anyerror!?CT {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.source_calls += 1;
-            const linear = switch (request.*) {
-                .linear => |value| value,
-                else => return error.TestUnexpectedSourceOperation,
-            };
-            try std.testing.expect(linear.input == self.expected_input and linear.weight == self.expected_weight);
-            try std.testing.expectEqual(@as(usize, 2), linear.rows);
-            try std.testing.expectEqual(@as(usize, 2), linear.width);
-            try std.testing.expectEqual(@as(usize, 2), linear.columns);
-            try std.testing.expectEqual(ops.SourceMatrixLayout.row_major, linear.reference_input_layout);
-            try std.testing.expect(linear.bias == null);
-            if (self.mode == .unavailable) return null;
-            if (self.mode == .fail) return error.InjectedSourceLinearFailure;
-            // Real allocated Native arithmetic on BF16-exact values isolates
-            // borrowed-input/new-owner routing; no SDK equivalence is claimed.
-            return self.actual.linearNoBias(linear.input, linear.weight, linear.rows, linear.width, linear.columns);
-        }
-    };
-    const input_values = [_]f32{ 0.25, 0.5, 1, -1 };
-    const weight_values = [_]f32{ 1, 0, 0, 1 };
-    const input = try actual.fromFloat32Shape(&input_values, &.{ 2, 2 });
-    defer actual.free(input);
-    const weight = try actual.fromFloat32Shape(&weight_values, &.{ 2, 2 });
-    defer actual.free(weight);
-    inline for (.{ .run, .unavailable, .fail }) |mode| {
-        var probe = Probe{ .actual = &actual, .allocator = a, .expected_input = input, .expected_weight = weight, .mode = mode };
-        var table = native.vtable_impl;
-        table.backendKind = Probe.kind;
-        table.kernels = null;
-        table.operation_services = null;
-        table.cold_cleanup_services = null;
-        table.freeTensor = Probe.free;
-        table.linearNoBias = Probe.compatibility;
-        table.roundBf16F32 = Probe.round;
-        table.sourceScalarStorage = Probe.storage;
-        table.bf16SourceOperation = Probe.sourceOperation;
-        const receiver = ComputeBackend{ .ptr = &probe, .vtable = &table };
-        if (mode == .run) {
-            const result = try sourceLinearNoBiasSelected(&receiver, .bf16, input, weight, 2, 2, 2);
-            defer actual.free(result);
-            try std.testing.expect(result != input and result != weight);
-            const values = try actual.toFloat32(result, a);
-            defer a.free(values);
-            try std.testing.expectEqualSlices(f32, &input_values, values);
-        } else {
-            const expected = if (mode == .unavailable) error.SourceStorageUnavailable else error.InjectedSourceLinearFailure;
-            try std.testing.expectError(expected, sourceLinearNoBiasSelected(&receiver, .bf16, input, weight, 2, 2, 2));
-        }
-        try std.testing.expectEqual(@as(usize, 1), probe.source_calls);
-        try std.testing.expectEqual(@as(usize, 0), probe.compatibility_calls);
-        try std.testing.expectEqual(@as(usize, 0), probe.round_calls);
-        probe.source_calls = 0;
-        const fallback = try sourceLinearNoBiasSelected(&receiver, .full_f32, input, weight, 2, 2, 2);
-        defer actual.free(fallback);
-        try std.testing.expectEqual(@as(usize, 0), probe.source_calls);
-        try std.testing.expectEqual(@as(usize, 1), probe.compatibility_calls);
-        try std.testing.expectEqual(@as(usize, 1), probe.round_calls);
-        const cfg = Config{ .text_hidden = 2, .vision_hidden = 2, .intermediate_size = 0, .block_count = 0, .head_count = 1, .image_size = 1, .patch_size = 1, .layer_norm_eps = 1e-6, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 } };
-        const unselected = try sourceLinearNoBias(&receiver, cfg, input, weight, 2, 2, 2);
-        defer actual.free(unselected);
-        try std.testing.expectEqual(@as(usize, 2), probe.compatibility_calls);
-        try std.testing.expectEqual(@as(usize, 1), probe.round_calls);
-        try std.testing.expectEqual(@as(usize, 0), probe.storage_calls);
-        const unchanged_input = try actual.toFloat32(input, a);
-        defer a.free(unchanged_input);
-        const unchanged_weight = try actual.toFloat32(weight, a);
-        defer a.free(unchanged_weight);
-        try std.testing.expectEqualSlices(f32, &input_values, unchanged_input);
-        try std.testing.expectEqualSlices(f32, &weight_values, unchanged_weight);
-    }
-}
-
-test "source patch GEMM borrows real operands and separates capability fallback refusal OOM" {
-    try built_architectures.skipUnless(.gpt);
-    try sourcePatchLinearBorrowCase(std.testing.allocator);
-    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sourcePatchLinearBorrowCase, .{});
-    var receiver: ComputeBackend = undefined;
-    try std.testing.expectError(error.InvalidShape, sourceLinearNoBiasSelected(&receiver, .bf16, undefined, undefined, 8 * 3136 + 1, 768, 768));
 }
 
 test "source audio immutable frequency schedule retains authenticated F32 constructor bits" {
@@ -14293,20 +13100,6 @@ test "source spatial mean publication differs from fused scale and validates bat
     invalid = geometry;
     invalid.batch = std.math.maxInt(u32);
     try std.testing.expectError(error.InvalidTensorShape, invalid.validate());
-}
-
-test "source spatial pooling selection preserves F32 and non CUDA admission" {
-    try built_architectures.skipUnless(.gpt);
-    var cfg = embeddingGemma2ImageConfig();
-    try std.testing.expect(sourceSpatialPoolSelected(.cuda, cfg, .bf16));
-    try std.testing.expect(!sourceSpatialPoolSelected(.cuda, cfg, .full_f32));
-    const images = [_]PreparedImage{.{ .allocator = std.testing.allocator, .pixels = &.{}, .geometry = .{ .width = 960, .height = 624, .grid_x = 60, .grid_y = 39, .pooled_x = 20, .pooled_y = 13 } }};
-    try std.testing.expectEqual(@as(usize, 0), try embeddingGemma2SourcePoolScratch(&images, sourceSpatialPoolSelected(.cuda, cfg, .full_f32)));
-    try std.testing.expectEqual(@as(usize, 44978432), try embeddingGemma2SourcePoolScratch(&images, sourceSpatialPoolSelected(.cuda, cfg, .bf16)));
-
-    try std.testing.expect(!sourceSpatialPoolSelected(.metal, cfg, .bf16));
-    cfg.embedding_gemma2_f32_attention = false;
-    try std.testing.expect(!sourceSpatialPoolSelected(.cuda, cfg, .bf16));
 }
 
 test "Gemma4 CUDA projector request caches share weights only within one store identity" {
@@ -14659,7 +13452,10 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
             .epsilon = cfg.layer_norm_eps,
             .precision = .f32,
             .rope_theta = cfg.rope_theta,
-            .attention = if (cb.kind() == .cuda and cfg.video_batch_after_first) .video_batch else .reduced,
+            // The backend's qualified reduced-storage schedule (Metal has
+            // none and takes F32; native its BLAS score tiles); on CUDA
+            // EmbeddingGemma 2 keeps F32 operands, as its reference does.
+            .attention = if (cb.kind() != .cuda) .reduced else if (cfg.embedding_gemma2_f32_attention) .f32 else if (cfg.video_batch_after_first) .video_batch else .reduced,
         },
         .shape = .{ .rows = @intCast(rows), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .images = @intCast(batch) },
     };
@@ -14742,19 +13538,23 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     try replay_inputs.append(allocator, positioned);
     if (pool) |*value| try value.appendTensors(allocator, &replay_inputs);
     const replay: plan_mod.Replay = .{ .inputs = replay_inputs.items, .host = 0 };
+    // A declined plan is an error, never an eager rerun of the tower.
     const projected = if (planned)
-        (try plan_mod.runDetachedReplayable(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward, replay)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
+        (try plan_mod.runDetachedReplayable(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward, replay)) orelse {
+            std.log.err("gemma4 vision tower: the plan declined an entry (ANTFLY_INFERENCE_PLAN_STATS=1 names it)", .{});
+            return error.PlanUnsupportedOp;
+        }
     else
         try sandwichTowerForward(cb, allocator, store, &weights, cfg, input);
     return .{ .embeddings = projected, .tokens = geometry.tokenCount() };
 }
 
 /// Whether this request's tower runs on the shared block.
+/// Every tower but DiffusionGemma's Metal source arithmetic and the
+/// layerless unified tower, whatever the store format: GGUF, a Hugging Face
+/// checkpoint (EmbeddingGemma 2) or a compiled program's resident weights.
 fn sandwichTowerSelected(store: *const ProjectorWeights, cfg: Config) bool {
-    const owner = store.owner orelse return false;
-    if (!(owner.sandwich_tower orelse sandwichTowerDefault(store.cb.kind()))) return false;
-    return store.gguf != null and !store.huggingface and !store.metalDiffusionSource() and
-        !cfg.embedding_gemma2_f32_attention and !cfg.require_prepared_vision and !cfg.direct_unified;
+    return !store.metalDiffusionSource() and !cfg.direct_unified;
 }
 
 /// Whether a backend runs the Gemma 4 audio encoder planned by default:
@@ -14775,28 +13575,6 @@ test "the Gemma 4 audio encoder is planned by default on every backend" {
     try std.testing.expect(plannedAudioDefault(.cuda));
     // A store takes the backend's default unless a caller chose an arm.
     try std.testing.expect(@FieldType(ProjectorStore, "planned_audio") == ?bool);
-}
-
-/// Whether a backend runs the Gemma 4 GGUF vision tower planned by default:
-/// every backend. On CUDA the planned tower replays its frames and is no
-/// slower than the source tower at 280 or 1,120 tokens, with the same rows
-/// (GB10, request reset before each pass, medians of two rounds: E2B 79.0 /
-/// 79.8 against 82.0 / 82.9 ms at 270 tokens, 388.4 / 400.6 against 398.6 /
-/// 400.1 at 1,098; E4B 79.9 / 80.0 against 82.8 / 83.2 and 403.2 / 388.0
-/// against 397.2 / 399.6; A4B 130.2 / 131.7 against 141.5 / 143.4 and 692.9
-/// / 688.5 against 706.7 / 718.6; plan-execution.md, "Forward replay on the
-/// served path"). Metal and native are at parity or faster planned.
-fn sandwichTowerDefault(kind: ops.BackendKind) bool {
-    _ = kind;
-    return true;
-}
-
-test "the Gemma 4 vision tower is planned by default on every backend" {
-    try built_architectures.skipUnless(.gpt);
-    try std.testing.expect(sandwichTowerDefault(.metal));
-    try std.testing.expect(sandwichTowerDefault(.native));
-    try std.testing.expect(sandwichTowerDefault(.cuda));
-    try std.testing.expect(@FieldType(ProjectorStore, "sandwich_tower") == ?bool);
 }
 
 /// Plans of the audio encoder's layers, one per clip length.
@@ -14880,5 +13658,9 @@ fn plannedAudioEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     host.update(std.mem.sliceAsBytes(inputs.segments));
     host.update(std.mem.asBytes(&[_]usize{ rows, inputs.relative_key_start, @intFromBool(inputs.segment_starts != null), @intFromBool(inputs.segment_valid != null), inputs.relative_keys.len }));
     const replay: plan_mod.Replay = .{ .inputs = replay_inputs.items, .host = host.final() };
-    return (try plan_mod.runDetachedReplayable(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward, replay)) orelse forward.run(cb);
+    // A declined plan is an error, never an eager rerun of the encoder.
+    return (try plan_mod.runDetachedReplayable(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward, replay)) orelse {
+        std.log.err("gemma4 audio encoder: the plan declined an entry (ANTFLY_INFERENCE_PLAN_STATS=1 names it)", .{});
+        return error.PlanUnsupportedOp;
+    };
 }

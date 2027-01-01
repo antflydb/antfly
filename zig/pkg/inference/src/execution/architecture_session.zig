@@ -4724,9 +4724,8 @@ fn archRunResidentTextEmbeddingImpl(
         errdefer allocator.destroy(cb);
         cb.* = try makeComputeBackend(self, allocator, null);
         errdefer cb.deinit();
-        // Token ids run the text forward on ops through the model's plans;
-        // projected media rows (`inputs_embeds`) still take the resident
-        // encoder until the media towers move.
+        // Token ids and projected media rows (`inputs_embeds`) both run the
+        // encoder on ops through the model's plans.
         const embedding = switch (encoder_request.input) {
             .token_ids => |ids| planned: {
                 if (control) |active| cb.execution_control = active;
@@ -4739,16 +4738,7 @@ fn archRunResidentTextEmbeddingImpl(
                 for (rows, 0..) |row, item| @memcpy(flat[item * cfg.outputDim() ..][0..cfg.outputDim()], row);
                 break :planned flat;
             },
-            .input_embeddings => |values| if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
-                allocator,
-                cfg,
-                .{ .input_embeddings = values },
-                encoder_request.attention_mask,
-                encoder_request.batch,
-                encoder_request.sequence,
-                cfg.outputDim(),
-                control,
-            ) else return error.CudaNotEnabled,
+            .input_embeddings => |values| try embeddingGemma2RowsPlanned(cb, allocator, self.arch_config.embedding_gemma2, values, encoder_request.attention_mask, encoder_request.batch, encoder_request.sequence, cfg.outputDim()),
         };
         defer allocator.free(embedding);
         try validateEmbeddingGemma2Output(embedding, encoder_request.batch, cfg.outputDim());
@@ -7312,6 +7302,19 @@ pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
 /// EmbeddingGemma 2's text plans, kept between requests; null when plans
 /// are off (`ANTFLY_INFERENCE_PLAN=0`) or a forward needed an entry plans
 /// cannot represent.
+/// EmbeddingGemma 2 over host embedding rows (`inputs_embeds`,
+/// `[batch * sequence, 512]`) through the model's plans: the pooled vectors,
+/// host F32.
+fn embeddingGemma2RowsPlanned(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, cfg: embedding_gemma2_arch.Config, values: []const f32, mask: []const i64, batch: usize, sequence: usize, dimensions: usize) ![]f32 {
+    const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidEmbeddingInputLength;
+    if (values.len != std.math.mul(usize, rows, cfg.hidden_size) catch return error.InvalidEmbeddingInputLength) return error.InvalidEmbeddingInputLength;
+    const input = try cb.fromFloat32Shape(values, &.{ std.math.cast(i32, rows) orelse return error.InvalidEmbeddingInputLength, @intCast(cfg.hidden_size) });
+    defer cb.free(input);
+    const output = try @import("../pipelines/embedding_gemma2.zig").pooledRowsPlanned(cb, allocator, cfg, input, mask, batch, sequence, dimensions, false);
+    defer cb.free(output);
+    return cb.toFloat32(output, allocator);
+}
+
 pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -9708,7 +9711,7 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
                 const request = try parseEmbeddingGemma2Inputs(inputs, resident);
                 // Token ids run the text forward on ops (through the model's
                 // plans unless this backend is already a plan); projected
-                // media rows still take the resident encoder.
+                // media rows run the planned encoder over their rows.
                 const values = switch (request.input) {
                     .token_ids => |ids| planned: {
                         const cache = if (cb.vtable.wraps or self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) null else try planCache(self);
@@ -9721,16 +9724,7 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
                         for (rows, 0..) |row, item| @memcpy(flat[item * resident.outputDim() ..][0..resident.outputDim()], row);
                         break :planned flat;
                     },
-                    .input_embeddings => |embeddings| if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
-                        allocator,
-                        resident,
-                        .{ .input_embeddings = embeddings },
-                        request.attention_mask,
-                        request.batch,
-                        request.sequence,
-                        resident.outputDim(),
-                        control,
-                    ) else return error.CudaNotEnabled,
+                    .input_embeddings => |embeddings| try embeddingGemma2RowsPlanned(cb, allocator, cfg, embeddings, request.attention_mask, request.batch, request.sequence, resident.outputDim()),
                 };
                 var owns_values = true;
                 defer if (owns_values) allocator.free(values);
@@ -15884,24 +15878,18 @@ pub const StagedExecution = struct {
     pub fn credit(self: *StagedExecution) ?*const RunPermit {
         return if (self.extra) |*extra| extra else null;
     }
-    /// Execute the already-admitted resident source on this actual private
-    /// backend. Task callers supply ordering/masks/requested dimensions; the
-    /// runtime owns capability/policy selection and the concrete CUDA cast.
-    pub fn runResidentEmbeddingEncoder(self: *StagedExecution, allocator: std.mem.Allocator, config: embedding_gemma2_model.Config, input: ops.CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, record_media_batch: bool) ![]f32 {
+    /// The encoder over the stage's composed embedding rows, through the
+    /// model's plans on this stage's backend: the pooled, truncated vectors
+    /// (`batch * dimensions`), host F32. `input` stays the caller's.
+    pub fn runPlannedEmbeddingEncoder(self: *StagedExecution, allocator: std.mem.Allocator, config: embedding_gemma2_arch.Config, input: ops.CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, record_media_batch: bool) ![]f32 {
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         if (!self.cold_prepared or !self.active) return error.EmbeddingStageNotPrepared;
         try self.requireCudaPolicy();
-        const original_compute = try self.cudaStageCompute();
-        const raw = self.legacyRawCudaStage();
-        if (!raw and !try cuda_compute_mod.CudaCompute.keepEmbeddingStageInput(self.cb, original_compute, input)) return error.CudaStageInputRequiresHandoff;
         if (record_media_batch and batch > 1) (try self.cudaStageCompute()).embedding_gemma2.media_batches += 1;
-        const caches = &self.reusable_cache_phase;
-        // Raw public callers retain their original cache policy/constructors;
-        // no prepared funding, managed loan or pause hook is installed for it.
-        if (!raw) try caches.initEncoderInto(self, config, batch, sequence, mask);
-        defer if (!raw) caches.close();
-        const compute = try self.cudaStageCompute();
-        return compute.runEmbeddingGemma2(allocator, config, .{ .resident_embeddings = input }, mask, batch, sequence, dimensions, self.control);
+        const pipeline = @import("../pipelines/embedding_gemma2.zig");
+        const output = try pipeline.pooledRowsPlanned(self.cb, allocator, config, input, mask, batch, sequence, dimensions, false);
+        defer self.cb.free(output);
+        return self.cb.toFloat32(output, allocator);
     }
 
     pub fn retain(self: *StagedExecution, request: @import("../backends/session.zig").RunRequest) !void {
@@ -17340,11 +17328,11 @@ test "actual Native media source prepaid lease funds synchronous consumers then 
     }
 }
 
-test "resident encoder source refuses unprepared stage before inspecting backend or payload" {
+test "the planned media encoder refuses an unprepared stage before inspecting backend or payload" {
     var permit = @import("../backends/session.zig").RunPermit{ .session = undefined, .lease = null };
     var waiter = @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter{};
     var stage = StagedExecution{ .session = undefined, .gate = null, .waiter = &waiter, .cb = undefined, .control = .{}, .active = false, .permit = &permit, .idle_backend = 0 };
-    try std.testing.expectError(if (build_options.enable_cuda) error.EmbeddingStageNotPrepared else error.CudaNotEnabled, stage.runResidentEmbeddingEncoder(std.testing.allocator, undefined, undefined, &.{}, 1, 1, 768, false));
+    try std.testing.expectError(if (build_options.enable_cuda) error.EmbeddingStageNotPrepared else error.CudaNotEnabled, stage.runPlannedEmbeddingEncoder(std.testing.allocator, undefined, undefined, &.{}, 1, 1, 768, false));
 }
 
 test "actual Native source geometry preserves declared packed rows and refuses unfunded full padded execution" {
