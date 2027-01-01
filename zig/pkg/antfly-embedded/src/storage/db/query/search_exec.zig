@@ -583,6 +583,22 @@ pub const SearchTextStatsExecutor = struct {
     fn check(self: @This()) !void {
         if (self.checkpoint) |control| try control.call(control.ptr);
     }
+
+    fn acquireAnalysis(self: @This(), entry: *AnalysisEntry, req: types.SearchRequest) !void {
+        const control: QueryExecutionControl = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
+        if (self.checkpoint == null) return acquireAnalysisEntry(entry, control);
+        const StatsCheck = struct {
+            executor: SearchTextStatsExecutor,
+            cancellation: ?types.CancellationToken,
+
+            pub fn check(value: @This()) !void {
+                if (value.cancellation) |token| try token.check();
+                try value.executor.check();
+            }
+        };
+        const checkpoint: ?StatsCheck = .{ .executor = self, .cancellation = req.cancellation };
+        try entry.analysis_mutex.lockSharedChecked(entry.io, checkpoint, req.execution_deadline_ns);
+    }
 };
 
 pub const ExplicitTextStatRequest = control_contract.ExplicitTextStatRequest;
@@ -2696,6 +2712,77 @@ pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryE
 
 const AnalysisEntry = index_manager_mod.IndexManager.TextIndex;
 
+/// Prove every branch against exactly the analysis used for execution.
+pub fn proveTextQueryAccessPathsLocked(alloc: Allocator, entry: *const AnalysisEntry, text_query: types.TextQuery) !void {
+    switch (text_query) {
+        .term => |term| try proveTextFieldAccessPath(entry, term.field, null, .slice),
+        .match => |match| try proveTextFieldAccessPath(entry, match.field, match.analyzer, .slice),
+        .multi_match_bool_prefix => |multi_match| {
+            for (multi_match.fields) |field| try proveMultiMatchBoolPrefixAccessPaths(alloc, entry, field.field);
+        },
+        .prefix => |prefix| try proveTextFieldAccessPath(entry, prefix.field, null, .automaton_select),
+        .wildcard => |wildcard| try proveTextFieldAccessPath(entry, wildcard.field, null, .automaton_select),
+        .regexp => |regexp| try proveTextFieldAccessPath(entry, regexp.field, null, .automaton_select),
+        .fuzzy => |fuzzy| try proveTextFieldAccessPath(entry, fuzzy.field, null, .automaton_select),
+        .bool_query => |bool_query| {
+            for (bool_query.must) |child| try proveTextQueryAccessPathsLocked(alloc, entry, child);
+            for (bool_query.should) |child| try proveTextQueryAccessPathsLocked(alloc, entry, child);
+            for (bool_query.must_not) |child| try proveTextQueryAccessPathsLocked(alloc, entry, child);
+        },
+        else => {},
+    }
+}
+
+fn proveTextFieldAccessPath(entry: *const AnalysisEntry, field: []const u8, analyzer: ?[]const u8, fragment: @import("../algebraic/mod.zig").ir.TensorFragment) !void {
+    _ = try index_manager_mod.IndexManager.planFullTextLexicalAccessPathLocked(entry, field, analyzer, fragment) orelse return error.IndexNotFound;
+}
+
+fn proveOptionalTextFieldAccessPath(entry: *const AnalysisEntry, field: []const u8, fragment: @import("../algebraic/mod.zig").ir.TensorFragment) !bool {
+    const plan = try index_manager_mod.IndexManager.planFullTextLexicalAccessPathLocked(entry, field, null, fragment);
+    return plan != null;
+}
+
+fn proveMultiMatchBoolPrefixAccessPaths(alloc: Allocator, entry: *const AnalysisEntry, field: []const u8) !void {
+    if (std.mem.endsWith(u8, field, "._index_prefix")) {
+        try proveTextFieldAccessPath(entry, field, null, .slice);
+        return;
+    }
+
+    try proveTextFieldAccessPath(entry, field, null, .slice);
+    try proveTextFieldAccessPath(entry, field, null, .automaton_select);
+    if (isSearchAsYouTypeGeneratedFieldName(field)) return;
+
+    const two_gram = try std.fmt.allocPrint(alloc, "{s}._2gram", .{field});
+    defer alloc.free(two_gram);
+    const has_two_gram = try proveOptionalTextFieldAccessPath(entry, two_gram, .slice);
+    if (has_two_gram) _ = try proveOptionalTextFieldAccessPath(entry, two_gram, .automaton_select);
+
+    const three_gram = try std.fmt.allocPrint(alloc, "{s}._3gram", .{field});
+    defer alloc.free(three_gram);
+    const has_three_gram = try proveOptionalTextFieldAccessPath(entry, three_gram, .slice);
+    if (has_three_gram) _ = try proveOptionalTextFieldAccessPath(entry, three_gram, .automaton_select);
+
+    const index_prefix = try std.fmt.allocPrint(alloc, "{s}._index_prefix", .{field});
+    defer alloc.free(index_prefix);
+    _ = try proveOptionalTextFieldAccessPath(entry, index_prefix, .slice);
+}
+
+fn isSearchAsYouTypeGeneratedFieldName(field: []const u8) bool {
+    return std.mem.endsWith(u8, field, "._2gram") or
+        std.mem.endsWith(u8, field, "._3gram") or
+        std.mem.endsWith(u8, field, "._index_prefix");
+}
+
+/// The lock owns the clock and exact wake deadline. Poll only when the
+/// reader has a cancellation token, worker stop signal or authority check.
+pub fn acquireAnalysisEntry(entry: *AnalysisEntry, control: QueryExecutionControl) !void {
+    const checkpoint: ?QueryExecutionControl = if (control.worker_stop != null or control.cancellation != null)
+        .{ .worker_stop = control.worker_stop, .cancellation = control.cancellation }
+    else
+        null;
+    try entry.analysis_mutex.lockSharedChecked(entry.io, checkpoint, control.deadline_ns);
+}
+
 /// The catalog's structural read keeps entries in a stable array. Acquire
 /// distinct entries in catalog order, as dynamic field observation does.
 /// Request order can be opposite for ranking, filtering and highlighting.
@@ -2710,24 +2797,7 @@ pub fn acquireAnalysisEntries(entries: []*AnalysisEntry, control: QueryExecution
     errdefer releaseAnalysisEntries(entries[0..count]);
     for (entries) |entry| {
         if (count > 0 and entries[count - 1] == entry) continue;
-        if (control.cancellation != null or control.deadline_ns != null or control.worker_stop != null) {
-            // The lock accepts a boolean probe. Keep the checkpoint's cause
-            // (including a lost lease) without probing a second time.
-            const Stop = struct {
-                control: QueryExecutionControl,
-                failure: ?anyerror = null,
-
-                pub fn isCancelled(self: *@This()) bool {
-                    self.control.check() catch |err| {
-                        self.failure = if (err == error.Canceled) error.Cancelled else err;
-                        return true;
-                    };
-                    return false;
-                }
-            };
-            var stop = Stop{ .control = control };
-            entry.analysis_mutex.lockSharedIo(entry.io, @as(?*Stop, &stop)) catch return stop.failure orelse error.Cancelled;
-        } else entry.lockAnalysisShared();
+        try acquireAnalysisEntry(entry, control);
         entries[count] = entry;
         count += 1;
     }
@@ -2810,11 +2880,17 @@ pub const StructuredFilterResolverExecutor = struct {
     /// behind a queued mapper writer would wait for our own outstanding read.
     pinned_analysis: []const *AnalysisEntry = &.{},
 
-    fn lockAnalysis(self: @This(), entry: *AnalysisEntry) void {
+    fn lockAnalysis(self: @This(), entry: *AnalysisEntry, req: types.SearchRequest) !void {
+        var control = self.control;
+        if (control.cancellation == null) control.cancellation = req.cancellation;
+        if (req.execution_deadline_ns) |end| control.deadline_ns = @min(control.deadline_ns orelse end, end);
         for (self.pinned_analysis) |pin| {
-            if (pin == entry) return entry.analysis_mutex.retainShared();
+            if (pin == entry) {
+                try control.check();
+                return entry.analysis_mutex.retainShared();
+            }
         }
-        entry.lockAnalysisShared();
+        try acquireAnalysisEntry(entry, control);
     }
 };
 
@@ -3021,7 +3097,7 @@ pub fn resolveStructuredTextDocNumFilterForComposedAlloc(
         false;
     if (!all_visible) return null;
 
-    active_executor.lockAnalysis(filter_entry);
+    try active_executor.lockAnalysis(filter_entry, req);
     defer filter_entry.unlockAnalysisShared();
     const snapshot = filter_entry.persistent.acquireQuerySnapshot();
     var out = ResolvedTextDocNumFilter{ .source = .{ .entry = filter_entry, .snapshot = snapshot } };
@@ -3646,7 +3722,7 @@ fn collectFullTextResolvedDocSetAlloc(
     text_query: types.TextQuery,
 ) !?doc_set.ResolvedDocSet {
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    executor.lockAnalysis(text_entry);
+    try executor.lockAnalysis(text_entry, req);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -12540,7 +12616,7 @@ pub fn graphIndexedPredicateAlloc(
     const control = query_mod.ExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     try control.check();
     const entry = (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) orelse return error.UnsupportedQueryRequest;
-    executor.lockAnalysis(entry);
+    try executor.lockAnalysis(entry, req);
     defer entry.unlockAnalysisShared();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -13049,7 +13125,7 @@ fn collectStructuredFilterResolvedDocSetAlloc(
     if (patternFilterValueHasRole(parsed)) return null;
     const has_match = try patternFilterContainsMatch(parsed, 0);
     if (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) |text_entry| {
-        executor.lockAnalysis(text_entry);
+        try executor.lockAnalysis(text_entry, req);
         defer text_entry.unlockAnalysisShared();
         const query = patternFilterValueToSearchQuery(scratch, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch null;
         if (query) |search_query| {
@@ -14135,7 +14211,7 @@ fn collectStructuredFilterDocIdsAlloc(
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    executor.lockAnalysis(text_entry);
+    try executor.lockAnalysis(text_entry, req);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -18108,6 +18184,8 @@ fn searchTextQueryScoped(
             .deadline_ns = effective_req.execution_deadline_ns,
             .worker_stop = executor.worker_stop,
         });
+        errdefer releaseAnalysisEntries(pinned_analysis);
+        try proveTextQueryAccessPathsLocked(alloc, entry, text_query);
         for (pinned_analysis) |pin| {
             if (pin != entry) filter_lease = pin;
         }
@@ -19691,14 +19769,14 @@ fn collectRequestStats(
         if (req.full_text) |text_query| {
             const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return &.{};
             {
-                text_entry.lockAnalysisShared();
+                try executor.acquireAnalysis(text_entry, req);
                 defer text_entry.unlockAnalysisShared();
                 try collectTextQueryTerms(alloc, &stats_map, req.index_name, text_query, text_entry.text_analysis, text_entry.runtime_schema);
             }
         } else if (isTextQuery(req.query) and !isDefaultMatchAll(req.query)) {
             const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return &.{};
             {
-                text_entry.lockAnalysisShared();
+                try executor.acquireAnalysis(text_entry, req);
                 defer text_entry.unlockAnalysisShared();
                 try collectQueryTerms(alloc, &stats_map, req.index_name, req.query, text_entry.text_analysis, text_entry.runtime_schema);
             }
@@ -19707,7 +19785,7 @@ fn collectRequestStats(
         for (req.full_text_queries) |item| {
             const text_entry = (try executor.text_index_entry(executor.ctx, item.index_name)) orelse continue;
             {
-                text_entry.lockAnalysisShared();
+                try executor.acquireAnalysis(text_entry, req);
                 defer text_entry.unlockAnalysisShared();
                 try collectTextQueryTerms(alloc, &stats_map, item.index_name, item.query, text_entry.text_analysis, text_entry.runtime_schema);
             }
@@ -19718,7 +19796,7 @@ fn collectRequestStats(
         const filter_index_name = req.primary_text_index_name orelse req.index_name;
         const text_entry = (try executor.text_index_entry(executor.ctx, filter_index_name)) orelse return &.{};
         {
-            text_entry.lockAnalysisShared();
+            try executor.acquireAnalysis(text_entry, req);
             defer text_entry.unlockAnalysisShared();
             if (req.filter_query_json.len > 0) {
                 try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, req.parsed_filter, text_entry.text_analysis, text_entry.runtime_schema);
@@ -20150,6 +20228,28 @@ pub fn executeBackgroundQuery(
     return search_mod.execute(alloc, snapshot, request);
 }
 
+// Use a real analyzer entry. Only fail once admission has registered a
+// reader, so an early request check cannot make a missing wait check pass.
+const RevokeAtAnalyzer = struct {
+    fn check(ptr: *const anyopaque) anyerror!void {
+        const entry: *const AnalysisEntry = @ptrCast(@alignCast(ptr));
+        if (entry.analysis_mutex.shared_waiters.load(.acquire) != 0) return error.LeaseExpired;
+    }
+
+    fn checkpoint(ptr: *anyopaque) anyerror!void {
+        return check(ptr);
+    }
+
+    fn token(entry: *AnalysisEntry) types.CancellationToken {
+        return .{ .ptr = entry, .check_fn = check };
+    }
+
+    fn expectReleased(entry: *AnalysisEntry) !void {
+        try std.testing.expectEqual(@as(u32, 0), entry.analysis_mutex.shared_waiters.load(.acquire));
+        try std.testing.expect(!entry.analysis_mutex.sharedHoldersPresent());
+    }
+};
+
 test "text stats use postings when segment source is omitted" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -20210,6 +20310,31 @@ test "text stats use postings when segment source is omitted" {
         }
     };
     var harness = Harness{ .entry = &text_entry };
+    const live: SearchTextStatsExecutor = .{ .ctx = &harness, .text_index_entry = Harness.textIndexEntry };
+    const match: types.TextQuery = .{ .match = .{ .field = "body", .text = "alpha" } };
+    for ([_]types.SearchRequest{
+        .{ .full_text = match },
+        .{ .query = .{ .match = .{ .field = "body", .text = "alpha" } } },
+        .{ .full_text_queries = &.{.{ .name = "body", .index_name = "ft", .query = match }} },
+        .{ .filter_query_json = "{}" },
+    }) |request| {
+        var guarded = request;
+        guarded.cancellation = RevokeAtAnalyzer.token(&text_entry);
+        try std.testing.expectError(error.LeaseExpired, collectSearchRequestTextStats(alloc, guarded, live));
+        try RevokeAtAnalyzer.expectReleased(&text_entry);
+        var scoped = live;
+        scoped.checkpoint = .{ .ptr = &text_entry, .call = RevokeAtAnalyzer.checkpoint };
+        try std.testing.expectError(error.LeaseExpired, collectSearchRequestTextStats(alloc, request, scoped));
+        try RevokeAtAnalyzer.expectReleased(&text_entry);
+    }
+    const resolver: StructuredFilterResolverExecutor = .{ .ctx = &harness, .text_index_entry = Harness.textIndexEntry };
+    try std.testing.expectError(error.LeaseExpired, resolver.lockAnalysis(&text_entry, .{ .cancellation = RevokeAtAnalyzer.token(&text_entry) }));
+    try std.testing.expectError(error.Timeout, resolver.lockAnalysis(&text_entry, .{ .execution_deadline_ns = 0 }));
+    var stopped = std.atomic.Value(bool).init(true);
+    var worker = resolver;
+    worker.control.worker_stop = &stopped;
+    try std.testing.expectError(error.Cancelled, worker.lockAnalysis(&text_entry, .{}));
+    try RevokeAtAnalyzer.expectReleased(&text_entry);
     // Reuse the same immutable segment across both sides of the split,
     // a warm lookup, a wholly excluded range and a later merge.
     for ([_]struct { start: []const u8, end: []const u8, docs: u32, length: u64, beta: u32 }{
@@ -25461,7 +25586,7 @@ fn planMatchAllSortBeforeCandidatesAlloc(
         );
         return error.UnsupportedExactSort;
     };
-    text_entry.lockAnalysisShared();
+    try acquireAnalysisEntry(text_entry, .{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns });
     defer text_entry.unlockAnalysisShared();
     const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
@@ -25538,7 +25663,7 @@ fn buildMatchAllNativeSortContextAlloc(
     if (req.order_by.len == 0 or !requestNeedsNativeSortValues(req)) return null;
     try validateMatchAllSortDoesNotUseScore(req);
     const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return null;
-    text_entry.lockAnalysisShared();
+    try acquireAnalysisEntry(text_entry, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
     defer text_entry.unlockAnalysisShared();
     // The lazy value loader and the ordinal map share physical row numbers.
     // Keep their snapshot alive through postprocessing, even across a merge.
@@ -32072,13 +32197,14 @@ test "match_all native doc values sort streams candidates without exact candidat
 
     var harness = Harness{ .text_entry = &text_entry };
     const order_by = [_]types.SortField{.{ .field = "price" }};
-    var result = try searchMatchAll(alloc, .{
+    const request: types.SearchRequest = .{
         .index_name = "ft",
         .order_by = &order_by,
         .include_stored = false,
         .profile = true,
         .limit = 2,
-    }, .{
+    };
+    const executor = MatchAllExecutor{
         .ctx = &harness,
         .collect_candidates = Harness.collectCandidates,
         .collect_candidates_stream = Harness.streamCandidates,
@@ -32086,7 +32212,16 @@ test "match_all native doc values sort streams candidates without exact candidat
         .load_projected_document = Harness.loadProjectedDocument,
         .load_stored = testUnexpectedLoadStoredCallback,
         .is_expired_key = Harness.isExpiredKey,
-    });
+    };
+    var guarded = request;
+    guarded.cancellation = RevokeAtAnalyzer.token(&text_entry);
+    try std.testing.expectError(error.LeaseExpired, planMatchAllSortBeforeCandidatesAlloc(alloc, guarded, executor));
+    try RevokeAtAnalyzer.expectReleased(&text_entry);
+    var ordinals = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32){};
+    defer ordinals.deinit(alloc);
+    try std.testing.expectError(error.LeaseExpired, buildMatchAllNativeSortContextAlloc(alloc, guarded, executor, &.{}, &ordinals));
+    try RevokeAtAnalyzer.expectReleased(&text_entry);
+    var result = try searchMatchAll(alloc, request, executor);
     defer result.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), harness.collect_count);
