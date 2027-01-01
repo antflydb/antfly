@@ -2670,6 +2670,17 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a data voter
 
+On January 1 UTC, a stripped Linux ARM64 Debug build of `ccf131cf70` with
+local inference disabled passed [12 capacity checks](results/hosted-disk-full-2027-01-01-debug-linux-arm64.jsonl)
+on isolated 256 MiB tmpfs volumes. QuePaxa ran the WAL and whole-voter
+faults three times each. The time from restoring space to a successful
+write ranged from 1.55 to 2.51 seconds for WAL faults and 1.98 to 2.60
+seconds for whole-voter faults. Both engines committed through a healthy majority
+when only one data projection was full. After a cold restart, all eight
+data cases returned three, stayed at three after identified retries and
+reached four with a new increment. The four QuePaxa catalog layouts each
+recovered three acknowledged receipts and accepted a new command.
+
 The [December 31 APFS run](results/hosted-disk-full-2026-12-31-debug-macos-arm64.jsonl)
 passed 21 checks on one stripped Debug binary on macOS arm64 with local
 inference disabled. QuePaxa ran five repetitions each with a full WAL,
