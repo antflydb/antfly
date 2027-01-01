@@ -29783,8 +29783,9 @@ const Q4_0Pairs = struct {
             for (0..self.row_blocks) |b| {
                 const base = (q * self.row_blocks + b) * 64;
                 inline for (0..4) |j| @memcpy(self.values[base + j * 16 + lane * 8 ..][0..8], q_row[b * 32 + j * 8 ..][0..8]);
-                self.scales[q * self.row_blocks + b][2 * lane] = s_row[b];
-                self.scales[q * self.row_blocks + b][2 * lane + 1] = s_row[b];
+                const pair_scales: *[4]f32 = @ptrCast(&self.scales[q * self.row_blocks + b]);
+                pair_scales[2 * lane] = s_row[b];
+                pair_scales[2 * lane + 1] = s_row[b];
             }
         }
 
