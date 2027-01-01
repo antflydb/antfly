@@ -3734,6 +3734,11 @@ pub const CudaCompute = struct {
         buffer: buffer_mod.DeviceBuffer = .{},
     } = .{},
     training_math: ?@import("training_math.zig").Module = null,
+    /// The kernel modules of a frozen-readout trainer, bound by the trainer
+    /// for its planned step (`bindTrainingReadout`). The training entries
+    /// launch through these very instances, so a planned step and the
+    /// trainer's direct one pick the same GEMM algorithms.
+    training_readout: ?TrainingReadoutKernels = null,
     boundary_attention: ?@import("boundary_attention.zig").Module = null,
     // This exclusion protects only constant map/policy metadata. Numerical
     // callers still require their actual execution owner; no SDK/supplier runs
@@ -21776,6 +21781,87 @@ fn trainingSumSquaresManyF32Op(ctx: *anyopaque, request: *const ops.TrainingSumS
     return if (host.len == 1) host[0] else error.InvalidShape;
 }
 
+pub const TrainingReadoutKernels = struct {
+    blas: *cublaslt_mod.CublasLt,
+    loss: *@import("softcapped_cross_entropy.zig").Module,
+    math: *const @import("training_math.zig").Module,
+    adamw: *@import("adamw_f32.zig").Module,
+};
+
+/// Bind (or with null, unbind) the modules the frozen-readout training
+/// entries launch through. The caller keeps them alive while bound.
+pub fn bindTrainingReadout(self: *CudaCompute, kernels: ?TrainingReadoutKernels) void {
+    self.training_readout = kernels;
+}
+
+fn trainingReadoutKernels(self: *CudaCompute) !TrainingReadoutKernels {
+    return self.training_readout orelse error.DeviceTrainingUnavailable;
+}
+
+fn trainingBuffer(ct: CT) buffer_mod.DeviceBuffer {
+    return tensorFromCt(ct).buffer;
+}
+
+fn trainingGemmF32Op(ctx: *anyopaque, request: *const ops.TrainingGemmRequest) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const kernels = try trainingReadoutKernels(self);
+    const output = trainingBuffer(request.output);
+    const workspace = trainingBuffer(request.workspace);
+    invalidateRmsQ8Mirror(tensorFromCt(request.output));
+    switch (request.kind) {
+        .zero => try kernels.loss.zeroF32(&self.ctx, output, std.math.cast(u32, try checkedMul(request.m, request.n)) orelse return error.InvalidShape),
+        .weight_f32 => try kernels.blas.matmulF32WeightF32OutWithWorkspace(&self.ctx, output, trainingBuffer(request.lhs), trainingBuffer(request.rhs), workspace, request.m, request.k, request.n),
+        .weight_bf16 => try kernels.blas.matmulBf16WeightF32Out(&self.ctx, output, trainingBuffer(request.lhs), trainingBuffer(request.rhs), workspace, request.m, request.k, request.n),
+        .contract => {
+            // linear_lora_f32.Lowering.contract.
+            const stride = if (request.transpose_left) request.m else request.k;
+            try kernels.blas.matmulAttentionStridedTyped(&self.ctx, output, trainingBuffer(request.lhs), trainingBuffer(request.rhs), workspace, request.m, request.n, request.k, stride, request.n, request.n, 1, 0, 0, 0, request.transpose_left, false, true, 1, .f32);
+        },
+    }
+}
+
+fn trainingVocabularyLossF32Op(ctx: *anyopaque, request: *const ops.TrainingVocabularyLossRequest) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const kernels = try trainingReadoutKernels(self);
+    const rows = std.math.cast(u32, request.rows) orelse return error.InvalidShape;
+    const width = std.math.cast(u32, request.width) orelse return error.InvalidShape;
+    invalidateRmsQ8Mirror(tensorFromCt(request.seed));
+    try kernels.loss.lossAndVjp(&self.ctx, trainingBuffer(request.seed), trainingBuffer(request.losses), trainingBuffer(request.base), trainingBuffer(request.targets), rows, width, request.cap, switch (request.schedule) {
+        .uncapped => .uncapped,
+        .fused => .fused,
+        .wide_log_softmax => .wide_log_softmax,
+    });
+}
+
+fn trainingNormsF32Op(ctx: *anyopaque, request: *const ops.TrainingNormsRequest) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const kernels = try trainingReadoutKernels(self);
+    // training_math.NormPlan without its graph: the same two launches per
+    // gradient, so the norms match the trainer's bit for bit.
+    const results = trainingBuffer(request.results);
+    const partial = trainingBuffer(request.workspace);
+    if (results.len < request.gradients.len * 4) return error.InvalidShape;
+    for (request.gradients, 0..) |gradient_ct, i| {
+        const g = trainingBuffer(gradient_ct);
+        const count = g.len / 4;
+        if (count == 0 or g.len % 4 != 0 or count > std.math.maxInt(i32) or (count - 1) / 65536 + 1 > partial.len / 4) return error.InvalidShape;
+        try kernels.math.launchNorm(&self.ctx, .chunks, partial, g, count);
+        try kernels.math.launchNorm(&self.ctx, .finish, try results.borrowRange(i * 4, 4), partial, (count - 1) / 65536 + 1);
+    }
+}
+
+fn trainingAdamWStepF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWStepRequest) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const kernels = try trainingReadoutKernels(self);
+    const state = trainingBuffer(request.state);
+    try kernels.adamw.gate(&self.ctx, state, trainingBuffer(request.checks), std.math.cast(u32, request.check_count) orelse return error.InvalidShape);
+    const config = @import("ml").graph.optimizers.AdamWConfig{ .beta1 = request.beta1, .beta2 = request.beta2, .eps = request.eps, .weight_decay = request.weight_decay };
+    for (request.weights, request.grads, request.m, request.v) |w, g, m, v| {
+        invalidateRmsQ8Mirror(tensorFromCt(w));
+        try kernels.adamw.updateDeviceStep(&self.ctx, .{ trainingBuffer(w), trainingBuffer(g), trainingBuffer(m), trainingBuffer(v) }, state, request.rate, config);
+    }
+}
+
 fn synchronizeOp(ctx: *anyopaque) anyerror!void {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -37197,6 +37283,10 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .trainingAccumulateF32 = &trainingAccumulateF32Op,
     .trainingAdamWManyF32 = &resident_structured.trainingAdamWManyF32,
     .trainingSumSquaresManyF32 = &trainingSumSquaresManyF32Op,
+    .trainingGemmF32 = &trainingGemmF32Op,
+    .trainingVocabularyLossF32 = &trainingVocabularyLossF32Op,
+    .trainingNormsF32 = &trainingNormsF32Op,
+    .trainingAdamWStepF32 = &trainingAdamWStepF32Op,
     .synchronize = &synchronizeOp,
     .subtract = &primSubtractOp,
     .divide = &primDivideOp,

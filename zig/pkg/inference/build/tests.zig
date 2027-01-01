@@ -530,6 +530,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         const run_vocab_training = ctx.addRunArtifact(vocab_training_test);
         run_vocab_training.has_side_effects = true;
         ctx.step("test-cuda-frozen-head-training", "Check native CUDA vocabulary-head LoRA loss and gradients").dependOn(&run_vocab_training.step);
+        ctx.step("install-test-cuda-frozen-head-training", "Install the CUDA vocabulary-head LoRA test binary as frozen-head-training-tests (run under the GPU lock)").dependOn(&b.addInstallArtifact(vocab_training_test, .{ .dest_sub_path = "frozen-head-training-tests" }).step);
         const routed_projection_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_routed_projection.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var projection_imports = suite.tests.root_module.import_table.iterator();
         while (projection_imports.next()) |entry| routed_projection_root.addImport(entry.key_ptr.*, entry.value_ptr.*);

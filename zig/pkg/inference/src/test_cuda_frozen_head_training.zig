@@ -408,3 +408,148 @@ test "CUDA frozen vocabulary LoRA merge applies scaled row-major factors and rou
     const expected = [_]f32{ 0.75, 2.5, 4.75, 6, 7, 7 };
     for (out, expected) |bits, want| try std.testing.expectEqual(@as(f64, want), bf16(bits));
 }
+
+const PlannedShape = struct { hidden: u32, vocab: u32, rank: u32, rows: [2]u32, steps: u32 };
+
+fn plannedValue(i: usize, seed: usize, scale: f32) f32 {
+    return @as(f32, @floatFromInt(@as(i32, @intCast((i * (2 * seed + 7) + seed) % 29)) - 14)) * scale;
+}
+
+/// Trains the same adapter directly and as a planned step for `shape.steps`
+/// steps over two alternating batches; every loss, norm and final slot must
+/// match bit for bit. Returns the median step time of each arm (ns).
+fn expectPlannedHeadMatchesDirect(projection: enum { softcapped_bf16, uncapped_f32, cached }, shape: PlannedShape) ![2]u64 {
+    const compute_mod = @import("ops/cuda/cuda_compute.zig");
+    const a = std.testing.allocator;
+    const compute = try compute_mod.CudaCompute.create(a);
+    var eager = compute.computeBackend();
+    defer eager.deinit();
+    const ctx = &compute.ctx;
+    var blas = try Blas.openWithAllocator(a, ctx);
+    defer blas.deinit();
+    var loss: Loss = .{};
+    defer loss.deinit(ctx);
+    const max_rows = @max(shape.rows[0], shape.rows[1]);
+    const head_count = @as(usize, shape.hidden) * shape.vocab;
+    const head16 = try a.alloc(u16, head_count);
+    defer a.free(head16);
+    for (head16, 0..) |*v, i| putBf16(v, plannedValue(i, 3, 1.0 / 64.0));
+    var head = try cuda.DeviceBuffer.alloc(ctx, head_count * 2);
+    defer head.free(ctx);
+    try head.copyFromHost(ctx, std.mem.sliceAsBytes(head16));
+    var widened = try cuda.DeviceBuffer.alloc(ctx, head_count * 4);
+    defer widened.free(ctx);
+    try loss.convertBf16(ctx, widened, head, @intCast(head_count));
+    var batches: [2]training.Batch = undefined;
+    var made: usize = 0;
+    defer for (batches[0..made]) |*batch| batch.deinit(ctx);
+    for (&batches, shape.rows, 0..) |*batch, batch_rows, index| {
+        const count = @as(usize, batch_rows) * shape.hidden;
+        const input = try a.alloc(u16, count);
+        defer a.free(input);
+        for (input, 0..) |*v, i| putBf16(v, plannedValue(i, 5 + index, 1.0 / 8.0));
+        var device_input = try cuda.DeviceBuffer.alloc(ctx, count * 2);
+        defer device_input.free(ctx);
+        try device_input.copyFromHost(ctx, std.mem.sliceAsBytes(input));
+        const targets = try a.alloc(u32, batch_rows);
+        defer a.free(targets);
+        for (targets, 0..) |*t, i| t.* = @intCast((i * 37 + index * 11) % shape.vocab);
+        batch.* = try training.Batch.init(ctx, &loss, device_input, targets, shape.hidden, shape.vocab);
+        made += 1;
+        if (projection == .cached) {
+            batch.projected = try cuda.DeviceBuffer.alloc(ctx, @as(usize, batch_rows) * shape.vocab * 4);
+            try blas.matmulBf16WeightF32Out(ctx, batch.projected, batch.bf16, head, .{}, batch_rows, shape.hidden, shape.vocab);
+        }
+    }
+    try ctx.synchronize();
+    const Arm = struct { losses: []u64, norms: []u64, slots: [6][]u32, times: []u64 };
+    var arms: [2]Arm = undefined;
+    var arm_made: usize = 0;
+    defer for (arms[0..arm_made]) |arm| {
+        a.free(arm.losses);
+        a.free(arm.norms);
+        a.free(arm.times);
+        for (arm.slots) |slot| a.free(slot);
+    };
+    var stats: @import("plan/compute.zig").Stats = .{};
+    for (&arms, 0..) |*arm, planned| {
+        const frozen: ?cuda.DeviceBuffer = switch (projection) {
+            .softcapped_bf16 => head,
+            .uncapped_f32 => widened,
+            .cached => null,
+        };
+        var trainer = try training.Trainer.initWithProjection(a, ctx, &blas, frozen, shape.hidden, shape.vocab, shape.rank, max_rows, if (projection == .uncapped_f32) .uncapped_f32 else .{ .softcapped_bf16 = 30 }, 11);
+        defer trainer.deinit();
+        // Start B away from zero so both factors move from the first step.
+        const b_init = try a.alloc(f32, trainer.b.values.len / 4);
+        defer a.free(b_init);
+        for (b_init, 0..) |*v, i| v.* = plannedValue(i, 9, 1.0 / 256.0);
+        try trainer.b.values.copyFromHost(ctx, std.mem.sliceAsBytes(b_init));
+        try ctx.synchronize();
+        if (planned == 1) try trainer.enablePlan(a, compute);
+        arm.* = .{ .losses = try a.alloc(u64, shape.steps), .norms = try a.alloc(u64, shape.steps), .times = try a.alloc(u64, shape.steps), .slots = undefined };
+        var slots_made: usize = 0;
+        errdefer {
+            a.free(arm.losses);
+            a.free(arm.norms);
+            a.free(arm.times);
+            for (arm.slots[0..slots_made]) |slot| a.free(slot);
+        }
+        for (0..shape.steps) |i| {
+            const start = @import("antfly_platform").time.monotonicNs();
+            const result = try trainer.train(batches[i % 2], @intCast(i + 1), 0.002);
+            arm.times[i] = @import("antfly_platform").time.monotonicNs() -| start;
+            arm.losses[i] = @bitCast(result.loss);
+            arm.norms[i] = @bitCast(result.gradient_norm);
+        }
+        try ctx.synchronize();
+        for ([_]cuda.DeviceBuffer{ trainer.a.values, trainer.b.values, trainer.a.first_moment, trainer.b.first_moment, trainer.a.second_moment, trainer.b.second_moment }, &arm.slots) |buffer, *slot| {
+            slot.* = try a.alloc(u32, buffer.len / 4);
+            slots_made += 1;
+            try buffer.copyToHost(ctx, std.mem.sliceAsBytes(slot.*));
+        }
+        try ctx.synchronize();
+        if (planned == 1) stats = trainer.planned.?.plan.stats;
+        arm_made += 1;
+    }
+    for (0..shape.steps) |i| {
+        if (arms[0].losses[i] != arms[1].losses[i] or arms[0].norms[i] != arms[1].norms[i]) {
+            std.debug.print("step {d}: planned loss {d} norm {d}, direct loss {d} norm {d}\n", .{ i + 1, @as(f64, @bitCast(arms[1].losses[i])), @as(f64, @bitCast(arms[1].norms[i])), @as(f64, @bitCast(arms[0].losses[i])), @as(f64, @bitCast(arms[0].norms[i])) });
+            return error.TestExpectedEqual;
+        }
+    }
+    for (arms[0].slots, arms[1].slots) |direct, planned| try std.testing.expectEqualSlices(u32, direct, planned);
+    // The adapter moved.
+    try std.testing.expect(arms[0].losses[0] != arms[0].losses[shape.steps - 1] or shape.steps == 1);
+    var medians: [2]u64 = undefined;
+    for (&arms, &medians) |arm, *median| {
+        const tail = arm.times[@min(arm.times.len - 1, 10)..];
+        std.mem.sort(u64, tail, {}, std.sort.asc(u64));
+        median.* = tail[tail.len / 2];
+    }
+    std.debug.print("planned frozen head ({s}, hidden {d}, vocab {d}, rank {d}, rows {any}): {d} steps bit-identical; frames {d}, relaunched {d}, declined {d}; median step direct {d} us, planned {d} us\n", .{
+        @tagName(projection), shape.hidden, shape.vocab, shape.rank, shape.rows, shape.steps, stats.frames, stats.relaunched, stats.declined_frames, medians[0] / 1000, medians[1] / 1000,
+    });
+    try std.testing.expectEqual(@as(u64, 0), stats.declined_frames);
+    try std.testing.expect(stats.relaunched > 0);
+    return medians;
+}
+
+test "CUDA frozen vocabulary LoRA planned step matches the direct step for 100 steps" {
+    const shape = PlannedShape{ .hidden = 64, .vocab = 512, .rank = 4, .rows = .{ 8, 5 }, .steps = 100 };
+    _ = try expectPlannedHeadMatchesDirect(.softcapped_bf16, shape);
+    _ = try expectPlannedHeadMatchesDirect(.uncapped_f32, shape);
+    _ = try expectPlannedHeadMatchesDirect(.cached, shape);
+}
+
+test "CUDA frozen vocabulary LoRA planned step timing at vocabulary-head size" {
+    // Opt-in: ANTFLY_TEST_FROZEN_HEAD_TIMING=1 (Gemma 4 E2B head widths).
+    const flag = @import("antfly_platform").env.getenv("ANTFLY_TEST_FROZEN_HEAD_TIMING") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, flag, "1")) return error.SkipZigTest;
+    // Gemma 4 E2B head without QAT: cached logits, one supervised row per example.
+    _ = try expectPlannedHeadMatchesDirect(.cached, .{ .hidden = 1536, .vocab = 262144, .rank = 16, .rows = .{ 1, 1 }, .steps = 100 });
+    // Gemma 4 E2B head with the frozen BF16 projection.
+    _ = try expectPlannedHeadMatchesDirect(.softcapped_bf16, .{ .hidden = 1536, .vocab = 262144, .rank = 16, .rows = .{ 64, 64 }, .steps = 100 });
+    // Qwen4-sized uncapped F32 head, a batch of 64 supervised tokens.
+    _ = try expectPlannedHeadMatchesDirect(.uncapped_f32, .{ .hidden = 2048, .vocab = 151936, .rank = 16, .rows = .{ 64, 64 }, .steps = 100 });
+}

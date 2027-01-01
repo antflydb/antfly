@@ -217,6 +217,7 @@ pub fn entry(comptime op: Op) Entry {
         .trainingAdamWManyF32 => .{ .behavior = .write, .trace = "trainingAdamWManyF32Op" },
         .trainingAccumulateIntoManyF32 => .{ .behavior = .write, .trace = "trainingAccumulateIntoManyF32Op" },
         .trainingAdamWIntoManyF32 => .{ .behavior = .write, .trace = "trainingAdamWIntoManyF32Op" },
+        .trainingGemmF32, .trainingVocabularyLossF32, .trainingNormsF32, .trainingAdamWStepF32 => .{ .behavior = .write },
         else => .{},
     };
 }

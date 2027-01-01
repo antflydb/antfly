@@ -7398,7 +7398,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn trainingAccumulateIntoManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAccumulateIntoManyRequest) anyerror!void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         try request.validate();
-        if (self.residentExternalFrame()) return error.ResidentTrainingExternalFrame;
+        // Encoded into an open command frame like in-place accumulation:
+        // nothing is read back, so a plan's segment frame may hold it.
         if (request.outputs.len == 0) return;
         const batch = try self.allocator.alloc(metal_runtime.TrainingAccumulateInto, request.outputs.len);
         defer self.allocator.free(batch);
@@ -7421,7 +7422,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         try request.validate();
         const opts = request.options;
         if (opts.pytorch_fused != null) return error.DeviceTrainingUnavailable;
-        if (self.residentExternalFrame()) return error.ResidentTrainingExternalFrame;
+        // Like in-place AdamW, this encodes into an open command frame; the
+        // finite flag stays on the device until the caller reads it.
         const n = request.weights.len;
         if (n == 0) return;
         const batch = try self.allocator.alloc(metal_runtime.TrainingAdamWInto, n);

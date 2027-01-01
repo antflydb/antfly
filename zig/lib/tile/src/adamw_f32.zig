@@ -49,4 +49,60 @@ pub const cuda_source =
     \\    weights[i] = weight - (step_size * mean) / denom;
     \\}
     \\
+    \\// Device-side optimizer status for a training step that reads nothing on the
+    \\// host. state[0] counts applied updates (the Adam step), state[1] is 1 while
+    \\// the current step is skipped, state[2] counts skipped steps. The gate runs
+    \\// once per step before the updates: if every check value (gradient norms,
+    \\// per-row losses) is finite it advances the step, otherwise it marks the
+    \\// step skipped and the updates below leave every slot unchanged.
+    \\extern "C" __global__ void antfly_adamw_f32_step_gate(
+    \\    unsigned* state, const float* checks, unsigned check_count
+    \\) {
+    \\    __shared__ int finite;
+    \\    if (threadIdx.x == 0) finite = 1;
+    \\    __syncthreads();
+    \\    for (unsigned i = threadIdx.x; i < check_count; i += blockDim.x) {
+    \\        if (!isfinite(checks[i])) finite = 0;
+    \\    }
+    \\    __syncthreads();
+    \\    if (threadIdx.x != 0) return;
+    \\    if (finite) {
+    \\        state[0] += 1u;
+    \\        state[1] = 0u;
+    \\    } else {
+    \\        state[1] = 1u;
+    \\        state[2] += 1u;
+    \\    }
+    \\}
+    \\
+    \\// antfly_adamw_f32_fused_moments with the step read from the gate's state:
+    \\// the same arithmetic, so a planned step matches the host-stepped one bit
+    \\// for bit, and a recorded launch serves every step.
+    \\extern "C" __global__ void antfly_adamw_f32_fused_moments_device_step(
+    \\    float* weights, const float* gradients, float* means, float* variances,
+    \\    unsigned count, float rate, float beta1, float beta2, float epsilon,
+    \\    float decay, const unsigned* state
+    \\) {
+    \\    if (state[1] != 0u) return;
+    \\    const unsigned step = state[0];
+    \\    __shared__ float step_size, bias2_sqrt;
+    \\    if (threadIdx.x == 0) {
+    \\        step_size = rate / (1.0f - powf(beta1, float(step)));
+    \\        bias2_sqrt = sqrtf(1.0f - powf(beta2, float(step)));
+    \\    }
+    \\    __syncthreads();
+    \\    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i >= count) return;
+    \\    const float g = gradients[i];
+    \\    const float square = g * g;
+    \\    const float mean = __fmaf_rn(beta1, means[i], __fmaf_rn(-beta1, g, g));
+    \\    const float variance = __fmaf_rn(beta2, variances[i], __fmaf_rn(-beta2, square, square));
+    \\    means[i] = mean;
+    \\    variances[i] = variance;
+    \\    const float denom = sqrtf(variance) / bias2_sqrt + epsilon;
+    \\    float weight = weights[i];
+    \\    if (decay != 0.0f) weight = __fmaf_rn(-rate * decay, weight, weight);
+    \\    weights[i] = weight - (step_size * mean) / denom;
+    \\}
+    \\
 ;

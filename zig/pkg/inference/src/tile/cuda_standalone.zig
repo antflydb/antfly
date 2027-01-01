@@ -490,7 +490,7 @@ pub const unmasked_gqa_flash = nativeProfile("unmasked_gqa_flash", "unmasked_gqa
 pub const merged_lora_q8_entries = .{ .merge = "antfly_merged_lora_bf16_q8_0", .merge_q4_k = "antfly_merged_lora_bf16_q4_k" };
 pub const merged_lora_q8 = nativeProfile("merged_lora_q8", "merged_lora_q8.ptx", "merged_lora_q8.cu", 80, merged_lora_q8_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const adamw_f32_entries = .{ .update = "antfly_adamw_f32_fused_moments" };
+pub const adamw_f32_entries = .{ .update = "antfly_adamw_f32_fused_moments", .step_gate = "antfly_adamw_f32_step_gate", .update_device_step = "antfly_adamw_f32_fused_moments_device_step" };
 pub const adamw_f32 = nativeProfile("adamw_f32", "adamw_f32.ptx", "adamw_f32.cu", 80, adamw_f32_entries, &.{ "--fmad=false", "-std=c++17" });
 
 pub const softcapped_cross_entropy_entries = .{
