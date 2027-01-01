@@ -1587,6 +1587,7 @@ def write_failure_evidence(path):
     refused = deque(maxlen=8)
     unknown = deque(maxlen=16)
     interrupted = deque(maxlen=8)
+    raft_apply = deque(maxlen=24)
     reads = deque(maxlen=12)
     try:
         with path.open(errors="replace") as stream:
@@ -1599,6 +1600,17 @@ def write_failure_evidence(path):
                 elif "QuePaxa write wait interrupted " in line:
                     # A matching local receipt can still resolve this wait.
                     interrupted.append(line.strip()[:512])
+                elif any(
+                    marker in line
+                    for marker in (
+                        "data apply backlog group_id=",
+                        "data raft local apply group_id=",
+                        "data raft apply wait timed out group_id=",
+                    )
+                ):
+                    # Capture the apply budget, queue and watermark together.
+                    # An advanced watermark cannot confirm the proposal.
+                    raft_apply.append(line.strip()[:512])
                 elif "data raft pre-admission failed" in line:
                     refused.append(line.strip()[:512])
                 elif any(
@@ -1617,6 +1629,8 @@ def write_failure_evidence(path):
     evidence = {"refusals": list(refused), "unconfirmed": list(unknown)}
     if interrupted:
         evidence["interrupted_waits"] = list(interrupted)
+    if raft_apply:
+        evidence["raft_apply"] = list(raft_apply)
     if reads:
         evidence["reads"] = list(reads)
     return evidence

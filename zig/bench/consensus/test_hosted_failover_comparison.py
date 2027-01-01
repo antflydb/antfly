@@ -620,8 +620,13 @@ class ComparisonTests(unittest.TestCase):
                 "warning: data raft batch outcome missing group_id=6 index=42",
                 "warning: public table batch outcome unknown table=placed err=DeadlineExceeded",
             ]
+            raft_apply = [
+                "warning: data apply backlog group_id=6 capacity=true durable_index=260",
+                "warning: data raft local apply group_id=6 target=261 budget_ms=0 elapsed_ms=0",
+                "warning: data raft apply wait timed out group_id=6 target=261 applied=260",
+            ]
             path.write_text(
-                "\n".join(errors)
+                "\n".join(errors + raft_apply)
                 + "\n"
                 + "warning: data raft pre-admission failed phase=metadata_refresh\n"
                 * 60
@@ -633,6 +638,7 @@ class ComparisonTests(unittest.TestCase):
             )
             report = write_failure_evidence(path)
             self.assertEqual(report["unconfirmed"], errors)
+            self.assertEqual(report["raft_apply"], raft_apply)
             self.assertEqual(len(report["interrupted_waits"]), 8)
             self.assertIn("slot=3 err=Canceled", report["interrupted_waits"][-1])
             self.assertEqual(len(report["refusals"]), 8)
@@ -1466,6 +1472,31 @@ class ComparisonTests(unittest.TestCase):
             post_crash_new_catalog_commits=31,
         )
         verify([measured, data, catalog], "quepaxa", fault)
+        pause = {
+            "phase": "metadata_survivor_pause",
+            "writer": 2,
+            "survivors": [3, 1],
+            "requested_ms": 1000,
+            "elapsed_ms": 1001.25,
+        }
+        with patch.dict(measured, crashed_metadata_voter=2):
+            rows = [pause, measured, data, catalog]
+            with self.assertRaisesRegex(ValueError, "survivor pause"):
+                verify(rows, "quepaxa", fault)
+            verify(rows, "quepaxa", fault, metadata_pause_ms=1000)
+            for events in (rows[1:], [pause] + rows):
+                with self.assertRaises(ValueError):
+                    verify(events, "quepaxa", fault, metadata_pause_ms=1000)
+            for field, invalid in (
+                ("writer", 3),
+                ("survivors", [3, 2]),
+                ("survivors", [3, 1, 1]),
+                ("requested_ms", 500),
+                ("elapsed_ms", 999.999),
+                ("elapsed_ms", float("nan")),
+            ):
+                with patch.dict(pause, {field: invalid}), self.assertRaises(ValueError):
+                    verify(rows, "quepaxa", fault, metadata_pause_ms=1000)
         for outstanding, after in ((0, 34), (4, 30), (3, 30)):
             with (
                 patch.dict(

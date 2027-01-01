@@ -155,7 +155,7 @@ def verify_row_lifecycle(measured, data, operations):
         raise ValueError("Missing lifecycle write acknowledgement gap")
 
 
-def verify(rows, engine, profile, pairs=25, payload_bytes=0):
+def verify(rows, engine, profile, pairs=25, payload_bytes=0, *, metadata_pause_ms=0):
     expected_operations = 16 * pairs
 
     def phase(name):
@@ -171,6 +171,22 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
         measured = phase(profile)
     else:
         measured = phase("steady")
+    # A simultaneous quorum outage is a separate diagnostic, even when
+    # every cold receipt and both survivor counts match the crash profile.
+    if metadata_pause_ms:
+        paused = phase("metadata_survivor_pause")
+        if not (
+            profile in METADATA_FAULTS
+            and metadata_pause_ms > 0
+            and paused["requested_ms"] == metadata_pause_ms
+            and math.isfinite(paused["elapsed_ms"])
+            and paused["elapsed_ms"] >= metadata_pause_ms
+            and paused["writer"] == measured["crashed_metadata_voter"]
+            and sorted([paused["writer"], *paused["survivors"]]) == [1, 2, 3]
+        ):
+            raise ValueError("Invalid metadata survivor pause")
+    elif any(item.get("phase") == "metadata_survivor_pause" for item in rows):
+        raise ValueError("Unexpected metadata survivor pause in a matched trial")
     # A complete cold history alone cannot prove which guarantees the
     # clients requested. Check all profiles against the same contract.
     if (

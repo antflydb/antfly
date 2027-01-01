@@ -2488,6 +2488,21 @@ The fixture kept those responses unconfirmed and failed the trial.
 Neither a later document value nor a timeout establishes which command
 produced the value.
 
+After the [peer](../../pkg/antfly/src/quepaxa/peer.zig) and
+[row application](../../pkg/antfly/src/data/quepaxa_table.zig) fixes, the
+stripped Debug server at `f956dea493` passed four QuePaxa runs with
+1,000, 3,000, 5,350 and 1,000 ms pauses. The cold majorities verified all
+4,800 increments and 256 catalog receipts. No write required an admission
+retry. A passing run cannot establish the cause of a previous timeout.
+
+The [trial verifier](hosted_failover_comparison.py) excludes survivor pauses
+from the matched comparison. For a diagnostic run, pass the requested
+`metadata_pause_ms` to `verify`. The event must identify the stopped writer
+and both other voters, and the measured pause must cover the requested
+duration. On a failed trial, `raft_apply` in the voter report retains the
+queue state, time budget and applied index when available. None of these
+observations establish the result of an individual write.
+
 Three interleaved pairs on December 12, 2026 used identical stripped arm64
 macOS Debug binaries on a shared workstation. All six trials verified 400
 updates, 400 strong reads, and 16 catalog creates before checking both cold
