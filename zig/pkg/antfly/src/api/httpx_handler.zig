@@ -6237,10 +6237,10 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "statement required");
         if (body.len > transport.max_request_bytes) return textResponse(ctx, 413, "statement too large");
-        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| switch (err) {
-            error.Forbidden, error.StoredDestinationAuthorizationMissing, error.StoredDestinationAuthorizationInvalid, error.StoredDestinationAuthorizationRevoked, error.UserNotFound, error.ApiKeyNotFound, error.ApiKeyExpired => return textResponse(ctx, 403, "forbidden"),
-            error.InvalidContextSourcesConfig => return textResponse(ctx, 400, "invalid statement"),
-            else => return textResponse(ctx, 503, "statement unavailable"),
+        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| {
+            const refusal = transport.rejection(err);
+            if (refusal.status == 500) std.log.debug("context statement issuer failed error={s}", .{@errorName(err)});
+            return textResponse(ctx, refusal.status, refusal.message);
         };
         _ = ctx.response.bodyOwned(ctx.allocator, result);
         try ctx.setHeader("content-type", "application/octet-stream");

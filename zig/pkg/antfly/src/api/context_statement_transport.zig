@@ -74,7 +74,16 @@ pub const Request = struct {
     pub fn members(self: Request, a: Allocator, server: anytype) !Page {
         if (self.source_table_id == 0 or self.owner_table_id == 0 or self.source_table.len == 0 or self.limit == 0 or self.limit > sources.max_search_k)
             return error.InvalidContextSourcesConfig;
-        const result = try server.executeContextStatement(a, self.owner_table_id, self.source_table_id, self.source_table, self.limit, self.statement);
+        // A temporarily unavailable read must leave the document eligible
+        // for the worker's bounded retry. Classify before crossing either
+        // the local kernel boundary or the issuer's HTTP boundary.
+        const result = server.executeContextStatement(a, self.owner_table_id, self.source_table_id, self.source_table, self.limit, self.statement) catch |err| {
+            const reads = @import("read_operational_errors.zig");
+            return switch (reads.normalizeDistributedQueryOperationalError(err)) {
+                error.DistributedQueryUnavailable, error.CatalogRoutingUnavailable => error.StorageReadTemporarilyUnavailable,
+                else => err,
+            };
+        };
         errdefer freePage(a, result);
         if (result.members.len > self.limit) return error.ContextBudgetExceeded;
         _ = try pageSize(result);
@@ -222,6 +231,18 @@ pub fn serve(a: Allocator, server: anytype, bytes: []const u8) ![]u8 {
     return sealMembers(a, secret, bytes[0..tag_bytes].*, page);
 }
 
+/// An issuer refusal never contains rows, policy details or a grant.
+/// Preserve the same retry decision as a local statement read.
+pub fn rejection(err: anyerror) struct { status: u16, message: []const u8 } {
+    return switch (err) {
+        error.Forbidden, error.StoredDestinationAuthorizationMissing, error.StoredDestinationAuthorizationInvalid, error.StoredDestinationAuthorizationRevoked, error.UserNotFound, error.ApiKeyNotFound, error.ApiKeyExpired => .{ .status = 403, .message = "forbidden" },
+        error.InvalidContextSourcesConfig => .{ .status = 400, .message = "invalid statement" },
+        error.StorageReadTemporarilyUnavailable => .{ .status = 503, .message = "statement unavailable" },
+        error.DeadlineExceeded => .{ .status = 504, .message = "statement timeout" },
+        else => .{ .status = 500, .message = "statement unavailable" },
+    };
+}
+
 pub fn fetch(
     a: Allocator,
     executor: http.RequestExecutor,
@@ -257,6 +278,8 @@ pub fn fetch(
     }
     try context.ensureActive();
     if (response.status == 401 or response.status == 403) return error.StoredDestinationAuthorizationRevoked;
+    if (response.status == 503) return error.StorageReadTemporarilyUnavailable;
+    if (response.status == 504) return error.DeadlineExceeded;
     if (response.status != 200 or response.body.len > max_reply_bytes) return error.ContextSearchUnavailable;
     return openMembers(a, config.secret, bytes[0..tag_bytes].*, response.body, request.limit);
 }
@@ -342,20 +365,23 @@ test "context statement issuer releases temporary allocations on success and ref
     const secret = "0123456789abcdef0123456789abcdef";
     const approved: Member = .{ .key = "one", .source_digest = @splat(9), .statement_artifact_inputs_json = "{\"approved\":true}" };
     const Fake = struct {
-        mode: enum { ok, revoked, malformed } = .ok,
+        mode: enum { ok, malformed } = .ok,
+        refusal: ?u16 = null,
+        local_error: ?anyerror = null,
         audience: []const u8,
 
         fn execute(ptr: *anyopaque, alloc: Allocator, request: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(request.header(auth.header_name) != null);
             try std.testing.expect(authentic(request.body, secret, null));
-            if (self.mode == .revoked) return .{ .status = 403, .body = try alloc.dupe(u8, "revoked") };
+            if (self.refusal) |status| return .{ .status = status, .body = try alloc.dupe(u8, "unavailable") };
             const body = try sealMembers(alloc, secret, request.body[0..tag_bytes].*, .{ .members = &.{approved}, .audience = self.audience });
             if (self.mode == .malformed) body[0] ^= 1;
             return .{ .status = 200, .body = body };
         }
 
         fn executeContextStatement(self: *@This(), alloc: Allocator, _: u64, _: u64, _: []const u8, _: u32, _: []const u8) !Page {
+            if (self.local_error) |err| return err;
             // Model a linked owner returning more caller-owned items than requested.
             const parent: [tag_bytes]u8 = @splat(0);
             const reply = try sealMembers(alloc, secret, parent, .{ .members = &.{ approved, approved }, .audience = self.audience });
@@ -388,10 +414,24 @@ test "context statement issuer releases temporary allocations on success and ref
     try std.testing.expectEqualStrings(audience, result.audience);
     try std.testing.expectEqual(1, result.members.len);
     try std.testing.expectEqualDeep(approved, result.members[0]);
-    fake.mode = .revoked;
-    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, fetch(a, executor, config, base, @splat(2), request, context));
+    inline for (.{
+        .{ error.ReadUnavailable, 503, error.StorageReadTemporarilyUnavailable },
+        .{ error.CatalogRoutingUnavailable, 503, error.StorageReadTemporarilyUnavailable },
+        .{ error.StorageReadTemporarilyUnavailable, 503, error.StorageReadTemporarilyUnavailable },
+        .{ error.DeadlineExceeded, 504, error.DeadlineExceeded },
+        .{ error.StoredDestinationAuthorizationRevoked, 403, error.StoredDestinationAuthorizationRevoked },
+        .{ error.ContextSearchUnavailable, 500, error.ContextSearchUnavailable },
+    }, 0..) |case, i| {
+        fake.local_error = case[0];
+        const local_result = request.members(a, &fake);
+        try std.testing.expectError(case[2], local_result);
+        fake.refusal = if (local_result) |_| unreachable else |err| rejection(err).status;
+        try std.testing.expectEqual(@as(u16, case[1]), fake.refusal.?);
+        try std.testing.expectError(case[2], fetch(a, executor, config, base, @splat(2 + i), request, context));
+    }
+    fake.refusal = null;
     fake.mode = .malformed;
-    try std.testing.expectError(error.Forbidden, fetch(a, executor, config, base, @splat(3), request, context));
+    try std.testing.expectError(error.Forbidden, fetch(a, executor, config, base, @splat(9), request, context));
 }
 
 test "context statement issuer frames reject inconsistent counts lengths and trailing bytes" {
