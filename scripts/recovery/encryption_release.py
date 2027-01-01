@@ -30,6 +30,7 @@ from . import local_transport as local
 from . import operation_control
 from . import quepaxa_enrollment as rolling
 from . import quepaxa_qualification
+from . import release_progress
 from .authority import PinnedInventory, open_pinned
 from .evidence import canonical_json_sha256, fresh_observation
 from .generations import current_generations
@@ -480,7 +481,7 @@ def _check_inputs(generations):
     operation_control.check()
 
 
-def _review(pins, started, collect, generations):
+def _review(pins, started, collect, generations, *, boundary=None):
     cursor = started
     reports = {}
     passed = []
@@ -498,20 +499,107 @@ def _review(pins, started, collect, generations):
         cursor = finish
         reports[name] = report
         passed.extend(report["passed"])
+        if boundary is not None:
+            boundary(reports, finish)
     return passed, reports, cursor
 
 
-def qualify(binary, component_log):
+def qualify(
+    binary,
+    component_log,
+    *,
+    checkpoint_dir=None,
+    resume_sha256=None,
+    max_age_seconds=None,
+):
     inputs, pins, engine = _components(binary, component_log)
     generations = _input_generations(inputs, pins)
+    if checkpoint_dir is None:
+        if resume_sha256 is not None or max_age_seconds is not None:
+            raise ValueError("missing release checkpoint directory")
+        return _qualify(inputs, pins, engine, generations)
+    if type(max_age_seconds) is not int or max_age_seconds <= 0:
+        raise ValueError("checkpointing requires a positive maximum age")
+    names = tuple(name for name, _, _ in _DRILLS)
+    with release_progress.journal(checkpoint_dir, names) as journal:
+        checkpoint = journal.load(resume_sha256)
+        # Include physical generations as well as digests. Replacing the
+        # candidate with an identical file starts a new qualification.
+        identity = {
+            "version": 1,
+            "scope": _SCOPE + "/progress",
+            "inputs_sha256": canonical_json_sha256(
+                (pins, engine, [(name, focus) for name, focus, _ in _DRILLS])
+            ),
+            "max_age_seconds": max_age_seconds,
+        }
+        started = datetime.now(UTC)
+        previous = {}
+        if journal.generations:
+            if (
+                not isinstance(checkpoint, dict)
+                or checkpoint.keys() != {*identity, "started_at", "reports"}
+                or canonical_json_sha256({k: checkpoint[k] for k in identity})
+                != canonical_json_sha256(identity)
+                or not isinstance(checkpoint["reports"], dict)
+                or checkpoint["reports"].keys()
+                != set(names[: len(journal.generations)])
+            ):
+                raise ValueError(
+                    "inconsistent release checkpoint inputs or drill sequence"
+                )
+            started = _run_time(checkpoint["started_at"])
+            previous = checkpoint["reports"]
 
-    def run(_name, focus):
+        def current():
+            _check_inputs(generations)
+            if not fresh_observation(started, datetime.now(UTC), max_age_seconds):
+                raise ValueError("release checkpoint outside the accepted time window")
+
+        def boundary(reports, finish):
+            current()
+            journal.check()
+            if finish > datetime.now(UTC):
+                raise ValueError(
+                    "release drill finished outside qualification interval"
+                )
+            if len(journal.generations) < len(reports) < len(names):
+                journal.publish(
+                    {**identity, "started_at": started.isoformat(), "reports": reports},
+                    current,
+                )
+
+        boundary({}, started)
+        result = _qualify(
+            inputs,
+            pins,
+            engine,
+            generations,
+            started=started,
+            previous=previous,
+            boundary=boundary,
+        )
+        current()
+        journal.check()
+        return result
+
+
+def _qualify(
+    inputs, pins, engine, generations, *, started=None, previous=None, boundary=None
+):
+    def run(name, focus):
+        # Always re-enter _review. Cached results get the same case, receipt,
+        # chronology and storage checks as a fresh run and an offline audit.
+        if previous is not None and name in previous:
+            return previous[name]
         if focus == rolling.FOCUS:
             return rolling.qualify(inputs["antfly"], pins["antfly"][1])
         return local.qualify_focused(inputs["antfly"], focus)
 
-    started = datetime.now(UTC)
-    passed, reports, finished = _review(pins, started, run, generations)
+    started = started or datetime.now(UTC)
+    passed, reports, finished = _review(
+        pins, started, run, generations, boundary=boundary
+    )
     result = local.report_run(
         _SCOPE, inputs, pins, started, passed, {**engine, **reports}
     )
@@ -579,9 +667,32 @@ def main():
     parser.add_argument("--audit-report", type=Path)
     parser.add_argument("--report-sha256")
     parser.add_argument("--max-age-seconds", type=int)
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        help="private directory for verified drill checkpoints",
+    )
+    parser.add_argument(
+        "--resume-sha256",
+        help="approved SHA-256 of the latest completed drill checkpoint",
+    )
     args = parser.parse_args()
     verification = (args.audit_report, args.report_sha256, args.max_age_seconds)
-    if all(item is None for item in verification):
+    if args.checkpoint_dir is not None:
+        if args.audit_report is not None or args.report_sha256 is not None:
+            parser.error("a release audit cannot run or resume drills")
+        if args.max_age_seconds is None or args.max_age_seconds <= 0:
+            parser.error("checkpointing requires a positive maximum age")
+        result = qualify(
+            args.binary,
+            args.component_log,
+            checkpoint_dir=args.checkpoint_dir,
+            resume_sha256=args.resume_sha256,
+            max_age_seconds=args.max_age_seconds,
+        )
+    elif args.resume_sha256 is not None:
+        parser.error("resume requires --checkpoint-dir")
+    elif all(item is None for item in verification):
         result = qualify(args.binary, args.component_log)
     elif any(item is None for item in verification) or args.max_age_seconds <= 0:
         parser.error(

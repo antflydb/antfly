@@ -1061,6 +1061,8 @@ jobs:
             test_encrypted_mixed_rejoin.py::test_mixed_rejoin_mounts_verified_consensus_keys
             test_encrypted_mixed_rejoin.py::test_index_storage_only_is_scoped_to_the_fixture
             test_backup_restore.py::test_online_merge_setup_batches_preserve_complete_corpus
+            test_backup_restore.py::test_native_archive_retries_only_rejected_preparation
+            test_backup_restore.py::test_archive_diagnostics_only_read_the_current_attempt
             test_backup_restore.py::test_online_merge_setup_batches_stop_on_ambiguous_failure
             test_backup_restore.py::test_manual_split_lost_reply_observes_the_next_attempt_only
             test_backup_restore.py::test_handoff_marker_history_survives_replacement
@@ -1113,6 +1115,7 @@ jobs:
             test_managed_enrollment.py::test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe
             test_managed_enrollment.py::test_checkpoint_data_leader_surfaces_failed_authorization
             test_managed_enrollment.py::test_checkpoint_reopen_refreshes_reports_and_requires_a_new_term
+            test_managed_enrollment.py::test_document_checkpoint_audits_stopped_voters_before_restart
             test_managed_enrollment.py::test_checkpoint_prefix_requires_all_voters_in_one_report
             test_managed_enrollment.py::test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart
             test_managed_enrollment.py::test_managed_pgwire_startup_retries_only_before_a_session_exists
@@ -1140,6 +1143,7 @@ jobs:
             test_managed_checkpoint_replacement.py::test_replacement_preserves_survivor_slots_for_every_spare_and_leader
             test_managed_checkpoint_replacement.py::test_ballot_waits_for_successor_reports_at_the_measured_term
             test_managed_checkpoint_replacement.py::test_pending_checkpoint_evidence_is_scoped_to_current_requests_and_voters
+            test_managed_checkpoint_replacement.py::test_managed_reopen_requires_the_archived_successor_cut
             test_managed_checkpoint_replacement.py::test_checkpoint_operator_reopens_only_the_pinned_command
             test_managed_checkpoint_replacement.py::test_checkpoint_operator_observes_only_the_pinned_live_policy
             test_managed_checkpoint_replacement.py::test_proposal_only_repeats_an_explicit_wait_on_the_same_raft_cut

@@ -16,13 +16,11 @@
 """Retained read checks for the voter and standby recovery drills."""
 
 import logging
-import os
 import re
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from pathlib import Path
 from time import monotonic, sleep
 
 import requests
@@ -30,6 +28,7 @@ import requests
 from encryption_qualification import MODES, Workload
 from recovery import operation_control
 from recovery.evidence import canonical_json_sha256
+from recovery_files import log_positions, recent_log_blocks
 from test_context_sources_auth import _assert_query_withheld
 
 _LOG = logging.getLogger(__name__)
@@ -73,35 +72,10 @@ def _initial_read_refusal(payload):
     )
 
 
-def _log_positions(logs):
-    for log in logs:
-        path = Path(log.name if hasattr(log, "fileno") else log)
-        try:
-            yield path, path.stat()
-        except OSError:
-            continue
-
-
-def _recent_log_blocks(positions):
-    # Never include prior requests or rotated files. Bound retained memory
-    # even when verbose storage tracing is enabled.
-    for path, start in positions:
-        try:
-            with path.open("rb") as stream:
-                end = os.fstat(stream.fileno())
-                if not os.path.samestat(start, end) or start.st_size >= end.st_size:
-                    continue
-                stream.seek(max(start.st_size, end.st_size - 65536))
-                block = stream.read(end.st_size - stream.tell())
-        except OSError:
-            continue
-        yield block
-
-
 def _execution_errors(positions):
     # The local handler logs only @errorName at this marker.
     codes = set()
-    for block in _recent_log_blocks(positions):
+    for _, block in recent_log_blocks(positions):
         codes.update(
             re.findall(
                 rb"SQL execution internal failure err=([A-Z][A-Za-z0-9_]{0,79})"
@@ -149,7 +123,7 @@ def _unconfirmed_errors(positions):
     )
     observations = set()
     phases = set()
-    for block in _recent_log_blocks(positions):
+    for _, block in recent_log_blocks(positions):
         for phase in preparation.findall(block):
             phases.add(b"observed=participant/" + phase)
         for phase, resolving in lock.findall(block):
@@ -222,7 +196,7 @@ def _cancellation_detail(response, payload, positions):
     )
     seen = {
         match
-        for block in _recent_log_blocks(positions)
+        for _, block in recent_log_blocks(positions)
         for match in marker.findall(block)
     }
     for stage, error in sorted(seen)[:3]:
@@ -434,7 +408,7 @@ def _sql_connection(session, gateway_url, case, connections, transactions, logs=
         if held:
             payload["connection_id"] = connection
         headers = {} if held else {"x-antfly-timeout-ms": "30000"}
-        positions = tuple(_log_positions(logs))
+        positions = tuple(log_positions(logs))
         response = session.post(
             endpoint + "/sql", json=payload, headers=headers, **options
         )
@@ -609,7 +583,7 @@ def revocable_statement(api, permissions, case, updated, credential, *, logs=())
             # The same open connection and bearer must be denied while the
             # independent admin can still read the replacement image.
             execute(query, "withdrawn")
-            positions = tuple(_log_positions(logs))
+            positions = tuple(log_positions(logs))
             control = api.request_raw(
                 "POST",
                 "/sql",

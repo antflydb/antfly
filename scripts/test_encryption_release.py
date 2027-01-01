@@ -1114,6 +1114,284 @@ def test_release_rechecks_original_authority_before_next_drill(
     assert completed[-1] == gate.local.RAFT_DERIVED_FOCUS
 
 
+def _stop_release(tmp_path, monkeypatch, stops_after):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    root = tmp_path / "progress"
+    root.mkdir(mode=0o700)
+    options = dict(checkpoint_dir=root, max_age_seconds=3600)
+    dispatches = []
+    run, enroll = gate.local.qualify_focused, gate.rolling.qualify
+
+    def dispatch(focus, invoke, *args):
+        if len(dispatches) == stops_after:
+            raise InterruptedError("stopped before next drill")
+        dispatches.append(focus)
+        return invoke(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            gate.local,
+            "qualify_focused",
+            lambda image, focus: dispatch(focus, run, image, focus),
+        )
+        patch.setattr(
+            gate.rolling,
+            "qualify",
+            lambda image, pin: dispatch(gate.rolling.FOCUS, enroll, image, pin),
+        )
+        with pytest.raises(InterruptedError, match="stopped before"):
+            gate.qualify(binary, log, **options)
+    checkpoints = sorted(root.iterdir())
+    assert len(checkpoints) == stops_after
+    assert [focus for _, focus, _ in gate._DRILLS[:stops_after]] == dispatches
+    assert all(p.is_file() and p.stat().st_mode & 0o077 == 0 for p in checkpoints)
+    options["resume_sha256"] = hashlib.sha256(checkpoints[-1].read_bytes()).hexdigest()
+    return binary, log, options, checkpoints[-1]
+
+
+@pytest.mark.parametrize("count", range(1, len(gate._DRILLS)))
+def test_checkpoint_replays_verified_drills_before_dispatching_suffix(
+    tmp_path, monkeypatch, count, capsys
+):
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, count)
+    assert (
+        f"completed={count} checkpoint_sha256={options['resume_sha256']}"
+        in capsys.readouterr().err
+    )
+    checkpoint = json.loads(last.read_bytes())
+    seen = []
+    issued = []
+    run, enroll = gate.local.qualify_focused, gate.rolling.qualify
+
+    def recorded(focus, dispatch, *args):
+        assert len(seen) == count + len(issued)
+        issued.append(focus)
+        return dispatch(*args)
+
+    def checked(name, verify):
+        def check(report, pins):
+            verify(report, pins)
+            seen.append(name)
+
+        return check
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            gate,
+            "_DRILLS",
+            tuple(
+                (name, focus, checked(name, verify))
+                for name, focus, verify in gate._DRILLS
+            ),
+        )
+        patch.setattr(
+            gate.local,
+            "qualify_focused",
+            lambda image, focus: recorded(focus, run, image, focus),
+        )
+        patch.setattr(
+            gate.rolling,
+            "qualify",
+            lambda image, pin: recorded(gate.rolling.FOCUS, enroll, image, pin),
+        )
+        report = gate.qualify(binary, log, **options)
+    assert seen == [name for name, _, _ in gate._DRILLS]
+    assert issued == [focus for _, focus, _ in gate._DRILLS[count:]]
+    assert report["started_at"] == checkpoint["started_at"]
+    assert all(report[name] == saved for name, saved in checkpoint["reports"].items())
+    assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
+    assert len(list(last.parent.iterdir())) == len(gate._DRILLS) - 1
+    with pytest.raises(ValueError, match="inconsistent release inputs"):
+        gate.audit(binary, log, last, options["resume_sha256"], 3600)
+    path = tmp_path / "complete.json"
+    assert (
+        gate.audit(binary, log, path, _save_report(path, report), 3600)["status"]
+        == "consistent"
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "unapproved",
+        "wrong-pin",
+        "candidate",
+        "driver",
+        "log",
+        "age-extension",
+        "expired",
+        "future-receipt",
+        "case",
+        "missing-drill",
+        "non-prefix",
+        "extra-field",
+        "gap",
+        "public",
+        "substitution",
+        "changed-order",
+        "stale-digest",
+    ],
+)
+def test_invalid_checkpoint_fails_before_starting_any_drill(
+    tmp_path, monkeypatch, change
+):
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 3)
+    document = json.loads(last.read_bytes())
+    reports = document["reports"]
+    replace = {"candidate": binary, "driver": gate.rolling.DRIVER, "log": log}
+
+    def no_dispatch(*args):
+        pytest.fail("started a live drill with invalid progress")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    monkeypatch.setattr(gate.rolling, "qualify", no_dispatch)
+    if change in replace:
+        target = replace[change]
+        replacement = tmp_path / "new"
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+    elif change == "unapproved":
+        del options["resume_sha256"]
+    elif change == "wrong-pin":
+        options["resume_sha256"] = "7" * 64
+    elif change == "age-extension":
+        options["max_age_seconds"] += 1
+    elif change == "gap":
+        min(last.parent.iterdir()).unlink()
+    elif change == "public":
+        last.chmod(0o644)
+    elif change == "substitution":
+        other = tmp_path / "copy"
+        last.rename(other)
+        last.symlink_to(other)
+    elif change == "changed-order":
+        monkeypatch.setattr(gate, "_DRILLS", tuple(reversed(gate._DRILLS)))
+    elif change == "stale-digest":
+        options["resume_sha256"] = hashlib.sha256(
+            min(last.parent.iterdir()).read_bytes()
+        ).hexdigest()
+    else:
+        if change == "expired":
+            document["started_at"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+        elif change == "future-receipt":
+            reports["rolling_enrollment"]["finished_at"] = (
+                datetime.now(UTC) + timedelta(days=1)
+            ).isoformat()
+        elif change == "case":
+            reports["migration"]["passed"].pop()
+        elif change == "missing-drill":
+            del reports["controller_takeover"]
+        elif change == "non-prefix":
+            reports["remote_reads"] = reports.pop("migration")
+        elif change == "extra-field":
+            document["complete"] = True
+        else:
+            pytest.fail(change)
+        options["resume_sha256"] = _save_report(last, document)
+    with pytest.raises(ValueError):
+        gate.qualify(binary, log, **options)
+
+
+@pytest.mark.parametrize(
+    "fault", ["cancel", "late-sync", "identical-replace", "competing-writer", "memory"]
+)
+def test_progress_ownership_at_safe_boundaries(tmp_path, monkeypatch, fault):
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 3)
+    calls = []
+    run = gate.local.qualify_focused
+    cancelled = False
+    sync = evidence.os.fsync
+    progress = last.parent
+
+    def observe(candidate, focus):
+        nonlocal cancelled
+        assert focus == gate.local.REMOTE_DOCUMENT_FOCUS
+        calls.append(focus)
+        report = run(candidate, focus)
+        if fault == "cancel":
+            cancelled = True
+        elif fault == "identical-replace":
+            replacement = tmp_path / "updated"
+            replacement.write_bytes(last.read_bytes())
+            replacement.replace(last)
+        elif fault == "competing-writer":
+            gate.qualify(binary, log, **options)
+        elif fault == "late-sync":
+
+            def stop_after_sync(fd):
+                nonlocal cancelled
+                sync(fd)
+                cancelled = True
+
+            monkeypatch.setattr(evidence.os, "fsync", stop_after_sync)
+        return report
+
+    monkeypatch.setattr(gate.local, "qualify_focused", observe)
+    error = {
+        "competing-writer": BlockingIOError,
+        "identical-replace": ValueError,
+        "memory": ValueError,
+    }.get(fault, InterruptedError)
+    if fault == "memory":
+        # Keep valid JSON and its independently approved digest while exceeding
+        # the active 4 MiB budget's 256 KiB metadata reservation.
+        last.write_bytes(last.read_bytes() + b" " * (256 << 10))
+        options["resume_sha256"] = hashlib.sha256(last.read_bytes()).hexdigest()
+    limits = dict(
+        max_rows=1,
+        max_bytes=16 << 20,
+        memory_bytes=(4 if fault == "memory" else 64) << 20,
+        concurrency=1,
+    )
+    with (
+        pytest.raises(error, match="metadata too large" if fault == "memory" else None),
+        operation_control.admitted(
+            time.monotonic() + 60, limits, cancelled=lambda: cancelled
+        ),
+    ):
+        gate.qualify(binary, log, **options)
+    assert calls == ([] if fault == "memory" else [gate.local.REMOTE_DOCUMENT_FOCUS])
+    assert len(list(progress.iterdir())) == 3
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--resume-sha256", "a" * 64],
+        ["--checkpoint-dir", "private"],
+        ["--checkpoint-dir", "private", "--max-age-seconds", "0"],
+        [
+            "--checkpoint-dir",
+            "private",
+            "--max-age-seconds",
+            "5",
+            "--audit-report",
+            "report",
+        ],
+        [
+            "--checkpoint-dir",
+            "private",
+            "--max-age-seconds",
+            "5",
+            "--report-sha256",
+            "a" * 64,
+        ],
+    ],
+)
+def test_release_cli_keeps_progress_separate_from_audit(monkeypatch, extra):
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("invalid command dispatched work")
+
+    monkeypatch.setattr(gate, "qualify", no_dispatch)
+    monkeypatch.setattr(gate, "audit", no_dispatch)
+    monkeypatch.setattr(
+        sys, "argv", ["release", "--binary", "bin", "--component-log", "log", *extra]
+    )
+    with pytest.raises(SystemExit) as error:
+        gate.main()
+    assert error.value.code == 2
+
+
 @pytest.fixture
 def release(tmp_path, monkeypatch):
     binary, log = _release_drills(tmp_path, monkeypatch)

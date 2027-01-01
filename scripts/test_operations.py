@@ -891,7 +891,7 @@ def test_controller_validates_slot_identity_before_open(case, monkeypatch, bad_i
     def unexpected_open(*args):
         pytest.fail("opened an invalid operation slot")
 
-    monkeypatch.setattr(ops, "_locked", unexpected_open)
+    monkeypatch.setattr(ops, "locked_checkpoint_directory", unexpected_open)
     with pytest.raises(ValueError, match="operation ID"):
         ops.run(
             dict(plan, operation_id=bad_id),

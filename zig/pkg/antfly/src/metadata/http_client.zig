@@ -2138,7 +2138,12 @@ pub const MetadataHttpClient = struct {
         // A compare or backup write can return a tiny acknowledgment, but
         // the executor must also be able to read the complete refusal proof.
         const success_limit = catalogResponseLimit(input);
-        const wire_limit = if (success_limit) |limit| @max(limit, dispatch_rejection.len) else null;
+        const wire_limit = if (success_limit) |limit| @max(
+            limit,
+            dispatch_rejection.len,
+            routes.Routes.mutation_not_applied_message.len,
+            routes.Routes.topology_command_too_large_message.len,
+        ) else null;
         possible_submission = true;
         var response = internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, forwarding.remaining_ms), .delivery_tracker = &delivery, .cancellation = cancellation, .max_response_bytes = wire_limit }, self.internal_service) catch |err| {
             if (write_outcome.transportFailure(delivery.load(), err).mayResubmit()) {
@@ -2175,6 +2180,14 @@ pub const MetadataHttpClient = struct {
         }
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
+        if (input == .backup_cohort_write) {
+            // A failed preflight and a lost observation after proposal can
+            // name the same conflict. Only the former reached this branch.
+            inline for (.{ error.InvalidBackupCohort, error.BackupCohortChanged }) |refusal| {
+                if (response.status == system_catalog.httpStatus(refusal) and std.mem.eql(u8, response.body, @errorName(refusal)))
+                    return refusal;
+            }
+        }
         if (input == .prepare_native_primary_create or input == .prepare_native_primary_mounts or input == .publish_native_primary_routes or input == .confirm_native_restore_range or input == .publish_native_restore_table) {
             inline for (.{ error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.InvalidNativePrimaryReadiness, error.RestoreJobFenced }) |err| {
                 if (response.status == system_catalog.httpStatus(err) and std.mem.eql(u8, response.body, @errorName(err)))
@@ -7860,6 +7873,7 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
                 request.delivery_tracker.?.markNotSent();
                 return error.ConnectionRefused;
             }
+            if (fixture.body.len > request.responseLimit(4096)) return error.ResponseTooLarge;
             const headers = try alloc.alloc(http_common.Header, 1);
             headers[0] = .{ .name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header), .value = try alloc.dupe(u8, fixture.outcome) };
             return .{ .status = fixture.status, .headers = headers, .body = try alloc.dupe(u8, fixture.body) };
@@ -7894,10 +7908,53 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     try std.testing.expectError(error.ConstraintRetirementRequired, client.forwardSystemCatalogObserved("http://owner", drop, forwarding, false, &submitted));
     try std.testing.expect(!submitted);
     fixture.status = 503;
-    fixture.body = "metadata mutation was superseded before application";
+    fixture.body = routes.Routes.mutation_not_applied_message;
     fixture.outcome = routes.Routes.raft_mutation_outcome_not_applied;
     try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
     try std.testing.expect(!submitted);
+    // The cohort success limit is only 16 bytes. A truncated 503 loses
+    // the owner's definitive refusal, but its text alone proves nothing.
+    const cohort: @import("../system_catalog/server_call.zig").Call = .{ .backup_cohort_write = .{ .job_id = 7, .expected_revision = 0, .value = "{}" } };
+    try std.testing.expectEqual(@as(?usize, 16), catalogResponseLimit(cohort));
+    for ([_]@TypeOf(input){ cohort, compare }) |call| {
+        fixture.status = 503;
+        fixture.outcome = routes.Routes.raft_mutation_outcome_not_applied;
+        fixture.body = routes.Routes.mutation_not_applied_message;
+        try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", call, forwarding, true, &submitted));
+        try std.testing.expect(!submitted);
+        fixture.outcome = routes.Routes.raft_mutation_outcome_unknown;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", call, forwarding, true, &submitted));
+        try std.testing.expect(submitted);
+        submitted = false;
+        fixture.status = 413;
+        fixture.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+        fixture.body = routes.Routes.topology_command_too_large_message;
+        try std.testing.expectError(error.CatalogCommandTooLarge, client.forwardSystemCatalogObserved("http://owner", call, forwarding, true, &submitted));
+        try std.testing.expect(!submitted);
+    }
+    inline for (.{ error.InvalidBackupCohort, error.BackupCohortChanged }, .{ 400, 409 }) |refusal, status| {
+        fixture.status = status;
+        fixture.body = @errorName(refusal);
+        fixture.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+        try std.testing.expectError(refusal, client.forwardSystemCatalogObserved("http://owner", cohort, forwarding, true, &submitted));
+        try std.testing.expect(!submitted);
+        fixture.outcome = routes.Routes.raft_mutation_outcome_unknown;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", cohort, forwarding, true, &submitted));
+        try std.testing.expect(submitted);
+        submitted = false;
+    }
+    fixture.status = 200;
+    fixture.outcome = routes.Routes.raft_mutation_outcome_committed;
+    fixture.body = "0123456789abcdef0";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", cohort, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+    submitted = false;
+    fixture.body = "true";
+    const accepted = try client.forwardSystemCatalogObserved("http://owner", cohort, forwarding, true, &submitted);
+    defer a.free(accepted);
+    try std.testing.expectEqualStrings("true", accepted);
+    try std.testing.expect(submitted);
+    submitted = false;
     const edit: @import("../system_catalog/server_call.zig").Call = .{ .resolver_authority_mutate = .{ .table_id = 1, .schema = @splat(0), .catalog_revision = 4 } };
     fixture.status = 409;
     inline for (.{ error.CatalogGenerationChanged, error.ResolverCurationConflict }) |conflict| {

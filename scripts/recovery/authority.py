@@ -180,9 +180,9 @@ class PinnedInventory:
     document: object
 
     @classmethod
-    def load(cls, path, decode=None, *args):
+    def load(cls, path, decode=None, *args, limit=None):
         pins = pin_file(path)
-        raw = read_bytes(pins)
+        raw = read_bytes(pins, limit=limit)
         digest = hashlib.sha256(raw).hexdigest()
         document = (
             json.loads(raw, object_pairs_hook=unique_fields)
