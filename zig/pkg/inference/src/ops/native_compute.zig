@@ -50217,6 +50217,9 @@ test "prepared q4_q5 packed qkv panel16 covers mr tails and multiple panels" {
 }
 
 test "prepared q5_k packed qkv panel16 mr2 uses packed cache" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 2;
     const in_dim = 768;
