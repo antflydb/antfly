@@ -619,6 +619,31 @@ The 265-case gate passed all 2,370 offline transport and release
 tests (log `4eefe267fbf7`). The gate checks test selection and
 evidence separately from native execution.
 
+The protected Lite suite on `393239f9a6` passed all 58 tests,
+including both orders for closing a reader and two checkpoint handles
+during rewrap. After the last checkpoint, only the successor envelope
+remained in inventory. The reader still returned the run and journal
+rows, and its snapshot continued to block generation reclamation.
+The same run passed the rejection of an independent snapshot on an
+active standby primary. Its bootstrap test failed (log `de4e6f089e1b`).
+The combined result cannot qualify a release.
+
+On CLI `016167cd0a44`, the local and Lite ranked-read revocation cases
+passed together in 41.83 seconds (report `28b37a58e25a`). The first
+account rotation run stopped at an unfinished Raft secondary index
+publication. The fixture now crashes all three owners, recovers their
+accounts and rows without bootstrap credentials and drains the writers
+before rotation. A stopped audit still refuses an unfinished file
+and must leave it untouched. All 910 rotation and migration probe
+checks passed (log `8a52ba0de1ec`).
+
+The new run passed on Raft and QuePaxa in 76.31 seconds, with two
+encrypted APFS remounts (report `55d75efa53a2`). Each backend verified
+four directories on each of three voters, using primary, metadata and
+independent account keys respectively. Each voter recovered the same
+account with the old primary key withheld. This checks those disks,
+without granting permission to retire a key across the fleet.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
