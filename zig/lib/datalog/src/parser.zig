@@ -13,10 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Hand-written lexer and recursive-descent parser for the rule language.
+//! Scanner and syntax tree builder for the rule language. The grammar is
+//! `grammar/datalog.y`, compiled by `lib/yacc` into `grammar/generated`.
 
 const std = @import("std");
 const ast = @import("ast.zig");
+const generated = @import("grammar/generated/root.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -43,6 +45,7 @@ const Tag = enum {
     string,
     integer,
     float,
+    not,
     left_paren,
     right_paren,
     comma,
@@ -164,7 +167,8 @@ const Parser = struct {
                 if (std.ascii.isAlphabetic(c) or c == '_') {
                     while (isNameByte(self.peek(0))) self.offset += 1;
                     if (self.offset - start == 1 and c == '_') break :blk .wildcard;
-                    break :blk if (std.ascii.isUpper(c) or c == '_') .variable else .identifier;
+                    if (std.ascii.isUpper(c) or c == '_') break :blk .variable;
+                    break :blk if (std.mem.eql(u8, self.source[start..self.offset], "not")) .not else .identifier;
                 }
                 return self.fail(spanOf(start, start + 1), "unexpected character");
             },
@@ -180,172 +184,6 @@ const Parser = struct {
     fn peek(self: *const Parser, ahead: usize) u8 {
         const at = self.offset + ahead;
         return if (at < self.source.len) self.source[at] else 0;
-    }
-
-    fn expect(self: *Parser, tag: Tag, message: []const u8) Error!ast.Span {
-        if (self.token.tag != tag) return self.fail(self.token.span, message);
-        const found = self.token.span;
-        try self.advance();
-        return found;
-    }
-
-    fn program(self: *Parser) Error!ast.Program {
-        var directives: std.ArrayList(ast.Directive) = .empty;
-        var rules: std.ArrayList(ast.Rule) = .empty;
-        try self.advance();
-        while (self.token.tag != .end) {
-            if (directives.items.len + rules.items.len >= self.limits.clauses)
-                return self.fail(self.token.span, "too many clauses");
-            if (self.token.tag == .implies) {
-                try directives.append(self.arena, try self.directive());
-            } else {
-                try rules.append(self.arena, try self.rule());
-            }
-        }
-        return .{
-            .source = self.source,
-            .directives = try directives.toOwnedSlice(self.arena),
-            .rules = try rules.toOwnedSlice(self.arena),
-        };
-    }
-
-    fn directive(self: *Parser) Error!ast.Directive {
-        const start = self.token.span.start;
-        try self.advance();
-        const name_span = try self.expect(.identifier, "expected a property name after ':-'");
-        const property = std.meta.stringToEnum(ast.Property, self.text(name_span)) orelse
-            return self.fail(name_span, "unknown property; use transitive, symmetric, inverse or sub_predicate");
-        _ = try self.expect(.left_paren, "expected '('");
-        var predicates: std.ArrayList(ast.PredicateRef) = .empty;
-        while (true) {
-            try predicates.append(self.arena, try self.predicateName());
-            if (self.token.tag != .comma) break;
-            try self.advance();
-        }
-        _ = try self.expect(.right_paren, "expected ')'");
-        const end = try self.expect(.period, "expected '.' at the end of the directive");
-        if (predicates.items.len != property.arity())
-            return self.fail(spanOf(start, end.end), "wrong number of predicates for this property");
-        return .{
-            .span = spanOf(start, end.end),
-            .property = property,
-            .predicates = try predicates.toOwnedSlice(self.arena),
-        };
-    }
-
-    fn rule(self: *Parser) Error!ast.Rule {
-        const start = self.token.span.start;
-        const head = try self.atom();
-        if (self.token.tag == .period)
-            return self.fail(head.span, "a rule needs a body; stored facts are not written as rules");
-        _ = try self.expect(.implies, "expected ':-' after the rule head");
-        var body: std.ArrayList(ast.Literal) = .empty;
-        while (true) {
-            if (body.items.len >= self.limits.body_literals)
-                return self.fail(self.token.span, "too many literals in one rule body");
-            try body.append(self.arena, try self.literal());
-            if (self.token.tag != .comma) break;
-            try self.advance();
-        }
-        const end = try self.expect(.period, "expected ',' or '.' after a body literal");
-        return .{ .span = spanOf(start, end.end), .head = head, .body = try body.toOwnedSlice(self.arena) };
-    }
-
-    fn literal(self: *Parser) Error!ast.Literal {
-        if (self.token.tag == .identifier) {
-            const word = self.text(self.token.span);
-            if (std.mem.eql(u8, word, "not")) {
-                const start = self.token.span.start;
-                try self.advance();
-                var negated = try self.atom();
-                negated.span.start = start;
-                return .{ .negative = negated };
-            }
-            // A bare word followed by '(' is an atom; otherwise it is a
-            // constant on the left of a comparison.
-            if (self.followedByParen()) return .{ .positive = try self.atom() };
-        }
-        if (self.token.tag == .string and self.followedByParen()) return .{ .positive = try self.atom() };
-        const left = try self.term();
-        const op: ast.CompareOp = switch (self.token.tag) {
-            .eq => .eq,
-            .ne => .ne,
-            .lt => .lt,
-            .le => .le,
-            .gt => .gt,
-            .ge => .ge,
-            else => return self.fail(self.token.span, "expected a comparison operator"),
-        };
-        try self.advance();
-        const right = try self.term();
-        return .{ .comparison = .{
-            .span = spanOf(left.span.start, right.span.end),
-            .op = op,
-            .left = left,
-            .right = right,
-        } };
-    }
-
-    fn followedByParen(self: *const Parser) bool {
-        var ahead = self.offset;
-        while (ahead < self.source.len and std.ascii.isWhitespace(self.source[ahead])) ahead += 1;
-        return ahead < self.source.len and self.source[ahead] == '(';
-    }
-
-    /// A predicate name is a lowercase word, or any name in quotes so that
-    /// stored names such as `'LEADS'` can be written.
-    fn predicateName(self: *Parser) Error!ast.PredicateRef {
-        const at = self.token.span;
-        const name = switch (self.token.tag) {
-            .identifier => self.text(at),
-            .string => try self.unescape(at),
-            else => return self.fail(at, "expected a predicate name"),
-        };
-        if (name.len == 0) return self.fail(at, "expected a predicate name");
-        try self.advance();
-        return .{ .span = at, .name = name };
-    }
-
-    fn atom(self: *Parser) Error!ast.Atom {
-        const ref = try self.predicateName();
-        const name = ref.span;
-        _ = try self.expect(.left_paren, "expected '(' after the predicate name");
-        var args: std.ArrayList(ast.Term) = .empty;
-        while (true) {
-            if (args.items.len >= self.limits.arguments) return self.fail(self.token.span, "too many arguments");
-            try args.append(self.arena, try self.term());
-            if (self.token.tag != .comma) break;
-            try self.advance();
-        }
-        const end = try self.expect(.right_paren, "expected ',' or ')' after an argument");
-        return .{
-            .span = spanOf(name.start, end.end),
-            .predicate = ref.name,
-            .args = try args.toOwnedSlice(self.arena),
-        };
-    }
-
-    fn term(self: *Parser) Error!ast.Term {
-        const at = self.token.span;
-        const raw = self.text(at);
-        const value: ast.Value = switch (self.token.tag) {
-            .variable => .{ .variable = raw },
-            .wildcard => .wildcard,
-            .identifier => if (std.mem.eql(u8, raw, "true"))
-                .{ .boolean = true }
-            else if (std.mem.eql(u8, raw, "false"))
-                .{ .boolean = false }
-            else
-                .{ .string = raw },
-            .string => .{ .string = try self.unescape(at) },
-            .integer => .{ .integer = std.fmt.parseInt(i64, raw, 10) catch
-                return self.fail(at, "integer out of range") },
-            .float => .{ .float = std.fmt.parseFloat(f64, raw) catch
-                return self.fail(at, "invalid number") },
-            else => return self.fail(at, "expected a variable or a constant"),
-        };
-        try self.advance();
-        return .{ .span = at, .value = value };
     }
 
     fn unescape(self: *Parser, at: ast.Span) Error![]const u8 {
@@ -374,12 +212,282 @@ fn spanOf(start: usize, end: usize) ast.Span {
     return .{ .start = @intCast(start), .end = @intCast(end) };
 }
 
+/// Terminal of the generated grammar for a scanned token.
+fn terminal(tag: Tag) u16 {
+    return generated.tokenId(switch (tag) {
+        .identifier => .IDENT,
+        .variable => .VARIABLE,
+        .wildcard => .WILDCARD,
+        .string => .STRING,
+        .integer => .INTEGER,
+        .float => .FLOAT,
+        .not => .NOT,
+        .left_paren => .LPAREN,
+        .right_paren => .RPAREN,
+        .comma => .COMMA,
+        .period => .PERIOD,
+        .implies => .IMPLIES,
+        .eq => .EQ,
+        .ne => .NE,
+        .lt => .LT,
+        .le => .LE,
+        .gt => .GT,
+        .ge => .GE,
+        .end => unreachable,
+    });
+}
+
+/// Static text for a token the grammar rejected, chosen from the terminals it
+/// would have accepted there.
+fn syntaxMessage(expected: []const []const u8, found: Tag, in: struct { body: bool, arguments: bool, compared: bool }) []const u8 {
+    const Set = struct {
+        names: []const []const u8,
+        fn has(self: @This(), name: []const u8) bool {
+            for (self.names) |item| if (std.mem.eql(u8, item, name)) return true;
+            return false;
+        }
+    };
+    const set: Set = .{ .names = expected };
+    if (set.has("IMPLIES")) {
+        if (set.has("IDENT")) return "expected a predicate name or a ':-' directive";
+        // The tables accept any token that can follow an atom anywhere, so
+        // the clause read so far says which of them fit here.
+        if (set.has("COMMA")) return if (in.body) "expected ',' or '.' after a body literal" else "expected ':-' after the rule head";
+        if (found == .period) return "a rule needs a body; stored facts are not written as rules";
+        return "expected ':-' after the rule head";
+    }
+    if (set.has("LPAREN") and set.has("EQ")) return "expected '(' or a comparison operator";
+    if (set.has("COMMA") and set.has("RPAREN") and set.has("PERIOD")) return if (in.arguments) "expected ',' or ')'" else if (in.compared) "expected ',' or '.' after a body literal" else "expected a comparison operator";
+    if (set.has("COMMA") and set.has("RPAREN")) return "expected ',' or ')'";
+    if (set.has("COMMA") and set.has("PERIOD")) return "expected ',' or '.' after a body literal";
+    if (set.has("LPAREN")) return "expected '('";
+    if (set.has("EQ")) return "expected a comparison operator";
+    if (set.has("NOT")) return "expected a body literal";
+    if (set.has("VARIABLE")) return "expected a variable or a constant";
+    if (set.has("STRING")) return "expected a predicate name";
+    if (set.has("IDENT")) return "expected a property name after ':-'";
+    if (set.has("PERIOD")) return "expected '.'";
+    if (set.has("RPAREN")) return "expected ')'";
+    return "unexpected token";
+}
+
+/// Builds the syntax tree from the generated parser's shifts and reductions.
+/// The value stack mirrors the parser's symbol stack.
+const Builder = struct {
+    lexer: *Parser,
+    tokens: []const Token,
+    limits: Limits,
+    stack: std.ArrayList(Node) = .empty,
+    directives: std.ArrayList(ast.Directive) = .empty,
+    rules: std.ArrayList(ast.Rule) = .empty,
+
+    const Node = union(enum) {
+        token: u32,
+        none,
+        name: ast.PredicateRef,
+        names: std.ArrayList(ast.PredicateRef),
+        term: ast.Term,
+        terms: std.ArrayList(ast.Term),
+        atom: ast.Atom,
+        literal: ast.Literal,
+        body: std.ArrayList(ast.Literal),
+        compare: ast.CompareOp,
+        directive: ast.Directive,
+        rule: ast.Rule,
+    };
+
+    pub fn shift(self: *Builder, event: generated.Shift) Error!void {
+        try self.stack.append(self.lexer.arena, .{ .token = @intCast(event.token_index) });
+    }
+
+    pub fn accept(_: *Builder, _: generated.Accept) Error!void {}
+
+    pub fn reduce(self: *Builder, event: generated.Reduction) Error!void {
+        const arena = self.lexer.arena;
+        const args = self.stack.items[self.stack.items.len - event.rhs_len ..];
+        const info = generated.productionInfo(event.production).?;
+        const rule = info.rule orelse return;
+        const node: Node = switch (rule) {
+            .program => node: {
+                if (args.len == 2) switch (args[1]) {
+                    .directive => |item| {
+                        if (self.directives.items.len + self.rules.items.len >= self.limits.clauses) return self.lexer.fail(item.span, "too many clauses");
+                        try self.directives.append(arena, item);
+                    },
+                    .rule => |item| {
+                        if (self.directives.items.len + self.rules.items.len >= self.limits.clauses) return self.lexer.fail(item.span, "too many clauses");
+                        try self.rules.append(arena, item);
+                    },
+                    else => unreachable,
+                };
+                break :node .none;
+            },
+            .clause => args[0],
+            .directive => node: {
+                const name_span = self.at(args[1]);
+                const property = std.meta.stringToEnum(ast.Property, self.lexer.text(name_span)) orelse
+                    return self.lexer.fail(name_span, "unknown property; use transitive, symmetric, inverse or sub_predicate");
+                const span = spanOf(self.at(args[0]).start, self.at(args[5]).end);
+                var predicates = args[3].names;
+                if (predicates.items.len != property.arity()) return self.lexer.fail(span, "wrong number of predicates for this property");
+                break :node .{ .directive = .{ .span = span, .property = property, .predicates = try predicates.toOwnedSlice(arena) } };
+            },
+            .names => node: {
+                var list: std.ArrayList(ast.PredicateRef) = if (args.len == 1) .empty else args[0].names;
+                try list.append(arena, args[args.len - 1].name);
+                break :node .{ .names = list };
+            },
+            .name => .{ .name = try self.predicateName(args[0]) },
+            .rule => node: {
+                var body = args[2].body;
+                const head = args[0].atom;
+                break :node .{ .rule = .{ .span = spanOf(head.span.start, self.at(args[3]).end), .head = head, .body = try body.toOwnedSlice(arena) } };
+            },
+            .body => node: {
+                var list: std.ArrayList(ast.Literal) = if (args.len == 1) .empty else args[0].body;
+                const literal = args[args.len - 1].literal;
+                if (list.items.len >= self.limits.body_literals) return self.lexer.fail(literalSpan(literal), "too many literals in one rule body");
+                try list.append(arena, literal);
+                break :node .{ .body = list };
+            },
+            .literal => switch (args.len) {
+                1 => .{ .literal = .{ .positive = args[0].atom } },
+                2 => node: {
+                    var negated = args[1].atom;
+                    negated.span.start = self.at(args[0]).start;
+                    break :node .{ .literal = .{ .negative = negated } };
+                },
+                else => .{ .literal = .{ .comparison = .{
+                    .span = spanOf(args[0].term.span.start, args[2].term.span.end),
+                    .op = args[1].compare,
+                    .left = args[0].term,
+                    .right = args[2].term,
+                } } },
+            },
+            .atom => node: {
+                const ref = try self.predicateName(args[0]);
+                var terms = args[2].terms;
+                break :node .{ .atom = .{ .span = spanOf(ref.span.start, self.at(args[3]).end), .predicate = ref.name, .args = try terms.toOwnedSlice(arena) } };
+            },
+            .terms => node: {
+                var list: std.ArrayList(ast.Term) = if (args.len == 1) .empty else args[0].terms;
+                const argument = args[args.len - 1].term;
+                if (list.items.len >= self.limits.arguments) return self.lexer.fail(argument.span, "too many arguments");
+                try list.append(arena, argument);
+                break :node .{ .terms = list };
+            },
+            .term => .{ .term = try self.term(args[0]) },
+            .compare => .{ .compare = switch (self.tokens[args[0].token].tag) {
+                .eq => .eq,
+                .ne => .ne,
+                .lt => .lt,
+                .le => .le,
+                .gt => .gt,
+                .ge => .ge,
+                else => unreachable,
+            } },
+        };
+        self.stack.items.len -= event.rhs_len;
+        try self.stack.append(arena, node);
+    }
+
+    fn at(self: *const Builder, node: Node) ast.Span {
+        return self.tokens[node.token].span;
+    }
+
+    fn literalSpan(literal: ast.Literal) ast.Span {
+        return switch (literal) {
+            .positive, .negative => |atom| atom.span,
+            .comparison => |comparison| comparison.span,
+        };
+    }
+
+    /// A predicate name is a lowercase word, or any name in quotes so that
+    /// stored names such as `'LEADS'` can be written.
+    fn predicateName(self: *Builder, node: Node) Error!ast.PredicateRef {
+        const token = self.tokens[node.token];
+        const name = if (token.tag == .string) try self.lexer.unescape(token.span) else self.lexer.text(token.span);
+        if (name.len == 0) return self.lexer.fail(token.span, "expected a predicate name");
+        return .{ .span = token.span, .name = name };
+    }
+
+    fn term(self: *Builder, node: Node) Error!ast.Term {
+        const token = self.tokens[node.token];
+        const raw = self.lexer.text(token.span);
+        const value: ast.Value = switch (token.tag) {
+            .variable => .{ .variable = raw },
+            .wildcard => .wildcard,
+            .identifier => if (std.mem.eql(u8, raw, "true"))
+                .{ .boolean = true }
+            else if (std.mem.eql(u8, raw, "false"))
+                .{ .boolean = false }
+            else
+                .{ .string = raw },
+            .string => .{ .string = try self.lexer.unescape(token.span) },
+            .integer => .{ .integer = std.fmt.parseInt(i64, raw, 10) catch
+                return self.lexer.fail(token.span, "integer out of range") },
+            .float => .{ .float = std.fmt.parseFloat(f64, raw) catch
+                return self.lexer.fail(token.span, "invalid number") },
+            else => unreachable,
+        };
+        return .{ .span = token.span, .value = value };
+    }
+};
+
 /// Parses `source` into a program allocated in `arena`. Names and unescaped
 /// strings point into `source`, which must outlive the result.
+///
+/// The generated grammar in `grammar/datalog.y` decides what is accepted. The
+/// scanner above produces its terminals and `Builder` gives each production
+/// its meaning.
 pub fn parse(arena: Allocator, source: []const u8, limits: Limits, diagnostic: *Diagnostic) Error!ast.Program {
-    var parser: Parser = .{ .arena = arena, .source = source, .limits = limits, .diagnostic = diagnostic };
-    if (source.len > limits.source_bytes) return parser.fail(spanOf(0, 0), "rule text is too long");
-    return parser.program();
+    var lexer: Parser = .{ .arena = arena, .source = source, .limits = limits, .diagnostic = diagnostic };
+    if (source.len > limits.source_bytes) return lexer.fail(spanOf(0, 0), "rule text is too long");
+    var tokens: std.ArrayList(Token) = .empty;
+    var ids: std.ArrayList(u16) = .empty;
+    while (true) {
+        try lexer.advance();
+        if (lexer.token.tag == .end) break;
+        try tokens.append(arena, lexer.token);
+        try ids.append(arena, terminal(lexer.token.tag));
+    }
+    const end = lexer.token;
+
+    if (try generated.parseDiagnostic(arena, ids.items)) |failure| {
+        const found = if (failure.token_index < tokens.items.len) tokens.items[failure.token_index] else end;
+        // A term outside an argument list is the right side of a comparison
+        // when an operator sits two tokens back.
+        const compared = failure.token_index >= 2 and failure.token_index <= tokens.items.len and switch (tokens.items[failure.token_index - 2].tag) {
+            .eq, .ne, .lt, .le, .gt, .ge => true,
+            else => false,
+        };
+        var in_body = false;
+        var open: isize = 0;
+        var back = @min(failure.token_index, tokens.items.len);
+        while (back > 0 and tokens.items[back - 1].tag != .period) : (back -= 1) {
+            switch (tokens.items[back - 1].tag) {
+                .implies => in_body = true,
+                .left_paren => open += 1,
+                .right_paren => open -= 1,
+                else => {},
+            }
+        }
+        return lexer.fail(found.span, syntaxMessage(failure.expected, found.tag, .{ .body = in_body, .arguments = open > 0, .compared = compared }));
+    }
+
+    var builder: Builder = .{ .lexer = &lexer, .tokens = tokens.items, .limits = limits };
+    // One state per symbol on the parser's stack, which never holds more
+    // symbols than tokens read, plus the start state and the empty program.
+    const states = try arena.alloc(u16, tokens.items.len + 4);
+    generated.parseWithEvents(ids.items, states, &builder) catch |err| switch (err) {
+        error.OutOfMemory, error.InvalidRule => |known| return known,
+        else => return lexer.fail(end.span, "rule text could not be parsed"),
+    };
+    return .{
+        .source = source,
+        .directives = try builder.directives.toOwnedSlice(arena),
+        .rules = try builder.rules.toOwnedSlice(arena),
+    };
 }
 
 const testing = std.testing;
@@ -440,13 +548,22 @@ test "reports the position of a syntax error" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const cases = [_]struct { source: []const u8, at: u32, message: []const u8 }{
-        .{ .source = "owner(X, Y).", .at = 0, .message = "a rule needs a body; stored facts are not written as rules" },
+        .{ .source = "owner(X, Y).", .at = 11, .message = "a rule needs a body; stored facts are not written as rules" },
         .{ .source = "owner(X) :- part_of(X, Y)", .at = 25, .message = "expected ',' or '.' after a body literal" },
         .{ .source = "owner(X) :- part_of(X, Y), X ~ Y.", .at = 29, .message = "unexpected character" },
         .{ .source = ":- reflexive(p).", .at = 3, .message = "unknown property; use transitive, symmetric, inverse or sub_predicate" },
         .{ .source = ":- inverse(p).", .at = 0, .message = "wrong number of predicates for this property" },
         .{ .source = "owner(X) :- name(X, \"open).", .at = 20, .message = "unterminated string" },
-        .{ .source = "Owner(X) :- p(X, Y).", .at = 0, .message = "expected a predicate name" },
+        .{ .source = "Owner(X) :- p(X, Y).", .at = 0, .message = "expected a predicate name or a ':-' directive" },
+        .{ .source = "owner(X) :- part_of(X Y).", .at = 22, .message = "expected ',' or ')'" },
+        .{ .source = "owner(X) :- p(X), X Y.", .at = 20, .message = "expected a comparison operator" },
+        .{ .source = "owner(X) :- p(X), X < Y Z.", .at = 24, .message = "expected ',' or '.' after a body literal" },
+        .{ .source = "owner(X) :- part_of X.", .at = 20, .message = "expected '(' or a comparison operator" },
+        .{ .source = "owner(X) :- not X.", .at = 16, .message = "expected a predicate name" },
+        .{ .source = "owner(X) :- p(X), .", .at = 18, .message = "expected a body literal" },
+        .{ .source = "owner(X) :- p(X) q(X).", .at = 17, .message = "expected ',' or '.' after a body literal" },
+        .{ .source = "owner(X) p(X).", .at = 9, .message = "expected ':-' after the rule head" },
+        .{ .source = ":- transitive p.", .at = 14, .message = "expected '('" },
     };
     for (cases) |case| {
         var diagnostic: Diagnostic = .{};

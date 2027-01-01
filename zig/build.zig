@@ -361,17 +361,14 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_toon_test_step = b.step("lib-toon-test", "Run standalone lib/toon tests");
     lib_toon_test_step.dependOn(&run_lib_toon_tests.step);
 
-    const lib_datalog_tests = b.addTest(.{
+    const run_lib_datalog_tests = @import("lib/datalog/build_support.zig").addSteps(b, .{
+        .root = b.path("lib/datalog"),
+        .target = target,
+        .optimize = optimize,
+        .codegen = yacc_build.addCompiler(b, b.path("lib/yacc"), b.graph.host, .safe),
+        .compare_tool = tools_build.addFileCompareTool(b, b.path("tools")),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("lib/datalog/src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
     });
-    const run_lib_datalog_tests = b.addRunArtifact(lib_datalog_tests);
-    const lib_datalog_test_step = b.step("lib-datalog-test", "Run rule language parsing, admission, and lowering tests");
-    lib_datalog_test_step.dependOn(&run_lib_datalog_tests.step);
 
     const lib_mcp_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -1032,6 +1029,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_test_step.dependOn(&run_lib_casbin_tests.step);
     lib_test_step.dependOn(&run_lib_toon_tests.step);
     lib_test_step.dependOn(&run_lib_datalog_tests.step);
+    lib_test_step.dependOn(&b.top_level_steps.get("datalog-grammar-generated-check").?.step);
     lib_test_step.dependOn(&run_lib_mcp_tests.step);
     lib_test_step.dependOn(&run_lib_a2a_tests.step);
     lib_test_step.dependOn(&run_lib_image_tests.step);

@@ -674,6 +674,10 @@ What shipped:
 - **Library.** `lib/datalog` parses rules and property directives, checks
   them against the predicates a graph stores, and lowers one predicate to a
   Cypher statement. It has no dependency on the server.
+- **Grammar.** The syntax is `lib/datalog/src/grammar/datalog.y`, compiled
+  by `lib/yacc` as the Cypher and SQL grammars are. `zig build
+  regen-datalog-grammar` regenerates the checked-in parser and
+  `datalog-grammar-generated-check` verifies it. The word `not` is reserved.
 - **Admission.** A program is rejected, with a source span, for a syntax
   error, an unknown predicate, inconsistent arity, a rule that defines a
   stored predicate, an unsafe variable, or negation through recursion. Each
@@ -704,7 +708,8 @@ Where it differs from the design in this document:
 
 Code:
 
-- `lib/datalog/src`: `parser.zig`, `analysis.zig` and `lower.zig`.
+- `lib/datalog/src`: `grammar/datalog.y`, `parser.zig`, `analysis.zig` and
+  `lower.zig`.
 - `pkg/antfly/src/api/graph_execution.zig`: `previewRules`.
 - `e2e/antfly/test_graph_rules.py`: the preview against a real graph.
 
