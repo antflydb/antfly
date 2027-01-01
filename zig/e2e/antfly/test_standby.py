@@ -3119,13 +3119,13 @@ def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkey
 def test_released_plaintext_standby_verifier_upgrade(
     pinned_plaintext_writer, ha_cluster, monkeypatch, storage_mode
 ):
-    """Recover the released seed, then replay and promote its enrolled successor."""
+    """Recover the released seed and reopen the promoted writer without its upstream."""
     from dataclasses import replace
 
+    import test_replication_conformance as replication
     from encryption_qualification import Workload
     from standby_migration import _assert_index, _assert_rows
     from standby_qualification import _standby_rows
-    from test_replication_conformance import _promote_applied_standby
 
     cluster = ha_cluster
     if not cluster.verifier_volume:
@@ -3244,24 +3244,63 @@ def test_released_plaintext_standby_verifier_upgrade(
     _wait_for_primary_slot_applied(cluster, "standby-a", resumed)
     _assert_rows(primary, workload)
     _standby_rows(cluster, workload)
-    change = {"later": workload.later}
-    lsn, _ = _write_and_wait_for_standby_durability(cluster, table, change)
-    assert lsn > resumed
-    policy = primary.admin_get(
-        "/primary/status",
-        sync_mode="remote_apply",
-        sync_selection="first",
-        sync_required=1,
-        sync_standby=["standby-a"],
-    )["snapshot"]["durability"]
-    assert policy["status"] == "satisfied" and policy["mode"] == "remote_apply"
-    assert policy["progress_lsn"] >= lsn and policy["satisfied_count"] == 1
-    _standby_rows(cluster, workload, include_later=True)
-    _promote_applied_standby(cluster, table, acknowledged_lsn=lsn)
-    promoted = replace(workload, rows=workload.rows | change)
-    _assert_rows(cluster.standby, promoted)
-    if storage_mode == "relational":
-        _assert_index(cluster.standby, promoted, hot_standby=True)
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        url = primary.url + DB_API_ROOT
+        # The seed covers the whole instance. Identified writes still use
+        # the table's real group, independent of the zero-valued HA shard.
+        group = replication._public_group(session, url, table)
+        backend = replication.ReplicationBackend(
+            "hot_standby", cluster, session, url, table, group
+        )
+        key = "released-standby-upgrade"
+        change = {"later": workload.later}
+        batch = {"sync_level": "write", "inserts": change}
+        expected = {
+            "status": "committed",
+            "inserted": 1,
+            "deleted": 0,
+            "transformed": 0,
+        }
+        response = backend.batch(batch, key=key)
+        lsn, _ = _wait_for_batch_durability(cluster, response)
+        assert lsn > resumed
+        # A reply can precede the durable RemoteApply ACK. Leave the first
+        # retry for the cold promoted writer even when that reply was pending.
+        if response.status_code != 503:
+            assert response.status_code == 201, response.text
+            assert response.json() == expected
+        policy = primary.admin_get(
+            "/primary/status",
+            sync_mode="remote_apply",
+            sync_selection="first",
+            sync_required=1,
+            sync_standby=["standby-a"],
+        )["snapshot"]["durability"]
+        assert policy["status"] == "satisfied" and policy["mode"] == "remote_apply"
+        assert policy["progress_lsn"] >= lsn and policy["satisfied_count"] == 1
+        committed = backend.lookup("later")
+        assert committed[0] == workload.later
+        _standby_rows(cluster, workload, include_later=True)
+        backend.api_url = replication._promote_applied_standby(
+            cluster, table, acknowledged_lsn=lsn
+        )
+        promoted = replace(workload, rows=workload.rows | change)
+
+        def check_promoted():
+            assert replication._public_group(session, backend.api_url, table) == group
+            _assert_rows(cluster.standby, promoted)
+            assert backend.lookup("later") == committed
+            if storage_mode == "relational":
+                _assert_index(cluster.standby, promoted, hot_standby=True)
+
+        check_promoted()
+        # Reopen both fences, replay this exact receipt and refuse a fresh
+        # mutation while the replacement synchronous replica is absent.
+        replication._restart_promoted_receipt(
+            backend, monkeypatch, _primary_lsn(cluster), key, batch, expected
+        )
+        check_promoted()
     assert file_sha256(checkpoint).hex() == artifact["sha256"]
 
 
