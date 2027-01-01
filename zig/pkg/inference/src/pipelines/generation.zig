@@ -14220,6 +14220,27 @@ const PreparedEmbeddingsTestModel = struct {
     }
 };
 
+test "a contiguous decode state decodes over a request-local paged pool and is returned contiguous" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 64, .num_hidden_layers = 1, .num_attention_heads = 1, .num_key_value_heads = 1, .intermediate_size = 128, .vocab_size = 8, .position_encoding = .rope });
+    defer pipeline.deinit();
+    try std.testing.expect(pipeline.plannedStepServes());
+    var state = NativeDecodeState.initContiguous(a);
+    defer state.deinit();
+    const owned = try RequestPagedKv.attach(&pipeline, &state);
+    try std.testing.expect(state.isPaged());
+    try std.testing.expect(state.kv_storage != null);
+    try state.notePrefill(3);
+    try std.testing.expect(state.kvView() != null);
+    owned.detach(&pipeline);
+    try std.testing.expect(state.kv_manager == null and state.kv_storage == null and state.sequence_id == null);
+    try std.testing.expectEqual(@as(usize, 0), state.total_tokens);
+}
+
 test "graph forward executes the decoder once on cache miss and hit" {
     inline for (.{ true, false }) |wrapped| {
         const a = std.testing.allocator;
@@ -16723,8 +16744,8 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
             return !self.stop or !std.mem.endsWith(u8, self.bytes.items, "one one one");
         }
     };
-    const Case = enum { miss, reject, partial, full, automatic, eos, stop, cancel, disabled, sampled, unsupported };
-    for ([_]Case{ .miss, .reject, .partial, .full, .automatic, .eos, .stop, .cancel, .disabled, .sampled, .unsupported }) |case| {
+    const Case = enum { miss, reject, partial, full, automatic, eos, stop, cancel, disabled, sampled };
+    for ([_]Case{ .miss, .reject, .partial, .full, .automatic, .eos, .stop, .cancel, .disabled, .sampled }) |case| {
         var reference: ?GenerationResult = null;
         defer if (reference) |*value| value.deinit();
         var baseline: Stream = .{ .stop = case == .stop };
@@ -16740,7 +16761,6 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
             var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .intermediate_size = 8, .vocab_size = 5, .weight_tying = false, .norm_type = .rms_norm, .position_encoding = .rope, .eos_token_id = if (case == .eos) 0 else -1 });
             defer pipeline.deinit();
             pipeline.decode_state = &state;
-            if (case == .unsupported) pipeline.decode_state = null;
             pipeline.tokenizer = tokenizer.tokenizer();
             pipeline.return_raw_token_ids = true;
             pipeline.prompt_override = switch (case) {
@@ -16780,10 +16800,8 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
             try std.testing.expectEqualStrings(reference.?.text, result.text);
             try std.testing.expectEqualStrings(reference.?.finish_reason, result.finish_reason);
             try std.testing.expectEqualStrings(baseline.bytes.items, actual.bytes.items);
-            if (case != .unsupported) {
-                try std.testing.expectEqual(result.prompt_tokens + result.token_ids.?.len, state.total_tokens);
-                try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
-            }
+            try std.testing.expectEqual(result.prompt_tokens + result.token_ids.?.len, state.total_tokens);
+            try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
             const stats = result.speculative.?;
             try std.testing.expectEqualStrings("prompt_lookup", stats.draft_source);
             switch (case) {
@@ -16803,9 +16821,6 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
                     try std.testing.expectEqual(@as(usize, 3), result.token_ids.?.len);
                 },
                 .cancel => unreachable,
-                // A caller without a KV manager decodes over a request-local
-                // paged pool, which prompt lookup verifies like any other.
-                .unsupported => try std.testing.expect(stats.fallback_reason == null),
                 .disabled => try std.testing.expectEqualStrings("speculation_policy_off", stats.fallback_reason.?),
                 .sampled => try std.testing.expectEqualStrings("non_greedy", stats.fallback_reason.?),
             }
