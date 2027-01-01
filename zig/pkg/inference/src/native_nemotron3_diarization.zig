@@ -400,7 +400,7 @@ pub const Model = struct {
         }
     };
 
-    /// Fill the planned step's encoder caches for `rows` frames before its
+    /// Fill the planned step's encoder caches for up to `rows` frames before its
     /// forward is recorded, so the recording and its replays make the same
     /// backend calls.
     fn warmStep(self: *Model, allocator: std.mem.Allocator, rows: usize) !void {
@@ -409,7 +409,10 @@ pub const Model = struct {
         // leaves warming to the next caller.
         if (!self.session.lock.tryLock()) return;
         defer self.session.lock.unlock();
-        try arch.warmEncoderCaches(&self.session.forward, allocator, self.config, rows, &self.planned_caches);
+        // Warm for the longest step at once: steps grow as the speaker cache
+        // fills, and a cache that grew would change the calls of plans
+        // already recorded for shorter steps.
+        try arch.warmEncoderCaches(&self.session.forward, allocator, self.config, @max(rows, self.config.maxStepRows()), &self.planned_caches);
     }
 
     /// Speaker logits for one step of `rows` embedded frames.

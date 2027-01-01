@@ -165,6 +165,17 @@ pub const Config = struct {
         return self.frameMs() * self.subsampling_factor;
     }
 
+    /// The most embedded frames one encoder step reads under any profile:
+    /// a full speaker cache and FIFO, look-back, chunk and look-ahead.
+    pub fn maxStepRows(self: Config) usize {
+        var most: usize = 0;
+        for (std.enums.values(ProfileName)) |name| {
+            const p = self.profile(name);
+            most = @max(most, @as(usize, p.fifo_length) + p.left_context + p.chunk_length + p.right_context);
+        }
+        return most + self.speaker_cache_length;
+    }
+
     pub fn profile(self: Config, name: ProfileName) Profile {
         const sizes = switch (name) {
             .offline => return self.offline,
