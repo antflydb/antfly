@@ -18,7 +18,6 @@
 import hashlib
 import json
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -589,14 +588,18 @@ def test_replaced_empty_scratch_after_execution_blocks_publication(scenario):
 
 def test_oversized_native_receipt_stops_before_decoding(scenario, monkeypatch):
     def large(argv, **kwargs):
+        # The isolated worker deliberately has no LD_LIBRARY_PATH. Use
+        # a system writer so a relocatable Python need not start in it.
         return scenario.bounded(
-            [sys.executable, "-B", "-c", "print('x' * (5 << 20))"], **kwargs
+            ["dd", "if=/dev/zero", "bs=65536", "count=80"], **kwargs
         )
 
     monkeypatch.setattr(runner, "_bounded_report", large)
     with pytest.raises(operations.OperationFailed) as error:
         scenario.run()
     assert error.value.report["error"] == "rejected"
+    assert isinstance(error.value.__cause__, ValueError)
+    assert str(error.value.__cause__) == "native report exceeds memory budget"
     assert not list(scenario.scratch.iterdir())
 
 

@@ -163,6 +163,9 @@ def case(voter, tmp_path, monkeypatch):
             inventory_sha256=_hash(command[3]),
         )
         options["stdout"].write(json.dumps(report).encode())
+        # A real child writes to the descriptor. Make the mock visible to
+        # the parent's size check even with Python 3.14's larger buffer.
+        options["stdout"].flush()
 
         def wait(*, timeout):
             assert 0 < timeout <= 0.25
