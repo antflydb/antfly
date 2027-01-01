@@ -89,7 +89,7 @@ pub const Model = struct {
         const self: *Model = @ptrCast(@alignCast(context));
         const Step = struct {
             pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
-                return arch.stepLogits(cb, f.allocator, f.model.config, f.input, f.rows);
+                return arch.stepLogits(cb, f.allocator, f.model.config, f.input, f.rows, null);
             }
             pub const discard = Forward.discard;
         };

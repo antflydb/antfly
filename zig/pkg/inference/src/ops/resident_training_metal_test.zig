@@ -332,7 +332,7 @@ test "resident training Metal parallel norm covers full models adapters tails an
     }
     const before = metal_tensor.memoryStatsSnapshot();
     const summary = try cb.residentTrainingNorm(&inputs, .{});
-    const legacy = try cb.trainingSumSquaresManyF32(&inputs);
+    const legacy = try cb.trainingSumSquaresInputsF32(std.testing.allocator, &inputs);
     const after = metal_tensor.memoryStatsSnapshot();
     try std.testing.expectEqual(before.to_host_device_calls, after.to_host_device_calls);
     try std.testing.expectEqual(before.host_mirror_download_bytes, after.host_mirror_download_bytes);
@@ -420,7 +420,7 @@ test "resident training Metal AdamW failed partial tensor preparation releases r
             3 => input.v = invalid,
             else => unreachable,
         }
-        try std.testing.expectError(error.UnsupportedTensorType, cb.trainingAdamWManyF32(&.{ valid, input }, .{
+        try std.testing.expectError(error.UnsupportedTensorType, cb.trainingAdamWManyInputsF32(std.testing.allocator, &.{ valid, input }, .{
             .lr = 0.01,
             .beta1 = 0.9,
             .beta2 = 0.99,

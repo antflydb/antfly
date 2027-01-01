@@ -1826,11 +1826,17 @@ pub const PlanCompute = struct {
     /// every new sequence's forwards diverge from the shared recordings.
     /// The caller keeps the tensor alive for the plan's life or until it
     /// names another tensor at that address.
+    /// A tensor at the address of one an earlier forward read (a slot
+    /// freed and made again) takes the new role on its existing wrap.
     pub fn nameForeign(self: *PlanCompute, tensor: CT, role: u64) !void {
         std.debug.assert(self.options.adopt_foreign);
         const address = @intFromPtr(tensor);
-        std.debug.assert(!self.foreign.contains(address));
+        if (self.foreign.get(address)) |handle| handle.id = foreignRoleId(role);
         try self.foreign_roles.put(self.allocator, address, role);
+    }
+
+    fn foreignRoleId(role: u64) u64 {
+        return (std.hash.Wyhash.hash(0x726f6c65, std.mem.asBytes(&role)) >> 2) | (@as(u64, 1) << 62);
     }
 
     /// The text listing of the last forward's segments (`capture_listing`).

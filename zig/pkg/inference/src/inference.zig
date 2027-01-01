@@ -417,6 +417,7 @@ test {
     _ = native_parakeet;
     _ = @import("models/parakeet.zig");
     _ = @import("architectures/parakeet.zig");
+    _ = @import("architectures/conformer_ops.zig");
     _ = @import("pipelines/parakeet_features.zig");
     _ = native_nemotron3_diarization;
     _ = native_transnetv2;

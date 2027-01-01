@@ -5877,6 +5877,10 @@ pub const NativeGenerationPipeline = struct {
         // each row's logits are the planned step's.
         const verification: decoder_forward.Runtime.Verification = if (self.lookupVerifiesPlanned(state)) planned: {
             try decoder.appendGenerated(state, proposal.len);
+            // A recurrent model's state cannot step back over a rejected
+            // draft: its drafts run as the planned steps greedy decoding
+            // takes, one row at a time, up to the first the target rejects.
+            if (self.gpt_config.family == .qwen3_5) break :planned .{ .choices = try self.lookupStepsPlanned(tokens, start, proposal, state, config, remaining) };
             const plain = try self.plainKvState(state, start);
             plain.drain(&self.cb);
             const values = try planned_speculation.verifyHostDrafts(plain.plan, self.allocator, &self.gpt_config, &plain.cache, tokens[start - 1 .. start + proposal.len], start - 1, plain_kv_assumed_retries);
@@ -5913,7 +5917,33 @@ pub const NativeGenerationPipeline = struct {
     /// native sequence whose ordinary steps are planned.
     fn lookupVerifiesPlanned(self: *const NativeGenerationPipeline, state: *const NativeDecodeState) bool {
         return self.cb.kind() == .native and self.plainKvEnabled() and !self.compiledWholeModel() and state.kv_manager != null and
-            state.sequence_id != null and state.pool_id != null and self.gpt_config.family != .qwen3_5;
+            state.sequence_id != null and state.pool_id != null;
+    }
+
+    /// A recurrent model's lookup round on planned steps: the newest token
+    /// and then each draft the target chose, one planned greedy step each,
+    /// stopping at the first draft it rejects or at an end token. Every
+    /// step's row is accepted, so the recurrent state never advances over a
+    /// rejected draft. The bonus row runs only when it would be kept.
+    /// Returns the choices (`proposal.len + 1`, unused entries zero).
+    fn lookupStepsPlanned(self: *NativeGenerationPipeline, tokens: []const i64, start: usize, proposal: []const i64, state: *NativeDecodeState, config: GenerationConfig, remaining: usize) ![]u32 {
+        const choices = try self.allocator.alloc(u32, proposal.len + 1);
+        errdefer self.allocator.free(choices);
+        @memset(choices, 0);
+        const bonus = shouldAcceptSpeculativeBonus(true, proposal.len, remaining);
+        for (0..proposal.len + 1) |row| {
+            if (row == proposal.len and !bonus) break;
+            const choice: u32 = switch (try self.plainKvStep(self.allocator, tokens[0 .. start + row], state, true)) {
+                .token => |token| token,
+                .logits => |logits| picked: {
+                    defer self.allocator.free(logits);
+                    break :picked @intCast(activations.argmaxSuppressedInPlace(logits, self.gpt_config.suppressTokenIds()));
+                },
+            };
+            choices[row] = choice;
+            if (row == proposal.len or choice != proposal[row] or self.shouldStopOnEos(config, choice, false)) break;
+        }
+        return choices;
     }
 
     /// Standard autoregressive decode loop: generate one token at a time
@@ -7334,7 +7364,19 @@ pub const NativeGenerationPipeline = struct {
         if (plain.position_delta != 0 and self.gpt_config.family != .qwen3_5 and self.gpt_config.family != .qwen3_vl) return error.UnsupportedOperation;
         if (self.gpt_config.family == .qwen3_5) {
             const cache = if (decode_state.recurrent_state_cache) |*value| value else return error.UnsupportedOperation;
-            if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, first_row)) orelse return error.UnsupportedOperation;
+            if (plain.recurrent == null) {
+                plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, first_row)) orelse return error.UnsupportedOperation;
+                // Named by layer, plane and parity like the KV views: each
+                // sequence's slots are new tensors, and read by address they
+                // made every request's first chunk and step diverge from
+                // the shared guides and record again (LightOnOCR-3 0.8B, a
+                // 28-row chunk: 37 of 377 ms recording).
+                const state = &plain.recurrent.?;
+                for (state.conv, state.recurrent, 0..) |conv, recurrent, layer| for (0..2) |parity| {
+                    if (conv[parity]) |tensor| try plain.plan.nameForeign(tensor, plan_mod.key("gpt-plain-recurrent-slot", &.{ layer, 0, parity }));
+                    if (recurrent[parity]) |tensor| try plain.plan.nameForeign(tensor, plan_mod.key("gpt-plain-recurrent-slot", &.{ layer, 1, parity }));
+                };
+            }
         }
         return plain;
     }
@@ -12436,7 +12478,7 @@ test "CUDA prefill KV reservation keeps manager and storage counts aligned" {
 
 test "attention match checkpoint owner retains logical history without host KV mirrors" {
     const allocator = std.testing.allocator;
-    const config = decoder_storage.checkpointPool(.f16, .{
+    const config = decoder_storage.checkpointPool(.cuda, .f16, .{
         .family = .gemma,
         .num_hidden_layers = 2,
         .num_attention_heads = 2,

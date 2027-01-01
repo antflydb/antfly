@@ -47,15 +47,30 @@ pub const ModelConfig = union(enum) {
 pub const WhisperRequest = struct {
     id: u32,
     cache: whisper_arch.DecodeCache,
+    /// The decoder step plan (`whisper_arch.plannedStepCached`), checked out
+    /// of the model's plan cache for the request and back in when it ends.
+    /// It holds only foreign handles of the cache.
+    plan: *plan_mod.PlanCompute,
 };
 
 pub const Model = struct {
     compute: wasm_compute.WasmCompute,
     config: ModelConfig,
     whisper_request: ?WhisperRequest = null,
-    /// Whisper's encoder plans (`whisper_arch.plannedEncoder`), one per
-    /// input shape, made on the first encode.
+    /// Whisper's plans: the encoder's (`whisper_arch.plannedEncoder`) and
+    /// the raw decoder's (`plannedDecoderLogits`), one per input shape, and
+    /// the decoder step plan; made on first use.
     whisper_plans: ?*plan_mod.Cache = null,
+
+    /// Retire the in-flight Whisper request: its plan goes back to the
+    /// model's plan cache, then its cache is freed.
+    pub fn freeWhisperRequest(self: *Model) void {
+        const request = if (self.whisper_request) |*value| value else return;
+        self.whisper_plans.?.checkin(whisper_arch.decoderPlanKey(), request.plan);
+        var cb = self.compute.computeBackend();
+        request.cache.deinit(&cb);
+        self.whisper_request = null;
+    }
 
     /// The model's plan cache, made on first use.
     pub fn whisperPlans(self: *Model) !*plan_mod.Cache {
@@ -98,7 +113,7 @@ pub const Runtime = struct {
         if (handle == 0 or handle > max_models) return;
         if (self.models[handle - 1]) |*model| {
             var cb = model.compute.computeBackend();
-            if (model.whisper_request) |*request| request.cache.deinit(&cb);
+            model.freeWhisperRequest();
             // Idle plans hold the backend's tensors until they go.
             if (model.whisper_plans) |cache| {
                 cache.deinit();

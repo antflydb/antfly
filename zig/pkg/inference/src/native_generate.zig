@@ -7467,7 +7467,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             // source arithmetic, device sampling) on a qualified device; F32
             // projections elsewhere. The expert banks are on the device
             // either way.
-            if (arithmetic.residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, compute.ctx.info.compute_major, compute.ctx.info.compute_minor)) {
+            if (arithmetic.residentTextQualified(store, compute.ctx.info.compute_major, compute.ctx.info.compute_minor)) {
                 if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
                     _ = arithmetic.setResidentText(true);
                     compute.pinned_bf16_file_upload = true;

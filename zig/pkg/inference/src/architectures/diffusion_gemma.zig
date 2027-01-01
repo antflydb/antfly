@@ -74,14 +74,14 @@ fn publishBf16(cb: *const ops.ComputeBackend, owned: CT) !CT {
 }
 
 pub fn cudaFullConditioning() bool {
-    return arithmetic.cudaEnabled() and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING");
+    return arithmetic.cudaEnabled();
 }
 
 /// Source GEMMs consume the checkpoint's BF16 words directly. Keep the tied
 /// embedding separate since it is also used by embedding lookup and conditioning.
 pub fn cudaCompactProjection(name: []const u8) bool {
     if (std.mem.eql(u8, name, "token_embd.weight")) return cudaFullConditioning();
-    if (!arithmetic.cudaEnabled() or !arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS")) return false;
+    if (!arithmetic.cudaEnabled()) return false;
     if (std.mem.startsWith(u8, name, "self_cond_"))
         return std.mem.eql(u8, name, "self_cond_gate.weight") or std.mem.eql(u8, name, "self_cond_up.weight") or std.mem.eql(u8, name, "self_cond_down.weight");
     if (!std.mem.startsWith(u8, name, "blk.")) return false;
@@ -105,7 +105,7 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         // A split or converted tensor may not borrow the primary GGUF. Only
         // use its descriptor after checking the complete source range.
-        const mapping = if (arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_FILE_PROJECTIONS")) store.primaryGgufMapping() else null;
+        const mapping = store.primaryGgufMapping();
         const mapped = if (mapping) |primary| @import("../util/c_file.zig").mappedSliceOffset(primary.bytes, loaded.tensor.data) != null else false;
         const bank = try compute.uploadBf16Bank(loaded.tensor.data, if (mapped) mapping.?.bytes else null, if (mapped) mapping.?.fd else null, .projection);
         defer cb.free(bank);
@@ -514,24 +514,6 @@ pub const TextModel = struct {
         const embedding = embedding: {
             tracePhase("begin", "tied_embedding");
             defer tracePhase("end", "tied_embedding");
-            if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning() and
-                table.tensor_type == .known and table.tensor_type.known == .BF16 and
-                @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DIRECT_EMBEDDING_READ"))
-            {
-                if (store.primaryGgufMapping()) |primary| {
-                    const byte_count = @import("../gguf/tensor_types.zig").byteLen(table.tensor_type, table.dimensions) orelse return error.InvalidTensorShape;
-                    const end = try std.math.add(u64, table.data_offset, byte_count);
-                    if (end > primary.bytes.len) return error.InvalidCheckpoint;
-                    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-                    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PINNED_FILE_UPLOAD")) {
-                        // Retain the same compact BF16 storage for prompt lookup and the output projection.
-                        const bank = try compute.uploadBf16Bank(primary.bytes[@intCast(table.data_offset)..@intCast(end)], primary.bytes, primary.fd, .projection);
-                        defer cb.free(bank);
-                        break :embedding try compute.bf16BankSlice(bank, 0, &embedding_shape, .bf16);
-                    }
-                    if (try compute.tryReadManagedBf16Weight(primary.fd, table.data_offset, &embedding_shape)) |resident| break :embedding resident;
-                }
-            }
             break :embedding try loadDeviceWeight(cb, allocator, store, "token_embd.weight", &embedding_shape);
         };
         errdefer cb.free(embedding);
@@ -618,13 +600,12 @@ test "DiffusionGemma projects previous processed logits into next canvas soft em
 }
 
 /// The resident BF16 text weights a serving session loads on this device
-/// (CUDA SM 12.1 with the canonical checkpoint), for checkpoint tests.
+/// (BF16 kernels and the canonical checkpoint), for checkpoint tests.
 fn testResidentText(cb: *const ops.ComputeBackend, store: stores.TensorStore) !bool {
     if (comptime !@import("build_options").enable_cuda) return false;
     if (!cb.isDirect(.cuda)) return false;
     const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(std.testing.allocator, store);
-    return arithmetic.residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, compute.ctx.info.compute_major, compute.ctx.info.compute_minor);
+    return arithmetic.residentTextQualified(store, compute.ctx.info.compute_major, compute.ctx.info.compute_minor);
 }
 
 /// The planned forward over `weights` for a checkpoint test; skips where
@@ -952,19 +933,8 @@ fn reportSourceVision(name: []const u8, actual: SourceVisionRows, baseline: Sour
     return image.different == 0 and video.different == 0;
 }
 
-/// The source vision tower's default-on attention and projection switches.
-/// The baseline turns them all off; the test turns each off alone.
-const source_vision_options = [_][:0]const u8{
-    "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES",
-    "ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX",
-    "ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX",
-    "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT",
-    "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT",
-};
-
 /// The tower with resident BF16 matrices (first request uploads, second
-/// borrows) must give the per-request F32 path's bits exactly. Each attention
-/// switch is reported against the same baseline.
+/// borrows) must give the per-request F32 weights' bits exactly.
 fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const u8) !void {
     const allocator = std.testing.allocator;
     const vision = @import("gemma4_projector.zig");
@@ -972,35 +942,8 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
     const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const previous = arithmetic.setResidentText(true);
     defer _ = arithmetic.setResidentText(previous);
-    var saved: [source_vision_options.len]?[:0]u8 = @splat(null);
-    defer for (source_vision_options, saved) |name, value| {
-        if (value) |owned| {
-            _ = setenv(name.ptr, owned.ptr, 1);
-            allocator.free(owned);
-        }
-    };
-    for (source_vision_options, &saved) |name, *value| {
-        if (@import("antfly_platform").env.getenv(name.ptr)) |current| value.* = try allocator.dupeSentinel(u8, current, 0);
-        _ = unsetenv(name.ptr);
-    }
-    defer for (source_vision_options) |name| {
-        _ = unsetenv(name.ptr);
-    };
 
-    // The baseline is the tower before this change: per-request F32 weights,
-    // broadcast rotary planes rebuilt at every rotation and per-call linear
-    // workspaces.
     const baseline = baseline: {
-        _ = setenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE", "0", 1);
-        defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE");
-        _ = setenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", "0", 1);
-        defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE");
-        // And the F32 score plane: padding bias rows, softmax, round, then the
-        // pack in the value GEMM; each projection packs its own input.
-        for (source_vision_options) |name| _ = setenv(name.ptr, "0", 1);
-        defer for (source_vision_options) |name| {
-            _ = unsetenv(name.ptr);
-        };
         const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
         defer store.close();
         try std.testing.expect(store.diffusion_source);
@@ -1021,18 +964,6 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         std.debug.print("DiffusionGemma source vision {s}: {d} resident tensors, {d} MiB, {d} device allocations\n", .{ name, store.resident_weights.count(), store.resident_bytes >> 20, compute.stats.device_alloc_calls - uploads });
         if (request == 0) try std.testing.expect(store.resident_bytes > 1 << 30);
     }
-    const resident = store.resident_weights.count();
-    // Each default turned off alone keeps the bits too.
-    for (source_vision_options) |name| {
-        _ = setenv(name.ptr, "0", 1);
-        defer _ = unsetenv(name.ptr);
-        const rows = try projectSourceVision(cb, allocator, store);
-        defer rows.deinit(allocator);
-        var label: [96]u8 = undefined;
-        try std.testing.expect(reportSourceVision(try std.fmt.bufPrint(&label, "{s}=0", .{name}), rows, baseline));
-    }
-    // Later requests borrowed every weight the first one uploaded.
-    try std.testing.expectEqual(resident, store.resident_weights.count());
 }
 
 test "DiffusionGemma finds each image span after its start marker" {

@@ -116,7 +116,13 @@ pub const PromptCache = struct {
     ) !PromptCache {
         var languages = std.ArrayListUnmanaged(LanguageToken).empty;
         defer languages.deinit(allocator);
+        // An English-only checkpoint (base.en and the like) has no language
+        // or task slot, even when its tokenizer lists the multilingual
+        // special tokens (HF's do): its prompt is <|startoftranscript|>
+        // <|notimestamps|>. A language slot here was a different prompt.
+        const english_only = try isEnglishOnly(allocator, generation_data, config_data);
         for (whisper_language_codes) |code| {
+            if (english_only) break;
             const token_id = (try encodeLanguageToken(allocator, tokenizer, code)) orelse continue;
             try languages.append(allocator, .{ .token_id = token_id, .code = code });
         }
@@ -423,6 +429,28 @@ fn makeLanguageSlotDynamic(
     }
 }
 
+/// OpenAI's rule: a vocabulary of 51,865 tokens or more is multilingual.
+/// `is_multilingual` in the generation config, when present, decides.
+fn isEnglishOnly(allocator: std.mem.Allocator, generation_data: ?[]const u8, config_data: ?[]const u8) !bool {
+    if (generation_data) |data| {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidWhisperDecoderConfig,
+        };
+        defer parsed.deinit();
+        if (parsed.value == .object) if (parsed.value.object.get("is_multilingual")) |value| if (value == .bool) return !value.bool;
+    }
+    if (config_data) |data| {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidWhisperDecoderConfig,
+        };
+        defer parsed.deinit();
+        if (parsed.value == .object) if (parsed.value.object.get("vocab_size")) |value| if (value == .integer) return value.integer < 51865;
+    }
+    return false;
+}
+
 fn buildAutomaticLanguagePromptFromTokens(
     allocator: std.mem.Allocator,
     language_tokens: []const LanguageToken,
@@ -430,14 +458,14 @@ fn buildAutomaticLanguagePromptFromTokens(
     no_timestamps_id: i32,
 ) ![]ForcedDecoderId {
     const multilingual = language_tokens.len > 0;
-    const result = try allocator.alloc(ForcedDecoderId, if (multilingual) 3 else 2);
+    const result = try allocator.alloc(ForcedDecoderId, if (multilingual) 3 else 1);
     if (multilingual) {
         result[0] = .{ .position = 1, .token_id = null };
         result[1] = .{ .position = 2, .token_id = transcribe_id };
         result[2] = .{ .position = 3, .token_id = no_timestamps_id };
     } else {
-        result[0] = .{ .position = 1, .token_id = transcribe_id };
-        result[1] = .{ .position = 2, .token_id = no_timestamps_id };
+        // OpenAI's English-only sequence carries no task token.
+        result[0] = .{ .position = 1, .token_id = no_timestamps_id };
     }
     return result;
 }
@@ -602,6 +630,37 @@ test "prompt cache resolves automatic and explicit languages without request tok
     try std.testing.expectEqual(@as(?i32, 12), spanish[1].token_id);
     try std.testing.expectEqual(@as(?i32, 13), spanish[2].token_id);
     try std.testing.expectError(error.UnsupportedWhisperLanguage, cache.resolve(&scratch, "zz"));
+}
+
+test "an English-only checkpoint prompts without a language or task slot even when its tokenizer lists them" {
+    try built_architectures.skipUnless(.whisper);
+    const allocator = std.testing.allocator;
+    const hf_tokenizer = @import("inference_hf_tokenizer");
+    var tokenizer = try hf_tokenizer.HfTokenizer.loadFromBytes(allocator,
+        \\{"version":"1.0","added_tokens":[{"id":0,"content":"<unk>"},{"id":10,"content":"<|en|>"},{"id":11,"content":"<|es|>"},{"id":12,"content":"<|transcribe|>"},{"id":13,"content":"<|notimestamps|>"}],"model":{"type":"BPE","vocab":{"<unk>":0,"<|en|>":10,"<|es|>":11,"<|transcribe|>":12,"<|notimestamps|>":13},"merges":[]}}
+    );
+    defer tokenizer.deinitSelf();
+    const cases = [_]struct { generation: ?[]const u8, config: ?[]const u8 }{
+        // base.en's generation config.
+        .{ .generation = "{\"is_multilingual\":false,\"forced_decoder_ids\":[[1,13]]}", .config = null },
+        // No generation config: the vocabulary decides, and the fallback prompt has no task token.
+        .{ .generation = null, .config = "{\"vocab_size\":51864}" },
+    };
+    for (cases) |case| {
+        var cache = try PromptCache.initFromBytes(allocator, case.generation, case.config, tokenizer.tokenizer());
+        defer cache.deinit();
+        try std.testing.expectEqual(@as(usize, 0), cache.language_tokens.len);
+        var scratch: [3]ForcedDecoderId = undefined;
+        const english = try cache.resolve(&scratch, "en");
+        try std.testing.expectEqual(@as(usize, 1), english.len);
+        try std.testing.expectEqual(@as(usize, 1), english[0].position);
+        try std.testing.expectEqual(@as(?i32, 13), english[0].token_id);
+        try std.testing.expectError(error.UnsupportedWhisperLanguage, cache.resolve(&scratch, "es"));
+    }
+    // A multilingual vocabulary keeps its language slot.
+    var multilingual = try PromptCache.initFromBytes(allocator, null, "{\"vocab_size\":51865}", tokenizer.tokenizer());
+    defer multilingual.deinit();
+    try std.testing.expectEqual(@as(usize, 2), multilingual.language_tokens.len);
 }
 
 test "decode settings parse suppression and timestamp fields" {

@@ -80,8 +80,10 @@ pub fn requestMetadataPool(storage_config: pool.KvPoolConfig) pool.KvPoolConfig 
 
 /// Checkpoint preparation/restore preserves every original logical position.
 /// Numerical KV is snapshotted through its device reader, without host mirrors.
-pub fn checkpointPool(dtype: pool.KvDType, config: Config) pool.KvPoolConfig {
-    var result = poolPlan(.cuda, dtype, &config, .{ .host_mirrors = false });
+/// A native checkpoint request's pool on the backend that owns its device
+/// KV: no host mirror and no sliding trim.
+pub fn checkpointPool(backend: pool.BackendKind, dtype: pool.KvDType, config: Config) pool.KvPoolConfig {
+    var result = poolPlan(backend, dtype, &config, .{ .host_mirrors = false });
     result.sliding_window_size = null;
     return result;
 }
@@ -164,7 +166,7 @@ test "decoder storage preserves physical geometry and metadata-only CUDA owners"
         try std.testing.expect(plan.store_cpu_bytes);
         try std.testing.expectEqual(backend == .cuda, plan.demand_paged_host_blocks);
     }
-    const checkpoint = checkpointPool(.f16, model);
+    const checkpoint = checkpointPool(.cuda, .f16, model);
     try std.testing.expect(!checkpoint.store_cpu_bytes);
     try std.testing.expect(checkpoint.sliding_window_size == null);
     try std.testing.expectEqual(CapacityPolicy.full_history, capacityPolicy(.standard, true));

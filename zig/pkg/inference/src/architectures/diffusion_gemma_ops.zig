@@ -166,7 +166,7 @@ pub const Planned = struct {
     expert_scales: []CT,
     /// Per-layer streamed bank views where the banks are not resident (Metal).
     streamed: ?[]StreamedBanks = null,
-    /// Prompt rows per planned forward (`ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS`).
+    /// Prompt rows per planned forward.
     chunk_rows: usize,
     /// The largest live activation bytes the plan's memory planner measured
     /// for each phase (`phase_peaks`), from recorded forwards.
@@ -216,7 +216,7 @@ pub const Planned = struct {
             .plan = try plan_mod.PlanCompute.create(allocator, cb, options),
             .text = text,
             .expert_scales = scales,
-            .chunk_rows = @import("antfly_platform").env.getenvUsize("ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS") orelse model.TextModel.prompt_chunk_rows,
+            .chunk_rows = model.TextModel.prompt_chunk_rows,
         };
         return self;
     }
