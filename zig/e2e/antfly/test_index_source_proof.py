@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import struct
+import time
 from urllib.parse import quote
 
 import pytest
@@ -271,6 +272,13 @@ def _enrollment(cluster, previous=None):
     return snapshot, result
 
 
+def _request_budget(deadline):
+    remaining = 6.0 if deadline is None else min(6.0, deadline - time.monotonic())
+    if remaining < 0.001:
+        pytest.fail("index consumption proof deadline exceeded")
+    return remaining, str(min(5000, int(remaining * 1000)))
+
+
 def _index_owner(cluster, session, table, group, snapshot, status, roots):
     voter = cluster.wait_for_group_work_owner(session, table, group, snapshot=snapshot)
     node = cluster.data_node_ids[voter]
@@ -292,13 +300,14 @@ def _index_owner(cluster, session, table, group, snapshot, status, roots):
         "backend": cluster.data_backend,
     }
 
-    def control(operation, **options):
+    def control(operation, *, deadline=None, **options):
+        timeout, milliseconds = _request_budget(deadline)
         return requests.post(
             f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/tables/"
             f"{quote(physical, safe='')}/relational-index-control",
             headers={
                 **internal_service_headers(),
-                "X-Antfly-Index-Control-Remaining-Ms": "5000",
+                "X-Antfly-Index-Control-Remaining-Ms": milliseconds,
             },
             json={
                 "table_id": table_id,
@@ -307,7 +316,8 @@ def _index_owner(cluster, session, table, group, snapshot, status, roots):
                 "operation": operation,
                 **options,
             },
-            timeout=6,
+            timeout=timeout,
+            allow_redirects=False,
         )
 
     return physical, owner, control
@@ -382,12 +392,12 @@ def _source_query(status, group):
     }
 
 
-def _retained_source(cluster, status, group, batch):
+def _retained_source(cluster, status, group, batch, *, deadline=None):
     # This read checks the owner-directory hash and the canonical completion
     # proof on the retained source record. Its head does not expose signatures.
     query = _source_query(status, group)
     result = _index_catalog_read(
-        cluster, {"relational_index_source_accept_status": query}
+        cluster, {"relational_index_source_accept_status": query}, deadline=deadline
     )
     returned = result["query"]
     assert returned["table_id"] == query["table_id"]
@@ -452,19 +462,27 @@ def _consumption_digest(record, head):
     return logical, position
 
 
-def _check_consumption(
-    cluster, status, group, physical, owner, control, generation, head
-):
+def _committed_consumption(status, group, control, generation, head, deadline):
     # Before requesting a fresh proof, read the exact already-committed
     # consumption on the same held owner. Never supply a position or a grant.
-    source_reply = control("source")
+    source_reply = control("source", deadline=deadline)
     assert source_reply.status_code == 200
-    source = source_reply.json()["raft_source"]
-    assert source["root_generation"] == generation
+    result = source_reply.json()
+    assert set(result) == {"raft_source"}
+    source = result["raft_source"]
+    assert (
+        type(source["root_generation"]) is int
+        and source["root_generation"] == generation
+    )
+    assert all(
+        source.get(k) is None
+        for k in ("signing_failure", "signed_source", "source_mldsa87")
+    )
     observation = source["observation"]
     assert observation.get("header") is None and observation.get("payload_b64") is None
     assert (
-        not observation["replication_pending"] and observation.get("error_name") is None
+        observation["replication_pending"] is False
+        and observation.get("error_name") is None
     )
     binding = observation["binding"]
     assert _fixed(binding["id"], 16).hex() == status["publication_id"]
@@ -473,34 +491,83 @@ def _check_consumption(
     assert blake3(_owner_binding(binding)).digest() == _fixed(head["binding_digest"])
     record = observation["consumed"]
     logical, position = _consumption_digest(record, head)
+    return binding, record, logical, position
 
-    # The owner checks the same accepted ordinal against metadata and
-    # re-signs its existing consumption. Do not repeat an ambiguous request.
+
+def _check_consumption(
+    cluster, status, group, physical, owner, control, grant, head, batch
+):
+    deadline = time.monotonic() + 6
+    generation = grant[0]
     identity = owner["identity"]
     voter = cluster.data_node_ids.index(identity["node_id"])
-    reply = requests.post(
+    url = (
         f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/tables/"
-        f"{quote(physical, safe='')}/relational-index-claims",
-        headers={
-            **internal_service_headers(),
-            "X-Antfly-Index-Claim-Remaining-Ms": "5000",
-        },
-        json={
-            **_source_query(status, group),
-            "consume": {
-                "ordinal": head["ordinal"],
-                "batch_digest": head["batch_digest"],
+        f"{quote(physical, safe='')}/relational-index-claims"
+    )
+    request = {
+        **_source_query(status, group),
+        "consume": {"ordinal": head["ordinal"], "batch_digest": head["batch_digest"]},
+    }
+    pinned = _committed_consumption(status, group, control, generation, head, deadline)
+    binding, record, logical, position = pinned
+    for attempt in range(3):
+        if attempt:
+            # Only an explicit unsigned result for the committed cut can
+            # ask for a new attestation. No transport failure reaches here.
+            assert (
+                _validation_permission(
+                    cluster, status, group, physical, owner, deadline=deadline
+                )
+                == grant
+            )
+            assert (
+                _retained_source(cluster, status, group, batch, deadline=deadline)
+                == head
+            )
+            assert (
+                _committed_consumption(
+                    status, group, control, generation, head, deadline
+                )
+                == pinned
+            )
+        timeout, milliseconds = _request_budget(deadline)
+        reply = requests.post(
+            url,
+            headers={
+                **internal_service_headers(),
+                "X-Antfly-Index-Claim-Remaining-Ms": milliseconds,
             },
-        },
-        allow_redirects=False,
-        timeout=6,
-    )
-    assert reply.status_code == 200
-    value = reply.json()["raft_consumed"]
-    assert (
-        value.get("signing_failure") is None and value["root_generation"] == generation
-    )
-    assert value["binding"] == binding and value["record"] == record
+            json=request,
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        _request_budget(deadline)
+        assert reply.status_code == 200
+        result = reply.json()
+        assert set(result) == {"raft_consumed"}
+        value = result["raft_consumed"]
+        assert set(value) <= {
+            "binding",
+            "record",
+            "root_generation",
+            "proof",
+            "consumption_mldsa87",
+            "signing_failure",
+        }
+        assert (
+            type(value["root_generation"]) is int
+            and value["root_generation"] == generation
+        )
+        assert value["binding"] == binding and value["record"] == record
+        failure = value.get("signing_failure")
+        if failure is None:
+            assert value.get("proof") and value.get("consumption_mldsa87")
+            break
+        assert failure == "signing_failed"
+        assert value.get("proof") is None and value.get("consumption_mldsa87") is None
+    else:
+        pytest.fail("no signed consumption for the committed source position")
     proof = value["proof"]
     cut = _completed_prefix(
         owner["backend"], proof.get("quepaxa_prefix"), identity, position
@@ -686,7 +753,7 @@ def _check_reservation_recovery(
     assert _fixed(observed["owner"]["attestations"][1]) in (reference, replacement)
 
 
-def _validation_permission(cluster, status, group, physical, owner):
+def _validation_permission(cluster, status, group, physical, owner, *, deadline=None):
     # The metadata read independently authenticates the last accepted cut and
     # derives the frozen target. It does not attest a data page or grant a seal.
     identity = owner["identity"]
@@ -699,7 +766,7 @@ def _validation_permission(cluster, status, group, physical, owner):
         "raft_reporter": {k: identity[k] for k in ("node_id", "store_id")},
     }
     decision = _index_catalog_read(
-        cluster, {"relational_index_owner_decision": request}
+        cluster, {"relational_index_owner_decision": request}, deadline=deadline
     )
     assert decision["metadata_incarnation"] == identity["metadata_incarnation"]
     assert (
@@ -782,13 +849,15 @@ def _validate_owner(control, budget, permission):
     pytest.fail("no completed validation seal for the one-row shard")
 
 
-def _index_catalog_read(cluster, call):
+def _index_catalog_read(cluster, call, *, deadline=None):
     body = json.dumps(call, separators=(",", ":")).encode()
 
     def observe():
-        owner = cluster.metadata_work_owner_once()
+        timeout, _ = _request_budget(deadline)
+        owner = cluster.metadata_work_owner_once(request_timeout_s=min(2, timeout))
         if owner is None:
             return None
+        timeout, milliseconds = _request_budget(deadline)
         reply = requests.post(
             cluster.metadata_admin_urls[owner] + "/internal/v1/system-catalog",
             data=body,
@@ -796,12 +865,14 @@ def _index_catalog_read(cluster, call):
                 **internal_service_headers(),
                 **setting_authority_header(body, "read"),
                 "Content-Type": "application/json",
-                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": milliseconds,
                 "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
                 "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
             },
-            timeout=6,
+            timeout=timeout,
+            allow_redirects=False,
         )
+        _request_budget(deadline)
         if reply.status_code in (503, 504) and reply.text in {
             "NotLeader",
             "MetadataLeaderUnavailable",
@@ -812,7 +883,9 @@ def _index_catalog_read(cluster, call):
         assert reply.status_code == 200, reply.text[:80]
         return reply.json()
 
-    result = wait_until(observe, timeout_s=30)
+    # A signing recheck has a single budget and cannot wait through a
+    # change of authority or mask a transport failure.
+    result = wait_until(observe, timeout_s=30) if deadline is None else observe()
     assert result
     return result
 
@@ -946,7 +1019,8 @@ def test_index_source_requires_fresh_signatures_after_pending(monkeypatch):
     verify.assert_called_once()
 
 
-def test_index_source_completion_checks_prefix_before_single_request(monkeypatch):
+@pytest.fixture
+def consumed_page(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -992,15 +1066,11 @@ def test_index_source_completion_checks_prefix_before_single_request(monkeypatch
     result = {
         "query": query,
         "head": head,
-        "completed": False,
+        "completed": True,
         "replication_pending": False,
     }
-    monkeypatch.setitem(globals(), "_index_catalog_read", lambda *_: result)
-    with pytest.raises(AssertionError):
-        _retained_source(None, status, 7, batch)
-    result["completed"] = True
-    assert _retained_source(None, status, 7, batch) == head
-
+    catalog = Mock(return_value=result)
+    monkeypatch.setitem(globals(), "_index_catalog_read", catalog)
     record = {
         "accepted": accepted,
         "header": {"bytes": list(batch)},
@@ -1012,27 +1082,212 @@ def test_index_source_completion_checks_prefix_before_single_request(monkeypatch
         "raft_source": {"root_generation": 11, "observation": observation}
     }
     cluster = SimpleNamespace(data_node_ids=[9], data_urls=["http://owner.invalid"])
-    owner = {"identity": {"node_id": 9}}
-    post = Mock(side_effect=requests.ReadTimeout())
+    owner = {
+        "identity": {"node_id": 9},
+        "backend": "raft",
+        "reporter": 15,
+        "replica": 2,
+        "pin": {"key_id": "pinned"},
+    }
+    grant = (11, {"completion_revision": 9}, {"source_completed": True}, None)
+    permission = Mock(return_value=grant)
+    monkeypatch.setitem(globals(), "_validation_permission", permission)
+    post = Mock()
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setitem(globals(), "internal_service_headers", lambda: {})
 
     def probe():
-        _check_consumption(cluster, status, 7, "rows", owner, control, 11, head)
+        _check_consumption(
+            cluster, status, 7, "rows", owner, control, grant, head, batch
+        )
 
+    def response(**claims):
+        item = dict(binding=binding, record=record, root_generation=11)
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"raft_consumed": item | claims}
+        )
+
+    return SimpleNamespace(
+        probe=probe,
+        response=response,
+        post=post,
+        control=control,
+        catalog=catalog,
+        grant=grant,
+        permission=permission,
+        source=lambda: _retained_source(cluster, status, 7, batch),
+        head=head,
+        record=record,
+        owner=owner,
+        query=query,
+    )
+
+
+def test_index_source_completion_checks_prefix_before_single_request(consumed_page):
+    page = consumed_page
+    page.catalog.return_value["completed"] = False
+    with pytest.raises(AssertionError):
+        page.source()
+    page.catalog.return_value["completed"] = True
+    assert page.source() == page.head
+    accepted = page.record["accepted"]
     accepted["decision_digest"] = "X" * 32
     with pytest.raises(AssertionError):
-        probe()
-    post.assert_not_called()
-    accepted["decision_digest"] = head["decision_digest"]
+        page.probe()
+    page.post.assert_not_called()
+    accepted["decision_digest"] = page.head["decision_digest"]
+    page.post.side_effect = requests.ReadTimeout()
     with pytest.raises(requests.ReadTimeout):
-        probe()
-    post.assert_called_once()
-    assert not post.call_args.kwargs["allow_redirects"]
-    assert post.call_args.kwargs["json"] == {
-        **query,
-        "consume": {"ordinal": 1, "batch_digest": head["batch_digest"]},
+        page.probe()
+    page.post.assert_called_once()
+    assert not page.post.call_args.kwargs["allow_redirects"]
+    assert page.post.call_args.kwargs["json"] == {
+        **page.query,
+        "consume": {"ordinal": 1, "batch_digest": page.head["batch_digest"]},
     }
+
+
+@pytest.mark.parametrize("invalid", [None, "root", "countersignature"])
+def test_consumption_reproof_keeps_the_committed_cut(
+    monkeypatch, consumed_page, invalid
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    page = consumed_page
+    clock = Mock(return_value=10.0)
+    monkeypatch.setitem(globals(), "time", SimpleNamespace(monotonic=clock))
+    root = Mock(return_value=b"commitment")
+    pq = Mock()
+    if invalid:
+        (root if invalid == "root" else pq).side_effect = InvalidSignature
+    monkeypatch.setitem(globals(), "_root_commitment", root)
+    monkeypatch.setitem(globals(), "_countersignature", pq)
+    proof = {"signature": "fresh"}
+
+    def issue(url, **options):
+        if page.post.call_count == 1:
+            clock.return_value += 2
+            return page.response(signing_failure="signing_failed")
+        return page.response(proof=proof, consumption_mldsa87="hybrid")
+
+    page.post.side_effect = issue
+    if invalid:
+        with pytest.raises(InvalidSignature):
+            page.probe()
+    else:
+        page.probe()
+    first, second = page.post.call_args_list
+    assert first.args == second.args and first.kwargs["json"] == second.kwargs["json"]
+    assert (first.kwargs["timeout"], second.kwargs["timeout"]) == (6, 4)
+    assert second.kwargs["headers"]["X-Antfly-Index-Claim-Remaining-Ms"] == "4000"
+    assert page.control.call_count == 2
+    for call in (
+        *page.control.call_args_list,
+        page.permission.call_args,
+        page.catalog.call_args,
+    ):
+        assert call.kwargs["deadline"] == 16
+    logical, _ = _consumption_digest(page.record, page.head)
+    root.assert_called_once_with(
+        proof, logical, page.owner["identity"], 15, 2, 11, prefix=b""
+    )
+    if invalid == "root":
+        pq.assert_not_called()
+    else:
+        pq.assert_called_once_with(
+            "hybrid",
+            page.owner["pin"],
+            b"commitment",
+            logical,
+            context=b"antfly/index-source-consumption/mldsa87/v1",
+        )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "partial_root",
+        "partial_pq",
+        "unsigned",
+        "authority_changed",
+        "identity_unavailable",
+        "grant",
+        "head",
+        "incomplete",
+        "generation",
+        "binding",
+        "record",
+        "position",
+        "late",
+        "redirect",
+        "unavailable",
+        "exhausted",
+    ],
+)
+def test_consumption_reproof_rejects_uncertain_evidence(
+    monkeypatch, consumed_page, fault
+):
+    from types import SimpleNamespace
+
+    page = consumed_page
+    pending = {"signing_failure": "signing_failed"}
+    changed = {**page.record, "position": {"raft": {"term": 2, "index": 9}}}
+    if fault == "partial_root":
+        pending["proof"] = {}
+    elif fault == "partial_pq":
+        pending["consumption_mldsa87"] = "partial"
+    elif fault == "unsigned":
+        pending.clear()
+    elif fault in ("authority_changed", "identity_unavailable"):
+        pending["signing_failure"] = fault
+    elif fault == "grant":
+        page.permission.return_value = (
+            11,
+            {"completion_revision": 10},
+            *page.grant[2:],
+        )
+    elif fault == "head":
+        page.catalog.return_value["head"] = {**page.head, "accepted_root": "Z" * 32}
+    elif fault == "incomplete":
+        page.catalog.return_value["completed"] = False
+    elif fault == "generation":
+        pending["root_generation"] = 12
+    elif fault == "binding":
+        pending["binding"] = {}
+    elif fault == "record":
+        pending["record"] = changed
+    elif fault == "position":
+        first = page.control.return_value
+        source = first.json()["raft_source"]
+        observed = {**source["observation"], "consumed": changed}
+        page.control.side_effect = [
+            first,
+            SimpleNamespace(
+                status_code=200,
+                json=lambda: {"raft_source": {**source, "observation": observed}},
+            ),
+        ]
+    elif fault == "late":
+        monkeypatch.setitem(
+            globals(),
+            "time",
+            SimpleNamespace(monotonic=lambda: 10 if not page.post.called else 17),
+        )
+    reply = page.response(**pending)
+    if fault in ("redirect", "unavailable"):
+        reply.status_code = 307 if fault == "redirect" else 503
+    page.post.return_value = reply
+    if fault in ("late", "exhausted"):
+        with pytest.raises(
+            pytest.fail.Exception,
+            match="deadline exceeded" if fault == "late" else "no signed consumption",
+        ):
+            page.probe()
+    else:
+        with pytest.raises(AssertionError):
+            page.probe()
+    assert page.post.call_count == (3 if fault == "exhausted" else 1)
 
 
 def test_owner_validation_does_not_repeat_an_uncertain_page():
@@ -1276,8 +1531,9 @@ def test_encrypted_index_source_reproof_after_restart(
                 physical,
                 owner,
                 control,
-                grant[0],
+                grant,
                 completed[group],
+                recovered[group][1],
             )
 
             def confirm_permission():
