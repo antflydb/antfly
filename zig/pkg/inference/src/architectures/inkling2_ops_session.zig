@@ -18,7 +18,7 @@
 //! with images (`inkling2_ops_prompt.zig`, the ops vision tower) appended
 //! in wide chunks, then greedy or sampled decode one token a step.
 //!
-//! Opt-in while it is qualified against the resident sessions
+//! Opt-in while its decode trails the resident sessions
 //! (`inkling2_session.zig`, `inkling2_session_metal.zig`):
 //! `ANTFLY_INKLING2_OPS_SESSION=1` loads it in their place. Up to
 //! `max_active_requests` requests run at once: each prefills alone, and
@@ -49,6 +49,8 @@ const opener = @import("../native_inkling2_ops.zig");
 const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
 const dspark = @import("inkling2_dspark_ops.zig");
 const round = @import("../execution/speculative_round.zig");
+const observation = @import("../execution/invocation_observation.zig");
+const diagnostics = @import("../execution/diagnostics.zig");
 const sync = platform.sync;
 const clock = platform.time;
 
@@ -73,7 +75,8 @@ pub const fallback_rows = 256;
 
 pub const ChatOptions = chat.ChatOptions;
 
-/// Whether this process serves Inkling 2 from the ops forward.
+/// Whether this process serves Inkling 2 from the ops forward instead of
+/// the resident sessions.
 pub fn requested() bool {
     return platform.env.getenvBool("ANTFLY_INKLING2_OPS_SESSION");
 }
@@ -110,6 +113,13 @@ pub const Runtime = struct {
     /// Requests in their greedy decode loop: a cohort leader waits briefly
     /// for those not yet waiting, so their steps share one batched step.
     active_greedy: std.atomic.Value(u32) = .init(0),
+    /// Batched decode steps by lane count (index 0: two lanes), for the
+    /// server's metrics.
+    batch_steps: [max_active_requests - 1]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Requests past their prompt: a prompt's prefill lets their steps run
+    /// between its appends, and narrows its appends while they do.
+    active_decodes: std.atomic.Value(u32) = .init(0),
+    invocation_diagnostics: diagnostics.Diagnostics = .{},
 
     const TowerSource = union(enum) {
         checkpoint: struct { config: []u8, shard: []u8 },
@@ -168,7 +178,7 @@ pub const Runtime = struct {
         };
         errdefer if (self.draft) |*draft| draft.deinit(&self.opened.cb);
         self.plan = createPlan(allocator, &self.opened.cb);
-        return .{ .ptr = self, .vtable = &vtable };
+        return self.handle();
     }
 
     /// The released GGUF (`inkling2_ops.Model.loadGguf`) and its projector:
@@ -208,7 +218,38 @@ pub const Runtime = struct {
         };
         errdefer if (self.draft) |*draft| draft.deinit(&self.opened.cb);
         self.plan = createPlan(allocator, &self.opened.cb);
-        return .{ .ptr = self, .vtable = &vtable };
+        return self.handle();
+    }
+
+    fn handle(self: *Runtime) backends.Session {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+            .invocation_diagnostics = .{
+                .diagnostics = &self.invocation_diagnostics,
+                .model_allocator = self.allocator,
+                .context_runtime_scope = .unavailable,
+            },
+        };
+    }
+
+    /// Between two appends of a prompt (the gate held): while other
+    /// requests decode, hand them the gate for their next steps and narrow
+    /// the next append to `fallback_rows`, so a long prompt does not stall
+    /// their tokens for whole wide appends.
+    fn betweenAppends(self: *Runtime, control: Control) !u32 {
+        if (self.active_decodes.load(.acquire) == 0) return prefill_rows;
+        self.gate.unlock();
+        // Give a waiting step up to 200 us to take the gate, then wait for it.
+        const deadline = clock.monotonicNs() + 200 * std.time.ns_per_us;
+        while (clock.monotonicNs() < deadline) {
+            if (!self.gate.tryLock()) break;
+            self.gate.unlock();
+            std.Thread.yield() catch {};
+        }
+        sync.lockYielding(&self.gate);
+        try control.check();
+        return fallback_rows;
     }
 
     fn createPlan(allocator: std.mem.Allocator, backend_cb: *const ops.ComputeBackend) ?*plan_mod.PlanCompute {
@@ -336,7 +377,22 @@ pub const Runtime = struct {
         const chosen = try batch.greedy(allocator, &self.model);
         defer allocator.free(chosen);
         try batch.commit();
+        _ = self.batch_steps[slots.len - 2].fetchAdd(1, .monotonic);
         for (slots, chosen) |slot, id| slot.result = id;
+    }
+
+    /// Batched decode steps that shared two or more lanes.
+    pub fn pairedDecodeSteps(self: *const Runtime) u64 {
+        var steps: u64 = 0;
+        for (&self.batch_steps) |*count| steps +|= count.load(.monotonic);
+        return steps;
+    }
+
+    /// Tokens decoded in batched steps of two or more lanes.
+    pub fn batchedDecodeTokens(self: *const Runtime) u64 {
+        var tokens: u64 = 0;
+        for (&self.batch_steps, 2..) |*steps, lanes| tokens +|= steps.load(.monotonic) *| lanes;
+        return tokens;
     }
 
     fn executionCapabilities(ptr: *anyopaque) @import("../backends/session.zig").ExecutionCapabilities {
@@ -372,6 +428,8 @@ pub const Runtime = struct {
     }
 };
 
+const KvFormat = @import("../runtime/kv/hybrid_paged.zig").PlaneFormat;
+
 pub const Pipeline = struct {
     allocator: std.mem.Allocator,
     model: *Runtime,
@@ -383,6 +441,8 @@ pub const Pipeline = struct {
     options: ChatOptions,
     /// DSpark drafts each greedy step (`speculation_requested`).
     speculate: bool = false,
+    /// The full-attention KV planes' format (`cache_dtype`).
+    kv_format: KvFormat = .bf16,
     reasoning_ctx: ?*anyopaque = null,
     reasoning_callback: ?generation.TokenCallback = null,
     continue_ctx: ?*anyopaque = null,
@@ -393,10 +453,11 @@ pub const Pipeline = struct {
     }
 
     pub fn initChat(allocator: std.mem.Allocator, model: *Runtime, session: backends.Session, tokenizer: Tokenizer, control: Control, messages: []const generation.Message, config: generation.GenerationConfig, input_limit: ?usize, chat_options: ChatOptions) !Pipeline {
-        if (config.grammar != null or config.cache_dtype != null or
+        if (config.grammar != null or
             config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or
             config.prompt_cache_enabled or config.draft_model != null or config.token_observer != null)
             return error.UnsupportedInkling2Request;
+        const kv_format = try cacheFormat(config, model.kind);
         try control.check();
         const options = try chat_options.withRequestEffort(config.reasoning_effort);
         const prompt = try chat.Prompt.init(allocator, tokenizer, messages, options, config.enable_thinking);
@@ -418,6 +479,20 @@ pub const Pipeline = struct {
             .context_tokens = context,
             .options = options,
             .speculate = speculate,
+            .kv_format = kv_format,
+        };
+    }
+
+    /// The full-attention KV planes' format for a request's `cache_dtype`:
+    /// BF16 by default, `int4` (4-bit codes with a scale per head row) on
+    /// Metal, whose paged relative attention reads it.
+    fn cacheFormat(config: generation.GenerationConfig, kind: opener.Backend) !KvFormat {
+        const requested_dtype = config.cache_dtype orelse return .bf16;
+        const dtype = @import("../runtime/kv/pool.zig").parseKvDType(requested_dtype) orelse return error.UnsupportedInkling2Request;
+        return switch (dtype) {
+            .bf16 => .bf16,
+            .int4 => if (kind == .metal) .q4_head128 else error.UnsupportedInkling2Request,
+            else => error.UnsupportedInkling2Request,
         };
     }
 
@@ -457,10 +532,11 @@ pub const Pipeline = struct {
 
     fn step(self: *Pipeline, seq: *inkling2.Sequence, token: u32) !ops.CT {
         const model = self.model;
+        const binding = self.session.invocation_diagnostics;
         return if (model.plan) |plan|
-            inkling2.stepPlanned(model.cb(), plan, self.allocator, &model.model, seq, token)
+            observation.callOperation(binding, .decode_step, inkling2.stepPlanned, .{ model.cb(), plan, self.allocator, &model.model, seq, token })
         else
-            inkling2.step(model.cb(), self.allocator, &model.model, seq, token);
+            observation.callOperation(binding, .decode_step, inkling2.step, .{ model.cb(), self.allocator, &model.model, seq, token });
     }
 
     /// One several-row step of `last` and the proposed tokens, keeping the
@@ -514,7 +590,7 @@ pub const Pipeline = struct {
         const widest: u32 = if (backend_rows != 0) @min(prefill_rows, backend_rows) else prefill_rows;
         var rows: u32 = @max(step_rows, @min(widest, capacity));
         while (true) {
-            var state = try inkling2.Sequence.deviceBytes(text, capacity, step_rows, rows);
+            var state = try inkling2.Sequence.deviceBytesFormat(text, capacity, step_rows, rows, self.kv_format);
             if (drafting) state +|= dspark.requestBytes(capacity, @max(step_rows, rows));
             const workspace = image_workspace +| @as(usize, rows) * append_bytes_per_row;
             const host = media_host +| host_extra;
@@ -573,6 +649,24 @@ pub const Pipeline = struct {
         return choices[0..kept];
     }
 
+    /// `prompt_ops.Between` for this request's prefill: records progress,
+    /// checks cancellation and lets decoding requests step between appends.
+    const PrefillYield = struct {
+        pipeline: *Pipeline,
+        progress: *diagnostics.PrefillProgress,
+
+        fn between(self: *PrefillYield) prompt_ops.Between {
+            return .{ .ctx = self, .func = run };
+        }
+
+        fn run(ctx: *anyopaque, committed: u32) anyerror!u32 {
+            const self: *PrefillYield = @ptrCast(@alignCast(ctx));
+            self.progress.commitThrough(committed);
+            try self.pipeline.check();
+            return self.pipeline.model.betweenAppends(self.pipeline.control);
+        }
+    };
+
     fn decode(self: *Pipeline, config: generation.GenerationConfig, callback_ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
         try self.check();
         const started = clock.monotonicNs();
@@ -602,7 +696,7 @@ pub const Pipeline = struct {
         var gated = true;
         defer if (gated) model.gate.unlock();
         const tower: ?*const vision_ops.Vision = if (self.prompt.media.len != 0) try model.loadTower() else null;
-        var seq = try inkling2.Sequence.initAppend(cb, self.allocator, &model.model, capacity, step_rows, admitted.append_rows);
+        var seq = try inkling2.Sequence.initAppendFormat(cb, self.allocator, &model.model, capacity, step_rows, admitted.append_rows, self.kv_format);
         defer {
             if (!gated) sync.lockYielding(&model.gate);
             seq.deinit(cb);
@@ -622,10 +716,26 @@ pub const Pipeline = struct {
         }
         try lookup.start(self.allocator, self.prompt.suffix, @intCast(config.max_tokens));
         var timing: prompt_ops.Timing = .{};
-        const prefill_logits = try prompt_ops.prefill(cb, model.plan, self.allocator, &model.model, tower, &model.tower_plans, &seq, self.prompt, admitted.append_rows, &timing, draft);
+        var progress: diagnostics.PrefillProgress = .{};
+        var prefill_binding = self.session.invocation_diagnostics;
+        if (prefill_binding) |*binding| if (binding.diagnostics.isEnabled()) {
+            binding.planned_prefill = .{
+                .max_append_rows = admitted.append_rows,
+                .attention_workspace_rows = admitted.append_rows,
+                .cache_capacity_tokens = capacity,
+            };
+            binding.prefill_progress = &progress;
+        };
+        var yielder: PrefillYield = .{ .pipeline = self, .progress = &progress };
+        const prefill_logits = try observation.callOperation(prefill_binding, .prefill, prompt_ops.prefillBetween, .{
+            cb, model.plan, self.allocator, &model.model, tower, &model.tower_plans, &seq, self.prompt, admitted.append_rows, &timing, draft, yielder.between(),
+        });
+        progress.commitThrough(@intCast(self.prompt.count()));
         var last = try self.choose(config, &history, prefill_logits);
         model.gate.unlock();
         gated = false;
+        _ = model.active_decodes.fetchAdd(1, .acq_rel);
+        defer _ = model.active_decodes.fetchSub(1, .acq_rel);
         const decoded_at = clock.monotonicNs();
         const turn_end = try chat.turnEndToken(self.allocator, self.tokenizer);
         const channels: ?chat.ChannelTokens = if (self.prompt.initial_channel != null) try .init(self.allocator, self.tokenizer, turn_end) else null;
@@ -704,7 +814,7 @@ pub const Pipeline = struct {
                 defer model.gate.unlock();
                 last = try self.choose(config, &history, try self.step(&seq, last));
             } else if (greedy and !lookup.enabled()) {
-                last = try model.stepGreedy(self.allocator, &seq, last);
+                last = try observation.callOperation(self.session.invocation_diagnostics, .decode_step, Runtime.stepGreedy, .{ model, self.allocator, &seq, last });
             } else {
                 sync.lockYielding(&model.gate);
                 defer model.gate.unlock();

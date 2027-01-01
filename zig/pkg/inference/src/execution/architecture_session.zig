@@ -22109,19 +22109,26 @@ pub fn createSessionFromManifestWithCudaOptions(
     if (manifest.isInkling2()) {
         if (comptime !built.has(.inkling2)) return built.notBuilt(.inkling2);
         if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        // The resident sessions serve by default while the ops session
+        // (plans) trails their decode; ANTFLY_INKLING2_OPS_SESSION=1 loads
+        // the ops session on either backend.
         const ops_session = @import("../architectures/inkling2_ops_session.zig");
-        if (ops_session.requested() and (backend == .metal or backend == .cuda)) {
-            if (backend == .metal and !build_options.enable_metal) return error.MetalNotEnabled;
-            if (backend == .cuda and !build_options.enable_cuda) return error.CudaNotEnabled;
-            return ops_session.Runtime.load(allocator, manifest, if (backend == .metal) .metal else .cuda);
+        switch (backend) {
+            .metal => if (comptime !build_options.enable_metal) return error.MetalNotEnabled,
+            .cuda => if (comptime !build_options.enable_cuda) return error.CudaNotEnabled,
+            else => return error.UnsupportedBackend,
         }
+        if (ops_session.requested())
+            return ops_session.Runtime.load(allocator, manifest, if (backend == .metal) .metal else .cuda);
         if (comptime build_options.enable_metal) {
             if (backend == .metal)
                 return @import("../architectures/inkling2_session_metal.zig").Runtime.load(allocator, manifest);
         }
-        if (backend != .cuda or manifest.usesGgufWeights()) return error.UnsupportedBackend;
-        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
-        return @import("../architectures/inkling2_session.zig").Runtime.load(allocator, manifest);
+        if (manifest.usesGgufWeights()) return error.UnsupportedBackend;
+        if (comptime build_options.enable_cuda) {
+            if (backend == .cuda) return @import("../architectures/inkling2_session.zig").Runtime.load(allocator, manifest);
+        }
+        return error.UnsupportedBackend;
     }
     return switch (backend) {
         .native => openHostSessionFromManifest(allocator, model_path, manifest, null, .{}),
