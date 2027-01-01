@@ -4275,6 +4275,7 @@ pub const ProvisionedTableReadSource = struct {
             };
         }
         var last_retry: ?anyerror = null;
+        var pending_read: ?anyerror = null;
         // Backpressure alone omits proof displacement.
         // Count each failed acquisition once, before releasing its turn.
         var failed_phases: @TypeOf(turn.conflicts) = @splat(0);
@@ -4310,6 +4311,7 @@ pub const ProvisionedTableReadSource = struct {
             const attempt_start = platform_time.monotonicNs();
             turn.startPhase(.route, 0, attempt_start);
             attempts += 1;
+            const prior_fence_misses = turn.fence_misses;
             const candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges, &cleanup) catch |err| {
                 turn.failAttempt();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
@@ -4317,17 +4319,11 @@ pub const ProvisionedTableReadSource = struct {
                     // No fresh owner remains for this statement. Surface
                     // readiness instead of cycling through the same voters.
                     try checkQueryDeadline(req);
-                    return if (last_retry != null and last_retry.? == error.IndexRebuilding) error.IndexRebuilding else error.StorageReadTemporarilyUnavailable;
+                    return pending_read orelse error.StorageReadTemporarilyUnavailable;
                 }
                 if (err == error.CatalogRoutingSnapshotTimeout or err == error.Timeout) {
                     try checkQueryDeadline(req);
-                    // A poll started before the admission clock expired can
-                    // cross it inside the owner RPC. Preserve only a known
-                    // initial build, never a live RPC or caller timeout.
-                    if (last_retry != null and last_retry.? == error.IndexRebuilding and
-                        try finalAdmissionWait(req, deadline, deadline -| platform_time.monotonicNs(), 0))
-                        return error.IndexRebuilding;
-                    return error.Timeout;
+                    return terminalPollFailure(local, req, deadline, deadline -| platform_time.monotonicNs(), pending_read, turn.phase);
                 }
                 // An idle close can displace a frozen proof. Graph replay
                 // can contend with pinning before any owner begins evaluation.
@@ -4348,15 +4344,14 @@ pub const ProvisionedTableReadSource = struct {
                 prepared.releaseActivity();
                 try checkQueryDeadline(req);
                 const remaining = deadline -| platform_time.monotonicNs();
-                // Backpressure describes one unsuccessful try-lock. Only
-                // the elapsed admission timeout is a terminal result.
-                const exhausted = if (bounds_changed) error.StorageReadTemporarilyUnavailable else if (displaced or err == error.IndexRebuilding) err else error.Timeout;
+                last_retry = err;
+                pending_read = pendingStatementRead(err, turn.phase, turn.fence_misses > prior_fence_misses);
+                const exhausted = pending_read orelse if (bounds_changed) error.StorageReadTemporarilyUnavailable else if (displaced) err else error.Timeout;
                 admission_error = exhausted;
                 if (err == error.Backpressured) {
                     turn.conflict();
                     _ = turn.ready(true);
                 } else turn.leave();
-                last_retry = err;
                 if (remaining == 0) return exhausted;
                 // No readers survive this attempt. Check the complete routing
                 // cut only after releasing the owners. A stale donor will
@@ -4384,7 +4379,7 @@ pub const ProvisionedTableReadSource = struct {
                     }
                     break :blk std.time.ns_per_ms + jitter.random().uintLessThan(u64, 3 * std.time.ns_per_ms);
                 } else delay;
-                if (err == error.IndexRebuilding and try finalAdmissionWait(req, deadline, remaining, wait))
+                if (pending_read != null and try finalAdmissionWait(req, deadline, remaining, wait))
                     return exhausted;
                 const sleep_started = platform_time.monotonicNs();
                 defer retry_sleep_ns +|= platform_time.monotonicNs() -| sleep_started;
@@ -13233,6 +13228,55 @@ fn finalAdmissionWait(req: db_mod.types.SearchRequest, deadline: u64, remaining:
         return false;
     try checkQueryDeadline(req);
     return true;
+}
+
+// A cold owner can reject a reader fence repeatedly before its first
+// publication. Only a recorded miss in this attempt establishes that
+// condition. A busy lock during a later phase is unrelated.
+fn pendingStatementRead(cause: anyerror, phase: ProvisionedTableReadSource.CaptureQueue.Turn.Phase, missed_fence: bool) ?anyerror {
+    return switch (cause) {
+        error.IndexRebuilding => error.IndexRebuilding,
+        error.Backpressured, error.ReadUnavailable => if (phase == .fence and missed_fence) error.StorageReadTemporarilyUnavailable else null,
+        else => null,
+    };
+}
+
+// A last owner RPC can consume the remaining internal admission budget.
+// Preserve an earlier readiness refusal only while still waiting for it.
+// Deadline expiry during scoring or on the caller's clock is independent.
+fn terminalPollFailure(comptime local: bool, req: db_mod.types.SearchRequest, deadline: u64, remaining: u64, pending: ?anyerror, phase: ProvisionedTableReadSource.CaptureQueue.Turn.Phase) anyerror {
+    const reason = pending orelse return error.Timeout;
+    if (reason == error.StorageReadTemporarilyUnavailable and phase != .fence) return error.Timeout;
+    // Routed capture sends a whole-millisecond lease, rounded down.
+    // A final refusal can therefore arrive before the exact deadline,
+    // with too little time left to issue even the shortest new lease.
+    const tolerance: u64 = if (!local and reason == error.StorageReadTemporarilyUnavailable) std.time.ns_per_ms - 1 else 0;
+    if (finalAdmissionWait(req, deadline, remaining, tolerance) catch |err| return err) return reason;
+    return error.Timeout;
+}
+
+test "retained read client search cohort preserves a cold fence refusal only on internal admission expiry" {
+    const t = std.testing;
+    for ([_]anyerror{ error.Backpressured, error.ReadUnavailable }) |err| {
+        const pending = pendingStatementRead(err, .fence, true);
+        try t.expectEqual(error.StorageReadTemporarilyUnavailable, pending.?);
+        try t.expectEqual(error.StorageReadTemporarilyUnavailable, terminalPollFailure(false, .{}, 10, 0, pending, .fence));
+        const end = 5 * std.time.ns_per_s;
+        try t.expectEqual(error.StorageReadTemporarilyUnavailable, terminalPollFailure(false, .{}, end, 319 * std.time.ns_per_us, pending, .fence));
+        try t.expectEqual(error.Timeout, terminalPollFailure(false, .{}, end, std.time.ns_per_ms, pending, .fence));
+        try t.expectEqual(error.Timeout, terminalPollFailure(true, .{}, end, 1, pending, .fence));
+        try t.expectEqual(error.Timeout, terminalPollFailure(false, .{ .execution_deadline_ns = end }, end, 1, pending, .fence));
+        try t.expectEqual(error.Timeout, terminalPollFailure(false, .{}, 10, 0, pending, .pin));
+        try t.expectEqual(error.Timeout, terminalPollFailure(false, .{ .execution_deadline_ns = 10 }, 10, 0, pending, .fence));
+        try t.expectEqual(null, pendingStatementRead(err, .fence, false));
+        try t.expectEqual(null, pendingStatementRead(err, .pin, true));
+        var stop = std.atomic.Value(bool).init(true);
+        try t.expectEqual(error.Cancelled, terminalPollFailure(false, .{ .cancellation = .fromAtomic(&stop) }, 10, 0, pending, .fence));
+    }
+    try t.expectEqual(error.Timeout, terminalPollFailure(false, .{}, 10, 0, null, .fence));
+    try t.expectEqual(null, pendingStatementRead(error.Timeout, .fence, true));
+    try t.expectEqual(error.IndexRebuilding, terminalPollFailure(false, .{}, 10, 0, error.IndexRebuilding, .fence));
+    try t.expectEqual(error.Timeout, terminalPollFailure(false, .{}, 10, 1, error.IndexRebuilding, .fence));
 }
 
 test "retained read client search cohort preserves initial build cause on the last admission poll" {
