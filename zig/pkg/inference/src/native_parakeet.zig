@@ -2742,9 +2742,8 @@ test "parakeet batched encoder forward gives each piece of any length its own fo
                 // Three pieces of different lengths.
                 const pieces = [_][]const f32{ samples[0 .. samples.len / 2], samples[samples.len / 3 ..], samples[samples.len / 5 ..][0 .. samples.len / 3 + 777] };
                 try checkBatchedPieces(&model, a, &pieces, "short");
-                // Pieces of one length: their attention and depthwise conv
-                // run together (`conformer_ops.attentionCoreGroup`), in
-                // groups when the score tiles cannot hold all eight.
+                // Pieces of one length, four and eight at once (concurrent
+                // 30 s requests batch this way).
                 const third = samples.len / 3;
                 const equal = [_][]const f32{ samples[0..third], samples[third..][0..third], samples[samples.len - third ..], samples[third / 2 ..][0..third] };
                 try checkBatchedPieces(&model, a, &equal, "equal");
