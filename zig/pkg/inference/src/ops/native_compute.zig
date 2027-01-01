@@ -7887,14 +7887,15 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
 /// load (`prepareReplacingLayoutsAtLoad`) into column pairs whose quant bytes
 /// are in SMMLA operand order (`Q4_0Pairs`). The repacked copy replaces the
 /// GGUF blocks: it is read from the file with plain reads, so the mapped
-/// pages are never faulted in. Embedding tables (gathered rows, including a
-/// tied head's) keep their GGUF blocks. Needs i8mm, an even column count and
-/// a whole-block row.
+/// pages are never faulted in. An untied output head (GGUF `output.weight`)
+/// is a matrix too and is repacked the same way; embedding tables (gathered
+/// rows, including a tied head's) keep their GGUF blocks. Needs i8mm, an even
+/// column count and a whole-block row.
 fn pairRepackServes(storage: *const QuantizedStorage) bool {
     if (comptime !native_aarch64_i8mm) return false;
     if (storage.packed_expert != null or storage.shape.len != 2 or storage.shape[0] <= 0 or storage.shape[1] <= 0) return false;
     const name = storage.source_name orelse return false;
-    if (!std.mem.startsWith(u8, name, "blk.")) return false;
+    if (!std.mem.startsWith(u8, name, "blk.") and !std.mem.eql(u8, name, "output.weight")) return false;
     const out_dim: usize = @intCast(storage.shape[0]);
     const in_dim: usize = @intCast(storage.shape[1]);
     if (out_dim % 2 != 0) return false;
@@ -29939,6 +29940,24 @@ test "Q8_0 layer matrices repacked at load give each row one expression at every
                 try std.testing.expect(@sqrt(err / norm) < 2e-2);
             }
         }
+    }
+}
+
+test "an untied output head is repacked like a layer matrix and an embedding table is not" {
+    if (!native_aarch64_i8mm) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const raw = try a.alloc(u8, 64 * (256 / 32) * 34);
+    defer a.free(raw);
+    @memset(raw, 0);
+    const shape = [_]i64{ 64, 256 };
+    for ([_]struct { name: []const u8, served: bool }{
+        .{ .name = "output.weight", .served = true },
+        .{ .name = "blk.7.ffn_down.weight", .served = true },
+        .{ .name = "token_embd.weight", .served = false },
+        .{ .name = "per_layer_token_embd.weight", .served = false },
+    }) |case| {
+        const storage = QuantizedStorage{ .allocator = a, .raw_bytes = raw, .raw_owned = false, .tensor_type = .{ .known = .Q8_0 }, .shape = &shape, .source_name = @constCast(case.name) };
+        try std.testing.expectEqual(case.served, pairRepackServes(&storage));
     }
 }
 
