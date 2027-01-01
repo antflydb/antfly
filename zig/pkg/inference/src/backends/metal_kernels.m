@@ -86156,6 +86156,52 @@ int antfly_metal_buffer_upload(
     }
 }
 
+// Zero `length` bytes of a buffer on the device: one blit fill, with no host
+// staging buffer. Inside a frame it joins the frame; outside one it is
+// committed without a wait on a runtime that allows unwaited uploads (every
+// later command buffer of the queue runs after it, and a later wait sees its
+// status, as for `antfly_metal_buffer_upload`), else committed and waited.
+// A Shared buffer with no frame open or in flight is cleared on the host.
+int antfly_metal_buffer_fill_zero(
+    antfly_metal_decode_runtime *runtime,
+    void *handle,
+    size_t offset,
+    size_t length
+) {
+    if (handle == NULL || length == 0) return -1;
+    @autoreleasepool {
+        id<MTLBuffer> dst = (__bridge id<MTLBuffer>)handle;
+        if (offset > dst.length || length > dst.length - offset) return -2;
+        if (dst.storageMode == MTLStorageModeShared &&
+            (runtime == NULL || (runtime->active_frame_cb == nil && runtime->submitted_frame_cb == nil))) {
+            memset((uint8_t *)dst.contents + offset, 0, length);
+            return 0;
+        }
+        if (runtime == NULL || runtime->device == nil || runtime->queue == nil) return -3;
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command_buffer == nil) return -4;
+        if (!frame_owned && antfly_metal_decode_runtime_retain_frame_resource(runtime, dst) != 0) return -4;
+        antfly_metal_record_active_frame_blit_source_for_runtime(runtime, command_buffer, ANTFLY_METAL_BLIT_SOURCE_OTHER);
+        id<MTLBlitCommandEncoder> blit = antfly_metal_tracked_blit_command_encoder_for_runtime(runtime, command_buffer);
+        if (blit == nil) return -5;
+        if ([blit respondsToSelector:@selector(setLabel:)]) {
+            blit.label = @"buffer-fill-zero";
+        }
+        [blit fillBuffer:dst range:NSMakeRange(offset, length) value:0];
+        [blit endEncoding];
+        if (frame_owned && runtime->unwaited_uploads && !runtime->embedding_workspace_owned) {
+            if (runtime->unwaited_upload_cbs == nil) runtime->unwaited_upload_cbs = [NSMutableArray new];
+            if (runtime->unwaited_upload_cbs != nil) {
+                antfly_metal_commit(command_buffer);
+                [runtime->unwaited_upload_cbs addObject:command_buffer];
+                return 0;
+            }
+        }
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -6);
+    }
+}
+
 int antfly_metal_buffer_download(
     antfly_metal_decode_runtime *runtime,
     void *handle,

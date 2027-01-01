@@ -9013,6 +9013,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.ctFromOwnedMetalTensor(view);
     }
 
+    /// A zeroed BF16 `[rows, cols]` tensor (stored as `.i16`, as BF16
+    /// uploads are) by one device fill: no host buffer, no upload and no
+    /// integer-bounds scan. Shapes past the i32 extent decline.
+    fn zerosBf16Op(ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const dims = [_]i32{ std.math.cast(i32, rows) orelse return null, std.math.cast(i32, cols) orelse return null };
+        var device = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &dims);
+        errdefer self.retireTemporaryWorkspaceValue(&device);
+        try device.fillZero();
+        return try self.ctFromOwnedMetalTensor(device);
+    }
+
     fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anyerror!bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const dst = metalTensorOf(request.dst) orelse return false;
@@ -42926,6 +42939,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.patchTransformerStage = patchTransformerStageOp;
         vt.visionAttention = visionAttentionOp;
         vt.elementView = elementViewOp;
+        vt.zerosBf16 = zerosBf16Op;
         vt.indexedRowRms = indexedRowRmsOp;
         vt.copyElements = copyElementsOp;
         vt.prewarmA4bMappedLayer0 = prewarmA4bMappedLayer0Op;
@@ -66220,4 +66234,32 @@ test "metal_compute: fused Q/K/V head norms match the split head norms and the n
     defer allocator.free(want_framed);
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_framed)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_device)));
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_unframed)));
+}
+
+test "metal_compute: zerosBf16 fills zeros on the device over a reused dirty buffer and its views read zeros" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        store.lazy_weights.deinit(a);
+    }
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Dirty a buffer of the same size first, so a reused allocation would show through.
+    const ones: [8 * 64]u16 = @splat(0x3f80);
+    const dirty = (try cb.fromConstantBytes(std.mem.sliceAsBytes(&ones), .i16, &.{ 8, 64 })) orelse return error.SkipZigTest;
+    cb.free(dirty);
+    const root = (try cb.zerosBf16(8, 64)) orelse return error.TestUnexpectedResult;
+    defer cb.free(root);
+    var got: [8 * 64]u16 = undefined;
+    try MetalCompute.toBuf(root).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(&got));
+    try std.testing.expectEqualSlices(u16, &@as([8 * 64]u16, @splat(0)), &got);
+    const row = (try cb.elementView(&.{ .tensor = root, .first = 192, .rows = 1, .cols = 64 })).?;
+    defer cb.free(row);
+    var row_got: [64]u16 = undefined;
+    try MetalCompute.toBuf(row).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(&row_got));
+    try std.testing.expectEqualSlices(u16, &@as([64]u16, @splat(0)), &row_got);
 }
