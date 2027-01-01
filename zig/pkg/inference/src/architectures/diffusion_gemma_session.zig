@@ -93,39 +93,6 @@ const MediaRequest = struct {
     }
 };
 
-test "DiffusionGemma CUDA session bounds the waste of a reused temporary while its vision tower runs" {
-    try built_architectures.skipUnless(.diffusion_gemma);
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const env = @import("antfly_platform").env;
-    if (env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB") != null or env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB") != null) return error.SkipZigTest;
-    const cuda = @import("../ops/cuda/cuda_compute.zig");
-    var compute = cuda.CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
-    defer compute.deinit();
-    const ordinary = cuda.cudaTempCacheBudgetBytes(&compute);
-    // The ordinary policy lets any request take any larger idle buffer.
-    try std.testing.expect(compute.runtime_policy.tempFits(406425600, 11197440));
-    const Temporaries = Runtime(.cuda).MediaTemporaries;
-    const text_only = Temporaries.widen(&compute, false);
-    try std.testing.expect(!text_only.cache and !text_only.fit);
-    var temporaries = Temporaries.widen(&compute, true);
-    // A 10.7 MiB activation no longer takes the 388 MiB score plane or the
-    // 205 MiB score arena; a request still reuses a buffer of its own size.
-    try std.testing.expect(!compute.runtime_policy.tempFits(406425600, 11197440));
-    try std.testing.expect(!compute.runtime_policy.tempFits(214824960, 41834880));
-    try std.testing.expect(compute.runtime_policy.tempFits(406425600, 406425600));
-    try std.testing.expect(compute.runtime_policy.tempFits(11612160, 11197440));
-    try std.testing.expectEqual(@as(usize, 3072) << 20, cuda.cudaTempCacheBudgetBytes(&compute));
-    var plane = try cuda.allocDeviceBuffer(&compute, 1536 << 20);
-    cuda.releaseDeviceBuffer(&compute, &plane);
-    try std.testing.expect(compute.temp_buffers.bytes >= 1536 << 20);
-    temporaries.restore(&compute);
-    // Prefill and refinement get the ordinary policy and budget back, and the
-    // plane the ordinary budget cannot hold is freed.
-    try std.testing.expect(compute.runtime_policy.tempFits(406425600, 11197440));
-    try std.testing.expectEqual(ordinary, cuda.cudaTempCacheBudgetBytes(&compute));
-    try std.testing.expect(compute.temp_buffers.bytes <= ordinary);
-}
-
 test "DiffusionGemma resident video checks image attachments before projector admission" {
     try built_architectures.skipUnless(.diffusion_gemma);
     const a = std.testing.allocator;
@@ -370,56 +337,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (backend_kind == .metal) self.device.deinit(self.allocator) else self.device.deinit();
         }
 
-        /// The temporary cache's policy while the vision tower runs, put back
-        /// by `restore` once it is done, so prompt prefill, refinement and the
-        /// idle server keep the ordinary policy (both measured slower with the
-        /// tower's).
-        ///
-        /// - A cached temporary serves a request only when it wastes at most
-        ///   the request or 1 MiB. Otherwise a small activation that outlives
-        ///   its layer (the residual stream, a norm) takes a layer's 388 MiB
-        ///   F32 score plane or 205 MiB BF16 score arena, every later layer
-        ///   allocates both again, and an image request held 27 of each at its
-        ///   peak (about 16 GB, measured with the CUDA memory breakdown).
-        ///   An explicit `ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB` is kept.
-        /// - The cache may keep 3 GiB: a group of four images keeps a 1.6 GB
-        ///   score plane and a 0.9 GB score arena live in every layer, more
-        ///   than the ordinary 1 GiB, so each layer allocated and freed both.
-        ///   An explicit `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is kept.
-        const MediaTemporaries = struct {
-            const cache_mb_default: usize = 3072;
-            const fit_slack_bytes: usize = 1024 * 1024;
-            cache: bool = false,
-            fit: bool = false,
-
-            fn widen(device: *Device, has_media: bool) MediaTemporaries {
-                if (comptime backend_kind != .cuda) @compileError("CUDA only");
-                var result: MediaTemporaries = .{};
-                if (!has_media) return result;
-                if (device.runtime_policy.temp_cache_mb == null) {
-                    device.runtime_policy.temp_cache_mb = cache_mb_default;
-                    result.cache = true;
-                }
-                if (device.runtime_policy.temp_fit_slack_bytes == null) {
-                    device.runtime_policy.temp_fit_slack_bytes = fit_slack_bytes;
-                    result.fit = true;
-                }
-                return result;
-            }
-
-            fn restore(self: *MediaTemporaries, device: *Device) void {
-                if (comptime backend_kind != .cuda) @compileError("CUDA only");
-                if (self.fit) device.runtime_policy.temp_fit_slack_bytes = null;
-                if (self.cache) {
-                    device.runtime_policy.temp_cache_mb = null;
-                    const cuda = @import("../ops/cuda/cuda_compute.zig");
-                    cuda.trimTemporaryCache(device, cuda.cudaTempCacheBudgetBytes(device)) catch
-                        @import("antfly_platform").inference_process_supervisor.restartWorker();
-                }
-                self.* = .{};
-            }
-        };
-
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
             return loadWithHostAdmission(a, manifest, null, false);
         }
@@ -511,10 +428,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             estimate.host_metadata_bytes +|= prepared.host;
             if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
             if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
-            return self.generateAdmitted(a, session, control, prepared, encoding, tokenizer, rendered, prompt, prompt_count, limit, stops, sink, estimate, has_media);
+            return self.generateAdmitted(a, session, control, prepared, encoding, tokenizer, rendered, prompt, prompt_count, limit, stops, sink, estimate);
         }
 
-        fn generateAdmitted(self: *Self, a: std.mem.Allocator, session: backends.Session, control: Control, prepared: *const MediaRequest, encoding: media.PromptEncoding, tokenizer: Tokenizer, rendered: []const u8, prompt: []const i64, prompt_count: *usize, limit: usize, stops: []const u32, sink: diffusion.TextRequest.Sink, estimate: @import("../runtime/tier/memory.zig").Estimate, has_media: bool) !diffusion.Generation {
+        fn generateAdmitted(self: *Self, a: std.mem.Allocator, session: backends.Session, control: Control, prepared: *const MediaRequest, encoding: media.PromptEncoding, tokenizer: Tokenizer, rendered: []const u8, prompt: []const i64, prompt_count: *usize, limit: usize, stops: []const u32, sink: diffusion.TextRequest.Sink, estimate: @import("../runtime/tier/memory.zig").Estimate) !diffusion.Generation {
             const reserved = estimate.prompt_tokens;
             if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
                 std.log.info("diffusion admitted prompt_rows={d} kv={d} scratch={d} host={d}", .{ reserved, estimate.kv_bytes, estimate.scratch_bytes, estimate.host_metadata_bytes });
@@ -538,8 +455,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             diffusion.model.tracePhase("begin", "media_projection");
             const previous_site = enterMemorySite(.media_encoder);
             defer _ = enterMemorySite(previous_site);
-            var temporaries: MediaTemporaries = if (comptime backend_kind == .cuda) .widen(&self.device, has_media) else .{};
-            errdefer if (comptime backend_kind == .cuda) temporaries.restore(&self.device);
             var images = if (prepared.images.items.len == 0)
                 null
             else
@@ -551,7 +466,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 .explicit_scratch_limit = prepared.explicit_scratch_limit,
             }, a, self.projector, bytes) else null;
             defer if (clip) |*v| v.deinit();
-            if (comptime backend_kind == .cuda) temporaries.restore(&self.device);
             if (backend_kind == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try cb.synchronize();
             diffusion.model.tracePhase("end", "media_projection");
             const video_ids = if (clip) |v| ids: {
