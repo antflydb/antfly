@@ -1765,8 +1765,10 @@ def test_pure_endpoint_expressions_keep_compressed_bags(graph_db):
         f"SELECT sum(d.score) FROM (SELECT CASE WHEN q.e>0 THEN q.e ELSE 1/(q.e-q.e) END AS score FROM {mixed_relation}) d"
     )["rows"] == [[str(total)]]
 
+    derived = f"(SELECT q.e,1/(q.e-q.e) AS quotient FROM {mixed_relation}) d"
+    assert db.sql(f"SELECT sum(d.e) FROM {derived}")["rows"] == [[str(total)]]
     with pytest.raises(SQLStateError, match="22012"):
-        db.sql(f"SELECT sum(d.e) FROM (SELECT q.e,1/(q.e-q.e) AS unused FROM {mixed_relation}) d")
+        db.sql(f"SELECT sum(d.quotient) FROM {derived}")
 
     for statement, expected in (
         (f"SELECT sum(d.e),count(*) FROM (SELECT q.e FROM {mixed_relation} ORDER BY q.e) d", [str(total), str(paths)]),
