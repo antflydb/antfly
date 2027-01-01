@@ -3635,6 +3635,103 @@ new NVFP4 row-invariance test (Metal tests of Inkling shapes run only on the
 laptop, whose disk was under its floor). `scripts/check_pruned_builds.sh`
 passed on this head (68 builds, with and without CUDA).
 
+### Inkling 2 on Metal, second round: zero fill, admission, prompt widths, 2027-01-01
+
+Same laptop. It had no quiet window this time: other sessions compiled
+throughout (load average 6 to 31, swap 7 to 18 GB in use), so every served
+number below comes from interleaved arms of one session. An arm's figure is
+the median of three requests, each round is reported, and a difference
+counts only when it is larger than the base-versus-base spread.
+
+Changes (path: plan unless noted):
+
+- a4b0143606: Metal has a `zerosBf16` (one blit fill, no host staging,
+  `antfly_metal_buffer_fill_zero`), so an Inkling 2 sequence's zeroed
+  tensors are views of one zeroed allocation, as on CUDA. Before, each of
+  several hundred zeroed tensors was its own upload, with a host scan of
+  its integer bounds, and a command buffer that was waited for.
+- 91fabd5035: live admission on macOS. The node headroom (9 GiB on a 36 GiB
+  Mac) is kept for the system and other processes. When the sample carries
+  this process's footprint, what the others already occupy counts toward
+  it, and only the unused part is kept back (at least the grace window).
+  Without the footprint, nothing changes. Both servers now load and serve
+  without `--process-memory-budget-mb` / `--backend-budget-mb` /
+  `--combined-budget-mb` (measured, resident and ops).
+- 6c69a1ad8e: Metal block-scaled routed experts decline
+  `separate_gate_up`, which their kernels do not read. Qwen4's NVFP4
+  checkpoint is the only caller that sets it, and it runs on CUDA. No other
+  Metal model uses routed block-scaled experts, so the tuned schedules
+  (78afbdec0a) change no other model's ids.
+- 711c87d03b: `ComputeBackend.prompt_append_rows`. Metal bounds prompt
+  appends to 256 rows. CLI, 3,854 tokens, plan: 256 rows took 10.1 to
+  10.3 s at a 21.4 GB peak, and 512 rows took 9.4 to 9.6 s at 25.3 GB
+  while a build ran. 1,024 rows pushed the machine into swap.
+
+Tests (Debug, built on stinkbug and run on the laptop): "NVFP4 routed
+experts give each row its one-row bits from 1 to 8 rows", "Q8_0 projections
+and Q8_0 routed experts give each row its one-row bits", "block-scaled
+routed experts match the routed FFN stages", the new "zerosBf16 fills
+zeros on the device over a reused dirty buffer", "Inkling ops schedule",
+"block decoder ops match host references on Metal", and the live-admission
+tests (one new) all pass. The released-weight suite
+`test-inkling2-ops-release` (all but the 35,000-token and vLLM cases) gives
+6 passed and 2 skipped: appends against steps, lookup verification, batched
+steps, wide appends past the window, the vision tower against the resident
+encoder (0 of 9,216 values differ), and the image prompt in one append.
+
+Served, three interleaved rounds (`depth_bench.py`, 64 greedy tokens;
+base = 35ac602f85 with the budget flags, which narrow its appends to
+256 rows; head = 711c87d03b; resident = non-plan, same head binary):
+
+| Prompt | Metric | Base (plan) r1 / r2 / r3 | Head (plan) | Resident (non-plan) |
+| ---: | --- | --- | --- | --- |
+| 136 | first token ms | 561 / 542 / 564 | 402 / 387 / 386 | 407 / 402 / 352 |
+| 136 | decode ms a token | 32.9 / 32.2 / 32.1 | 33.1 / 33.1 / 32.8 | 30.2 / 30.4 / 27.6 |
+| 3,859 | first token ms | 12,118 / 10,918 / 11,066 | 11,869 / 11,750 / 10,384 | 10,762 / 10,611 / 8,947 |
+| 3,859 | decode ms a token | 35.7 / 34.1 / 34.4 | 33.9 / 34.5 / 34.5 | 31.2 / 32.0 / 30.3 |
+| 136 / 3,859 | device MiB | 19,460 / 21,508 | 19,460 / 21,508 | 18,436 / 18,436–19,460 |
+
+Round loads (1-minute average at each arm's start) were 6.2 to 14.5. The
+device column is `footprint` sampled at 1 GiB resolution. llama.cpp 1.2.0
+in round 1 (without `--load-mode none`; its Metal buffers are not in the
+footprint, RSS 16 GB) gave 516 ms and 28.4 ms at 134 tokens, and 11,366 ms
+and 44.3 ms at 3,857.
+
+Read against the spreads:
+
+- The 136-token first token is closed. It fell by 160 ms against base,
+  outside base's ±11 ms, and now sits inside the resident's own spread.
+- Decode is not closed. Ops is 2.9 ms (10%) behind the resident at 136
+  tokens and 3.3 ms behind at 3,859, larger than either arm's spread. It is
+  ahead of llama.cpp at depth.
+- The 3,859-token first token is inside the noise, base against head and
+  head against resident. Unproven either way.
+- Memory at 3,859 is 21,508 MiB against llama.cpp's 20,480 (2026-12-25
+  section): +5%, inside the bar. Against the resident it is +2 to 3 GB.
+
+Where decode goes (encoder trace, 32-frame windows, 136 tokens, served): a
+resident step is one frame of 26.2 to 26.7 ms GPU. An ops step is a frame
+of 28.5 to 28.8 ms plus a separate 15 µs frame for the token embedding.
+That is about 2 ms (8%) more GPU and a second submit a step. Both paths
+coalesce a step into one "mixed" encoder, so the per-kernel split needs a
+`ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES` run (not done). One attempt
+folded the step's inputs (page ids, embedding, stack row) into one frame
+whose wait was deferred (`deferSubmittedFrameWait`). The first served
+request then hung in `waitUntilCompleted`, and that change was dropped.
+
+Images (one round, not interleaved well; ops then resident then
+llama.cpp, loads 10 to 31): first token for 640×480 was ops 841 ms and
+resident 1,117 ms. For the invoice, 1,243 and 1,644 ms. For 4096×4096
+(10,642 tokens), 107 and 139 s, with memory pressure. Both arms' texts are
+correct. llama-server with `--load-mode none --mmproj` exited during
+start-up. These are inside the noise and unproven.
+
+Not done or unproven: the 35k requests (the watchdog stopped the ops arm
+when free memory fell to 11% under other sessions' builds); llama.cpp
+images; the decode gap (about 2 ms GPU and one extra frame a step); the
+image rows against llama.cpp at equal tokens; the flip (left to the flip
+agent).
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
