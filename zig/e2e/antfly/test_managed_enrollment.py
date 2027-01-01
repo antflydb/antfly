@@ -354,6 +354,8 @@ def test_managed_document_batch_never_retries_an_ambiguous_reply():
 
 _CHECKPOINT_ENTRIES = 4096
 _CHECKPOINT_WRITES = _CHECKPOINT_ENTRIES + 64
+_CHECKPOINT_TRIGGER = "checkpoint-after-restore"
+_CHECKPOINT_SUFFIX = tuple(f"checkpoint-after-transfer-{i}" for i in range(64))
 
 
 class _CheckpointDocumentReceipts:
@@ -367,6 +369,7 @@ class _CheckpointDocumentReceipts:
         self._lock = threading.Lock()
         self._confirmed = set()
         self._unknown = set()
+        self._versions = {}
 
     def observe(self, key, response):
         if response.status_code == 201:
@@ -385,12 +388,35 @@ class _CheckpointDocumentReceipts:
             assert key not in self._confirmed and key not in self._unknown, key
             destination.add(key)
 
-    def verification_keys(self, sample):
-        # All writer lanes have joined. Keep a full checkpoint's worth of
-        # acknowledgements and prove every unconfirmed row after restart.
-        assert len(self._confirmed) >= _CHECKPOINT_ENTRIES, len(self._confirmed)
-        assert len(self._confirmed) + len(self._unknown) == _CHECKPOINT_WRITES
-        return tuple(dict.fromkeys((*sample, *sorted(self._unknown))))
+    def verification_keys(self, sample, *, transferred=False):
+        # Do not let later successes count toward the pre-transfer checkpoint.
+        # The first write after the election may have an unresolved receipt.
+        # Require a full watermark interval of confirmations across the 65
+        # later writes and verify every one of those rows after cold restart.
+        later = (_CHECKPOINT_TRIGGER, *_CHECKPOINT_SUFFIX) if transferred else ()
+        attempted = self._confirmed | self._unknown
+        # Report counts, not thousands of keys, on a failed checkpoint.
+        missing = {*sample, *later} - attempted
+        assert not missing, sorted(missing)
+        total = len(attempted)
+        assert total == _CHECKPOINT_WRITES + len(later)
+        after = len(self._confirmed.intersection(later))
+        before = len(self._confirmed) - after
+        assert before >= _CHECKPOINT_ENTRIES, before
+        if transferred:
+            assert after >= len(_CHECKPOINT_SUFFIX), after
+        return tuple(dict.fromkeys((*sample, *later, *sorted(self._unknown))))
+
+    def check_cold_row(self, key, response, expected, *, decrypted=False):
+        assert response.status_code == 200, (key, response.status_code)
+        if response.json() != expected:
+            raise AssertionError(f"checkpoint document mismatch for {key}")
+        version = int(response.headers["X-Antfly-Version"])
+        assert version > 0, key
+        if decrypted:
+            assert version == self._versions[key], key
+        else:
+            self._versions[key] = version
 
 
 def _checkpoint_metadata(cluster, deadline: float) -> dict | None:
@@ -563,6 +589,52 @@ def test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart():
         pending._content = json.dumps({"code": code, "retryable": retryable}).encode()
         with pytest.raises(AssertionError):
             receipts.observe("unexpected", pending)
+
+
+def test_checkpoint_transfer_reconciles_the_first_write_without_replay():
+    ack = requests.Response()
+    ack.status_code = 201
+    ack._content = b'{"inserted":1}'
+    lost = requests.Response()
+    lost.status_code = 409
+    lost.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
+    lost._content = b'{"code":"managed_batch_outcome_unknown","retryable":false}'
+    receipts = _CheckpointDocumentReceipts()
+    for i in range(_CHECKPOINT_WRITES):
+        receipts.observe(f"checkpoint-compaction-{i}", ack)
+    trigger = "checkpoint-after-restore"
+    send = Mock(return_value=lost)
+    receipts.observe(trigger, _submit_document_batch(send, timeout_s=1))
+    send.assert_called_once_with()
+    sample = ("checkpoint-compaction-0", trigger, "checkpoint-after-transfer-63")
+    with pytest.raises(AssertionError):
+        receipts.verification_keys(sample, transferred=True)
+    for i in range(64):
+        receipts.observe(f"checkpoint-after-transfer-{i}", ack)
+    keys = receipts.verification_keys(sample, transferred=True)
+    assert len(keys) == 66 and trigger in keys and "checkpoint-after-transfer-0" in keys
+    with pytest.raises(AssertionError):
+        receipts.verification_keys(sample)
+    with pytest.raises(AssertionError):
+        receipts.observe(trigger, ack)
+
+    row = requests.Response()
+    row.status_code = 404
+    with pytest.raises(AssertionError):
+        receipts.check_cold_row(trigger, row, {})
+    row.status_code = 200
+    row._content = b'{"visits":3}'
+    row.headers["X-Antfly-Version"] = "4181"
+    receipts.check_cold_row(trigger, row, {"visits": 3})
+    private = {"visits": 3, "notes": "expected"}
+    with pytest.raises(AssertionError):
+        receipts.check_cold_row(trigger, row, private, decrypted=True)
+    row._content = json.dumps(private).encode()
+    row.headers["X-Antfly-Version"] = "4182"
+    with pytest.raises(AssertionError):
+        receipts.check_cold_row(trigger, row, private, decrypted=True)
+    row.headers["X-Antfly-Version"] = "4181"
+    receipts.check_cold_row(trigger, row, private, decrypted=True)
 
 
 def _connect_after_publication(connect, *args):
@@ -804,6 +876,9 @@ def _document_confirmation_cluster(resources):
     class ConfirmationCluster(ManagedEnrollmentCluster):
         def __init__(self, *args, **kwargs):
             self.point_proxies = {}
+            self.withhold_next_write = False
+            self.withheld_position = None
+            self.replayed_write = False
             self.before_confirmation = None
             self.observe_read = None
             self.unavailable_once = set()
@@ -818,6 +893,7 @@ def _document_confirmation_cluster(resources):
                     deny=lambda path, body: self._observe_confirmation(
                         index, path, body
                     ),
+                    before_reply=self._before_point_reply,
                 )
             return [
                 *super()._data_command(index),
@@ -825,7 +901,61 @@ def _document_confirmation_cluster(resources):
                 self.point_proxies[index][0],
             ]
 
+        def _before_point_reply(self, path, status, payload):
+            if (
+                self.withhold_next_write
+                and path == "/internal/v1/managed/point-write-v1"
+                and status == 200
+            ):
+                self.withhold_next_write = False
+                receipt = json.loads(payload)
+                self.withheld_position = int(receipt["term"]), int(receipt["index"])
+                # The recorder closes this exchange before sending any headers.
+                raise ConnectionResetError
+
+        def check_lost_document_reply(
+            self, session, tables, read_document, public_row, private_row
+        ):
+            # Lose a real voter receipt after commit. Only the test knows
+            # that this fresh key has a single writer. The gateway must
+            # surface uncertainty and must not issue a second mutation.
+            lost_key = "withheld-voter-reply"
+            windows = [
+                (entries, len(entries)) for _, entries in self.point_proxies.values()
+            ]
+            self.withhold_next_write = True
+            uncertain = _submit_document_batch(
+                lambda: session.post(
+                    tables + "/batch",
+                    json={"inserts": {lost_key: private_row}},
+                    timeout=10,
+                ),
+                timeout_s=30,
+            )
+            assert self.withheld_position and min(self.withheld_position) > 0
+            assert uncertain is not None and uncertain.status_code == 409
+            receipt = _CheckpointDocumentReceipts()
+            receipt.observe(lost_key, uncertain)
+            statuses = [
+                status
+                for entries, start in windows
+                for _, path, status, _ in entries[start:]
+                if path == "/internal/v1/managed/point-write-v1"
+            ]
+            assert statuses.count(200) == 1 and not self.replayed_write, statuses
+            self.cold_restart_data_voters()
+            url = tables + f"/documents/{lost_key}"
+            receipt.check_cold_row(lost_key, read_document(url), public_row)
+            receipt.check_cold_row(
+                lost_key,
+                read_document(url, {"decrypt": "true"}),
+                private_row,
+                decrypted=True,
+            )
+
         def _observe_confirmation(self, index, path, body):
+            if self.withheld_position and path == "/internal/v1/managed/point-write-v1":
+                self.replayed_write = True
             if (
                 path == "/internal/v1/managed/point-read-v1"
                 and index in self.unavailable_once
@@ -1500,6 +1630,9 @@ def _managed_error_classes(offsets):
                     rb"SQL command busy stage=[a-z_]+ phase=[a-z_]+ pending=|"
                     rb"SQL command admission changed phase=[a-z_]+ revisions=[0-9]+ pending=[a-z_]+ "
                     rb"renewed=(?:true|false) recovery=(?:true|false) advanced=|"
+                    rb"managed write delivery unconfirmed group=[0-9]+ err=|"
+                    rb"managed write observation failed group=[0-9]+ term=[0-9]+ "
+                    rb"index=[0-9]+ budget_ms=[0-9]+ err=|"
                     rb"transaction session proposal outcome unavailable err=|"
                     rb"pgwire enrollment unresolved phase=(?:discovery|connection|command|notification|finish) class=|"
                     rb"managed_read_failure "
@@ -1530,6 +1663,8 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         + b"pgwire statement stopped job=describe stage=private request=expired err=QueryCanceled\n"
         + b"pgwire statement stopped job=execute stage=admission request=private err=DeadlineExceeded\n"
         + b"managed SQL deferred action=other stage=unexpected err=private\n"
+        + b"managed write delivery unconfirmed group=7 err=Timeout body=private\n"
+        + b"managed write observation failed group=8 term=1 index=93 budget_ms=5900 err=DeadlineExceeded raft=private\n"
     )
     live = SimpleNamespace(poll=lambda: None)
     exited = SimpleNamespace(poll=lambda: -9)
@@ -1538,6 +1673,8 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "metadata-2" in result and "data-4" in result and "-9" in result
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
     assert "phase=notification class=DeadlineExceeded" in result
+    assert "delivery unconfirmed group=7 err=Timeout" in result
+    assert "term=1 index=93 budget_ms=5900 err=DeadlineExceeded" in result
     assert "job=execute stage=execution request=active err=Timeout" in result
     assert "job=probe stage=preparation request=expired err=QueryCanceled" in result
     assert (
@@ -2650,7 +2787,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             self.restart_crashed_node(metadata=False, index=spare - 4)
 
         assert not partial.exists(), partial
-        trigger = "checkpoint-after-restore"
+        trigger = _CHECKPOINT_TRIGGER
         write_row(trigger)
         selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
         deadline = time.monotonic() + 120
@@ -2675,13 +2812,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         selected = selection.read_bytes()
         # Store reports use the durable watermark. Cross its batching interval
         # after cutover so an unchanged report cannot hide in-memory progress.
-        suffix_writes = 64
-        for index in range(suffix_writes):
-            suffix = f"checkpoint-after-transfer-{index}"
+        for suffix in _CHECKPOINT_SUFFIX:
             write_row(suffix)
         self.require_checkpoint_prefix(group, voter, minimum=recovered + 1)
         assert selection.read_bytes() == selected
-        return trigger, suffix
+        return trigger, _CHECKPOINT_SUFFIX[-1]
 
     def compact_checkpoint(
         self,
@@ -3089,6 +3224,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     writer_role,
                     private_row,
                 )
+                self.check_lost_document_reply(
+                    session, tables, read_document, public_row, private_row
+                )
             assert private.headers["Cache-Control"] == "private, no-store"
             assert (
                 private.headers["X-Antfly-Version"]
@@ -3212,6 +3350,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 checkpoint_audit = None
                 if checkpoint_compaction:
                     receipts = _CheckpointDocumentReceipts()
+                    offsets = _managed_log_offsets(self)
 
                     @contextmanager
                     def open_writer(replica_index):
@@ -3231,11 +3370,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                                     timeout_s=30,
                                 )
                                 assert response is not None, (key, self.debug_logs())
-                                if key.startswith("checkpoint-compaction-"):
-                                    receipts.observe(key, response)
-                                    return
-                                assert response.status_code == 201, (key, response.text)
-                                assert response.json()["inserted"] == 1, key
+                                receipts.observe(key, response)
+                                if response.status_code == 409 and (
+                                    key == _CHECKPOINT_TRIGGER
+                                    or key in _CHECKPOINT_SUFFIX
+                                ):
+                                    print(
+                                        key,
+                                        _managed_checkpoint_diagnostics(self, offsets),
+                                    )
 
                             yield write_row
 
@@ -3244,7 +3387,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         open_writer,
                         exercise_transfer=checkpoint_compaction == "transfer",
                     )
-                    later_keys = receipts.verification_keys(later_keys)
+                    try:
+                        later_keys = receipts.verification_keys(
+                            later_keys, transferred=checkpoint_compaction == "transfer"
+                        )
+                    except AssertionError as error:
+                        raise AssertionError(
+                            _managed_checkpoint_diagnostics(self, offsets)
+                        ) from error
                     if checkpoint_compaction == "local":
                         route = self.catalog_read(
                             {
@@ -3339,8 +3489,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 assert reopened.json() == public_row
                 for key in later_keys:
                     result = read_document(tables + f"/documents/{key}")
-                    assert result.status_code == 200, result.text
-                    assert result.json() == public_row
+                    if checkpoint_compaction:
+                        receipts.check_cold_row(key, result, public_row)
+                    else:
+                        assert result.status_code == 200, result.text
+                        assert result.json() == public_row
                 if checkpoint_compaction:
                     self.require_reopened_checkpoint(group, compacted_voter, artifact)
                 assert self.wait_for_checkpoint_policy(activation_request) == activated
@@ -3407,8 +3560,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         decrypted = read_document(
                             tables + f"/documents/{key}", {"decrypt": "true"}
                         )
-                        assert decrypted.status_code == 200, decrypted.text
-                        assert decrypted.json() == private_row
+                        receipts.check_cold_row(
+                            key, decrypted, private_row, decrypted=True
+                        )
 
             if hasattr(self, "point_proxies"):
                 peers = [url.removesuffix("/db/v1") for url in user_endpoints]
