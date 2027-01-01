@@ -163,6 +163,11 @@ test "Decider CUDA v1.2 joint token and probability parity" {
     try deciderParity(.cuda);
 }
 
+test "Decider CUDA frozen feature rows plan across examples of one shape" {
+    try built_architectures.skipUnless(.gpt);
+    try deciderFeatureRowsAcrossExamples(.cuda);
+}
+
 test "Decider Metal focused test closure" {
     try built_architectures.skipUnless(.gpt);
     _ = @import("ops/metal/gated_delta_core.zig");
@@ -280,6 +285,50 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
             }, .{});
             std.debug.print("DECIDER_BENCH {s}\n", .{json});
         }
+    }
+}
+
+/// The frozen backbone's feature forwards (training's `decider-readout`
+/// plans, with and without `last_ffn_input`) over examples that share a
+/// plan key: the same length and marker count, then another length, then
+/// the first example again, which must give its first rows back.
+fn deciderFeatureRowsAcrossExamples(backend: @import("backends/backends.zig").BackendType) !void {
+    const std = @import("std");
+    const env = @import("antfly_platform").env;
+    const dir = env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.MissingDeciderCheckpoint;
+    const fixture = env.getenv("ANTFLY_DECIDER_REFERENCE") orelse return error.MissingDeciderFixture;
+    const decider = @import("models/decider.zig");
+    const files = @import("util/c_file.zig");
+    const backends = @import("backends/backends.zig");
+    const factory = @import("architectures/session_factory.zig");
+    const gpa = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { ids: []const i32 };
+    const cases = try std.json.parseFromSliceLeaky([]Case, a, try files.readFileMax(a, fixture, 1 << 24), .{ .ignore_unknown_fields = true });
+    try std.testing.expect(cases.len > 0);
+    var manager = backends.SessionManager.initWithIo(gpa, std.testing.io);
+    const preferred = [_]@TypeOf(backend){backend};
+    manager.preferred_backends = &preferred;
+    manager.required_backend = backend;
+    const session = try manager.loadModel(dir);
+    defer session.close();
+    var cb = try factory.getComputeBackend(session, gpa);
+    defer cb.deinit();
+    const first = cases[0].ids;
+    // The same length and markers, other content: the same plan key.
+    const other = try a.dupe(i32, first);
+    for (other, 0..) |*id, i| {
+        if (id.* != decider.marker_id and i > 8 and i % 3 == 0) id.* = 1000 + @as(i32, @intCast(i % 500));
+    }
+    const last = cases[cases.len - 1].ids;
+    for ([_]bool{ true, false }) |last_ffn_input| {
+        const rows = [_][]const i32{ first, other, last, first };
+        var outputs: [rows.len][]f32 = undefined;
+        for (rows, &outputs) |row, *out| out.* = try factory.deciderTrainingFeatureRows(session, &cb, a, &.{row}, 0, last_ffn_input);
+        try std.testing.expectEqualSlices(f32, outputs[0], outputs[3]);
+        try std.testing.expect(!std.mem.eql(f32, outputs[0], outputs[1]));
     }
 }
 
