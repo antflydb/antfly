@@ -479,6 +479,50 @@ The packaged fixture bundle `5f30a741a72b` matched all 660 source pins
 and eight release inputs on the second Mac. Discovery collected all 349
 selected cases without extras.
 
+### QuePaxa write status and retained index checks
+
+On CLI `e96cfb2468e1`, all five managed grant checks passed (report
+`17fa3e69c56e`). The QuePaxa document-loss test found a pending vector
+WAL after stopping the survivors. Three fresh APFS runs of that case
+passed (`ebf10b3681ef`, `9220afc138e9` and `1e3dec560ba4`). The original
+failure recorded only the count. The [drain check](../../zig/e2e/antfly/voter_qualification.py)
+still rejects any pending WAL. It now reports the voter, group, active
+generation and committed extent. The [posting verifier](../../scripts/recovery/encrypted_indexes.py)
+uses the authenticated placement to distinguish serving from retained
+files. The diagnostic counts close errors from this drain alone.
+All 665 index and handoff checks passed (log `6f78ec309b42`).
+
+The mixed QuePaxa chained replacement stopped during setup, before any
+voter replacement. The 32-row write returned HTTP 409 with an unknown
+outcome. The first key yielded 165 misses and one transport error.
+This leaves the other 31 keys unobserved. The test did not resubmit.
+[Dispatch tracking](https://github.com/antflydb/antfly/commit/51ab2838cc)
+now covers fresh anonymous document writes waiting for text, enrichments
+or all indexes. They retain their own visibility barriers. An admission
+failure before submission can permit a retry. A lost reply after dispatch
+still requires reconciliation. The old log cannot prove where the
+failure occurred.
+
+Five of six signed backup tests passed on that CLI (log `7ea4aba48bee`).
+The first QuePaxa data backup timed out waiting for the signer POST.
+The [fixture](../../zig/e2e/antfly/native_backup_signers.py) now checks
+the publishing request while reading each POST. It surfaces caller
+failures and rejects premature success. The offline checks passed 466
+cases with network and process creation blocked (`fd60cd462c64`).
+All 58 signing and inventory checks passed (`cc42ac5837b6`).
+
+A stripped component run at `aa4bb17e47` passed the revised producer
+removal test. The verifier rejected the run after 2,423 passes, seven
+skips and one standby assertion failure (log `1ebae8bff54f`).
+The [standby check](https://github.com/antflydb/antfly/commit/bf094b8040)
+now verifies that the HTTP boundary reports a broken pipe and six
+related disconnects as `ConnectionResetByPeer`. The release gate
+requires this check and the direct write test, bringing it to 341 named
+results. The transport and release tests passed 2,542 cases
+(`ec0f7de0fa71`). The second Mac checked all 660 input pins and eight
+public v0.3.12 files in bundle `5203813e0383`. Discovery matched all
+349 selected cases.
+
 ### Component checks for CLI `39347131ab42`
 
 The stripped Debug [build](https://github.com/antflydb/antfly/commit/ed50866479)
