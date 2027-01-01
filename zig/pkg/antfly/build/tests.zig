@@ -9342,6 +9342,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db explicit doc-id filter resolution honors identity generation",
             "db resolved doc filter normalizes doc keys before composing native ids",
             "algebraic diagnostics skip contended apply and own mutable strings",
+            "algebraic planner status keeps cardinality estimates wider than a wasm32 address",
             "catalog timings admit only complete nested durations",
             "execution separates queue and disjoint page costs across repair yields",
             "execution separates queue and coordinator policy from worker and fold time",
