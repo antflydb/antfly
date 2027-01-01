@@ -4053,3 +4053,74 @@ Each warm scan issued zero device reads and took 27–29 ms.
 This is a synthetic sequential read over a directory-sized range.
 It excludes all other query work and permits 124 KiB of extra I/O in
 the measured kernel configuration.
+
+#### Fixed-tree comparison at 6,000 IOPS
+
+All comparisons below used a 2 GiB memory limit, 4 CPUs, the same
+3,901,463-row tree and the same two 408-request passes. Each run used
+a new ReleaseFast Linux ARM64 worker, an 8-second idle interval, a cold
+first pass and a repeat in the same process. Each cell lists the first
+pass followed by the repeat. Counts describe device operations within
+timed requests and anonymous memory sampled at the pass boundary.
+The per-request posting observer added 8.8–9.9 seconds outside the
+timings per pass in the four runs below.
+
+The first comparison used the cache settings in the capacity check.
+Only `ANTFLY_EXPERIMENT_CENTROID_READAHEAD` varied, in off, on, on,
+off order. With the hint enabled, the worker changed advice on
+98,840,576 bytes and reported one routing scan per request.
+
+| Run | p50 ms | p95 ms | p99 ms | Max ms | Above 795 ms | Routing reads | Total reads | MiB read | Anonymous MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Control 1 | 186 / 111 | 392 / 226 | 3,093 / 561 | 4,446 / 4,075 | 10 / 4 | 120,665 / 96,532 | 581,525 / 318,774 | 6,669 / 4,128 | 757 / 758 |
+| Read-ahead 1 | 184 / 108 | 373 / 210 | 786 / 293 | 2,450 / 463 | 4 / 0 | 10 / 8 | 460,257 / 220,588 | 6,180 / 3,703 | 748 / 748 |
+| Read-ahead 2 | 184 / 106 | 363 / 211 | 681 / 292 | 2,464 / 370 | 4 / 0 | 14 / 8 | 460,564 / 220,899 | 6,186 / 3,712 | 750 / 750 |
+| Control 2 | 185 / 107 | 386 / 259 | 4,194 / 735 | 4,456 / 3,586 | 9 / 4 | 120,665 / 96,532 | 581,016 / 317,620 | 6,662 / 4,110 | 752 / 755 |
+
+In both controls, routing accounted for 89–90% of traversal reads on
+the slowest 21 first-pass requests. Each control recorded 120,665
+routing reads, 120,665 major faults and 21.1–21.2 seconds spent routing
+over 408 queries. With read-ahead the same scan took about 1.33 seconds
+in total. First-pass request time fell from 110–111 to 90 seconds. The
+worker still observed 459–461 thousand returning posting pages with
+read-ahead. The improvement came from the scan of a specific region,
+while churn across the wider posting file continued.
+
+The remaining four first-pass requests over 795 ms in each read-ahead
+run were all in the first quarter and the three-copy cohort. All four
+still crossed that threshold after subtracting routing time. Subtracting
+ordinal resolution time alone left one or two over the threshold.
+This makes cold filter and ordinal resolution useful areas to measure
+next. These aggregates cannot identify whether the same individual
+requests were slow on both runs.
+
+For an independent check, the next pair used the ordinary allocator
+(`ANTFLY_BENCH_RETAINED_DOMAIN=control`) with vector hash prefixes,
+compact references, transient admission, compact metadata reads and the
+I/O pressure experiment all disabled. This leaves the same explicit
+512 MiB block cache, query schedule and observer.
+
+| Run | p50 ms | p95 ms | p99 ms | Max ms | Above 795 ms | Routing reads | Total reads | MiB read | Anonymous MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Ordinary | 362 / 107 | 683 / 232 | 4,476 / 569 | 4,582 / 4,104 | 13 / 4 | 193,064 / 96,532 | 1,021,583 / 336,118 | 9,113 / 4,573 | 816 / 851 |
+| Ordinary + read-ahead | 363 / 110 | 573 / 216 | 835 / 295 | 2,586 / 408 | 5 / 0 | 18 / 10 | 834,965 / 240,937 | 8,416 / 4,307 | 840 / 877 |
+
+Here the hint alone reduced first-pass reads by 18.3% and repeat reads
+by 28.3%. Anonymous memory at pass end rose by 24 and 26 MiB respectively.
+The five first-pass requests still above 795 ms all came from the
+three-copy group during the first quarter. Vector location accounted
+for 475,581 of 834,965 first-pass reads and only 25 on repeat.
+
+All 4,896 timed requests across these six runs reproduced the archived
+ordered results, scores, tenant eligibility and page projections.
+They used the v0.3.x worker on one retained tree. A p99 here is the
+fifth-slowest request of a pass. The paired controls and reversed run
+order help check repeatability but do not establish significance across
+independent builds. The final pair has only one run per setting.
+
+Keep the hint opt-in. This experiment measures search after opening an
+existing index. It does not qualify immediate post-ingestion HTTP p95,
+concurrent serving, sustained write throughput, recovery or recall on
+a freshly constructed tree. The next full ingestion comparison should
+isolate centroid advice against mapped reads, keeping construction,
+document quantization and search effort unchanged.
