@@ -71,7 +71,15 @@ env:
 jobs:
   profile:
     runs-on: arc-antfly-heavy
-    timeout-minutes: 120
+    # A single stripped ReleaseFast owner can take an hour on ARC. Give
+    # each one an independent cache, timeout and measurement artifact.
+    strategy:
+      fail-fast: false
+      matrix:
+        unit: ${{ fromJSON(inputs.step == 'remote-units' && inputs.optimize == 'fast' && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel"]' || '[""]') }}
+    env:
+      PROFILE_UNIT: ${{ matrix.unit }}
+    timeout-minutes: ${{ matrix.unit != '' && inputs.time_report && 240 || 120 }}
     permissions:
       contents: read
       id-token: write
@@ -113,7 +121,7 @@ jobs:
           echo "$zig_path/bin" >> "$GITHUB_PATH"
       - name: Keep experiment output on the ARC cache volume
         run: |
-          profile_cache="/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          profile_cache="/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}${PROFILE_UNIT:+-$PROFILE_UNIT}"
           mkdir -p "$profile_cache/local" "$profile_cache/global" "$profile_cache/out"
           ln -s "$profile_cache/local" zig/.zig-cache
           ln -s "$profile_cache/global" zig/.zig-global-cache
@@ -151,7 +159,7 @@ jobs:
             printf 'test_filter=%s\n' "$ANTFLY_PROFILE_TEST_FILTER"
             printf 'merge_recovery_case=%s\n' "$ANTFLY_PROFILE_MERGE_RECOVERY_CASE"
             if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
-              printf 'local_inference=false\njobs=1\n'
+              printf 'local_inference=false\njobs=1\nunit=%s\n' "${PROFILE_UNIT:-all}"
             fi
             cat /proc/meminfo
             cat /proc/self/cgroup
@@ -173,7 +181,9 @@ jobs:
           steps=("$BUILD_STEP")
           if [ "$BUILD_STEP" = products ]; then steps=(antfly capi runtime-archives); fi
           if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
-            steps=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel -Dlocal-inference=false -j1)
+            units=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel)
+            if [ -n "$PROFILE_UNIT" ]; then units=("$PROFILE_UNIT"); fi
+            steps=("${units[@]}" -Dlocal-inference=false -j1)
             if [ "$BUILD_STEP" = remote-units-staged ]; then steps+=(-Dstage-remote-debug=true); fi
           fi
           args=(build "${steps[@]}" "-Dtarget=$BUILD_TARGET" -Dcpu=baseline "-Doptimize=$BUILD_OPTIMIZE" "-Dstrip=$BUILD_STRIP" "-Dshared-pdf-templates=$SHARED_PDF_TEMPLATES" "-Dshared-pdf-sessions=$SHARED_PDF_SESSIONS" "-Dshared-image-operations=$SHARED_IMAGE_OPERATIONS" "-Dshared-lake-execution=$SHARED_LAKE_EXECUTION" -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all)
@@ -287,7 +297,9 @@ jobs:
           steps=("$BUILD_STEP")
           if [ "$BUILD_STEP" = products ]; then steps=(antfly capi runtime-archives); fi
           if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
-            steps=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel -Dlocal-inference=false -Dprofile-compiler-time=true -j1)
+            units=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel)
+            if [ -n "$PROFILE_UNIT" ]; then units=("$PROFILE_UNIT"); fi
+            steps=("${units[@]}" -Dlocal-inference=false -Dprofile-compiler-time=true -j1)
             if [ "$BUILD_STEP" = remote-units-staged ]; then steps+=(-Dstage-remote-debug=true); fi
           fi
           args=(build "${steps[@]}" "-Dtarget=$BUILD_TARGET" -Dcpu=baseline "-Doptimize=$BUILD_OPTIMIZE" "-Dstrip=$BUILD_STRIP" "-Dshared-pdf-templates=$SHARED_PDF_TEMPLATES" "-Dshared-pdf-sessions=$SHARED_PDF_SESSIONS" "-Dshared-image-operations=$SHARED_IMAGE_OPERATIONS" "-Dshared-lake-execution=$SHARED_LAKE_EXECUTION" -Dmetal=false -Dcuda=false -Dsystem-blas=false)
@@ -360,11 +372,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           retention-days: 14
-          name: compile-costs-${{ inputs.step }}-${{ inputs.optimize }}-${{ inputs.target }}-strip-${{ inputs.strip }}-${{ inputs.cli_optimize }}-shared-pdf-${{ inputs.shared_pdf_templates }}-retained-${{ inputs.shared_pdf_sessions }}
+          name: compile-costs-${{ inputs.step }}${{ matrix.unit && format('-{0}', matrix.unit) || '' }}-${{ inputs.optimize }}-${{ inputs.target }}-strip-${{ inputs.strip }}-${{ inputs.cli_optimize }}-shared-pdf-${{ inputs.shared_pdf_templates }}-retained-${{ inputs.shared_pdf_sessions }}
           path: .benchmark-results/compile-costs/
           if-no-files-found: error
       - name: Remove this experiment's disposable compiler output
         if: always()
         run: |
-          rm -rf -- "/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf -- "/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}${PROFILE_UNIT:+-$PROFILE_UNIT}"
           rm -rf -- .cache/profile-e2e
