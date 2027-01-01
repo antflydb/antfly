@@ -256,6 +256,16 @@ device I/O, HBC scoring, cache invalidation by concurrent writes or API
 latency. The generated ordinals follow insertion order. Measure the range
 lookup share before assuming that order in a database run.
 
+For the selective experiment, set `ANTFLY_EXPERIMENT_ORDINAL_ADAPTIVE=1`
+and leave `ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED` unset. The ordinary
+two-position rule runs first. Only batches with at least 32 requested
+IDs and a constant step of three can additionally use the cursor. The
+minimum length is an experimental guard against short accidental runs.
+The decision uses the actual missing positions on partial cache hits.
+It has no access to tenant names or corpus labels. Compare the range
+counts for both layouts and check the full ordered results after reopen.
+If both flags are set, the wider experiment takes precedence.
+
 Use `ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED=1` to test streaming up to three
 ordinal positions per requested mapping in a strictly increasing batch.
 The default allows two. A permit still covers at most 256 requested

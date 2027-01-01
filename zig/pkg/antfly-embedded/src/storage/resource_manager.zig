@@ -1746,6 +1746,7 @@ pub const ResourceManager = struct {
     lsm_merge_reads: bool = false,
     lsm_merge_pacing: bool = false,
     ordinal_interleaved: bool = false,
+    ordinal_adaptive: bool = false,
     ordinal_window_prefix: bool = false,
     ordinal_two_way: bool = false,
     ordinal_mib: u64 = 32,
@@ -1860,6 +1861,7 @@ pub const ResourceManager = struct {
             .ordinal_first_fill = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL", builtin.os.tag == .linux),
             .ordinal_expand = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_ORDINAL_EXPAND", builtin.os.tag == .linux),
             .ordinal_interleaved = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED"),
+            .ordinal_adaptive = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_ADAPTIVE"),
             .lsm_merge_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_READS"),
             .lsm_merge_pacing = dense_perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_PACING"),
             .ordinal_window_prefix = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX"),
@@ -7148,6 +7150,7 @@ test "ordinal map budget keeps snapshot windows within the existing cache and re
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL") orelse (builtin.os.tag == .linux), manager.ordinal_first_fill);
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_EXPAND") orelse (builtin.os.tag == .linux), manager.ordinal_expand);
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED") orelse false, manager.ordinal_interleaved);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_ADAPTIVE") orelse false, manager.ordinal_adaptive);
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX") orelse false, manager.ordinal_window_prefix);
     if (@import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") == null) {
         try std.testing.expectEqual(32, manager.ordinal_mib);
