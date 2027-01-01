@@ -159706,7 +159706,10 @@ test "producer readiness local receipt migration leaves unselected chunk and emb
     var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"units"}, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration() });
     defer page.deinit(a);
     try std.testing.expect(page.target_sequence != 0);
-    try db.runUntilIdle();
+    // Settle only this page, including its downstream replay. A full idle
+    // request also admits independent recovery for the rest of the catalog.
+    try db.drainReplayStagesUntilStableWithOptions(.{ .wait_for_enrichment_retries = true });
+    try std.testing.expect(db.enrichment_runtime.?.stats().applied_sequence >= page.target_sequence);
     try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "pieces"));
     for ([_][]const u8{ "pages", "semantic", "text" }, 0..) |name, i| {
         const key = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, name, manager.coverageGenerationForIndex(name).?, "early");
@@ -159717,6 +159720,12 @@ test "producer readiness local receipt migration leaves unselected chunk and emb
             try std.testing.expectEqualStrings("produced", value orelse return error.MissingPageCoverage);
         } else if (value != null) return error.UnselectedConsumerCovered;
     }
+    try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+
+    // Once the remaining consumers are admitted, the same document must
+    // actually generate its chunk. A missing producer cannot pass by omission.
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "early", "pieces"));
 }
 
 test "producer readiness local receipt migration allows background publication through foreground index preparation" {
