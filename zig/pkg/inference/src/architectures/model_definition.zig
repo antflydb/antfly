@@ -558,6 +558,122 @@ fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !
     }
 }
 
+/// A LightOnOCR-3 0.8B decoder GGUF header (no tensor data) whose matrices
+/// are `matrix` and whose vectors are `vector`, under `file_type`.
+fn lightOnTestGguf(arena: std.mem.Allocator, cfg: gpt_mod.Config, file_type: u32, matrix: gguf_mod.tensor_types.KnownTensorType, vector: gguf_mod.tensor_types.KnownTensorType) !gguf_mod.format.File {
+    const format = gguf_mod.format;
+    var metadata: std.ArrayList(format.MetadataEntry) = .empty;
+    const Scalar = struct { []const u8, u64 };
+    const k = @as(u64, cfg.qwen35_linear_num_key_heads) * cfg.qwen35_linear_key_head_dim;
+    const v = @as(u64, cfg.qwen35_linear_num_value_heads) * cfg.qwen35_linear_value_head_dim;
+    const scalars = [_]Scalar{
+        .{ "general.file_type", file_type },
+        .{ "qwen35.block_count", cfg.num_hidden_layers },
+        .{ "qwen35.embedding_length", cfg.hidden_size },
+        .{ "qwen35.feed_forward_length", cfg.intermediate_size },
+        .{ "qwen35.attention.head_count", cfg.num_attention_heads },
+        .{ "qwen35.attention.head_count_kv", cfg.num_key_value_heads },
+        .{ "qwen35.attention.key_length", cfg.headDim() },
+        .{ "qwen35.attention.value_length", cfg.headDim() },
+        .{ "qwen35.full_attention_interval", cfg.qwen35_full_attention_interval },
+        .{ "qwen35.ssm.conv_kernel", cfg.qwen35_linear_conv_kernel_dim },
+        .{ "qwen35.ssm.group_count", cfg.qwen35_linear_num_key_heads },
+        .{ "qwen35.ssm.time_step_rank", cfg.qwen35_linear_num_value_heads },
+        .{ "qwen35.ssm.state_size", cfg.qwen35_linear_key_head_dim },
+        .{ "qwen35.ssm.inner_size", v },
+    };
+    try metadata.append(arena, .{ .key = "general.architecture", .value = .{ .string = "qwen35" } });
+    for (scalars) |entry| try metadata.append(arena, .{ .key = entry[0], .value = .{ .u32 = @intCast(entry[1]) } });
+    const flags = try arena.alloc(format.MetadataValue, cfg.num_hidden_layers);
+    for (flags, 0..) |*flag, i| flag.* = .{ .bool_ = cfg.layerUsesQwen35LinearAttention(i) };
+    try metadata.append(arena, .{ .key = "qwen35.attention.recurrent_layers", .value = .{ .array = .{ .element_type = .bool_, .values = flags } } });
+
+    var tensors: std.ArrayList(format.TensorInfo) = .empty;
+    const Add = struct {
+        fn add(a: std.mem.Allocator, list: *std.ArrayList(format.TensorInfo), name: []const u8, dims: []const u64, known: gguf_mod.tensor_types.KnownTensorType) !void {
+            try list.append(a, .{ .name = name, .dimensions = try a.dupe(u64, dims), .tensor_type = .{ .known = known }, .offset = 0, .data_offset = 0 });
+        }
+    };
+    const h = cfg.hidden_size;
+    const inter = cfg.intermediate_size;
+    const q = @as(u64, cfg.num_attention_heads) * cfg.headDim();
+    const kv = @as(u64, cfg.num_key_value_heads) * cfg.headDim();
+    const heads = cfg.qwen35_linear_num_value_heads;
+    try Add.add(arena, &tensors, "token_embd.weight", &.{ h, cfg.vocab_size }, matrix);
+    try Add.add(arena, &tensors, "output_norm.weight", &.{h}, vector);
+    const Spec = struct { []const u8, []const u64, bool };
+    for (0..cfg.num_hidden_layers) |i| {
+        const shared = [_]Spec{
+            .{ "attn_norm.weight", &.{h}, false },        .{ "post_attention_norm.weight", &.{h}, false },
+            .{ "ffn_gate.weight", &.{ h, inter }, true }, .{ "ffn_up.weight", &.{ h, inter }, true },
+            .{ "ffn_down.weight", &.{ inter, h }, true },
+        };
+        const recurrent = [_]Spec{
+            .{ "attn_qkv.weight", &.{ h, 2 * k + v }, true },                    .{ "attn_gate.weight", &.{ h, v }, true },
+            .{ "ssm_alpha.weight", &.{ h, heads }, true },                       .{ "ssm_beta.weight", &.{ h, heads }, true },
+            .{ "ssm_out.weight", &.{ v, h }, true },                             .{ "ssm_conv1d.weight", &.{ cfg.qwen35_linear_conv_kernel_dim, 2 * k + v }, false },
+            .{ "ssm_a", &.{heads}, false },                                      .{ "ssm_dt.bias", &.{heads}, false },
+            .{ "ssm_norm.weight", &.{cfg.qwen35_linear_value_head_dim}, false },
+        };
+        const attention = [_]Spec{
+            .{ "attn_q.weight", &.{ h, 2 * q }, true },          .{ "attn_k.weight", &.{ h, kv }, true },
+            .{ "attn_v.weight", &.{ h, kv }, true },             .{ "attn_output.weight", &.{ q, h }, true },
+            .{ "attn_q_norm.weight", &.{cfg.headDim()}, false }, .{ "attn_k_norm.weight", &.{cfg.headDim()}, false },
+        };
+        const layer: []const Spec = if (cfg.layerUsesQwen35LinearAttention(i)) &recurrent else &attention;
+        for ([_][]const Spec{ &shared, layer }) |group| for (group) |spec| {
+            try Add.add(arena, &tensors, try std.fmt.allocPrint(arena, "blk.{d}.{s}", .{ i, spec[0] }), spec[1], if (spec[2]) matrix else vector);
+        };
+    }
+    return .{
+        .header = .{ .version = 3, .tensor_count = tensors.items.len, .metadata_count = metadata.items.len },
+        .metadata = metadata.items,
+        .tensors = tensors.items,
+        .alignment = format.default_alignment,
+        .data_region_offset = 0,
+    };
+}
+
+test "LightOnOCR-3 GGUF validation accepts Q8_0 (file type 7) and Q4_K_M, and rejects mixed serializations" {
+    try built.skipUnlessPayload(.gpt);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg = try gpt_mod.parseConfig(arena, @embedFile("../models/testdata/lightonocr3/config.json"));
+
+    // Q8_0: Q8_0 matrices, F32 vectors and convolution.
+    const q8 = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    try validateLightOnGguf(&q8, cfg);
+    // Q4_K_M keeps its own matrix types.
+    const q4 = try lightOnTestGguf(arena, cfg, 15, .Q4_K, .F32);
+    try validateLightOnGguf(&q4, cfg);
+
+    // File type 7 does not admit K-quant matrices, nor 15 Q8_0 ones.
+    const q8_label_k_matrices = try lightOnTestGguf(arena, cfg, 7, .Q4_K, .F32);
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&q8_label_k_matrices, cfg));
+    const q4_label_q8_matrices = try lightOnTestGguf(arena, cfg, 15, .Q8_0, .F32);
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&q4_label_q8_matrices, cfg));
+    // Vectors stay F32; other file types (F16 = 1, Q8_0 pure = 7 only) are refused.
+    const f16_vectors = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F16);
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&f16_vectors, cfg));
+    const f16_file = try lightOnTestGguf(arena, cfg, 1, .Q8_0, .F32);
+    try std.testing.expectError(error.InvalidMultimodalConfig, validateLightOnGguf(&f16_file, cfg));
+
+    // One Q8_0 matrix replaced by F16 is refused.
+    var one_f16 = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    for (one_f16.tensors) |*tensor| {
+        if (std.mem.eql(u8, tensor.name, "blk.3.attn_q.weight")) tensor.tensor_type = .{ .known = .F16 };
+    }
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&one_f16, cfg));
+    // A missing tensor or a wrong shape is refused.
+    var missing = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    missing.tensors = missing.tensors[0 .. missing.tensors.len - 1];
+    try std.testing.expectError(error.MissingWeight, validateLightOnGguf(&missing, cfg));
+    var reshaped = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    reshaped.tensors[0].dimensions[1] -= 1;
+    try std.testing.expectError(error.InvalidTensorShape, validateLightOnGguf(&reshaped, cfg));
+}
+
 fn requireLightOnTensor(catalog: gguf_mod.tensor_catalog.Catalog, name: []const u8, dims: []const u64, quantized: bool, q8_0: bool) !void {
     const tensor = catalog.find(name) orelse return error.MissingWeight;
     if (!std.mem.eql(u64, tensor.dimensions, dims)) return error.InvalidTensorShape;
