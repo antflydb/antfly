@@ -170,6 +170,31 @@ def test_release_requires_named_engine_results_in_the_statement_ladder():
     } == {}
 
 
+def test_release_requires_embedded_restore_and_graph_admission_results():
+    ladder = (Path(__file__).with_name("ci") / "zig-statement-ladder.sh").read_text()
+    targets = ladder.split("release_checks+=(", 1)[0]
+    assert "antfly-storage-portable-backup-test" in targets
+    assert "antfly-coverage-publication-test" in targets
+    assert "antfly-group-sources-test" in targets
+    command = ladder.split('"${build[@]}" capi-contract-test', 1)[1].split(
+        '2>&1 | tee -a "$reports/component.log"', 1
+    )[0]
+    for selector in (
+        "capi native close",
+        "capi resolver replacement public wait",
+        "bounded Lite retirement admission",
+    ):
+        assert f'-Dtest-filter="{selector}"' in command
+
+    checks = _engine_results()
+    complete = "".join(checks.values()) + "Build Summary: 1/1 steps succeeded\n"
+    for name in migration.EMBEDDED_RECOVERY_TESTS:
+        for replacement in ("", checks[name].replace("OK", "SKIP")):
+            invalid = complete.replace(checks[name], replacement)
+            with pytest.raises(ValueError, match=name):
+                gate.engine_checks(invalid.splitlines())
+
+
 def test_release_requires_pinned_import_and_split_payload_recovery():
     root = Path(__file__).resolve().parents[1]
     ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()

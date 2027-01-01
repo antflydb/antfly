@@ -587,6 +587,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.ContextSourceTableUnavailable,
         error.ResolverCurationConflict,
         error.IndexRebuilding,
+        error.ReadUnavailable,
         error.IndexArtifactCleanupPending,
         error.WouldBlock,
         error.WriterLocked,
@@ -701,6 +702,7 @@ test "unauthenticated Lite access to an RLS table is a nonretryable capability e
 
 test "bounded Lite retirement admission is retryable while uncertain publication is not" {
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.IndexRebuilding));
+    try std.testing.expectEqual(ErrorCode.busy, mapError(error.ReadUnavailable));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.LiteRetirementBacklogExceeded));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.FileBusy));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.QueuedDependencyRejected));

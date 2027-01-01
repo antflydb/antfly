@@ -642,6 +642,14 @@ fn checkSources(alloc: std.mem.Allocator, txn: anytype, plan: *const Manager.Wri
     return true;
 }
 
+/// Direct consumers and inline chunkers inherit the private unit namespace
+/// of their producer. Ordinary source receipts count primary documents.
+pub fn localGroupConfiguration(plan: *const Manager.WritePlanSnapshot, source: []const u8) ?@import("group_sources.zig").Digest {
+    if (plan.local_coverage.grouped_outputs.count() == 0) return null;
+    const requirements = if (plan.completion_plan) |*value| value else return null;
+    return plan.local_coverage.grouped_outputs.get(localSourceOwner(requirements, source));
+}
+
 // Local producers use the existing generation-fenced outcome writer, but
 // each direct source needs its own tuple: an upstream or sibling outcome
 // cannot discharge the final consumer's work.
@@ -926,6 +934,8 @@ pub const LocalCoverage = struct {
     };
     by_producer: std.StringHashMapUnmanaged(Route) = .empty,
     label_inputs: std.StringHashMapUnmanaged([32]u8) = .empty,
+    // Only grouped catalogs allocate this map. Keys borrow the pinned templates.
+    grouped_outputs: std.StringHashMapUnmanaged(@import("group_sources.zig").Digest) = .empty,
 
     has_inventory: bool = false,
 
@@ -983,6 +993,12 @@ pub const LocalCoverage = struct {
         // Bind only the selected embedding and its named chunker. A sibling
         // embedding over the same chunks cannot invalidate these labels.
         for (templates) |template| {
+            if (template.group_artifact_name.len != 0) {
+                const output = @import("enrichment/enrichment_types.zig").generatedOutputName(template);
+                const entry = try result.grouped_outputs.getOrPut(plan.arena.allocator(), output);
+                if (entry.found_existing and !std.mem.eql(u8, entry.value_ptr, &template.group_configuration)) return error.ArtifactCatalogDrift;
+                entry.value_ptr.* = template.group_configuration;
+            }
             const name = template.upstream_artifact_name;
             if (template.kind != .asset or name.len == 0 or plan.enrichment_kinds.get(name) != .embedding or result.label_inputs.contains(name)) continue;
             var embedding = (manager.getEnrichment(.embedding, name) orelse continue).*;

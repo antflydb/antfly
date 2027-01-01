@@ -2299,6 +2299,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "export and import documents preserve timestamps",
             "portable backup round trips relational rows and schema metadata",
             "export and import preserves portable schema and catalog metadata",
+            "complete embedded database image restores",
             "portable backup curation proposal metadata",
             "portable backup native resolver authority",
             "portable backup resolver projections",

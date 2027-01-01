@@ -139,10 +139,31 @@ CHECKPOINT_HANDOFF_TESTS = (
     "data raft apply store managed snapshot seals spool and logical export for an independent recipient",
 )
 
+# Both empty and populated images need a validated range counter before
+# the local producer can prove graph coverage on a restored generation.
+# Group producers use their own baseline and debt, including on indexes
+# that also consume ordinary document inputs.
+EMBEDDED_RECOVERY_TESTS = (
+    "complete embedded database image restores validated range count without dense targets",
+    "complete embedded database image restores an explicit zero range count",
+    "producer readiness local receipt migration finishes graph admission before explicit idle returns",
+    "producer readiness local receipt migration ignores a retired scheduler selection only",
+    "producer readiness local receipt migration rescans a job moved behind the cursor",
+    "producer readiness local receipt migration leaves unselected chunk and embedding coverage pending",
+    "producer readiness local receipt migration grouped graph survives reopen and retires stale primary debt",
+    "producer readiness local receipt migration mixed graph still repairs its document source",
+    "grouped sources production reads the table identity without a writer",
+    "capi native close refreshes a stale runtime before stopping the open worker",
+    "capi native close rejects new work on a stopped open worker",
+    "capi resolver replacement public wait requires serving admission after catalog commit",
+    "bounded Lite retirement admission is retryable while uncertain publication is not",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
     *CHECKPOINT_HANDOFF_TESTS,
+    *EMBEDDED_RECOVERY_TESTS,
     "retained read client search cohort preserves idle close slices across lookup timeouts",
     "retained read client search cohort reuses local admission only before pinning",
     *REPLICA_RETRY_TESTS,

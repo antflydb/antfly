@@ -22,7 +22,7 @@ const retry = @import("artifact_producer_retry.zig");
 pub const Scheduler = struct {
     pub const poll_interval_ns = 5 * std.time.ns_per_s;
     pub const quantum_ns = 2 * std.time.ns_per_ms;
-    running: std.atomic.Value(bool) = .init(false),
+    flight: std.atomic.Mutex = .unlocked,
     wake_requested: std.atomic.Value(bool) = .init(false),
     // A receiver may have several pages of local witnesses to verify even
     // when the same sweep was refused permission to publish to the group.
@@ -97,8 +97,8 @@ pub const Scheduler = struct {
         return self.advanceAfterCadenceCheck(port);
     }
     fn advanceAfterCadenceCheck(self: *Scheduler, port: Port) !bool {
-        if (self.running.swap(true, .acq_rel)) return false;
-        defer self.running.store(false, .release);
+        if (!self.flight.tryLock()) return false;
+        defer self.flight.unlock();
         // A prior flight may have installed backoff after the optimistic check
         // but before this caller acquired admission.
         const readiness = self.readiness_requested.swap(false, .acq_rel);
@@ -143,7 +143,7 @@ pub const Scheduler = struct {
             (self.pending.load(.acquire) and now_ns >= self.retry_after_ns.load(.acquire));
     }
     pub fn deinit(self: *Scheduler, alloc: std.mem.Allocator) void {
-        std.debug.assert(!self.running.load(.acquire));
+        std.debug.assert(@atomicLoad(std.atomic.Mutex, &self.flight, .acquire) == .unlocked);
         self.clearCursor(alloc);
     }
     fn clearCursor(self: *Scheduler, alloc: std.mem.Allocator) void {
@@ -362,7 +362,8 @@ test "producer scheduler rechecks backoff after admission handoff" {
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expectEqual(deadline, scheduler.retry_after_ns.load(.acquire));
     try std.testing.expect(scheduler.pending.load(.acquire));
-    try std.testing.expect(!scheduler.running.load(.acquire));
+    try std.testing.expect(scheduler.flight.tryLock());
+    scheduler.flight.unlock();
     fixture.now_ns = deadline;
     try std.testing.expectError(error.Refused, scheduler.advance(fixture.port()));
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);

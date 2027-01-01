@@ -9390,10 +9390,10 @@ pub const DB = struct {
         // Most batches create no endpoint jobs. Avoid authority probes and
         // maintenance admission altogether on their completion path.
         if (!try self.core.store.hasGraphEndpointCleanup()) return false;
-        if (!try self.canRunLocalGraphEndpointCleanup()) return false;
+        if (!try self.canRunLocalMaintenance()) return false;
         var pages: usize = 0;
         while (pages < max_pages and try self.core.store.hasGraphEndpointCleanup()) {
-            if (!try self.canRunLocalGraphEndpointCleanup()) break;
+            if (!try self.canRunLocalMaintenance()) break;
             // The primary mutation is already durable. Cancellation can leave
             // queued maintenance for the resident owner, but must never interrupt
             // a page halfway through its atomic commit. Explicit drains use .none.
@@ -9498,13 +9498,13 @@ pub const DB = struct {
     /// Local maintenance follows the same captured write admission as user writes.
     /// A retained standby/fenced generation may open and replay exact commands,
     /// but cannot choose cleanup effects or mutate its local directory on its own.
-    fn graphEndpointCleanupWriteAuthority(self: *DB) !bool {
+    fn localMaintenanceWriteAuthority(self: *DB) !bool {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return false;
         return if (self.local_execution.replication_write_gate) |gate| gate.allowsBackgroundWrite() else true;
     }
 
-    fn canRunLocalGraphEndpointCleanup(self: *DB) !bool {
-        if (!try self.graphEndpointCleanupWriteAuthority()) return false;
+    fn canRunLocalMaintenance(self: *DB) !bool {
+        if (!try self.localMaintenanceWriteAuthority()) return false;
         return !try self.maintenanceRequiresOrderedApply();
     }
 
@@ -9669,7 +9669,7 @@ pub const DB = struct {
     fn startGraphEndpointCleanupWorker(self: *DB) void {
         if (comptime builtin.os.tag == .freestanding) return;
         if (!self.stable_address or !self.local_execution.optional_runtime_workers_enabled or self.open_mode != .writer) return;
-        if (!(self.canRunLocalGraphEndpointCleanup() catch false)) return;
+        if (!(self.canRunLocalMaintenance() catch false)) return;
         self.graph_cleanup_owner.start(self.graphCleanupPort());
     }
     fn graphCleanupPort(self: *DB) @import("graph_cleanup_owner.zig").Owner.Port {
@@ -9698,14 +9698,14 @@ pub const DB = struct {
     /// Every enqueue path is serviced independently of subsequent foreground
     /// writes. Each scheduler turn commits at most one bounded page.
     fn runStandaloneGraphEndpointCleanupStep(self: *DB) !bool {
-        if (!try self.canRunLocalGraphEndpointCleanup()) return false;
+        if (!try self.canRunLocalMaintenance()) return false;
         if (!try self.core.store.hasGraphEndpointCleanup()) {
             // A ready directory needs no work. Idle owners must not contend
             // with user mutations for the apply lock every scheduler turn.
             if (!try self.needsGraphDirectoryBackfill()) return false;
             try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
-            if (!try self.canRunLocalGraphEndpointCleanup()) return false;
+            if (!try self.canRunLocalMaintenance()) return false;
             if (self.core.index_manager.hasGraphIndexes() and !try self.core.store.graphIncomingDirectoryReady())
                 return !try self.core.store.backfillGraphIncomingDirectoryPage();
             return false;
@@ -9732,11 +9732,11 @@ pub const DB = struct {
     /// The leader selects exact identities before proposal. Followers apply
     /// these afterimages rather than consulting their local directory progress.
     pub fn prepareGraphEndpointCleanupBatch(self: *DB, alloc: Allocator) !?GraphEndpointCleanupBatch {
-        if (!try self.graphEndpointCleanupWriteAuthority()) return null;
+        if (!try self.localMaintenanceWriteAuthority()) return null;
         if (!try self.core.store.hasGraphEndpointCleanup() and !try self.needsGraphDirectoryBackfill()) return null;
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        if (!try self.graphEndpointCleanupWriteAuthority()) return null;
+        if (!try self.localMaintenanceWriteAuthority()) return null;
         if (!try self.core.store.hasGraphEndpointCleanup()) {
             // Build local directory coverage ahead of future endpoint deletes,
             // without proposing empty Raft maintenance entries.
@@ -21134,6 +21134,10 @@ pub const DB = struct {
             const scope = try producer_readiness.localScopeAlloc(alloc, intent.index_name, source, plan.plan());
             defer alloc.free(scope);
             const counts = try DerivedCoverageCounters.load(alloc, &read, scope, generation);
+            if (producer_readiness.localGroupConfiguration(plan.plan(), source)) |group| {
+                if (!try self.localGroupSourceComplete(alloc, &read, group, counts.terminal_failed, null)) return false;
+                continue;
+            }
             const total = counts.source_total orelse return false;
             if (counts.produced == null or counts.skipped == null or counts.terminal_failed != 0 or
                 counts.produced.? +| counts.skipped.? != total) return false;
@@ -21706,17 +21710,17 @@ pub const DB = struct {
         return replacement;
     }
 
-    fn loadIndexRepairEntryById(
-        self: *const DB,
-        alloc: Allocator,
-        repair_id: u128,
-    ) !index_repair_state.Entry {
+    fn findIndexRepairEntryById(self: *const DB, alloc: Allocator, repair_id: u128) !?index_repair_state.Entry {
         var state = try self.loadIndexRepairState(alloc);
         defer state.deinit(alloc);
         for (state.entries.items) |entry| {
             if (entry.intent.repair_id == repair_id) return try entry.clone(alloc);
         }
-        return error.IndexRepairIntentNotFound;
+        return null;
+    }
+
+    fn loadIndexRepairEntryById(self: *const DB, alloc: Allocator, repair_id: u128) !index_repair_state.Entry {
+        return try self.findIndexRepairEntryById(alloc, repair_id) orelse error.IndexRepairIntentNotFound;
     }
 
     pub const PinnedIndexRepairSnapshot = struct {
@@ -24357,7 +24361,15 @@ pub const DB = struct {
         // repair quantum. The checkpoint is already read repeatedly by a
         // material state-machine turn, while deferred intents remain on the
         // O(1) scheduler path and never pay this ownership handoff cost.
-        var locator = try self.loadIndexRepairEntryById(alloc, repair_id);
+        // A different owner may retire this ID after scheduler selection
+        // or before lease acquisition. Only a successful checkpoint read
+        // proving its absence can discard that selection. Explicit commands
+        // still require the named intent, and neither path credits a repair.
+        const missing: anyerror!IndexRepairAdvanceResult = if (scheduled_revision != null)
+            IndexRepairAdvanceResult{ .repair_id = repair_id, .deferred = true }
+        else
+            error.IndexRepairIntentNotFound;
+        var locator = try self.findIndexRepairEntryById(alloc, repair_id) orelse return missing;
         defer locator.deinit(alloc);
         if (!(try self.beginIndexRepairLease(locator.intent.index_name))) {
             return .{
@@ -24372,7 +24384,7 @@ pub const DB = struct {
                 if (hook.after_acquire) |after_acquire| try after_acquire(hook.ptr, self, repair_id);
             }
         }
-        var entry = try self.loadIndexRepairEntryById(alloc, repair_id);
+        var entry = try self.findIndexRepairEntryById(alloc, repair_id) orelse return missing;
         defer entry.deinit(alloc);
         if (!std.mem.eql(u8, locator.intent.index_name, entry.intent.index_name)) {
             return error.InvalidIndexRepairState;
@@ -24456,6 +24468,7 @@ pub const DB = struct {
             defer read.abort();
             if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
             for (sources) |name| {
+                if (readiness.localGroupConfiguration(pin.plan(), name) != null) continue;
                 const scope = try readiness.localScopeAlloc(a, index, name, pin.plan());
                 if (try readiness.OutcomeCounts.scan(a, &read, scope, epoch, deadline)) |pending| break :blk pending;
             }
@@ -25744,16 +25757,71 @@ pub const DB = struct {
     }
 
     fn selectIndexRepairSchedulerQuantumForIndex(self: *DB, alloc: Allocator, execution_limit: usize, target_index_name: ?[]const u8) !IndexRepairSchedulerSelection {
-        return self.selectIndexRepairSchedulerQuantumScoped(alloc, execution_limit, target_index_name, false);
+        return self.selectIndexRepairSchedulerQuantumScoped(alloc, execution_limit, target_index_name, false, null);
     }
 
-    fn selectIndexRepairSchedulerQuantumScoped(self: *DB, alloc: Allocator, execution_limit: usize, target_index_name: ?[]const u8, source_replay_only: bool) !IndexRepairSchedulerSelection {
+    /// Foreground replay needs one complete inspection pass without
+    /// progress before it can leave deferred work to the resident owner.
+    /// Its cursor is independent of the resident owner's rotating quantum.
+    const SourceRecoverySweep = struct {
+        cursor: usize = 0,
+        remaining: ?usize = null,
+        cut: ?Cut = null,
+        invalidated: bool = false,
+
+        // The resident owner can swap-remove an inspected entry and move
+        // unvisited work behind our cursor. Compare both revisions under
+        // the scheduler mutex. The durable revision covers committed edits,
+        // the resident revision also covers a rebuilt projection.
+        const Cut = struct {
+            control: u64,
+            resident: u64,
+
+            fn capture(ctx: *AsyncContext) Cut {
+                return .{
+                    .control = ctx.index_repair_scheduler.control_revision,
+                    .resident = ctx.index_repair_scheduler_revision.load(.acquire),
+                };
+            }
+        };
+
+        fn begin(self: *@This(), ctx: *AsyncContext) void {
+            if (self.remaining == null) self.cut = Cut.capture(ctx);
+        }
+
+        fn recheck(self: *@This(), ctx: *AsyncContext) void {
+            self.invalidated = !ctx.index_repair_scheduler.initialized or
+                !std.meta.eql(self.cut.?, Cut.capture(ctx));
+        }
+
+        fn window(self: *const @This(), count: usize, limit: usize) IndexRepairInspectionWindow {
+            var result = indexRepairInspectionWindow(count, limit, @intCast(self.cursor));
+            result.budget = @min(result.budget, self.remaining orelse count);
+            return result;
+        }
+
+        fn advance(self: *@This(), count: usize, start: usize, inspected: usize) void {
+            self.cursor = if (count == 0) 0 else (start + inspected) % count;
+            self.remaining = @min(count, self.remaining orelse count) -| inspected;
+        }
+    };
+
+    fn selectIndexRepairSchedulerQuantumScoped(
+        self: *DB,
+        alloc: Allocator,
+        execution_limit: usize,
+        target_index_name: ?[]const u8,
+        source_replay_only: bool,
+        sweep: ?*SourceRecoverySweep,
+    ) !IndexRepairSchedulerSelection {
+        std.debug.assert(sweep == null or (source_replay_only and target_index_name == null));
         try self.ensureIndexRepairSchedulerDirectory(alloc);
         var selection: IndexRepairSchedulerSelection = .{};
         errdefer selection.deinit(alloc);
         lockAtomic(&self.async_context.index_repair_scheduler_mutex);
         defer self.async_context.index_repair_scheduler_mutex.unlock();
         const directory = &self.async_context.index_repair_scheduler;
+        if (sweep) |pass| pass.begin(self.async_context);
         if (source_replay_only and directory.sourceRecoveryCountForIndex(target_index_name) == 0) return selection;
         const summary = directory.summaryForIndex(target_index_name);
         selection.terminal = if (source_replay_only) 0 else summary.terminal;
@@ -25762,7 +25830,7 @@ pub const DB = struct {
         selection.next_retry_at_ms = if (source_replay_only) 0 else summary.earliest_retry_at_ms;
         const target_index = if (target_index_name) |name| directory.by_name.get(name) else null;
         if (target_index_name != null and target_index == null) return selection;
-        const inspection = if (target_index) |index| IndexRepairInspectionWindow{ .start = index, .budget = @min(execution_limit, 1) } else indexRepairInspectionWindow(
+        const inspection = if (sweep) |pass| pass.window(directory.records.items.len, execution_limit) else if (target_index) |index| IndexRepairInspectionWindow{ .start = index, .budget = @min(execution_limit, 1) } else indexRepairInspectionWindow(
             directory.records.items.len,
             execution_limit,
             @intCast(directory.cursor),
@@ -25770,10 +25838,14 @@ pub const DB = struct {
         try selection.repairs.ensureTotalCapacity(alloc, inspection.budget);
         const now_ms = self.indexRepairNowMs();
         var next_source_cursor: ?usize = null;
-        while (selection.inspected < inspection.budget) : (selection.inspected += 1) {
+        // A foreground pass must resume before any selected but unexecuted
+        // record. Bound both the number of candidates and records inspected.
+        while (selection.inspected < inspection.budget and
+            (sweep == null or selection.repairs.items.len < execution_limit)) : (selection.inspected += 1)
+        {
             const record_index = (inspection.start + selection.inspected) % directory.records.items.len;
             const record = directory.records.items[record_index];
-            if (target_index_name == null) directory.cursor = (record_index + 1) % directory.records.items.len;
+            if (sweep == null and target_index_name == null) directory.cursor = (record_index + 1) % directory.records.items.len;
             if (record.class != .runnable or (source_replay_only and !record.source_recovery)) continue;
             if (record.next_retry_at_ms > now_ms) {
                 selection.deferred += 1;
@@ -25807,7 +25879,9 @@ pub const DB = struct {
         // only its first material slot. Advance after that selected source,
         // not after the whole inspected window, so a long source migration
         // cannot repeatedly win ahead of another index in the same table.
-        if (next_source_cursor) |next| directory.cursor = next;
+        if (sweep) |pass| {
+            pass.advance(directory.records.items.len, inspection.start, selection.inspected);
+        } else if (next_source_cursor) |next| directory.cursor = next;
         return selection;
     }
 
@@ -25821,6 +25895,16 @@ pub const DB = struct {
         options: types.ArtifactRepairRunOptions,
     ) !StartupIndexRepairResult {
         if (comptime storage_engine.enabled) return storage_engine.call("repairRecoverableStartupIndexFailures", .{ self, alloc, limit, options });
+        return self.runStartupIndexRepairQuantum(alloc, limit, options, null);
+    }
+
+    fn runStartupIndexRepairQuantum(
+        self: *DB,
+        alloc: Allocator,
+        limit: usize,
+        options: types.ArtifactRepairRunOptions,
+        sweep: ?*SourceRecoverySweep,
+    ) !StartupIndexRepairResult {
         var result: StartupIndexRepairResult = .{};
         const discovery = if (options.source_replay_only or options.replica_local_only)
             StartupIndexRepairDiscovery{}
@@ -25834,7 +25918,7 @@ pub const DB = struct {
         // exists, avoiding double-counting checkpointed failures.
         result.terminal = if (options.target_index_name == null) discovery.terminal - discovery.existing_terminal else 0;
 
-        var selection = try self.selectIndexRepairSchedulerQuantumScoped(alloc, limit, options.target_index_name, options.source_replay_only);
+        var selection = try self.selectIndexRepairSchedulerQuantumScoped(alloc, limit, options.target_index_name, options.source_replay_only, sweep);
         defer selection.deinit(alloc);
         result.terminal += selection.terminal;
         result.deferred += selection.deferred;
@@ -25879,6 +25963,7 @@ pub const DB = struct {
         result.remaining = if (options.source_replay_only) directory.sourceRecoveryCountForIndex(options.target_index_name) else summary.runnable + summary.paused + summary.terminal;
         result.wake = if (options.source_replay_only) (if (result.remaining != 0) .immediate else .empty) else summary.wake;
         result.next_retry_at_ms = result.wake.retryAtMs();
+        if (sweep) |pass| pass.recheck(self.async_context);
         self.async_context.index_repair_scheduler_mutex.unlock();
         return result;
     }
@@ -29846,8 +29931,8 @@ pub const DB = struct {
             // Share the producer worker's flight guard without changing its
             // cadence/backoff. Read preflight only updates local readiness;
             // it neither overlaps nor postpones authoritative producer work.
-            if (!self.artifact_producer_scheduler.running.swap(true, .acq_rel)) {
-                defer self.artifact_producer_scheduler.running.store(false, .release);
+            if (self.artifact_producer_scheduler.flight.tryLock()) {
+                defer self.artifact_producer_scheduler.flight.unlock();
                 var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
                 defer scratch.deinit();
                 var plan = try self.core.index_manager.acquireWritePlanSnapshot();
@@ -48384,7 +48469,7 @@ pub const DB = struct {
                 // Clock correction is local maintenance, not a replicated
                 // command. Leave queued jobs untouched when writes are denied
                 // or source authority requires ordered application.
-                if (!try self.canRunLocalGraphEndpointCleanup()) continue;
+                if (!try self.canRunLocalMaintenance()) continue;
                 // Persist the correction once. Taking min(now + limit) only
                 // in memory on every poll would slide the deadline forever.
                 var owner = self.acquireReplicationMutationShared();
@@ -48763,6 +48848,18 @@ pub const DB = struct {
         return cfg.coverage_generation;
     }
 
+    /// The catalog can commit before activation clears the serving gate.
+    /// Observe the gate and its generation together so a newly reused name
+    /// cannot satisfy a wait for the previous incarnation.
+    pub fn indexGenerationAdmitted(self: *DB, name: []const u8, generation: u64) error{Cancelled}!bool {
+        const manager = self.core.index_manager;
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        const cfg = manager.get(name) orelse return error.Cancelled;
+        if (cfg.coverage_generation != generation) return error.Cancelled;
+        return !manager.repairUnavailableAssumeCatalog(name);
+    }
+
     fn graphReplacementGenerationCommitted(self: *DB, name: []const u8, generation: u64) !bool {
         const actual = self.indexGeneration(name) orelse return false;
         if (actual != generation) return error.Cancelled;
@@ -48773,7 +48870,7 @@ pub const DB = struct {
         // A wait observes accepted work even when this owner cannot choose
         // local effects. Leave denied/ordered work queued, as the replacement
         // scheduler does, rather than turning the observation into a write.
-        if (monotonicTimeNs() >= deadline or !try self.canRunLocalGraphEndpointCleanup()) return;
+        if (monotonicTimeNs() >= deadline or !try self.canRunLocalMaintenance()) return;
         try self.enforceReplicationWriteGate();
         if (self.enrichment_runtime) |runtime| {
             if (!self.local_execution.optional_runtime_workers_enabled and !runtime.isStarted() and producer_target > runtime.stats().applied_sequence) {
@@ -51136,11 +51233,10 @@ pub const DB = struct {
         drain_graph_replacements: bool = true,
         bounded_replay: bool = false,
         group_source_state: ?*GroupSourceMaintenanceState = null,
-        /// Run the foreground enrichment catch-up pass to full completion
-        /// instead of bounding it at the request-visibility default
-        /// (`sync_wait_timeout_ms`, 5 minutes). Only `runUntilIdle` sets
-        /// this; see `runEnrichmentUntilForDrainUnbounded`.
-        unbounded_enrichment_wait: bool = false,
+        /// Only a foreground runUntilIdle owns both the full enrichment
+        /// backlog (past the request-visibility timeout) and the local
+        /// producer coverage audit that can follow replay.
+        explicit_idle: bool = false,
         /// Opt-in stall guard, in nanoseconds; 0/null disables it. Only
         /// `runUntilIdle` sets this (from `run_until_idle_no_progress_timeout_ms`
         /// at open, see `OpenOptions`). Every pass through
@@ -51434,7 +51530,7 @@ pub const DB = struct {
     /// full enrichment backlog clears, however long that legitimately takes,
     /// not silently truncate at 5 minutes and surface a slow-but-progressing
     /// drain as a hard failure. Scoped to `runUntilIdle`'s own drain call
-    /// (via `ReplayDrainOptions.unbounded_enrichment_wait`) rather than
+    /// (via `ReplayDrainOptions.explicit_idle`) rather than
     /// `runEnrichmentUntilWithVisibilityDeadline` generally: other callers
     /// (plain `runEnrichmentUntil`, `runMaintenanceUntil`, request-visibility
     /// barriers) still rely on the passive bounded wait deferring to that
@@ -51451,11 +51547,11 @@ pub const DB = struct {
 
     fn runEnrichmentUntilForDrain(self: *DB, sequence: u64, options: ReplayDrainOptions) !void {
         while (true) {
-            if (options.unbounded_enrichment_wait) try options.cancellation.check();
+            if (options.explicit_idle) try options.cancellation.check();
             if (options.restore_cancel) |check| if (check.requested()) return error.Canceled;
             const outcome = if (!options.follow_new_targets)
                 self.runEnrichmentUntilWithVisibilityDeadline(sequence, options.cancellation, options.deadline_ns)
-            else if (options.unbounded_enrichment_wait)
+            else if (options.explicit_idle)
                 self.runEnrichmentUntilForDrainUnbounded(sequence, options.cancellation)
             else
                 self.runEnrichmentUntilWithCancellation(sequence, options.cancellation);
@@ -52331,12 +52427,16 @@ pub const DB = struct {
         return self.independentMaintenanceNowNs();
     }
 
-    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
-        const self: *DB = @ptrCast(@alignCast(ptr));
-        var budget = if (self.core.index_manager.resource_manager) |manager|
+    fn artifactProducerBudget(self: *DB) ?resource_manager_mod.BudgetedAllocator {
+        return if (self.core.index_manager.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.init(manager, .relational_preparation_working_set, self.alloc, 1)
         else
             null;
+    }
+
+    fn advanceArtifactProducerBudgetedPage(ptr: *anyopaque, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
+        const self: *DB = @ptrCast(@alignCast(ptr));
+        var budget = self.artifactProducerBudget();
         defer if (budget) |*value| value.deinit();
         const scratch = if (budget) |*value| value.allocator() else self.alloc;
         return self.advanceArtifactProducerWorkPageWithAllocator(scratch, mode) catch |err| {
@@ -52575,21 +52675,25 @@ pub const DB = struct {
         return try @import("artifact_publication.zig").authority(&read) != null;
     }
 
+    /// The background producer and explicit drains share one audit per
+    /// catalog generation. The caller owns the producer flight. Replay must
+    /// have reached its cut before a missing receipt is evidence of debt.
+    fn auditLocalSourceCompletion(self: *DB, scratch: Allocator) !bool {
+        const generation = self.core.index_manager.writePlanGeneration();
+        if (self.enrichment_runtime) |runtime| {
+            const replay = runtime.stats();
+            if (replay.applied_sequence < replay.target_sequence) return false;
+        }
+        if (self.local_source_completion_audit_generation != generation) {
+            _ = try self.ensureGeneratedCoverageRecoveryIntents(scratch);
+            self.local_source_completion_audit_generation = generation;
+        }
+        return true;
+    }
+
     fn advanceArtifactProducerWorkPageWithAllocator(self: *DB, scratch: Allocator, mode: @import("artifact_producer_scheduler.zig").Scheduler.Mode) !bool {
         if (!try self.hasOrderedArtifactAuthority()) {
-            if (mode == .readiness) return false;
-            // A consumer admitted after its producer published needs the same
-            // bounded receipt recovery as startup. Wait for active replay;
-            // audit each catalog generation only after its producer is idle.
-            const generation = self.core.index_manager.writePlanGeneration();
-            if (self.enrichment_runtime) |runtime| {
-                const replay = runtime.stats();
-                if (replay.applied_sequence < replay.target_sequence) return false;
-            }
-            if (self.local_source_completion_audit_generation != generation) {
-                _ = try self.ensureGeneratedCoverageRecoveryIntents(scratch);
-                self.local_source_completion_audit_generation = generation;
-            }
+            if (mode == .full) _ = try self.auditLocalSourceCompletion(scratch);
             return false;
         }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
@@ -53228,6 +53332,70 @@ pub const DB = struct {
         return catch_up_policy.isRecoverableAdmissionError(err) or catch_up_policy.isTransientIoError(err);
     }
 
+    /// An explicit idle boundary must include the producer's post-replay
+    /// coverage audit. Otherwise a resident turn can close a serving gate
+    /// immediately after a successful drain. Never drive ordered producers,
+    /// borrowed background quanta or detached snapshots here.
+    fn drainLocalSourceRecoveryForIdle(self: *DB, options: ReplayDrainOptions) !void {
+        // An unpublished restore may have no enrichment driver. Leave new
+        // source audits to a capable owner, preserving all existing gates.
+        if (builtin.os.tag == .freestanding or !options.explicit_idle or self.open_mode != .writer or self.enrichment_runtime == null or
+            self.local_execution.replication_write_gate != null or self.async_context.replay_publication != null or
+            !self.core.hasGeneratedEnrichmentTargets()) return;
+
+        {
+            const flight = &self.artifact_producer_scheduler.flight;
+            try lockAtomicWithCancellation(flight, options.cancellation);
+            defer flight.unlock();
+            // An owner can change while an audit waits for the producer.
+            // Role-managed generations have their own fenced repair driver.
+            if (self.local_execution.replication_write_gate != null or
+                !try self.canRunLocalMaintenance() or try self.hasOrderedArtifactAuthority()) return;
+            var budget = self.artifactProducerBudget();
+            defer if (budget) |*value| value.deinit();
+            const scratch = if (budget) |*value| value.allocator() else self.alloc;
+            const caught_up = self.auditLocalSourceCompletion(scratch) catch |err| {
+                if (err == error.OutOfMemory) if (budget) |*value| if (value.denied()) return error.ResourceBudgetExceeded;
+                return err;
+            };
+            if (!caught_up) return;
+        }
+
+        // Release producer admission before any replay. Only the existing
+        // repair controller may retire an intent, after checking receipts,
+        // generation and checkpoint together. A deferred intent alone is
+        // not a reason to spin or to start a physical rebuild.
+        var sweep: SourceRecoverySweep = .{};
+        var stalled: usize = 0;
+        var cancellation: types.RepairCancellation = .{ .token = options.cancellation };
+        while (stalled < run_until_idle_max_replay_rounds) {
+            try ensureSnapshotActive(options.cancellation);
+            if (options.deadline_ns) |deadline| if (monotonicTimeNs() >= deadline) return error.RunUntilIdleDidNotConverge;
+            if (self.local_execution.replication_write_gate != null or !try self.canRunLocalMaintenance()) return;
+            const result = try self.runStartupIndexRepairQuantum(self.alloc, 8, .{
+                .source_replay_only = true,
+                .admission_deadline_ns = options.deadline_ns,
+                .cancel_check = cancellation.check(),
+            }, &sweep);
+            try ensureSnapshotActive(options.cancellation);
+            if (result.checkpoint_advanced) {
+                try self.drainReplayStagesUntilStableWithOptions(options);
+                try self.flushAppliedSequencesForIdle();
+            }
+            if (!sweep.invalidated and (result.remaining == 0 or result.wake != .immediate)) return;
+            if (result.checkpoint_advanced or result.repaired != 0) {
+                sweep.remaining = null;
+                stalled = 0;
+            } else if (result.busy != 0 or sweep.invalidated) {
+                sweep.remaining = null;
+                stalled += 1;
+                const delay_ms: u64 = @min(stalled, 8);
+                sleepNs(delay_ms * std.time.ns_per_ms);
+            } else if (sweep.remaining == 0 or result.inspected == 0) return;
+        }
+        return error.RunUntilIdleDidNotConverge;
+    }
+
     fn runUntilIdleWithReplayDrainOptions(self: *DB, options: ReplayDrainOptions) !void {
         if (!self.stable_address) self.bindContextOwner();
         _ = try self.retryPortableRuntimeActivationIfNeeded();
@@ -53373,6 +53541,7 @@ pub const DB = struct {
         _ = try self.evaluateAlgebraicAdaptiveCandidates();
         while (try self.runAlgebraicAdaptiveWork() != 0) {}
         try self.flushAppliedSequencesForIdle();
+        try self.drainLocalSourceRecoveryForIdle(options);
         try self.drainScheduledTextMerges();
         try self.runArtifactRepairMetadataMaintenanceUntilIdle();
         if (options.drain_relational_indexes) {
@@ -53819,7 +53988,7 @@ pub const DB = struct {
         defer self.logRunUntilIdleSummary(started_ns, before);
         self.runUntilIdleWithReplayDrainOptions(.{
             .wait_for_enrichment_retries = true,
-            .unbounded_enrichment_wait = true,
+            .explicit_idle = true,
             .no_progress_timeout_ns = self.run_until_idle_no_progress_timeout_ns,
             .group_source_state = state,
             .cancellation = cancellation,
@@ -56293,8 +56462,17 @@ pub const DB = struct {
             manager.catalog_mutex.lockShared();
             defer manager.catalog_mutex.unlockShared();
             if (manager.writePlanGeneration() != plan.generation) return error.EnrichmentSourceChanged;
-            const sources = try manager.artifactSourceNamesForIndexAlloc(a, index);
-            if (sources.len == 0) return error.ArtifactCatalogDrift;
+            const inputs = try manager.artifactSourceNamesForIndexAlloc(a, index);
+            if (inputs.len == 0) return error.ArtifactCatalogDrift;
+            // This arena-backed page enumerates public rows only. Do not
+            // replay private group inputs for each document of a mixed index.
+            var count: usize = 0;
+            for (inputs) |source| {
+                if (readiness.localGroupConfiguration(plan, source) != null) continue;
+                inputs[count] = source;
+                count += 1;
+            }
+            const sources = inputs[0..count];
             const paths = try a.alloc([]const []const u8, sources.len);
             for (sources, paths) |source, *path| path.* = try manager.artifactProducerNamesForArtifactsAlloc(a, &.{source});
             break :blk .{ manager.coverageGenerationForIndex(index) orelse return error.IndexNotFound, sources, paths };
@@ -56799,6 +56977,52 @@ pub const DB = struct {
         }
     }
 
+    const GroupSourceCut = struct {
+        namespace: [24]u8,
+        table: u128,
+        generation: u64,
+
+        fn definition(cut: GroupSourceCut, configuration: @import("group_sources.zig").Digest) @import("group_source_index.zig").Definition {
+            return .{ .table_incarnation = cut.table, .configuration = configuration };
+        }
+    };
+
+    fn groupSourceCut(self: *DB, read: *docstore_mod.DocStore.Txn) !GroupSourceCut {
+        var namespace: [24]u8 = undefined;
+        doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
+        const range = self.core.byteRange();
+        return .{
+            .namespace = namespace,
+            .table = try @import("group_source_mutations.zig").tableIdentityAtCut(read, self.core.identity_namespace.table_id, self.root_incarnation),
+            .generation = @import("group_source_baseline.zig").sourceGeneration(self.core.index_manager.activeSchemaVersion() orelse 0, namespace, range.start, range.end, self.root_incarnation),
+        };
+    }
+
+    /// Private units have no primary document ordinal. Their owner certifies
+    /// the selected group definition's baseline and clears debt only after
+    /// its dependent producers settle. Observe both at the consumer's cut.
+    fn localGroupSourceComplete(
+        self: *DB,
+        alloc: Allocator,
+        read: *docstore_mod.DocStore.Txn,
+        configuration: @import("group_sources.zig").Digest,
+        failures: ?u64,
+        budget: ?*@import("artifact_scan_budget.zig").Budget,
+    ) !bool {
+        if ((failures orelse 0) != 0) return false;
+        const baseline = @import("group_source_baseline.zig");
+        if (budget) |b| try b.consume(@sizeOf(GroupSourceCut) + @sizeOf(baseline.Progress));
+        const cut = try self.groupSourceCut(read);
+        const definition = cut.definition(configuration);
+        var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+        defer arena.deinit();
+        const a = arena.allocator();
+        const progress = try baseline.load(a, read, definition, cut.generation);
+        if (progress.phase != .ready) return false;
+        if (budget) |b| try b.consume(progress.cursor.len +| @sizeOf(@TypeOf(definition)));
+        return @import("group_source_debt.zig").settled(a, read, definition, std.math.maxInt(u64));
+    }
+
     /// Pulled out of `waitForGroupSourcesThrough` so its own `try`s can be
     /// caught as a unit at that single call site (a bare block's `try`
     /// propagates out of the *function*, not the block, so there is
@@ -56810,21 +57034,17 @@ pub const DB = struct {
         var pinned = try self.core.index_manager.acquireWritePlanSnapshot();
         defer pinned.release();
         const plan = pinned.plan().group_sources orelse return true;
-        var overlay = @import("group_source_mutations.zig").Overlay{ .completion_root = self.root_incarnation, .allocator = a, .reader = @import("group_source_mutations.zig").Reader.fromStore(self.core.store) };
-        const table = try @import("group_source_mutations.zig").tableIdentity(&overlay, self.core.identity_namespace.table_id, self.root_incarnation);
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         const baseline = @import("group_source_baseline.zig");
-        var namespace: [24]u8 = undefined;
-        doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
-        const generation = baseline.sourceGeneration(self.core.index_manager.activeSchemaVersion() orelse 0, namespace, self.core.byteRange().start, self.core.byteRange().end, self.root_incarnation);
+        const cut = try self.groupSourceCut(&read);
         var settled = true;
         for (plan.entries) |entry| {
-            const definition = @import("group_source_index.zig").Definition{ .table_incarnation = table, .configuration = entry.configuration };
-            if ((try baseline.load(a, &read, definition, generation)).phase != .ready) settled = false;
+            const definition = cut.definition(entry.configuration);
+            if ((try baseline.load(a, &read, definition, cut.generation)).phase != .ready) settled = false;
             if (try @import("group_source_debt.zig").earliest(a, &read, definition, through)) |event| {
                 settled = false;
-                var source_namespace = namespace;
+                var source_namespace = cut.namespace;
                 if (std.mem.allEqual(u8, &source_namespace, 0)) std.mem.writeInt(u128, source_namespace[8..24], self.root_incarnation, .big);
                 const owner = @import("group_source_state.zig").Owner{ .namespace = source_namespace, .incarnation = @import("group_source_owner_identity.zig").fromNamespace(self.core.identity_namespace, self.root_incarnation) };
                 producer_sequence.* = @max(producer_sequence.*, try @import("group_source_visibility.zig").producerSequence(a, &read, owner, event));
@@ -56932,12 +57152,20 @@ pub const DB = struct {
         const vector = kind == .dense_vector or kind == .sparse_vector;
         // Vector coverage is certified once for the whole index generation.
         // Its counter key never depends on a per-source dependency scope.
-        const checks = if (vector) @min(sources.len, 1) else sources.len;
-        for (sources[0..checks]) |source| {
+        const readiness = @import("artifact_producer_readiness.zig");
+        var checked_vector_rows = false;
+        for (sources) |source| {
+            const grouped = readiness.localGroupConfiguration(plan, source);
+            if (vector and checked_vector_rows and grouped == null) continue;
             if (budget) |b| try b.consume(source.len);
-            const scope: ?[]u8 = if (vector) null else try @import("artifact_producer_readiness.zig").localScopeAllocWithBudget(alloc, index, source, plan, budget);
+            const scope: ?[]u8 = if (vector) null else try readiness.localScopeAllocWithBudget(alloc, index, source, plan, budget);
             defer if (scope) |value| alloc.free(value);
             const counts = try DerivedCoverageCounters.load(alloc, read, scope orelse index, generation);
+            if (grouped) |group| {
+                if (!try self.localGroupSourceComplete(alloc, read, group, counts.terminal_failed, budget)) return false;
+                continue;
+            }
+            if (vector) checked_vector_rows = true;
             const total = counts.source_total orelse (try range_cardinality.loadOrProveEmptyFromTxn(read)) orelse return false;
             if (total == 0) continue;
             if (counts.produced == null or counts.skipped == null or counts.terminal_failed != 0 or counts.produced.? +| counts.skipped.? != total) return false;
@@ -56985,11 +57213,18 @@ pub const DB = struct {
         const inputs_empty = input_count != null and input_count.? == 0;
         for (statuses) |*source| {
             const name = source.artifact_name;
+            source.target_sequence = try artifactSourceTargetSequence(&producer_read, alloc, name, source.published_sequence, aggregate_target_sequence);
+            const readiness = @import("artifact_producer_readiness.zig");
             const legacy_complete = if (legacy) blk: {
-                const local_scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_name, name, producer_plan.plan());
+                const local_scope = try readiness.localScopeAlloc(alloc, index_name, name, producer_plan.plan());
                 defer alloc.free(local_scope);
                 const generation = self.core.index_manager.coverageGenerationForIndex(index_name) orelse break :blk false;
                 const counts = try DerivedCoverageCounters.load(alloc, &producer_read, if (item.kind == .dense_vector or item.kind == .sparse_vector) index_name else local_scope, generation);
+                if (readiness.localGroupConfiguration(producer_plan.plan(), name)) |group| {
+                    // Empty primary rows cannot discharge pending group deletions.
+                    source.producer_complete = try self.localGroupSourceComplete(alloc, &producer_read, group, counts.terminal_failed, null);
+                    continue;
+                }
                 // Fresh empty stores have no cardinality record until their
                 // first primary mutation. Prove that case at the SAME source
                 // cut; a missing counter in a populated legacy store stays
@@ -56998,8 +57233,7 @@ pub const DB = struct {
                 break :blk if (total == 0) true else counts.produced != null and counts.skipped != null and counts.terminal_failed == 0 and
                     counts.produced.? +| counts.skipped.? == total;
             } else false;
-            source.target_sequence = try artifactSourceTargetSequence(&producer_read, alloc, name, source.published_sequence, aggregate_target_sequence);
-            source.producer_complete = legacy_complete or try @import("artifact_producer_readiness.zig").sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty);
+            source.producer_complete = legacy_complete or try readiness.sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty);
         }
     }
 
@@ -62032,15 +62266,20 @@ pub const DB = struct {
                 // per-source tuples must never turn that debt into new work.
                 const aggregate = try DerivedCoverageCounters.load(alloc, &read, index_ref.name, generation);
                 if ((aggregate.terminal_failed orelse 0) != 0) continue;
-                var complete = primary_doc_count != null;
+                const readiness = @import("artifact_producer_readiness.zig");
+                var complete = true;
                 for (source_names) |source_name| {
-                    const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_ref.name, source_name, recovery_plan.plan());
+                    // The group owner recovers private units. Missing or
+                    // incomplete primary counts still require a document pass
+                    // for every ordinary input of this same index.
+                    if (readiness.localGroupConfiguration(recovery_plan.plan(), source_name) != null) continue;
+                    const scope = try readiness.localScopeAlloc(alloc, index_ref.name, source_name, recovery_plan.plan());
                     defer alloc.free(scope);
                     const counts = try DerivedCoverageCounters.load(alloc, &read, scope, generation);
                     // A retained terminal failure is known producer debt, not
                     // missing migration evidence. Its repair/retry owner keeps
                     // readiness unhealthy without reinvoking it on every open.
-                    complete = complete and counts.produced != null and counts.skipped != null and counts.terminal_failed != null and
+                    complete = complete and primary_doc_count != null and counts.produced != null and counts.skipped != null and counts.terminal_failed != null and
                         counts.produced.? +| counts.skipped.? +| counts.terminal_failed.? == primary_doc_count.?;
                 }
                 if (complete) continue;
@@ -62048,7 +62287,23 @@ pub const DB = struct {
                 try configs.append(alloc, try types.IndexConfig.clone(alloc, cfg.*));
                 continue;
             }
-            if (!try self.core.indexRequiresEnrichmentReplay(index_ref.name)) continue;
+            if (recovery_plan.plan().local_coverage.grouped_outputs.count() != 0) {
+                const inputs = try self.core.index_manager.artifactSourceNamesForIndexAlloc(alloc, index_ref.name);
+                defer {
+                    for (inputs) |name| alloc.free(name);
+                    alloc.free(inputs);
+                }
+                // Vector projections keep one aggregate receipt. A mixed
+                // index still needs its normal primary-document audit.
+                const has_primary = for (inputs) |name| {
+                    if (@import("artifact_producer_readiness.zig").localGroupConfiguration(recovery_plan.plan(), name) == null) break true;
+                } else false;
+                if (inputs.len != 0 and !has_primary) {
+                    var read = try self.core.store.beginReadTxn();
+                    defer read.abort();
+                    if (try @import("../source_authority.zig").maintenanceMode(&read) == .local) continue;
+                }
+            }
             const cfg = self.core.index_manager.get(index_ref.name) orelse continue;
             var item = types.DBIndexStats{ .name = index_ref.name, .kind = index_ref.kind };
             initializeDerivedCoverageIdentity(cfg.*, &item);
@@ -62169,7 +62424,9 @@ pub const DB = struct {
                 // repair, while retaining its non-repair lifecycle class.
                 .initial_build,
             );
-            var entry = try self.loadIndexRepairEntryById(alloc, id);
+            // The resident repair owner can finish before this audit reloads
+            // its intent. A retired ID must never rearm a replacement.
+            var entry = try self.findIndexRepairEntryById(alloc, id) orelse continue;
             defer entry.deinit(alloc);
             const intent = entry.intent;
             const pending = self.pendingWorkStats().enrichment;
@@ -62186,7 +62443,7 @@ pub const DB = struct {
                     .replace_source_replay_resume_key = true,
                     .next_retry_at_ms = 0,
                 }, .retain, intent.revision) catch |err| switch (err) {
-                    error.RepairTransitionConflict => continue,
+                    error.RepairTransitionConflict, error.IndexRepairIntentNotFound => continue,
                     else => return err,
                 };
             }
@@ -158904,9 +159161,9 @@ test "source recovery scheduler rotates source jobs within one table" {
     try db.addIndex(right);
     const first = try db.createGenerationRepairIntentAtTarget(a, left, .replay_artifact_unavailable, 0, 0, null, null, .pending, .initial_build);
     const second = try db.createGenerationRepairIntentAtTarget(a, right, .replay_artifact_unavailable, 0, 0, null, null, .pending, .initial_build);
-    var one = try db.selectIndexRepairSchedulerQuantumScoped(a, 1, null, true);
+    var one = try db.selectIndexRepairSchedulerQuantumScoped(a, 1, null, true, null);
     defer one.deinit(a);
-    var two = try db.selectIndexRepairSchedulerQuantumScoped(a, 1, null, true);
+    var two = try db.selectIndexRepairSchedulerQuantumScoped(a, 1, null, true, null);
     defer two.deinit(a);
     try std.testing.expect(one.repairs.items[0].repair_id != two.repairs.items[0].repair_id);
     try std.testing.expect(one.repairs.items[0].repair_id == first or one.repairs.items[0].repair_id == second);
@@ -159589,7 +159846,10 @@ test "producer readiness local receipt migration leaves unselected chunk and emb
     var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"units"}, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration() });
     defer page.deinit(a);
     try std.testing.expect(page.target_sequence != 0);
-    try db.runUntilIdle();
+    // Settle only this page, including its downstream replay. A full idle
+    // request also admits independent recovery for the rest of the catalog.
+    try db.drainReplayStagesUntilStableWithOptions(.{ .wait_for_enrichment_retries = true });
+    try std.testing.expect(db.enrichment_runtime.?.stats().applied_sequence >= page.target_sequence);
     try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "pieces"));
     for ([_][]const u8{ "pages", "semantic", "text" }, 0..) |name, i| {
         const key = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, name, manager.coverageGenerationForIndex(name).?, "early");
@@ -159600,6 +159860,12 @@ test "producer readiness local receipt migration leaves unselected chunk and emb
             try std.testing.expectEqualStrings("produced", value orelse return error.MissingPageCoverage);
         } else if (value != null) return error.UnselectedConsumerCovered;
     }
+    try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+
+    // Once the remaining consumers are admitted, the same document must
+    // actually generate its chunk. A missing producer cannot pass by omission.
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "early", "pieces"));
 }
 
 test "producer readiness local receipt migration allows background publication through foreground index preparation" {
@@ -160261,6 +160527,207 @@ fn testMissingCounterDuringPublication(terminal: bool) !void {
     defer a.free(restored);
     try std.testing.expectEqual(@as(u64, if (terminal) 0 else 2), try internal_keys.decodeDerivedCoverageOutcomeCount(restored));
     try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+}
+
+test "producer readiness local receipt migration ignores a retired scheduler selection only" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("retired-source-selection");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const cfg = types.IndexConfig{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" };
+    try db.addIndex(cfg);
+    const id = try db.createGenerationRepairIntentAtTarget(a, cfg, .replay_artifact_unavailable, 0, 0, null, null, .complete, .initial_build);
+    var entry = try db.loadIndexRepairEntryById(a, id);
+    defer entry.deinit(a);
+    const revision = entry.intent.revision;
+    // Model the resident owner's completed removal in the interval between
+    // the scheduler's borrowed observation and the authoritative reload.
+    var removed = false;
+    DB.test_index_repair_advance_lease_hook = .{
+        .ptr = &removed,
+        .after_acquire = struct {
+            fn retire(ptr: *anyopaque, target: *DB, repair_id: u128) !void {
+                const invoked: *bool = @ptrCast(@alignCast(ptr));
+                try target.removeIndexRepairIntentAndPin(std.testing.allocator, repair_id);
+                invoked.* = true;
+            }
+        }.retire,
+    };
+    defer DB.test_index_repair_advance_lease_hook = null;
+    const page = try db.repairRecoverableStartupIndexFailures(a, 1, .{ .source_replay_only = true });
+    try std.testing.expect(removed);
+    try std.testing.expectEqual(@as(usize, 0), page.remaining);
+    try std.testing.expectEqual(@as(usize, 0), page.attempted);
+    try std.testing.expectEqual(@as(usize, 0), page.repaired);
+    DB.test_index_repair_advance_lease_hook = null;
+    const stale = try db.advanceScheduledIndexRepairIntent(a, id, .{}, revision, false);
+    try std.testing.expect(stale.deferred and !stale.attempted and !stale.repaired);
+    try std.testing.expectError(error.IndexRepairIntentNotFound, db.advanceIndexRepairIntent(a, id, .{}));
+}
+
+fn seedTestSourceDirectory(db: *DB, paused: usize, runnable_tail: bool) !void {
+    const a = std.testing.allocator;
+    _ = try db.indexRepairIntentSummary(a);
+    lockAtomic(&db.async_context.index_repair_scheduler_mutex);
+    defer db.async_context.index_repair_scheduler_mutex.unlock();
+    const count = if (runnable_tail) paused + 1 else paused;
+    for (0..count) |i| {
+        var intent = index_repair_state.IndexRepairIntent{
+            .repair_id = i + 1,
+            .db_identity = 1,
+            .group_id = 1,
+            .replica_id = 1,
+            .root_generation = 1,
+            .index_name = try std.fmt.allocPrint(a, "source-{d}", .{i}),
+            .kind = .graph,
+            .config_hash = 1,
+            .trigger = .replay_artifact_unavailable,
+            .work_class = .initial_build,
+            .source_replay_state = .pending,
+            .detected_sequence = 1,
+            .target_sequence = 1,
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+            .owner_epoch = 0,
+            .automation = if (i == paused) .enabled else .paused,
+        };
+        defer intent.deinit(a);
+        try db.async_context.index_repair_scheduler.upsert(db.async_context.alloc, intent, 1);
+    }
+}
+
+test "producer readiness local receipt migration rescans a job moved behind the cursor" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("moved-source-selection");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const ctx = db.async_context;
+    defer DB.invalidateIndexRepairSchedulerDirectory(ctx);
+    const limit = 8;
+    const paused = limit * DB.index_repair_inspections_per_execution_slot;
+    try seedTestSourceDirectory(&db, paused, true);
+
+    var sweep: DB.SourceRecoverySweep = .{};
+    const first = try db.runStartupIndexRepairQuantum(a, limit, .{ .source_replay_only = true }, &sweep);
+    try std.testing.expectEqual(@as(usize, paused), first.inspected);
+    try std.testing.expect(!sweep.invalidated);
+    try std.testing.expectEqual(@as(usize, 1), sweep.remaining.?);
+
+    // The resident owner's removal puts the last, runnable entry into a
+    // slot that this pass already visited. One final position cannot prove
+    // that the new projection was fully scanned.
+    const directory = &ctx.index_repair_scheduler;
+    DB.noteIndexRepairSchedulerRemove(ctx, directory.identity.?, 8, directory.control_revision + 1);
+    const last = try db.runStartupIndexRepairQuantum(a, limit, .{ .source_replay_only = true }, &sweep);
+    try std.testing.expectEqual(@as(usize, 1), last.inspected);
+    try std.testing.expectEqual(@as(usize, 0), last.attempted);
+    try std.testing.expect(sweep.invalidated);
+    sweep.remaining = null;
+    var next = try db.selectIndexRepairSchedulerQuantumScoped(a, limit, null, true, &sweep);
+    defer next.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), next.repairs.items.len);
+    try std.testing.expectEqual(@as(u128, paused + 1), next.repairs.items[0].repair_id);
+}
+
+test "producer readiness local receipt migration finishes graph admission before explicit idle returns" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("graph-source-drain");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "knowledge",
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation"},
+        \\ "artifact":{"name":"relations_v1","kind":"asset","source":{"type":"field","value":"extraction"},"content_type":"application/json"}}
+        ,
+    });
+    try db.batch(.{
+        .writes = &.{.{
+            .key = "note",
+            .value =
+            \\{"extraction":{"entities":[{"text":"Ledger","start":0,"end":6,"document_id":"target"}],
+            \\ "relations":[{"type":"uses","target":{"text":"Ledger","start":0,"end":6}}]}}
+            ,
+        }},
+        .sync_level = .write,
+    });
+    try db.runUntilIdle();
+
+    // Simulate an old source counter at a catalog handoff. The physical
+    // graph, aggregate outcome and replay positions are still current.
+    const manager = db.core.index_manager;
+    const generation = manager.coverageGenerationForIndex("knowledge").?;
+    const scope = blk: {
+        var plan = try manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        break :blk try @import("artifact_producer_readiness.zig").localScopeAlloc(a, "knowledge", "relations_v1", plan.plan());
+    };
+    defer a.free(scope);
+    const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, generation, "produced");
+    defer a.free(key);
+    try db.core.store.delete(key);
+    manager.invalidateWritePlanSnapshot();
+    {
+        // Staging a restored projection can open it without a producer.
+        // No new pending replay or audit acknowledgement is possible then.
+        const runtime = db.enrichment_runtime.?;
+        db.enrichment_runtime = null;
+        defer db.enrichment_runtime = runtime;
+        try db.drainLocalSourceRecoveryForIdle(.{ .explicit_idle = true });
+        try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+        try std.testing.expect(db.local_source_completion_audit_generation != manager.writePlanGeneration());
+        try std.testing.expect(try db.indexRepairIdForIndex(a, "knowledge") == null);
+    }
+    {
+        // Waiting behind a resident audit must honor cancellation without
+        // spending its wake request or claiming this generation as audited.
+        const producer = &db.artifact_producer_scheduler;
+        producer.wake();
+        try std.testing.expect(producer.flight.tryLock());
+        defer producer.flight.unlock();
+        const canceled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Canceled, db.drainLocalSourceRecoveryForIdle(.{
+            .explicit_idle = true,
+            .cancellation = .fromAtomic(&canceled),
+        }));
+        try std.testing.expect(producer.wake_requested.load(.acquire));
+        try std.testing.expect(db.local_source_completion_audit_generation != manager.writePlanGeneration());
+    }
+    // A repair catalog can have a whole inspection page of paused jobs
+    // before a newly admitted consumer. Leave the resident cursor alone.
+    const paused = 8 * DB.index_repair_inspections_per_execution_slot;
+    try seedTestSourceDirectory(&db, paused, false);
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, paused), (try db.indexRepairIntentSummary(a)).paused);
+
+    // A background page after the explicit drain must not discover fresh
+    // work and close the graph gate. Require the original serving generation.
+    db.artifact_producer_scheduler.wake();
+    _ = try db.advanceArtifactProducerWorkPage();
+    try std.testing.expectEqual(@as(usize, 0), try db.ensureGeneratedCoverageRecoveryIntents(a));
+    try std.testing.expect(try db.indexRepairIdForIndex(a, "knowledge") == null);
+    try std.testing.expectEqual(generation, manager.coverageGenerationForIndex("knowledge").?);
+    const edges = try db.getEdges(a, "knowledge", "note", "uses", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("target", edges[0].target);
 }
 
 test "producer readiness local receipt migration serves the published text checkpoint across restart" {
@@ -212282,6 +212749,154 @@ test "grouped sources production yields across producer replacement and resumes 
     try std.testing.expect(Probe.called);
     try std.testing.expect(try db.runGroupSourceSlice());
     try std.testing.expect(db.group_source_owner.state.submitted > 0);
+}
+
+test "producer readiness local receipt migration grouped graph survives reopen and retires stale primary debt" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("grouped-graph-receipts");
+    defer directory.cleanup();
+    const options = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    };
+    const cfg = types.IndexConfig{
+        .name = "facts",
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations","path":"$","nodes":{"source":"{{ _item.source }}","target":"{{ _item.target }}"},
+        \\ "edge":{"edge_id":"{{ _doc.key }}","type":"links"}}}
+        ,
+    };
+    const Check = struct {
+        fn serving(db: *DB, generation: u64, target: []const u8) !void {
+            const alloc = std.testing.allocator;
+            // Check the first physical read before a status call can refresh admission.
+            const edges = try db.getEdges(alloc, "facts", "thread", "links", .out);
+            defer graph_mod.GraphIndex.freeEdges(alloc, edges);
+            try std.testing.expectEqual(@as(usize, 1), edges.len);
+            try std.testing.expectEqualStrings(target, edges[0].target);
+            try std.testing.expect(@import("group_source_identity.zig").isAnchor(edges[0].owner_document));
+            try std.testing.expectEqual(@as(u64, 2), try db.primaryDocCount(alloc));
+            try std.testing.expect(try db.indexGenerationAdmitted("facts", generation));
+            try std.testing.expect(try db.indexRepairIdForIndex(alloc, "facts") == null);
+            try std.testing.expect(!try db.generatedCoverageReplayNeeded(alloc));
+        }
+    };
+    var generation: u64 = undefined;
+    {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .field = "text" } });
+        try db.addEnrichment(.{ .name = "relations", .kind = .asset, .source_artifact_name = "turns", .content_type = "application/json", .producer_json = "{\"type\":\"copy\"}" });
+        try db.addIndex(cfg);
+        generation = db.indexGeneration(cfg.name).?;
+        // Only the ordered concatenation of both rows describes a graph fact.
+        // The copy producer consumes the private unit's text as JSON.
+        const first =
+            \\{"thread":"t","ordinal":1,"text":"[{\"source\":\"thread\","}
+        ;
+        const second =
+            \\{"thread":"t","ordinal":2,"text":"\"target\":\"before\"}]"}
+        ;
+        try db.batch(.{ .writes = &.{
+            .{ .key = "one", .value = first },
+            .{ .key = "two", .value = second },
+        }, .sync_level = .write });
+        try db.runUntilIdle();
+        try Check.serving(&db, generation, "before");
+    }
+    {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        const changed =
+            \\{"thread":"t","ordinal":2,"text":"\"target\":\"after\"}]"}
+        ;
+        try db.batch(.{ .writes = &.{.{ .key = "two", .value = changed }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try Check.serving(&db, generation, "after");
+
+        // A previous audit could journal a primary-row repair for this
+        // grouped source. Only the existing projection may satisfy it here.
+        const id = try db.createGenerationRepairIntentAtTarget(a, cfg, .replay_artifact_unavailable, 0, 0, null, null, .complete, .initial_build);
+        try std.testing.expectEqual(id, (try db.indexRepairIdForIndex(a, cfg.name)).?);
+        try std.testing.expect(!try db.indexGenerationAdmitted(cfg.name, generation));
+        const result = try db.advanceIndexRepairIntent(a, id, .{ .source_replay_only = true });
+        try std.testing.expect(result.repaired);
+        try Check.serving(&db, generation, "after");
+    }
+}
+
+test "producer readiness local receipt migration mixed graph still repairs its document source" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("mixed-graph-receipts");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .field = "text" } });
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .source_artifact_name = "turns", .content_type = "application/json", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addEnrichment(.{ .name = "link", .kind = .asset, .field = "direct", .content_type = "application/json" });
+    try db.addIndex(.{
+        .name = "mixed",
+        .kind = .graph,
+        .config_json =
+        \\{"sources":[
+        \\ {"artifact":"summary","path":"$","nodes":{"source":"{{ _item.source }}","target":"{{ _item.target }}"},"edge":{"type":"mentions","edge_id":"{{ _doc.key }}"}},
+        \\ {"artifact":"link","path":"$","nodes":{"source":"{{ _doc.key }}","target":"{{ _item.target }}"},"edge":{"type":"quotes","edge_id":"{{ _doc.key }}"}}]}
+        ,
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "first", .value =
+        \\{"thread":"t","ordinal":1,"text":"[{\"source\":\"thread\",","direct":[{"target":"a"}]}
+        },
+        .{ .key = "second", .value =
+        \\{"thread":"t","ordinal":2,"text":"\"target\":\"grouped\"}]","direct":[{"target":"b"}]}
+        },
+    }, .sync_level = .write });
+    try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    const epoch = manager.coverageGenerationForIndex("mixed").?;
+    const readiness = @import("artifact_producer_readiness.zig");
+    const scope = blk: {
+        var plan = try manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        try std.testing.expect(readiness.localGroupConfiguration(plan.plan(), "summary") != null);
+        try std.testing.expect(readiness.localGroupConfiguration(plan.plan(), "link") == null);
+        break :blk try readiness.localScopeAlloc(a, "mixed", "link", plan.plan());
+    };
+    defer a.free(scope);
+    const marker = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, epoch, "produced");
+    defer a.free(marker);
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+    try db.core.store.delete(marker);
+    manager.invalidateWritePlanSnapshot();
+    try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+    try db.runUntilIdle();
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+    try std.testing.expect(try db.indexRepairIdForIndex(a, "mixed") == null);
+    try std.testing.expectEqual(epoch, manager.coverageGenerationForIndex("mixed").?);
+    const value = try db.core.store.get(a, marker);
+    defer a.free(value);
+    try std.testing.expectEqual(@as(u64, 2), try internal_keys.decodeDerivedCoverageOutcomeCount(value));
+    for ([_][]const u8{ "thread", "first" }, [_][]const u8{ "mentions", "quotes" }, [_][]const u8{ "grouped", "a" }) |source, edge_type, target| {
+        const edges = try db.getEdges(a, "mixed", source, edge_type, .out);
+        defer graph_mod.GraphIndex.freeEdges(a, edges);
+        try std.testing.expectEqual(@as(usize, 1), edges.len);
+        try std.testing.expectEqualStrings(target, edges[0].target);
+    }
+    var plan = try manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try db.privacyLocalIndexSourcesComplete(a, &read, "mixed", .graph, plan.plan()));
 }
 
 test "grouped sources production publishes private units incrementally across delete and reopen" {

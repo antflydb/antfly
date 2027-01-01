@@ -648,7 +648,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi native allocator proof",
         "capi native recovery agenda",
         "capi native logical generations",
-        "capi native close bounds proof work",
+        "capi native close",
         "capi native text queries",
         "capi native replacement wait",
         "capi native full-text index dropped",
