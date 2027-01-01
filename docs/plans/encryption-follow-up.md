@@ -765,6 +765,22 @@ while voters are down. The 165 focused checks (log `faccc3ba29eb`)
 and all 303 offline CI cases (log `787219a6e964`) passed. Packaged
 cold recovery remains a separate check.
 
+The separate encrypted-volume authorization run on the same CLI passed
+28 of 29 cases in 1,548.49 s (log `9221d8095165`). The SQL context
+source on an existing document did not produce a visible result within
+60 s. The HTTP 503 in the log does not establish the worker outcome.
+`7d72abe238` keeps the read deadline, stops on the first denial and
+records only status and counts for a stalled publication. All 14
+focused fixture checks passed (log `b872f29d84fd`).
+
+With all eight backup admission results required, 742 release and
+checkpoint checks passed (log `97c6d604d8e0`). The 100 CI selectors
+ran 313 tests with network and subprocess launches blocked (log
+`d781037abda8`). Retained receipts, checkpoint archives, standby
+rewrap and voter recovery passed 555 checks and 31 subtests (log
+`a56b7b49defe`). The operation and plan schemas passed 19 checks
+in the locked scripts environment (log `b462a26fdf47`).
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
