@@ -166,6 +166,29 @@ in 944.68 s. Report `340a669509bf` matched the expected cases and
 tool fingerprints. The container used loopback clusters and a simulated
 GCS audit. No hosted backup or cloud identity participated.
 
+### Installed clients and remote auth
+
+After merging #2105, the TypeScript SDK, embedded binding and Better Auth
+adapter built with Node 24.16.0 and pnpm 11.10.0. Adapter type checking
+passed. The Mac checks used the pre-merge CLI `a78022f51d89` and embedded
+library `10ef6a3863be`. The current TypeScript source used the locked
+Better Auth 1.7.14 dependency. These checks exercise SDK behavior with the
+specified binaries. They do not constitute a new database upgrade run.
+
+| Selection | Result | Log digest prefix |
+| --- | --- | --- |
+| SDK SQL | 126 passed | `666e1639504f` |
+| Adapter, enterprise and workers | 264 passed | `184e87e9c727` |
+| Embedded integration including upstream | 119 passed | `f402275a8ccc` |
+| Remote adapter including upstream | 113 passed | `fcc1cb1afb6d` |
+| Native OAuth, SCIM and revocation | 1 passed | `791e1eff008d` |
+| Installed SDK, adapter, embedded binding and darwin-arm64 package | Consumer smoke test passed | `eda8f70246c1` |
+
+Both integration suites include the upstream adapter cases. The installed
+consumer loaded the packaged library without an environment override.
+It used the public npm registry with dependency installation scripts
+disabled. No published Antfly package was modified.
+
 ### Linux SQL session registration
 
 The [Better Auth remote job](https://github.com/antflydb/antfly/actions/runs/53182109830/job/164726031305)
@@ -186,6 +209,12 @@ in component log `d09c83d00100`. The four
 [remote Vitest cases](../../ts/packages/better-auth/test/remote.test.ts)
 passed on the second CLI in an offline Linux container with Node 24.16.0
 in 52.04 s, log `7d9cc5bbf3a6`.
+
+A separate emulated x86_64 Linux run of the upstream adapter suite
+passed 94 of 109 cases, log `fb615a939d3f`. Six exceeded the upstream
+30-second limit. Nine reported that authentication storage was
+unavailable. The native Mac run passed these cases with their original
+deadlines. This does not establish the cause of the Linux failures.
 
 The same Linux build produced eight runtime and storage archives,
 manifest `65bb3ec8409f`. Both GNU readelf (`39f3885d4584`) and LLVM
