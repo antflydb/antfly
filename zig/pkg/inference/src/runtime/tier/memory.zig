@@ -269,6 +269,12 @@ pub const SystemMemoryInfo = struct {
     /// Preserve only the emergency reserve inside that bounded view instead
     /// of applying dynamic host headroom a second time.
     live_admission_policy: LiveAdmissionPolicy = .dynamic_pressure,
+    /// This process's own physical footprint when the sample was taken, where
+    /// the probe measures it (macOS). It separates the memory other
+    /// processes occupy, which counts toward the node headroom kept for them,
+    /// from what this process already holds. Null keeps the full node
+    /// headroom on every sample.
+    process_footprint_bytes: ?usize = null,
 };
 
 pub const AvailabilityBasis = enum {
@@ -2834,7 +2840,12 @@ fn macosLiveAdmissionGrace(total_bytes: usize) usize {
 /// bounded remainder a second time. macOS supplies a system pressure
 /// percentage, with raw Mach page queues as a conservative fallback, and uses
 /// a smaller bounded grace window because its availability sample omits some
-/// reclaimable memory.
+/// reclaimable memory. When the macOS sample carries this process's footprint,
+/// the node headroom is the share of memory kept for the system and other
+/// processes: what they already occupy counts toward it, and the sample keeps
+/// back only its unused part (at least the grace window). Without the
+/// footprint every sample keeps the full node headroom back, which on a
+/// 36 GiB Mac refused a 21 GB load with 24 to 30 GB available.
 fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
     const available = info.available_bytes orelse return 0;
     if (info.live_admission_policy == .explicit_process_envelope)
@@ -2846,7 +2857,11 @@ fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
             @min(available, @max(mib(512), available / 2)),
         ),
         .macos_memory_pressure, .macos_reclaimable_pages => blk: {
-            const normal_capacity = available -| node_headroom;
+            const kept = if (info.process_footprint_bytes) |own| kept: {
+                const others = info.total_bytes -| available -| own;
+                break :kept @max(node_headroom -| others, macosLiveAdmissionGrace(info.total_bytes));
+            } else node_headroom;
+            const normal_capacity = available -| kept;
             const emergency_reserve = @min(
                 available,
                 @max(mib(512), available / 4),
@@ -3439,6 +3454,10 @@ fn probeSystemMemoryInfoMacos() ?SystemMemoryInfo {
             .macos_memory_pressure
         else
             .macos_reclaimable_pages,
+        .process_footprint_bytes = blk: {
+            const footprint = platform.process_memory.pressureSnapshot().footprint_bytes;
+            break :blk if (footprint == 0) null else @intCast(footprint);
+        },
     };
 }
 
@@ -5106,6 +5125,29 @@ test "macOS live admission does not double reserve stable node headroom" {
     _ = try controller.tryReserveLiveCapacityWithInfo(mib(256), info);
     try std.testing.expectEqual(mib(1152), controller.live_capacity_bytes);
     controller.releaseLiveReservation(mib(256));
+}
+
+test "macOS live admission counts memory other processes occupy toward the node headroom" {
+    // A 36 GiB Mac with 24 GB available before a 21 GB load: others occupy
+    // more than the 9 GiB node headroom, so only the grace window stays back.
+    const total = gib(36);
+    const before_load: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = 24_000_000_000, .availability_basis = .macos_memory_pressure, .process_footprint_bytes = mib(300) };
+    try std.testing.expectEqual(macosLiveAdmissionGrace(total), liveHostAdmissionReserve(before_load));
+    try checkLiveHostMemoryWithInfo(before_load, 21_000_000_000);
+    // Without the footprint the full headroom stays back and the load is refused.
+    var unmeasured = before_load;
+    unmeasured.process_footprint_bytes = null;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, checkLiveHostMemoryWithInfo(unmeasured, 21_000_000_000));
+    // Others occupying 4 GiB leave 5 GiB of the headroom unused: that stays back.
+    const quiet: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = gib(31), .availability_basis = .macos_memory_pressure, .process_footprint_bytes = gib(1) };
+    try std.testing.expectEqual(gib(5), liveHostAdmissionReserve(quiet));
+    // This process holding most of the memory does not count as others: the
+    // headroom the others have not used stays back.
+    const loaded: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = gib(8), .availability_basis = .macos_memory_pressure, .process_footprint_bytes = gib(22) };
+    try std.testing.expectEqual(gib(3), liveHostAdmissionReserve(loaded));
+    // Scarcity keeps the emergency reserve.
+    const scarce: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = mib(640), .availability_basis = .macos_reclaimable_pages, .process_footprint_bytes = gib(20) };
+    try std.testing.expectEqual(mib(512), liveHostAdmissionReserve(scarce));
 }
 
 test "macOS live admission bounds grace capacity for large loads" {
