@@ -908,8 +908,6 @@ def _merge_and_rejoin(
     )
     assert original, cluster.debug_logs()
     before = _ranges(cluster, original)
-    first = {large: documents[large]}
-    backups._seed_cluster_docs_when_writable(cluster, session, table, first)
     endpoint = cluster.data_api_urls[0]
     read_statement = partial(
         backups._restored_split_statement,
@@ -918,7 +916,13 @@ def _merge_and_rejoin(
         table,
         admission_log=cluster.data_log_paths[0],
     )
-    floor = read_statement(original[1], first, previous={})
+    # A full placement roster can precede statement admission on a newly
+    # mounted owner. Require an empty, ordered cut across every shard before
+    # submitting the first batch. Carry its floor through the entire merge.
+    floor = read_statement(original[1], {})
+    first = {large: documents[large]}
+    backups._seed_cluster_docs_when_writable(cluster, session, table, first)
+    floor = read_statement(original[1], first, floor=floor, previous={})
     backups._seed_online_merge_setup_docs(
         cluster, session, table, {key: documents[key] for key in generated}
     )
