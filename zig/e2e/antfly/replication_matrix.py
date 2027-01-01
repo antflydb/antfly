@@ -290,6 +290,8 @@ RECOVERY_ROLES = {
             "test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-donor-lost-ack-{engine}]",
         )
     },
+    "test_online_merge_recovery.py::test_pending_coordinator_begin_confirms_original_batch"
+    "[pending_coordinator-{engine}]": {"data": (_BATCH, _READ_DOCUMENT)},
     **{
         "test_online_merge_recovery.py::test_active_dag_merge_after_two_splits"
         f"[{role}-snapshot-{{engine}}]": {

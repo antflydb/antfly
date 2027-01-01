@@ -2357,6 +2357,74 @@ def test_dag_activation_probe_does_not_probe_its_own_forwarded_requests():
     assert fault.stale_acquire == (409, "GraphConstraintRevisionChanged")
 
 
+class PendingBeginFault(OwnerLinkFault):
+    """Withhold one applied coordinator reply until a status probe returns."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.probed = threading.Event()
+        self.coordinator = None
+        self.accepted = []
+        self.transactions = set()
+        self.phases = []
+        self.prepared = set()
+
+    def block(self, index, body):
+        return False
+
+    def observe_request(self, body):
+        with self.lock:
+            if not self.coordinator or not body.get("_fault_path", "").endswith(
+                "/txn-prepare"
+            ):
+                return
+            identity = self.transaction_identity(body)
+            if identity and identity[0] == self.coordinator[0]:
+                if not self.prepared:
+                    self.phases.append("prepare")
+                self.prepared.add(identity[1])
+
+    def observe_response(self, index, body, response):
+        path = body.get("_fault_path", "")
+        if not path.endswith("/txn-status") or response.status_code != 200:
+            return
+        with self.lock:
+            if (
+                self.coordinator == self.transaction_identity(body)
+                and not self.prepared
+            ):
+                self.phases.append(response.json().get("status"))
+                self.probed.set()
+
+    def drop_reply(self, index, body):
+        if (
+            not body.get("_fault_path", "").endswith("/txn-begin")
+            or body.get("source_producer") != "ordinary"
+            or body.get("retain_terminal") is not False
+            or len(body.get("participants", ())) < 2
+        ):
+            return False
+        with self.lock:
+            identity = self.transaction_identity(body)
+            if not identity:
+                return False
+            # A follower receives the complete roster too. Only a second
+            # acceptance at the original group can confirm the coordinator.
+            self.transactions.add(identity[0])
+            if self.coordinator and self.coordinator != identity:
+                return False
+            self.accepted.append(body.copy())
+            self.phases.append("begin")
+            if self.coordinator is not None:
+                return False
+            self.coordinator = identity
+            self.reply_dropped.set()
+        # Let the caller's real response deadline expire. Keep other
+        # connections open for the quorum read and matching confirmation.
+        self.probed.wait(10)
+        return True
+
+
 class BackupReplyFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
@@ -2796,6 +2864,8 @@ def inject_owner_link_fault(window, params, monkeypatch):
         "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
+    elif window == "pending_coordinator":
+        fault_type = PendingBeginFault
     elif window == "partition_child_receipt":
         fault_type = PartitionBirthFault
     elif window == "ocr_stage":
@@ -3182,6 +3252,61 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
 @pytest.fixture
 def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
     return three_by_three_backup_cluster
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["pending_coordinator"], indirect=True)
+def test_pending_coordinator_begin_confirms_original_batch(
+    faulted_merge_cluster, owner_link_fault
+):
+    cluster = faulted_merge_cluster
+    fault = owner_link_fault
+    table = "pending_coordinator"
+    rows = {"0:left": {"value": 7}, "z:right": {"value": 8}}
+    with requests.Session() as session:
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 2}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        with cluster.additional_data_frontend() as (ingress, _, gateway):
+            for key in rows:
+                assert backups._seed_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    {key + "-warm": {"value": 0}},
+                    api_url=ingress,
+                )
+            # Issue exactly one public mutation, with no retained request key.
+            response = session.post(
+                f"{ingress}/tables/{table}/batch",
+                json={"inserts": rows, "sync_level": "write"},
+                timeout=40,
+                allow_redirects=False,
+            )
+            assert gateway.poll() is None
+            assert fault.reply_dropped.is_set(), response.status_code
+            assert response.status_code == 201, (response.status_code, response.text)
+            assert response.json()["inserted"] == len(rows)
+            assert fault.phases == ["begin", "pending", "begin", "prepare"]
+            assert len(fault.accepted) == 2 and fault.accepted[0] == fault.accepted[1]
+            assert len(fault.transactions) == 1
+            assert len(fault.prepared) == 2
+        for key, expected in rows.items():
+            actual = wait_until(
+                lambda key=key: backups._lookup_doc_from_url(
+                    session,
+                    cluster.data_api_urls[1],
+                    table,
+                    key,
+                    consistency="read_index",
+                ),
+                timeout_s=20,
+            )
+            assert actual == expected, cluster.debug_logs()
 
 
 @backups.both_replication_backends
