@@ -70173,6 +70173,14 @@ pub const DB = struct {
             try reduce(self.db, requests, scoped, collected orelse result.*, self.aggregationContext(&domain), result);
         }
 
+        // Capture and predicate resolution must agree on the ordinal domain.
+        // A member or derived text source cannot attest a document filter.
+        fn sharesDocumentFilter(self: *const TextStatement, req: types.SearchRequest) bool {
+            const source = self.source orelse return false;
+            return self.asset == null and self.member_source == null and self.parent_source == null and
+                !self.mixed_members and source.selected_field == null and RankedStatement.sharesPrimaryForTextFilters(req);
+        }
+
         fn primaryReader(self: *TextStatement) *TextStatement {
             if (self.peers.len == 0) return self;
             const i = RankedStatement.primaryComponent(self.request) orelse return self;
@@ -71289,9 +71297,7 @@ pub const DB = struct {
                 // ordinal domain at capture. An unindexed predicate must use
                 // that transaction, including for rows present only in a
                 // vector list. Never infer a parent mask from a member index.
-                const shared_primary = !background and !statement.scope_bound and
-                    reader.asset == null and reader.member_source == null and reader.parent_source == null and
-                    !reader.mixed_members and reader.source.?.selected_field == null and sharesPrimaryForTextFilters(request);
+                const shared_primary = !background and !statement.scope_bound and reader.sharesDocumentFilter(request);
                 const shared = resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named) catch |err| switch (err) {
                     // A field may be stored without exact postings (for
                     // example an analyzed string). Evaluate on the pinned
@@ -72664,8 +72670,14 @@ pub const DB = struct {
         // A named document embedding maps each permitted ordinal to at
         // most one posting on the pinned primary. Chunk and unit members
         // need a separate one-to-many mapping before accepting predicates.
+        const same_primary = if (req.full_text) |query| blk: {
+            const text = reader orelse break :blk false;
+            const primary = req.primary_text_index_name orelse break :blk false;
+            break :blk query != .match_all and primary.len != 0 and text.sharesDocumentFilter(req) and
+                std.mem.eql(u8, text.source.?.name, primary) and std.mem.eql(u8, req.index_name orelse primary, primary);
+        } else true;
         const document_filter = frontier.fenced and !entry.memberBacked() and entry.embedding_names.len == 1 and
-            req.full_text == null and req.full_text_queries.len == 0 and req.sparse_queries.len == 0 and
+            same_primary and req.full_text_queries.len == 0 and req.sparse_queries.len == 0 and
             req.sparse == null and req.query == .match_all and req.aggregations_json.len == 0;
         return !entry.has_pdf_page_members and entry.embedding_names.len <= 1 and req.dense_queries.len == 1 and
             ((req.return_mode == .member and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source) or
@@ -116733,6 +116745,18 @@ test "storage.db snapshot admission binds sparse document embeddings to one prod
     seed.index_alias_fences = &fences;
     var permitted = try TestSparseStatement.capture(&db, seed);
     defer permitted.deinit();
+    // An unmatched lexical arm supplies the model query but no hits.
+    // The filtered vector still ranks against that same retained parent.
+    var scored = seed;
+    scored.index_name = "full_text_index_v0";
+    scored.primary_text_index_name = scored.index_name;
+    scored.full_text = .{ .match = .{ .field = "body", .text = "unmatched" } };
+    var ranked = try TestSparseStatement.capture(&db, scored);
+    defer ranked.deinit();
+    var suppressed = scored;
+    suppressed.exclusion_query_json = scored.filter_query_json;
+    var excluded_ranked = try TestSparseStatement.capture(&db, suppressed);
+    defer excluded_ranked.deinit();
     try t.expect(permitted.reader.source == null);
     try t.expectEqualStrings("full_text_index_v0", permitted.reader.parent_source.?.name);
     var excluded = seed;
@@ -116821,9 +116845,22 @@ test "storage.db snapshot admission binds sparse document embeddings to one prod
     try permitted.validateDelivery(a);
     try blocked.validateDelivery(a);
     try restricted.validateDelivery(a);
+    try ranked.validateDelivery(a);
+    var ranked_page = try ranked.searchShard(a, &.{&.{}});
+    defer ranked_page.result.deinit();
+    try t.expectEqual(1, ranked_page.result.hits.len);
+    const candidate = ranked_page.result.hits[0];
+    try t.expectEqualStrings("parent", candidate.id);
+    try t.expectEqualStrings("terms", candidate.artifact_ref.?.name);
+    var suppressed_page = try excluded_ranked.searchShard(a, &.{&.{}});
+    defer suppressed_page.result.deinit();
+    try t.expectEqual(0, suppressed_page.result.hits.len);
     try TestAudiencePublication.record(&db, "terms", "t:2");
     try t.expectError(error.Forbidden, restricted.validateDelivery(a));
     try t.expectError(error.Forbidden, permitted.validateDelivery(a));
+    try t.expectError(error.Forbidden, ranked.validateDelivery(a));
+    try t.expectError(error.Forbidden, excluded_ranked.validateDelivery(a));
+    try t.expectError(error.Forbidden, ranked.searchShard(a, &.{&.{}}));
     try t.expectError(error.Forbidden, blocked.validateDelivery(a));
     try t.expectError(error.Forbidden, TestSparseStatement.capture(&db, seed));
     try t.expectError(error.Forbidden, pin.validateDelivery(a));
@@ -215730,6 +215767,16 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     seed.filter_query_json = "{\"match\":{\"field\":\"body\",\"text\":\"topaz\"}}";
     var granted = try Capture.open(&db, seed);
     defer granted.deinit();
+    // An unmatched lexical arm supplies the model query but no hits.
+    // The filtered vector still ranks against that same retained parent.
+    var scored = seed;
+    scored.full_text = .{ .match = .{ .field = "body", .text = "unmatched" } };
+    var ranked = try Capture.open(&db, scored);
+    defer ranked.deinit();
+    var suppressed = scored;
+    suppressed.exclusion_query_json = scored.filter_query_json;
+    var excluded_ranked = try Capture.open(&db, suppressed);
+    defer excluded_ranked.deinit();
     var excluded = seed;
     excluded.exclusion_query_json = seed.filter_query_json;
     var blocked = try Capture.open(&db, excluded);
@@ -215738,6 +215785,12 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     ambiguous.primary_text_index_name = seed.primary_text_index_name;
     ambiguous.filter_query_json = seed.filter_query_json;
     try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, ambiguous));
+    ambiguous.full_text = scored.full_text;
+    ambiguous.index_name = scored.index_name;
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, ambiguous));
+    var mismatched = scored;
+    mismatched.primary_text_index_name = "different";
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, mismatched));
     const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "parent", "public_dense");
     defer a.free(key);
     try db.core.store.delete(key);
@@ -215788,6 +215841,16 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     const derived = try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, base, "public_dense");
     defer a.free(derived);
     try t.expectError(error.DenseSnapshotNeedsPrimary, DB.DenseSnapshotExecutor.resolveKey(null, a, entry, derived));
+    try ranked.validateDelivery(a);
+    var ranked_page = try ranked.searchShard(a, &.{&.{}});
+    defer ranked_page.result.deinit();
+    try t.expectEqual(1, ranked_page.result.hits.len);
+    const candidate = ranked_page.result.hits[0];
+    try t.expectEqualStrings("parent", candidate.id);
+    try t.expectEqualStrings("public_dense", candidate.artifact_ref.?.name);
+    var suppressed_page = try excluded_ranked.searchShard(a, &.{&.{}});
+    defer suppressed_page.result.deinit();
+    try t.expectEqual(0, suppressed_page.result.hits.len);
     try TestAudiencePublication.record(&db, "dense_chunks", "t:2");
     try db.requirePublicationAudienceAt(try retained.vectors[0].documentReadTxn(), audience);
     try t.expectError(error.Forbidden, retained.validateDelivery(a));
@@ -215801,6 +215864,9 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     try t.expectError(error.Forbidden, document.searchShard(a, &.{}));
     try t.expectError(error.Forbidden, Capture.open(&db, projected));
     try t.expectError(error.Forbidden, granted.validateDelivery(a));
+    try t.expectError(error.Forbidden, ranked.validateDelivery(a));
+    try t.expectError(error.Forbidden, excluded_ranked.validateDelivery(a));
+    try t.expectError(error.Forbidden, ranked.searchShard(a, &.{&.{}}));
     try t.expectError(error.Forbidden, blocked.validateDelivery(a));
     try t.expectError(error.Forbidden, Capture.open(&db, seed));
     try t.expectError(error.Forbidden, Capture.open(&db, req));
