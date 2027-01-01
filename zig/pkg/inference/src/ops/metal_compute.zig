@@ -8836,6 +8836,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             deviceRouteDecline("experts", "block-scaled-shape");
             return null;
         }
+        // The kernels read one fused gate/up matrix; three separate expert
+        // matrices (Qwen4's NVFP4 checkpoint layout) are CUDA's.
+        if (request.separate_gate_up) {
+            deviceRouteDecline("experts", "block-scaled-separate-gate-up");
+            return null;
+        }
         const gate_up: metal_runtime.RoutedBlockScaledFfn.Weights = .{
             .values = ptr(request.w1) orelse return null,
             .scales = ptr(request.gate_up_scales orelse return null) orelse return null,
