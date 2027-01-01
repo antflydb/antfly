@@ -33,6 +33,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+import requests
 import test_backup_restore
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
@@ -133,6 +134,19 @@ def _cypher_public_endpoint(cluster):
     return f"{leader.scheme}://{leader.hostname}:{leader.port}"
 
 
+def _assert_catalog_cleanup(cluster):
+    # The scripts write through the owner or the first gateway. Check a
+    # different gateway for orphaned graph definitions and backing tables.
+    for collection in ("graphs", "tables"):
+        response = requests.get(
+            f"{cluster.data_api_urls[1]}/{collection}",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=15,
+        )
+        response.raise_for_status()
+        assert response.json() == [], collection
+
+
 def _metadata_work_owner_index(cluster):
     if cluster.backend == "raft":
         leader = urlsplit(cluster.metadata_leader_public_url())
@@ -182,6 +196,7 @@ def test_authenticated_cypher_postimage_policy_on_replicated_owners(
             + cluster.debug_logs()
         )
         assert expected in result.stdout
+    _assert_catalog_cleanup(cluster)
 
 
 @test_backup_restore._replication_backends(auth_enabled=True)
@@ -214,6 +229,7 @@ def test_authenticated_cypher_storage_contract_on_replicated_owners(
         result.stdout + result.stderr + "\n" + cluster.debug_logs()
     )
     assert "Authenticated lossless Cypher storage contract passed" in result.stdout
+    _assert_catalog_cleanup(cluster)
 
 
 @test_backup_restore._replication_backends(auth_enabled=True)
@@ -329,6 +345,7 @@ def _verify_cypher_mutations(cluster, *, contract, preexisting_producers=False):
         + cluster.debug_logs()
     )
     assert f"Authenticated Cypher {contract} contract passed" in result.stdout
+    _assert_catalog_cleanup(cluster)
 
 
 @test_backup_restore._replication_backends(auth_enabled=True)
@@ -543,6 +560,7 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
     )
     for url in receipt_urls:
         receipt(url)
+    _assert_catalog_cleanup(cluster)
 
 
 @test_backup_restore._replication_backends(auth_enabled=True, data_voters=4)
@@ -821,3 +839,4 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
             call(f"/graphs/{graph}", method="DELETE")
         if created_table:
             call(f"/tables/{table}", method="DELETE")
+    _assert_catalog_cleanup(cluster)

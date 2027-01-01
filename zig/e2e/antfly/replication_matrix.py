@@ -144,6 +144,20 @@ _RECOVERY_CASES = (
 RECOVERY_ROLES = {
     # A successful setup request alone cannot qualify a recovery workflow.
     **{
+        "test_cypher_cluster.py::test_" + case: {
+            "data": ("GET /db/v1/graphs", "GET /db/v1/tables"),
+        }
+        for case in (
+            "authenticated_cypher_across_replicated_owner_nodes[{engine}]",
+            "authenticated_cypher_mutations_on_replicated_owners[{engine}]",
+            "authenticated_cypher_postimage_policy_on_replicated_owners[{engine}]",
+            "authenticated_cypher_producer_postimages_on_replicated_owners[False-{engine}]",
+            "authenticated_cypher_producer_postimages_on_replicated_owners[True-{engine}]",
+            "authenticated_cypher_storage_contract_on_replicated_owners[{engine}]",
+            "cypher_receipt_recovers_owner_loss_during_index_visibility[{engine}]",
+        )
+    },
+    **{
         "test_catalog_resilience.py::test_" + case + "[{engine}]": {
             "data": ("GET /db/v1/cluster",),
         }
