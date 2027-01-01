@@ -25239,6 +25239,188 @@ architecture capture", "planned prompt chunks", "plain steps after a
 speculative", "decode state reserves KV ahead" and "CUDA prefill KV
 reservation".
 
+### Gemma 4 KV checkpoints on Metal planned decode (restore), 2027-01-01
+
+Branch `plan-2106-gemma-metal-am` (on 91c56be275). Stages A1 and A2 of
+the Metal port: a checkpoint exported by the CUDA route resumes on Metal
+planned decode. The fit (A3: shadow queries, FP64 fit, export) is not in
+this round; a Metal server refuses `prepare` in `validateAdmission`.
+
+**What failed.** Metal had no restore route. Four things stood in the way:
+
+1. The server refused every checkpoint request off CUDA (`backend_kind !=
+   .cuda` in the `native_transfer` gate), and `decoder_checkpoint`
+   admitted only a CUDA receiver (`supportsPhysicalRoute`,
+   `restoreAttentionMatchState`, `verifyRestoredAttentionMatch`, the
+   restore shadow's `initEmpty`). These were all comptime `enable_cuda`
+   or `backend.kind() != .cuda` checks.
+2. `decoder_storage.checkpointPool` built every checkpoint request's pool
+   with `backend = .cuda`, whatever owned the KV.
+3. The storage preflight (`allocationBytesWithControl`) and the exact F16
+   codec lived under `ops/cuda`, so a Metal build could not use them.
+4. There were no Metal kernels or Metal KV owner for a fitted cache. The
+   fitted rows are ragged: each head has its own rows, positions, coverage
+   ends and bias. The paged Metal slot storage cannot hold them.
+
+**Fixes.**
+
+- `decoder_checkpoint.Receiver` is the backend's checkpoint owner
+  (`cuda` or `metal`): revision, upload plus install, and activity. CUDA
+  also `prepares`; Metal restores only. Admission, restore and the
+  restore-parity check go through it. Export, clone and the fit stay
+  CUDA-only.
+- The preflight moved to `runtime/kv/attention_match_device_bytes.zig`,
+  and `half_exact.zig` to `runtime/kv`. `checkpointPool` takes the
+  backend. The server gate admits Metal.
+- New Metal programs (`src/tile/families/native/metal/attention_match_decode.metal`,
+  family `attention.match_decode`) port `attention_match_decode_kernels.cuh`:
+  split partials over F16 or F32 planes, a log-sum-exp merge, and an
+  append with a sticky non-finite status. Row visibility, softcap, bias
+  and the split layout follow the CUDA kernels. Sentinels are finite and
+  non-finite tests read exponent bits, so the programs hold under either
+  math mode. Pipelines come from the precise library. The dispatch entry
+  is `antfly_metal_decode_runtime_attention_match_step`. It declares
+  every buffer range it reads or writes to the planned encoder, as the
+  transducer programs do.
+- `ops/metal/attention_match.zig` owns the Metal fitted cache:
+  - Each donor layer has five Shared planes (keys, values, bias,
+    positions, coverage ends), one ring capacity for all its heads.
+  - Per-head rows and ring starts stay on the host. They reach each launch
+    by value (`setBytes`), so a frame encoded ahead of the running one
+    reads its own copy and no table is shared between frames.
+  - Capacity is fixed at upload. A local layer gets its window plus 512
+    rows. A full-history layer gets its rows plus the request's admitted
+    appends (prompt suffix plus `max_tokens`). Nothing grows inside an open
+    frame, and an append past the admitted budget is refused
+    (`CompactionAppendLimit`).
+  - A write settles on the host at encode time (trim the local window,
+    advance rows and logical lengths) and then launches the append.
+    Because Metal re-encodes every planned step and replays none, no
+    per-step settle hook is needed.
+  - A shared layer, or the last rows of a chunk written through
+    `kvCacheWrite`, attends over the donor as it stands, which is its
+    state after this pass's append.
+  - The sticky status is read at the first donor's settle of each pass.
+    Unframed calls, and activity checks (after waiting for any submitted
+    frame), read it fenced.
+- `MetalKvStorage.attention_match` holds the binding. `kvCacheWriteOp`
+  and `gqaPagedAttentionIntoOp` (the single choke point for
+  `cacheAppendAttention`, `cacheAppendAttentionSpans`, `cacheAttention` and
+  `gqaPagedAttention`) route a bound sequence to it. A batch holding a
+  bound sequence is refused. While the binding exists, every paged hook
+  refuses with `UnsupportedAttentionMatchRoute` (suffix writes, gathers,
+  paged and reserved layers, commits, selected-KV repack, scoring), as do
+  shared prefix copies and capacity planning. The prepared decode owner
+  and the grouped append decline. Nothing can read or write pages the
+  fitted cache owns. Releasing the sequence, or tearing down the hook,
+  frees the binding and logs `attention_match_serving backend=metal` with
+  its counters. `truncateSequence` rolls back the latest appends, or
+  invalidates the binding if it cannot.
+- The route contract matches CUDA's: batch 1, no mask, bias or sink, at most
+  512 query rows, the donor's window, scale `1/sqrt(head_dim)`, no
+  softcap. Rotated (compressed) rows are refused at upload. Export with
+  `f32`, `f16` or `fp8` encoding.
+- `qualify_native_checkpoint_http.py` gains `--backend metal` (Metal
+  server, backend header `metal`, no CUDA tuning wrapper, ps-sampled RSS)
+  and `--import-only --reference-output <exporter evidence>`. The
+  import-only mode resumes another backend's checkpoint and requires the
+  exporter's same-process and appended continuations.
+
+**Evidence.**
+
+The checkpoint was exported on the GB10 by the CUDA route of this branch
+(b70a992fa9, ReleaseFast full install, shared lane, so a correctness
+run). It is E4B Q4_0, "violet-729" fact fixture, `f32` encoding (wire
+version 2): 8,189 logical tokens, compacted, global savings 1.83,
+189,355,836 bytes. The CUDA roundtrip passed in full (baseline, prepare,
+same-process, appended multi-chunk, SSE, prefix and checksum rejection,
+recovery, cross-process resume and append; every text "violet-729").
+Exporter peak was 4.04 GB RSS and 5.47 GB GPU. The same file was copied
+to stinkbug (M4 Max) and resumed by a Metal bench server of 6763e4ce75
+(ReleaseFast) with `--backend metal --import-only`:
+
+| Metal request (stinkbug) | HTTP | prompt / cached tokens | text | matches CUDA |
+|---|---|---|---|---|
+| resume, no append | 200 | 8,189 / 8,189 | "violet-729" | yes (same_process) |
+| resume with 1,437 appended tokens (6 chunks) | 200 | 9,626 / 8,189 | "violet-729" | yes (appended_multichunk) |
+| resume, SSE | 200 | 8,189 / 8,189 | "violet-729" | yes |
+| changed prefix | 400 `INVALID_KV_CHECKPOINT` | | | yes |
+| corrupted checksum | 400 `INVALID_KV_CHECKPOINT` | | | yes |
+| recovery after the rejections | 200 | 8,189 / 8,189 | "violet-729" | yes |
+
+Worker peak was 0.78 GB RSS (ps samples; Metal device allocations are
+unified memory and not separated here).
+
+Each resume logged `attention_match_resume backend=metal restored_tokens=8189
+... replayed_tokens=0`. When released, its binding logged
+`attention_match_serving backend=metal`:
+
+- Plain resume: `logical_tokens=8195 attention_calls=252
+  donor_appends=144 allocated_device_bytes=128262400 invalid=0`. That is
+  six decode passes, each through all 42 layers and its 24 donor
+  layers.
+- Appended resume: `logical_tokens=9632 attention_calls=409
+  donor_appends=288 allocated_device_bytes=151861760 invalid=0`. That is
+  the 1,437-row suffix in six prompt chunks, then six decode passes.
+
+With `ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS=1`, 1,163 of the 1,165
+paged attention calls of that run were inside a planned frame: decode steps
+(q=1) and prompt chunks (q=256 and 157), donor and shared layers, local
+(window 512, head dim 256) and global (head dim 512). The remaining two
+were outside a frame.
+
+The first resumed token comes from the checkpoint's saved logits, which
+restore returns unchanged (no forward), so those logits are equal by
+construction. Later tokens come from Metal forwards over the fitted
+cache; they match the CUDA continuation token for token here. No logit
+deltas past the first step were measured: token logprobs need grammar
+decoding, and the qualification requests do not use it.
+
+Tests on 6763e4ce75:
+
+- Metal, laptop (M4 Max), Debug, `-Dtest-architectures=gpt`:
+  - "attention match Metal": 3/3 passed. The first test runs 600 steps per
+    precision (F16, F32) of the two-donor fixture (compacted head with
+    bias ln 2, exact head, window-3 local layer; growth past 256 and 512
+    rows). It compares against an F64 host oracle within 2e-4 relative,
+    checks the local ring stays at window plus one, refuses an append past
+    the admitted budget, and checks the sticky non-finite status. The
+    second covers fresh restore: wrong sequence, length and revision,
+    precision mismatch, initial length, an extra sequence, a cancellation
+    and mutation matrix, allocation failure, success, a second restore
+    refused, activity, and release freeing the binding. The third covers
+    upload bounds and rollback.
+  - Also passed: "attention match device storage preflight" (2),
+    "checkpoint request admission", "Metal KV hook teardown".
+- CUDA, GB10, Debug, `-Dtest-architectures=gpt`, shared lane,
+  `ANTFLY_TEST_CUDA_REPEAT=1`: 192 selected, 162 passed, 30 skipped, 0
+  failed. The skips are Metal, PJRT and other families' tests. Peak was
+  0.62 GB RSS. The filters were the CUDA round's (`attention match`,
+  `attention_match`, "checkpoint shadow queries", "checkpoint request
+  admission", "request replay reaches architecture capture", "planned
+  prompt chunks", "plain steps after a speculative", "decode state
+  reserves KV ahead", "CUDA prefill KV reservation"), including "attention
+  match CUDA fitted attention settled per step replays..." and "...fresh
+  restore validates sequence...".
+- `zig build check -Dstrip=true` passes on macOS, and on the GB10 with and
+  without `-Dcuda=true`. `check_pruned_builds.sh` was not run: no Mac had
+  the disk for 68 builds this round.
+
+**Not done.**
+
+- A3, the fit on Metal (shadow-query capture, FP64 host fit through
+  Accelerate LAPACK, export). A Metal server refuses `prepare`
+  (`Receiver.prepares`). `snapshotAttentionMatchState`,
+  `collectAttentionMatchQueries`, `Shadow.init` (clone) and
+  `probeAttentionMatchFit` are still CUDA-only. A Metal `download`
+  (export of a restored cache) does not exist yet.
+- Rotated (compressed) rows on Metal (`rotate_queries`, packed rows): they
+  are refused at upload.
+- No timing was taken. The partial kernel is a straight port: one 256-row
+  tile per threadgroup, one SIMD group per row.
+- Logit deltas after the first step were not measured (see above).
+
+
 ## Native CPU kernels, round 6, 2026-12-31
 
 wolfspider M4 Max CPU (10 performance and 4 efficiency cores), ReleaseFast
@@ -26992,6 +27174,138 @@ length. Decode and texts are the same.
 
 All planned. Decode remains 2 to 4% behind llama.cpp this session. Per-kernel
 attribution is left to the successor.
+
+## Gemma 4 on Metal: the prefill grid by shape, served memory at depth, the greedy head on E2B, 2027-01-01
+
+Branch `plan-2106-gemma-metal`. stinkbug (M4 Max, 36 GB), ReleaseFast
+`bench-server` (`run`, preloaded, prompt cache off), served against
+`llama-server` 1.2.0 (`-fa on -np 1`, `-c` sized to the prompt), the same chat
+messages, warm. First token is the median wall time of `max_tokens` 1
+requests. A decode token is (65-token request − first token) / 64. Peak is
+`footprint`'s `phys_footprint_peak` of the serving process (the bench server's
+worker, not its supervisor; `/usr/bin/time -l` reports the supervisor's 9 MB).
+Every row is the planned route.
+
+### The one-dimensional prefill attention grid, by shape
+
+d1b0fb5cc8 made every prefill attention launch take a one-dimensional grid.
+That gains where several KV heads' threadgroups would otherwise be in flight
+together over a long history, and loses elsewhere. The entry now maps either
+grid to the same tile and head (`group = tg.x + tg.y * tiles`), and the launch
+picks the grid by `prefill_attention.linearGridFrom`: one dimension with more
+than one KV head and from 8,192 keys, otherwise `(tiles, heads)`. Each
+threadgroup's arithmetic is unchanged, so outputs are the same bit for bit.
+
+Sweep, one binary with the threshold as a measurement-only override, first
+token in ms (8 requests per cell over two interleaved rounds):
+
+| model, prompt tokens | linear always (d1b0fb5cc8) | 2D always (before it) | rule |
+| --- | ---: | ---: | ---: |
+| E4B, 190 | 109.4 | 109.4 | 109.5 |
+| E4B, 3,473 | 1,607.6 | 1,607.3 | 1,607.5 |
+| E4B, 8,063 | 3,783.5 | 3,783.5 | 3,783.9 |
+| E4B, 16,116 | 7,896.8 | 7,911.4 | 7,897.0 |
+| E4B, 32,223 | 17,270 | 17,438 | 17,268 |
+| E2B, 16,116 | 2,444.3 | 2,432.2 | 2D (one KV head) |
+| E2B, 32,223 | 5,894.2 | 5,869.3 | 2D (one KV head) |
+
+E2B's global layers have one KV head, and there the linear grid lost 12 to
+25 ms, so the rule also needs more than one KV head (5522fd1cbc). The A4B
+short-prompt loss (0.7 to 5 ms up to 3,477 tokens, 2026-12-31) is below the
+key threshold, so those prompts take the 2D grid again. The A4B re-check is
+queued.
+
+### Served E2B and E4B against llama.cpp at depth
+
+Base binary b1 (plan-2106 with the grid rule before the KV-head condition).
+ms; decode in ms per token; peak MB. Ours is the same text in both rounds; the
+llama.cpp text was not compared, because llama-server returned empty `content`
+without `--reasoning-budget 0`.
+
+| model, prompt tokens | ours: first / decode / peak | llama.cpp: first / decode / peak |
+| --- | --- | --- |
+| E2B, 190 | 39.2–39.9 / 6.68–6.74 / 896 | 42.0 / 7.12 / 331 |
+| E2B, 3,473 | 460.0–460.3 / 7.24–7.27 / 1,097 | 500.8 / 7.29 / 400 |
+| E2B, 32,223 | 5,892 / 8.39–8.58 / 1,208–1,240 | 7,664 / 9.71 / 643 |
+| E2B, 130,891 | 53,814 / 12.66 / 1,520 (single request) | 76,788 / 31.06 / 1,415 |
+| E4B, 190 | 109.0 / 11.45–11.54 / 1,104 | 119.9 / 11.62 / 411 |
+| E4B, 3,473 | 1,607.6–1,617.2 / 11.86–12.04 / 1,446–1,518 | 1,695.9 / 11.98 / 555 |
+| E4B, 32,223 | 17,274–17,293 / 13.95 / 2,046 | 19,595 / 14.94 / 1,071 |
+| E4B, 130,891 | 116,870 / 20.20 / 2,887 (single request) | 140,106 / 22.98 / 2,764 |
+| E2B image (285 / 292 tokens) | 211.6 / 6.78 / 915–922 | 200.4 / 7.08 / 1,467 (with the projector) |
+| E4B image | 318.7–319.2 / 11.81–11.84 / 1,119–1,125 | 320.7 / 11.84 / 1,633 |
+
+First token and decode are ahead of llama.cpp on every text row, and E4B's
+image first token is level. E2B's image first token is 5.6% behind. Audio
+through the server is refused (400: the chat route takes only image parts);
+llama.cpp's 761-token audio prompt takes 231.8 ms (E2B) and 507.6 ms (E4B) to
+the first token. Ours is not measured served.
+
+### Memory: what is above llama.cpp
+
+- **At the context limit, one request:** E2B 1,520 MB against 1,415 (+7.4%),
+  E4B 2,887 against 2,764 (+4.5%). Inside the bar.
+- **Back-to-back requests at depth:** the depth run's E2B 130k row peaked at
+  2,252 MB and E4B's at 4,983. A 1-token request followed by a 65-token one
+  needs 16 more tokens of KV. The Metal KV growth allocates new full-history
+  planes (six of 128 MB on E2B) before it retires the old ones, which hold no
+  live tokens by then (buffer trace: owned live 874 → 1,653 MB at that step).
+  Not fixed yet: retire the dead planes before allocating, or bucket the
+  reservation.
+- **Short prompts:** 886 MB (E2B) and 1,091 (E4B) at 190 tokens, against 331
+  and 411.
+  - The greedy head's Q4_0 proxy is 202 and 330 MB of that.
+  - Without it, E2B takes 684 MB and its decode goes from 6.67 to 6.78 ms a
+    token (llama.cpp 7.12), with the same tokens, so E2B now scores its head
+    exhaustively (82934202e2).
+  - E4B's decode without it goes from 11.16 to 11.75 (llama.cpp 11.62), so E4B
+    keeps the proxy until a head path holds that speed without it.
+  - The rest, in a `footprint` of the E2B worker without the proxy: 300 MB of
+    owned graphics memory, of which the buffer trace (≥4 MB) accounts for
+    72 MB, so about 230 MB are small buffers; 224 MB `MALLOC_LARGE`; 51 MB
+    `MALLOC_SMALL`; 51 MB `VM_ALLOCATE`. Not yet attributed.
+
+### The planned-access fence, audited
+
+The concurrent planned encoder (resident routed experts, A4B) trusts each
+operation's declared accesses for its first dispatch. An audit of the A4B
+decode and prefill operations found no live race. Four gaps were latent, and
+three are closed (ece770bd35):
+- The mapped MoE declares its shared expert workspace slots (gate, up, route
+  output).
+- Route reduce declares its ids and scale, which a resource-barrier schedule
+  would otherwise leave unordered.
+- The indirect grouped projection dispatch is fenced like a direct one.
+
+The routed prefill's raw dispatches sit between full barriers, so they stay
+as they are.
+
+### Not done
+
+- A4B: the dead resident-decode kernels. Kernel choices gated on the
+  thread-local `antfly_metal_resident_decode_request` are never set on the
+  served route. Measured on, one at a time (served, resident, same texts in
+  every arm, decode ms a token over 128 tokens after 797 / 3,477 / 8,067
+  prompt tokens, two interleaved rounds):
+
+  | arm | 797 | 3,477 | 8,067 |
+  | --- | ---: | ---: | ---: |
+  | served route (base) | 9.88 | 10.52 | 10.66 |
+  | paired hd256 local decode attention | 9.92 | 10.44 | 11.01 |
+  | fixed hd512 split-32 global decode attention (its pipeline needs `ANTFLY_INFERENCE_METAL_GQA_HD512_SPLIT32`) | 9.91 | 10.61 | 11.09 |
+  | both | 9.95 | 10.50 | 10.77 |
+
+  Neither wins, so both go, with their switches. A first single-round pass
+  (64 tokens) also had the shared-QKV input, the fused heads-into-pages write
+  (its pipeline is never created) and every flag-gated path on at once; none
+  moved decode beyond run-to-run spread (±0.15 ms). The flag's other users
+  (resident norms at 870 rows, expert-run matmul, long-chunk rows 896/166,
+  shared resident prefill slots) are prefill shape pilots; they and the flag
+  go with gemma4_logits.
+- The A4B short-prompt re-check with the grid rule.
+- The KV growth transient, the E4B head without the proxy, and the
+  short-prompt host heap.
+
 ## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
 
 Training moves onto plans (`PlanCompute` over `ComputeBackend`) like

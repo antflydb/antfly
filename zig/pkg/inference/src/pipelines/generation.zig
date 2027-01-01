@@ -12527,7 +12527,7 @@ test "CUDA prefill KV reservation keeps manager and storage counts aligned" {
 
 test "attention match checkpoint owner retains logical history without host KV mirrors" {
     const allocator = std.testing.allocator;
-    const config = decoder_storage.checkpointPool(.f16, .{
+    const config = decoder_storage.checkpointPool(.cuda, .f16, .{
         .family = .gemma,
         .num_hidden_layers = 2,
         .num_attention_heads = 2,

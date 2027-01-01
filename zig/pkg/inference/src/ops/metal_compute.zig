@@ -23,6 +23,7 @@ pub const VideoGatherInput = union(enum) {
 const deberta_family = @import("metal/families/deberta.zig");
 const gated_delta_core = @import("metal/gated_delta_core.zig");
 const transducer_core = @import("metal/transducer_core.zig");
+const attention_match_metal = @import("metal/attention_match.zig");
 const gemma4_family = @import("metal/families/gemma4.zig");
 const gliner_family = @import("metal/families/gliner.zig");
 const lightonocr_family = @import("metal/families/qwen35/lightonocr.zig");
@@ -30,6 +31,7 @@ const qwen3_family = @import("metal/families/qwen3.zig");
 test {
     _ = deberta_family;
     _ = gated_delta_core;
+    _ = attention_match_metal;
     _ = gemma4_family;
     _ = gliner_family;
     _ = lightonocr_family;
@@ -3573,6 +3575,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// own pointer.
     pub fn owns(cb: *const ops.ComputeBackend) bool {
         return cb.vtable == &vtable_impl or cb.vtable == &owned_vtable_impl;
+    }
+
+    /// Checkpoint restore inspects Metal state only through this receiver.
+    pub fn attentionMatchReceiver(cb: *const ops.ComputeBackend) ?*MetalCompute {
+        if (!owns(cb)) return null;
+        return @ptrCast(@alignCast(cb.ptr));
     }
     /// The chunked flash prefill for this model's paged prompts (scoped to
     /// the model's runtime rather than the process-wide opt-in).
@@ -29377,6 +29385,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (keys.manager != values.manager or keys.sequence_id != values.sequence_id or keys.layer_index != values.layer_index or
             keys.plane != .keys or values.plane != .values or rows == 0 or keys.kv_heads == 0 or keys.kv_heads * keys.head_dim != cols) return error.InvalidTensorShape;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (attention_match_metal.bindingFor(keys.kv_storage)) |found|
+            return attention_match_metal.write(self, found.owner, found.binding, keys.sequence_id, keys.layer_index, row, rows, k, v, keys.kv_heads, keys.head_dim);
         if (!metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime)) return error.UnsupportedOperation;
         const attention: ops.AttentionContext = .{
             .mode = if (rows == 1 and row > 0) .paged_decode else .paged_prefill,
@@ -29542,6 +29552,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 frame,                   on_frame,
             });
         }
+
+        // A sequence restored from a fitted checkpoint attends over its
+        // fitted cache; no paged route may read its owner.
+        if (try attention_match_metal.route(self, Q, K, V, attn_bias, attention, batch, num_heads, num_kv_heads, head_dim, destination)) |result| return result;
 
         const q_buf = toBuf(Q);
         const k_buf = toBuf(K);

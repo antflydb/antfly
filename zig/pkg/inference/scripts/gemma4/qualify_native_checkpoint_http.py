@@ -61,6 +61,10 @@ def server(args, label, evidence):
         for k, v in os.environ.items()
         if not k.startswith("ANTFLY_INFERENCE_ATTENTION_MATCH_")
     }
+    if getattr(args, "backend", "cuda") == "metal":
+        with metal_server(args, label, evidence, environment, capacity) as record:
+            yield record
+        return
     overrides = {
         "ANTFLY_INFERENCE_PREFERRED_BACKEND": "cuda",
         "ANTFLY_INFERENCE_REQUIRED_BACKEND": "cuda",
@@ -143,8 +147,8 @@ def server(args, label, evidence):
 
 def response_headers(response, record):
     headers = {k.lower(): v for k, v in response.getheaders()}
-    if headers.get("x-antfly-inference-backend") != "cuda":
-        raise AssertionError("missing CUDA attestation")
+    if headers.get("x-antfly-inference-backend") != record.get("backend", "cuda"):
+        raise AssertionError(f"missing {record.get('backend', 'cuda')} attestation")
     if int(headers.get("x-antfly-inference-pid", "0")) != record["worker_pid"]:
         raise AssertionError("worker changed")
     return headers
@@ -357,6 +361,169 @@ def reject_append_limit(args, body, record, prepared, label):
         raise AssertionError(f"append rejected for an unexpected reason: {result}")
 
 
+def _metal_children(pid):
+    out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    return [int(x) for x in out.stdout.split()]
+
+
+def _metal_group_alive(group):
+    out = subprocess.run(["pgrep", "-g", str(group)], capture_output=True, text=True)
+    return bool(out.stdout.split())
+
+
+def _metal_rss_bytes(pid):
+    out = subprocess.run(
+        ["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True
+    )
+    value = out.stdout.strip()
+    return int(value) * 1024 if value else None
+
+
+@contextlib.contextmanager
+def metal_server(args, label, evidence, environment, capacity):
+    """A Metal server on macOS: no CUDA tuning wrapper or CUDA sampler; the
+    worker is the controller's one child and peak RSS is sampled by ps."""
+    import threading
+
+    overrides = {
+        "ANTFLY_INFERENCE_PREFERRED_BACKEND": "metal",
+        "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
+        "ANTFLY_SERVER_DISABLE_CONTINUOUS_BATCHING": "1",
+    }
+    environment.update(overrides)
+    command = [
+        str(args.server.resolve()),
+        "run",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(args.port),
+        "--models-dir",
+        str(args.models_dir.resolve()),
+        "--max-concurrent-requests",
+        str(capacity),
+    ]
+    record = {
+        "backend": "metal",
+        "command": command,
+        "environment_overrides": overrides,
+        "requests": [],
+    }
+    evidence[label] = record
+    log_path = args.output.with_suffix("." + label + ".log")
+    with log_path.open("w") as log:
+        process = subprocess.Popen(
+            command,
+            env=environment,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        stop = threading.Event()
+        peak = {"peak_host_rss_bytes": 0, "samples": 0}
+        try:
+            wait_server_ready(process, log_path, args.port, timeout=300)
+            children = _metal_children(process.pid)
+            if len(children) != 1:
+                raise RuntimeError(f"expected one inference worker, found {children}")
+            record["worker_pid"] = children[0]
+
+            def sample():
+                while not stop.wait(0.5):
+                    rss = _metal_rss_bytes(record["worker_pid"])
+                    if rss is not None:
+                        peak["peak_host_rss_bytes"] = max(
+                            peak["peak_host_rss_bytes"], rss
+                        )
+                        peak["samples"] += 1
+
+            thread = threading.Thread(target=sample, daemon=True)
+            thread.start()
+            yield record
+        finally:
+            stop.set()
+            record["memory"] = peak
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=30)
+            deadline = time.monotonic() + 30
+            while _metal_group_alive(process.pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            record["stopped"] = True
+
+
+def import_only(args, evidence):
+    """Resume a checkpoint another backend exported (`--reference-output`,
+    that run's evidence): the same-process and appended continuations must
+    match the exporter's, prefix and checksum rejections must hold."""
+    reference = json.loads(args.reference_output.read_text())
+    exporter = reference["exporter"]
+    by_kind = {item["kind"]: item for item in exporter["requests"]}
+    prepared = by_kind["prepare"]["result"]
+    if sha256_file(args.checkpoint) != prepared["file_sha256"]:
+        raise AssertionError("checkpoint differs from the exporter's")
+    original = next(
+        iter(requests(args.model, "f16", [args.padding_lines], False, args.fixture))
+    )
+    public = copy.deepcopy(original)
+    public.pop("context_management")
+    public.pop("cache_dtype")
+    evidence["reference_exporter_backend"] = exporter.get("backend", "cuda")
+    with server(args, "importer", evidence) as record:
+        restored = resume(args, public, record, prepared, "cross_backend")
+        if canonical_choices(
+            by_kind["same_process"]["result"]["choices"]
+        ) != canonical_choices(restored["choices"]):
+            raise AssertionError("cross-backend resume changed the continuation")
+        if args.fixture == "fact" and "appended_multichunk" in by_kind:
+            appended = copy.deepcopy(public)
+            appended["messages"] += [
+                {"role": "assistant", "content": "Acknowledged."},
+                {
+                    "role": "user",
+                    "content": "This follow-up log entry has no changes.\n" * 128
+                    + "Retrieve the access code from the original log. Reply with only the access code.",
+                },
+            ]
+            restored_append = resume(
+                args, appended, record, prepared, "cross_backend_multichunk_append"
+            )
+            if canonical_choices(
+                by_kind["appended_multichunk"]["result"]["choices"]
+            ) != canonical_choices(restored_append["choices"]):
+                raise AssertionError("cross-backend append changed the continuation")
+            stream = copy.deepcopy(public)
+            stream["stream"] = True
+            resume(args, stream, record, prepared, "cross_backend_sse")
+        wrong = copy.deepcopy(public)
+        wrong["messages"][0]["content"] = (
+            "Changed prefix.\n" + wrong["messages"][0]["content"]
+        )
+        wrong["stream"] = True
+        resume(args, wrong, record, prepared, "wrong_prefix", 400)
+        size = args.checkpoint.stat().st_size
+
+        def corrupt(offset, block):
+            return (
+                block[:-1] + bytes([block[-1] ^ 1])
+                if offset + len(block) == size
+                else block
+            )
+
+        bad = copy.deepcopy(public)
+        bad["stream"] = True
+        resume(args, bad, record, prepared, "checksum_corruption", 400, corrupt)
+        resume(args, public, record, prepared, "recovery_after_rejections")
+    if sha256_file(args.checkpoint) != prepared["file_sha256"]:
+        raise AssertionError("checkpoint mutated")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", type=Path, required=True)
@@ -385,7 +552,16 @@ def main():
     parser.add_argument("--minimum-savings", type=float, default=1.5)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--backend", choices=["cuda", "metal"], default="cuda")
+    parser.add_argument(
+        "--import-only",
+        action="store_true",
+        help="resume --checkpoint exported by the run in --reference-output",
+    )
+    parser.add_argument("--reference-output", type=Path)
     args = parser.parse_args()
+    if args.import_only and args.reference_output is None:
+        parser.error("--import-only requires --reference-output")
     args.minimum_fp8_heads = (
         1 if args.encoding == "fp8" and args.expected_outcome == "compacted" else 0
     )
@@ -409,6 +585,26 @@ def main():
             Path(__file__).with_name("native_checkpoint_transport.py")
         ),
     }
+    evidence["backend"] = args.backend
+    if args.import_only:
+        try:
+            import_only(args, evidence)
+            evidence["passed"] = True
+        except Exception as error:
+            evidence["error"] = f"{type(error).__name__}: {error}"
+        finally:
+            args.output.write_text(json.dumps(evidence, indent=2) + "\n")
+        print(
+            json.dumps(
+                {
+                    "passed": evidence["passed"],
+                    "error": evidence.get("error"),
+                    "output": str(args.output),
+                }
+            ),
+            flush=True,
+        )
+        return 0 if evidence["passed"] else 1
     try:
         original = next(
             iter(requests(args.model, "f16", [args.padding_lines], False, args.fixture))

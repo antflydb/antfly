@@ -1828,6 +1828,8 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> gated_delta_step_pipeline;
     // Greedy transducer decoding (lib/tile transducer_step), made on first use.
     id<MTLComputePipelineState> transducer_step_pipelines[10];
+    // Fitted (attention matched) KV decode programs, made on first use.
+    id<MTLComputePipelineState> attention_match_pipelines[5];
     // Routed row GEMV over packed Q4_K / Q6_K experts, made on first use.
     id<MTLComputePipelineState> routed_row_gemv_q4_k_pipeline;
     id<MTLComputePipelineState> routed_row_gemv_q6_k_pipeline;
@@ -24692,6 +24694,186 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "}\n"
            // tile-codegen:end recurrence.transducer_step family
+           // tile-codegen:begin attention.match_decode family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// Ragged, bias- and coverage-aware attention over a fitted (attention\n"
+           "// matched) KV cache: the Metal form of attention_match_decode_kernels.cuh.\n"
+           "// A layer's heads share one ring capacity; head h's rows live at\n"
+           "// [h * capacity, (h + 1) * capacity) of each plane, starting at\n"
+           "// head_start[h] and wrapping. Row r is visible to query position qp when\n"
+           "// r < head_rows[h], coverage_end - 1 <= qp, position <= qp and, with a\n"
+           "// window, position >= qp - (window - 1). Scores are scale * q.k, an\n"
+           "// optional softcap, plus the row's bias. Partials are split-innermost\n"
+           "// [sum p.v (dim), sum p, max], merged by antfly_attention_match_merge.\n"
+           "// Sentinels are finite and non-finite tests read the exponent bits, so the\n"
+           "// programs hold under either math mode. Every launch uses 256 threads.\n"
+           "struct antfly_attention_match_params {\n"
+           "    uint query_heads, kv_heads, dim, splits;\n"
+           "    uint capacity, rows, first_position, window;\n"
+           "    float scale, softcap;\n"
+           "    uint reserved0, reserved1;\n"
+           "    uint head_rows[64];\n"
+           "    uint head_start[64];\n"
+           "};\n"
+           "constant float antfly_attention_match_floor = -3.402823466e+38f;\n"
+           "template<typename T>\n"
+           "inline void antfly_attention_match_partial(device const float *queries, device const T *keys, device const T *values,\n"
+           "    device const float *bias, device const uint *positions, device const uint *coverage_ends, device float *partials,\n"
+           "    constant antfly_attention_match_params &p, threadgroup float *scores, threadgroup uint *rows_at, threadgroup float *scratch,\n"
+           "    uint tid, uint lane, uint warp, uint split, uint query) {\n"
+           "    const uint kv_head = (query % p.query_heads) / (p.query_heads / p.kv_heads);\n"
+           "    const uint rows = p.head_rows[kv_head], start = p.head_start[kv_head];\n"
+           "    const uint qp = p.first_position + query / p.query_heads;\n"
+           "    const uint first = (p.window != 0u && qp >= p.window - 1u) ? qp - (p.window - 1u) : 0u;\n"
+           "    const ulong head_base = ulong(kv_head) * ulong(p.capacity);\n"
+           "    device const float *q = queries + ulong(query) * p.dim;\n"
+           "    for (uint r = warp; r < 256u; r += 8u) {\n"
+           "        const uint logical = split * 256u + r;\n"
+           "        const uint row = (start + logical) % p.capacity;\n"
+           "        bool visible = logical < rows;\n"
+           "        if (visible) {\n"
+           "            const uint end = coverage_ends[head_base + row], position = positions[head_base + row];\n"
+           "            visible = end != 0u && end - 1u <= qp && position <= qp && (p.window == 0u || position >= first);\n"
+           "        }\n"
+           "        float dot = 0.0f;\n"
+           "        if (visible) {\n"
+           "            device const T *k = keys + (head_base + row) * ulong(p.dim);\n"
+           "            for (uint d = lane; d < p.dim; d += 32u) dot = fma(q[d], float(k[d]), dot);\n"
+           "        }\n"
+           "        dot = simd_sum(dot);\n"
+           "        if (lane == 0u) {\n"
+           "            dot *= p.scale;\n"
+           "            if (p.softcap > 0.0f) dot = p.softcap * tanh(dot / p.softcap);\n"
+           "            scores[r] = visible ? dot + bias[head_base + row] : antfly_attention_match_floor;\n"
+           "            rows_at[r] = visible ? row : 0xffffffffu;\n"
+           "        }\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    scratch[tid] = scores[tid];\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint stride = 128u; stride > 0u; stride >>= 1u) {\n"
+           "        if (tid < stride) scratch[tid] = max(scratch[tid], scratch[tid + stride]);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    const float maximum = scratch[0];\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const float probability = (rows_at[tid] == 0xffffffffu || maximum <= -3.0e+38f) ? 0.0f : exp(scores[tid] - maximum);\n"
+           "    scores[tid] = probability;\n"
+           "    scratch[tid] = probability;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint stride = 128u; stride > 0u; stride >>= 1u) {\n"
+           "        if (tid < stride) scratch[tid] += scratch[tid + stride];\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    device float *out = partials + (ulong(query) * p.splits + split) * ulong(p.dim + 2u);\n"
+           "    if (tid == 0u) { out[p.dim] = scratch[0]; out[p.dim + 1u] = maximum; }\n"
+           "    for (uint d = tid; d < p.dim; d += 256u) {\n"
+           "        float sum = 0.0f;\n"
+           "        for (uint r = 0u; r < 256u; ++r) {\n"
+           "            const uint row = rows_at[r];\n"
+           "            if (row != 0xffffffffu && scores[r] != 0.0f) sum = fma(scores[r], float(values[(head_base + row) * ulong(p.dim) + d]), sum);\n"
+           "        }\n"
+           "        out[d] = sum;\n"
+           "    }\n"
+           "}\n"
+           "kernel void antfly_attention_match_partial_f16(device const float *queries [[buffer(0)]], device const half *keys [[buffer(1)]],\n"
+           "    device const half *values [[buffer(2)]], device const float *bias [[buffer(3)]], device const uint *positions [[buffer(4)]],\n"
+           "    device const uint *coverage_ends [[buffer(5)]], device float *partials [[buffer(6)]], constant antfly_attention_match_params &p [[buffer(7)]],\n"
+           "    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]],\n"
+           "    uint2 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup float scores[256];\n"
+           "    threadgroup uint rows_at[256];\n"
+           "    threadgroup float scratch[256];\n"
+           "    antfly_attention_match_partial<half>(queries, keys, values, bias, positions, coverage_ends, partials, p, scores, rows_at, scratch, tid, lane, warp, group.x, group.y);\n"
+           "}\n"
+           "kernel void antfly_attention_match_partial_f32(device const float *queries [[buffer(0)]], device const float *keys [[buffer(1)]],\n"
+           "    device const float *values [[buffer(2)]], device const float *bias [[buffer(3)]], device const uint *positions [[buffer(4)]],\n"
+           "    device const uint *coverage_ends [[buffer(5)]], device float *partials [[buffer(6)]], constant antfly_attention_match_params &p [[buffer(7)]],\n"
+           "    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]],\n"
+           "    uint2 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup float scores[256];\n"
+           "    threadgroup uint rows_at[256];\n"
+           "    threadgroup float scratch[256];\n"
+           "    antfly_attention_match_partial<float>(queries, keys, values, bias, positions, coverage_ends, partials, p, scores, rows_at, scratch, tid, lane, warp, group.x, group.y);\n"
+           "}\n"
+           "// One threadgroup per (query row, query head): the log-sum-exp merge of\n"
+           "// its split partials. A row with no visible key writes zeros.\n"
+           "kernel void antfly_attention_match_merge(device const float *partials [[buffer(0)]], device float *output [[buffer(1)]],\n"
+           "    constant antfly_attention_match_params &p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],\n"
+           "    uint query [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup float scratch[256];\n"
+           "    const ulong width = ulong(p.dim + 2u);\n"
+           "    device const float *part = partials + ulong(query) * p.splits * width;\n"
+           "    float maximum = antfly_attention_match_floor;\n"
+           "    for (uint s = tid; s < p.splits; s += 256u) maximum = max(maximum, part[s * width + p.dim + 1u]);\n"
+           "    scratch[tid] = maximum;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint stride = 128u; stride > 0u; stride >>= 1u) {\n"
+           "        if (tid < stride) scratch[tid] = max(scratch[tid], scratch[tid + stride]);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    maximum = scratch[0];\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const bool any = maximum > -3.0e+38f;\n"
+           "    float mass = 0.0f;\n"
+           "    if (any) for (uint s = tid; s < p.splits; s += 256u) {\n"
+           "        const float split_max = part[s * width + p.dim + 1u];\n"
+           "        if (split_max > -3.0e+38f) mass += part[s * width + p.dim] * exp(split_max - maximum);\n"
+           "    }\n"
+           "    scratch[tid] = mass;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint stride = 128u; stride > 0u; stride >>= 1u) {\n"
+           "        if (tid < stride) scratch[tid] += scratch[tid + stride];\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    mass = scratch[0];\n"
+           "    for (uint d = tid; d < p.dim; d += 256u) {\n"
+           "        float value = 0.0f;\n"
+           "        if (mass > 0.0f) for (uint s = 0u; s < p.splits; ++s) {\n"
+           "            const float split_max = part[s * width + p.dim + 1u];\n"
+           "            if (split_max > -3.0e+38f) value = fma(part[s * width + d], exp(split_max - maximum), value);\n"
+           "        }\n"
+           "        output[ulong(query) * p.dim + d] = mass > 0.0f ? value / mass : 0.0f;\n"
+           "    }\n"
+           "}\n"
+           "// Append `rows` post-RoPE token-major F32 rows to each head's ring at\n"
+           "// (head_start + head_rows + r) % capacity, with bias 0, position\n"
+           "// first_position + r and coverage end position + 1. A non-finite value,\n"
+           "// or one past the F16 range for F16 planes, sets the sticky status and\n"
+           "// writes nothing for that element.\n"
+           "template<typename T>\n"
+           "inline void antfly_attention_match_append(device const float *keys_in, device const float *values_in, device T *keys, device T *values,\n"
+           "    device float *bias, device uint *positions, device uint *coverage_ends, device atomic_uint *status,\n"
+           "    constant antfly_attention_match_params &p, uint i, bool half_range) {\n"
+           "    const uint total = p.rows * p.kv_heads * p.dim;\n"
+           "    if (i >= total) return;\n"
+           "    const uint d = i % p.dim, h = (i / p.dim) % p.kv_heads, r = i / (p.dim * p.kv_heads);\n"
+           "    const float k = keys_in[i], v = values_in[i];\n"
+           "    const bool bad = (as_type<uint>(k) & 0x7f800000u) == 0x7f800000u || (as_type<uint>(v) & 0x7f800000u) == 0x7f800000u ||\n"
+           "        (half_range && (fabs(k) > 65504.0f || fabs(v) > 65504.0f));\n"
+           "    if (bad) { atomic_store_explicit(status, 1u, memory_order_relaxed); return; }\n"
+           "    const uint physical = (p.head_start[h] + p.head_rows[h] + r) % p.capacity;\n"
+           "    const ulong row = ulong(h) * ulong(p.capacity) + physical;\n"
+           "    keys[row * p.dim + d] = T(k);\n"
+           "    values[row * p.dim + d] = T(v);\n"
+           "    if (d == 0u) {\n"
+           "        bias[row] = 0.0f;\n"
+           "        positions[row] = p.first_position + r;\n"
+           "        coverage_ends[row] = p.first_position + r + 1u;\n"
+           "    }\n"
+           "}\n"
+           "kernel void antfly_attention_match_append_f16(device const float *keys_in [[buffer(0)]], device const float *values_in [[buffer(1)]],\n"
+           "    device half *keys [[buffer(2)]], device half *values [[buffer(3)]], device float *bias [[buffer(4)]], device uint *positions [[buffer(5)]],\n"
+           "    device uint *coverage_ends [[buffer(6)]], device atomic_uint *status [[buffer(7)]], constant antfly_attention_match_params &p [[buffer(8)]],\n"
+           "    uint i [[thread_position_in_grid]]) {\n"
+           "    antfly_attention_match_append<half>(keys_in, values_in, keys, values, bias, positions, coverage_ends, status, p, i, true);\n"
+           "}\n"
+           "kernel void antfly_attention_match_append_f32(device const float *keys_in [[buffer(0)]], device const float *values_in [[buffer(1)]],\n"
+           "    device float *keys [[buffer(2)]], device float *values [[buffer(3)]], device float *bias [[buffer(4)]], device uint *positions [[buffer(5)]],\n"
+           "    device uint *coverage_ends [[buffer(6)]], device atomic_uint *status [[buffer(7)]], constant antfly_attention_match_params &p [[buffer(8)]],\n"
+           "    uint i [[thread_position_in_grid]]) {\n"
+           "    antfly_attention_match_append<float>(keys_in, values_in, keys, values, bias, positions, coverage_ends, status, p, i, false);\n"
+           "}\n"
+           // tile-codegen:end attention.match_decode family
            // tile-codegen:begin reduce.gated_delta_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         ANTFLY_MSL_GDN_NORM(antfly_qwen35_norm, antfly_qwen35_params, 1, p.seq*p.value_heads, "", "0")
            // tile-codegen:end reduce.gated_delta_norm.0 family
@@ -47394,6 +47576,59 @@ int antfly_metal_decode_runtime_transducer_step(
         for (size_t i = 0; i < buffer_count; i++) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
         [encoder setBytes:params length:params_len atIndex:buffer_count];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(groups, 1, 1), MTLSizeMake(threads, 1, 1));
+        antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -8);
+    }
+}
+
+/// Attention over a fitted (attention matched) KV cache
+/// (attention_match_decode.metal): `kernel` 0 and 1 are the split partials
+/// over F16 and F32 planes, 2 the split merge, 3 and 4 the append into F16
+/// and F32 planes. Handles are the kernel's buffers in binding order with
+/// their byte lengths and whether the kernel writes them; `params` binds
+/// next. A grid of `groups_x` by `groups_y` threadgroups of 256 threads, in
+/// the planned encoder with declared ranges when a frame is open.
+int antfly_metal_decode_runtime_attention_match_step(
+    antfly_metal_decode_runtime *runtime, uint32_t kernel, void *const *handles, const size_t *offsets,
+    const size_t *lengths, const uint8_t *writes, uint32_t buffer_count, const void *params, size_t params_len,
+    uint32_t groups_x, uint32_t groups_y
+) {
+    static NSString *const names[5] = {
+        @"antfly_attention_match_partial_f16", @"antfly_attention_match_partial_f32", @"antfly_attention_match_merge",
+        @"antfly_attention_match_append_f16", @"antfly_attention_match_append_f32",
+    };
+    if (runtime == NULL || handles == NULL || offsets == NULL || lengths == NULL || writes == NULL || params == NULL ||
+        kernel > 4 || buffer_count == 0 || buffer_count > 8 || groups_x == 0 || groups_y == 0 || params_len == 0 || params_len > 4096) return -1;
+    @autoreleasepool {
+        if (runtime->attention_match_pipelines[kernel] == nil) {
+            id<MTLLibrary> library = runtime->precise_library != nil ? runtime->precise_library : runtime->library;
+            if (runtime->device == nil || library == nil) return -2;
+            runtime->attention_match_pipelines[kernel] = antfly_metal_make_pipeline(runtime->device, library, names[kernel]);
+            if (runtime->attention_match_pipelines[kernel] == nil) return -3;
+        }
+        id<MTLComputePipelineState> pipeline = runtime->attention_match_pipelines[kernel];
+        if (pipeline.maxTotalThreadsPerThreadgroup < 256) return -3;
+        id<MTLBuffer> buffers[8];
+        antfly_metal_planned_encoder_range accesses[8];
+        for (size_t i = 0; i < buffer_count; i++) {
+            if (handles[i] == NULL) return -4;
+            buffers[i] = (__bridge id<MTLBuffer>)handles[i];
+            if (offsets[i] > buffers[i].length || lengths[i] > buffers[i].length - offsets[i]) return -4;
+            if (antfly_metal_planned_range_make(buffers[i], offsets[i], lengths[i],
+                    writes[i] ? ANTFLY_METAL_PLANNED_RANGE_WRITE : ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[i], -4) != 0) return -4;
+        }
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command_buffer == nil) return -5;
+        if (!frame_owned) for (size_t i = 0; i < buffer_count; i++) if (antfly_metal_decode_runtime_retain_frame_resource(runtime, buffers[i]) != 0) return -6;
+        if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, buffer_count, -6) != 0) return -6;
+        BOOL encoder_owned = YES;
+        id<MTLComputeCommandEncoder> encoder = antfly_metal_scoped_compute_encoder_for(runtime, command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_OTHER, &encoder_owned);
+        if (encoder == nil) return -7;
+        antfly_metal_set_compute_pipeline(encoder, pipeline);
+        for (size_t i = 0; i < buffer_count; i++) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+        [encoder setBytes:params length:params_len atIndex:buffer_count];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(groups_x, groups_y, 1), MTLSizeMake(256, 1, 1));
         antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
         return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -8);
     }
