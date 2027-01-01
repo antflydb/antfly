@@ -3806,6 +3806,14 @@ than the equivalent QRA3 archive for this workload.
 Stripped ReleaseFast data and metadata servers from `f22a34c6e4` passed this
 gate. Both cold voters returned the original result and rejected the changed
 command. The selected local archive was 17,154 bytes.
+On January 1 the [matched trial server](#matched-release-trials-on-january-1)
+at `28185093af` also passed the windowed receipt check. Both cold voters
+replayed the original result and rejected a changed payload. The selected
+QRA4 archive held 13,822 bytes. During a separate 8 MiB transfer a full
+receiver deferred index admission. After space returned, the receiver
+replayed the original increment, applied a fresh one, and recovered all
+32 documents and full-text matches after restart.
+
 As a control, both cold voters built at `739c32ab75` returned the original
 outcome and passed the archive-cut check. The gate rejected their QRA3
 archive as expected. The servers used stripped ReleaseFast binaries.
@@ -4101,6 +4109,16 @@ return the counter at exactly two before and after retry. At each cold
 quorum, including after the repair donor goes offline, both gateways replay
 every live counter’s initial insert and subsequent increments. Each replay
 must return the original JSON response and leave the counter unchanged.
+
+The January 1 ReleaseFast run at `28185093af` passed 66 replacements on
+a shared macOS arm64 host. The four clients acknowledged 256 inserts and
+1,132 increments across the last 64 cutovers. Each cold majority checked
+all earlier activations and replayed every identified write. Voter 100
+missed all 64, caught up through voter 169, and recovered its next write
+with voter 168 after losing 169. The longest gap between acknowledgments
+was 6.013 seconds. This single-shard test checks recovery under load.
+The [matched trials](#matched-release-trials-on-january-1) used the same
+stripped server with local inference disabled.
 
 On December 29, a four-client run with `--replacement-count 66` passed
 on a shared macOS arm64 host. Across the 64 live cutovers, the clients

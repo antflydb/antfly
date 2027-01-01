@@ -947,6 +947,23 @@ one voter without changing the replicated route. A sealed voter that
 refuses admission triggers a routing refresh. Once submission is possible
 the caller must reconcile an uncertain result before replaying a write.
 
+Both distributed data servers use the [participant service](../../pkg/antfly/src/api/distributed_txn.zig)
+for transactions in the live catalog. If an ordinary, unretained
+coordinator loses its BEGIN reply before any PREPARE, the service can
+check the same group for a pending transaction. It then requires
+storage to accept the original fenced BEGIN again. The
+[durable record](../../pkg/antfly-embedded/src/storage/transactions.zig)
+must match the producer, timestamp, coordinator role, retention policy
+and ordered participant list. The second attempt spends the time left
+on the original deadline. A failed check preserves the first uncertain
+outcome, even when the confirmation definitely failed before dispatch.
+
+The [paired recovery case](../../e2e/antfly/test_online_merge_recovery.py)
+withholds an applied reply at the owner proxy. It requires a pending
+observation, matching coordinator confirmation and preparation on both
+shards from one public batch request. Private restore groups continue
+to use their local staging catalog.
+
 For ordinary document mutations the [mounted table](../../pkg/antfly/src/data/quepaxa_table.zig)
 pins one mount, samples a quorum prefix once per submission attempt and checks
 the receipt at that prefix. A durable identity can refer to a row written
@@ -1431,6 +1448,14 @@ work pages and cohort attestations retain the store signature and purpose
 checks. Checkpoint authority requires an administrator.
 
 ### Catalog routing and discovery
+
+A [data gateway](../../pkg/antfly/src/data/runtime.zig) that needs a
+linearizable table route shares the caller's deadline across metadata
+voters. When the budget allows more than 500 ms per voter, it caps the
+first pass at 500 ms each. A second pass can use the remaining budget.
+A successful reply must still prove the current route. Permission
+failures and cancellation end the lookup immediately. A single voter
+can use the entire budget from the first attempt.
 
 Both metadata processes register [the same catalog routes](../../pkg/antfly/src/metadata/http_server.zig).
 The [compact peer and planning views](../../pkg/antfly/src/metadata/compact_snapshot.zig)
@@ -2034,6 +2059,48 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### Hidden restore and graph publication
+
+An import page receipt proves the primary mutation and cursor. A later
+page may still carry artifacts. Before validation and publication, the
+[storage owner](../../pkg/antfly-embedded/src/storage/db/db.zig) checks
+that the generated dense indexes have successful producer outcomes or
+documented skips for every source row. For chunked embeddings it checks
+the number of physical vectors separately. Validation reads the counters
+in the transaction that would record the phase change.
+
+The [server tests](../../pkg/antfly/src/storage/server_db_integration_test.zig)
+replay each page twice through ordered application and standby ingress.
+If an imported vector lacks source evidence, the owner remains hidden
+after replay and cold reopen. A rejected validation leaves the ordered
+receipt or standby LSN on the last imported page. The same fixture
+checks that a LEANN graph copied from a foreign root needs an ordered
+record covering its bindings. An existing committed record can be
+reused only when it covers the installed graph and the publication
+guard verifies its baseline.
+
+### January 1 UTC managed document catch-up
+
+The [managed checkpoint test](../../e2e/antfly/test_managed_enrollment.py)
+ran with strict post-quantum transport under three catalog and data
+configurations. All three used Raft cohorts for the protected files.
+The test exercised checkpoint transfer after compaction, then
+reopened voters after shutdown and checked the recovered values and versions.
+
+| Catalog / ordinary data | Confirmed before transfer | Unknown before transfer | Confirmed after transfer |
+| --- | ---: | ---: | ---: |
+| Raft / Raft | 4,152 | 8 | 65 |
+| QuePaxa / Raft | 4,140 | 20 | 65 |
+| QuePaxa / QuePaxa | 4,159 | 1 | 65 |
+
+All 29 unknown writes were present after restart. Each had returned
+HTTP 409 with an explicit unknown outcome. The client read those keys
+without repeating any writes. The runs used the same stripped Debug
+binary at `69bd753468` with the test fixture from `1620962432`.
+Earlier runs missed the checkpoint deadline or the 4,096-confirmation
+threshold. These repeats establish recovery for the observed histories.
+They leave the frequency of deadline failures under load open.
+
 ### Matched data and metadata failover
 
 The [January 1 comparison](../../bench/consensus/README.md#matched-release-trials-on-january-1)
@@ -2059,7 +2126,10 @@ now cancels unpublished merges at dictionary and checksum boundaries.
 It discards the staged output and keeps the inputs eligible for merging.
 [Index admission](../../pkg/antfly-embedded/src/index.zig) and merge
 budgeting use section sizes. Local status reads compute exact term counts
-on demand and cache them on the immutable segment.
+on demand and cache them on the immutable segment. For v40 directories
+all blocks before the final pair have 48 entries each. Only the final
+pair can be rebalanced. The 16,384-term test bounds the number of range
+reads required for the count.
 
 An [applying voter](../../pkg/antfly/src/quepaxa/peer.zig) holds the
 replica lock. During that interval a fresh authenticated read probe can
@@ -2069,6 +2139,38 @@ must recover and apply the prefix. The [regression](../../bench/consensus/http_r
 stops one voter, stalls another during apply and then fails its storage
 callback. The reader recovers both decisions. The stalled voter retains
 its prior application cursor and its next probe observes a newer vote.
+
+A storage callback can hold a lease needed by that apply. Its capability
+probe can use the same published bound, including on the local voter.
+Every voter must still advertise the required decoder. A missing voter,
+an unsupported feature, or an occupied recorder outside apply gives
+the worker no permission to publish. When a statement audience check
+finds a busy reader, the worker waits without advancing its cursor and
+checks ownership again.
+
+The context callback keeps the storage owner alive until the consumer
+has finished. This prevents retiring the owner from inside its own
+enrichment task. When a catalog change invalidates a statement page,
+the [issuer](../../pkg/antfly/src/api/context_statement_transport.zig)
+returns a retryable failure. A new request checks the caller’s current
+permissions. The prior response cannot satisfy the new request.
+
+### Storage contention after a decision
+
+If the local writer is busy, a [QuePaxa reader](../../pkg/antfly/src/quepaxa/peer.zig)
+keeps the same quorum bound. It yields outside the voter lock for 1, 2,
+4 and then up to 8 ms at a time. Progress resets the delay. The retry
+budget remains at most 32 yields, or 239 ms of requested sleep. Time
+spent fetching entries and applying them is separate. The [HTTP regression](../../bench/consensus/http_replication_test.zig)
+holds the first of two entries busy for all 33 attempts and verifies
+that the reader collected exactly one quorum. After a new barrier the
+follower applies both entries in order.
+
+A [table writer](../../pkg/antfly/src/data/quepaxa_table.zig) waiting for
+a chosen slot uses the same delays within the original batch deadline.
+A canceled fresh row can return its completed result only when a
+nonblocking lookup proves the exact request, slot and command. Otherwise
+the caller must treat the outcome as unknown.
 
 ### Statement reads during application
 
