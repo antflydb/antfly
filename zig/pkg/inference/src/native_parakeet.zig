@@ -271,7 +271,7 @@ pub const Model = struct {
     /// windows while there is room (`runDecodeBatch`).
     encoders_busy: std.atomic.Value(usize) = .init(0),
     /// Metal: while any caller transcribes, the private scratch an encoder
-    /// forward releases is kept for the next one (`frameScratchMegabytes`,
+    /// forward releases is kept for the next one (`frame_scratch_megabytes`,
     /// `enterScratch`).
     frame_scratch: if (build_options.enable_metal) ?@import("ops/metal_compute.zig").MetalCompute.FrameScratchScope else void = if (build_options.enable_metal) null else {},
     /// The same for the decoder lane's runtime, whose decode forwards
