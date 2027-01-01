@@ -11254,32 +11254,80 @@ fn qwen35CausalDepthwiseConv1d(
     if (weight.len < channels * kernel) return error.InvalidTensorShape;
     if (state) |s| if (s.len != channels * kernel) return error.InvalidTensorShape;
 
-    for (0..seq_len) |t| {
-        for (0..channels) |c| {
-            var sum: f32 = 0;
-            for (0..kernel) |kk| {
-                const x = if (state != null and state_initialized) blk: {
-                    const combined_index = t + 1 + kk;
-                    if (combined_index < kernel) {
-                        break :blk state.?[c * kernel + combined_index];
-                    }
-                    const input_t = combined_index - kernel;
-                    if (input_t >= seq_len) break :blk @as(f32, 0);
-                    break :blk input[input_t * channels + c];
-                } else blk: {
-                    const padded_index: isize = @as(isize, @intCast(t)) + @as(isize, @intCast(kk)) + 1 - @as(isize, @intCast(kernel));
-                    if (padded_index < 0 or padded_index >= @as(isize, @intCast(seq_len))) break :blk @as(f32, 0);
-                    break :blk input[@as(usize, @intCast(padded_index)) * channels + c];
-                };
-                sum += x * weight[c * kernel + kk];
-            }
-            output[t * channels + c] = sum;
+    // Rows are independent: a long prefix splits them over the kernel pool.
+    // Each element keeps its sum order, and SiLU runs on whole rows whose
+    // starts are multiples of its vector width, so the bits are the serial
+    // loop's (a LightOnOCR-3 1k-token chunk spent its time on one core here).
+    const pool = @import("inference_linalg").pool;
+    const workers = @min(seq_len / 16, pool.cachedCpuCount(), pool.max_workers);
+    if (workers > 1 and channels % 64 == 0) {
+        var ranges: [pool.max_workers]DepthwiseConvRows = undefined;
+        var jobs: [pool.max_workers]pool.Job = undefined;
+        for (0..workers) |i| {
+            ranges[i] = .{ .input = input, .weight = weight, .state = state, .state_initialized = state_initialized, .output = output, .seq_len = seq_len, .channels = channels, .kernel = kernel, .first = i * seq_len / workers, .end = (i + 1) * seq_len / workers };
+            jobs[i] = .{ .fn_ptr = DepthwiseConvRows.run, .ctx = &ranges[i] };
         }
+        try pool.dispatchKernelJobs(null, jobs[0..workers]);
+    } else {
+        const all = DepthwiseConvRows{ .input = input, .weight = weight, .state = state, .state_initialized = state_initialized, .output = output, .seq_len = seq_len, .channels = channels, .kernel = kernel, .first = 0, .end = seq_len };
+        all.rows();
+        activations.silu(output);
     }
-    activations.silu(output);
 
     if (state) |s| updateConvHistory(input, s, state_initialized, seq_len, channels, kernel);
 }
+
+const DepthwiseConvRows = struct {
+    input: []const f32,
+    weight: []const f32,
+    state: ?[]f32,
+    state_initialized: bool,
+    output: []f32,
+    seq_len: usize,
+    channels: usize,
+    kernel: usize,
+    first: usize,
+    end: usize,
+
+    fn run(raw: *anyopaque) void {
+        const self: *const DepthwiseConvRows = @ptrCast(@alignCast(raw));
+        self.rows();
+        activations.silu(self.output[self.first * self.channels .. self.end * self.channels]);
+    }
+
+    fn rows(self: *const DepthwiseConvRows) void {
+        const input = self.input;
+        const weight = self.weight;
+        const state = self.state;
+        const state_initialized = self.state_initialized;
+        const output = self.output;
+        const seq_len = self.seq_len;
+        const channels = self.channels;
+        const kernel = self.kernel;
+        for (self.first..self.end) |t| {
+            for (0..channels) |c| {
+                var sum: f32 = 0;
+                for (0..kernel) |kk| {
+                    const x = if (state != null and state_initialized) blk: {
+                        const combined_index = t + 1 + kk;
+                        if (combined_index < kernel) {
+                            break :blk state.?[c * kernel + combined_index];
+                        }
+                        const input_t = combined_index - kernel;
+                        if (input_t >= seq_len) break :blk @as(f32, 0);
+                        break :blk input[input_t * channels + c];
+                    } else blk: {
+                        const padded_index: isize = @as(isize, @intCast(t)) + @as(isize, @intCast(kk)) + 1 - @as(isize, @intCast(kernel));
+                        if (padded_index < 0 or padded_index >= @as(isize, @intCast(seq_len))) break :blk @as(f32, 0);
+                        break :blk input[@as(usize, @intCast(padded_index)) * channels + c];
+                    };
+                    sum += x * weight[c * kernel + kk];
+                }
+                output[t * channels + c] = sum;
+            }
+        }
+    }
+};
 
 fn updateConvHistory(input: []const f32, s: []f32, state_initialized: bool, seq_len: usize, channels: usize, kernel: usize) void {
     for (0..channels) |c| {
@@ -11792,6 +11840,47 @@ test "LightOnOCR3 SIMD recurrent update matches scalar reference with tails and 
 }
 
 fn qwen35RmsNormGatedHost(
+    data: []f32,
+    gate: []const f32,
+    weight: []const f32,
+    eps: f32,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+) void {
+    // Rows are independent and each keeps its operation order: long
+    // prefixes split them over the kernel pool.
+    const pool = @import("inference_linalg").pool;
+    const workers = @min(rows / 16, pool.cachedCpuCount(), pool.max_workers);
+    if (workers > 1) {
+        const Rows = struct {
+            data: []f32,
+            gate: []const f32,
+            weight: []const f32,
+            eps: f32,
+            heads: usize,
+            head_dim: usize,
+            first: usize,
+            end: usize,
+            fn run(raw: *anyopaque) void {
+                const r: *const @This() = @ptrCast(@alignCast(raw));
+                const width = r.heads * r.head_dim;
+                qwen35RmsNormGatedRows(r.data[r.first * width .. r.end * width], r.gate[r.first * width .. r.end * width], r.weight, r.eps, r.end - r.first, r.heads, r.head_dim);
+            }
+        };
+        var ranges: [pool.max_workers]Rows = undefined;
+        var jobs: [pool.max_workers]pool.Job = undefined;
+        for (0..workers) |i| {
+            ranges[i] = .{ .data = data, .gate = gate, .weight = weight, .eps = eps, .heads = heads, .head_dim = head_dim, .first = i * rows / workers, .end = (i + 1) * rows / workers };
+            jobs[i] = .{ .fn_ptr = Rows.run, .ctx = &ranges[i] };
+        }
+        pool.dispatchKernelJobs(null, jobs[0..workers]) catch unreachable;
+        return;
+    }
+    qwen35RmsNormGatedRows(data, gate, weight, eps, rows, heads, head_dim);
+}
+
+fn qwen35RmsNormGatedRows(
     data: []f32,
     gate: []const f32,
     weight: []const f32,
