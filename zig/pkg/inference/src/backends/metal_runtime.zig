@@ -21538,6 +21538,7 @@ pub extern fn antfly_metal_decode_runtime_packed_delta_core_available(runtime: ?
 pub extern fn antfly_metal_decode_runtime_packed_delta_core_packed(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, meta: [*]const u32, tokens: usize, rows: usize, key_heads: usize, value_heads: usize) c_int;
 pub extern fn antfly_metal_decode_runtime_gated_delta_step(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, rows: u32, key_heads: u32, value_heads: u32, tiled: u32, sigmoid_gate: u32, eps: f32) c_int;
 pub extern fn antfly_metal_decode_runtime_transducer_step(runtime: ?*RawMetalDecodeRuntime, kernel: u32, handles: [*]const ?*anyopaque, offsets: [*]const usize, lengths: [*]const usize, writes: [*]const u8, buffer_count: u32, params: *const anyopaque, params_len: usize, groups: u32, threads: u32) c_int;
+pub extern fn antfly_metal_decode_runtime_attention_match_step(runtime: ?*RawMetalDecodeRuntime, kernel: u32, handles: [*]const ?*anyopaque, offsets: [*]const usize, lengths: [*]const usize, writes: [*]const u8, buffer_count: u32, params: *const anyopaque, params_len: usize, groups_x: u32, groups_y: u32) c_int;
 pub extern fn antfly_metal_decode_runtime_qwen35_core_device(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, seq: usize, key_heads: usize, value_heads: usize, dim: usize, kernel: usize, initialized: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_mrope_device(
     runtime: ?*RawMetalDecodeRuntime,

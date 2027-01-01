@@ -20165,7 +20165,9 @@ pub const Node = struct {
             break :blk 2;
         } else 1;
         if (native_transfer != null) {
-            if (backend_kind != .cuda or kv_dtype != .f16 or gpt_config.family != .gemma or !gpt_config.usesGemma4Channels() or
+            // CUDA prepares and restores; Metal restores (the pipeline refuses a
+            // Metal prepare in `decoder_checkpoint.validateAdmission`).
+            if ((backend_kind != .cuda and backend_kind != .metal) or kv_dtype != .f16 or gpt_config.family != .gemma or !gpt_config.usesGemma4Channels() or
                 effective_compiled_partition_backend != null or draft_model_for_generation != null or config.prompt_cache_enabled or
                 backend_selection.graph_mode_requested or graphModeEnabled())
                 return nativeCheckpointErrorResponse(ctx, error.UnsupportedAttentionMatchRoute);
@@ -20381,7 +20383,7 @@ pub const Node = struct {
         // and scheduler-batched ordinary generation keep their existing control.
         if (native_transfer != null) cb.execution_control = execution_control;
         var pool_config = if (native_transfer != null)
-            decoder_storage.checkpointPool(kv_dtype, gpt_config)
+            decoder_storage.checkpointPool(backend_kind, kv_dtype, gpt_config)
         else
             decoder_storage.generationPoolPlan(backend_kind, kv_dtype, &gpt_config);
 
