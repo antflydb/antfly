@@ -431,22 +431,7 @@ pub const MemoryModuleConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("embedder");
-        try jw.write(self.embedder);
-        try jw.objectField("field");
-        try jw.write(self.field);
-        if (self.read_mode) |value| {
-            try jw.objectField("read_mode");
-            try jw.write(value);
-        }
-        if (self.max_tokens) |value| {
-            try jw.objectField("max_tokens");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
