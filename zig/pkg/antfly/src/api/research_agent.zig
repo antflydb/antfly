@@ -31,6 +31,7 @@
 //! the durable job store) can carry forward.
 
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
 const record_reader = @import("antfly-json").records;
 const agent_tools = @import("agent_tools.zig");
 const retrieval_agent = @import("retrieval_agent.zig");
@@ -972,7 +973,7 @@ const Run = struct {
         self.llm_calls += outcome.llm_calls;
         self.tool_calls += outcome.tool_calls;
         const encoded = outcome.body catch |err| {
-            if (isRequestError(err) or (self.retry_connection_refusal and err == error.ConnectionRefused)) return err;
+            if (isRequestError(err) or (self.retry_connection_refusal and (err == error.ConnectionRefused or err == error.GeneratorConnectionRefused))) return err;
             sub.status = "failed";
             const finding = Finding{
                 .sub_question_id = sub.id,
@@ -1850,7 +1851,7 @@ pub fn execute(
         // A buffered transcript can already contain private evidence. A
         // denied read must drop the transcript instead of appending an error.
         if (retrieval_agent.abortsDerivation(err)) return err;
-        if (agent_context.failure(err)) |detail| {
+        if (agent_errors.failure(err)) |detail| {
             try active.emitValue(arena, query_runner.authorization, "error", detail.payload(err));
         } else try active.emitValue(arena, query_runner.authorization, "error", .{ .@"error" = @errorName(err) });
     }

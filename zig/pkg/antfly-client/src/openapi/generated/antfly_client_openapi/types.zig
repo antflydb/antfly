@@ -38797,7 +38797,7 @@ pub const QueryConflictError = union(enum) {
     }
 };
 
-/// A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
+/// A stable error for query policy, embeddings, reranking, generation, or decisions.
 pub const QueryDependencyError = struct {
     code: []const u8,
     message: []const u8,

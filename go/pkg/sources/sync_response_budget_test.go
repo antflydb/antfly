@@ -211,7 +211,7 @@ func TestSourceMergeAdaptsIdentityReadsWithoutReplayingWrite(t *testing.T) {
 	runner, connector, _ := runnerFixture(t)
 	client := &limitedSyncClient{SyncClient: runner.Publisher}
 	var items []Item
-	var keys []string
+	reads := &proofReadClient{SyncClient: client}
 	docs := map[string]Document{}
 	for i := 0; i < 3; i++ {
 		item := connector.inventory.Objects[0]
@@ -223,15 +223,23 @@ func TestSourceMergeAdaptsIdentityReadsWithoutReplayingWrite(t *testing.T) {
 		key, err := RecordKey(testSourceID, item.ID)
 		require.NoError(t, err)
 		docs[key] = doc
-		keys = append(keys, key)
 	}
-	writer, err := NewSyncWriterWithIdentity(client, "sources", testSourceID, "", items, true)
+	writer, err := NewSyncWriterWithIdentity(reads, "sources", testSourceID, "", items, true)
 	require.NoError(t, err)
 	writer.TrackPublicationProofs()
 	_, err = writer.Upsert(t.Context(), docs)
 	require.NoError(t, err)
 	require.Equal(t, 2, client.oversized)
-	require.NoError(t, writer.verifyRetainedIDs(t.Context(), keys))
+	// Preflight and post-merge readiness open separate views. Each reuses
+	// the first successful page’s view for its remaining IDs.
+	require.Equal(t, []string{"", "", "snapshot-1", "snapshot-1", "", "", "snapshot-1", "snapshot-1"}, reads.snapshots)
+	reads.snapshots = nil
+	result, err := writer.Finish(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, len(items), result.Skipped)
+	// The initial range query proves absence. Even after shrinking the
+	// first retained-ID page, the existence guard must reuse that proof.
+	require.Equal(t, []string{"", "snapshot-1", "snapshot-1", "snapshot-1", "snapshot-1"}, reads.snapshots)
 	resumed, err := NewSyncWriterWithIdentity(client, "sources", testSourceID, "", items, true)
 	require.NoError(t, err)
 	restored, err := resumed.RestorePublicationProofs(t.Context(), writer.PublicationProofs())
@@ -239,4 +247,88 @@ func TestSourceMergeAdaptsIdentityReadsWithoutReplayingWrite(t *testing.T) {
 	require.True(t, restored)
 	require.Equal(t, 4, client.oversized)
 	require.Equal(t, 1, client.writes)
+}
+
+// A retained view belongs to a single verification pass. Changing the positive
+// doc_id set does not require capturing the table again.
+type proofReadClient struct {
+	SyncClient
+	snapshots []string
+	firstView queryFreshness
+	failNew   bool
+	reply     string
+}
+
+func (c *proofReadClient) Query(ctx context.Context, table string, body []byte) ([]byte, error) {
+	var req struct {
+		Snapshot string `json:"remote_snapshot"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, err
+	}
+	c.snapshots = append(c.snapshots, req.Snapshot)
+	if req.Snapshot == "" && c.failNew && len(c.snapshots) > 1 {
+		return nil, &candidateBudgetError{&PublishHTTPError{Status: 422}}
+	}
+	raw, err := c.SyncClient.Query(ctx, table, body)
+	if err == nil && len(c.snapshots) == 1 {
+		_, c.firstView, err = decodeSyncPage(raw)
+	}
+	if err != nil || len(c.snapshots) == 1 || c.reply == "" {
+		return raw, err
+	}
+	return []byte(strings.Replace(string(raw), `"remote_snapshot":"snapshot-1"`, c.reply, 1)), nil
+}
+
+func TestPublicationProofRetainedReadScope(t *testing.T) {
+	runner, connector, _ := runnerFixture(t)
+	var items []Item
+	docs := map[string]Document{}
+	for i := range 130 {
+		item := connector.inventory.Objects[0]
+		item.ID = fmt.Sprintf("s3://job/%s/docs/p-%d.txt", testSourceID, i)
+		item.Path = fmt.Sprintf("p-%d.txt", i)
+		items = append(items, item)
+		key, err := RecordKey(testSourceID, item.ID)
+		require.NoError(t, err)
+		docs[key], err = Normalize(testSourceID, item, []byte("verified text"), Permissions{}, time.Now())
+		require.NoError(t, err)
+	}
+	first, err := NewSyncWriterWithIdentity(runner.Publisher, "sources", testSourceID, "", items, true)
+	require.NoError(t, err)
+	first.TrackPublicationProofs()
+	_, err = first.Upsert(t.Context(), docs)
+	require.NoError(t, err)
+
+	for _, tc := range []struct{ name, second string }{
+		{"one available capture", ""},
+		{"changed", `"remote_snapshot":"another"`},
+		{"missing", `"live_read":false`},
+		{"downgrade", `"live_read":true`},
+		{"ambiguous", `"remote_snapshot":"snapshot-1","live_read":true`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &proofReadClient{SyncClient: runner.Publisher, failNew: tc.second == "", reply: tc.second}
+			writer, err := NewSyncWriterWithIdentity(client, "sources", testSourceID, "", items, true)
+			require.NoError(t, err)
+			ok, err := writer.RestorePublicationProofs(t.Context(), first.PublicationProofs())
+			if tc.second != "" {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "snapshot-1")
+				require.False(t, ok)
+				require.Empty(t, writer.verified)
+				require.Len(t, client.snapshots, 2)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, []string{"", "snapshot-1", "snapshot-1"}, client.snapshots)
+			// Even the same writer must open a fresh view on a new pass.
+			client.snapshots = nil
+			ok, err = writer.RestorePublicationProofs(t.Context(), first.PublicationProofs())
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, []string{"", "snapshot-1", "snapshot-1"}, client.snapshots)
+		})
+	}
 }

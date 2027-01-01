@@ -8874,10 +8874,10 @@ export interface components {
              */
             retryable: true;
         };
-        /** @description A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies. */
+        /** @description A stable error for query policy, embeddings, reranking, generation, or decisions. */
         QueryDependencyError: {
             /** @enum {string} */
-            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
+            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "generator_transport_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
             message: string;
             /** @description The index the request named that the table does not declare (`index_not_found` only). */
             index?: string;
@@ -35216,7 +35216,7 @@ export interface components {
                 "application/json": components["schemas"]["QueryDependencyError"];
             };
         };
-        /** @description A query embedding or reranking provider returned an unusable response */
+        /** @description A query provider returned an unusable response or the connection to the generator failed. A generator transport failure does not establish whether the provider processed the request. */
         QueryBadGateway: {
             headers: {
                 [name: string]: unknown;
@@ -38257,6 +38257,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The generator connection failed or the generator returned an unusable response. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryDependencyError"] | components["schemas"]["Error"];
                 };
             };
             503: components["responses"]["AgentTemporarilyUnavailable"];

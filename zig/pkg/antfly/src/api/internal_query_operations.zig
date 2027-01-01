@@ -37,7 +37,9 @@ const query_contract = @import("antfly_local_sources").api_query_contract;
 const tables_api = @import("tables.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 
-pub fn normalizeQueryEmbeddingOperationalError(err: anyerror) ?anyerror {
+/// Only the embedder boundary knows that a socket, quota or provider failure
+/// belongs to query embedding. Keep cancellation and unrelated errors intact.
+pub fn embeddingProviderError(err: anyerror) anyerror {
     return switch (err) {
         error.ProviderTokenBudgetExceeded => error.QueryEmbeddingInputTooLarge,
         error.ProviderQuotaRegistryFull => error.QueryEmbeddingOverloaded,
@@ -48,15 +50,9 @@ pub fn normalizeQueryEmbeddingOperationalError(err: anyerror) ?anyerror {
         error.RemoteCapabilityDiscoveryTransient,
         error.RemoteCapabilitySelectorAbsent,
         error.TlsTransportReadFailed,
+        error.ResourceTemporarilyUnavailable,
+        error.ConcurrencyUnavailable,
         => error.EmbedTransientFailure,
-        error.InferenceAttributionDenied,
-        error.QueryEmbeddingInputTooLarge,
-        error.QueryEmbeddingOverloaded,
-        error.EmbedRateLimited,
-        error.EmbedTransientFailure,
-        error.EmbedUpstreamFailure,
-        error.Timeout,
-        => err,
         error.EmbedRequestFailed,
         error.EmptyEmbeddingResponse,
         error.InvalidEmbeddingResponse,
@@ -80,8 +76,23 @@ pub fn normalizeQueryEmbeddingOperationalError(err: anyerror) ?anyerror {
         error.TemporaryNameServerFailure,
         error.NameServerFailure,
         error.ConnectionTimedOut,
-        error.Canceled,
         => error.EmbedTransientFailure,
+        else => err,
+    };
+}
+
+/// Request handlers may recognize an already classified failure, but cannot
+/// infer which provider was called from an underlying transport error.
+pub fn queryEmbeddingOperationalError(err: anyerror) ?anyerror {
+    return switch (err) {
+        error.InferenceAttributionDenied,
+        error.QueryEmbeddingInputTooLarge,
+        error.QueryEmbeddingOverloaded,
+        error.EmbedRateLimited,
+        error.EmbedTransientFailure,
+        error.EmbedUpstreamFailure,
+        error.Timeout,
+        => err,
         else => null,
     };
 }
@@ -265,7 +276,7 @@ pub fn computeManagedQueryVector(
         ) catch |err| {
             if (options.admission) |admission| try admission.revalidate();
             if (err == error.InferenceCapabilitiesStale and attempt == 0) continue;
-            return err;
+            return embeddingProviderError(err);
         };
         defer prepared.deinit(alloc);
         var compute = QueryComputeContext{ .admission = options.admission, .prepared = &prepared, .text = text, .embedding_template = embedding_template, .retry_not_before_ns = options.retry_not_before_ns };
@@ -273,7 +284,7 @@ pub fn computeManagedQueryVector(
             if (options.admission) |admission| try admission.revalidate();
             // Never publish a different revision under the rejected cache key.
             if (err == error.InferenceCapabilitiesStale and attempt == 0) continue;
-            return err;
+            return embeddingProviderError(err);
         };
         errdefer alloc.free(result);
         if (options.admission) |admission| try admission.revalidate();
@@ -360,7 +371,7 @@ fn planAdmittedQuery(
     defer if (snapshot) |*value| planning.freeAdminSnapshot(value);
     const indexes_json = planning.indexes_json orelse (tables_api.findTableByName(&snapshot.?, table_name) orelse return error.TableNotFound).indexes_json;
     try admission.revalidate();
-    var runtime = try managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(alloc, indexes_json, .{
+    var runtime = managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(alloc, indexes_json, .{
         .admission_guard = if (admission.release != null) .{ .ptr = admission, .check = QueryAdmission.check } else null,
         .antfly_provider = planning.antfly_provider,
         .io = planning.io,
@@ -377,13 +388,14 @@ fn planAdmittedQuery(
         .provider_runtime = planning.provider_runtime,
         .remote_capability_cache = if (planning.provider_runtime) |runtime| &runtime.remote_capability_cache else null,
         .request_id = planning.request_id,
-    });
+    }) catch |err| return embeddingProviderError(err);
     defer runtime.deinit();
 
     if (allow_sparse and runtime.isSparseQueryIndex(index_name)) {
         _ = db_mod.enrichment_types.interactive_embed_inflight.fetchAdd(1, .monotonic);
         defer _ = db_mod.enrichment_types.interactive_embed_inflight.fetchSub(1, .monotonic);
-        const embedding = try runtime.embedSparseQuery(alloc, index_name, semantic_search, embedding_template, embedding_deadline_ns, planning.query_cancellation, planning.request_id, planning.retry_not_before_ns);
+        const embedding = runtime.embedSparseQuery(alloc, index_name, semantic_search, embedding_template, embedding_deadline_ns, planning.query_cancellation, planning.request_id, planning.retry_not_before_ns) catch |err|
+            return embeddingProviderError(err);
         return .{ .sparse = .{ .indices = embedding.indices, .values = embedding.values, .k = limit } };
     }
     return .{
@@ -464,6 +476,7 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
     };
     const FakeProvider = struct {
         calls: usize = 0,
+        failure: ?anyerror = null,
         revoked: bool = false,
         withdraw_on_dispatch: bool = false,
         stopped: std.atomic.Value(bool) = .init(false),
@@ -492,6 +505,7 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             if (self.withdraw_on_dispatch) self.revoked = true;
+            if (self.failure) |err| return err;
             const vectors = try inner_alloc.alloc([]f32, texts.len);
             errdefer inner_alloc.free(vectors);
             var initialized: usize = 0;
@@ -506,6 +520,7 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
         fn embedSparse(ptr: *anyopaque, inner_alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]db_embedder.SparseEmbedding {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.withdraw_on_dispatch) self.revoked = true;
+            if (self.failure) |err| return err;
             const batch = try inner_alloc.alloc(db_embedder.SparseEmbedding, 1);
             errdefer inner_alloc.free(batch);
             const indices = try inner_alloc.dupe(u32, &.{17});
@@ -617,6 +632,11 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
     const retry = try planSemanticQuery(guarded, alloc, "docs_a", "semantic_idx", "new question", null, 5);
     defer alloc.free(retry.vector);
     try std.testing.expectEqual(@as(usize, 6), provider.calls);
+
+    provider.failure = error.ConnectionRefused;
+    try std.testing.expectError(error.EmbedTransientFailure, planSemanticQuery(base, alloc, "docs_a", "semantic_idx", "refused", null, 5));
+    try std.testing.expectError(error.EmbedTransientFailure, planSemanticQueryKind(true, sparse, alloc, "docs_a", "lex", "refused", null, 5));
+    provider.failure = null;
 
     sparse.derived_release = guarded.derived_release;
     provider.withdraw_on_dispatch = true;

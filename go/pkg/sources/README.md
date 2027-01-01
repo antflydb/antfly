@@ -575,21 +575,25 @@ records or unrelated application keys. Hosted deployments still reserve source
 tables to protect their ACL markers.
 
 The writer first queries a bounded list of document identities using
-`{"query":{"doc_id":{"ids":["DOCUMENT_KEY"]}}}` and requires a successful fresh
-snapshot. It compares the complete normalized projection and content digest,
+`{"query":{"doc_id":{"ids":["DOCUMENT_KEY"]}}}` and requires an explicit read source.
+If the server returns a retained snapshot, the writer sends its token on every
+subsequent ID page in that pass, including smaller pages after a budget error.
+Each preflight, post-write check and new visibility poll starts fresh. A changed
+or ambiguous read source fails the pass. Lite can verify positive matches using
+live reads. The writer compares the complete normalized projection and content digest,
 including the outer ownership/filtering fields. Identical rows are verified
 without issuing a content merge, and keep their original `indexed_at`. Input
 text must match its normalized SHA-256 digest. Volatile enumeration positions
-are excluded. Mixed pages merge only the changed rows, with deletion disabled;
-those rows must pass the shared snapshot readiness barrier.
+are excluded. Mixed pages merge only the changed rows with deletion disabled.
+Those rows must pass the shared readiness check.
 
 Only a fully verified authoritative inventory can reconcile missing rows.
-After provider access/absence checks, a bounded fresh range query proves whether
-there are extra records. A clean range rechecks retained IDs in bounded fresh queries and finishes without a cleanup merge;
-otherwise the final scoped merge retains all verified IDs and a fresh query
-proves that cleanup is visible. Thus an unchanged sync sends no content or
-cleanup merges. Partial selections, failed reads and failed writes never
-reconcile missing rows. No-op results include verified rows in `Skipped`, with
+After checking provider access, the writer looks for extra records in the source
+range. If a retained snapshot shows none, the writer verifies every retained ID
+against the same snapshot and skips cleanup. Live reads cannot prove absence.
+If the read is live or finds extra records, a scoped merge keeps all verified
+IDs and a fresh query confirms cleanup. Partial selections, failed reads and
+failed writes never reconcile missing rows. No-op results include verified rows in `Skipped`, with
 no mutation cursor or range acknowledgement.
 
 Published queries get one attempt within the read deadline. Other read-only
