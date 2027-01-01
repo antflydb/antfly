@@ -851,9 +851,9 @@ pub const HfTokenizer = struct {
                     const byte = entries[lo].token[range.depth];
                     var hi = lo + 1;
                     while (hi < range.hi and entries[hi].token[range.depth] == byte) hi += 1;
-                    const child: u32 = std.math.cast(u32, nodes.items.len) orelse return error.OutOfMemory;
+                    const next_node: u32 = std.math.cast(u32, nodes.items.len) orelse return error.OutOfMemory;
                     try edge_bytes.append(allocator, byte);
-                    try edge_children.append(allocator, child);
+                    try edge_children.append(allocator, next_node);
                     try nodes.append(allocator, .{});
                     try ranges.append(allocator, .{ .lo = lo, .hi = hi, .depth = range.depth + 1 });
                     lo = hi;
@@ -866,8 +866,8 @@ pub const HfTokenizer = struct {
             }
             var trie: VocabTrie = .{};
             const root = nodes.items[0];
-            for (edge_bytes.items[root.first_edge..][0..root.edge_count], edge_children.items[root.first_edge..][0..root.edge_count]) |byte, child| {
-                trie.root[byte] = child;
+            for (edge_bytes.items[root.first_edge..][0..root.edge_count], edge_children.items[root.first_edge..][0..root.edge_count]) |byte, next_node| {
+                trie.root[byte] = next_node;
             }
             trie.nodes = try nodes.toOwnedSlice(allocator);
             errdefer allocator.free(trie.nodes);
