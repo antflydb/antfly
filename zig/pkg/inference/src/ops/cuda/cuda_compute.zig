@@ -29226,6 +29226,8 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
             begin = end;
         }
         if (begin != request.out_width) return error.InvalidShape;
+        // The forward's last kept restoration is used: the space goes.
+        if (request.restored == .last and self.restored_rows.items.len == 0) self.restore_space.releaseKept(&self.ctx);
     }
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
@@ -29324,6 +29326,18 @@ const RestoreSpace = struct {
         return try self.kept.borrowRange(self.used, bytes);
     }
 
+    /// Give the kept space back once a forward has used its last kept
+    /// restoration, so it is resident only while a wide append runs; the
+    /// next forward allocates it again at the size this one wanted. Not
+    /// while a graph is being captured (the queued projections that read
+    /// it are waited for first).
+    fn releaseKept(self: *RestoreSpace, ctx: *context_mod.CudaContext) void {
+        if (self.kept.ptr == 0 or ctx.debug_graph_capture_active) return;
+        ctx.synchronize() catch return;
+        self.kept.free(ctx);
+        self.used = 0;
+    }
+
     fn deinit(self: *RestoreSpace, ctx: *context_mod.CudaContext) void {
         self.scratch_buffer.free(ctx);
         self.kept.free(ctx);
@@ -29344,6 +29358,7 @@ fn takeRestoredRows(self: *CudaCompute, weight: *CudaTensor, first_row: u32, row
 fn freeRestoredRows(self: *CudaCompute) void {
     for (self.restored_rows.items) |*entry| if (entry.owned) releaseDeviceBuffer(self, &entry.buffer);
     self.restored_rows.clearRetainingCapacity();
+    self.restore_space.releaseKept(&self.ctx);
 }
 
 /// A zeroed BF16 tensor by a device fill on the stream: no host buffer, no
@@ -63952,6 +63967,8 @@ test "CUDA wide packed BF16 projections keep a restoration across calls with unc
         try std.testing.expectEqual(@as(usize, if (restored == .keep) 2 else 0), compute.restored_rows.items.len);
     }
     defer for (outputs) |values| a.free(values);
+    // The `.last` call used the last kept restoration: the space is gone.
+    try std.testing.expectEqual(@as(u64, 0), compute.restore_space.kept.ptr);
     try std.testing.expectEqualSlices(f32, outputs[0], outputs[1]);
     try std.testing.expectEqualSlices(f32, outputs[0], outputs[2]);
     // A narrow call frees whatever an interrupted forward kept.
