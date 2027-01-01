@@ -765,9 +765,8 @@ pub fn main(init: std.process.Init) !void {
             phases.model_load = elapsed(start);
         }
         const model = &resident.?;
-        var trainer = try training.Trainer.init(a, ctx, &model.blas, try model.trainingHead(), text.hidden_size, text.unpadded_vocab_size, opts.rank, @max(maxRows(train), maxRows(eval)), text.final_logit_softcapping, opts.seed);
+        var trainer = try training.Trainer.init(a, compute, &model.blas, try model.trainingHead(), text.hidden_size, text.unpadded_vocab_size, opts.rank, @max(maxRows(train), maxRows(eval)), text.final_logit_softcapping, opts.seed);
         defer trainer.deinit();
-        try trainer.enablePlan(a, compute);
         trainer.world = world;
         if (group) |*active| trainer.group = active;
         const hash_start = now();

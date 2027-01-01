@@ -67,33 +67,35 @@ test "CUDA frozen vocabulary LoRA gradients match finite differences" {
 
 fn checkGradients(softcap: bool) !void {
     const allocator = std.testing.allocator;
-    var ctx = try Context.initDefault();
-    defer ctx.deinit();
-    var blas = try Blas.openWithAllocator(allocator, &ctx);
+    const compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.create(std.testing.allocator);
+    var compute_backend = compute.computeBackend();
+    defer compute_backend.deinit();
+    const ctx = &compute.ctx;
+    var blas = try Blas.openWithAllocator(allocator, ctx);
     defer blas.deinit();
     var input: [rows * hidden]u16 = undefined;
     var head: [vocab * hidden]u16 = undefined;
     for (&input, 0..) |*v, i| putBf16(v, @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) / 8);
     for (&head, 0..) |*v, i| putBf16(v, @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) / 16);
-    var device_head = try cuda.DeviceBuffer.alloc(&ctx, @sizeOf(@TypeOf(head)));
-    defer device_head.free(&ctx);
-    var device_input = try cuda.DeviceBuffer.alloc(&ctx, @sizeOf(@TypeOf(input)));
-    defer device_input.free(&ctx);
-    try device_head.copyFromHost(&ctx, std.mem.asBytes(&head));
-    try device_input.copyFromHost(&ctx, std.mem.asBytes(&input));
+    var device_head = try cuda.DeviceBuffer.alloc(ctx, @sizeOf(@TypeOf(head)));
+    defer device_head.free(ctx);
+    var device_input = try cuda.DeviceBuffer.alloc(ctx, @sizeOf(@TypeOf(input)));
+    defer device_input.free(ctx);
+    try device_head.copyFromHost(ctx, std.mem.asBytes(&head));
+    try device_input.copyFromHost(ctx, std.mem.asBytes(&input));
     try ctx.synchronize();
     var loss: Loss = .{};
-    defer loss.deinit(&ctx);
+    defer loss.deinit(ctx);
     const targets = [_]u32{ 1, 4, 9 };
-    var batch = try training.Batch.init(&ctx, &loss, device_input, &targets, hidden, vocab);
-    defer batch.deinit(&ctx);
+    var batch = try training.Batch.init(ctx, &loss, device_input, &targets, hidden, vocab);
+    defer batch.deinit(ctx);
     var widened: cuda.DeviceBuffer = .{};
-    defer widened.free(&ctx);
+    defer widened.free(ctx);
     if (!softcap) {
-        widened = try cuda.DeviceBuffer.alloc(&ctx, head.len * 4);
-        try loss.convertBf16(&ctx, widened, device_head, head.len);
+        widened = try cuda.DeviceBuffer.alloc(ctx, head.len * 4);
+        try loss.convertBf16(ctx, widened, device_head, head.len);
     }
-    var trainer = try training.Trainer.initWithProjection(allocator, &ctx, &blas, if (softcap) device_head else widened, hidden, vocab, rank, rows, if (softcap) .{ .softcapped_bf16 = cap } else .uncapped_f32, 7);
+    var trainer = try training.Trainer.initWithProjection(allocator, compute, &blas, if (softcap) device_head else widened, hidden, vocab, rank, rows, if (softcap) .{ .softcapped_bf16 = cap } else .uncapped_f32, 7);
     defer trainer.deinit();
 
     // Norm reductions reuse the BLAS workspace. An extra gradient can
@@ -103,17 +105,17 @@ fn checkGradients(softcap: bool) !void {
     @memset(extra_values, 0);
     extra_values[0] = 3;
     extra_values[65536] = 4;
-    var extra = try cuda.DeviceBuffer.alloc(&ctx, extra_values.len * 4);
-    defer extra.free(&ctx);
-    try extra.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values));
-    try trainer.a.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.a.gradient.len]);
-    try trainer.b.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.b.gradient.len]);
+    var extra = try cuda.DeviceBuffer.alloc(ctx, extra_values.len * 4);
+    defer extra.free(ctx);
+    try extra.copyFromHost(ctx, std.mem.sliceAsBytes(extra_values));
+    try trainer.a.gradient.copyFromHost(ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.a.gradient.len]);
+    try trainer.b.gradient.copyFromHost(ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.b.gradient.len]);
     trainer.norm_plan.enabled = false;
     const initial_norms = try trainer.gradientNorms(extra);
     trainer.norm_plan.enabled = true;
     try std.testing.expectEqualDeep(initial_norms, try trainer.gradientNorms(extra));
     extra_values[0] = 0;
-    try extra.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values));
+    try extra.copyFromHost(ctx, std.mem.sliceAsBytes(extra_values));
     try std.testing.expectEqual(@as(f64, 4), (try trainer.gradientNorms(extra)).extra);
     try std.testing.expectEqual(1, trainer.norm_plan.replays);
     try std.testing.expectEqual(@as(f64, 0), (try trainer.gradientNorms(try extra.borrowRange(0, 4))).extra);
@@ -136,8 +138,8 @@ fn checkGradients(softcap: bool) !void {
 
     var grad_a: @TypeOf(a) = undefined;
     var grad_b: @TypeOf(b) = undefined;
-    try trainer.a.gradient.copyToHost(&ctx, std.mem.asBytes(&grad_a));
-    try trainer.b.gradient.copyToHost(&ctx, std.mem.asBytes(&grad_b));
+    try trainer.a.gradient.copyToHost(ctx, std.mem.asBytes(&grad_a));
+    try trainer.b.gradient.copyToHost(ctx, std.mem.asBytes(&grad_b));
     try ctx.synchronize();
     for ([_][]f32{ &a, &b }, [_][]const f32{ &grad_a, &grad_b }) |param, gradient| {
         for (param, gradient) |*entry, actual| {
@@ -154,7 +156,7 @@ fn checkGradients(softcap: bool) !void {
     if (softcap) {
         // Reuse the raw projection from the first forward. The softcap and
         // adapter VJP must be identical for a quantized decoder's cached logits.
-        var cached = try training.Trainer.init(allocator, &ctx, &blas, null, hidden, vocab, rank, rows, cap, 7);
+        var cached = try training.Trainer.init(allocator, compute, &blas, null, hidden, vocab, rank, rows, cap, 7);
         defer cached.deinit();
         try std.testing.expectEqual(0, cached.base_logits.len);
         try cached.replaceWeights(std.mem.asBytes(&a), std.mem.asBytes(&b));
@@ -165,8 +167,8 @@ fn checkGradients(softcap: bool) !void {
         try std.testing.expectEqual(result.loss, replay.loss);
         var replay_a: @TypeOf(a) = undefined;
         var replay_b: @TypeOf(b) = undefined;
-        try cached.a.gradient.copyToHost(&ctx, std.mem.asBytes(&replay_a));
-        try cached.b.gradient.copyToHost(&ctx, std.mem.asBytes(&replay_b));
+        try cached.a.gradient.copyToHost(ctx, std.mem.asBytes(&replay_a));
+        try cached.b.gradient.copyToHost(ctx, std.mem.asBytes(&replay_b));
         try ctx.synchronize();
         try std.testing.expectEqualSlices(f32, &grad_a, &replay_a);
         try std.testing.expectEqualSlices(f32, &grad_b, &replay_b);
@@ -174,7 +176,7 @@ fn checkGradients(softcap: bool) !void {
     const new_loss = try trainer.evaluate(batch);
     try std.testing.expect(new_loss < result.loss);
     var frozen: @TypeOf(head) = undefined;
-    try device_head.copyToHost(&ctx, std.mem.asBytes(&frozen));
+    try device_head.copyToHost(ctx, std.mem.asBytes(&frozen));
     try ctx.synchronize();
     try std.testing.expectEqualSlices(u16, &head, &frozen);
 }
@@ -423,9 +425,11 @@ fn plannedValue(i: usize, seed: usize, scale: f32) f32 {
     return @as(f32, @floatFromInt(@as(i32, @intCast((i * (2 * seed + 7) + seed) % 29)) - 14)) * scale;
 }
 
-/// Trains the same adapter directly and as a planned step for `shape.steps`
-/// steps over two alternating batches; every loss, norm and final slot must
-/// match bit for bit. Returns the median step time of each arm (ns).
+/// Trains the same adapter with its entries issued eagerly on the backend
+/// and as a planned step (recorded once, relaunched as frames) for
+/// `shape.steps` steps over two alternating batches; every loss, norm and
+/// final slot must match bit for bit. Returns the median step time of each
+/// arm (ns).
 fn expectPlannedHeadMatchesDirect(projection: enum { softcapped_bf16, uncapped_f32, cached }, shape: PlannedShape) ![2]u64 {
     const compute_mod = @import("ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
@@ -487,7 +491,7 @@ fn expectPlannedHeadMatchesDirect(projection: enum { softcapped_bf16, uncapped_f
             .uncapped_f32 => widened,
             .cached => null,
         };
-        var trainer = try training.Trainer.initWithProjection(a, ctx, &blas, frozen, shape.hidden, shape.vocab, shape.rank, max_rows, if (projection == .uncapped_f32) .uncapped_f32 else .{ .softcapped_bf16 = 30 }, 11);
+        var trainer = try training.Trainer.initWithProjection(a, compute, &blas, frozen, shape.hidden, shape.vocab, shape.rank, max_rows, if (projection == .uncapped_f32) .uncapped_f32 else .{ .softcapped_bf16 = 30 }, 11);
         defer trainer.deinit();
         // Start B away from zero so both factors move from the first step.
         const b_init = try a.alloc(f32, trainer.b.values.len / 4);
@@ -497,7 +501,7 @@ fn expectPlannedHeadMatchesDirect(projection: enum { softcapped_bf16, uncapped_f
         try ctx.synchronize();
         trainer.max_grad_norm = shape.max_grad_norm;
         trainer.group = shape.group;
-        if (planned == 1) try trainer.enablePlan(a, compute);
+        if (planned == 0) trainer.runUnplanned();
         arm.* = .{ .losses = try a.alloc(u64, shape.steps), .norms = try a.alloc(u64, shape.steps), .times = try a.alloc(u64, shape.steps), .slots = undefined };
         var slots_made: usize = 0;
         errdefer {
@@ -525,7 +529,7 @@ fn expectPlannedHeadMatchesDirect(projection: enum { softcapped_bf16, uncapped_f
     }
     for (0..shape.steps) |i| {
         if (arms[0].losses[i] != arms[1].losses[i] or arms[0].norms[i] != arms[1].norms[i]) {
-            std.debug.print("step {d}: planned loss {d} norm {d}, direct loss {d} norm {d}\n", .{ i + 1, @as(f64, @bitCast(arms[1].losses[i])), @as(f64, @bitCast(arms[1].norms[i])), @as(f64, @bitCast(arms[0].losses[i])), @as(f64, @bitCast(arms[0].norms[i])) });
+            std.debug.print("step {d}: planned loss {d} norm {d}, unplanned loss {d} norm {d}\n", .{ i + 1, @as(f64, @bitCast(arms[1].losses[i])), @as(f64, @bitCast(arms[1].norms[i])), @as(f64, @bitCast(arms[0].losses[i])), @as(f64, @bitCast(arms[0].norms[i])) });
             return error.TestExpectedEqual;
         }
     }
@@ -538,7 +542,7 @@ fn expectPlannedHeadMatchesDirect(projection: enum { softcapped_bf16, uncapped_f
         std.mem.sort(u64, tail, {}, std.sort.asc(u64));
         median.* = tail[tail.len / 2];
     }
-    std.debug.print("planned frozen head ({s}, hidden {d}, vocab {d}, rank {d}, rows {any}, clip {d}, group {}): {d} steps bit-identical; frames {d}, relaunched {d}, declined {d}; median step direct {d} us, planned {d} us\n", .{
+    std.debug.print("planned frozen head ({s}, hidden {d}, vocab {d}, rank {d}, rows {any}, clip {d}, group {}): {d} steps bit-identical; frames {d}, relaunched {d}, declined {d}; median step unplanned {d} us, planned {d} us\n", .{
         @tagName(projection), shape.hidden, shape.vocab, shape.rank, shape.rows, shape.max_grad_norm, shape.group != null, shape.steps, stats.frames, stats.relaunched, stats.declined_frames, medians[0] / 1000, medians[1] / 1000,
     });
     try std.testing.expectEqual(@as(u64, 0), stats.declined_frames);
@@ -546,14 +550,16 @@ fn expectPlannedHeadMatchesDirect(projection: enum { softcapped_bf16, uncapped_f
     return medians;
 }
 
-test "CUDA frozen vocabulary LoRA planned step matches the direct step for 100 steps" {
+test "CUDA frozen vocabulary LoRA planned step matches the unplanned step for 100 steps" {
     const shape = PlannedShape{ .hidden = 64, .vocab = 512, .rank = 4, .rows = .{ 8, 5 }, .steps = 100 };
     _ = try expectPlannedHeadMatchesDirect(.softcapped_bf16, shape);
     _ = try expectPlannedHeadMatchesDirect(.uncapped_f32, shape);
     _ = try expectPlannedHeadMatchesDirect(.cached, shape);
 }
 
-test "CUDA frozen vocabulary LoRA planned step clips the gradient on the device like the host clip" {
+test "CUDA frozen vocabulary LoRA planned step clips the gradient on the device" {
+    // The device clip matched the host clip (clipScale, then an in-place
+    // scale) bit for bit before the host path was deleted.
     // Norms here run 0.05-0.5: 0.1 clips some steps and not others.
     const shape = PlannedShape{ .hidden = 64, .vocab = 512, .rank = 4, .rows = .{ 8, 5 }, .steps = 40, .max_grad_norm = 0.1 };
     _ = try expectPlannedHeadMatchesDirect(.softcapped_bf16, shape);
@@ -594,7 +600,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 /// A compute (and its stream) a test shares across arms, e.g. with an NCCL group.
 var shared_compute: ?*@import("ops/cuda/cuda_compute.zig").CudaCompute = null;
 
-test "CUDA frozen vocabulary LoRA planned feature and joint readouts match the direct readouts" {
+test "CUDA frozen vocabulary LoRA planned feature and joint readouts match the unplanned readouts" {
     const compute_mod = @import("ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
     const compute = try compute_mod.CudaCompute.create(a);
@@ -640,14 +646,14 @@ test "CUDA frozen vocabulary LoRA planned feature and joint readouts match the d
     var trainers_made: usize = 0;
     defer for (trainers[0..trainers_made]) |*t| t.deinit();
     for (&trainers, 0..) |*t, planned| {
-        t.* = try training.Trainer.init(a, ctx, &blas, head, h, v, r, 8, 30, 11);
+        t.* = try training.Trainer.init(a, compute, &blas, head, h, v, r, 8, 30, 11);
         trainers_made += 1;
         const b_init = try a.alloc(f32, t.b.values.len / 4);
         defer a.free(b_init);
         for (b_init, 0..) |*value, i| value.* = plannedValue(i, 9, 1.0 / 256.0);
         try t.b.values.copyFromHost(ctx, std.mem.sliceAsBytes(b_init));
         try ctx.synchronize();
-        if (planned == 1) try t.enablePlan(a, compute);
+        if (planned == 0) t.runUnplanned();
     }
     const read = struct {
         fn bits(allocator: std.mem.Allocator, c: *Context, buffer: cuda.DeviceBuffer, bytes: usize) ![]u32 {
