@@ -16,6 +16,7 @@
 """Exercise SQL boot controls across a real ML-DSA enrollment."""
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -1636,7 +1637,7 @@ def _reject_fk_mutations(cluster, writer, parent_api, insert, delete):
         )
 
 
-def _public_fk_table_id(writer, name, *, timeout_s=5):
+def _public_fk_table_id(writer, name, *, timeout_s=5, replacement=None):
     response = requests.get(
         writer + "/tables/" + name,
         auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
@@ -1647,12 +1648,29 @@ def _public_fk_table_id(writer, name, *, timeout_s=5):
     assert response.status_code == 200
     table_id = int(response.json()["table_id"])
     assert table_id > 0
+    if replacement is not None:
+        original, constraint = replacement
+        if table_id == original or constraint not in response.text:
+            return None
     return table_id
 
 
-def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45):
-    # CREATE already returned. Only repeat the read proving publication,
-    # and keep the replacement check after recovery a single observation.
+def _local_address_unavailable(error):
+    # requests wraps the socket error inside urllib3 exceptions. Follow
+    # the causal chain. A reset, a refused connection or an HTTP response
+    # is not evidence that the local socket could not bind.
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, OSError) and error.errno == errno.EADDRNOTAVAIL:
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45, replacement=None):
+    # CREATE already returned. Only repeat the read proving publication.
+    # The recovery check without a new CREATE uses a single direct read.
     deadline = time.monotonic() + timeout_s
 
     def observe():
@@ -1660,8 +1678,14 @@ def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45):
         if remaining <= 0:
             return None
         try:
-            table_id = _public_fk_table_id(writer, name, timeout_s=min(5, remaining))
+            table_id = _public_fk_table_id(
+                writer, name, timeout_s=min(5, remaining), replacement=replacement
+            )
         except requests.ReadTimeout:
+            return None
+        except requests.ConnectionError as err:
+            if not _local_address_unavailable(err):
+                raise
             return None
         return table_id if time.monotonic() < deadline else None
 
@@ -1670,7 +1694,18 @@ def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45):
 
 @pytest.mark.parametrize(
     "case",
-    ["published", "expired", "late", "denied", "unmarked", "connection", "replacement"],
+    [
+        "published",
+        "expired",
+        "late",
+        "denied",
+        "unmarked",
+        "connection",
+        "replacement",
+        "no-address",
+        "refused",
+        "stale",
+    ],
 )
 def test_fk_publication_poll_respects_read_deadline(monkeypatch, case):
     from types import SimpleNamespace
@@ -1699,11 +1734,22 @@ def test_fk_publication_poll_respects_read_deadline(monkeypatch, case):
             raise requests.ReadTimeout()
         if case == "connection":
             raise requests.ConnectionError()
+        if case in ("no-address", "refused") and len(calls) == 2:
+            code = errno.EADDRNOTAVAIL if case == "no-address" else errno.ECONNREFUSED
+            try:
+                raise OSError(code, "socket")
+            except OSError as error:
+                raise requests.ConnectionError() from error
         if case == "late":
             sleep(timeout)
         response = requests.Response()
         response.status_code = {"denied": 403, "unmarked": 503}.get(case, 200)
         response._content = b'{"table_id": 19}'
+        if case == "stale":
+            if len(calls) == 2:
+                response._content = b'{"table_id": 18, "constraint": "lost_fk"}'
+            if len(calls) == 4:
+                response._content = b'{"table_id": 19, "constraint": "lost_fk"}'
         if case == "published" and len(calls) == 2:
             response.status_code = 404
         if case == "published" and len(calls) == 3:
@@ -1717,14 +1763,25 @@ def test_fk_publication_poll_respects_read_deadline(monkeypatch, case):
             _public_fk_table_id(writer, "remote_child")
         assert calls == [5]
         return
-    if case in {"denied", "unmarked", "connection"}:
-        error = requests.ConnectionError if case == "connection" else requests.HTTPError
+    if case in {"denied", "unmarked", "connection", "refused"}:
+        error = (
+            requests.ConnectionError
+            if case in ("connection", "refused")
+            else requests.HTTPError
+        )
         with pytest.raises(error):
             _wait_for_public_fk_table_id(writer, "remote_child", timeout_s=9)
         assert calls == [5, 3]
         return
-    result = _wait_for_public_fk_table_id(writer, "remote_child", timeout_s=9)
-    if case == "published":
+    result = _wait_for_public_fk_table_id(
+        writer,
+        "remote_child",
+        timeout_s=9,
+        replacement=(18, "lost_fk") if case == "stale" else None,
+    )
+    if case == "no-address":
+        assert result == 19 and calls == [5, 3, 2]
+    elif case in ("published", "stale"):
         assert result == 19 and calls == [5, 3, 2, 1]
     else:
         assert result is None and calls == [5, 3] and now == 9
@@ -2420,19 +2477,9 @@ def test_encrypted_private_fk_owner_loss(
         _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=writer)
     _sql(cluster, statement, api_url=writer)
 
-    def published():
-        response = requests.get(
-            writer + "/tables/lost_child",
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=5,
-        )
-        return (
-            response.ok
-            and int(response.json()["table_id"]) != child
-            and "lost_fk" in response.text
-        )
-
-    assert wait_until(published, timeout_s=45), cluster.debug_logs()
+    assert _wait_for_public_fk_table_id(
+        writer, "lost_child", replacement=(child, "lost_fk")
+    ), cluster.debug_logs()
     if remote or replicated:
         assert wait_until(
             lambda: _single_range_enforced(writer, "lost_child"), timeout_s=30
