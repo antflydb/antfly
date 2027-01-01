@@ -4028,7 +4028,7 @@ pub const Runtime = struct {
                 if (immutableAntflyModel(cfg.model) and capabilities.model_revision != null)
                     try identity.record(capabilities.model_revision)
                 else
-                    try identity.recordSelector(capabilities.model_revision);
+                    try identity.recordSelector(capabilities.model_revision orelse capabilities.observed_model_revision);
             }
             var encoded_bytes: usize = 0;
             var modalities = inference_work.Modalities{ .text = true };
@@ -4351,7 +4351,7 @@ pub const Runtime = struct {
         // A direct endpoint may advertise an observation without promising
         // to enforce it. Compare it on handoff, never issue it as a pin.
         if (leaseExecutionRevision(lease) == null) {
-            capabilities.observed_model_revision = capabilities.model_revision;
+            capabilities.observed_model_revision = capabilities.model_revision orelse capabilities.observed_model_revision;
             capabilities.model_revision = null;
         }
         return capabilities;
@@ -4360,7 +4360,7 @@ pub const Runtime = struct {
     fn recordLeaseExecution(self: *Runtime, lease: remote_capabilities.CapabilityLease) !void {
         const identity = self.model_execution_identity orelse return;
         if (leaseExecutionRevision(lease)) |revision| return identity.record(revision);
-        try identity.recordSelector(if (lease.capabilities) |c| c.model_revision else null);
+        try identity.recordSelector(if (lease.capabilities) |c| c.model_revision orelse c.observed_model_revision else null);
     }
 
     fn appleReaderOptions(self: *Runtime) !readers.RemoteOptions {
@@ -11903,11 +11903,17 @@ test "index document checkpoint producer execution identity rejects missing fenc
     const plan = Runtime.readerPlanningCapabilities(lease).?;
     try std.testing.expect(plan.model_revision == null and plan.input_modalities.image);
     try std.testing.expectEqual(identity.expected, plan.observed_model_revision);
+    // A provider can already have downgraded the revision to an observation.
+    // Normalize once or twice without losing the evidence at either boundary.
+    const observed_lease = remote_capabilities.CapabilityLease{ .capabilities = plan };
+    try std.testing.expectEqual(plan, Runtime.readerPlanningCapabilities(observed_lease).?);
     var alias: ModelExecutionIdentity = .{};
     var batch = asset_producer.ProducedBatch{ .items = &.{}, .execution = inference_work.ExecutionReport.serial(1) };
     const requests = [_]asset_producer.Request{.{ .producer_type = .reader, .config_json = "{}", .source_text = "", .content_type = "image/png" }};
     try std.testing.expect(!batch.matchesExecution(plan));
-    try alias.recordSelector(plan.observed_model_revision);
+    runtime.model_execution_identity = &alias;
+    try runtime.recordLeaseExecution(observed_lease);
+    runtime.model_execution_identity = &identity;
     alias.finish(&batch, &requests);
     try std.testing.expect(batch.matchesExecution(plan) and batch.executed_model_revision == null);
     try alias.recordSelector(@splat(2));

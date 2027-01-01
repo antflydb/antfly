@@ -141,6 +141,53 @@ build because the builds and the relay behavior differed.
 | v6 tiny then 0.8B with 4B recovery | 69.18 s | 65.48 s |
 | 4B alone | 28.64 s | 21.06 s |
 
+### What the earlier recovery traces show
+
+An older GB10 pilot completed both recipes on 409 of 500 input pages
+before an artifact timeout interrupted the run. It used PaddleOCR v6
+**small**, an older Antfly binary (SHA-256 prefix `f28f40371244`) and 8,192-token
+recovery requests. Compare the two arms within this pilot only.
+
+| Over the same 409 pages | 0.8B with 4B recovery | With v6 small |
+| --- | ---: | ---: |
+| Primary reads | 298 | 298 |
+| Recovery calls | 154 | 495 |
+| Recovery calls over 30 s | 12 | 17 |
+| Share of recovery request time in those calls | 84.5% | 80.0% |
+| Accepted pages | 206 | 126 |
+
+The searchable page texts matched byte for byte across both arms. The
+detector triggered recovery on 93 additional pages, including all 36 with
+HTML tables. Those 93 pages accounted for 296 calls and 76 of them retained
+candidate text for review. Equal published text does not measure the value
+of that evidence. Four of 51 separate direct 4B trials hit a 300 s deadline.
+Comparing only the 47 that finished would favor direct 4B.
+
+Two long responses counted upward through 1,000 consecutive integers.
+Another generated 180 boxes outside the normalized coordinate range.
+Changing digits evade a periodic-token check. One completed 367-token
+crop also contained two tables. A universal 192-token limit would cut
+that response short.
+
+Of 36 HTML tables, 34 also carried numeric rows from the PDF layer.
+In 14 cases, the cells, row order and final identifier matched both
+`pdftotext -raw` and `pdftotext -layout` on the original pages. That covers
+2,488 cells. The ordinary whitespace comparison treats `<td>123</td>`
+differently from `123`. The new comparison checks a complete rectangular
+grid against the embedded lines before adding a supplement. It preserves
+multiplicity and signs and leaves the existing fallback in place for
+mismatches, incomplete rows, complex markup and grids over 1,024 cells.
+
+### Dense controls
+
+Run `uv run --with reportlab==4.1.0 python dense_ocr_controls.py ./controls`
+from this directory with Poppler's `pdftoppm` and `pdftotext` installed.
+The [generator](dense_ocr_controls.py) writes two raster-only PDFs and
+the corresponding JSON references. Compare the 125 table cells in order,
+including the header and seven consecutive identical rows. Compare the
+30 prose lines separately. Each page also has a unique search probe above
+the body. Check the returned citation even when the probe is found.
+
 ## Footer recovery
 
 Run `python3 benchmark_ocr_context.py cohort.ndjson` on one sealed cohort of

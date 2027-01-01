@@ -3282,6 +3282,7 @@ pub fn chooseOcrTextForContentAlloc(alloc: Allocator, embedded_text: []const u8,
     if (std.mem.trim(u8, embedded_text, &std.ascii.whitespace).len == 0) return .ocr;
     const quality_prefers_ocr = preferOcrText(embedded, ocr);
     if (!quality_prefers_ocr) return .embedded;
+    if (@import("grounded_page.zig").matchesEmbeddedGrid(embedded_text, ocr_text)) return .ocr;
     const numeric_recall = try numericTokenRecallAlloc(alloc, embedded_text, ocr_text);
     // A page that exceeds the bounded comparison workspace is too dense to
     // prove OCR numeric recall safely. Preserve the embedded text rather than
@@ -3297,6 +3298,7 @@ pub fn chooseOcrTextForContentAlloc(alloc: Allocator, embedded_text: []const u8,
 /// Candidate token counts are consumed in document order, so repeated and
 /// signed values are handled as a multiset instead of one set membership.
 pub fn mergeOcrWithEmbeddedNumericRowsAlloc(alloc: Allocator, embedded_text: []const u8, ocr_text: []const u8) ![]u8 {
+    if (@import("grounded_page.zig").matchesEmbeddedGrid(embedded_text, ocr_text)) return alloc.dupe(u8, ocr_text);
     return try mergeOcrWithEmbeddedNumericRowsWithLimitsAlloc(
         alloc,
         embedded_text,
@@ -8141,6 +8143,48 @@ test "OCR text selection checks availability before quality ratios" {
     const substantial = "This is substantial readable embedded content that must not be replaced by a short OCR response.";
     const substantial_quality = assessTextQuality(substantial, config);
     try std.testing.expectEqual(OcrTextChoice.embedded, try chooseOcrTextForContentAlloc(alloc, substantial, short_text, substantial_quality, short_quality));
+}
+
+test "content aware OCR recognizes exact numeric grids without appending duplicate rows" {
+    const alloc = std.testing.allocator;
+    const header = "<table border=\"1\" class=\"dataframe\"><thead><tr style=\"text-align: right;\"><th></th><th></th></tr></thead><tbody>";
+    const row = "<tr><td>-12</td><td>+13</td></tr>";
+    const grid = header ++ row ++ row ++ row ++ "<tr><td>24</td><td>105</td></tr></tbody></table>";
+    const stamp = "PAGE00012345";
+    const ocr = grid ++ "\n" ++ stamp;
+    const native = "-12 +13\r\n-12 +13\n-12 +13\n24 105";
+    const exact = native ++ "\n" ++ stamp;
+    const matches = @import("grounded_page.zig").matchesEmbeddedGrid;
+    try std.testing.expect(matches(native, grid));
+    try std.testing.expect(matches(native, ocr)); // A stamp may be visible only in the scan.
+    var sheet = std.ArrayList(u8).empty;
+    defer sheet.deinit(alloc);
+    var values = std.ArrayList(u8).empty;
+    defer values.deinit(alloc);
+    try sheet.appendSlice(alloc, header);
+    for (0..513) |i| {
+        try sheet.appendSlice(alloc, row);
+        try values.appendSlice(alloc, "-12 +13\n");
+        if (i < 511) continue;
+        const end = sheet.items.len;
+        try sheet.appendSlice(alloc, "</tbody></table>");
+        try std.testing.expectEqual(i == 511, matches(values.items, sheet.items));
+        sheet.shrinkRetainingCapacity(end);
+    }
+    try std.testing.expect(matches(exact, ocr));
+    try std.testing.expectEqual(OcrTextChoice.ocr, try chooseOcrTextForContentAlloc(alloc, exact, ocr, assessTextQuality(exact, .{}), assessTextQuality(ocr, .{})));
+    const same = try mergeOcrWithEmbeddedNumericRowsAlloc(alloc, exact, ocr);
+    defer alloc.free(same);
+    try std.testing.expectEqualStrings(ocr, same);
+    for ([_][]const u8{ native ++ "\nPAGE00012346", native ++ "\n42", native ++ "\n-12 +13", "-12 +13\n-12 +13\n24 105", "-12 +13\n-12 +13\n-12 +13\n105 24", "12 +13\n-12 +13\n-12 +13\n24 105", "-12 +13 -12\n+13\n-12 +13\n24 105" }) |different| {
+        try std.testing.expect(!matches(different, ocr));
+        const merged = try mergeOcrWithEmbeddedNumericRowsAlloc(alloc, different, ocr);
+        defer alloc.free(merged);
+        try std.testing.expect(std.mem.indexOf(u8, merged, "Embedded PDF rows") != null);
+    }
+    try std.testing.expect(!matches(exact, grid));
+    try std.testing.expect(!matches(native, grid ++ " 42"));
+    try std.testing.expect(!matches(native, grid[0 .. grid.len - 1]));
 }
 
 test "OCR text selection preserves dense embedded numeric tables" {
