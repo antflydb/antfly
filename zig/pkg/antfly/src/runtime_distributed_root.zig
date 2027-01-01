@@ -27,6 +27,7 @@ pub const antfly_sources = @import("source_owner_control.zig");
 pub const lake_execution_backend = @import("api/lake_execution_build_impl.zig");
 
 const std = @import("std");
+pub const std_options = @import("runtime_library_options.zig").options;
 
 const bridge = @import("runtime_bridge.zig");
 

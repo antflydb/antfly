@@ -15,6 +15,15 @@
 
 const std = @import("std");
 const bridge = @import("antfly_runtime_abi").io_abi;
+extern fn runtime_io_abi_test_signal_stack_size() callconv(.c) u64;
+
+test "executor archive boundary reserves alternate signal stacks only for diagnostics" {
+    const defaults: std.Options = .{};
+    const expected = if (std.debug.runtime_safety or defaults.enable_segfault_handler) defaults.signal_stack_size.? else 0;
+    try std.testing.expectEqual(@as(u64, expected), runtime_io_abi_test_signal_stack_size());
+    try std.testing.expectEqual(defaults.signal_stack_size, std.options.signal_stack_size);
+}
+
 extern fn runtime_io_abi_test_borrow(*bridge.Borrow) callconv(.c) void;
 extern fn runtime_io_abi_test_inject(bool) callconv(.c) void;
 extern fn runtime_io_abi_test_destroy(*const bridge.Borrow) callconv(.c) void;

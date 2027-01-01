@@ -24,6 +24,7 @@ pub const trace_ordered_projection = @hasDecl(build_options, "statement_terminal
 pub const statement_test_faults = @hasDecl(build_options, "statement_test_faults") and build_options.statement_test_faults;
 
 const std = @import("std");
+pub const std_options = @import("runtime_library_options.zig").options;
 
 const bridge = @import("runtime_bridge.zig");
 

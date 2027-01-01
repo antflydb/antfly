@@ -21,6 +21,7 @@ comptime {
 }
 
 const std = @import("std");
+pub const std_options = @import("runtime_library_options.zig").options;
 const abi = @import("local_query_abi");
 const identity = @import("kernel_error_identity");
 
