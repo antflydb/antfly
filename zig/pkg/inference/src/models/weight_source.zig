@@ -209,6 +209,12 @@ pub const QuantizedStorage = struct {
         panel16,
         /// Q3_K compact K16 panel for the no-DMN CPU kernel.
         panel4_k16_no_min,
+        /// ARM Q4_0, Q4_K, Q5_K and Q6_K layer matrices repacked at load into
+        /// column pairs with their quant bytes interleaved in eight-byte
+        /// chunks (native `PairInterleaved`): the GGUF blocks' bytes in the
+        /// SMMLA operand order. It replaces the mapped blocks, whose pages
+        /// are released once copied.
+        pair_interleaved,
     };
 
     pub const PreparedQuantBuffer = struct {
@@ -285,6 +291,11 @@ pub const QuantizedStorage = struct {
     /// and has the same lifetime as the tensor store.
     raw_mmap_source_bytes: ?[]const u8 = null,
     raw_mmap_region: ?c_file.MmapRegion = null,
+    /// Descriptor of the file `raw_mmap_source_bytes` maps from offset 0,
+    /// borrowed from the same store. A layout that replaces the GGUF blocks
+    /// reads them with plain file reads, so the mapping is never faulted in
+    /// and the process holds one copy.
+    raw_file_fd: ?std.posix.fd_t = null,
     prepared: PreparedQuantCache = .{},
     prepared_group_cache: ?PreparedGroupCache = null,
     /// Cache publication/retention only; never held while a numerical program

@@ -881,6 +881,7 @@ fn ggufGetTensor(self: *GgufStore, name: []const u8) !weight_source_mod.LoadedWe
             .raw_owned = false,
             .raw_mmap_backed = self.mmap_region != null,
             .raw_mmap_source_bytes = if (self.mmap_region != null) self.rawData() else null,
+            .raw_file_fd = if (self.mmap_region) |region| region.fd else null,
             .allocator = self.allocator,
         };
     } else null;
@@ -959,6 +960,7 @@ fn ggufGetQuantizedStorageRef(self: *GgufStore, tensor_ref: *const LazyTensorRef
         .raw_owned = false,
         .raw_mmap_backed = self.mmap_region != null,
         .raw_mmap_source_bytes = if (self.mmap_region != null) self.rawData() else null,
+        .raw_file_fd = if (self.mmap_region) |region| region.fd else null,
         .allocator = self.allocator,
     };
 }
