@@ -111,6 +111,18 @@ pub const Column = struct {
             },
         }
     }
+    fn fullCounter(self: *const Column, index: usize) bool {
+        return (self.spec.kind == .sum or self.spec.kind == .avg) and
+            self.residentCount(index) == std.math.maxInt(i64);
+    }
+    /// The window borrows both the allocator and the backing memory. If even
+    /// one destination may need promotion, replay the unconsumed lanes on the
+    /// owner. Count repeated destinations conservatively, ignoring nulls here.
+    fn fitsUpdates(self: *const Column, ids: []const usize) bool {
+        if (self.spec.kind != .sum and self.spec.kind != .avg) return true;
+        for (ids) |id| if (ids.len > std.math.maxInt(i64) - self.residentCount(id)) return false;
+        return true;
+    }
     /// Group a bounded input tile by resident page. Each group's lanes keep
     /// their original order, including compensated floating reductions.
     fn updatePaged(self: *Column, a: A, ids: []const usize, values: ?[]const Datum, physical: ?@import("execution_batch.zig").PhysicalColumn) anyerror!void {
@@ -127,14 +139,26 @@ pub const Column = struct {
                 var count: usize = 0;
                 for (ids[begin..end], 0..) |candidate, position| {
                     if (consumed[position] or self.pageStart(candidate) != first) continue;
-                    consumed[position] = true;
                     selected[count] = candidate - first;
-                    if (values) |input| cells[count] = input[begin + position];
-                    if (physical) |input| rows[count] = input.rowAt(begin + position);
+                    rows[count] = position;
                     count += 1;
                 }
                 var view = try self.pageWindow(id);
+                if (!view.column.fitsUpdates(selected[0..count])) {
+                    view.lease.release();
+                    for (ids[begin..], 0..) |slot, position| {
+                        if (position < end - begin and consumed[position]) continue;
+                        const row = begin + position;
+                        try self.update(a, slot, if (values) |input| input[row] else try physical.?.cell(row));
+                    }
+                    return;
+                }
                 defer view.lease.release();
+                for (rows[0..count], 0..) |position, i| {
+                    consumed[position] = true;
+                    if (values) |input| cells[i] = input[begin + position];
+                    if (physical) |input| rows[i] = input.rowAt(begin + position);
+                }
                 if (physical) |input| {
                     var tile = input;
                     tile.range = null;
@@ -394,13 +418,21 @@ pub const Column = struct {
         return .{ .coefficient = coefficient, .scale = number.scale };
     }
     pub fn update(self: *Column, a: A, index: usize, value: Datum) !void {
-        if (self.paged != null) {
-            var view = try self.pageView(index, true);
-            defer view.lease.release();
-            return view.column.update(a, 0, value);
-        }
         if (self.values == .dynamic) return self.values.dynamic.items[index].update(value);
         if (value.sql_null) return;
+        if (self.paged != null) {
+            {
+                var view = try self.pageView(index, true);
+                defer view.lease.release();
+                if (!view.column.fullCounter(0)) return view.column.update(a, 0, value);
+            }
+            try self.promote(a);
+            return self.values.dynamic.items[index].update(value);
+        }
+        if (self.fullCounter(index)) {
+            try self.promote(a);
+            return self.values.dynamic.items[index].update(value);
+        }
         if (self.values == .fixed) {
             if (fixedValue(value)) |fixed| return self.values.fixed.items[index].add(fixed.coefficient, fixed.scale, 1, self.spec.kind == .min);
             try self.promote(a);
@@ -497,12 +529,15 @@ pub const Column = struct {
                     for (ids, values) |id, cell| try self.update(a, id, cell);
                     return;
                 };
-                for (ids, values) |id, value| {
+                for (ids, values, 0..) |id, value, lane| {
                     if (value.sql_null) continue;
                     const state = &integers.items[id];
+                    if (state.count == std.math.maxInt(i64)) {
+                        for (ids[lane..], values[lane..]) |slot, cell| try self.update(a, slot, cell);
+                        return;
+                    }
                     state.sum = std.math.add(i128, state.sum, value.value.integer) catch return error.SqlNumericOutOfRange;
-                    state.count = std.math.add(u64, state.count, 1) catch return error.SqlNumericOutOfRange;
-                    if (state.count > std.math.maxInt(i64)) return error.SqlNumericOutOfRange;
+                    state.count += 1;
                 }
             },
             .booleans => |*booleans| {
@@ -557,7 +592,10 @@ pub const Column = struct {
                     continue;
                 }
                 const number = try @import("numeric/value.zig").ScaledInteger.init(coefficients.values[row], scale);
-                try self.values.exact.items[id].add(number.view());
+                if (self.values == .dynamic or self.fullCounter(id)) {
+                    const cell = number.view();
+                    try self.update(a, id, Datum.typedNumeric(&cell));
+                } else try self.values.exact.items[id].add(number.view());
             }
             return;
         };
@@ -655,6 +693,10 @@ pub const Column = struct {
                     if (vector.nulls.isNull(row)) continue;
                     const value = physicalValue(values, row);
                     const state = &states.items[id];
+                    if (state.count == std.math.maxInt(i64) and (self.spec.kind == .sum or self.spec.kind == .avg)) {
+                        for (ids[lane..], lane..) |slot, index| try self.update(a, slot, try physical.cell(index));
+                        return true;
+                    }
                     const count = try self.mergeCount(state.count, 1);
                     if (self.spec.sumsIntegers()) {
                         state.sum = std.math.add(i128, state.sum, value) catch return error.SqlNumericOutOfRange;
@@ -670,6 +712,10 @@ pub const Column = struct {
                     const native = physicalValue(values, row);
                     const value: f64 = if (@TypeOf(native) == i64) @floatFromInt(native) else native;
                     const state = &states.items[id];
+                    if (state.count == std.math.maxInt(i64) and (self.spec.kind == .sum or self.spec.kind == .avg)) {
+                        for (ids[lane..], lane..) |slot, index| try self.update(a, slot, try physical.cell(index));
+                        return true;
+                    }
                     const count = try self.mergeCount(state.count, 1);
                     if (self.spec.kind == .sum) {
                         if (self.spec.input_element == .float32) state.sum = try operators.Aggregate.addRealSum(state.sum, value) else try operators.Aggregate.addFloatSum(&state.sum, &state.compensation, value);
@@ -1267,6 +1313,53 @@ test "SQL integer AVG preserves the exact numerator across physical and partial 
         const final = try target.snapshot(a, 0);
         try std.testing.expectEqual(@as(u64, 5), final.count);
         try std.testing.expectEqual(twice - 10, final.integer_sum);
+    }
+}
+
+test "SQL integer AVG promotes scalar and vector tails once across page boundaries" {
+    const a = std.testing.allocator;
+    const spec: operators.AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int64 };
+    const Check = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    var marker: u8 = 0;
+    var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Check.check };
+    defer manager.deinit();
+    for ([_]bool{ false, true }) |paged| {
+        for ([_]enum { scalar, vector, physical }{ .scalar, .vector, .physical }) |mode| {
+            var target = Column.init(spec);
+            defer target.clear(a);
+            if (paged) target.page_manager = &manager;
+            const last: usize = if (paged) 2999 else 1;
+            for (0..last + 1) |_| try target.append(a);
+            if (paged) manager.execution_pages.?.limit = Column.paging.page_bytes;
+            const prior = std.math.maxInt(i64) - 1;
+            try target.mergeExact(a, 0, .{ .alloc = a, .kind = .avg, .input_type = .integer, .input_element = .int64, .count = prior, .integer_sum = prior * 2 });
+            const ids = [_]usize{ last, 0, last, 0, last };
+            const inputs = [_]i64{ 1, 2, 3, 2, 5 };
+            var cells: [inputs.len]Datum = undefined;
+            for (inputs, &cells) |value, *cell| cell.* = Datum.json(.{ .integer = value });
+            switch (mode) {
+                .scalar => for (ids, cells) |id, cell| try target.update(a, id, cell),
+                .vector => try target.updateBatch(a, &ids, &cells),
+                .physical => try std.testing.expect(try target.updatePhysical(a, &ids, .{
+                    .kind = .integer,
+                    .selection = &.{ 0, 1, 2, 3, 4 },
+                    .vector = .{ .name = "n", .values = .{ .i64 = &inputs } },
+                })),
+            }
+            try std.testing.expect(target.paged == null and target.values == .dynamic);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const numeric = @import("numeric/value.zig");
+            var context: numeric.Context = .{ .alloc = arena.allocator() };
+            const wide = target.values.dynamic.items[0].wide.?;
+            try std.testing.expectEqualStrings("9223372036854775808", try numeric.format(&context, wide.count.value));
+            try std.testing.expectEqualStrings("18446744073709551616", try numeric.format(&context, wide.total.value));
+            const other = target.values.dynamic.items[last];
+            try std.testing.expectEqual(@as(u64, 3), other.count);
+            try std.testing.expectEqual(@as(i128, 9), other.integer_sum);
+        }
     }
 }
 

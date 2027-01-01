@@ -785,6 +785,18 @@ pub const Aggregate = struct {
         const support = try self.ensureSupport();
         try self.addDistinctCount(try support.merge(self.alloc, source));
     }
+    /// A compressed contribution may already occupy the entire compact
+    /// counter. A following scalar row has the same semantics as a partial.
+    pub fn ensureWide(self: *Aggregate) !void {
+        if (self.wide != null) return;
+        self.wide = try @import("wide_aggregate.zig").State.fromPartial(self.alloc, self.*);
+        if (self.numeric) |reducer| {
+            reducer.deinit();
+            self.alloc.destroy(reducer);
+            self.numeric = null;
+        }
+        self.count = 1; // presence marker, the exact count lives in wide
+    }
     pub fn update(self: *Aggregate, value: Datum) !void {
         try value.validateTemporal();
         if (self.collection) |state| {
@@ -830,7 +842,11 @@ pub const Aggregate = struct {
             self.distinct_values.appendAssumeCapacity(.{ .row = owned, .next = self.distinct_heads.get(hash) });
             self.distinct_heads.putAssumeCapacity(hash, index);
         }
-        if (!presenceOnly(self.kind) and self.count == std.math.maxInt(i64)) return error.SqlNumericOutOfRange;
+        if (!presenceOnly(self.kind) and self.count == std.math.maxInt(i64)) {
+            if (self.distinct or (self.kind != .avg and self.kind != .sum)) return error.SqlNumericOutOfRange;
+            try self.ensureWide();
+            return self.wide.?.add(value, @import("catalog.zig").Count.one);
+        }
         switch (self.kind) {
             .count => {},
             .sum, .avg => if (self.numeric) |reducer| {
@@ -5027,6 +5043,41 @@ fn groupBatchScenario(a: Allocator) !void {
 }
 test "SQL grouped result batches preserve null domains and unwind allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, groupBatchScenario, .{});
+}
+
+test "SQL integer AVG treats one row after a full weighted counter like any other partition" {
+    const Count = @import("catalog.zig").Count;
+    const a = std.testing.allocator;
+    const Hook = struct {
+        fn check(_: *anyopaque) anyerror!void {}
+    };
+    const spec: AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int64 };
+    const two = Datum.json(.{ .integer = 2 });
+    for ([_]bool{ false, true }) |disk| {
+        for ([_]u64{ 1, 2 }) |tail| {
+            var token: u8 = 0;
+            var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &token, .checkpoint = Hook.check, .async_writes = false };
+            defer manager.deinit();
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const group = try Grouped.create(a, &.{spec}, .{ .spill = if (disk) &manager else null });
+            defer group.deinit();
+            if (disk) try group.startSpill();
+            try group.addCount(&.{}, &.{two}, Count.init((@as(u64, 1) << 63) - tail));
+            try group.addCount(&.{}, &.{.{}}, Count.one);
+            try group.addCount(&.{}, &.{two}, Count.init(tail));
+            const row = (try group.nextResult(arena.allocator())).?;
+            try std.testing.expect(row.aggregates[0].numeric != null);
+            var work: @import("array/value.zig").Budget = .{};
+            const expected = try scalar.numericTextLeaky(arena.allocator(), "2", &work);
+            try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(expected, row.aggregates[0]));
+        }
+    }
+    // COUNT still returns BIGINT, even when AVG can represent a wider bag.
+    var count = try Aggregate.init(a, .count, .integer);
+    defer count.deinit();
+    count.count = std.math.maxInt(i64);
+    try std.testing.expectError(error.SqlNumericOutOfRange, count.update(two));
 }
 
 test "SQL integer AVG declines overflowing checkpoint groups before publishing a batch" {

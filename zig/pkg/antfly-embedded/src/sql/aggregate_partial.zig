@@ -859,18 +859,10 @@ pub fn merge(target: *operators.Aggregate, source: operators.Aggregate) !void {
         return;
     }
     if (target.wide != null or source.wide != null or ((target.kind == .sum or target.kind == .avg) and source.count > std.math.maxInt(i64) - target.count)) {
-        if (target.wide == null) {
-            target.wide = try @import("wide_aggregate.zig").State.fromPartial(target.alloc, target.*);
-            if (target.numeric) |reducer| {
-                reducer.deinit();
-                target.alloc.destroy(reducer);
-                target.numeric = null;
-            }
-        }
+        try target.ensureWide();
         const incoming = try @import("wide_aggregate.zig").State.fromPartial(target.alloc, source);
         defer incoming.deinit();
         try target.wide.?.merge(incoming);
-        target.count = 1;
         return;
     }
     const total = std.math.add(u64, target.count, source.count) catch return error.SqlNumericOutOfRange;
