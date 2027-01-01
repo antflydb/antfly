@@ -365,8 +365,15 @@ single-group trace reached an HTTP 422 on the primary text walk before
 calling the model. At `454a27682b` all 615 focused native tests passed,
 including the retained text scoring window, revalidation before
 standby delivery, hosted graph reranking and independent QuePaxa
-directory enrollment (log `8510baa92261`). Physical replacement and
-mixed vector inputs were added in later commits.
+directory enrollment (log `8510baa92261`).
+
+At `521b759b22` the 207 tests in the focused scoring run passed in
+63 steps (log `b24472e09983`). The evidence reader confirmed the
+selected text page, physical replacement, named vector and filtered
+sparse grant tests. The CLI built before that change also passed all
+four encrypted statement recovery cases in 77.36 seconds
+(report `df56c514fc0d`). This includes the original standby scenario
+where the writer must still be at the switch position.
 
 ### Earlier checkpoint
 
