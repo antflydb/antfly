@@ -84,26 +84,62 @@ that each request is consumed once in order. It cannot measure GPU throughput.
 
 ### Paired CUDA smoke test
 
-We replayed the same six single-page PDFs in fresh standalone databases on
-Glowworm (GB10). The stripped v0.3.x development build included detector
-lookahead. This measurement predates the changes for unversioned model
-names. A loopback relay supplied process-bound leases for installed revisions
-and recorded request intervals. Paddle ran on CPU and LightOnOCR on CUDA.
-After warmup, the first pass ran in the order below and the second reversed it.
+We tested six single-page PDFs in fresh standalone databases on Glowworm
+(GB10). PaddleOCR v6 tiny ran on CPU and LightOnOCR on CUDA. After warming
+both readers and the detector, we ran the three recipes in the order below
+with lookahead disabled, then in reverse order with it enabled. Each time
+measures a single batch from submission to artifact convergence. We ran
+search and citation checks afterward.
 
-| Pipeline | Lookahead off | Lookahead on | Calls per pass |
-| --- | ---: | ---: | --- |
-| 0.8B with 4B recovery | 89.31 s | 66.26 s | 6 primary, 5 recovery |
-| v6 tiny then 0.8B with 4B recovery | 69.18 s | 65.48 s | 6 detector, 6 primary, 11 recovery |
-| 4B alone | 28.64 s | 21.06 s | 6 primary |
+#### Plain model names
 
-The initial one-slot run saw 18 HTTP 503 responses. With two concurrent
-requests and a 96 work-unit limit the paired run had no HTTP failures.
-Detector calls overlapped GPU reads for 1.49 seconds. Within each pipeline,
-transcript hashes, quality flags, search probes and citation checks agreed across
-the two runs. A successful request could still produce truncated OCR. These
-short runs establish overlap on this sample. Quality and steady-state
-throughput need separate measurements before changing the default recipe.
+We built v0.3.x at `92ba6aab49` with
+`zig build antfly -Dstrip=true -Doptimize=fast -Dcuda=true`. The loopback
+relay routed by model name, forwarded catalog observations and issued no
+capability leases. It rejected model pins. We allowed two concurrent GPU
+requests and 96 work units. Each reader used grounding, model-input
+rendering at up to 150 dpi, 1,600 pixels on the longest side and two
+megapixels, with an 8,192-token page budget.
+Both recovery recipes allowed up to four regions.
+
+| Pipeline | Lookahead off | Lookahead on | Wall time saved | Calls per pass |
+| --- | ---: | ---: | ---: | --- |
+| 0.8B with 4B recovery | 71.23 s | 68.04 s | 4.5% | 6 primary, 5 recovery |
+| v6 tiny then 0.8B with 4B recovery | 75.87 s | 67.89 s | 10.5% | 6 detector, 6 primary, 11 recovery |
+| 4B alone | 28.75 s | 20.81 s | 27.6% | 6 primary |
+
+Peak concurrent requests rose from one to two in every recipe. With
+lookahead, detector requests overlapped GPU requests for 1.13 s out of
+1.64 s of detector activity. Measure the intersection of the union of CPU
+request intervals with the union of GPU request intervals. This counts
+each instant once and excludes overlaps between two detector calls.
+
+All 80 measured requests returned HTTP 200. Each recovery recipe still
+had one truncated 4B crop per pass, taking 43–46 s to reach 1,024 tokens.
+The detector recipe also had two unresolved crops per pass. Within each
+recipe, the input image hashes, call counts, completion statuses, transcript
+hashes, quality flags, search probes and citations matched the earlier
+pinned run with either lookahead setting.
+
+All three recipes produced the same six transcripts, each 13–42 characters
+long. All six pages still needed review. Direct 4B was fastest on this
+sample. Include dense pages and tables in a larger quality and throughput
+comparison before changing the default recipe.
+
+#### Earlier pinned comparison
+
+An earlier stripped v0.3.x build used the same sample and a relay that
+supplied process-bound leases for installed revisions. An initial one-slot
+run saw 18 HTTP 503 responses. With two concurrent requests and 96 work
+units the paired run had no HTTP failures. Detector requests overlapped
+GPU requests for 1.03 s with lookahead. Compare scheduling within each
+build because the builds and the relay behavior differed.
+
+| Pipeline | Lookahead off | Lookahead on |
+| --- | ---: | ---: |
+| 0.8B with 4B recovery | 89.31 s | 66.26 s |
+| v6 tiny then 0.8B with 4B recovery | 69.18 s | 65.48 s |
+| 4B alone | 28.64 s | 21.06 s |
 
 ## Footer recovery
 
