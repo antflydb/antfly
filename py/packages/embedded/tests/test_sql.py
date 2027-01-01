@@ -75,6 +75,21 @@ def test_numeric_parameters_and_type_categories(require_native, aflite_path):
             c.execute("SELECT :1", (1 << 63,))
 
 
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ("(1,2),(2,4),(3,6)", ["6.0000000000000000", "1.00000000000000000000", "1.00000000000000000000", "18"]),
+        ("(-1,-1),(-3,-2),(NULL,3)", ["-3.5000000000000000", "1.00000000000000000000", "-3.0000000000000000", "-7"]),
+    ],
+    ids=["integer", "negative-null"],
+)
+def test_integer_expression_averages(require_native, aflite_path, values, expected):
+    # The expression averages skip NULL inputs while the constant sees every row.
+    with af.create(aflite_path, no_sync=True) as database:
+        query = f"SELECT avg(a+b),avg(1),avg(a-1),sum(a+b) FROM (VALUES {values}) s(a,b)"
+        assert database.sql(query)["rows"] == [expected]
+
+
 def test_sessions_streaming_and_reopen(require_native, aflite_path):
     a = dbapi.connect(aflite_path, no_sync=True)
     b = dbapi.connect(aflite_path, no_sync=True)

@@ -77,8 +77,7 @@ pub const Column = struct {
     pub fn init(spec: operators.AggregateSpec) Column {
         return .{ .spec = spec, .values = if (spec.distinct or spec.kind == .pattern_set or spec.kind == .array_agg) .{ .dynamic = .empty } else if (spec.input_element == .numeric and (spec.kind == .sum or spec.kind == .avg)) .{ .exact = .empty } else if (spec.input_element == .numeric and (spec.kind == .min or spec.kind == .max)) .{ .fixed = .empty } else switch (spec.kind) {
             .count => .{ .counts = .empty },
-            .sum => if (spec.input_type == .integer) .{ .integers = .empty } else .{ .numbers = .empty },
-            .avg => if (operators.Aggregate.integerAverage(spec.kind, spec.input_type, spec.input_element)) .{ .integers = .empty } else .{ .numbers = .empty },
+            .sum, .avg => if (spec.sumsIntegers()) .{ .integers = .empty } else .{ .numbers = .empty },
             .bool_and, .bool_or => .{ .booleans = .empty },
             .min, .max => switch (spec.input_type orelse .json) {
                 .integer => .{ .integers = .empty },
@@ -287,13 +286,39 @@ pub const Column = struct {
             .bytes, .dynamic, .exact, .fixed => unreachable,
         }
     }
+    /// Count a compact SUM or AVG without allocating a reducer or borrowing
+    /// a page across admission. Wide states always use scalar replay.
+    pub fn compactCount(self: *const Column, index: usize) !u64 {
+        if (self.paged != null) {
+            var view = try self.pageView(index, false);
+            defer view.lease.release();
+            return view.column.residentCount(0);
+        }
+        return self.residentCount(index);
+    }
+    fn residentCount(self: *const Column, index: usize) u64 {
+        return switch (self.values) {
+            .exact => |values| values.items[index].state.count,
+            .integers => |values| values.items[index].count,
+            .numbers => |values| values.items[index].count,
+            else => unreachable,
+        };
+    }
+    fn needsWide(self: *const Column, index: usize, state: operators.Aggregate) bool {
+        return state.wide != null or ((self.spec.kind == .sum or self.spec.kind == .avg) and
+            state.count > std.math.maxInt(i64) - self.residentCount(index));
+    }
     fn promote(self: *Column, a: A) !void {
         var states: std.ArrayList(operators.Aggregate) = .empty;
         errdefer {
             for (states.items) |*state| state.deinit();
             states.deinit(a);
         }
-        const count = switch (self.values) {
+        // A page view borrows storage from the pager. Only the owning column
+        // may change representation and retire its backing pages.
+        const count = if (self.paged) |paged| switch (paged) {
+            inline else => |array| array.len,
+        } else switch (self.values) {
             inline else => |values| values.items.len,
         };
         try states.ensureTotalCapacity(a, count);
@@ -464,7 +489,7 @@ pub const Column = struct {
                 if (counts.items[id] > std.math.maxInt(i64)) return error.SqlNumericOutOfRange;
             },
             .integers => |*integers| {
-                if (self.spec.kind != .sum and !operators.Aggregate.integerAverage(self.spec.kind, self.spec.input_type, self.spec.input_element)) {
+                if (!self.spec.sumsIntegers()) {
                     for (ids, values) |id, value| try self.update(a, id, value);
                     return;
                 }
@@ -631,7 +656,7 @@ pub const Column = struct {
                     const value = physicalValue(values, row);
                     const state = &states.items[id];
                     const count = try self.mergeCount(state.count, 1);
-                    if (self.spec.kind == .sum) {
+                    if (self.spec.sumsIntegers()) {
                         state.sum = std.math.add(i128, state.sum, value) catch return error.SqlNumericOutOfRange;
                     } else if (state.count == 0 or (if (self.spec.kind == .min) value < state.selected else value > state.selected)) state.selected = value;
                     state.count = count;
@@ -757,7 +782,11 @@ pub const Column = struct {
             .integers => |*target| for (ids, states) |id, from| {
                 const to = &target.items[id];
                 const count = try self.mergeCount(to.count, from.count);
-                if (self.spec.kind == .sum) to.sum = std.math.add(i128, to.sum, from.sum) catch return error.SqlNumericOutOfRange else if (from.count != 0 and (to.count == 0 or (if (self.spec.kind == .min) from.selected.value.integer < to.selected else from.selected.value.integer > to.selected))) to.selected = from.selected.value.integer;
+                if (self.spec.sumsIntegers()) {
+                    to.sum = std.math.add(i128, to.sum, from.sum) catch return error.SqlNumericOutOfRange;
+                } else if (from.count != 0 and (to.count == 0 or (if (self.spec.kind == .min) from.selected.value.integer < to.selected else from.selected.value.integer > to.selected))) {
+                    to.selected = from.selected.value.integer;
+                }
                 to.count = count;
             },
             .booleans => |*target| for (ids, states) |id, from| {
@@ -784,6 +813,29 @@ pub const Column = struct {
     /// Typed states need no Aggregate snapshots, cloned reducers or OwnedRows.
     pub fn mergeBatch(self: *Column, a: A, ids: []const usize, source: *const Column, begin: usize) !void {
         return self.mergeSelectedBatch(a, ids, source, begin, null);
+    }
+    /// A page window borrows its state. Reserve promotion for the owner.
+    /// Even duplicate destinations fit if the largest existing group can
+    /// absorb the whole tile. Otherwise let scalar replay check each group.
+    fn fitsPage(self: *const Column, ids: []const usize, source: *const Column, indices: []const usize) bool {
+        if (std.meta.activeTag(self.values) != std.meta.activeTag(source.values)) return false;
+        if (self.spec.kind != .sum and self.spec.kind != .avg) return true;
+        var prior: u64 = 0;
+        var total: u64 = 0;
+        for (ids, indices) |id, index| {
+            prior = @max(prior, self.residentCount(id));
+            total +|= source.residentCount(index);
+        }
+        return total <= std.math.maxInt(i64) - prior;
+    }
+    fn mergeLargeSelection(self: *Column, a: A, ids: []const usize, source: *const Column, begin: usize, indices: ?[]const usize) !void {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        for (ids, 0..) |id, lane| {
+            _ = arena.reset(.retain_capacity);
+            const index = if (indices) |selected| selected[lane] else begin + lane;
+            try self.mergeExact(a, id, try source.snapshot(arena.allocator(), index));
+        }
     }
     /// Selection vectors keep partial states typed across hash-owner exchanges.
     pub fn mergeSelectedBatch(self: *Column, a: A, ids: []const usize, source: *const Column, begin: usize, indices: ?[]const usize) anyerror!void {
@@ -816,18 +868,9 @@ pub const Column = struct {
             },
         };
         if (self.paged != null) return self.mergeDestinationTiles(a, ids, source, begin, indices);
-        if (indices) |selected| if (selected.len != ids.len) return error.InvalidSqlBackendResponse;
-        if (!std.meta.eql(self.spec, source.spec)) return error.InvalidSqlBackendResponse;
         if (std.meta.activeTag(self.values) != std.meta.activeTag(source.values)) {
             if (self.values != .dynamic) try self.promote(a);
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
-            for (ids, 0..) |id, offset| {
-                const index = if (indices) |selected| selected[offset] else begin + offset;
-                _ = arena.reset(.retain_capacity);
-                try @import("aggregate_partial.zig").merge(&self.values.dynamic.items[id], try source.snapshot(arena.allocator(), index));
-            }
-            return;
+            return self.mergeLargeSelection(a, ids, source, begin, indices);
         }
         switch (self.values) {
             .counts => |*target| for (ids, 0..) |id, offset| {
@@ -841,14 +884,21 @@ pub const Column = struct {
             },
             .exact => |*target| for (ids, 0..) |id, offset| {
                 const index = if (indices) |selected| selected[offset] else begin + offset;
-                try target.items[id].merge(source.values.exact.items[index].state);
+                const from = source.values.exact.items[index].state;
+                if (from.count > std.math.maxInt(i64) - target.items[id].state.count) {
+                    return self.mergeLargeSelection(a, ids[offset..], source, begin + offset, if (indices) |selected| selected[offset..] else null);
+                }
+                try target.items[id].merge(from);
             },
             .integers => |*target| for (ids, 0..) |id, offset| {
                 const index = if (indices) |selected| selected[offset] else begin + offset;
                 const from = source.values.integers.items[index];
                 const to = &target.items[id];
+                if (self.spec.sumsIntegers() and from.count > std.math.maxInt(i64) - to.count) {
+                    return self.mergeLargeSelection(a, ids[offset..], source, begin + offset, if (indices) |selected| selected[offset..] else null);
+                }
                 const count = try self.mergeCount(to.count, from.count);
-                if (self.spec.kind == .sum) {
+                if (self.spec.sumsIntegers()) {
                     to.sum = std.math.add(i128, to.sum, from.sum) catch return error.SqlNumericOutOfRange;
                 } else if (from.count != 0 and (to.count == 0 or (if (self.spec.kind == .min) from.selected < to.selected else from.selected > to.selected))) {
                     to.selected = from.selected;
@@ -879,15 +929,7 @@ pub const Column = struct {
                 const index = if (indices) |selected| selected[offset] else begin + offset;
                 try @import("aggregate_partial.zig").merge(&target.items[id], source.values.dynamic.items[index]);
             },
-            .numbers => {
-                var arena = std.heap.ArenaAllocator.init(a);
-                defer arena.deinit();
-                for (ids, 0..) |id, offset| {
-                    const index = if (indices) |selected| selected[offset] else begin + offset;
-                    _ = arena.reset(.retain_capacity);
-                    try self.mergeExact(a, id, try source.snapshot(arena.allocator(), index));
-                }
-            },
+            .numbers => try self.mergeLargeSelection(a, ids, source, begin, indices),
         }
     }
     fn mergeCount(self: *const Column, left: u64, right: u64) !u64 {
@@ -904,6 +946,12 @@ pub const Column = struct {
             var done: [128]bool = @splat(false);
             for (ids[offset..end], 0..) |id, lane| {
                 if (done[lane]) continue;
+                if (self.paged == null) {
+                    // An earlier page promoted the entire column.
+                    const index = if (indices) |selected| selected[offset + lane] else begin + offset + lane;
+                    try self.mergeSelectedBatch(a, &.{id}, source, index, null);
+                    continue;
+                }
                 const first = self.pageStart(id);
                 var target: [128]usize = undefined;
                 var input: [128]usize = undefined;
@@ -915,9 +963,17 @@ pub const Column = struct {
                     input[count] = if (indices) |selected| selected[offset + position] else begin + offset + position;
                     count += 1;
                 }
-                var view = try self.pageWindow(id);
-                defer view.lease.release();
-                try view.column.mergeSelectedBatch(a, target[0..count], source, 0, input[0..count]);
+                {
+                    var view = try self.pageWindow(id);
+                    defer view.lease.release();
+                    if (view.column.fitsPage(target[0..count], source, input[0..count])) {
+                        try view.column.mergeSelectedBatch(a, target[0..count], source, 0, input[0..count]);
+                        continue;
+                    }
+                }
+                // Release the page before a larger representation is allocated.
+                for (target[0..count]) |*slot| slot.* += first;
+                try self.mergeLargeSelection(a, target[0..count], source, 0, input[0..count]);
             }
             offset = end;
         }
@@ -947,22 +1003,17 @@ pub const Column = struct {
         return 0;
     }
     pub fn mergeExact(self: *Column, a: A, index: usize, state: operators.Aggregate) !void {
-        if (self.paged != null) {
-            var view = try self.pageView(index, true);
-            defer view.lease.release();
-            return view.column.mergeExact(a, 0, state);
-        }
         if (state.kind != self.spec.kind or state.input_type != self.spec.input_type or state.input_element != self.spec.input_element or state.distinct != self.spec.distinct) return error.InvalidSqlBackendResponse;
-        if (self.values != .dynamic and state.wide == null and (self.spec.kind == .sum or self.spec.kind == .avg)) {
-            const prior_count = switch (self.values) {
-                .exact => |values| values.items[index].state.count,
-                .integers => |values| values.items[index].count,
-                .numbers => |values| values.items[index].count,
-                else => unreachable,
-            };
-            if (state.count > std.math.maxInt(i64) - prior_count) try self.promote(a);
+        if (self.paged != null) {
+            {
+                var view = try self.pageView(index, true);
+                defer view.lease.release();
+                if (!view.column.needsWide(0, state)) return view.column.mergeExact(a, 0, state);
+            }
+            try self.promote(a);
+        } else if (self.values != .dynamic and self.needsWide(index, state)) {
+            try self.promote(a);
         }
-        if (state.wide != null and self.values != .dynamic) try self.promote(a);
         if (self.values == .exact) {
             const reducer = state.numeric orelse return error.InvalidSqlBackendResponse;
             if (reducer.state.count != state.count) return error.InvalidSqlBackendResponse;
@@ -985,7 +1036,7 @@ pub const Column = struct {
                 if (values.items[index] > std.math.maxInt(i64)) return error.SqlNumericOutOfRange;
             },
             .integers => |*values| {
-                if (self.spec.kind != .sum and !operators.Aggregate.integerAverage(self.spec.kind, self.spec.input_type, self.spec.input_element)) return error.InvalidSqlBackendResponse;
+                if (!self.spec.sumsIntegers()) return error.InvalidSqlBackendResponse;
                 const target = &values.items[index];
                 target.sum = std.math.add(i128, target.sum, state.integer_sum) catch return error.SqlNumericOutOfRange;
                 target.count = std.math.add(u64, target.count, state.count) catch return error.SqlNumericOutOfRange;
@@ -1184,6 +1235,81 @@ test "SQL physical aggregate kernels preserve selections null dictionaries and e
         .vector = .{ .name = "n", .values = .{ .dictionary_i64 = .{ .values = &.{ 7, -3 }, .indices = &.{ 0, 1, 99 } } }, .nulls = .{ .bytes = &.{ 0, 0, 1 } } },
     }));
     try std.testing.expectEqual(@as(i64, 4), (try column.finish(0)).value.integer);
+}
+
+test "SQL integer AVG preserves the exact numerator across physical and partial kernels" {
+    const a = std.testing.allocator;
+    for ([_]@import("array/value.zig").ElementType{ .int16, .int32, .int64 }) |identity| {
+        const spec: operators.AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = identity };
+        var source = Column.init(spec);
+        defer source.clear(a);
+        var target = Column.init(spec);
+        defer target.clear(a);
+        try source.append(a);
+        try source.append(a);
+        try target.append(a);
+        var none = std.heap.FixedBufferAllocator.init(&.{});
+        const high: i64 = if (identity == .int64) std.math.maxInt(i64) else 17;
+        try std.testing.expect(try source.updatePhysical(none.allocator(), &.{ 1, 0, 1, 0 }, .{
+            .kind = .integer,
+            .selection = &.{ 0, 2, 0, 1 },
+            .vector = .{ .name = "n", .values = .{ .dictionary_i64 = .{ .values = &.{ high, -3 }, .indices = &.{ 0, 1, 99 } } }, .nulls = .{ .bytes = &.{ 0, 0, 1 } } },
+        }));
+        const twice = 2 * @as(i128, high);
+        const physical = try source.snapshot(a, 1);
+        try std.testing.expectEqual(@as(u64, 2), physical.count);
+        try std.testing.expectEqual(twice, physical.integer_sum);
+        try target.mergeSelectedBatch(none.allocator(), &.{ 0, 0 }, &source, 0, &.{ 1, 0 });
+        const combined = try target.snapshot(a, 0);
+        try std.testing.expectEqual(@as(u64, 3), combined.count);
+        try std.testing.expectEqual(twice - 3, combined.integer_sum);
+        try target.mergeFixedBatch(none.allocator(), &.{0}, &.{.{ .count = 2, .sum = -7, .boolean = false, .selected = .{} }});
+        const final = try target.snapshot(a, 0);
+        try std.testing.expectEqual(@as(u64, 5), final.count);
+        try std.testing.expectEqual(twice - 10, final.integer_sum);
+    }
+}
+
+test "SQL integer AVG promotes only owned columns across paged and repeated hash destinations" {
+    const a = std.testing.allocator;
+    const spec: operators.AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int64 };
+    const Check = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    var marker: u8 = 0;
+    var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Check.check };
+    defer manager.deinit();
+    // Each bag fits independently. A repeated key crosses the boundary
+    // inside the first page, with another page still to process.
+    const half: u64 = 1 << 62;
+    var source = Column.init(spec);
+    defer source.clear(a);
+    for ([_]i64{ 1, 5, -2 }, 0..) |n, i| {
+        try source.append(a);
+        source.values.integers.items[i] = .{ .count = half, .sum = @as(i128, half) * n };
+    }
+    for ([_]bool{ false, true }) |paged| {
+        var target = Column.init(spec);
+        defer target.clear(a);
+        if (paged) target.page_manager = &manager;
+        const last: usize = if (paged) 2999 else 1;
+        for (0..last + 1) |_| try target.append(a);
+        if (paged) {
+            try std.testing.expect(target.paged != null);
+            manager.execution_pages.?.limit = Column.paging.page_bytes;
+        }
+        try target.update(a, last, Datum.json(.{ .integer = -2 }));
+        try target.mergeSelectedBatch(a, &.{ 0, last, 0 }, &source, 0, &.{ 1, 2, 0 });
+        try std.testing.expect(target.paged == null and target.values == .dynamic);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var work: @import("array/value.zig").Budget = .{};
+        for ([_]usize{ 0, last }, [_][]const u8{ "3", "-2" }) |index, text| {
+            const expected = try @import("scalar.zig").numericTextLeaky(arena.allocator(), text, &work);
+            const result = try target.finishOutput(arena.allocator(), index);
+            try std.testing.expectEqual(std.math.Order.eq, try @import("scalar.zig").compareDatums(expected, result));
+        }
+    }
 }
 
 fn physicalBytesFailure(a: A) !void {
