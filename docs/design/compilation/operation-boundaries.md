@@ -394,3 +394,149 @@ from `zig/` to compare the index layouts and exercise the production
 constant map independently of storage I/O. The captured row case models
 the index, with duplicate and missing keys. The constant case includes
 growth, hits and misses across three types.
+
+## Backup and ranked reads
+
+The API and storage adapter use one query coordinator archive per target
+and profile. The API also uses separate backup and restore archives.
+Each contract has concrete C-compatible data and hidden versioned
+functions. Calls are synchronous. A callback may borrow the adapter,
+its request and the owner’s allocator only for that operation. The
+adapter keeps the original Zig error and owns any partial response.
+Neither server coordinator introduces a dependency into the Lite link.
+
+* Both table and cluster backup enter the same workflow after admission.
+  The coordinator orders preparation slices, waits, snapshots and aggregate
+  publication. It distinguishes a refused commit from a lost reply. A
+  later table failure cannot authorize rollback of an uncertain write.
+  The adapter owns cancellation, the attempt marker, cohort, lease renewal,
+  storage calls, publication and cleanup. Table entries borrow their names
+  and IDs until manifest construction copies them. An error updating the
+  head after the immutable commit leaves a recoverable backup.
+* Provisioned and hosted queries share the attempt limit, grant checks
+  and final delivery decision. A graph gets one fresh routing retry.
+  A pinned join cannot change snapshots. An empty page still requires
+  permission. A synchronous delivery spends the grant once. The adapter
+  owns each complete attempt and the existing local query dispatcher
+  still controls access to storage. For ranked reads the coordinator
+  accepts one result per pinned shard and returns the merge strategy and
+  window. The adapter validates revisions, projection, exactness and
+  owner identity before exposing a page. Sorting and numeric folding
+  stay next to the rows.
+* Artifact readers retain their own published snapshot and resource
+  limits. The bounded ranking heap accepts borrowed IDs from pinned
+  blocks. The owning variant handles repeated IDs before pruning and
+  preserves the exact scan’s ID budget. A hybrid result copies only
+  visible IDs. A full response sorts the final allocation in place.
+
+The `backup-coordinator-test`, `query-coordinator-test` and
+`restore-coordinator-test` steps each link the actual archive, inject
+failures and check the embedded module boundary. The separate
+`antfly-serverless-ranking-test` covers exhaustive ordering, duplicate IDs,
+overflowing offsets, full effort reranking and allocation failures.
+
+### Mutation and SQL decision
+
+The same stripped Darwin Debug cache run supplied four production archives.
+Group named code ranges by the normalized symbol family from
+`report_zig_archive_work.py`. For each family subtract the largest
+owner from the sum. Repeat within each family and pre-link byte digest
+to narrow the estimate. Sizes below are bytes. The storage engine is
+included once. Relocation targets and actual linker savings can differ.
+
+| Family | API | Storage adapter | Serverless | Storage engine | Excess by name | Also matching bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Mutation plan, transform read plan and coalescing | 36,208 | 37,168 | 0 | 37,168 | 23,328 | 6,296 |
+| SQL compiler including parser | 556,060 | 546,584 | 0 | 544,160 | 1,077,404 | 69,796 |
+| Scalar binder | 251,756 | 251,764 | 251,756 | 251,756 | 739,680 | 192,012 |
+| Scalar evaluator | 358,092 | 360,712 | 358,092 | 360,708 | 1,074,600 | 291,588 |
+
+The mutation plan already works on captured reads. Transaction admission,
+recovery and version checks differ across owners. A new batch interface
+would still have to preserve these lifetimes for very little duplicated
+planner code. SQL has more overlap, but the compiler returns an allocator-
+owned AST and the binder depends on catalog and parameter types.
+Moving evaluation would put a call on the row path. Keep both existing
+plans and the shared tables. Revisit the SQL compiler if a complete
+statement can consume and release a bound plan within one owner.
+
+With 31 alternating pairs on Darwin, `tools/measure_runtime_tables.py --sql`
+measured shared arity lookup at 1.99 vs 6.73 ms per Debug batch and
+2.07 vs 5.25 ms in ReleaseFast. The five archives saved 29,884 and
+4,196 code bytes respectively. The captured-row case in
+`tools/measure_json_wire.py HEAD --operation cache-wire --rounds 31`
+took 48.4 vs 106.6 µs in Debug and 0.94 vs 2.33 µs in ReleaseFast.
+These probes isolate existing optimizations. They do not measure SQL
+statement throughput or transaction latency.
+
+### Artifact ranking measurements
+
+The same deterministic maps went through the production hybrid page
+selector on Darwin arm64 before and after the change. Ordered ID and
+score checksums matched. The measurements include selection, copying,
+checksum and cleanup. Input construction and artifact I/O are excluded.
+Each cell shows median µs per call over alternating pairs after warmup.
+Allocation counts and requested bytes exclude resize and remap.
+
+| Entries / offset / limit | Debug, 31 pairs | ReleaseFast, 51 pairs | Allocations | Bytes |
+|---|---:|---:|---:|---:|
+| 8 / 0 / 10 | 1.85 → 1.73 | 0.200 → 0.165 | 10 → 9 | 552 → 296 |
+| 4,096 / 10 / 10 | 838 → 70 | 221 → 15.5 | 4,098 → 12 | 163,050 → 1,035 |
+| 4,096 / 0 / 4,096 | 1,125 → 1,086 | 264 → 238 | 4,098 → 4,097 | 293,802 → 162,730 |
+| 16,384 / 100 / 100 | 4,134 → 619 | 1,264 → 106 | 16,386 → 102 | 663,834 → 10,419 |
+
+The first version staged every full page in a second buffer. It cost
+3–5% in Debug. Sorting the owned response directly removed the
+regression. All eight final paired 95% sign intervals favored the new
+implementation. For 10 of 4,096, median throughput rose from 1,193 to
+14,273 pages/s in Debug and 4,531 to 64,581 in ReleaseFast.
+
+A second probe used the real quantized segment reader with one cluster,
+512 vectors of 16 components and full search effort. The reference sorts
+all positive cosine matches after independently rounding the components
+to the artifact’s f16 precision. A check against the original f32 input
+disagreed even on the baseline for larger pages. Both versions matched
+the stored-precision ordering and each other’s score checksums.
+
+| Limit | Debug µs | ReleaseFast µs | Allocations | Requested bytes |
+|---:|---:|---:|---:|---:|
+| 1 | 354 → 326 | 42.6 → 38.7 | 1,316 → 1,071 | 177,416 → 175,456 |
+| 10 | 369 → 324 | 44.6 → 32.7 | 1,317 → 1,081 | 178,120 → 176,232 |
+| 100 | 584 → 364 | 101.5 → 31.2 | 1,320 → 1,174 | 185,416 → 184,248 |
+| 512 | 814 → 402 | 156.3 → 35.2 | 1,322 → 1,322 | 203,848 → 203,848 |
+
+These medians include reader setup, reranking, result verification and
+cleanup over 31 alternating pairs. All eight time intervals favored the
+new reader. Segment construction and remote artifact fetches are excluded.
+
+### Backup and read adapter measurements
+
+Darwin arm64, stripped Debug, 101 alternating pairs after warmup against
+`7755b76494`. The same temporary instrumentation counted successful
+allocations and requested bytes through the fixture allocator, excluding
+resize and remap. Each latency is a median in µs. Intervals are 95% sign
+intervals for the paired change. Rates are operations/s at median latency.
+
+| Adapter fixture | Latency | Paired change | Rate | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|
+| Single-group provisioned query | 29.74 → 29.26 | −0.61 [−0.72, −0.33] | 33,627 → 34,179 | 12 → 11 | 2,182 → 1,966 |
+| Authorized count, two pinned readers | 489 → 481 | −10 [−14, −5] | 2,045 → 2,079 | 47 → 47 | 171,874 → 171,874 |
+| Zero-window count after replacement | 273 → 273 | +2 [−1, 4] | 3,663 → 3,663 | 42 → 42 | 242,907 → 242,907 |
+| Single-table cluster backup | 10,425 → 10,419 | −28 [−128, 62] | 95.9 → 96.0 | 198 → 194 | 150,282 → 150,182 |
+
+The single-group test runs 256 requests per sample against a controlled
+local provider. The two-owner test uses real local DBs, a wire round
+trip for the second request and a replacement after capture. Counts
+remain 24 and 23 on the respective cuts. The backup test times the
+successful HTTP request after a simulated metadata timeout and verifies
+the committed manifest. These tests isolate adapters without network
+latency. The linked instrumented Debug test fell from 245,171,336 to
+245,040,088 bytes.
+
+The original single-group trial cost 0.27 µs more per call over 101
+pairs. Borrowing the untimed request did not help. The retained change
+moves the owned routes into the span after the last budget check and
+indexes each catalog key in one lookup. It preserves the original
+owner on timeout or allocation failure. A single-table backup now
+uses one stack entry for its synchronous manifest input. This removed
+a 28-byte increase in requested heap space in the first trial.

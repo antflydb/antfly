@@ -2524,15 +2524,27 @@ test "serverless full effort reranks every quantized candidate and matches brute
     var oracle = std.ArrayList(ScoredDoc).empty;
     defer oracle.deinit(a);
     for (segment.entries) |entry| {
-        const similarity = similarityForQuery(normalized, measure, entry.vector, .cosine);
+        // Exact blocks persist f16 components. Round the original inputs
+        // independently of the decoder before comparing close neighbors.
+        var stored: [dims]f32 = undefined;
+        for (entry.vector, &stored) |src, *dst| dst.* = @floatCast(@as(f16, @floatCast(src)));
+        const similarity = similarityForQuery(normalized, measure, &stored, .cosine);
         if (similarity <= 0) continue;
-        try oracle.append(a, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = vector_types.distanceToQuery(normalized, measure, entry.vector, .cosine) });
+        try oracle.append(a, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = vector_types.distanceToQuery(normalized, measure, &stored, .cosine) });
     }
     std.mem.sort(ScoredDoc, oracle.items, {}, lessScoredDoc);
-    var stats: SearchExecutionStats = .{};
-    const hits = try searchVectorSegmentDocIdsAlloc(a, segment, &query, 0, 10, 0, 1, 1, &stats);
-    defer freeScoredDocs(a, hits);
-    try std.testing.expectEqual(@as(usize, 512), stats.quantized_candidate_count);
-    try std.testing.expectEqual(oracle.items.len, stats.exact_rerank_count);
-    for (hits, oracle.items[0..hits.len]) |actual, expected| try std.testing.expectEqualStrings(expected.doc_id, actual.doc_id);
+    for ([_]usize{ 0, 10, 97, 512 }, [_]usize{ 10, 100, 512, 1 }) |offset, limit| {
+        var stats: SearchExecutionStats = .{};
+        const hits = try searchVectorSegmentDocIdsAlloc(a, segment, &query, offset, limit, 0, 1, 1, &stats);
+        defer freeScoredDocs(a, hits);
+        try std.testing.expectEqual(@as(usize, 512), stats.quantized_candidate_count);
+        try std.testing.expectEqual(oracle.items.len, stats.exact_rerank_count);
+        const start = @min(offset, oracle.items.len);
+        const page = oracle.items[start..@min(start + limit, oracle.items.len)];
+        try std.testing.expectEqual(page.len, hits.len);
+        for (hits, page) |actual, expected| {
+            try std.testing.expectEqualStrings(expected.doc_id, actual.doc_id);
+            try std.testing.expectEqual(expected.score, actual.score);
+        }
+    }
 }

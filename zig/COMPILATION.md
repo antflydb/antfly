@@ -395,7 +395,7 @@ python3 zig/tools/check_query_owner_cache.py --report .benchmark-results/compile
 ### Unit ownership
 
 See the [operation dependency map and cache measurements](../docs/design/compilation/operation-boundaries.md)
-for HTTP, restore, query, mutation, SQL and serverless ownership. Check the
+for HTTP, backup, restore, query, mutation, SQL and serverless ownership. Check the
 stripped Debug graph and embedded link with
 `python3 tools/check_query_owner_cache.py --operations --report .zig-cache/operations.json`.
 
@@ -411,6 +411,8 @@ should leave storage and serverless cached.
 |---|---|---|
 | Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, physical restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |
 | Staged restore coordinator | Bounded work, retry and cancellation decisions, verified progress, publication and reconciliation order | HTTP, Raft, durable records, admission, physical owners or commit authority |
+| Backup coordinator | Preparation retries, table outcomes, publication order and whether rollback is safe | Admission, leases, heartbeat renewal, artifact writes or commit authority |
+| Query coordinator | Page retries, delivery gates, shard budgets and merge window selection | Routing, policy lookup, snapshot ownership, per-row iteration, scoring or transport |
 | Server storage adapter | Server/Raft adaptation over the physical owner, live DB ownership and admission | Complete local-query code generation |
 | Local query dispatcher | Checked whole-operation dispatch through the opaque query ABI | Physical query implementations, storage layouts, DB lifetime or per-record cross-owner callbacks |
 | Distributed/standalone | Table routing, topology, leadership, fanout, merge, distributed transactions, HA control, standalone startup/shutdown | Physical DB, index-manager, LSM, enrichment implementation or a second inference implementation |
