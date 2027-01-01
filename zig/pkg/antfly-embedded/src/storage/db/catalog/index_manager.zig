@@ -16109,15 +16109,85 @@ pub const IndexManager = struct {
     fn appendEnrichmentLocked(self: *IndexManager, store: anytype, internal: enrichment_catalog.EnrichmentConfig) !void {
         try self.enrichments.append(self.alloc, internal);
         errdefer _ = self.enrichments.pop();
-        try self.publishEnrichmentsLocked(store, &.{});
+        try self.publishEnrichmentsLocked(store, self.enrichments.items.len - 1, &.{});
     }
 
     const EnrichmentReplacement = struct { index: usize, previous: enrichment_catalog.EnrichmentConfig };
 
-    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype, replaced: []const EnrichmentReplacement) !void {
+    /// A settled group certifies only its own units. Retargeting a live
+    /// projection to another already-settled group cannot reuse that proof:
+    /// no input mutation would enqueue publication under the new mapping.
+    /// Compare the roots of retained inputs, not model/execution settings.
+    fn requireRetainedGroupInputs(self: *const IndexManager, original_len: usize, replaced: []const EnrichmentReplacement) !void {
+        if (replaced.len == 0 or self.count() == 0) return;
+        const candidate = self.enrichments.items;
+        for (replaced) |change| {
+            const current = candidate[change.index];
+            if (!std.mem.eql(u8, change.previous.source_artifact_name, current.source_artifact_name) or
+                !std.mem.eql(u8, change.previous.group_source_json, current.group_source_json)) break;
+        } else return;
+        if (!self.hasGroupSources()) {
+            for (candidate) |cfg| {
+                if (cfg.group_source_json.len != 0) break;
+            } else return;
+        }
+
+        // A batch may replace one slot several times. Reconstruct the same
+        // borrowed catalog rollback would restore, excluding new definitions.
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const original = try scratch.dupe(enrichment_catalog.EnrichmentConfig, candidate[0..original_len]);
+        var i = replaced.len;
+        while (i > 0) {
+            i -= 1;
+            const change = replaced[i];
+            if (change.index < original.len) original[change.index] = change.previous;
+        }
+        for (try self.managedIndexNames(scratch)) |name| {
+            const sources = try self.artifactSourceNamesForIndexAlloc(scratch, name);
+            for (sources) |source| {
+                for (original) |producer| {
+                    if (!std.mem.eql(u8, producer.name, source)) continue;
+                    try requireSameGroupInput(scratch, original, candidate, source);
+                    break;
+                }
+            }
+            if (sources.len != 0) continue;
+            const cfg = self.get(name) orelse return error.InvalidIndexConfig;
+            if (cfg.kind != .full_text) continue;
+            // Default full-text inputs are implicit. An opt-out or a new
+            // producer is handled by ordinary membership reconciliation.
+            for (original, candidate[0..original.len]) |*before, *after| {
+                if (before.kind == .embedding or after.kind == .embedding or
+                    !try before.declaresDefaultText(scratch) or !try after.declaresDefaultText(scratch)) continue;
+                try requireSameGroupInput(scratch, original, candidate, before.name);
+            }
+        }
+    }
+
+    fn requireSameGroupInput(alloc: Allocator, before: []const enrichment_catalog.EnrichmentConfig, after: []const enrichment_catalog.EnrichmentConfig, source: []const u8) !void {
+        const groups = @import("../group_sources.zig");
+        const old = enrichment_types.groupRoot(before, source);
+        const next = enrichment_types.groupRoot(after, source);
+        if (old == null and next == null) return;
+        if (old == null or next == null or !std.mem.eql(u8, old.?, next.?)) return error.EnrichmentInUse;
+        for (before, after[0..before.len]) |previous, current| {
+            if (!std.mem.eql(u8, previous.name, old.?)) continue;
+            if (std.mem.eql(u8, previous.group_source_json, current.group_source_json)) return;
+            const left = try record_reader.parseFromSliceLeaky(groups.Config, alloc, previous.group_source_json, .{});
+            const right = try record_reader.parseFromSliceLeaky(groups.Config, alloc, current.group_source_json, .{});
+            if (!std.meta.eql(left.semanticDigest(), right.semanticDigest())) return error.EnrichmentInUse;
+            return;
+        }
+        return error.InvalidEnrichmentConfig;
+    }
+
+    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype, original_len: usize, replaced: []const EnrichmentReplacement) !void {
         // Validate the complete candidate before checking live consumers.
         // Invalid definitions must fail independently of index ownership.
         try self.validateEnrichmentCatalogGraph();
+        try self.requireRetainedGroupInputs(original_len, replaced);
         for (replaced) |change| {
             const current = self.enrichments.items[change.index];
             // A cardinality change requires rebuilding persisted member
@@ -16220,7 +16290,7 @@ pub const IndexManager = struct {
 
         const summary = EnrichmentEnsureSummary{ .added = self.enrichments.items.len - checkpoint, .updated = replaced.items.len };
         if (!summary.changed()) return summary;
-        try self.publishEnrichmentsLocked(store, replaced.items);
+        try self.publishEnrichmentsLocked(store, checkpoint, replaced.items);
         for (replaced.items) |*undo| undo.previous.deinit(self.alloc);
         return summary;
     }
