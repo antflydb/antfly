@@ -306,6 +306,8 @@ SIGNED_NATIVE = {
         )
     },
 }
+CHILD_PROOF_FOCUS = "encrypted-child-proofs"
+CHILD_PROOF_TEST = "test_initial_child_pq_floor_survives_metadata_quorum_restart"
 ROTATION_FOCUS = "encrypted-managed-rotation"
 RECLAIM_FOCUS = "encrypted-retirement-quorum"
 RECLAIM_TEST = "test_operator_reclaim_rechecks_catalog_quorum"
@@ -352,6 +354,11 @@ EMBEDDED_FIXTURE_SHA256 = (
     "b3cb70d8cafa1a1fb6fc6898864ca3bd69d6db668fa77930d8f6427f59527ce6"
 )
 EMBEDDED_SOURCES = ("directory", "lite-v7-export")
+STANDBY_TLS_FOCUS = "standby-tls"
+STANDBY_TLS_TEST = "test_standby_requires_hybrid_tls_with_private_ca"
+STANDBY_TLS_CASES = {
+    "test_standby": {STANDBY_TLS_TEST: ("hybrid", "hybrid-mldsa87")},
+}
 PEER_FOCUS = "consensus-peer-tls"
 PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
@@ -434,6 +441,7 @@ VOLUME_FOCUSES = (
     *RELEASE_VOLUME_FOCUSES,
     DERIVED_FOCUS,
     STANDBY_FOCUS,
+    CHILD_PROOF_FOCUS,
     ROTATION_FOCUS,
     MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
@@ -891,6 +899,9 @@ FOCUSED = {
     RECLAIM_FOCUS: {
         "test_managed_retirement_quorum": {RECLAIM_TEST: ("raft", "quepaxa")},
     },
+    CHILD_PROOF_FOCUS: {
+        "test_managed_enrollment": {CHILD_PROOF_TEST: ("raft", "quepaxa")},
+    },
     ROTATION_FOCUS: {
         "test_managed_enrollment": {
             "test_live_replica_rotation_waits_for_quorum": ("raft", "quepaxa"),
@@ -974,6 +985,7 @@ FOCUSED = {
             "test_encrypted_tenant_streamed_snapshot": ("incremental", "large"),
         }
     },
+    STANDBY_TLS_FOCUS: STANDBY_TLS_CASES,
     PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
     PEER_DISK_FOCUS: {
         "test_post_quantum_ingress": {test: PEER_CASES[test] for test in PEER_STORAGE},
@@ -1167,12 +1179,7 @@ SERVER = {
         **GO_TLS_CASES,
         **PEER_CASES,
     },
-    "test_standby": {
-        "test_standby_requires_hybrid_tls_with_private_ca": (
-            "hybrid",
-            "hybrid-mldsa87",
-        ),
-    },
+    **STANDBY_TLS_CASES,
     **S3_CASES,
     **GCS_CASES,
     "test_lake_sql": {
@@ -1325,8 +1332,13 @@ DERIVED_STORAGE_CASES = {
     for name in expected_cases(FOCUSED[focus])
 }
 DATA_ACCOUNT_CASES = expected_cases(FOCUSED[DATA_ACCOUNT_FOCUS])
+STANDBY_TLS_NODES = expected_cases(STANDBY_TLS_CASES)
 PEER_DISK_CASES = expected_cases(FOCUSED[PEER_DISK_FOCUS])
 MANAGED_SQL_CASES = expected_cases(FOCUSED[MANAGED_SQL_FOCUS])
+CHILD_PROOF_CASES = {
+    f"test_managed_enrollment.py::{CHILD_PROOF_TEST}[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
 ROTATION_CASES = {
     f"test_managed_enrollment.py::test_live_replica_rotation_waits_for_quorum[{catalog}]": catalog
     for catalog in ("raft", "quepaxa")
@@ -2660,6 +2672,33 @@ def checkpoint_supersession(case, catalog, unmatched):
     return row
 
 
+def initial_child_proof(case, backend, unmatched):
+    """Both child publications must come from one fixed catalog and data host."""
+    error = "invalid initial child proof evidence"
+    props = case.findall("./properties/property[@name='initial_child_proof']")
+    if len(props) != 1:
+        raise ValueError(error)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    if (
+        not isinstance(row, dict)
+        or row.keys()
+        != {"catalog_backend", "data_backend", "incarnation_sha256", "child_table_ids"}
+        or row["catalog_backend"] != backend
+        or row["data_backend"] != backend
+        or not valid_nonempty_pin(row["incarnation_sha256"])
+        or not isinstance(ids := row["child_table_ids"], list)
+        or len(ids) != 2
+        or any(type(value) is not int or not 0 < value < 2**64 for value in ids)
+        or ids[0] == ids[1]
+    ):
+        raise ValueError(error)
+    unmatched.difference_update(props)
+    return row
+
+
 def managed_rotation_progress(receipts, backend, claimed):
     """Reconcile dedicated Raft captures on one observed cold host cluster."""
     message = "invalid local managed rotation evidence"
@@ -2763,6 +2802,8 @@ CASE_EVIDENCE = {
     "remote_document_grant": "remote document grant",
     "ranked_revocation": "ranked revocation",
     "peer_recovery": "peer recovery",
+    "standby_tls_": "standby TLS",
+    "initial_child_": "initial child proof",
 }
 
 
@@ -2881,6 +2922,61 @@ def validate_catalog_snapshots(report):
         or any(len(values) != 3 for values in (generations, selectors, receipts))
     ):
         raise ValueError("repeated QuePaxa catalog snapshot rotation identity")
+
+
+def standby_tls_evidence(case, name, pending):
+    """Accept one ordered handshake and replay trace for this exact TLS profile."""
+    strict = name.endswith("[hybrid-mldsa87]")
+    required = {
+        "classical_group": "TlsAlert",
+        "weaker_hybrid": "TlsAlert",
+        "untrusted_ca": "TlsCertificateNotVerified",
+    }
+    if strict:
+        required["classical_identity"] = "TlsAlert"
+    required["trusted"] = None
+    if strict:
+        required.update(
+            overlap_original=None,
+            rollover=None,
+            retired_issuer="TlsCertificateNotVerified",
+            replacement_classical_identity="TlsAlert",
+            replacement_classical_group="TlsAlert",
+            replacement_weaker_hybrid="TlsAlert",
+            replacement=None,
+            old_primary="fenced",
+            promotion=None,
+            reopened=None,
+        )
+
+    props = case.findall("./properties/property[@name='standby_tls_step']")
+    pending.difference_update(props)
+    invalid = f"missing or invalid standby TLS evidence: {name}"
+    if len(props) != len(required):
+        raise ValueError(invalid)
+    steps = {}
+    acknowledged = 0
+    for prop, (stage, expected) in zip(props, required.items(), strict=True):
+        observed, _, value = (prop.get("value") or "").partition(":")
+        if observed != stage:
+            raise ValueError(invalid)
+        if expected is not None:
+            if value != expected:
+                raise ValueError(invalid)
+            steps[stage] = value
+            continue
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", value) or int(value) >= 2**64:
+            raise ValueError(invalid)
+        lsn = int(value)
+        if stage in ("promotion", "reopened"):
+            if lsn != acknowledged + 1:
+                raise ValueError(invalid)
+        elif lsn <= acknowledged:
+            raise ValueError(invalid)
+        else:
+            acknowledged = lsn
+        steps[stage] = lsn
+    return steps
 
 
 def verify_results(path, matrix, *, require_volume=False, selection=None):
@@ -3064,6 +3160,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 {"voter": node, "provider": provider, "verified_directories": 4}
                 for node, provider in DATA_ACCOUNT_VOTERS.items()
             ]
+        if name in STANDBY_TLS_NODES:
+            timings.setdefault("standby_tls", {})[name] = standby_tls_evidence(
+                case, name, pending["standby_tls_"]
+            )
         if expected_marker and name in PEER_DISK_CASES:
             # The same stopped cut covers all three metadata and data voters.
             # Each catalog has a WAL, projection and auth store. Data has a
@@ -3152,6 +3252,15 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("retirement_quorum", {})[backend] = reclaim_quorum(
                 case, backend, pending["reclaim_quorum"]
             )
+        if backend := CHILD_PROOF_CASES.get(name):
+            proofs = timings.setdefault("initial_child_proofs", {})
+            proof = initial_child_proof(case, backend, pending["initial_child_"])
+            if any(
+                other["incarnation_sha256"] == proof["incarnation_sha256"]
+                for other in proofs.values()
+            ):
+                raise ValueError("reused initial child proof cluster")
+            proofs[backend] = proof
         if expected_marker and name in MANAGED_SQL_CASES:
             timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
                 case, pending["managed_sql_grant"]
@@ -3533,6 +3642,7 @@ def qualify_focused(
         "managed-checkpoints",
         "managed-encrypted-checkpoints",
         SNAPSHOT_FOCUS,
+        STANDBY_TLS_FOCUS,
         PEER_FOCUS,
         PEER_DISK_FOCUS,
     )
@@ -3585,6 +3695,7 @@ def qualify_focused(
         env[PROXY_ENV[focus]] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
         LAKE_KMS_FOCUS,
+        CHILD_PROOF_FOCUS,
         ROTATION_FOCUS,
         RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,
