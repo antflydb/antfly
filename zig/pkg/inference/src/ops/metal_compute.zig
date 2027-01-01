@@ -8849,6 +8849,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .denominator = if (request.down_denominator) |t| ptr(t) orelse return null else null,
         };
         const ffn: metal_runtime.RoutedBlockScaledFfn = .{
+            .tuned_packed = tunedRoutedExperts(),
             .rows = std.math.cast(u32, request.total) orelse return null,
             .hidden = std.math.cast(u32, request.hidden_size) orelse return null,
             .intermediate = std.math.cast(u32, request.inter_size) orelse return null,
@@ -9037,6 +9038,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .src_first = @as(usize, request.src_row) * request.width,
             .count = @as(usize, request.rows) * request.width,
         });
+    }
+
+    /// Routed block-scaled experts take the tuned packed-expert schedules
+    /// the resident serving decoder uses (`useServingSchedules`): the NVFP4
+    /// one-row vector kernel up to 64 routes and the 16-wide MMA tiles from
+    /// 192 routes. Calls of up to eight rows (64 routes) all take the vector
+    /// kernel, which computes each route alone, so a row's outputs do not
+    /// depend on the row count there, as speculative verification needs.
+    fn tunedRoutedExperts() bool {
+        return metal_runtime.appleSimdgroupDeviceDefault();
     }
 
     fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
