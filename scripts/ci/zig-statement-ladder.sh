@@ -57,6 +57,7 @@ if [[ "$stage" == release ]]; then
         antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
         antfly-storage-db-restore-managed-test lite-protected-rows-test
         antfly-storage-portable-backup-test antfly-coverage-publication-test antfly-group-sources-test
+        antfly-index-alias-test antfly-index-alias-catalog-test antfly-graph-resolver-activation-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
@@ -97,6 +98,15 @@ if [[ "$stage" == release ]]; then
         "producer readiness local receipt migration grouped graph survives reopen and retires stale primary debt"
         "producer readiness local receipt migration mixed graph still repairs its document source"
         "grouped sources production reads the table identity without a writer"
+        "producer readiness local receipt migration rejects retargeting a live grouped graph"
+        "producer readiness local receipt migration fences implicit text inputs across grouped producer swaps"
+        "index alias admission fences transitive group identity on retained graph inputs"
+        "index alias admission binds grouped inputs across storage layouts and default text"
+        "index alias standalone rejects live graph group replacement before publication"
+        "index alias standalone snapshot install preserves swaps receipts and stale CAS fences"
+        "target index reconciliation retries reparenting only after an authorized consumer retirement"
+        "target index reconciliation leaves withdrawn siblings to full producer catch-up"
+        "target index reconciliation propagates a second producer refusal from a retained sibling"
         "capi native close refreshes a stale runtime before stopping the open worker"
         "capi native close rejects new work on a stopped open worker"
         "capi resolver replacement public wait requires serving admission after catalog commit"

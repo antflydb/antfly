@@ -44969,7 +44969,7 @@ pub const DB = struct {
             // the exact obsolete generation outside the storage writer. Its
             // durable name reservation protects every subsequent cleanup page.
             if (pending.local_generation) |generation|
-                _ = try self.deleteIndexForReconciliation(pending.name, context, false, generation);
+                _ = try self.deleteIndexForReconciliation(pending.name, context, false, .{ .kind = .graph, .generation = generation });
             self.scheduleGeneratedArtifactCleanup();
             return error.ArtifactCatalogDrift;
         }
@@ -50838,10 +50838,16 @@ pub const DB = struct {
     /// A listIndexes snapshot may have gone stale while the caller was
     /// planning retirement. Recheck under the catalog mutation barrier.
     pub fn retireGraphGeneration(self: *DB, name: []const u8, generation: u64) !bool {
-        return self.deleteIndexForReconciliation(name, null, false, generation);
+        return self.retireIndexGeneration(name, .graph, generation);
     }
 
-    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context, replica_local_only: bool, graph_generation: ?u64) !bool {
+    const IndexRetirement = struct { kind: types.IndexKind, generation: u64 };
+
+    pub fn retireIndexGeneration(self: *DB, name: []const u8, kind: types.IndexKind, generation: u64) !bool {
+        return self.deleteIndexForReconciliation(name, null, false, .{ .kind = kind, .generation = generation });
+    }
+
+    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context, replica_local_only: bool, expected: ?IndexRetirement) !bool {
         // Match maintenance/cancellation ordering: replacement -> replication
         // -> resolver/structural -> apply. The marker and serving catalog are
         // removed by the same storage transaction below.
@@ -50858,9 +50864,9 @@ pub const DB = struct {
         defer resolver_activity.deinit();
         var structural_guard = self.beginIndexStructuralMutation("index deletion", name);
         defer structural_guard.deinit();
-        if (graph_generation) |generation| {
+        if (expected) |target| {
             const cfg = self.core.index_manager.get(name) orelse return false;
-            if (cfg.kind != .graph or cfg.coverage_generation != generation) return false;
+            if (cfg.kind != target.kind or cfg.coverage_generation != target.generation) return false;
         }
         if (replica_local_only) {
             const cfg = self.core.index_manager.get(name) orelse return false;
@@ -212827,6 +212833,121 @@ test "producer readiness local receipt migration grouped graph survives reopen a
         try std.testing.expect(result.repaired);
         try Check.serving(&db, generation, "after");
     }
+}
+
+test "producer readiness local receipt migration rejects retargeting a live grouped graph" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("grouped-graph-reparent");
+    defer directory.cleanup();
+    const options = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    };
+    const turns = types.EnrichmentConfig{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .field = "text" } };
+    var other = turns;
+    other.name = "other";
+    other.source.?.field = "alternate";
+    const relations = types.EnrichmentConfig{ .name = "relations", .kind = .asset, .source_artifact_name = "turns", .content_type = "application/json", .producer_json = "{\"type\":\"copy\"}" };
+    var retarget = relations;
+    retarget.source_artifact_name = "other";
+    const Check = struct {
+        fn original(db: *DB, generation: u64) !void {
+            const alloc = std.testing.allocator;
+            try std.testing.expectEqualStrings("turns", db.core.index_manager.getEnrichment(.asset, "relations").?.source_artifact_name);
+            try std.testing.expect(db.core.index_manager.getEnrichment(.asset, "uncommitted") == null);
+            try std.testing.expectEqual(generation, db.indexGeneration("facts").?);
+            const edges = try db.getEdges(alloc, "facts", "thread", "links", .out);
+            defer graph_mod.GraphIndex.freeEdges(alloc, edges);
+            try std.testing.expectEqual(@as(usize, 1), edges.len);
+            try std.testing.expectEqualStrings("original", edges[0].target);
+        }
+    };
+    var generation: u64 = undefined;
+    {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        _ = try db.upsertEnrichments(&.{ turns, other, relations });
+        try db.addIndex(.{
+            .name = "facts",
+            .kind = .graph,
+            .config_json =
+            \\{"source":{"artifact":"relations","path":"$","nodes":{"source":"{{ _item.source }}","target":"{{ _item.target }}"},
+            \\ "edge":{"edge_id":"{{ _doc.key }}","type":"links"}}}
+            ,
+        });
+        try db.batch(.{ .writes = &.{.{ .key = "one", .value =
+            \\{"thread":"t","ordinal":1,"text":"[{\"source\":\"thread\",\"target\":\"original\"}]","alternate":"[{\"source\":\"thread\",\"target\":\"other\"}]"}
+        }} });
+        try db.runUntilIdle();
+        generation = db.indexGeneration("facts").?;
+        try Check.original(&db, generation);
+
+        // Both roots are settled. No row modification will wake the second
+        // producer after the switch. Neither the graph nor the new producer
+        // in a rejected batch may become durable.
+        try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(retarget));
+        var changed = turns;
+        changed.source.?.field = "alternate";
+        try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichments(&.{
+            .{ .name = "uncommitted", .kind = .asset, .field = "body", .content_type = "text/plain" },
+            changed,
+        }));
+        try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(.{ .name = "relations", .kind = .asset, .field = "direct", .content_type = "application/json" }));
+        try std.testing.expectEqual(.unchanged, try db.upsertEnrichment(relations));
+        try Check.original(&db, generation);
+    }
+    {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        try db.runUntilIdle();
+        try Check.original(&db, generation);
+        try std.testing.expect(!try db.retireIndexGeneration("facts", .full_text, generation));
+        try std.testing.expect(!try db.retireIndexGeneration("facts", .graph, generation + 1));
+        try Check.original(&db, generation);
+        try std.testing.expect(try db.retireIndexGeneration("facts", .graph, generation));
+        try std.testing.expectEqual(.updated, try db.upsertEnrichment(retarget));
+    }
+}
+
+test "producer readiness local receipt migration fences implicit text inputs across grouped producer swaps" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("grouped-text-reparent");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const grouped = types.EnrichmentConfig{ .name = "message", .kind = .asset, .source_artifact_name = "turns", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" };
+    const ordinary = types.EnrichmentConfig{ .name = "message", .kind = .asset, .field = "text", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" };
+    const projected = types.EnrichmentConfig{ .name = "snippet", .kind = .asset, .source_artifact_name = "message", .full_text_index = true, .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" };
+    _ = try db.upsertEnrichments(&.{
+        .{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .field = "text" } },
+        ordinary,
+        projected,
+    });
+    try db.addIndex(.{ .name = "search", .kind = .full_text, .config_json = "{}" });
+    try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(grouped));
+    // Only the initial and final layouts have authority. A transient
+    // intermediate value in a batch is neither published nor used as proof.
+    _ = try db.upsertEnrichments(&.{ grouped, ordinary });
+    var revised = ordinary;
+    revised.field = "body";
+    try std.testing.expectEqual(.updated, try db.upsertEnrichment(revised));
+    var detached = projected;
+    detached.full_text_index = false;
+    try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichments(&.{ detached, grouped }));
+    try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(detached));
+    try std.testing.expectError(error.EnrichmentInUse, db.deleteEnrichment(.asset, "snippet"));
+    try std.testing.expectError(error.EnrichmentInUse, db.deleteEnrichment(.asset, "message"));
+    try std.testing.expect(try db.retireIndexGeneration("search", .full_text, db.indexGeneration("search").?));
+    _ = try db.upsertEnrichments(&.{ detached, grouped });
+    try std.testing.expectEqualStrings("turns", db.core.index_manager.getEnrichment(.asset, "message").?.source_artifact_name);
+    _ = try db.upsertEnrichment(projected);
+    try db.addIndex(.{ .name = "replacement", .kind = .full_text, .config_json = "{}" });
+    try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(ordinary));
+    try std.testing.expectError(error.EnrichmentInUse, db.deleteEnrichment(.group, "turns"));
 }
 
 test "producer readiness local receipt migration mixed graph still repairs its document source" {

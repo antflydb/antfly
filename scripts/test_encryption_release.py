@@ -176,6 +176,9 @@ def test_release_requires_embedded_restore_and_graph_admission_results():
     assert "antfly-storage-portable-backup-test" in targets
     assert "antfly-coverage-publication-test" in targets
     assert "antfly-group-sources-test" in targets
+    assert "antfly-index-alias-test" in targets
+    assert "antfly-index-alias-catalog-test" in targets
+    assert "antfly-graph-resolver-activation-test" in targets
     command = ladder.split('"${build[@]}" capi-contract-test', 1)[1].split(
         '2>&1 | tee -a "$reports/component.log"', 1
     )[0]

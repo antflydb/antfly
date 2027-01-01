@@ -8379,6 +8379,24 @@ Changing the original row withheld the stale artifact
 and its dependency report, and reverse impact reported incomplete results.
 The graph case checked direct inputs. [Context source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
+When an index consumes a grouped artifact, several documents may
+contribute to a single private unit. On recovery, the storage owner
+checks the group's baseline and pending work in one read snapshot.
+Ordinary sources on the same index still require their own document
+receipts. A complete baseline for one group cannot certify output for
+a different group.
+
+A live index keeps the group identity of each retained input, including
+indirect inputs and implicit full-text sources. Before changing the
+grouping or removing an implicit source, retire its dependent indexes.
+Recreate them with fresh generations after the change. A live consumer
+can block removal, a group definition change or a switch between group
+and document inputs with `EnrichmentInUse`. Updating execution settings
+alone preserves group identity. A lagging owner may observe a drop
+and recreation together. It checks the old generation under the catalog
+lock and retries producer admission once after an authorized retirement.
+A targeted update cannot retire a sibling index to complete that retry.
+
 Cohort portable backups can carry output-bound artifact lineage as
 passive records. Producer inputs use AFB reader 10, or 11 for a protected
 cohort. Portable shard bundles use reader 12. Context audience records use
