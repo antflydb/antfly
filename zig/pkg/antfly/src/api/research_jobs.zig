@@ -1308,12 +1308,18 @@ pub fn normalizeRequest(arena: std.mem.Allocator, request: std.json.Value) ![]co
     return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = object }, .{});
 }
 
+/// Retain the existing checkpoint diagnostic for a refused model call.
+fn jobErrorName(err: anyerror) []const u8 {
+    return @errorName(if (err == error.GeneratorConnectionRefused) error.ConnectionRefused else err);
+}
+
 /// Errors after which the same pass may succeed if advanced again.
 fn transient(err: anyerror) bool {
     return switch (err) {
         // No upstream accepted work when the connection was refused. Keep
         // the last checkpoint so a later explicit advance can retry it.
         error.ConnectionRefused,
+        error.GeneratorConnectionRefused,
         error.RateLimit,
         error.GenerationCapacityUnavailable,
         error.GenerateRequestFailed,
@@ -1355,7 +1361,7 @@ pub fn advance(
             .phase = current_phase,
             .request = request_json,
             .result = "{}",
-            .last_error = @errorName(err),
+            .last_error = jobErrorName(err),
         },
     };
     var object = parsed.raw;
@@ -1445,7 +1451,7 @@ pub fn advanceRetrievalClaimed(
             .phase = "retrieve",
             .request = claimed.request,
             .result = claimed.result orelse "{}",
-            .last_error = @errorName(err),
+            .last_error = jobErrorName(err),
         },
     };
     return store.finish(arena, claimed, try outcome.forRelease(query_runner));

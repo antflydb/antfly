@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
 const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
@@ -12341,6 +12342,10 @@ pub const ApiHttpServer = struct {
                 return;
             },
             else => {
+                if (agent_errors.failure(err)) |detail| {
+                    try queue.status(alloc, task_id, context_id, "failed", detail.message);
+                    return;
+                }
                 if (normalizeQueryOperationalError(err)) |normalized| {
                     const message = switch (normalized) {
                         error.QueryEmbeddingInputTooLarge => "query embedding input too large",
@@ -12352,7 +12357,7 @@ pub const ApiHttpServer = struct {
                         error.RerankTransientFailure => "reranker temporarily unavailable",
                         error.RerankUpstreamFailure => "reranker provider failed",
                         error.Timeout => "query timed out",
-                        else => "query embedding failed",
+                        else => "query failed",
                     };
                     try queue.status(alloc, task_id, context_id, "failed", message);
                     return;
@@ -38087,9 +38092,13 @@ fn contextualUnsupportedQueryResponse(alloc: std.mem.Allocator) !contextual_oper
     };
 }
 
-/// Public agents share one upstream-output failure contract. This is a
-/// completed provider attempt, so automatic retry guidance would be misleading.
+/// Public agents share one failure contract. A lost response does not
+/// establish that the provider never started work.
 pub fn generationOutputErrorResponse(alloc: std.mem.Allocator, err: anyerror) !?contextual_operations.OwnedResponse {
+    if (agent_errors.failure(err)) |detail| {
+        if (detail.dependency_code) |code| return try contextualQueryDependencyErrorResponse(alloc, detail.status, code, detail.message, false);
+        return contextual_operations.jsonWithStatus(detail.status, try std.json.Stringify.valueAlloc(alloc, detail.payload(err), .{}), false);
+    }
     if (err != error.InferenceOutputIncomplete) return null;
     return contextual_operations.jsonWithStatus(502, try std.json.Stringify.valueAlloc(alloc, .{
         .@"error" = "InferenceOutputIncomplete",
@@ -38115,7 +38124,7 @@ fn queryBuilderFailureResponse(alloc: std.mem.Allocator, err: anyerror) !context
         error.EmbedRateLimited => try contextualRetryableTextResponse(alloc, 429, "query embedding rate limited"),
         error.EmbedTransientFailure => try contextualQueryTemporarilyUnavailableResponse(alloc, .query_embedding_temporarily_unavailable),
         error.EmbedUpstreamFailure => try contextual_operations.jsonErrorAlloc(alloc, 502, "query embedding provider failed"),
-        error.Timeout => try contextual_operations.jsonErrorAlloc(alloc, 504, "query embedding timed out"),
+        error.Timeout => try contextual_operations.jsonErrorAlloc(alloc, 504, "query planning timed out"),
         else => {
             warnError("query builder failed", err);
             return err;
@@ -40476,23 +40485,24 @@ fn applyAuthenticatedIdentityToJoinRequest(
     }
 }
 
-pub fn normalizeQueryEmbeddingOperationalError(err: anyerror) ?anyerror {
-    return internal_query_operations.normalizeQueryEmbeddingOperationalError(err);
-}
-
+/// Multiple dependencies and the client connection share transport errors.
+/// Only accept dependency errors classified by the operation that failed.
 pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
-    if (err == error.Forbidden or err == error.RowPolicyCatalogChanged) return err;
-    if (err == error.RetainedQuerySnapshotUnavailable) return err;
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
-    if (err == error.ValueSearchRequiresScan or err == error.ValueSearchLimitExceeded or err == error.MetricNotReady or err == error.MetricStale or err == error.DecisionLimitExceeded) return err;
-    if (err == error.InferenceAttributionDenied or err == error.Forbidden) return err;
-    if (normalizeQueryEmbeddingOperationalError(err)) |normalized| return normalized;
-    return switch (reranking_runtime.normalizeOperationalError(err)) {
+    return switch (err) {
+        error.Forbidden,
+        error.RowPolicyCatalogChanged,
+        error.RetainedQuerySnapshotUnavailable,
+        error.ValueSearchRequiresScan,
+        error.ValueSearchLimitExceeded,
+        error.MetricNotReady,
+        error.MetricStale,
+        error.DecisionLimitExceeded,
         error.RerankRateLimited,
         error.RerankTransientFailure,
         error.RerankUpstreamFailure,
-        => |normalized| normalized,
-        else => null,
+        => err,
+        else => internal_query_operations.queryEmbeddingOperationalError(err),
     };
 }
 
@@ -40512,7 +40522,8 @@ fn normalizePublicQueryParseError(err: anyerror) anyerror {
     {
         return err;
     }
-    return normalizeQueryEmbeddingOperationalError(err) orelse error.InvalidQueryRequest;
+    if (public_table_http.queryCancellationError(err)) |operation| return operation;
+    return internal_query_operations.queryEmbeddingOperationalError(err) orelse error.InvalidQueryRequest;
 }
 
 fn unsupportedPublicTableQueryDispatchError(alloc: std.mem.Allocator, body: []const u8) error{ UnsupportedQueryRequest, UnsupportedExactSort } {
@@ -44784,18 +44795,25 @@ test "api http server obtains query embedding policy from resource manager" {
 }
 
 test "api http query parsing preserves operational embedding failures" {
-    try std.testing.expectEqual(error.QueryEmbeddingInputTooLarge, normalizePublicQueryParseError(error.ProviderTokenBudgetExceeded));
-    try std.testing.expectEqual(error.QueryEmbeddingOverloaded, normalizePublicQueryParseError(error.ProviderQuotaRegistryFull));
-    try std.testing.expectEqual(error.QueryEmbeddingInputTooLarge, normalizePublicQueryParseError(error.QueryEmbeddingInputTooLarge));
-    try std.testing.expectEqual(error.QueryEmbeddingOverloaded, normalizePublicQueryParseError(error.QueryEmbeddingOverloaded));
-    try std.testing.expectEqual(error.EmbedRateLimited, normalizePublicQueryParseError(error.EmbedRateLimited));
-    try std.testing.expectEqual(error.EmbedTransientFailure, normalizePublicQueryParseError(error.ConnectionRefused));
-    try std.testing.expectEqual(error.EmbedTransientFailure, normalizePublicQueryParseError(error.QueueFull));
-    try std.testing.expectEqual(error.EmbedTransientFailure, normalizePublicQueryParseError(error.TlsTransportReadFailed));
-    try std.testing.expectEqual(error.EmbedTransientFailure, normalizePublicQueryParseError(error.RemoteCapabilityDiscoveryTransient));
-    try std.testing.expectEqual(error.EmbedUpstreamFailure, normalizePublicQueryParseError(error.InferenceEndpointAccessDenied));
-    try std.testing.expectEqual(error.EmbedUpstreamFailure, normalizePublicQueryParseError(error.InvalidInferenceCapabilities));
-    try std.testing.expectEqual(error.EmbedUpstreamFailure, normalizePublicQueryParseError(error.InvalidEmbeddingResponse));
+    const embedding = internal_query_operations.embeddingProviderError;
+    try std.testing.expectEqual(error.QueryEmbeddingInputTooLarge, embedding(error.ProviderTokenBudgetExceeded));
+    try std.testing.expectEqual(error.QueryEmbeddingOverloaded, embedding(error.ProviderQuotaRegistryFull));
+    for ([_]anyerror{ error.ConnectionRefused, error.QueueFull, error.TlsTransportReadFailed, error.RemoteCapabilityDiscoveryTransient }) |err| {
+        try std.testing.expectEqual(error.EmbedTransientFailure, embedding(err));
+    }
+    for ([_]anyerror{ error.InferenceEndpointAccessDenied, error.InvalidInferenceCapabilities, error.InvalidEmbeddingResponse }) |err| {
+        try std.testing.expectEqual(error.EmbedUpstreamFailure, embedding(err));
+    }
+    for ([_]anyerror{ error.QueryEmbeddingInputTooLarge, error.QueryEmbeddingOverloaded, error.EmbedRateLimited, error.EmbedTransientFailure, error.EmbedUpstreamFailure }) |err| {
+        try std.testing.expectEqual(err, normalizePublicQueryParseError(err));
+        try std.testing.expectEqual(err, normalizeQueryOperationalError(err).?);
+    }
+    for ([_]anyerror{ error.ConnectionRefused, error.ConnectionResetByPeer, error.ResourceTemporarilyUnavailable, error.QueueFull, error.ProviderQuotaRegistryFull, error.EmptyResponse, error.InvalidResponse }) |err| {
+        try std.testing.expect(normalizeQueryOperationalError(err) == null);
+        try std.testing.expectEqual(error.InvalidQueryRequest, normalizePublicQueryParseError(err));
+    }
+    try std.testing.expectEqual(error.Canceled, normalizePublicQueryParseError(error.Cancelled));
+    try std.testing.expectEqual(error.Canceled, normalizeQueryOperationalError(error.Canceled).?);
     try std.testing.expectEqual(error.InvalidFilterQueryRequest, normalizePublicQueryParseError(error.InvalidFilterQueryRequest));
     try std.testing.expectEqual(error.UnsupportedExclusionQueryRequest, normalizePublicQueryParseError(error.UnsupportedExclusionQueryRequest));
     try std.testing.expectEqual(error.InvalidQueryRequest, normalizePublicQueryParseError(error.InvalidCharacter));
@@ -74192,6 +74210,11 @@ test "query builder incomplete generation preserves upstream failure and budget 
     try std.testing.expect(std.mem.indexOf(u8, parsed.value.object.get("message").?.string, "token budget") != null);
     for (response.headers) |header| try std.testing.expect(!std.ascii.eqlIgnoreCase(header.name, "Retry-After"));
     try std.testing.expect(try generationOutputErrorResponse(a, error.InvalidQueryBuilderRequest) == null);
+
+    var timeout = try queryBuilderFailureResponse(a, error.Timeout);
+    defer timeout.deinit(a);
+    try std.testing.expectEqual(@as(u16, 504), timeout.status);
+    try std.testing.expect(std.mem.indexOf(u8, timeout.body, "query planning timed out") != null);
 }
 
 test "query builder dependency 503 responses preserve public retry contract" {
