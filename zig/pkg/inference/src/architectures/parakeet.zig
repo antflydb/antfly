@@ -52,7 +52,7 @@ pub const TranscribeOptions = struct {
     /// only to the caller that asked for it. Zero prepares nothing.
     ahead_owner: u64 = 0,
     /// Whether a chunk's decode overlaps the next chunk's encoder
-    /// forward; null takes `ANTFLY_PARAKEET_ENCODE_AHEAD`, else true.
+    /// forward; null is true.
     encode_ahead: ?bool = null,
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
@@ -436,7 +436,8 @@ pub const DeviceDecoder = struct {
         /// the same programs eagerly (the dev CLI's `--decoder-eager`).
         planned: ?bool = null,
         /// Keep each label's first-layer input products (`input_table`);
-        /// default on unless `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0`.
+        /// default on. The browser build (`web/parakeet_api.zig`) keeps the
+        /// embedding instead, 155 MB less.
         input_table: ?bool = null,
     };
 
@@ -444,21 +445,19 @@ pub const DeviceDecoder = struct {
     allocator: std.mem.Allocator,
     config: Config,
     window: usize,
-    /// Windows a batch holds at most (`ANTFLY_PARAKEET_TDT_BATCH`, default
-    /// `transducer_step.max_batch`).
+    /// Windows a batch holds at most (`transducer_step.max_batch`).
     capacity: usize,
     table: CT,
     blank_row: []f32,
     /// `table` holds each label's first-layer input projection
     /// (`weight_ih_l0 * embedding`, `[labels, 4h]`) instead of its
     /// embedding, so a step reads one row instead of a 4h x h product.
-    /// `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0` keeps the embedding.
     input_table: bool = false,
     zeros: []f32,
-    /// With `ANTFLY_PARAKEET_TDT_F16=1` the decoder weights (LSTM, output
-    /// projection, joint head) and the label table are F16 copies, read by
-    /// the F16 programs with F32 sums and activations: half the weight
-    /// traffic of each loop iteration. Off by default: on one 60 min
+    /// With `half` the decoder weights (LSTM, output projection, joint head)
+    /// and the label table would be F16 copies, read by the F16 programs
+    /// with F32 sums and activations: half the weight traffic of each loop
+    /// iteration. Off (`init` never sets it): on one 60 min
     /// recording of the eighteen qualified, one window lost eleven words
     /// that the F32 weights (and the reference text) keep (see
     /// plan-execution.md, "Parakeet's TDT decode in F16").
@@ -608,8 +607,7 @@ pub const DeviceDecoder = struct {
         try self.reserve(384);
         // The joint head's few rows reduce across a SIMD group (Metal). Its
         // tokens are checked against the step loop's (`native_parakeet`
-        // tests). `ANTFLY_PARAKEET_TDT_PARALLEL_ROWS=0` keeps the ordered
-        // kernels.
+        // tests).
         cb.decoderRuntimeSetParallelRowKernels(true);
         try self.ensurePlan();
         return self;

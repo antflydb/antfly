@@ -363,19 +363,8 @@ fn selfAttention(cb: *const ComputeBackend, config: Config, w: *Weights, layer: 
     return w.linear(context, rows, d, d, true, w.names.o_proj, layer);
 }
 
-/// `ANTFLY_DIARIZATION_TILE_ATTENTION=0` keeps the one-query-row attention
-/// for every step length.
-fn tileAttention() bool {
-    const value = platform.env.getenv("ANTFLY_DIARIZATION_TILE_ATTENTION") orelse return true;
-    return !std.mem.eql(u8, value, "0");
-}
-
-/// `ANTFLY_DIARIZATION_TILE_ATTENTION_MIN_ROWS` moves the step length above
-/// which the query-tile schedule applies (default 256).
-fn tileAttentionMinRows() usize {
-    const value = platform.env.getenv("ANTFLY_DIARIZATION_TILE_ATTENTION_MIN_ROWS") orelse return 256;
-    return std.fmt.parseInt(usize, value, 10) catch 256;
-}
+/// Step length above which a step takes the query-tile schedule.
+const tile_attention_min_rows: usize = 256;
 
 /// Unmasked attention of one step. Past 256 rows a Metal step takes the
 /// backend's F32 query-tile schedule, which shares each key tile across 32
@@ -387,7 +376,7 @@ fn tileAttentionMinRows() usize {
 /// kernel holds at most 512 scores, and longer steps (every step once the
 /// speaker cache fills, 684 rows) fell to one thread per output element.
 fn unmaskedAttention(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, heads: usize, head_dim: usize) !CT {
-    if (rows > tileAttentionMinRows() and tileAttention()) {
+    if (rows > tile_attention_min_rows) {
         if (cb.traits().tiled_unmasked_attention)
             return cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, 1, rows, heads, head_dim);
         if (try cb.scaledDotProductAttentionUnmaskedQueryTiles(q, k, v, 1, rows, heads, head_dim)) |output| return output;

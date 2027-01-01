@@ -584,7 +584,7 @@ fn multimodalPlans() *plan_mod.Cache {
     platform.sync.lockYielding(&multimodal_plans_lock);
     defer multimodal_plans_lock.unlock();
     const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
-    if (multimodal_plans == null) multimodal_plans = .init(allocator, .fromEnv());
+    if (multimodal_plans == null) multimodal_plans = .init(allocator, .{});
     return &multimodal_plans.?;
 }
 

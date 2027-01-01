@@ -55,10 +55,6 @@ pub const Cache = struct {
         keep_persistent: bool = false,
         /// `compute.Options.segment_nodes` for the cache's plans.
         segment_nodes: usize = 0,
-
-        pub fn fromEnv() Limits {
-            return .{};
-        }
     };
 
     pub const Stats = struct {

@@ -84,9 +84,7 @@
      "attrs": {},
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": [
       "embedding_lookup",
@@ -590,9 +588,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": []
     },

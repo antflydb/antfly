@@ -271,7 +271,7 @@ pub const Model = struct {
     /// windows while there is room (`runDecodeBatch`).
     encoders_busy: std.atomic.Value(usize) = .init(0),
     /// Metal: while any caller transcribes, the private scratch an encoder
-    /// forward releases is kept for the next one (`frameScratchMegabytes`,
+    /// forward releases is kept for the next one (`frame_scratch_megabytes`,
     /// `enterScratch`).
     frame_scratch: if (build_options.enable_metal) ?@import("ops/metal_compute.zig").MetalCompute.FrameScratchScope else void = if (build_options.enable_metal) null else {},
     /// The same for the decoder lane's runtime, whose decode forwards
@@ -539,8 +539,8 @@ pub const Model = struct {
         // captured as graphs a 60 min request's encoder took 11.1, 54 and
         // 107 s on successive requests as device memory grew by 12 to 25 GB
         // (graphs off: 10.2 and 10.0 s, memory flat; plan-execution.md,
-        // "Parakeet's TDT decode in F16"). `ANTFLY_PARAKEET_CUDA_GRAPHS=1`
-        // captures them (1 to 6% faster up to 10 min).
+        // "Parakeet's TDT decode in F16"). Captured graphs were
+        // 1 to 6% faster up to 10 min.
         compute.plan_frame.graphs = false;
         const configured = platform.time.monotonicNs();
         var weight_bytes: usize = 0;
@@ -595,27 +595,20 @@ pub const Model = struct {
     /// 8 ms of a 30 s window's 75. The scratch is kept from the first
     /// caller's start to the last caller's end (`enterScratch`), so an idle
     /// model holds none of it; a burst holds up to this much more (about
-    /// 1 GB at eight 30 s requests). `ANTFLY_PARAKEET_FRAME_SCRATCH_MB` sets
-    /// it; 0 keeps nothing. `ANTFLY_PARAKEET_FRAME_SCRATCH_RESIDENT=1` keeps
-    /// it from the first transcription until the model unloads, so requests
-    /// apart in time reuse it too (eight at once 644 → 630 ms, 180 s 517 →
-    /// 483) at that much more resident memory.
-    fn frameScratchMegabytes() usize {
-        return platform.env.getenvUsize("ANTFLY_PARAKEET_FRAME_SCRATCH_MB") orelse 1024;
-    }
-
-    fn frameScratchResident() bool {
-        return platform.env.getenvBool("ANTFLY_PARAKEET_FRAME_SCRATCH_RESIDENT");
-    }
+    /// 1 GB at eight 30 s requests). Keeping it from the first transcription
+    /// until the model unloads was faster for requests apart in time (eight
+    /// at once 644 → 630 ms, 180 s 517 → 483) at that much more resident
+    /// memory, so it is not done.
+    const frame_scratch_megabytes: usize = 1024;
 
     fn enterScratch(self: *Model) void {
         if (comptime !build_options.enable_metal) return;
         if (self.compute.kind() != .metal) return;
         while (!self.scratch_lock.tryLock()) std.atomic.spinLoopHint();
         defer self.scratch_lock.unlock();
-        if (self.scratch_users == 0 and self.frame_scratch == null) self.frame_scratch = MetalCompute.beginFrameScratchScope(&self.compute, frameScratchMegabytes());
+        if (self.scratch_users == 0 and self.frame_scratch == null) self.frame_scratch = MetalCompute.beginFrameScratchScope(&self.compute, frame_scratch_megabytes);
         if (self.scratch_users == 0 and self.lane_scratch == null) if (self.decoder_lane) |*lane| {
-            self.lane_scratch = MetalCompute.beginFrameScratchScope(&lane.compute, @min(frameScratchMegabytes(), 256));
+            self.lane_scratch = MetalCompute.beginFrameScratchScope(&lane.compute, @min(frame_scratch_megabytes, 256));
         };
         self.scratch_users += 1;
     }
@@ -627,7 +620,7 @@ pub const Model = struct {
         while (!self.scratch_lock.tryLock()) std.atomic.spinLoopHint();
         defer self.scratch_lock.unlock();
         self.scratch_users -= 1;
-        if (self.scratch_users != 0 or frameScratchResident()) return;
+        if (self.scratch_users != 0) return;
         if (self.frame_scratch) |scope| scope.deinit();
         self.frame_scratch = null;
         if (self.lane_scratch) |scope| scope.deinit();
@@ -641,10 +634,8 @@ pub const Model = struct {
 
     /// Whether the encoder plan starts from PCM on the backend. Device
     /// backends do; a host backend keeps its FFT, which is cheaper than the
-    /// front end's matrix DFT. `ANTFLY_PARAKEET_DEVICE_FRONTEND` (`0` or
-    /// `1`) overrides.
+    /// front end's matrix DFT.
     fn deviceFrontend(kind: ops.BackendKind) bool {
-        if (platform.env.getenv("ANTFLY_PARAKEET_DEVICE_FRONTEND")) |value| return !std.mem.eql(u8, value, "0");
         return switch (kind) {
             .metal, .cuda, .webgpu => true,
             else => false,
@@ -910,13 +901,11 @@ pub const Model = struct {
 
     /// Pieces one batched encoder forward takes at most: the conformer runs
     /// over every piece's rows at once (`parakeet.encodeHiddenBatch`), so
-    /// its weights are read once for the batch. `ANTFLY_PARAKEET_ENCODER_BATCH`
-    /// sets it. Default 8 on CUDA, 4 on Metal (as fast as 8 there, with
-    /// about 220 MB less footprint).
+    /// its weights are read once for the batch: 8 on CUDA, 4 on Metal (as
+    /// fast as 8 there, with about 220 MB less footprint).
     fn encoderBatchLimit(self: *const Model) usize {
         if (self.frontend == null or self.session.active() == null) return 1;
-        const default: usize = if (self.compute.kind() == .metal) 4 else parakeet_arch.max_encoder_batch;
-        return std.math.clamp(platform.env.getenvUsize("ANTFLY_PARAKEET_ENCODER_BATCH") orelse default, 1, parakeet_arch.max_encoder_batch);
+        return if (self.compute.kind() == .metal) @min(4, parakeet_arch.max_encoder_batch) else parakeet_arch.max_encoder_batch;
     }
 
     /// A caller's pieces waiting in `encode_queue`, and once a forward ran
@@ -1151,11 +1140,10 @@ pub const Model = struct {
     };
 
     /// Whether a chunk's decode overlaps the next chunk's encoder forward:
-    /// when the decode has its own lane (`decoder_lane`).
-    /// `ANTFLY_PARAKEET_ENCODE_AHEAD=0` runs them in turn.
+    /// when the decode has its own lane (`decoder_lane`), unless the caller
+    /// asks for them in turn.
     fn encodeAhead(self: *const Model, requested: ?bool) bool {
-        return self.session.active() != null and self.decoder_lane != null and
-            (requested orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
+        return self.session.active() != null and self.decoder_lane != null and (requested orelse true);
     }
 
     /// One window waiting for the device decoder (`decode_queue`). Tokens
@@ -1214,7 +1202,7 @@ pub const Model = struct {
     /// callers still encoding would fit in the batch with the windows
     /// already queued, so overlapping callers' windows decode together and
     /// leave the device to the encoder meanwhile
-    /// (`ANTFLY_PARAKEET_TDT_GATHER_MS`, default 1000, bounds the wait).
+    /// (at most 1 s).
     fn runDecodeBatch(self: *Model, control: ?parakeet_arch.ExecutionControl) !void {
         const decoder = &self.device_decoder.?;
         if (self.decoder_lane != null) {
@@ -1408,7 +1396,7 @@ pub const Model = struct {
         const biased = options.dictionary_sequences.len != 0;
         const next_windows: []const []const f32 = if (biased) &.{} else options.next_windows;
         const next_one: ?[]const f32 = if (biased) null else options.next;
-        const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
+        const batch_ahead = self.session.active() != null and (options.encode_ahead orelse true);
         // While an earlier call's prepared run lasts, nothing is prepared:
         // the next batch starts when this caller holds none of its windows.
         const prepared_run = next_windows.len != 0 and self.holdsPrepared(options.ahead_owner, next_windows[0]);
@@ -1877,19 +1865,24 @@ fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8
 /// Encoder projection matrices (the bulk of the parameters) take the
 /// requested format. Output heads and the small prediction network stay at
 /// Q8_0 for 4-bit exports, as Whisper keeps its token projection at Q8_0 or
-/// better. Convolution kernels, norms, biases and the embedding table stay
-/// F32: they are small and the conv/embedding kernels read dense values.
+/// better. An F16 export keeps the TDT decoder (`decoder.`, `joint.`,
+/// `encoder_projector.`) F32: F16 decode weights changed one window of the
+/// 60 min speaker mix (plan-execution.md, "Parakeet's TDT decode in F16"),
+/// and they are 20 MB. Convolution kernels, norms, biases and the embedding
+/// table stay F32: they are small and the conv/embedding kernels read dense
+/// values.
 pub fn tensorType(precision: Precision, name: []const u8, shape: []const i64) gguf.tensor_types.KnownTensorType {
     if (precision == .f32 or !std.mem.endsWith(u8, name, ".weight")) return .F32;
     const matrix = shape.len == 2 or (shape.len == 3 and shape[2] == 1);
     if (!matrix) return .F32;
     if (std.mem.indexOf(u8, name, "subsampling.layers.") != null or std.mem.endsWith(u8, name, "decoder.embedding.weight")) return .F32;
     const in_dim = shape[1];
-    const head = std.mem.startsWith(u8, name, "ctc_head.") or std.mem.startsWith(u8, name, "joint.") or
-        std.mem.startsWith(u8, name, "decoder.") or std.mem.startsWith(u8, name, "encoder_projector.");
+    const transducer = std.mem.startsWith(u8, name, "joint.") or std.mem.startsWith(u8, name, "decoder.") or
+        std.mem.startsWith(u8, name, "encoder_projector.");
+    const head = transducer or std.mem.startsWith(u8, name, "ctc_head.");
     return switch (precision) {
         .f32 => .F32,
-        .f16 => .F16,
+        .f16 => if (transducer) .F32 else .F16,
         .q8_0 => if (@mod(in_dim, 32) == 0) .Q8_0 else .F16,
         .q4_0, .q4_k => if (head)
             (if (@mod(in_dim, 32) == 0) .Q8_0 else .F16)
@@ -2036,6 +2029,10 @@ test "parakeet export keeps heads at q8_0 and kernels dense for 4-bit variants" 
     try std.testing.expectEqual(T.F32, tensorType(.q4_0, "decoder.embedding.weight", &.{ 8193, 640 }));
     try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder.subsampling.layers.0.weight", &.{ 256, 1, 3, 3 }));
     try std.testing.expectEqual(T.F16, tensorType(.f16, "encoder.subsampling.linear.weight", &.{ 1024, 4096 }));
+    try std.testing.expectEqual(T.F16, tensorType(.f16, "ctc_head.weight", &.{ 1025, 1024, 1 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "joint.head.weight", &.{ 8198, 640 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "decoder.decoder_projector.weight", &.{ 640, 640 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder_projector.weight", &.{ 640, 1024 }));
     try std.testing.expectEqual(T.Q4_K, tensorType(.q4_k, "encoder.layers.0.self_attn.q_proj.weight", &.{ 1024, 1024 }));
     try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder.layers.0.self_attn.bias_u", &.{ 8, 128 }));
     try std.testing.expectEqual(Precision.q4_0, Precision.parse("q4").?);

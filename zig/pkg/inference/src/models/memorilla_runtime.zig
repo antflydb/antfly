@@ -126,7 +126,7 @@ pub const Owner = struct {
             var weights = try metal.Weights.init(backing);
             errdefer weights.deinit();
             try weights.adopt(&store, parameter_bytes);
-            return .{ .allocator = backing, .plan_cache = .init(backing, .fromEnv()), .bundle = bundle, .compute = if (build_options.enable_cuda) null else {}, .metal_weights = weights, .io = io };
+            return .{ .allocator = backing, .plan_cache = .init(backing, .{}), .bundle = bundle, .compute = if (build_options.enable_cuda) null else {}, .metal_weights = weights, .io = io };
         }
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         const compute = try backing.create(cuda.CudaCompute);
@@ -147,7 +147,7 @@ pub const Owner = struct {
         _ = compute.releaseMemorillaRequestResources() catch @panic("Memorilla reader load cleanup failed; worker restart required");
         if (compute.snapshotStats().resident_weight_bytes != parameter_bytes) return error.UnsupportedMemorillaPrecision;
         try control.check();
-        return .{ .allocator = backing, .plan_cache = .init(backing, .fromEnv()), .bundle = bundle, .compute = compute, .io = io };
+        return .{ .allocator = backing, .plan_cache = .init(backing, .{}), .bundle = bundle, .compute = compute, .io = io };
     }
 
     /// Borrowed backend. Caller serializes it with execution_mutex, propagates
