@@ -9070,6 +9070,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
         if (request.plane_ends.len > 6) return null;
         const projection: metal_runtime.DenseBf16Projection = .{
+            .interleaved_q8_0 = request.weight_format == .q8_0,
             .rows = request.rows,
             .input_width = request.in_width,
             .output_width = request.out_width,
@@ -10476,10 +10477,31 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     /// GGUF Q8_0 blocks unchanged: the dense projection's byte weights.
+    /// Metal stores a Q8_0 rows weight in the dense projection's
+    /// interleaved layout: each run of four GGUF blocks (128 values, 136
+    /// bytes) becomes their four F16 scales, then 32 quartets of one code
+    /// from each block. A row keeps its bytes, so whole-row ranges still
+    /// view slices.
     fn denseQ8FromBlocksOp(ctx: *anyopaque, request: *const ops.DenseQ8FromBlocksRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (request.cols == 0 or request.cols % 128 != 0) return null;
         if (request.blocks.len != @as(usize, request.rows) * (request.cols / 32) * 34) return error.InvalidShape;
-        return fromConstantBytesOp(ctx, request.blocks, .u8, &.{@intCast(request.blocks.len)});
+        const interleaved = try self.allocator.alloc(u8, request.blocks.len);
+        defer self.allocator.free(interleaved);
+        interleaveQ8Quads(request.blocks, interleaved);
+        return fromConstantBytesOp(ctx, interleaved, .u8, &.{@intCast(interleaved.len)});
+    }
+
+    fn interleaveQ8Quads(raw: []const u8, out: []u8) void {
+        var offset: usize = 0;
+        while (offset < out.len) : (offset += 136) {
+            const src = raw[offset..][0..136];
+            const dst = out[offset..][0..136];
+            inline for (0..4) |block| {
+                @memcpy(dst[2 * block ..][0..2], src[34 * block ..][0..2]);
+                for (0..32) |lane| dst[8 + 4 * lane + block] = src[34 * block + 2 + lane];
+            }
+        }
     }
 
     fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType, shape: []const i64) anyerror!?CT {
