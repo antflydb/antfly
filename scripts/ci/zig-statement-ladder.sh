@@ -91,6 +91,8 @@ if [[ "$stage" == release ]]; then
         "complete embedded database image restores validated range count without dense targets"
         "complete embedded database image restores an explicit zero range count"
         "producer readiness local receipt migration finishes graph admission before explicit idle returns"
+        "producer readiness local receipt migration ignores a retired scheduler selection only"
+        "producer readiness local receipt migration rescans a job moved behind the cursor"
         "capi native close refreshes a stale runtime before stopping the open worker"
         "capi native close rejects new work on a stopped open worker"
         "capi resolver replacement public wait requires serving admission after catalog commit"
