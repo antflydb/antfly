@@ -91,6 +91,9 @@ _INTEGRITY = "test_relational_integrity_recovery.py::"
 MANAGED_ENROLLMENT = "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
 _MANAGED_HANDOFF = MANAGED_ENROLLMENT + "[relational-handoff-{engine}]"
 _ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
+_COHORT_REPLY = (
+    _DISCOVERY + "test_backup_observes_admitted_cohort_after_reply_and_read_loss"
+)
 _BATCH = f"POST {_TABLE}/batch"
 
 # A setup request can use the same route as the failed mutation. Require
@@ -104,6 +107,11 @@ GATEWAY_OUTCOMES = {
     ),
     _SCHEMA_REPLY: (f"PUT {_TABLE}/schema", 409, "unknown-v1"),
     _DROP_REPLY: (f"DELETE {_TABLE}", 409, "unknown-v1"),
+    _COHORT_REPLY + "[cohort_unconfirmed-{engine}]": (
+        "POST /db/v1/backup",
+        409,
+        "backup_outcome_ambiguous",
+    ),
     _ABORT_REPLY + "[abort-{engine}]": (_BATCH, 409, "graph_cycle"),
     _ABORT_REPLY + "[unconfirmed-abort-{engine}]": (
         _BATCH,
@@ -317,6 +325,10 @@ RECOVERY_ROLES = {
     + "test_catalog_mutations_do_not_wait_for_diagnostic_status[all-{engine}]": {
         "data": ("POST /db/v1/databases/{databaseName}",),
     },
+    _COHORT_REPLY + "[cohort_reply-{engine}]": {
+        "data": ("POST /db/v1/backup", "GET /db/v1/backups"),
+    },
+    _COHORT_REPLY + "[cohort_unconfirmed-{engine}]": {"data": ("GET /db/v1/backups",)},
     _CREATE_REPLY + "[create_reply-{engine}]": {
         "data": (f"POST {_TABLE}", f"GET {_TABLE}"),
     },

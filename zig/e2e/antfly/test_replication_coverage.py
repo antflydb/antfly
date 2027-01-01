@@ -405,7 +405,17 @@ def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():
     pending.json = lambda: {"code": "graph_cycle", "retryable": True}
     with pytest.raises(AssertionError):
         assert_catalog_outcome(pending, "graph_cycle")
-    assert record == [pending.text, "unknown-v1", "transaction_outcome_unknown"]
+    pending.json = lambda: {"code": "backup_outcome_ambiguous", "retryable": True}
+    with pytest.raises(AssertionError):
+        assert_catalog_outcome(pending, "backup_outcome_ambiguous")
+    pending.json = lambda: {"code": "backup_outcome_ambiguous", "retryable": False}
+    assert_catalog_outcome(pending, "backup_outcome_ambiguous")
+    assert record == [
+        pending.text,
+        "unknown-v1",
+        "transaction_outcome_unknown",
+        "backup_outcome_ambiguous",
+    ]
 
 
 def _catalog_contract():

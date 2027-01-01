@@ -5839,6 +5839,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "remote policy publication",
             "remote metadata neutral counter",
             "remote metadata source pins read affinity",
+            "remote metadata source backs off between complete catalog passes",
             "privacy remote mutation forwarding",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

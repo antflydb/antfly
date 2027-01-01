@@ -91806,6 +91806,59 @@ fn consumerTests() type {
             try std.testing.expectEqual(before + 1, source.snapshot_fence_generation);
         }
 
+        test "remote metadata source backs off between complete catalog passes while polling cancellation" {
+            const Fixture = struct {
+                ns: u64 = 0,
+                cancel: bool,
+                stopped: std.atomic.Value(bool) = .init(false),
+                calls: [2]usize = .{ 0, 0 },
+                first_timeouts: [2]u32 = .{ 0, 0 },
+
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.ns };
+                }
+
+                fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    self.ns += @intCast(timeout.duration.raw.toNanoseconds());
+                    if (self.cancel and self.ns >= 320 * std.time.ns_per_ms) self.stopped.store(true, .release);
+                }
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    const voter = @intFromBool(std.mem.startsWith(u8, request.uri, "http://second.invalid/"));
+                    if (self.calls[voter] == 0) self.first_timeouts[voter] = request.timeout_ms.?;
+                    self.calls[voter] += 1;
+                    return error.RemoteUnavailable;
+                }
+            };
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Fixture.now;
+            vtable.sleep = Fixture.sleep;
+            for ([_]bool{ false, true }) |cancel| {
+                var fixture = Fixture{ .cancel = cancel };
+                const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+                const a = std.testing.allocator;
+                var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://first.invalid", "http://second.invalid" }, &.{.{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } }}, io);
+                defer source.deinit();
+                source.setting_authority_secret = "catalog-outage-test-secret";
+                source.setting_authority_issuer = "catalog-outage-test";
+                const request: antfly.public_api.operation.RequestContext = .{
+                    .deadline_ns = 600 * std.time.ns_per_ms,
+                    .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+                    .cancellation = .fromAtomic(&fixture.stopped),
+                };
+                try std.testing.expectError(if (cancel) error.Canceled else error.DeadlineExceeded, source.readSystemCatalog(a, request, .{ .backup_cohort_read = 9 }));
+                // Both voters are tried at 0, 10, 30, 70, 150, 310 and
+                // 560 ms unless canceled inside the first capped pause.
+                const passes: usize = if (cancel) 6 else 7;
+                try std.testing.expectEqual([_]usize{ passes, passes }, fixture.calls);
+                try std.testing.expectEqual([_]u32{ 500, 500 }, fixture.first_timeouts);
+                try std.testing.expectEqual(@as(u64, if (cancel) 320 else 600) * std.time.ns_per_ms, fixture.ns);
+            }
+        }
+
         test "remote metadata source pins read affinity for a whole pass" {
             const a = std.testing.allocator;
             const Stub = struct {

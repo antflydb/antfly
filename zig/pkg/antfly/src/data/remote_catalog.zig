@@ -152,8 +152,10 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             const start_ns = self.awakeNs();
             var attempts: usize = 0;
             defer if (probe and self.awakeNs() -| start_ns >= std.time.ns_per_s) {
-                std.log.debug("slow retirement read selector={s} attempts={} elapsed_ms={}", .{ @tagName(input), attempts, (self.awakeNs() -| start_ns) / std.time.ns_per_ms });
+                std.log.debug("slow catalog read selector={s} attempts={} elapsed_ms={}", .{ @tagName(input), attempts, (self.awakeNs() -| start_ns) / std.time.ns_per_ms });
             };
+            const cancellation_poll_ns = 10 * std.time.ns_per_ms;
+            var retry_delay_ns: u64 = cancellation_poll_ns;
             var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(500, wire_limit_ms) else wire_limit_ms;
             while (true) {
                 const endpoints = self.metadataAuthorityOrder();
@@ -229,12 +231,17 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                 // peers and receiving an explicit unsupported response.
                 if (unsupported_peer) return error.UnsupportedOperation;
                 attempt_limit_ms = @min(wire_limit_ms, attempt_limit_ms *| 2);
-                // Reads can safely cross an election, unlike ambiguous mutations.
-                // Keep one absolute budget and a short cancellation-bounded pause.
-                try request.ensureActive();
-                const remaining_ns = deadline -| self.awakeNs();
-                if (remaining_ns == 0) return error.DeadlineExceeded;
-                try self.io.sleep(.fromNanoseconds(@intCast(@min(remaining_ns, 10 * std.time.ns_per_ms))), .awake);
+                // Back off only after every endpoint failed. During a sustained
+                // outage, polling cancellation must not probe the whole roster.
+                const retry_at = @min(deadline, self.awakeNs() +| retry_delay_ns);
+                retry_delay_ns = @min(250 * std.time.ns_per_ms, 2 * retry_delay_ns);
+                while (true) {
+                    try request.ensureActive();
+                    const now = self.awakeNs();
+                    if (now >= deadline) return error.DeadlineExceeded;
+                    if (now >= retry_at) break;
+                    try self.io.sleep(.fromNanoseconds(@intCast(@min(retry_at - now, cancellation_poll_ns))), .awake);
+                }
             }
         }
 

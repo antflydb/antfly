@@ -26495,7 +26495,11 @@ pub const ApiHttpServer = struct {
         var cluster_cleanup_safe = true;
         var table_outcome_ambiguous = false;
         errdefer if (zig017_return_error) |err| if (!cluster_committed) {
+            // A lost cohort reply already spent its observation budget.
+            // Let the exact-attempt worker reconcile it instead of making
+            // another full catalog read before returning the ambiguity.
             if (cluster_cleanup_safe and
+                err != error.BackupOutcomeAmbiguous and
                 err != error.Canceled and
                 err != error.Cancelled and
                 err != error.DeadlineExceeded and

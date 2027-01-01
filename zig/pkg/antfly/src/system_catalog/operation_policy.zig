@@ -103,7 +103,7 @@ pub const Policy = struct {
     wire: Wire = .catalog,
     route: enum { forwardable, assigned_worker } = .forwardable,
     pre_admission: enum { propagate, not_applied } = .propagate,
-    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, successor_plan, write_preparation, write_validation } = .ordinary,
+    read_strategy: enum { ordinary, short_probe, relation_boot, lock, writer_resume, successor_ready, successor_plan, write_preparation, write_validation } = .ordinary,
 
     // An exact receipt can be served at any linearizable cut. Ordinary
     // operations additionally require a host able to accept proposals.
@@ -184,7 +184,7 @@ pub fn definition(tag: Tag) Policy {
         .restore_coordinator_apply => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control },
         .restore_coordinator_ack => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control, .projection = .independent },
         .restore_worker_apply => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control, .assignment = .restore },
-        .backup_cohort_read => .{ .access = .read, .grant = .admin },
+        .backup_cohort_read => .{ .read_strategy = .short_probe, .access = .read, .grant = .admin },
         .backup_cohort_first => .{ .access = .read, .grant = .admin },
         .backup_cohort_write => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control, .projection = .independent },
         .store_report_basis => .{ .access = .read, .grant = .admin, .setting_read = true },
@@ -196,10 +196,10 @@ pub fn definition(tag: Tag) Policy {
         .scope_retirement_observation => .{ .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
         .table_retirement_prepare => .{ .access = .read, .grant = .admin, .setting_read = true },
         .table_retirement_submit => .{ .wire = .table_retirement, .access = .mutation, .grant = .admin, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .table_retirement, .worker = .maintenance, .authority = .schema_validation },
-        .table_retirement_receipt => .{ .read_strategy = .retirement, .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
+        .table_retirement_receipt => .{ .read_strategy = .short_probe, .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
         .table_retirement_queue => .{ .access = .read, .grant = .admin, .setting_read = true, .authority = .schema_validation },
-        .table_retirement_effects => .{ .read_strategy = .retirement, .access = .read, .grant = .admin, .setting_read = true, .authority = .schema_validation },
-        .table_retirement_owner_work => .{ .read_strategy = .retirement, .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
+        .table_retirement_effects => .{ .read_strategy = .short_probe, .access = .read, .grant = .admin, .setting_read = true, .authority = .schema_validation },
+        .table_retirement_owner_work => .{ .read_strategy = .short_probe, .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
         .fk_generation_publication_begin => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .authority = .foreign_key },
         .fk_generation_publication_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .authority = .foreign_key },
         .sql_completion_ready => .{ .access = .read, .grant = .service, .setting_read = true, .retry = .conditional, .decoder = .publication_completion, .authority = .foreign_key },
@@ -403,11 +403,11 @@ pub fn wireFor(call: Call) Wire {
     return wire;
 }
 
-/// Make one short pass over peers for a retirement coordinator that performs
-/// several reads under one deadline. Later passes may use the full RPC budget.
+/// Give a coordinator that shares one deadline across several reads a
+/// chance to reach another voter before a stalled peer spends that budget.
 pub fn shortReadProbe(call: Call) bool {
     return switch (call.policy().read_strategy) {
-        .retirement => true,
+        .short_probe => true,
         .relation_boot => blk: {
             const query = call.sql_relation_boot_read;
             break :blk query.temporary_retirement != null or query.binding_table != null or query.temporary_namespaces != null;
@@ -758,5 +758,7 @@ test "catalog routing preserves admission certainty and capability floors" {
     try std.testing.expectEqual(.ordinary, snapshot.readFailure(error.UnsupportedOperation, false));
     const receipt: Call = .{ .table_retirement_receipt = undefined };
     try std.testing.expect(receipt.shortReadProbe());
+    const cohort_receipt: Call = .{ .backup_cohort_read = 1 };
+    try std.testing.expect(cohort_receipt.shortReadProbe());
     try std.testing.expect(!snapshot.shortReadProbe());
 }
