@@ -3522,6 +3522,8 @@ pub const CudaCompute = struct {
     /// BF16 rows restored from packed weights that a wide call asked to
     /// keep (`Bf16LinearRequest.restored`), by weight and row range.
     restored_rows: std.ArrayList(RestoredRows) = .empty,
+    /// Where kept restorations live (`RestoreSpace`).
+    restore_space: RestoreSpace = .{},
     /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
     residual_mix: @import("residual_block_mix_bf16.zig").Module = .{},
     /// Row-count-invariant BF16 projections of one to eight rows.
@@ -5839,6 +5841,7 @@ pub const CudaCompute = struct {
         releaseKvStatePool(self);
         freeRestoredRows(self);
         self.restored_rows.deinit(self.allocator);
+        self.restore_space.deinit(&self.ctx);
         if (self.rms_q8_ring.ptr != 0) releaseDeviceBuffer(self, &self.rms_q8_ring);
         if (self.activation_mul_q8_mirror.ptr != 0) releaseDeviceBuffer(self, &self.activation_mul_q8_mirror);
         var step_weights = self.gated_delta_step_weights.valueIterator();
@@ -29197,17 +29200,25 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
                 if (!try module.tryRunPackedRows(&self.ctx, plane_out, input, matrix, first + begin, cols, @intCast(rows))) return error.UnsupportedOperation;
             } else {
                 const blas = if (self.cublaslt) |*value| value else return error.UnsupportedOperation;
-                var restored = takeRestoredRows(self, weight, first + begin, cols) orelse fresh: {
-                    var buffer = try allocDeviceBuffer(self, @as(usize, cols) * shape.k * 2);
-                    errdefer releaseDeviceBuffer(self, &buffer);
-                    try module.restoreLosslessBf16(&self.ctx, buffer, matrix, first + begin, cols);
-                    break :fresh buffer;
+                const bytes = @as(usize, cols) * shape.k * 2;
+                var entry: RestoredRows = takeRestoredRows(self, weight, first + begin, cols) orelse fresh: {
+                    var made: RestoredRows = .{ .weight = weight, .first_row = first + begin, .rows = cols, .buffer = undefined, .owned = false };
+                    made.buffer = if (request.restored == .keep)
+                        (self.restore_space.take(&self.ctx, bytes, self.restored_rows.items.len == 0) catch null) orelse owned: {
+                            made.owned = true;
+                            break :owned try allocDeviceBuffer(self, bytes);
+                        }
+                    else
+                        try self.restore_space.scratch(&self.ctx, bytes);
+                    errdefer if (made.owned) releaseDeviceBuffer(self, &made.buffer);
+                    try module.restoreLosslessBf16(&self.ctx, made.buffer, matrix, first + begin, cols);
+                    break :fresh made;
                 };
                 var kept = false;
-                defer if (!kept) releaseDeviceBuffer(self, &restored);
-                try rowConsistentBf16Matmul(self, blas, plane_out, input, restored, cublasLtWorkspace(self), rows, shape.k, cols, false, cols);
+                defer if (!kept and entry.owned) releaseDeviceBuffer(self, &entry.buffer);
+                try rowConsistentBf16Matmul(self, blas, plane_out, input, entry.buffer, cublasLtWorkspace(self), rows, shape.k, cols, false, cols);
                 if (request.restored == .keep) {
-                    try self.restored_rows.append(self.allocator, .{ .weight = weight, .first_row = first + begin, .rows = cols, .buffer = restored });
+                    try self.restored_rows.append(self.allocator, entry);
                     kept = true;
                 }
             }
@@ -29225,20 +29236,73 @@ const RestoredRows = struct {
     first_row: u32,
     rows: u32,
     buffer: buffer_mod.DeviceBuffer,
+    /// A temporary of its own, not a range of `RestoreSpace.kept`.
+    owned: bool,
+};
+
+/// Device storage for restored packed rows. A call that keeps none
+/// restores into `scratch`, one buffer every such call reuses in stream
+/// order (the projection reading it is queued before the next restore).
+/// Kept restorations take consecutive ranges of `kept`, which is sized by
+/// what the previous forward kept: a forward that keeps more takes
+/// temporaries for the rest and the next one finds `kept` grown to fit.
+/// Both stay allocated for the model's life, so a wide append allocates
+/// nothing for its restorations.
+const RestoreSpace = struct {
+    scratch_buffer: buffer_mod.DeviceBuffer = .{},
+    kept: buffer_mod.DeviceBuffer = .{},
+    used: usize = 0,
+    /// Bytes the current forward has kept, fitting or not.
+    wanted: usize = 0,
+
+    fn scratch(self: *RestoreSpace, ctx: *context_mod.CudaContext, bytes: usize) !buffer_mod.DeviceBuffer {
+        if (self.scratch_buffer.len < bytes) {
+            // Queued projections may still read the smaller buffer.
+            try ctx.synchronize();
+            self.scratch_buffer.free(ctx);
+            self.scratch_buffer = try buffer_mod.DeviceBuffer.allocWithPurpose(ctx, bytes, .command_workspace);
+        }
+        return self.scratch_buffer.borrowRange(0, bytes);
+    }
+
+    /// A range of `kept`, or null when the forward has outgrown it. `first`:
+    /// nothing is kept, so a new forward starts at the front.
+    fn take(self: *RestoreSpace, ctx: *context_mod.CudaContext, bytes: usize, first: bool) !?buffer_mod.DeviceBuffer {
+        if (first) {
+            if (self.wanted > self.kept.len) {
+                try ctx.synchronize();
+                self.kept.free(ctx);
+                self.kept = try buffer_mod.DeviceBuffer.allocWithPurpose(ctx, self.wanted, .command_workspace);
+            }
+            self.used = 0;
+            self.wanted = 0;
+        }
+        const aligned = std.mem.alignForward(usize, bytes, buffer_mod.DeviceBuffer.allocation_alignment);
+        self.wanted += aligned;
+        if (self.kept.len - self.used < aligned) return null;
+        defer self.used += aligned;
+        return try self.kept.borrowRange(self.used, bytes);
+    }
+
+    fn deinit(self: *RestoreSpace, ctx: *context_mod.CudaContext) void {
+        self.scratch_buffer.free(ctx);
+        self.kept.free(ctx);
+        self.* = .{};
+    }
 };
 
 /// The kept restoration of `rows` weight rows from `first_row`, now the
 /// caller's to keep again or release.
-fn takeRestoredRows(self: *CudaCompute, weight: *CudaTensor, first_row: u32, rows: u32) ?buffer_mod.DeviceBuffer {
+fn takeRestoredRows(self: *CudaCompute, weight: *CudaTensor, first_row: u32, rows: u32) ?RestoredRows {
     for (self.restored_rows.items, 0..) |entry, index| {
         if (entry.weight == weight and entry.first_row == first_row and entry.rows == rows)
-            return self.restored_rows.swapRemove(index).buffer;
+            return self.restored_rows.swapRemove(index);
     }
     return null;
 }
 
 fn freeRestoredRows(self: *CudaCompute) void {
-    for (self.restored_rows.items) |*entry| releaseDeviceBuffer(self, &entry.buffer);
+    for (self.restored_rows.items) |*entry| if (entry.owned) releaseDeviceBuffer(self, &entry.buffer);
     self.restored_rows.clearRetainingCapacity();
 }
 
