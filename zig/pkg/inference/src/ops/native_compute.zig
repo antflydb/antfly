@@ -40695,12 +40695,15 @@ fn gqaPagedDecodeSplit(io: ?std.Io, pool: *const runtime.kv.pool.KvPool, blocks:
     };
     const work = num_heads * (span.end - span.begin) * head_dim;
     const worker_cap = @min(linalg.pool.cachedCpuCount(), @min(max_workers, linalg.pool.max_workers));
-    // Fewer (KV head, chunk) tasks than workers: split each KV head's query
-    // heads, in pairs, until every worker has a task (Gemma 4 E2B has one KV
-    // head, so a 1k cache gave eight tasks to ten workers).
+    // Few (KV head, chunk) tasks: split each KV head's query heads, at least
+    // two to a part, while every part still has a worker of its own. Each
+    // part rereads its chunk's keys and values, so a split that only spreads
+    // the same critical path over more tasks (eight chunks on ten workers)
+    // is not taken. Gemma 4 E2B has one KV head: a short cache is one chunk,
+    // which ran on one core.
     var head_parts: usize = 1;
     const group = num_heads / num_kv_heads;
-    while (num_kv_heads * chunks * head_parts < worker_cap and group / (2 * head_parts) >= 2 and group % (2 * head_parts) == 0) head_parts *= 2;
+    while (num_kv_heads * chunks * head_parts * 2 <= worker_cap and group / (2 * head_parts) >= 2 and group % (2 * head_parts) == 0) head_parts *= 2;
     split.head_parts = head_parts;
     const tasks = num_kv_heads * chunks * head_parts;
     const workers = if (work >= 64 * 1024) @max(1, @min(tasks, worker_cap)) else 1;
