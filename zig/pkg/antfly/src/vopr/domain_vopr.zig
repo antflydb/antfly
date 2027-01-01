@@ -161,10 +161,10 @@ pub const DistributedTransactionScenario = struct {
         count: usize = 0,
         group: ?*replication.Group = null,
 
-        fn init(allocator: Allocator, shard_id: []const u8, engine: ?replication.Engine, id: u64) !Shard {
+        fn init(allocator: Allocator, shard_id: []const u8, engine: ?replication.Engine, id: u64, seed: u64) !Shard {
             var shard: Shard = .{};
             errdefer shard.deinit();
-            if (engine) |which| shard.group = try replication.Group.init(allocator, which, id, id);
+            if (engine) |which| shard.group = try replication.Group.init(allocator, which, id, seed);
             const n: usize = if (engine != null) replication.voters.len else 1;
             while (shard.count < n) : (shard.count += 1)
                 shard.replicas[shard.count] = try Node.init(allocator, shard_id);
@@ -248,13 +248,13 @@ pub const DistributedTransactionScenario = struct {
     }
 
     pub fn initWithContext(allocator: Allocator, opaque_context: ?*anyopaque) !World {
-        return start(allocator, opaque_context, null);
+        return start(allocator, opaque_context, null, 0);
     }
 
     pub fn replicated(comptime engine: replication.Engine) type {
         const Base = DistributedTransactionScenario;
         return struct {
-            pub const name = Base.name;
+            pub const name: []const u8 = "replicated-transaction";
             pub const version = Base.version;
             pub const properties = Base.properties;
             pub const World = Base.World;
@@ -266,17 +266,20 @@ pub const DistributedTransactionScenario = struct {
             pub const done = Base.done;
             pub const collect = Base.collect;
             pub fn init(allocator: Allocator) !Base.World {
-                return Base.start(allocator, null, engine);
+                return initWithSeed(allocator, 0);
+            }
+            pub fn initWithSeed(allocator: Allocator, seed: u64) !Base.World {
+                return Base.start(allocator, null, engine, seed);
             }
         };
     }
 
-    fn start(allocator: Allocator, opaque_context: ?*anyopaque, engine: ?replication.Engine) !World {
-        var coordinator = try Shard.init(allocator, "coordinator", engine, 1);
+    fn start(allocator: Allocator, opaque_context: ?*anyopaque, engine: ?replication.Engine, seed: u64) !World {
+        var coordinator = try Shard.init(allocator, "coordinator", engine, 1, seed);
         errdefer coordinator.deinit();
-        var participant_a = try Shard.init(allocator, participant_names[0], engine, 2);
+        var participant_a = try Shard.init(allocator, participant_names[0], engine, 2, seed);
         errdefer participant_a.deinit();
-        var participant_b = try Shard.init(allocator, participant_names[1], engine, 3);
+        var participant_b = try Shard.init(allocator, participant_names[1], engine, 3, seed);
         errdefer participant_b.deinit();
         const state = try allocator.create(State);
         state.* = .{
@@ -1127,25 +1130,14 @@ pub fn recordClockLeaseTtl(allocator: Allocator, seed: u64) !vopr.trace.Trace {
 }
 
 pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vopr.trace.Trace {
-    if (std.mem.eql(u8, artifact.header.scenario, @import("secrets.zig").Scenario.name))
-        return vopr.replay.exact(@import("secrets.zig").Scenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("index_maintenance.zig").OwnerScenario.name))
-        return vopr.replay.exact(@import("index_maintenance.zig").OwnerScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("index_maintenance.zig").Scenario.name))
-        return vopr.replay.exact(@import("index_maintenance.zig").Scenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, DistributedTransactionScenario.name))
-        return vopr.replay.exact(DistributedTransactionScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, DataPlaneScenario.name))
-        return vopr.replay.exact(DataPlaneScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, DerivedWorkflowScenario.name))
-        return vopr.replay.exact(DerivedWorkflowScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, BackupRestoreScenario.name))
-        return vopr.replay.exact(BackupRestoreScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, ClockLeaseTtlScenario.name))
-        return vopr.replay.exact(ClockLeaseTtlScenario, allocator, artifact);
-    return error.UnsupportedDomainScenario;
+    return switch (kindFromArtifact(artifact) orelse return error.UnsupportedDomainScenario) {
+        inline else => |kind| vopr.replay.exact(kind.scenario(), allocator, artifact),
+    };
 }
 
+/// Every CLI operation uses the same registration for execution, exact
+/// replay, exploration and reduction. Protocol pairs share all choice IDs.
+/// The trace's backend IDs determine which engine reconstructs the world.
 pub const Kind = enum {
     secrets,
     index_maintenance,
@@ -1155,31 +1147,61 @@ pub const Kind = enum {
     derived_workflow,
     backup_restore,
     clock_fault,
+    replicated_transaction_raft,
+    replicated_transaction_quepaxa,
+    replicated_topology_raft,
+    replicated_topology_quepaxa,
+    replicated_recovery_raft,
+    replicated_recovery_quepaxa,
+    replicated_worker_raft,
+    replicated_worker_quepaxa,
+
+    const Registration = struct {
+        cli_name: []const u8,
+        scenario_type: type,
+        budget: usize,
+        engine: ?replication.Engine = null,
+    };
+
+    fn replicated(comptime factory: anytype, comptime engine: replication.Engine, comptime budget: usize) Registration {
+        const Scenario = factory(engine);
+        return .{
+            .cli_name = Scenario.name ++ "-" ++ @tagName(engine),
+            .scenario_type = Scenario,
+            .budget = budget,
+            .engine = engine,
+        };
+    }
+
+    fn spec(comptime self: Kind) Registration {
+        return switch (self) {
+            .secrets => .{ .cli_name = "secrets", .scenario_type = @import("secrets.zig").Scenario, .budget = 32 },
+            .index_maintenance => .{ .cli_name = "index-maintenance", .scenario_type = @import("index_maintenance.zig").Scenario, .budget = 256 },
+            .index_ownership => .{ .cli_name = "index-ownership", .scenario_type = @import("index_maintenance.zig").OwnerScenario, .budget = 8 },
+            .distributed_transaction => .{ .cli_name = "distributed-transaction", .scenario_type = DistributedTransactionScenario, .budget = 20 },
+            .data_plane => .{ .cli_name = "data-plane", .scenario_type = DataPlaneScenario, .budget = 16 },
+            .derived_workflow => .{ .cli_name = "derived-workflow", .scenario_type = DerivedWorkflowScenario, .budget = 16 },
+            .backup_restore => .{ .cli_name = "backup-restore", .scenario_type = BackupRestoreScenario, .budget = 16 },
+            .clock_fault => .{ .cli_name = "clock-fault", .scenario_type = ClockLeaseTtlScenario, .budget = 8 },
+            .replicated_transaction_raft => replicated(DistributedTransactionScenario.replicated, .raft, 20),
+            .replicated_transaction_quepaxa => replicated(DistributedTransactionScenario.replicated, .quepaxa, 20),
+            .replicated_topology_raft => replicated(@import("replicated_topology.zig").Scenario, .raft, 4),
+            .replicated_topology_quepaxa => replicated(@import("replicated_topology.zig").Scenario, .quepaxa, 4),
+            .replicated_recovery_raft => replicated(@import("replicated_recovery.zig").Scenario, .raft, 12),
+            .replicated_recovery_quepaxa => replicated(@import("replicated_recovery.zig").Scenario, .quepaxa, 12),
+            .replicated_worker_raft => replicated(@import("replicated_worker.zig").Scenario, .raft, 18),
+            .replicated_worker_quepaxa => replicated(@import("replicated_worker.zig").Scenario, .quepaxa, 18),
+        };
+    }
 
     pub fn cliName(self: Kind) []const u8 {
         return switch (self) {
-            .distributed_transaction => "distributed-transaction",
-            .data_plane => "data-plane",
-            .derived_workflow => "derived-workflow",
-            .backup_restore => "backup-restore",
-            .clock_fault => "clock-fault",
-            .index_maintenance => "index-maintenance",
-            .index_ownership => "index-ownership",
-            .secrets => "secrets",
+            inline else => |kind| kind.spec().cli_name,
         };
     }
 
     pub fn scenario(comptime self: Kind) type {
-        return switch (self) {
-            .distributed_transaction => DistributedTransactionScenario,
-            .data_plane => DataPlaneScenario,
-            .derived_workflow => DerivedWorkflowScenario,
-            .backup_restore => BackupRestoreScenario,
-            .clock_fault => ClockLeaseTtlScenario,
-            .index_maintenance => @import("index_maintenance.zig").Scenario,
-            .index_ownership => @import("index_maintenance.zig").OwnerScenario,
-            .secrets => @import("secrets.zig").Scenario,
-        };
+        return self.spec().scenario_type;
     }
 
     pub fn supportsCollectors(self: Kind) bool {
@@ -1196,13 +1218,17 @@ pub const Kind = enum {
 
     pub fn transitionBudget(self: Kind) usize {
         return switch (self) {
-            .distributed_transaction => 20,
-            .data_plane, .derived_workflow, .backup_restore => 16,
-            .clock_fault => 8,
-            .index_maintenance => 256,
-            .index_ownership => 8,
-            .secrets => 32,
+            inline else => |kind| kind.spec().budget,
         };
+    }
+
+    fn matches(comptime self: Kind, artifact: *const vopr.trace.Trace) bool {
+        if (!std.mem.eql(u8, artifact.header.scenario, self.scenario().name)) return false;
+        if (self.spec().engine) |engine| {
+            const ids = replication.backendIds(engine);
+            return std.mem.eql(u64, artifact.config.backend_ids, &ids);
+        }
+        return true;
     }
 };
 
@@ -1214,28 +1240,34 @@ pub fn kindFromCliName(cli_name: []const u8) ?Kind {
 }
 
 pub fn kindFromArtifact(artifact: *const vopr.trace.Trace) ?Kind {
-    inline for (std.meta.tags(Kind)) |kind| {
-        if (std.mem.eql(u8, artifact.header.scenario, kind.scenarioName())) return kind;
+    inline for (comptime std.meta.tags(Kind)) |kind| {
+        if (kind.matches(artifact)) return kind;
     }
     return null;
 }
 
 pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.trace.Trace {
     return switch (kindFromCliName(cli_name) orelse return error.UnsupportedDomainScenario) {
-        .distributed_transaction => recordDistributedTransaction(allocator, seed),
-        .data_plane => recordDataPlane(allocator, seed),
-        .derived_workflow => recordDerivedWorkflow(allocator, seed),
-        .backup_restore => recordBackupRestore(allocator, seed),
-        .clock_fault => recordClockLeaseTtl(allocator, seed),
-        .index_maintenance => record(@import("index_maintenance.zig").Scenario, allocator, seed, 256),
-        .index_ownership => record(@import("index_maintenance.zig").OwnerScenario, allocator, seed, 8),
-        .secrets => record(@import("secrets.zig").Scenario, allocator, seed, 32),
+        inline else => |kind| blk: {
+            const registration = comptime kind.spec();
+            if (registration.engine) |engine| {
+                const ids = replication.backendIds(engine);
+                break :blk try vopr.replay.replayedSeed(kind.scenario(), allocator, .{
+                    .system = "antfly",
+                    .seed = seed,
+                    .transition_budget = registration.budget,
+                    .backend_ids = &ids,
+                    .optimize = @tagName(@import("builtin").mode),
+                });
+            }
+            break :blk try record(kind.scenario(), allocator, seed, registration.budget);
+        },
     };
 }
 
 pub fn artifactMatchesCliName(artifact: *const vopr.trace.Trace, cli_name: []const u8) bool {
     const expected = kindFromCliName(cli_name) orelse return false;
-    return std.mem.eql(u8, artifact.header.scenario, expected.scenarioName());
+    return kindFromArtifact(artifact) == expected;
 }
 
 fn runWithChoices(
@@ -1272,27 +1304,13 @@ pub fn runKnownWithChoicesAndRecorder(
     recorder: ?*vopr.flight_recorder.Recorder,
 ) !vopr.trace.Trace {
     return switch (kindFromArtifact(artifact) orelse return error.UnsupportedDomainScenario) {
-        .distributed_transaction => runWithChoices(DistributedTransactionScenario, allocator, artifact, source, recorder),
-        .data_plane => runWithChoices(DataPlaneScenario, allocator, artifact, source, recorder),
-        .derived_workflow => runWithChoices(DerivedWorkflowScenario, allocator, artifact, source, recorder),
-        .backup_restore => runWithChoices(BackupRestoreScenario, allocator, artifact, source, recorder),
-        .clock_fault => runWithChoices(ClockLeaseTtlScenario, allocator, artifact, source, recorder),
-        .index_maintenance => runWithChoices(@import("index_maintenance.zig").Scenario, allocator, artifact, source, recorder),
-        .index_ownership => runWithChoices(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, source, recorder),
-        .secrets => runWithChoices(@import("secrets.zig").Scenario, allocator, artifact, source, recorder),
+        inline else => |kind| runWithChoices(kind.scenario(), allocator, artifact, source, recorder),
     };
 }
 
 pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, target: u64, config: vopr.reducer.Config) !vopr.reducer.Result {
     return switch (kindFromArtifact(artifact) orelse return error.UnsupportedDomainScenario) {
-        .distributed_transaction => vopr.reducer.reduce(DistributedTransactionScenario, allocator, artifact, target, config),
-        .data_plane => vopr.reducer.reduce(DataPlaneScenario, allocator, artifact, target, config),
-        .derived_workflow => vopr.reducer.reduce(DerivedWorkflowScenario, allocator, artifact, target, config),
-        .backup_restore => vopr.reducer.reduce(BackupRestoreScenario, allocator, artifact, target, config),
-        .clock_fault => vopr.reducer.reduce(ClockLeaseTtlScenario, allocator, artifact, target, config),
-        .index_maintenance => vopr.reducer.reduce(@import("index_maintenance.zig").Scenario, allocator, artifact, target, config),
-        .index_ownership => vopr.reducer.reduce(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, target, config),
-        .secrets => vopr.reducer.reduce(@import("secrets.zig").Scenario, allocator, artifact, target, config),
+        inline else => |kind| vopr.reducer.reduce(kind.scenario(), allocator, artifact, target, config),
     };
 }
 

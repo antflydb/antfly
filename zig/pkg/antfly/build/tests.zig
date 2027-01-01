@@ -6577,6 +6577,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_source_file = b.path("pkg/antfly/src/vopr/cli.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     vopr_cli_mod.addImport("antfly", antfly_test_mod);
     vopr_cli_mod.addImport("vopr", vopr_mod);
@@ -6683,6 +6684,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_data_plane_vopr_tests = b.addRunArtifact(data_plane_vopr_tests);
     const data_plane_vopr_test_step = b.step("data-plane-vopr-test", "Run data-plane routing, persistence, apply, split, and read VOPR campaigns");
     data_plane_vopr_test_step.dependOn(&run_data_plane_vopr_tests.step);
+    data_plane_vopr_test_step.dependOn(replicated_vopr_step);
     data_plane_vopr_test_step.dependOn(&run_lib_metadata_vopr_data_tests.step);
     data_plane_vopr_test_step.dependOn(&run_lib_raft_vopr_tests.step);
 
@@ -6963,6 +6965,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "Run one shared-scheduler metadata, data, serverless, HTTP, and client deployment history",
     );
     full_cluster_vopr_test_step.dependOn(&run_full_cluster_vopr_tests.step);
+    full_cluster_vopr_test_step.dependOn(replicated_vopr_step);
 
     const full_cluster_graph_replay_soak_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -7874,6 +7877,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const domain_vopr_test_step = b.step("domain-vopr-test", "Run all cross-domain Antfly VOPR protocol campaigns");
     domain_vopr_test_step.dependOn(&run_distributed_transaction_vopr_tests.step);
+    domain_vopr_test_step.dependOn(replicated_vopr_step);
     domain_vopr_test_step.dependOn(&run_data_plane_vopr_tests.step);
     domain_vopr_test_step.dependOn(&run_derived_workflow_vopr_tests.step);
     domain_vopr_test_step.dependOn(&run_backup_restore_vopr_tests.step);
@@ -8087,7 +8091,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     var vopr_soak_progress_tail: ?*std.Build.Step = null;
     // One worker makes corpus-guided selection reproducible as a campaign,
     // in addition to each history's independent exact-replay guarantee.
-    for ([_][]const u8{ "standby", "raft", "distributed-data", "standby-scaling" }) |scenario| {
+    for ([_][]const u8{
+        "standby",                     "raft",                           "distributed-data",         "standby-scaling",
+        "replicated-transaction-raft", "replicated-transaction-quepaxa", "replicated-topology-raft", "replicated-topology-quepaxa",
+        "replicated-recovery-raft",    "replicated-recovery-quepaxa",    "replicated-worker-raft",   "replicated-worker-quepaxa",
+    }) |scenario| {
         const histories = if (std.mem.eql(u8, scenario, "standby-scaling")) vopr_soak_production_histories else vopr_soak_histories;
         const campaign = b.addRunArtifact(vopr_cli);
         campaign.addArgs(&.{

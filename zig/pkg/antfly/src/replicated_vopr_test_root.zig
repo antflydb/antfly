@@ -47,8 +47,7 @@ comptime {
 fn run(comptime make: anytype, comptime engine: cluster.Engine, value: u64, budget: u64) !vopr.trace.Trace {
     const Scenario = make(engine);
     errdefer std.debug.print("reproduce {s} ({s}) with zig build replicated-cluster-vopr-test -Dconsensus-vopr-seed={d} -Dstrip=true -Dlocal-inference=false\n", .{ Scenario.name, @tagName(engine), value });
-    var ids = vopr.vopr_io.artifactBackendIds() ++ [_]u64{vopr.id.stable("backend", @tagName(engine) ++ ".memory")};
-    vopr.id.sort(&ids);
+    const ids = cluster.backendIds(engine);
     return vopr.replay.checkedSeed(Scenario, allocator, .{
         .system = "antfly",
         .seed = value,
@@ -66,12 +65,22 @@ fn paired(comptime make: anytype, value: u64, budget: u64) !vopr.trace.Trace {
     errdefer left.deinit();
     var right = try run(make, .quepaxa, value, budget);
     defer right.deinit();
+    // Exercise the CLI's backend lookup here too. Missing or mixed proof
+    // IDs must not fall back to whichever engine was registered first.
+    const name = comptime make(.raft).name;
+    errdefer std.debug.print("compare {s} with zig build replicated-cluster-vopr-test -Dconsensus-vopr-seed={d} -Dstrip=true -Dlocal-inference=false\n", .{ name, value });
+    try std.testing.expect(domain.artifactMatchesCliName(&left, name ++ "-raft"));
+    try std.testing.expect(domain.artifactMatchesCliName(&right, name ++ "-quepaxa"));
+    try std.testing.expect(!domain.artifactMatchesCliName(&right, name ++ "-raft"));
+    var malformed = left;
+    malformed.config.backend_ids = &.{};
+    try std.testing.expect(domain.kindFromArtifact(&malformed) == null);
+    const mixed = cluster.backendIds(.raft) ++ cluster.backendIds(.quepaxa);
+    malformed.config.backend_ids = &mixed;
+    try std.testing.expect(domain.kindFromArtifact(&malformed) == null);
     var comparable = right;
     comparable.config.backend_ids = left.config.backend_ids;
-    if (!try left.canonicalEqual(&comparable, allocator)) {
-        std.debug.print("differential failure {s}, replay with -Dconsensus-vopr-seed={d}\n", .{ left.header.scenario, value });
-        return error.BackendDivergence;
-    }
+    if (!try left.canonicalEqual(&comparable, allocator)) return error.BackendDivergence;
     return left;
 }
 
@@ -93,13 +102,56 @@ fn expectCoverage(comptime names: anytype, seen: [names.len]bool) !void {
     }
 }
 
-test "paired cluster VOPR distributed transaction lifecycle" {
-    const names = .{ ".durable_commit", ".durable_abort", ".prepare_a", ".prepare_b", ".ambiguous_response", ".coordinator_crash_restart", ".decision_crash_restart", ".lease_expire_adopt", ".stale_owner_attempt", ".idempotent_phase_two_retry", ".recovery_repair" };
+/// Guard the finite schedule products as well as individual transitions.
+/// A change to weights or scheduling must not silently drop a combination.
+fn campaign(
+    comptime make: anytype,
+    comptime names: anytype,
+    comptime budget: usize,
+    first: u64,
+    histories: usize,
+    comptime distinct: ?usize,
+) !void {
     var seen: [names.len]bool = @splat(false);
-    for (0..if (seed == null) @as(usize, 64) else 1) |i| {
-        var trace = try paired(domain.DistributedTransactionScenario.replicated, seed orelse 0xA17F_5000 + i, 20);
+    var schedules: std.AutoHashMapUnmanaged([budget + 1]u64, void) = .empty;
+    defer schedules.deinit(allocator);
+    for (0..if (seed != null) 1 else histories) |i| {
+        const value = seed orelse (first + i);
+        var trace = try paired(make, value, budget);
         defer trace.deinit();
         cover(names, &seen, &trace);
+        if (distinct != null) {
+            var path: [budget + 1]u64 = @splat(0);
+            path[0] = trace.transitions.items.len;
+            for (trace.transitions.items, 1..) |step, j| path[j] = step.id;
+            try schedules.put(allocator, path, {});
+        }
     }
     try expectCoverage(names, seen);
+    if (seed == null) {
+        if (distinct) |expected| try std.testing.expectEqual(expected, schedules.count());
+    }
+}
+
+test "paired cluster VOPR distributed transaction lifecycle" {
+    const names = .{ ".durable_commit", ".durable_abort", ".prepare_a", ".prepare_b", ".ambiguous_response", ".coordinator_crash_restart", ".decision_crash_restart", ".lease_expire_adopt", ".stale_owner_attempt", ".idempotent_phase_two_retry", ".recovery_repair" };
+    try campaign(domain.DistributedTransactionScenario.replicated, names, 20, 0xA17F_5000, 64, null);
+}
+
+test "paired cluster VOPR quorum loss and replay of ambiguous writes" {
+    const names = .{ ".isolate_second", ".isolate_third", ".lose_majority", ".lose_reply", ".restart_before_heal", ".heal", ".restart_all" };
+    // Isolated voter, lost quorum or reply, and whether the successor restarts before healing.
+    try campaign(@import("vopr/replicated_recovery.zig").Scenario, names, 12, 0xA17F_5100, 64, 2 * 2 * 2);
+}
+
+test "paired cluster VOPR fenced publication after ownership returns" {
+    const names = .{ ".transfer_second", ".transfer_third", ".resume_original", ".resume_interim", ".wrong_group", ".wrong_incarnation", ".interrupt_publication", ".retry" };
+    // Interim owner, away publication order, and all permutations of the four probes.
+    try campaign(@import("vopr/replicated_worker.zig").Scenario, names, 18, 0xA17F_5200, 1024, 2 * 2 * 24);
+}
+
+test "paired cluster VOPR distributed data split and merge" {
+    const names = .{ ".transport.immediate", ".transport.delayed", ".split.restart_metadata_leader", ".split.restart_source_leader", ".split.partition_metadata_leader", ".merge.no_additional_fault", ".merge.restart_metadata_leader", ".merge.restart_donor_leader", ".merge.partition_metadata_leader", ".execute_split_merge_history" };
+    // Transport delay, split fault, and merge fault.
+    try campaign(@import("vopr/replicated_topology.zig").Scenario, names, 4, 0xA17F_5300, 512, 2 * 3 * 4);
 }

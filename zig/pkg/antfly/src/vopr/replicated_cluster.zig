@@ -20,11 +20,19 @@
 const std = @import("std");
 const raft = @import("raft_engine");
 const qp = @import("quepaxa");
+const VoprIo = @import("vopr").vopr_io.VoprIo;
 const Allocator = std.mem.Allocator;
 const Wal = qp.testing.MemoryWal;
 pub const voters = [_]u64{ 1, 2, 3 };
 const Log = qp.ReplicaLog(voters.len, Wal);
 pub const Engine = enum { raft, quepaxa };
+
+pub fn backendIds(comptime engine: Engine) [5]u64 {
+    const vopr = @import("vopr");
+    var ids = vopr.vopr_io.artifactBackendIds() ++ [_]u64{vopr.id.stable("backend", @tagName(engine) ++ ".memory")};
+    vopr.id.sort(&ids);
+    return ids;
+}
 
 pub const Command = struct {
     request: u128,
@@ -74,7 +82,17 @@ const Voter = struct {
     log: ?Log = null,
 
     fn open(self: *Voter, group: u64, i: usize, fresh: bool) !void {
-        const config: Log.Config = .{ .node = voters[i], .group = group, .epoch = 1, .members = voters };
+        var incarnation: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, incarnation[0..8], group, .little);
+        const config: Log.Config = .{
+            .node = voters[i],
+            .group = group,
+            .epoch = 1,
+            .members = voters,
+            .application = 11,
+            .ordered_membership = true,
+            .incarnation = incarnation,
+        };
         self.log = if (fresh) try Log.create(self.wal.allocator, &self.wal, config) else try Log.recover(self.wal.allocator, &self.wal, config);
     }
     fn close(self: *Voter) void {
@@ -86,25 +104,35 @@ const Voter = struct {
 pub const Group = struct {
     allocator: Allocator,
     id: u64,
-    rng: std.Random.DefaultPrng,
+    entropy: VoprIo,
     engine: union(Engine) {
         raft: raft.testing.Cluster,
         quepaxa: [voters.len]Voter,
     },
     // Index of the client contact. Only Raft requires it to be a leader.
     contact: usize = 0,
+    delay_next: bool = false,
+    delayed_count: usize = 0,
     online: [voters.len]bool = @splat(true),
     delivered: [voters.len]Delivery,
 
-    pub fn init(allocator: Allocator, engine: Engine, id: u64, seed: u64) !*Group {
-        const self = try allocator.create(Group);
+    pub fn init(allocator: Allocator, engine: Engine, id: u64, campaign_seed: u64) !*Group {
+        // A group's internal entropy must not consume scheduler decisions or
+        // depend on how many packets other groups happened to deliver.
+        const seed = @import("vopr").id.derive("replicated-group", campaign_seed, id);
+        var entropy = try VoprIo.init(.{ .required = .of(&.{.deterministic_entropy}), .seed = seed });
+        const self = allocator.create(Group) catch |err| {
+            entropy.deinit();
+            return err;
+        };
         self.* = .{
             .allocator = allocator,
             .id = id,
-            .rng = .init(seed),
+            .entropy = entropy,
             .delivered = @splat(.{ .allocator = allocator }),
             .engine = switch (engine) {
                 .raft => .{ .raft = raft.testing.Cluster.initWithOptions(allocator, &voters, .{ .random_seed = seed }) catch |err| {
+                    entropy.deinit();
                     allocator.destroy(self);
                     return err;
                 } },
@@ -126,6 +154,7 @@ pub const Group = struct {
             },
         }
         for (&self.delivered) |*d| d.deinit();
+        self.entropy.deinit();
         self.allocator.destroy(self);
     }
 
@@ -135,6 +164,12 @@ pub const Group = struct {
 
     pub fn term(self: *Group) u64 {
         return self.engine.raft.node(voters[self.contact]).status().hard.current_term;
+    }
+
+    /// Expose a voter log only to the QuePaxa proof adapter. The shared
+    /// workload observes application outcomes, never protocol rounds.
+    pub fn logFor(self: *const Group, i: usize) *const Log {
+        return &self.engine.quepaxa[i].log.?;
     }
 
     fn elect(self: *Group, next: usize) !void {
@@ -153,12 +188,37 @@ pub const Group = struct {
     /// cursor and the engine's durable state. A surviving voter must be able
     /// to start serving even before the isolated voter returns.
     pub fn restart(self: *Group, next: usize) !void {
+        return self.reopen(next, false);
+    }
+
+    /// Rebuild application state from the durable consensus logs alone.
+    /// Raft's testing cluster keeps prior notifications in its queue. Skip
+    /// those notifications and request a new stream starting at index zero.
+    pub fn coldRestart(self: *Group, next: usize) !void {
+        for (self.online) |online| if (!online) return error.ContactIsolated;
+        var old = self.delivered;
+        defer for (&old) |*d| d.deinit();
+        self.delivered = @splat(.{ .allocator = self.allocator });
+        try self.reopen(next, true);
+        for (&old, 0..) |*d, i| {
+            const recovered = self.history(i);
+            if (recovered.len != d.entries.items.len) return error.RecoveryLostPrefix;
+            for (d.entries.items, recovered) |prev, now| {
+                if (prev.request != now.request or prev.first_index != now.first_index or !std.mem.eql(u8, prev.bytes, now.bytes))
+                    return error.RecoveryChangedHistory;
+            }
+        }
+    }
+
+    fn reopen(self: *Group, next: usize, cold: bool) !void {
         switch (self.engine) {
             .raft => |*cluster| for (voters, 0..) |id, i| {
                 // Cluster.restart uses the fixture's initial applied index.
                 // Our durable application cursor includes election entries.
                 const offset = self.delivered[i].raft_offset;
-                const index = if (offset == 0) 0 else cluster.queuedCommittedSlice(id)[offset - 1].index;
+                const queued = cluster.queuedCommittedSlice(id);
+                const index = if (offset == 0) 0 else queued[offset - 1].index;
+                if (cold) self.delivered[i].raft_offset = queued.len;
                 try cluster.restartWithApplied(id, index);
             },
             .quepaxa => |*nodes| {
@@ -194,6 +254,8 @@ pub const Group = struct {
     pub fn submit(self: *Group, request: u128, bytes: []const u8) !bool {
         if (!self.online[self.contact]) return error.ContactIsolated;
         const before = self.history(self.contact).len;
+        const delayed = self.delay_next;
+        self.delay_next = false;
         switch (self.engine) {
             .raft => |*cluster| {
                 const encoded = try self.allocator.alloc(u8, 16 + bytes.len);
@@ -201,6 +263,11 @@ pub const Group = struct {
                 std.mem.writeInt(u128, encoded[0..16], request, .little);
                 @memcpy(encoded[16..], bytes);
                 try cluster.propose(voters[self.contact], encoded);
+                if (delayed and cluster.pendingMessages() > 1) {
+                    // Retain the first packet until a later packet arrives.
+                    try cluster.deliverAt(1);
+                    self.delayed_count += 1;
+                }
             },
             .quepaxa => |*nodes| {
                 const log = &nodes[self.contact].log.?;
@@ -212,11 +279,15 @@ pub const Group = struct {
                 // the proposer previously lost its reply before restart.
                 rounds: for (0..64) |_| {
                     for (0..voters.len) |n| {
-                        const i = (self.contact + n) % voters.len;
+                        // Delay the first remote recorder. The other voter
+                        // can complete the quorum before catch-up runs.
+                        const ordinal = if (delayed and n != 0) voters.len - n else n;
+                        const i = (self.contact + ordinal) % voters.len;
+                        if (delayed and n == 1) self.delayed_count += 1;
                         if (!self.online[i]) continue;
                         const recipient = &nodes[i].log.?;
                         try recipient.retain(value, request, bytes);
-                        const reply = try recipient.record(try proposal.request(i, self.rng.random()));
+                        const reply = try recipient.record(try proposal.request(i, self.entropy.randomSource()));
                         switch (try log.receive(&proposal, voters[i], reply)) {
                             .wait => {},
                             .broadcast => continue :rounds,

@@ -129,6 +129,8 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     protocol_vopr.addArgs(&.{
         "--require-no-skips",
         "--test-filter",
+        "timed independent proposer agreement replays every seed",
+        "--test-filter",
         "competing proposals replay exactly under arbitrary VOPR packet order",
         "--test-filter",
         "survivors recover a fast decision after the proposer crashes before announcing it",

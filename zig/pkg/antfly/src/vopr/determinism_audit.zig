@@ -24,18 +24,21 @@ const vopr = @import("vopr");
 const Source = struct {
     path: []const u8,
     bytes: []const u8,
+    bounds: ?struct { begin: []const u8, end: []const u8 } = null,
+
+    // Search embedded source at test time. Evaluating several megabytes of
+    // production code at comptime dominates every edit/replay iteration.
+    fn selected(self: Source) ![]const u8 {
+        const bounds = self.bounds orelse return self.bytes;
+        const start = std.mem.indexOf(u8, self.bytes, bounds.begin) orelse return error.AuditStartNotFound;
+        const tail = self.bytes[start..];
+        const end = std.mem.indexOf(u8, tail, bounds.end) orelse return error.AuditEndNotFound;
+        return tail[0..end];
+    }
 };
 
 const metadata_vopr_source = @embedFile("../metadata/vopr_harness.zig");
 const raft_reconciler_source = @embedFile("../raft/reconciler.zig");
-
-fn region(comptime source: []const u8, comptime begin: []const u8, comptime end: []const u8) []const u8 {
-    @setEvalBranchQuota(1_000_000);
-    const start = std.mem.indexOf(u8, source, begin) orelse @compileError("determinism audit region start not found: " ++ begin);
-    const tail = source[start..];
-    const finish = std.mem.indexOf(u8, tail, end) orelse @compileError("determinism audit region end not found: " ++ end);
-    return tail[0..finish];
-}
 
 const replayable_sources = [_]Source{
     .{ .path = "vopr/index_maintenance.zig", .bytes = @embedFile("index_maintenance.zig") },
@@ -49,6 +52,7 @@ const replayable_sources = [_]Source{
     .{ .path = "vopr/data_server.zig", .bytes = @embedFile("data_server.zig") },
     .{ .path = "vopr/db_index_races.zig", .bytes = @embedFile("db_index_races.zig") },
     .{ .path = "vopr/distributed_query.zig", .bytes = @embedFile("distributed_query.zig") },
+    .{ .path = "vopr/distributed_data.zig", .bytes = @embedFile("distributed_data.zig") },
     .{ .path = "vopr/domain_vopr.zig", .bytes = @embedFile("domain_vopr.zig") },
     .{ .path = "vopr/embedded_lite_lifecycle.zig", .bytes = @embedFile("embedded_lite_lifecycle.zig") },
     .{ .path = "vopr/external_lake.zig", .bytes = @embedFile("external_lake.zig") },
@@ -67,6 +71,9 @@ const replayable_sources = [_]Source{
     .{ .path = "vopr/production_standby.zig", .bytes = @embedFile("production_standby.zig") },
     .{ .path = "vopr/query_embedding_cache.zig", .bytes = @embedFile("query_embedding_cache.zig") },
     .{ .path = "vopr/replicated_cluster.zig", .bytes = @embedFile("replicated_cluster.zig") },
+    .{ .path = "vopr/replicated_recovery.zig", .bytes = @embedFile("replicated_recovery.zig") },
+    .{ .path = "vopr/replicated_worker.zig", .bytes = @embedFile("replicated_worker.zig") },
+    .{ .path = "vopr/replicated_topology.zig", .bytes = @embedFile("replicated_topology.zig") },
     .{ .path = "vopr/replication_backfill.zig", .bytes = @embedFile("replication_backfill.zig") },
     .{ .path = "vopr/request_lifecycle.zig", .bytes = @embedFile("request_lifecycle.zig") },
     .{ .path = "vopr/resource_pressure.zig", .bytes = @embedFile("resource_pressure.zig") },
@@ -76,31 +83,38 @@ const replayable_sources = [_]Source{
     .{ .path = "raft/vopr.zig", .bytes = @embedFile("../raft/vopr.zig") },
     .{
         .path = "data/runtime.zig#maintenance-worker",
-        .bytes = region(@embedFile("../data/runtime.zig"), "    fn lsmMaintenanceWorkerMain(", "    pub fn baseUri("),
+        .bytes = @embedFile("../data/runtime.zig"),
+        .bounds = .{ .begin = "    fn lsmMaintenanceWorkerMain(", .end = "    pub fn baseUri(" },
     },
     .{
         .path = "raft/host.zig#monotonic-clock",
-        .bytes = region(@embedFile("../raft/host.zig"), "    pub fn monotonicNs(", "    pub fn listGroupIds("),
+        .bytes = @embedFile("../raft/host.zig"),
+        .bounds = .{ .begin = "    pub fn monotonicNs(", .end = "    pub fn listGroupIds(" },
     },
     .{
         .path = "raft/reconciler.zig#live-retry-clock",
-        .bytes = region(raft_reconciler_source, "    fn buildLiveConvergence(", "        var scanned:"),
+        .bytes = raft_reconciler_source,
+        .bounds = .{ .begin = "    fn buildLiveConvergence(", .end = "        var scanned:" },
     },
     .{
         .path = "raft/reconciler.zig#admission-retry-clock",
-        .bytes = region(raft_reconciler_source, "    pub fn prepare(self: *Reconciler)", "        for (intents, 0..) |intent, intent_index|"),
+        .bytes = raft_reconciler_source,
+        .bounds = .{ .begin = "    pub fn prepare(self: *Reconciler)", .end = "        for (intents, 0..) |intent, intent_index|" },
     },
     .{
         .path = "raft/reconciler.zig#failure-retry-clock",
-        .bytes = region(raft_reconciler_source, "    fn recordGroupFailureImpl(", "        self.failure_retries.putAssumeCapacity("),
+        .bytes = raft_reconciler_source,
+        .bounds = .{ .begin = "    fn recordGroupFailureImpl(", .end = "        self.failure_retries.putAssumeCapacity(" },
     },
     .{
         .path = "raft/reconciler.zig#route-retry-clock",
-        .bytes = region(raft_reconciler_source, "    fn recordRouteRefreshResult(", "    fn deferRouteRefresh("),
+        .bytes = raft_reconciler_source,
+        .bounds = .{ .begin = "    fn recordRouteRefreshResult(", .end = "    fn deferRouteRefresh(" },
     },
     .{
         .path = "raft/reconciler.zig#policy-retry-clock",
-        .bytes = region(raft_reconciler_source, "    fn recordPolicyValidationResult(", "    fn countRouteRetrying("),
+        .bytes = raft_reconciler_source,
+        .bounds = .{ .begin = "    fn recordPolicyValidationResult(", .end = "    fn countRouteRetrying(" },
     },
     // These production retry/deadline consumers must use the same borrowed
     // clock as their sleeps; host time can change an exact replay's timers.
@@ -108,15 +122,18 @@ const replayable_sources = [_]Source{
         // Failed sends return to Raft for retry. Audit the sender and its
         // completion/queue paths rather than the removed HTTP retry timer.
         .path = "raft/transport/http_driver.zig#sender-completion-queue",
-        .bytes = region(@embedFile("../raft/transport/http_driver.zig"), "    fn asyncSenderMain(", "test \"http driver module compiles\""),
+        .bytes = @embedFile("../raft/transport/http_driver.zig"),
+        .bounds = .{ .begin = "    fn asyncSenderMain(", .end = "test \"http driver module compiles\"" },
     },
     .{
         .path = "raft/transport/http_snapshot.zig#transfer-deadline",
-        .bytes = region(@embedFile("../raft/transport/http_snapshot.zig"), "    fn transferDeadlineNs(", "    /// Completion-barrier transport"),
+        .bytes = @embedFile("../raft/transport/http_snapshot.zig"),
+        .bounds = .{ .begin = "    fn transferDeadlineNs(", .end = "    /// Completion-barrier transport" },
     },
     .{
         .path = "raft/transport/http_snapshot.zig#retry-clock",
-        .bytes = region(@embedFile("../raft/transport/http_snapshot.zig"), "    fn nextSnapshotSendSleepMs(", "    fn snapshotRetryDelayMs("),
+        .bytes = @embedFile("../raft/transport/http_snapshot.zig"),
+        .bounds = .{ .begin = "    fn nextSnapshotSendSleepMs(", .end = "    fn snapshotRetryDelayMs(" },
     },
     .{ .path = "storage/lsm_vopr.zig", .bytes = @embedFile("../storage/lsm_vopr.zig") },
     .{ .path = "storage/hot_standby/vopr.zig", .bytes = @embedFile("../storage/hot_standby/vopr.zig") },
@@ -127,25 +144,23 @@ const replayable_sources = [_]Source{
     .{ .path = "storage/db_split_vopr.zig", .bytes = @embedFile("../storage/db_split_vopr.zig") },
     .{
         .path = "metadata/vopr_harness.zig#DistributedDataVoprScenario",
-        .bytes = region(
-            metadata_vopr_source,
-            "pub const DistributedDataVoprCampaignConfig",
-            "fn runAutomaticMergePublicTrafficScenario",
-        ),
+        .bytes = metadata_vopr_source,
+        .bounds = .{ .begin = "pub const DistributedDataVoprCampaignConfig", .end = "fn runAutomaticMergePublicTrafficScenario" },
     },
     .{
         .path = "metadata/vopr_harness.zig#MetadataVoprScenario",
-        .bytes = region(
-            metadata_vopr_source,
-            "const metadata_vopr_scenario_version",
-            "test \"metadata VOPR",
-        ),
+        .bytes = metadata_vopr_source,
+        .bounds = .{ .begin = "const metadata_vopr_scenario_version", .end = "test \"metadata VOPR" },
     },
 };
 
 test "replayable Antfly VOPR sources pass the fail-closed determinism audit" {
     for (replayable_sources) |source| {
-        if (vopr.determinism.firstFinding(source.bytes)) |finding| {
+        const bytes = source.selected() catch |err| {
+            std.debug.print("determinism audit boundary missing in {s}: {s}\n", .{ source.path, @errorName(err) });
+            return err;
+        };
+        if (vopr.determinism.firstFinding(bytes)) |finding| {
             std.debug.print("determinism violation {s}:{d}:{d} category={s} token={s}\n", .{
                 source.path,
                 finding.line,

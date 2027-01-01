@@ -2613,6 +2613,7 @@ fn report(action: []const u8, path: []const u8, artifact: *const vopr.trace.Trac
 fn usage() error{InvalidUsage} {
     std.debug.print(
         \\usage:
+        \\  Replicated scenarios use replicated-{{transaction,topology,recovery,worker}}-{{raft,quepaxa}}
         \\  vopr run --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --seed <u64> [--transitions <n>] [--workload smoke|expanded] --trace-out <path>
         \\  vopr replay --trace <path>
         \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
@@ -2984,6 +2985,14 @@ test "VOPR scenario registry records and exactly replays every context-free doma
         "lsm",
         "standby",
         "distributed-transaction",
+        "replicated-transaction-raft",
+        "replicated-transaction-quepaxa",
+        "replicated-topology-raft",
+        "replicated-topology-quepaxa",
+        "replicated-recovery-raft",
+        "replicated-recovery-quepaxa",
+        "replicated-worker-raft",
+        "replicated-worker-quepaxa",
         "data-plane",
         "derived-workflow",
         "backup-restore",
