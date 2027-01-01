@@ -21140,9 +21140,13 @@ authorize a plaintext image paired with a protected witness.
 Use a disposable kind cluster with two workers and a control plane, such
 as Colony's `kind-config.yaml`. Use synthetic data and the default local
 `standard` StorageClass. Each drill obtains an isolated kubeconfig from
-kind, creates its own namespace and deletes it on exit. These drills use
-no provider credentials. Run from the repository root with a local
-image built for the nodes. For Linux arm64 workers on Docker Desktop use
+kind, creates its own namespace and deletes it on exit. The runner reads
+the UID of the active `kube-system` namespace before and after each drill
+and records it as `cluster_uid`. Recreating a cluster under the same
+name changes this UID. Run all four drills on the same cluster before
+teardown. These drills use no provider credentials. Run from the repository
+root with a local image built for the nodes. For Linux arm64 workers on
+Docker Desktop use
 
 ```sh
 (cd zig && zig build antfly -j1 --prefix-exe-dir bin/linux-arm64 \
@@ -21168,8 +21172,9 @@ Save stdout separately from progress messages on stderr. The last command
 rechecks a single JSON report offline against the separately supplied build
 digest and drill name. It also accepts `kind-lite-recovery`,
 `kind-catalog-rotation` and `kind-data-rotation` for the corresponding
-drills. It rejects duplicate fields and mismatched recovery stages. A
-`consistent` result establishes internal agreement only. Preserve reports
+drills. A saved report must include its cluster name and UID. The verifier
+rejects duplicate fields and mismatched recovery stages. A `consistent`
+result establishes internal agreement only. Preserve reports
 in a trusted location and authenticate their provenance separately. The
 verifier cannot independently establish when the drills happened,
 identify a deployed cluster or authorize key retirement from this evidence.
@@ -21177,7 +21182,8 @@ identify a deployed cluster or authorize key retirement from this evidence.
 To check all four reports together, record each SHA-256 digest when
 the drill finishes. Keep the digests separate from the reports. For
 example, the following command requires a matching candidate, cluster
-name and shard count, with the oldest reported start in the last hour.
+name, cluster UID and shard count, with the oldest reported start in the
+last hour.
 
 ```sh
 PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \

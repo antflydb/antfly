@@ -19,7 +19,7 @@ Passing subsets on different binaries cannot qualify a release.
 | [Migration](../../zig/ENCRYPTION.md#verify-a-cold-migration) | Keep the original backend through restart. Use v0.3.12 for released-writer runs. Verify the old Lite executable and the selected export separately. |
 | [Replication](../../zig/ENCRYPTION.md#local-encrypted-replica-recovery) | Require original acknowledgements and fencing for standby. Distinguish a cold voter restart from a detached and remounted volume. |
 | [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
-| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Reconcile the four kind reports against one installed image. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
+| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Check all four kind reports against one installed binary and one cluster UID. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
 
 The dated entries below record observations on specific builds. The
 [latest checks](#current-follow-up-checks) track the updated acceptance criteria.
@@ -49,6 +49,14 @@ and revocation. The CLI below predates those changes.
 | Architecture, lifecycle and recovery | All 9,542 cases passed in 842.99 s. This run used CLI `83bf18629f8b` and the earlier 292-check release inventory. | Log `04f6e4dfc3c4` |
 | SQL owners on CLI `83bf18629f8b` | All 33 passed together on encrypted APFS in 1,479.31 s. This includes 28 boot and foreign-key cases and five restore-successor cases. | Report `6c66c72cba10` |
 | Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
+
+The local Kubernetes runner checks the UID of the active `kube-system`
+namespace before and after each drill. All four reports must have the
+same cluster name and UID. A cluster rebuilt under the same name needs
+a fresh set of reports. The kind recovery, receipt, volume and WAL tests
+passed all 719 cases with CLI `83bf18629f8b` and library `36a9519d03b5`
+in 93.73 s (log `d70fb6ae3438`). The live four-drill run on Linux is
+a separate requirement.
 
 On library `36a9519d03b5` all 18 managed SQL queries passed on a
 temporary encrypted APFS volume (Debug, no timing samples, report
