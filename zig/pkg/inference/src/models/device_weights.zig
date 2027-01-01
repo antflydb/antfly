@@ -1397,6 +1397,7 @@ pub fn prepare(
                     .placement = runtime.tier.planner.planForContext(plan_context, key, tensor_ref.byte_len),
                     .prefer_dense = shouldKeepGpuHostedLazyWeightDense(backend_type, arch_config, key),
                     .quantize_q8_0 = laya_q8 and @import("../models/laya.zig").quantizedLinear(full_name),
+                    .gguf_ssm_a_heads = ggufSsmAHeads(tensor_store.?.kind(), arch_config, full_name),
                 });
             }
             // Gemma 4 audio encoder tensors live in the projector GGUF. Keyed
@@ -1591,4 +1592,32 @@ pub fn applyGlinerDecideMetalExecutionPolicy(arch_config: *ArchConfig, backend: 
     if (std.meta.activeTag(arch_config.*) != .gliner) return error.UnsupportedGlinerDecisionArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
     arch_config.gliner.metal_decide_execution_policy = true;
+}
+
+/// The head count of a Qwen 3.5 GGUF `ssm_a` tensor, which loads converted
+/// to `A_log`; zero for every other tensor.
+fn ggufSsmAHeads(kind: tensor_store_mod.StoreKind, arch_config: ArchConfig, full_name: []const u8) u32 {
+    if (kind != .gguf or std.meta.activeTag(arch_config) != .gpt or !arch_config.gpt.isQwen35()) return 0;
+    if (!@import("weight_source.zig").isQwen35GgufSsmA(full_name)) return 0;
+    return arch_config.gpt.qwen35_linear_num_value_heads;
+}
+
+test "Qwen 3.5 GGUF ssm_a loads as A_log on the GPU-hosted lazy path" {
+    try built.skipUnlessPayload(.gpt);
+    const cfg = gpt_mod.Config{ .family = .qwen3_5, .qwen35_linear_num_value_heads = 2 };
+    const arch: ArchConfig = .{ .gpt = cfg };
+    try std.testing.expectEqual(@as(u32, 2), ggufSsmAHeads(.gguf, arch, "blk.0.ssm_a"));
+    try std.testing.expectEqual(@as(u32, 0), ggufSsmAHeads(.safetensors, arch, "blk.0.ssm_a"));
+    try std.testing.expectEqual(@as(u32, 0), ggufSsmAHeads(.gguf, arch, "blk.0.ssm_dt.bias"));
+    const a = std.testing.allocator;
+    var values = [_]f32{ -@exp(@as(f32, 0.25)), -@exp(@as(f32, -2.0)) };
+    const shape = [_]i64{2};
+    var weight: @import("weight_source.zig").LoadedWeight = .{ .tensor = .{ .data = std.mem.sliceAsBytes(&values), .shape = &shape, .dtype = .f32, .name = "blk.0.ssm_a", .allocator = a, .owns_data = false, .owns_shape = false } };
+    defer weight.deinit();
+    try @import("weight_source.zig").ggufSsmAToALog(a, &weight, 2);
+    const converted = weight.tensor.asFloat32Mut();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), converted[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), converted[1], 1e-6);
+    // The mapped source is untouched: a reload after eviction converts again.
+    try std.testing.expectEqual(-@exp(@as(f32, 0.25)), values[0]);
 }

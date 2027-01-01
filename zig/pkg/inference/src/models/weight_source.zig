@@ -479,6 +479,30 @@ pub const LoadedWeight = struct {
     }
 };
 
+/// Canonical GGUF (llama.cpp's conversion) stores a gated delta layer's decay
+/// as `ssm_a = -exp(A_log)`; the recurrent kernels read `A_log`. Converts a
+/// loaded `ssm_a` vector in place, taking ownership of mapped data.
+pub fn ggufSsmAToALog(allocator: std.mem.Allocator, weight: *LoadedWeight, heads: usize) !void {
+    if (weight.tensor.dtype != .f32 or weight.tensor.shape.len != 1 or weight.tensor.shape[0] != (std.math.cast(i64, heads) orelse return error.InvalidTensorShape)) return error.InvalidTensorShape;
+    if (!weight.tensor.owns_data) {
+        const owned = try allocator.alignedAlloc(u8, .of(f32), weight.tensor.data.len);
+        @memcpy(owned, weight.tensor.data);
+        weight.tensor.data = owned;
+        weight.tensor.data_alignment = .of(f32);
+        weight.tensor.owns_data = true;
+        weight.tensor.mmap_source_bytes = null;
+    }
+    for (weight.tensor.asFloat32Mut()) |*value| {
+        if (!std.math.isFinite(value.*) or value.* >= 0) return error.InvalidTensorShape;
+        value.* = @log(-value.*);
+    }
+}
+
+/// A Qwen 3.5 GGUF tensor that `ggufSsmAToALog` converts on load.
+pub fn isQwen35GgufSsmA(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "blk.") and std.mem.endsWith(u8, name, ".ssm_a");
+}
+
 /// Uniform interface for loading model weights regardless of storage format.
 pub const WeightSource = struct {
     ptr: *anyopaque,
