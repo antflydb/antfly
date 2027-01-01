@@ -1013,10 +1013,10 @@ pub const NativeGenerateCoordinator = struct {
         return now_ns < earliest +| (@as(u64, self.policy.max_decode_wait_us) * std.time.ns_per_us);
     }
 
-    /// Unified step claim: replaces the prefill/decode/mixed claim trio with a
-    /// single entry point that always packs whatever pending work fits the
-    /// budget. The leader is always included; additional items are packed
-    /// decode-first (cheap, latency-sensitive), then prefill chunks.
+    /// Unified step claim: one entry point that packs whatever pending work of
+    /// the leader's phase fits the budget. The leader is always included. A
+    /// step never mixes phases: decode rows run as the model's planned batch,
+    /// which takes no prompt chunks, and prompt chunks run as their own step.
     ///
     /// Per-step admission is the headroom budget itself — there is no
     /// minimum-batch-size deferral. A leader-only step is a valid outcome when
@@ -1155,9 +1155,10 @@ pub const NativeGenerateCoordinator = struct {
             return true;
         }
 
-        // Pack additional decode items first — they're single-token and most
-        // benefit from coalescing into the same forward pass.
+        // A decode leader packs other decode rows: they're single-token and
+        // most benefit from coalescing into the same forward pass.
         for (self.pending_decode.items) |pending| {
+            if (leader_phase != .decode) break;
             if (out.items.len >= max_items) break;
             if (pending.work_ptr == leader_work_ptr) continue;
             if (pending.exclusive_step) continue;
@@ -1205,7 +1206,7 @@ pub const NativeGenerateCoordinator = struct {
         // on the first oversize chunk, so a smaller chunk later in the queue
         // can still be admitted.
         for (self.pending_prefill.items) |pending| {
-            if (self.policy.decode_only_batching) break;
+            if (self.policy.decode_only_batching or leader_phase != .prefill) break;
             if (out.items.len >= max_items) break;
             if (budget.max_prefill_items) |limit| if (prefill_items >= limit) break;
             if (pending.work_ptr == leader_work_ptr) continue;
