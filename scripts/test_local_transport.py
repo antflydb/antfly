@@ -1632,16 +1632,28 @@ def test_owner_inventory_matches_pytest_collection():
     assert packaged == sorted(local.expected_cases(local.FOCUSED[local.OWNER_FOCUS]))
 
 
+QUEPAXA_COLD_OWNER_CASES = (
+    "test_backup_restore.py::test_encrypted_quepaxa_restore_reopens_after_index_change",
+    *(
+        "test_relational_integrity_recovery.py::"
+        f"test_encrypted_row_policy_streams_across_shard_rosters[{mode}-quepaxa]"
+        for mode in ("document", "relational")
+    ),
+)
+
+
 def test_replica_inventory_matches_pytest_collection():
     matrix = local.FOCUSED[local.REPLICA_FOCUS]
     selectors = [
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 83
+    assert len(cases) == 86
     assert cases == sorted(local.expected_cases(matrix))
+    assert set(QUEPAXA_COLD_OWNER_CASES) <= local.VOLUME_ONLY_CASES
     backup = "test_backup_restore.py::"
     assert {
+        *QUEPAXA_COLD_OWNER_CASES,
         backup + "test_raft_encrypted_directory_checkpoint_with_clear_wal",
         backup + "test_raft_encrypted_frozen_generation",
         backup + "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter",
@@ -1671,6 +1683,24 @@ def test_replica_inventory_matches_pytest_collection():
             f"test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart[{backend}]"
         ) in cases
     assert local.RESTORE_DRAIN_CASE in cases
+
+
+@pytest.mark.parametrize("name", QUEPAXA_COLD_OWNER_CASES)
+def test_quepaxa_cold_owners_require_a_mount_without_a_remount(tmp_path, name):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, [name], volume=True)
+    props, marker = volume_evidence(suite[0])
+    assert marker.get("name") == "encrypted_checkpoint_volume"
+    assert local.verify_results(path, matrix, selection=[name]) == ([name], {})
+    for substitute in (local.ARCHIVE_MARKER, None):
+        if substitute:
+            marker.set("name", substitute)
+        else:
+            props.remove(marker)
+        ET.ElementTree(suite).write(path)
+        with pytest.raises(ValueError, match="encrypted volume evidence"):
+            local.verify_results(path, matrix, selection=[name])
 
 
 @pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
@@ -2634,6 +2664,7 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         )
     elif focus == local.REPLICA_FOCUS:
         selection = sorted(local.MIXED_INDEX_CASES, reverse=True)[:2]
+        selection.extend(QUEPAXA_COLD_OWNER_CASES)
         selection.extend(local.MAINTENANCE_JOB_CASES)
         selection.extend(quepaxa_qualification.CASES)
         selection.extend(
@@ -3328,7 +3359,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 29, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 83, {"antfly"}),
+        ("encrypted-replica-recovery", 86, {"antfly"}),
         (local.COMPACTED_CATALOG_FOCUS, 2, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
         ("encrypted-statement-pages", 2, {"antfly"}),
@@ -7399,7 +7430,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 290
+    assert len(_engine_results()) == 292
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():

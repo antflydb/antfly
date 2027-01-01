@@ -1023,6 +1023,10 @@ FOCUSED = {
             ),
         },
         "test_relational_integrity_recovery": {
+            "test_encrypted_row_policy_streams_across_shard_rosters": (
+                "document-quepaxa",
+                "relational-quepaxa",
+            ),
             "test_encrypted_unique_index_reads_cold_owners_from_metadata": (
                 "raft",
                 "quepaxa",
@@ -1076,6 +1080,7 @@ FOCUSED = {
         },
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
+            "test_encrypted_quepaxa_restore_reopens_after_index_change": (None,),
             RESTORE_DRAIN: ("quepaxa",),
             **SESSION_CASES,
             "test_encrypted_raft_rolling_catalog_rotation": (None,),
