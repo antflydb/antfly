@@ -338,7 +338,8 @@ export class ParakeetSession {
 
   /** Loading again replaces the current model; it is released first so both
    * never share wasm32 memory. Concurrent loads are rejected. */
-  /** The encoder runs through plan execution unless `options.plans` is false. */
+  /** The encoder always runs through plan execution; `options.plans` sets the
+   * module's switch for its other models. */
   async load(files, precision, progress, options = {}) {
     if (this.loading) throw new Error('Parakeet bundle load in progress');
     this.loading = true;

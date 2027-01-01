@@ -57,8 +57,7 @@ pub const Model = struct {
     tensors: usize = 0,
     weight_bytes: usize = 0,
     finalized: bool = false,
-    /// Forwards run through a plan when the page asked for plans
-    /// (`inference_set_plans`) before `finalize`; otherwise eagerly.
+    /// The plan every forward runs through, made at `finalize`.
     session: ?plan_mod.Session = null,
 
     const Forward = struct {
@@ -81,8 +80,8 @@ pub const Model = struct {
             pub const discard = Forward.discard;
         };
         const forward = Forward{ .model = self, .allocator = allocator, .input = features, .rows = frames };
-        if (self.session) |*session| return session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, forward);
-        return Embed.run(forward, &self.cb);
+        const session = if (self.session) |*active| active else return error.ModelNotFinalized;
+        return session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, forward);
     }
 
     fn step(context: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
@@ -94,11 +93,11 @@ pub const Model = struct {
             pub const discard = Forward.discard;
         };
         const forward = Forward{ .model = self, .allocator = allocator, .input = embeds, .rows = rows };
-        if (self.session) |*session| return session.run(plan_mod.key("diarization-step", &.{rows}), Step, forward);
-        return Step.run(forward, &self.cb);
+        const session = if (self.session) |*active| active else return error.ModelNotFinalized;
+        return session.run(plan_mod.key("diarization-step", &.{rows}), Step, forward);
     }
 
-    /// Plan statistics, or null when forwards run eagerly.
+    /// Plan statistics, or null before `finalize`.
     pub fn planStats(self: *const Model) ?plan_mod.Stats {
         const session = self.session orelse return null;
         const plan = session.active() orelse return null;
@@ -194,7 +193,7 @@ pub fn finalize(handle: u32) !void {
         try arch.validateWeights(model.config, model, Lookup.contains);
     }
     model.silence = try arch.silenceEmbedding(&model.cb, model.backing, model.config);
-    if (plan_mod.requested()) model.session = plan_mod.Session.init(model.backing, model.cb, true, null);
+    model.session = try plan_mod.Session.initRequired(model.backing, model.cb, null);
     model.finalized = true;
     model.pool.packing = false;
 }
