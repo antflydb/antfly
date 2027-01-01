@@ -648,7 +648,7 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     const Trace = struct {
         upstream: transport.http_common.RequestExecutor,
         key: [32]u8,
-        legacy: bool,
+        reject: bool,
         pages: usize = 0,
         singles: usize = 0,
 
@@ -658,7 +658,7 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
             switch (frame.message) {
                 .voter_history_range => {
                     trace.pages += 1;
-                    if (trace.legacy) return .{ .status = 400 };
+                    if (trace.reject) return .{ .status = 400 };
                 },
                 .voter_history_lookup => trace.singles += 1,
                 else => return error.UnexpectedPeerMessage,
@@ -666,21 +666,29 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
             return trace.upstream.execute(alloc, req);
         }
     };
-    phase = "paged request counts and older donor fallback";
-    for ([_]bool{ false, true }) |legacy| {
+    phase = "rejected page does not downgrade to single lookups";
+    for ([_]bool{ false, true }) |reject| {
         var traced = try receiver.voterHistoryClient(members[1], 33, .{});
-        var trace: Trace = .{ .upstream = traced.transfer.transport, .key = key, .legacy = legacy };
+        var trace: Trace = .{ .upstream = traced.transfer.transport, .key = key, .reject = reject };
         traced.transfer.transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.execute } };
         var stream = traced.stream();
         defer stream.deinit(a);
+        if (reject) {
+            try std.testing.expectError(error.HandoffUnavailable, stream.compactedVoterHistoryEntry(a, 1));
+            try std.testing.expectEqual(1, trace.pages);
+            try std.testing.expectEqual(0, trace.singles);
+            // A new attempt still uses ranges, starting at the same entry.
+            trace.reject = false;
+            trace.pages = 0;
+        }
         for (1..34) |index| {
             const entry = try stream.compactedVoterHistoryEntry(a, index);
             defer entry.deinit(a);
             try std.testing.expectEqual(@as(u64, index), entry.slot.index);
             if (index >= 4) try std.testing.expectEqual(@as(u128, 100 + index), entry.request);
         }
-        try std.testing.expectEqual(@as(usize, if (legacy) 1 else 3), trace.pages);
-        try std.testing.expectEqual(@as(usize, if (legacy) 33 else 0), trace.singles);
+        try std.testing.expectEqual(3, trace.pages);
+        try std.testing.expectEqual(0, trace.singles);
     }
 
     phase = "membership authorization";
@@ -2699,7 +2707,7 @@ fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
     try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
 }
 
-test "QuePaxa HTTP successor resumes bounded history transfer and accepts a legacy donor" {
+test "QuePaxa HTTP successor resumes bounded history and reduces requests only on size rejection" {
     const Wire = Log.PeerProtocol;
     const http = transport.http_common;
     const Link = struct {
@@ -2708,7 +2716,7 @@ test "QuePaxa HTTP successor resumes bounded history transfer and accepts a lega
         ranges: usize = 0,
         singles: usize = 0,
         loses_second_page: bool = false,
-        legacy: bool = false,
+        reject_first_range: ?u16 = null,
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -2716,7 +2724,9 @@ test "QuePaxa HTTP successor resumes bounded history transfer and accepts a lega
             switch (frame.message) {
                 .history_range => {
                     self.ranges += 1;
-                    if (self.legacy) return .{ .status = 403 };
+                    if (self.ranges == 1) {
+                        if (self.reject_first_range) |status| return .{ .status = status };
+                    }
                     if (self.loses_second_page and self.ranges == 2) return .{ .status = 503 };
                 },
                 .history_lookup => self.singles += 1,
@@ -2792,18 +2802,32 @@ test "QuePaxa HTTP successor resumes bounded history transfer and accepts a lega
         try std.testing.expectEqual(@as(?u64, 1), try installed.receipt(1, Log.digest(1, "kept")));
     }
 
-    const legacy_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/legacy/wal", .{disk.sub_path}, 0);
-    defer a.free(legacy_path);
-    var legacy_wal = try antfly.wal.WAL.open(legacy_path.ptr, .{ .backend = .lsm });
-    defer legacy_wal.abandonAfterCrash();
-    link.legacy = true;
+    const retry_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/retry/wal", .{disk.sub_path}, 0);
+    defer a.free(retry_path);
+    {
+        var denied = try antfly.wal.WAL.open(retry_path.ptr, .{ .backend = .lsm });
+        defer denied.abandonAfterCrash();
+        link.loses_second_page = false;
+        link.reject_first_range = 403;
+        link.ranges = 0;
+        link.singles = 0;
+        try std.testing.expectError(error.HandoffUnavailable, Log.installSuccessor(a, &denied, &source, roster[0], roster));
+        try std.testing.expectEqual(1, link.ranges);
+        try std.testing.expectEqual(1, link.singles); // Only the terminal certificate.
+    }
+    // A separate transfer can resume from the same WAL. A size response
+    // permits one lookup, then the receiver should return to paging.
+    var retry_wal = try antfly.wal.WAL.open(retry_path.ptr, .{ .backend = .lsm });
+    defer retry_wal.abandonAfterCrash();
+    link.reject_first_range = 413;
     link.ranges = 0;
     link.singles = 0;
-    var installed = try Log.installSuccessor(a, &legacy_wal, &source, roster[0], roster);
+    var installed = try Log.installSuccessor(a, &retry_wal, &source, roster[0], roster);
     defer installed.deinit();
-    try std.testing.expectEqual(1, link.ranges);
-    try std.testing.expectEqual(cut + 1, link.singles);
+    try std.testing.expectEqual(3, link.ranges);
+    try std.testing.expectEqual(2, link.singles);
     try std.testing.expectEqual(sealed.hash, try installed.prefixHash(cut));
+    try std.testing.expectEqual(@as(?u64, 1), try installed.receipt(1, Log.digest(1, "kept")));
 }
 
 test "QuePaxa HTTP successor disk requires an authorized cut and durable replay before enrollment" {
@@ -4028,18 +4052,23 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     tiny.max_bytes = Log.PeerProtocol.handoff_image_overhead + 12;
     try std.testing.expectEqual(null, try tiny.applicationSnapshot(a, terminal));
     const outside = cluster.source(donor, 99);
-    try std.testing.expectEqual(null, try outside.applicationSnapshot(a, terminal));
+    try std.testing.expectError(error.HandoffUnavailable, outside.applicationSnapshot(a, terminal));
 
-    // An older donor will reject the new request kind without serving data.
-    const Legacy = struct {
-        fn execute(_: *anyopaque, _: std.mem.Allocator, _: @import("antfly").raft.transport.http_common.HttpRequest) !@import("antfly").raft.transport.http_common.HttpResponse {
+    // A denied snapshot is different from an authenticated donor reporting
+    // that it has no snapshot. Do not try a second request kind on denial.
+    const Rejected = struct {
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: @import("antfly").raft.transport.http_common.HttpRequest) !@import("antfly").raft.transport.http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
             return .{ .status = 403 };
         }
     };
-    var legacy = client;
-    legacy.transport = .{ .ptr = &app, .vtable = &.{ .execute = Legacy.execute } };
-    try std.testing.expectEqual(null, try legacy.applicationSnapshot(a, terminal));
-
+    var refusal: Rejected = .{};
+    var denied = client;
+    denied.transport = .{ .ptr = &refusal, .vtable = &.{ .execute = Rejected.execute } };
+    try std.testing.expectError(error.HandoffUnavailable, denied.applicationSnapshot(a, terminal));
+    try std.testing.expectEqual(1, refusal.calls);
     var transferred = (try client.applicationSnapshot(a, terminal)) orelse return error.MissingApplicationSnapshot;
     defer transferred.deinit(a);
     try std.testing.expectEqualSlices(u8, bytes, transferred.bytes);
@@ -4053,8 +4082,9 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     defer a.free(downloaded);
     try std.testing.expectEqualSlices(u8, bytes, downloaded);
     try std.testing.expectError(error.HandoffUnavailable, bounded.downloadApplicationSnapshot(a, io, spool, terminal - 1));
-    try std.testing.expect(!(try outside.downloadApplicationSnapshot(a, io, spool, terminal)));
-    try std.testing.expect(!(try legacy.downloadApplicationSnapshot(a, io, spool, terminal)));
+    try std.testing.expectError(error.HandoffUnavailable, outside.downloadApplicationSnapshot(a, io, spool, terminal));
+    try std.testing.expectError(error.HandoffUnavailable, denied.downloadApplicationSnapshot(a, io, spool, terminal));
+    try std.testing.expectEqual(2, refusal.calls);
     var transferred_target = std.testing.tmpDir(.{});
     defer transferred_target.cleanup();
     app.dir = transferred_target.dir;
@@ -4111,12 +4141,11 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     defer a.free(endpoint);
     var transfer_client = bounded;
     transfer_client.endpoint = endpoint;
-    var old_decoder = legacy;
-    old_decoder.endpoint = endpoint;
-    try std.testing.expectError(error.HandoffCompactedHistoryUnsupported, old_decoder.compactedHistoryEntry(a, 1));
+    try std.testing.expectError(error.HandoffUnavailable, denied.compactedHistoryEntry(a, 1));
+    try std.testing.expectEqual(3, refusal.calls);
     var unauthorized = outside;
     unauthorized.endpoint = endpoint;
-    try std.testing.expectError(error.HandoffCompactedHistoryUnsupported, unauthorized.compactedHistoryEntry(a, 1));
+    try std.testing.expectError(error.HandoffUnavailable, unauthorized.compactedHistoryEntry(a, 1));
     const transferred_image = try compacted.dir.createFile(io, "transferred", .{ .read = true });
     defer transferred_image.close(io);
     try std.testing.expect(try transfer_client.downloadApplicationSnapshot(a, io, transferred_image, terminal));
@@ -4204,5 +4233,8 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     try std.testing.expectEqualSlices(u8, restore_bytes, inherited_bytes);
     inherited.receiver = 99;
     inherited.key = expected.inheritedHistoryKey(key, inherited.receiver);
-    try std.testing.expect(!(try inherited.downloadApplicationSnapshot(a, io, inherited_file, terminal)));
+    try std.testing.expectError(error.HandoffUnavailable, inherited.downloadApplicationSnapshot(a, io, inherited_file, terminal));
+    const after_denial = try staged.dir.readFileAlloc(io, "inherited-snapshot", a, .limited(limit));
+    defer a.free(after_denial);
+    try std.testing.expectEqualSlices(u8, inherited_bytes, after_denial);
 }
