@@ -3606,6 +3606,19 @@ ms at 134 tokens with 18,432 MiB, and 20,480 MiB at 3,857 tokens, so the ops
 session is 6% and 5% over llama.cpp's memory; llama.cpp's 3,857 and 35k
 timings overlapped other builds and are not used.
 
+DSpark on Metal (ReleaseFast dev CLI of bb4b52e5c2, `inkling2 generate
+--plan --dspark --speculative-k 7`, 128 or 61 tokens, four rounds
+alternating greedy and DSpark in one process; path: plan):
+
+| Prompt | Greedy tok/s | DSpark tok/s | Acceptance | Tokens a pass | Same ids as greedy |
+| --- | ---: | ---: | ---: | ---: | --- |
+| code (34 tokens) | 28.8–31.0 | 39.9–41.7 | 0.62 | 5.33 | every round |
+| prose (the 131-token depth prompt) | 26.8–31.8 | 15.6–16.6 | 0.24 | 2.65 | every round |
+
+As on CUDA, the drafter wins on code and loses on prose (by half), so it
+stays opt-in (`speculation_policy`). Peak footprint with the drafter loaded
+is 19,945 MiB.
+
 Live-memory admission on this laptop: the 35k resident request was refused
 with 6.5 GB available (5.8 GB reserve), and a 21 GB load is refused with 24
 to 30 GB free. Both servers need `--process-memory-budget-mb 23500
@@ -3617,9 +3630,10 @@ Not done: 35k and images served on both arms, the default flip (held until
 the ops session is at least as fast everywhere; the flip commit, with the
 direct and batch generation routes moved to the ops session, is kept aside),
 a Metal device zero fill for sequence setup, a narrower Metal append to
-bring 3,859-token memory inside 15% of the resident, the Debug run of the
+bring 3,859-token memory inside 15% of the resident, and the Debug run of the
 new NVFP4 row-invariance test (Metal tests of Inkling shapes run only on the
-laptop, whose disk was under its floor), and the DSpark timing on Metal.
+laptop, whose disk was under its floor). `scripts/check_pruned_builds.sh`
+passed on this head (68 builds, with and without CUDA).
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
