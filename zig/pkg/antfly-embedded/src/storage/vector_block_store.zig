@@ -7605,6 +7605,25 @@ fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used
 // One private append cursor per lane. Only immutable, disjoint slices escape.
 // Sharing pages across small blocks bounds rounding loss without making
 // retirement of one block depend on the lifetime of the whole catalog.
+// Capture lookup policy once per generation. Each validation lane owns
+// its own page cursor, just like the single staged checkpoint writer.
+const PrefixPolicy = struct {
+    small: bool = false,
+    references: bool = false,
+
+    fn configured() PrefixPolicy {
+        const perf = @import("dense_perf_experiments.zig");
+        return .{
+            .small = perf.enabled("ANTFLY_EXPERIMENT_SMALL_VECTOR_PREFIXES"),
+            .references = perf.enabled("ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES"),
+        };
+    }
+
+    fn pages(self: PrefixPolicy) PrefixPages {
+        return .{ .small = self.small, .references = self.references };
+    }
+};
+
 const PrefixPages = struct {
     owner: ?RetainedBlock = null,
     offset: usize = 0,
@@ -7669,7 +7688,11 @@ fn retainedMetadata(blocks: []const RetainedBlock) usize {
 /// Only private, validated blocks may receive new directories. This runs
 /// outside publication locks. Already-published leases are never mutated.
 pub fn attachStagedPrefixes(validated: []ValidatedBlock, retained: []const RetainedBlock, cancellation: CancellationToken) !void {
-    var pages: PrefixPages = .{};
+    return attachStagedPrefixesWithPolicy(validated, retained, cancellation, .configured());
+}
+
+fn attachStagedPrefixesWithPolicy(validated: []ValidatedBlock, retained: []const RetainedBlock, cancellation: CancellationToken, policy: PrefixPolicy) !void {
+    var pages = policy.pages();
     defer pages.release();
     var used = std.atomic.Value(usize).init(retainedMetadata(retained));
     for (validated) |*item| {
@@ -7708,8 +7731,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     const Validation = struct {
         resident: bool,
         prefixes: bool,
-        small_prefixes: bool,
-        reference_columns: bool,
+        prefix_policy: PrefixPolicy,
         plan_reads: bool,
         used: std.atomic.Value(usize) = .init(0),
         descriptors: []const vector_manifest.Segment,
@@ -7720,7 +7742,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         pub fn runLane(self: *@This(), lane: usize, lanes: usize) void {
             const from = self.blocks.len * lane / lanes;
             const to = self.blocks.len * (lane + 1) / lanes;
-            var pages: PrefixPages = .{ .small = self.small_prefixes, .references = self.reference_columns };
+            var pages = self.prefix_policy.pages();
             defer pages.release();
             for (from..to) |i| {
                 const shared = self.blocks[i].shared;
@@ -7746,8 +7768,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         .readers = readers,
         .resident = resident,
         .prefixes = prefixes,
-        .small_prefixes = prefixes and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SMALL_VECTOR_PREFIXES"),
-        .reference_columns = prefixes and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES"),
+        .prefix_policy = if (prefixes) .configured() else .{},
         .plan_reads = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN"),
     };
     if ((resident or prefixes) and use_metadata) validation.used.store(retainedMetadata(blocks), .monotonic);
@@ -7964,6 +7985,45 @@ test "cold mapped vector blocks retain digest metadata through an old lease and 
         const offset = (try native.locationAt(0)).vector.vector_offset;
         bytes[offset] ^= 1;
         try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, native.get(&key, 42, 3));
+    }
+    try std.testing.expectEqual(before, metadata_used.load(.acquire));
+}
+
+test "storage.vector_block_store staged references honor the cold lookup policy before publication" {
+    const a = std.testing.allocator;
+    const before = metadata_used.load(.acquire);
+    var writer = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 42, .artifact_reference);
+    defer writer.deinit();
+    const digest: [32]u8 = @splat(29);
+    try writer.appendEncodedVector("key", 42, 3, 768, &digest, 1);
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    const native = try vector_block.Reader.init(bytes);
+    for ([_]bool{ false, true }) |compact| {
+        const policy = PrefixPolicy{ .small = true, .references = compact };
+        var inputs = [_]ValidatedBlock{.{
+            .block = try RetainedBlock.init(a, .{ .heap = try a.dupe(u8, bytes) }),
+            .reader = undefined,
+        }};
+        const staged = &inputs[0];
+        defer staged.deinit(a);
+        staged.reader = try vector_block.Reader.init(staged.block.bytes());
+        const cancelled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Canceled, attachStagedPrefixesWithPolicy(&inputs, &.{}, .fromAtomic(&cancelled), policy));
+        {
+            var pinned = staged.block.retain();
+            defer pinned.deinit(a);
+            try attachStagedPrefixesWithPolicy(&inputs, &.{}, .none, policy);
+            try std.testing.expect(staged.block.shared.directory == null);
+        }
+        try attachStagedPrefixesWithPolicy(&inputs, &.{}, .none, policy);
+        try std.testing.expectEqual(1, staged.reader.hash_prefixes.len);
+        try std.testing.expectEqual(if (compact) native.referenceColumnSize() else 0, staged.reader.reference_column.len);
+        const hash = vector_block.keyHash("key");
+        for ([_]u64{ 41, 42 }) |cut| {
+            try std.testing.expectEqualDeep(try native.locateHashed("key", hash, cut, null), try staged.reader.locateHashed("key", hash, cut, null));
+        }
+        try std.testing.expectError(error.VectorBlockRevisionMismatch, staged.reader.locateHashed("key", hash, 42, 4));
     }
     try std.testing.expectEqual(before, metadata_used.load(.acquire));
 }
