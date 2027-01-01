@@ -2621,12 +2621,23 @@ register value and recover a separate marker row from the first batch.
 The second write can still take effect during recovery if a voter
 retained it before losing quorum.
 
-The history checker treats both requests as pending writes. A read that
-observes a pending write requires it to be included in the order.
-An unobserved pending write can be omitted. A closed client connection
-places no upper bound on when its write could have taken effect. The
-upstream status codes are recorded for diagnosis and are independent of
-the checker's ordering decision.
+A dropped reply leaves the write pending unless the proxy captured
+an explicit rejection that rules out an effect. A timeout or status
+code alone cannot establish rejection. The checker excludes rejected
+writes from the order and fails if a read observes one. It must include
+a pending write observed by a read. It may omit an unobserved pending
+write. A closed connection places no upper bound on when a pending
+write could have taken effect.
+
+The [January 1 release histories](results/hosted-public-register-lost-replies-2027-01-01-release-macos-arm64.jsonl)
+used the same stripped arm64 server at `f956dea493` for both engines.
+One and two writers per phase produced four legal histories of 90
+operations each. Each run checked 25 acknowledged writes, 63 strong
+reads and two dropped replies. All 12 partitioned read probes failed
+closed. Both cold majorities recovered the first dropped write and its
+marker in both runs. The isolated write remained pending on Raft and
+was explicitly rejected before commitment on QuePaxa. No read observed
+it in any run.
 
 The matched macOS 27.0.1 runs each checked 25 acknowledged writes, 63
 strong reads, and two writes with lost replies. Both cold majorities
