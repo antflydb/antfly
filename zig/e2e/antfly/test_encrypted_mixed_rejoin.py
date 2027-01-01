@@ -668,6 +668,8 @@ def _recover_placement_indexes(
     raft_key_ids=None,
 ):
     """Audit every active group on every disk, including unchanged ranges."""
+    from recovery.encrypted_indexes import scan_interrupted_dense_postings
+
     assert groups and cluster.data_node_ids
     default_ring = Path(
         cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
@@ -700,7 +702,7 @@ def _recover_placement_indexes(
                     cluster.cli_binary, primary, owner, ring, "terms", "sparse"
                 )
             pending.update(
-                backups.verify_dense_postings(
+                scan_interrupted_dense_postings(
                     cluster.cli_binary,
                     primary,
                     owner,
@@ -922,7 +924,10 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
         _data_volume=volumes.__getitem__,
         restart_cold_majority=lambda *, inspect_stopped, **kw: inspect_stopped(),
     )
-    monkeypatch.setattr(backups, "verify_dense_postings", Mock(return_value=set()))
+    scan = Mock(return_value=set())
+    monkeypatch.setattr(
+        "recovery.encrypted_indexes.scan_interrupted_dense_postings", scan
+    )
     monkeypatch.setattr(backups, "_assert_table_protection", Mock())
     monkeypatch.setattr(backups, "verify_leann_files", Mock())
     filename = "leann.replica" if backend == "quepaxa" else "leann.store"
@@ -964,7 +969,7 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
         cluster, groups, markers, raft_key_ids=raft_ids
     )
     for probe in (
-        backups.verify_dense_postings,
+        scan,
         backups.verify_leann_files,
         collect_vector_inventory.collect,
     ):

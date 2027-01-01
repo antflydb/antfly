@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import re
 import stat
 import subprocess
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ from .generations import (
 from .index_controls import (
     CONTROL_SEGMENT_KINDS,
     GENERATION,
+    INDEX_DIRECTORIES,
     LEANN_FILES,
     ROOT_POINTER,
     IndexPayloads,
@@ -518,8 +520,61 @@ def verify_dense_postings(
     binary, primary, owner, ring, name, *additional, recovery_notes=None
 ):
     """Authenticate all stores and require a checkpoint for each requested index."""
-    files = native_vector_files(primary)
+    return _verify_dense_postings(
+        binary,
+        primary,
+        owner,
+        ring,
+        native_vector_files(primary),
+        name,
+        *additional,
+        recovery_notes=recovery_notes,
+    )
 
+
+@_stable_index_scan
+def scan_interrupted_dense_postings(
+    binary, primary, owner, ring, name, *, recovery_notes
+):
+    """Find work for a crashed writer. Never certify a stopped inventory here."""
+    # A kill can leave a partial atomic sibling of CURRENT. Only the
+    # writer may remove it. Still authenticate the published checkpoint,
+    # every retained file and all WAL frames before permitting a restart.
+    pending = set()
+
+    def published():
+        for path in primary.rglob("*"):
+            if path.parent.name in INDEX_DIRECTORIES and path.name.startswith(
+                "CURRENT.tmp-"
+            ):
+                match = re.fullmatch(r"CURRENT\.tmp-(0|[1-9][0-9]{0,19})", path.name)
+                info = path.lstat()
+                if (
+                    match is None
+                    or int(match[1]) >= 1 << 64
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                ):
+                    raise ValueError(f"invalid vector checkpoint staging file: {path}")
+                pending.add(path)
+            else:
+                yield path
+
+    files = partition_vector_files(published(), {primary}).get(primary, {})
+    for path in pending:
+        if path.with_name("CURRENT") not in files:
+            raise ValueError(f"missing published vector checkpoint: {path}")
+    unbound = _verify_dense_postings(
+        binary, primary, owner, ring, files, name, recovery_notes=recovery_notes
+    )
+    for path in pending:
+        recovery_notes[path] = "interrupted vector checkpoint publication"
+    return pending | unbound
+
+
+def _verify_dense_postings(
+    binary, primary, owner, ring, files, name, *additional, recovery_notes
+):
     def probe(path, command, *args):
         identity = files[path]
         index = identity.get("index_name")

@@ -721,6 +721,56 @@ def test_vector_audit_verifies_sealed_active_and_retained_files(
             )
         assert seen == {path.name for path in store.iterdir()}
 
+    # The writer may have died before renaming a complete or torn
+    # checkpoint. The recovery scan cannot make an invalid WAL valid.
+    staged = store / "CURRENT.tmp-905"
+    staged.write_bytes(b"partial")
+    with pytest.raises(ValueError, match="unfinished vector publication"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    notes = {}
+    seen.clear()
+    if fault and fault != "tail":
+        with pytest.raises(ValueError, match="member|segment|WAL"):
+            encrypted_indexes.scan_interrupted_dense_postings(
+                *probe_args, "dense", recovery_notes=notes
+            )
+    else:
+        interrupted = encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes=notes
+        )
+        assert interrupted == set(notes) == pending | {staged}
+        assert seen == {p.name for p in store.iterdir() if p != staged}
+    assert staged.read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize(
+    "suffix", ["", "01", "-1", "18446744073709551616", "9.partial"]
+)
+def test_recovery_rejects_unknown_vector_checkpoint_name(tmp_path, probe_args, suffix):
+    store = tmp_path / "vector-blocks"
+    store.mkdir()
+    (store / ("CURRENT.tmp-" + suffix)).touch()
+    with pytest.raises(ValueError, match="invalid vector checkpoint staging file"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
+
+
+def test_recovery_requires_the_published_vector_checkpoint(tmp_path, probe_args):
+    store = tmp_path / "vector-blocks"
+    store.mkdir()
+    sibling = store / "CURRENT.tmp-0"
+    sibling.touch()
+    with pytest.raises(ValueError, match="missing published vector checkpoint"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
+    (store / "CURRENT").hardlink_to(sibling)
+    with pytest.raises(ValueError, match="invalid vector checkpoint staging file"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
+
 
 def test_stopped_vector_inventory_keeps_retired_segments_and_nonempty_wals(tmp_path):
     table = tmp_path / "table-db"
