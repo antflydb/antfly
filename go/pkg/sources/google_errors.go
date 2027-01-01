@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/sources/internal/httpresponse"
 	"golang.org/x/oauth2"
 )
 
@@ -61,7 +62,7 @@ func googleRequestError(err error) error {
 	api := &GoogleHTTPError{Reason: "unknown_oauth_error", oauth: true}
 	if token.Response != nil {
 		api.Status = token.Response.StatusCode
-		api.RetryAt = httpRetryAt(token.Response.Header.Values("Retry-After"), time.Now())
+		api.RetryAt = httpresponse.RetryAt(token.Response.Header.Values("Retry-After"), time.Now())
 	}
 	code := token.ErrorCode
 	// The JWT service-account transport supplies Body but does not populate
@@ -98,8 +99,11 @@ func googleRateLimitReason(reason string) bool {
 const maxGoogleErrorBytes = 64 << 10
 
 func googleResponseError(resp *http.Response) *GoogleHTTPError {
-	api := &GoogleHTTPError{Status: resp.StatusCode, RetryAt: httpRetryAt(resp.Header.Values("Retry-After"), time.Now())}
-	if resp.Body == nil {
+	api := &GoogleHTTPError{Status: resp.StatusCode, RetryAt: httpresponse.RetryAt(resp.Header.Values("Retry-After"), time.Now())}
+	// These statuses already determine the retry policy. Waiting for an
+	// optional body can mask a throttle as a timeout and delay cancellation
+	// of other file checks. A 403 still needs the complete reason list.
+	if resp.Body == nil || api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable {
 		return api
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGoogleErrorBytes+1))

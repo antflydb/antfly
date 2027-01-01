@@ -475,6 +475,19 @@ only affected sources carry a `retry_after` in seconds. grepaf keeps healthy
 hits, reports partial success with exit code 2 and leaves retry timing to the
 caller. A delay never substitutes for consent or a current permission check.
 
+The Go management client exposes a validated delay and request ID through
+`errors.As` with `*management.RankedHTTPError`. It also supports the existing
+`*management.HTTPError` match. Missing, duplicate and invalid delay hints
+produce a zero delay. A successful search needs a complete HTTP 200 response
+with one outcome per selected source and at least one successful source. The
+client matches outcomes by source ID and returns them in selection order.
+
+Each Google Drive viewer check resolves the credential once per pass and
+verifies every candidate file independently. Delivery checks the credential
+and permissions again. A stalled viewer can lose its page while the other
+sources remain usable. If the final grant check cannot complete, the
+service withholds the entire response.
+
 To diagnose an indexed failure, correlate the response `X-Request-ID` with
 the indexed search warning. The record names the failed phase and reason.
 It excludes query text, source identities, access evidence and provider bodies.
