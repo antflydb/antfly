@@ -29045,25 +29045,51 @@ fn quantizeLegacyActivationInto(
     for (0..rows) |r| {
         const input_row = input[r * in_dim ..][0..in_dim];
         for (0..row_blocks) |block_idx| {
-            const input_block = input_row[block_idx * values_per_block ..][0..values_per_block];
-            var max_abs: f32 = 0.0;
-            for (input_block) |value| max_abs = @max(max_abs, @abs(value));
+            // Whole-block vectors: the maximum is exact and every lane takes
+            // the scalar form's round-then-clamp, so the bytes are the same.
+            const V = @Vector(values_per_block, f32);
+            const block: V = input_row[block_idx * values_per_block ..][0..values_per_block].*;
+            const max_abs: f32 = @reduce(.Max, @abs(block));
             const scale = if (max_abs == 0.0) @as(f32, 1.0) else max_abs / 127.0;
-            const inv_scale = if (max_abs == 0.0) 0.0 else 1.0 / scale;
+            const inv_scale: f32 = if (max_abs == 0.0) 0.0 else 1.0 / scale;
             const q_off = (r * row_blocks + block_idx) * values_per_block;
-            const block_out = q_values[q_off..][0..values_per_block];
             input_scales[r * row_blocks + block_idx] = scale;
-            var sum: i32 = 0;
-            for (input_block, 0..) |value, i| {
-                const q = if (max_abs == 0.0)
-                    @as(i8, 0)
-                else
-                    @as(i8, @intFromFloat(@min(@max(std.math.round(value * inv_scale), -127.0), 127.0)));
-                block_out[i] = @bitCast(q);
-                sum += q;
-            }
-            input_sums[r * row_blocks + block_idx] = sum;
+            const limit: V = @splat(127.0);
+            const rounded: V = @round(block * @as(V, @splat(inv_scale)));
+            const q: @Vector(values_per_block, i8) = if (max_abs == 0.0) @splat(0) else @intFromFloat(@min(@max(rounded, -limit), limit));
+            q_values[q_off..][0..values_per_block].* = @bitCast(q);
+            input_sums[r * row_blocks + block_idx] = @reduce(.Add, @as(@Vector(values_per_block, i32), q));
         }
+    }
+}
+
+test "legacy activation quantization in block vectors gives the scalar bytes, scales and sums" {
+    const rows = 3;
+    const in_dim = 256;
+    const blocks = in_dim / 32;
+    var input: [rows * in_dim]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.71) * (if (i % 37 == 5) @as(f32, 40) else 3);
+    // A zero block and exact half-way products.
+    @memset(input[32..64], 0);
+    input[70] = 0.5;
+    var q: [rows * in_dim]u8 = undefined;
+    var scales: [rows * blocks]f32 = undefined;
+    var sums: [rows * blocks]i32 = undefined;
+    quantizeLegacyActivationInto(&input, &q, &scales, &sums, rows, in_dim, blocks);
+    for (0..rows * blocks) |b| {
+        const block = input[b * 32 ..][0..32];
+        var max_abs: f32 = 0;
+        for (block) |v| max_abs = @max(max_abs, @abs(v));
+        const scale = if (max_abs == 0) @as(f32, 1) else max_abs / 127.0;
+        const inv: f32 = if (max_abs == 0) 0 else 1.0 / scale;
+        try std.testing.expectEqual(@as(u32, @bitCast(scale)), @as(u32, @bitCast(scales[b])));
+        var sum: i32 = 0;
+        for (block, 0..) |v, i| {
+            const want: i8 = if (max_abs == 0) 0 else @intFromFloat(@min(@max(std.math.round(v * inv), -127.0), 127.0));
+            try std.testing.expectEqual(want, @as(i8, @bitCast(q[b * 32 + i])));
+            sum += want;
+        }
+        try std.testing.expectEqual(sum, sums[b]);
     }
 }
 
