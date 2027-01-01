@@ -36,16 +36,46 @@ sources, statistics and sorting. The focused offline guards passed
 415 tests (log `6115e1ab7dff`). The native checks still need a log
 from this revision.
 
-The encrypted checkpoint run on CLI `83bf18629f8b` hit a cold GET
-timeout, an unconfirmed store-root enrollment, a pgwire startup disconnect
-and a misdirected ticket check. An altered parameter produced SQLSTATE
-`42501` during observation. The fixture now requires the denial on the
-altered EXECUTE itself and observes only the unchanged ticket before and
-afterward. A lost denial fails the case. Enrollment status reads can use
-13 seconds within the same 30-second budget, without resubmitting an
-uncertain enrollment. The CI selection passed 412 tests with network and
-process creation disabled (log `89a7f0176f2c`). The live cases need
-fresh clusters.
+The transport, [architecture](../../scripts/ci/test_zig_scratch_policy.py)
+and release guards passed 2,907 tests and 1,174 subtests (log
+`ed3b8b88e45a`). The [checkpoint fixture](../../zig/e2e/antfly/test_managed_enrollment.py)
+waits for the donor and spare in one current report. Each needs a fresh
+process identity on the original disk, the same new term and the complete
+managed Raft roster. Both must have applied the checkpoint before the
+writer connects. The lagging voter can then install the snapshot. This
+checks the managed file group even on a QuePaxa host.
+
+The encrypted run on CLI `83bf18629f8b` encountered cold read and enrollment
+timeouts, a pgwire disconnect, an inconclusive connection enrollment
+after restart and a denial on the wrong ticket request. The fixture now
+requires SQLSTATE `42501` on the changed EXECUTE itself. It checks only
+the original ticket before and after the denial. Enrollment status reads
+can use 13 seconds within the original 30-second budget. Startup retries
+require an isolated timeout or a single explicit admission refusal.
+Do not resubmit a write or retry an unknown enrollment outcome.
+The [startup checks](https://github.com/antflydb/antfly/commit/420e72ba3a)
+match SQLSTATE when the client supplies one. The [DDL check](https://github.com/antflydb/antfly/commit/45171ae1f1)
+requires an idle autocommit session, a complete refusal and one unambiguous
+retry flag. All 426 offline fixture cases passed with network and process
+creation disabled (log `5dd7a7873318`).
+
+The same encrypted run on CLI `83bf18629f8b` finished with 12 passes,
+five failures and one setup error in 9,955.15 s (log `e1575f91778c`).
+In the Raft replacement case, a survivor reported `NotLeader` during a
+status read. The [checkpoint client](../../zig/pkg/antfly/src/metadata/managed_checkpoint_client.zig)
+can repeat an unpinned internal roster inspection once within its original
+deadline. Operator requests and replacement writes do not get this retry.
+Three architecture checks and 56 subtests passed. Live qualification of
+the revised package is pending.
+
+The [updated archive benchmark](https://github.com/antflydb/antfly/commit/401d4102f5)
+preserves the staged manifest digest across a QuePaxa owner handoff,
+checks the restore job identity and verifies each injected crash.
+All 122 offline benchmark tests passed on both Macs (logs `b0326a34f1f9`
+and `5b97a011413d`). The second host matched 660 recovery inputs and
+eight v0.3.12 public proof files in bundle `cea8932a82fe`. Discovery
+matched the 268 expected case names (digest `2b63837e48c0`). The earlier
+live archive runs below predate these checks.
 
 ### Results before #2358
 
@@ -67,6 +97,37 @@ policy, voter handoff, release and authorization guards. Separate schema
 runs passed eight plan tests and eleven checkpoint tests (log
 `6a1e7bad4767`). The release gate still requires a native log with all
 mandatory checks and ten live drills on one candidate.
+
+The full native run on this candidate failed. The 148 component
+summaries recorded 9,848 passes, 12 skips, one failure and no leaks.
+The release verifier rejected the log (`a053402bbad3`). Background
+cleanup had advanced replay past the failure that the shared chunk
+batch test expected to observe. [The fixture change](https://github.com/antflydb/antfly/commit/1620962432)
+drives replay in the foreground and checks the error at the original
+batch sequence. It does not change the production replay cursor.
+
+The additional provider and operations checks passed 5,152 tests and
+380 subtests in 272.17 s (log `cf3f774babf1`). The three volume tests
+skipped without mount permission passed in the separate APFS run above.
+The provider tests used local fixtures and no cloud credentials.
+
+[The portable archive benchmark](../../zig/BACKUPS.md#clustered-portable-archive-benchmark)
+at `2674735934` ran the same 24 rows across three shards with three
+replicas per shard. Both clusters used encrypted APFS and protected
+replica directories. Each restored a plaintext bundle and its AES-256-GCM
+envelope separately. The two exports of each snapshot had the same bundle
+digest. After removal of the input archive, recovery key and restore
+repository, each cold restart verified 72 replica rows and the identities
+of 42 encrypted stores, including nine journals. The two independent
+reports passed digest, row, store and process memory checks.
+
+| Backend | Report SHA-256 prefix | Encrypted archive | Plaintext bundle |
+| --- | --- | ---: | ---: |
+| Raft | `f49ad07186f7` | 64,902 bytes | 64,566 bytes |
+| QuePaxa | `ae38b938653e` | 64,896 bytes | 64,560 bytes |
+
+These Debug runs establish correctness on small fixtures. A performance
+comparison requires repeated stripped ReleaseFast runs.
 
 The verifier at this revision required 300 named checks. Eight
 [checkpoint handoff checks](../../scripts/recovery/encryption_qualification.py)

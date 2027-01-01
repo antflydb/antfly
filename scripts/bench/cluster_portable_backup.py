@@ -23,7 +23,9 @@ import json
 import math
 import os
 import random
+import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -34,6 +36,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Event
+
+import pytest
 
 from lite_backup_encryption import (
     archive_operation_costs,
@@ -48,21 +52,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "zig/e2e/antfly"))
 
 import requests  # noqa: E402
+from conftest import _isolate_owner_workspace  # noqa: E402
+from encryption_qualification import VoterAdapter  # noqa: E402
 from helpers import wait_until  # noqa: E402
 from recovery.evidence import unique_fields  # noqa: E402
+from recovery.key_dependency import validate_wal_owner  # noqa: E402
+from recovery.quepaxa import parse_consensus_owner  # noqa: E402
 from test_auth import AUTH_BOOTSTRAP_PASSWORD  # noqa: E402
 from test_backup_restore import (  # noqa: E402
     BACKUP_CONNECTION,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
-    _assert_quepaxa_table_protection,
+    _assert_owner_device,
+    _assert_table_protection,
+    _assert_workspace_paths,
     _create_cluster_table_when_admitted,
+    _is_metadata_not_leader_response,
+    _owner_paths,
     _seed_cluster_docs_when_writable,
 )
 from test_encrypted_volume_recovery import keyring  # noqa: E402
 
 
 BACKUP_ID = "paired"
+RESTORE_KEY = "paired-restore"
 ARCHIVE_KEY_ID = "wrapping"
 OWNER_REJECTION = b'API error 503: {"error":"metadata worker unavailable"}'
 SERVER_RSS_INTERVAL_SECONDS = 0.25
@@ -71,36 +84,94 @@ VERIFY_BATCH_BYTES = 4 * 1024 * 1024
 
 @contextmanager
 def running_cluster(args, root, *, protect_replicas):
-    cluster = ThreeByThreeBackupCluster(
-        str(args.binary),
-        root_parent=root,
-        backend=args.backend,
-        protect_quepaxa_replica=protect_replicas,
+    # Keep each keyring and all temporary files on the supplied device.
+    # A protected Raft voter checks the mount itself as its owner workspace.
+    workspace = args.work_dir if protect_replicas else root
+    if protect_replicas and args.backend == "raft" and not workspace.is_mount():
+        raise ValueError("protected Raft requires the mounted volume as --work-dir")
+    options = (
+        VoterAdapter(args.backend).protected_options()
+        if protect_replicas
+        else {"backend": args.backend}
     )
-    try:
-        yield cluster
-    except BaseException as exc:
-        exc.add_note(cluster.debug_logs())
-        raise
-    finally:
-        cluster.stop()
+    with pytest.MonkeyPatch.context() as patch:
+        _isolate_owner_workspace(patch, workspace)
+        # Protected cluster roots hold keyrings outside the trial directory.
+        # Keep cleanup enabled even if cluster construction fails.
+        for setting in (
+            "ANTFLY_E2E_PRESERVE_ROOT",
+            "ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE",
+            "ANTFLY_RAFT_CHECKPOINT_ENTRIES",
+            "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE",
+            "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE",
+        ):
+            patch.delenv(setting, raising=False)
+        cluster = ThreeByThreeBackupCluster(
+            str(args.binary), root_parent=workspace, **options
+        )
+        try:
+            if cluster.backend != args.backend or cluster.data_backend != args.backend:
+                raise ValueError("cluster changed replication backend")
+            if protect_replicas:
+                if workspace.is_mount():
+                    _assert_owner_device(workspace, cluster)
+                else:
+                    # QuePaxa also supports a private subdirectory of a volume.
+                    _assert_workspace_paths(workspace, *_owner_paths(cluster))
+            yield cluster
+        except BaseException as exc:
+            exc.add_note(cluster.debug_logs())
+            raise
+        finally:
+            cluster.stop()
 
 
-def verified_store_counts(stores, groups, voters):
+def verified_store_counts(stores, groups, voters, *, backend):
     """Count authenticated owners without exporting any key or store material."""
-    if len(set(groups)) != 3 or len(set(voters)) != 3:
+    if backend not in ("raft", "quepaxa"):
+        raise ValueError("unsupported voter backend")
+    if (
+        len(groups) != 3
+        or len(voters) != 3
+        or len(set(groups)) != 3
+        or len(set(voters)) != 3
+    ):
         raise ValueError("expected three protected shards and three voters")
-    expected = {(str(group), str(voter)) for group in groups for voter in voters}
+    expected = {(group, voter) for group in groups for voter in voters}
     remaining = expected.copy()
+    roots = {}
+    applications = {}
+    catalog = None
     for owner in stores:
-        if not owner.startswith("quepaxa-wal/"):
+        if owner.startswith("quepaxa-wal/"):
+            incarnation, application, group, epoch, voter, _ = parse_consensus_owner(
+                owner
+            )
+            if catalog is None:
+                catalog = incarnation
+            if (
+                backend != "quepaxa"
+                or catalog != incarnation
+                or applications.setdefault(group, application) != application
+                or epoch != 1
+            ):
+                raise ValueError("unexpected or duplicate consensus WAL owner")
+        elif owner.startswith("antfly/data-raft/wal/"):
+            match = validate_wal_owner(owner)
+            if backend != "raft" or match is None:
+                raise ValueError("unexpected or duplicate consensus WAL owner")
+            root, group, voter = match[1], int(match[2]), int(match[3])
+            if roots.setdefault(voter, root) != root:
+                raise ValueError("changed Raft voter root")
+        else:
             continue
-        _, _, _, group, epoch, voter = owner.split("/")
-        if epoch != "1" or (group, voter) not in remaining:
+        if (group, voter) not in remaining:
             raise ValueError("unexpected or duplicate consensus WAL owner")
         remaining.remove((group, voter))
     if remaining:
         raise ValueError("missing consensus WAL owner")
+    if len(set(roots.values())) != len(roots):
+        raise ValueError("reused Raft voter root")
     # One session store and one root projection per voter. Each shard replica
     # adds a group projection, a primary, a change journal and a consensus WAL.
     if len(stores) != 2 * len(voters) + 4 * len(expected):
@@ -113,36 +184,50 @@ def verified_store_counts(stores, groups, voters):
     }
 
 
+def audit_stopped_voters(cluster, groups, markers):
+    stores = _assert_table_protection(cluster, groups, markers)
+    counts = verified_store_counts(
+        stores, groups, cluster.data_node_ids, backend=cluster.backend
+    )
+    return stores, counts
+
+
 def coordinator_url(cluster, *, restore=False, non_owner=False):
-    if cluster.backend == "quepaxa":
-        if not restore:
+    if not restore:
+        if cluster.backend == "quepaxa":
             return cluster.data_urls[0]
+        leader = cluster.metadata_stable_leader_id(timeout_s=60)
+        assert leader is not None, "No stable metadata leader"
+        return cluster.metadata_admin_urls[leader - 1]
 
-        def restore_endpoint():
-            for public, admin in zip(
-                cluster.metadata_public_urls, cluster.metadata_admin_urls, strict=True
-            ):
-                try:
-                    response = requests.get(f"{public}/restore/jobs", timeout=2)
-                except (requests.ConnectionError, requests.Timeout):
-                    continue
-                if non_owner:
-                    if (
-                        response.status_code == 503
-                        and response.headers.get("X-Antfly-Metadata-Not-Leader")
-                        == "true"
-                    ):
-                        return admin
-                elif response.status_code == 200:
+    # Discover the current restore owner before submitting the mutation.
+    # A Raft leader can still be warming up its public catalog.
+    def restore_endpoint():
+        for public, admin in zip(
+            cluster.metadata_public_urls, cluster.metadata_admin_urls, strict=True
+        ):
+            try:
+                response = requests.get(
+                    f"{public}/restore/jobs", timeout=2, allow_redirects=False
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                continue
+            if response.status_code == 503:
+                if non_owner and _is_metadata_not_leader_response(response):
                     return admin
-            return None
+                continue
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("unexpected restore owner response")
+            if not non_owner and not _is_metadata_not_leader_response(response):
+                return admin
+        return None
 
-        url = wait_until(restore_endpoint, timeout_s=60)
-        assert url, f"No QuePaxa restore endpoint available (non_owner={non_owner})"
-        return url
-    leader = cluster.metadata_stable_leader_id(timeout_s=60)
-    assert leader is not None, "No stable metadata leader"
-    return cluster.metadata_admin_urls[leader - 1]
+    url = wait_until(restore_endpoint, timeout_s=60)
+    assert url, (
+        f"No {cluster.backend} restore endpoint available (non_owner={non_owner})"
+    )
+    return url
 
 
 def measure_cli(binary, *args, stdout=subprocess.DEVNULL, stderr=None, attempts=None):
@@ -255,6 +340,69 @@ def checked_inspection(report, mode, rows, size, digest, expected_bundle):
     return bundle, evidence
 
 
+def staged_restore_pin(repository, table):
+    # --input publishes a create-only manifest rebased to the target table.
+    # The pin covers that file's exact bytes after staging.
+    path = repository / f"{BACKUP_ID}-metadata.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing staged restore manifest")
+    check = generation_guard([path], "staged restore manifest")
+    size = path.stat().st_size
+    if not 0 < size <= 16 * 1024 * 1024:  # backups.max_backup_manifest_bytes
+        raise ValueError("invalid staged restore manifest size")
+    with path.open("rb") as stream:
+        encoded = stream.read(size)
+    check()
+    manifest = json.loads(encoded, object_pairs_hook=unique_fields)
+    if (
+        len(encoded) != size
+        or not isinstance(manifest, dict)
+        or manifest.get("backup_id") != BACKUP_ID
+        or manifest.get("table_name") != table
+    ):
+        raise ValueError("wrong staged restore manifest")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def restore_identity(job, table, pin):
+    # Mirror the CLI's opaque job IDs and nullable portable table_name.
+    # A reused idempotency key can produce the same ID after expiry, so
+    # identify an admission by its creation time as well as its job ID.
+    if not isinstance(job, dict):
+        raise ValueError("invalid restore receipt")
+    job_id = job.get("job_id")
+    if not isinstance(job_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", job_id):
+        raise ValueError("invalid restore job_id")
+    if type(job.get("created_at_ms")) is not int:
+        raise ValueError("invalid restore created_at_ms")
+    if job.get("table_name") not in (None, table):
+        raise ValueError("wrong restore table_name")
+    for field, expected in (
+        ("scope", "table"),
+        ("backup_id", BACKUP_ID),
+        ("idempotency_key", RESTORE_KEY),
+        ("table_manifest_sha256", pin),
+    ):
+        if job.get(field) != expected:
+            raise ValueError(f"wrong restore {field}")
+    return job_id, job["created_at_ms"], job.get("table_name")
+
+
+def checked_restore_job(job, repository, table):
+    restore_identity(job, table, staged_restore_pin(repository, table))
+    for field, expected in (
+        ("phase", "succeeded"),
+        ("cancel_requested", False),
+        ("published_table_count", 1),
+        ("completed_table_count", 1),
+        ("durability_pending_table_count", 0),
+    ):
+        if type(job.get(field)) is not type(expected) or job[field] != expected:
+            raise ValueError(f"invalid restore {field}")
+    fields = ("job_id", "created_at_ms", "table_manifest_sha256")
+    return {key: job[key] for key in fields}
+
+
 def measure_restore(
     args, cluster, url, archive, scratch, key_args, repository, table, receipt
 ):
@@ -271,12 +419,13 @@ def measure_restore(
         "--table",
         table,
         "--idempotency-key",
-        "paired-restore",
+        RESTORE_KEY,
         "--wait",
         "--wait-timeout",
         args.restore_wait_seconds,
     ]
     stage = ["--input", archive, "--staging-dir", scratch, *key_args]
+    pin = None
     attempts = []
     start = time.monotonic()
     for attempt in range(3):
@@ -320,23 +469,31 @@ def measure_restore(
                 diagnostics.seek(0)
                 while block := diagnostics.read(65536):
                     sys.stderr.write(block.decode(errors="replace"))
-        stage = []
+        # The direct --input request pinned the bytes it staged. Preserve
+        # that requirement even though a retry no longer supplies --input.
+        current = staged_restore_pin(repository, table)
+        if pin is not None and current != pin:
+            raise ValueError("staged restore manifest changed during owner handoff")
+        pin = current
+        stage = ["--table-manifest-sha256", pin]
         url = coordinator_url(cluster, restore=True)
 
 
-def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root):
+def add_restore_failure_evidence(exc, binary, coordinators, receipt, repository, table):
     receipt.seek(0)
     try:
-        admitted = json.load(receipt)
-    except json.JSONDecodeError:
+        admitted = json.load(receipt, object_pairs_hook=unique_fields)
+        pin = staged_restore_pin(repository, table)
+        identity = restore_identity(admitted, table, pin)
+    except (OSError, ValueError):
+        # The CLI may have stopped mid-receipt. Its outcome is uncertain.
+        # Do not resubmit or attach observations from another admission.
         return
-    job_id = admitted.get("job_id") if isinstance(admitted, dict) else None
-    if not isinstance(job_id, str) or not job_id:
-        return
+    job_id = identity[0]
     exc.add_note(f"Restore admitted as job {job_id}")
     failures = []
     for url in coordinators:
-        with tempfile.TemporaryFile(dir=sample_root) as observation:
+        with tempfile.TemporaryFile(dir=repository.parent) as observation:
             try:
                 measure_cli(
                     binary,
@@ -348,14 +505,12 @@ def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root
                     stdout=observation,
                 )
                 observation.seek(0)
-                job = json.load(observation)
-            except (
-                subprocess.CalledProcessError,
-                json.JSONDecodeError,
-            ) as observation_error:
+                job = json.load(observation, object_pairs_hook=unique_fields)
+                observed = restore_identity(job, table, pin)
+            except (subprocess.CalledProcessError, ValueError) as observation_error:
                 failures.append(f"{url}: {type(observation_error).__name__}")
                 continue
-        if isinstance(job, dict) and job.get("job_id") == job_id:
+        if observed == identity:
             break
         failures.append(f"{url}: response did not identify the admitted job")
     else:
@@ -525,8 +680,8 @@ def run(args, root, report):
     source = "source"
     restored = "restored"
     seen_store_ids = set()
-    protect_source = args.protect_quepaxa_replicas
-    protect_restore = protect_source or args.protect_quepaxa_restore_replicas
+    protect_source = args.protect_replicas
+    protect_restore = protect_source or args.protect_restore_replicas
     fixture = Fixture(args.rows, args.value_bytes)
     fixture_digest = hashlib.sha256()
     markers = [marker.encode() for marker in fixture.canaries.values()]
@@ -547,8 +702,11 @@ def run(args, root, report):
         raw_value_bytes=args.rows * args.value_bytes,
         server_rss_poll_interval_seconds=SERVER_RSS_INTERVAL_SECONDS,
         replicas_per_shard=3,
-        protected_quepaxa_replicas=protect_source,
-        protected_quepaxa_restore_replicas=protect_restore,
+        protected_replicas=protect_source,
+        protected_restore_replicas=protect_restore,
+        protected_quepaxa_replicas=args.backend == "quepaxa" and protect_source,
+        protected_quepaxa_restore_replicas=args.backend == "quepaxa"
+        and protect_restore,
         backup_deadline_seconds=args.backup_deadline_seconds,
         restore_wait_seconds=args.restore_wait_seconds,
         exercise_restore_owner_handoff=args.exercise_restore_owner_handoff,
@@ -692,11 +850,9 @@ def run(args, root, report):
         check_binary()
         if protect_source:
             stop_data_voters(cluster)
-            source_stores = _assert_quepaxa_table_protection(cluster, groups, markers)
+            source_stores, counts = audit_stopped_voters(cluster, groups, markers)
             seen_store_ids.update(source_stores.values())
-            report["source_verified_store_counts"] = verified_store_counts(
-                source_stores, groups, cluster.data_node_ids
-            )
+            report["source_verified_store_counts"] = counts
             report["source_verified_directory_stores"] = len(source_stores)
 
     expected_bundle = None
@@ -810,7 +966,12 @@ def run(args, root, report):
                                 (url, *cluster.metadata_admin_urls)
                             )
                             job = add_restore_failure_evidence(
-                                exc, args.binary, coordinators, receipt, sample_root
+                                exc,
+                                args.binary,
+                                coordinators,
+                                receipt,
+                                restore_repository,
+                                restored,
                             )
                             if job is not None:
                                 incomplete["restore_job"] = job
@@ -828,21 +989,20 @@ def run(args, root, report):
                         job = json.load(receipt, object_pairs_hook=unique_fields)
                     check_binary()
                     check_archive()
-                    assert job["phase"] == "succeeded", job
-                    assert job["published_table_count"] == 1, job
-                    assert job["completed_table_count"] == 1, job
-                    assert job["durability_pending_table_count"] == 0, job
+                    restore_job = checked_restore_job(job, restore_repository, restored)
+                    if cluster.backend == "raft":
+                        assert wait_until(
+                            lambda: cluster.refresh_table_identity(restored),
+                            timeout_s=30,
+                        ), "restored table was not published"
                     topology = replicated(cluster, restored)
                     assert staging.read_bytes() == b"reserved"
                     assert scratch == staging or not any(scratch.iterdir()), scratch
                     assert archive_sha256(archive) == digest
                     stop_data_voters(cluster)
                     if protect_restore:
-                        restored_stores = _assert_quepaxa_table_protection(
+                        restored_stores, _ = audit_stopped_voters(
                             cluster, topology[1], markers
-                        )
-                        verified_store_counts(
-                            restored_stores, topology[1], cluster.data_node_ids
                         )
                         assert seen_store_ids.isdisjoint(restored_stores.values()), (
                             "portable restore reused a previous directory store ID"
@@ -863,7 +1023,7 @@ def run(args, root, report):
                     verified_replica_rows = args.rows * len(cluster.data_procs)
                     if protect_restore:
                         stop_data_voters(cluster)
-                        cold_stores = _assert_quepaxa_table_protection(
+                        cold_stores, counts = audit_stopped_voters(
                             cluster, topology[1], markers
                         )
                         assert cold_stores == restored_stores, (
@@ -876,15 +1036,12 @@ def run(args, root, report):
                     "export": export,
                     "inspect": inspection,
                     "restore": restore | server_rss,
+                    "restore_job": restore_job,
                     "cold_recovery_seconds": cold_recovery_seconds,
                     "verified_replica_rows": verified_replica_rows,
                 }
                 if protect_restore:
-                    sample["verified_store_counts_after_restart"] = (
-                        verified_store_counts(
-                            cold_stores, topology[1], cluster.data_node_ids
-                        )
-                    )
+                    sample["verified_store_counts_after_restart"] = counts
                     sample["verified_directory_stores_after_restart"] = len(cold_stores)
                 samples[mode].append(sample)
                 del report["incomplete_sample"]
@@ -905,13 +1062,21 @@ def run(args, root, report):
 
 
 def stop_data_voters(cluster):
+    cluster.assert_processes_alive()
     for process in cluster.data_procs:
         process.kill()
-    for process in cluster.data_procs:
-        process.wait(timeout=30)
+    # Popen.kill uses SIGKILL on POSIX and TerminateProcess(..., 1) on Windows.
+    # Reap every voter before reporting a process that raced the kill.
+    expected = -signal.SIGKILL if os.name == "posix" else 1
+    exits = {
+        node: process.wait(timeout=30)
+        for node, process in zip(cluster.data_node_ids, cluster.data_procs, strict=True)
+    }
+    if any(code != expected for code in exits.values()):
+        raise RuntimeError(f"unexpected data voter exit during injection: {exits}")
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument(
@@ -938,21 +1103,30 @@ def main():
         help="Use durable single-shard write identities for QuePaxa fixture batches",
     )
     parser.add_argument(
-        "--protect-quepaxa-replicas",
+        "--protect-replicas",
         action="store_true",
         help="Enroll and audit engine-level encryption on source and restore voters",
     )
     parser.add_argument(
-        "--protect-quepaxa-restore-replicas",
+        "--protect-restore-replicas",
         action="store_true",
         help="Enroll and audit engine-level encryption on restore voters only",
+    )
+    # Keep previously published QuePaxa commands scoped to that backend.
+    parser.add_argument(
+        "--protect-quepaxa-replicas", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--protect-quepaxa-restore-replicas",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--scratchless-plaintext",
         action="store_true",
         help="Require the CLI to restore plaintext bundles without scratch as well",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (
         args.rows < 3
         or min(args.value_bytes, args.trials, args.restore_wait_seconds) < 1
@@ -973,11 +1147,28 @@ def main():
         and not 1 <= args.backup_deadline_seconds <= 1800
     ):
         parser.error("--backup-deadline-seconds must be between 1 and 1800")
+    args.protect_replicas |= args.protect_quepaxa_replicas
+    args.protect_restore_replicas |= args.protect_quepaxa_restore_replicas
     args.binary = args.binary.resolve(strict=True)
-    with tempfile.TemporaryDirectory(
-        dir=args.work_dir.resolve(strict=True)
-    ) as directory:
-        os.environ["TMPDIR"] = directory
+    args.work_dir = args.work_dir.resolve(strict=True)
+    if (
+        (args.protect_replicas or args.protect_restore_replicas)
+        and args.backend == "raft"
+        and (not args.work_dir.is_mount() or args.work_dir.parent == args.work_dir)
+    ):
+        parser.error(
+            "protected Raft requires the mounted encrypted volume as --work-dir"
+        )
+    return args
+
+
+def main():
+    args = parse_args()
+    with (
+        tempfile.TemporaryDirectory(dir=args.work_dir) as directory,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        _isolate_owner_workspace(patch, Path(directory))
         report = {}
         try:
             with redirect_stdout(sys.stderr):
