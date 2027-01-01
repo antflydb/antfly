@@ -56,7 +56,7 @@ if [[ "$stage" == release ]]; then
         antfly-standalone-staged-restore-test
         antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
         antfly-storage-db-restore-managed-test lite-protected-rows-test
-        antfly-storage-portable-backup-test antfly-coverage-publication-test
+        antfly-storage-portable-backup-test antfly-coverage-publication-test antfly-group-sources-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
@@ -93,6 +93,10 @@ if [[ "$stage" == release ]]; then
         "producer readiness local receipt migration finishes graph admission before explicit idle returns"
         "producer readiness local receipt migration ignores a retired scheduler selection only"
         "producer readiness local receipt migration rescans a job moved behind the cursor"
+        "producer readiness local receipt migration leaves unselected chunk and embedding coverage pending"
+        "producer readiness local receipt migration grouped graph survives reopen and retires stale primary debt"
+        "producer readiness local receipt migration mixed graph still repairs its document source"
+        "grouped sources production reads the table identity without a writer"
         "capi native close refreshes a stale runtime before stopping the open worker"
         "capi native close rejects new work on a stopped open worker"
         "capi resolver replacement public wait requires serving admission after catalog commit"
