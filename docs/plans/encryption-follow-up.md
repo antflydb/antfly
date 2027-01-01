@@ -544,7 +544,9 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-252 engine regressions and ten packaged drills. Fourteen newly required
+254 engine regressions and ten packaged drills. These include the
+pinned standalone copy and the cancellation and timeout checks for
+Raft split payloads. Fourteen newly required
 proof checks cover the v0.3.12 verification boundary, key enrollment,
 snapshot and seed recovery, checkpoint approval and proof domains.
 The engine checks include separate 4,096-range proof recovery

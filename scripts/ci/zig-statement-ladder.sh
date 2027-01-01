@@ -52,6 +52,7 @@ if [[ "$stage" == release ]]; then
         antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
+        antfly-standalone-staged-restore-test
         antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
         antfly-storage-db-restore-managed-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
@@ -271,6 +272,8 @@ if [[ "$stage" == release ]]; then
         "hot-standby mutation inventory JSON exactly covers runtime surfaces and dispositions"
         "retained read client search cohort requires a bound ordered statement envelope"
         "retained read client search cohort keeps graph model inputs on the pinned text page"
+        "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback"
+        "standalone shared public HA table backup and restore stage a pinned portable copy before publication"
         "retained read client search cohort keeps graph model inputs across a physical replacement"
         "retained read client search cohort keeps graph model inputs on one primary and one named vector"
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
@@ -668,6 +671,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
+    -Dtest-filter="data raft batch forwarding bounds" \
     -Dtest-filter="data runtime native reset generation two births" \
     -Dtest-filter="data runtime managed source worker issues its configured grant" \
     -Dtest-filter="remote metadata native report cache neutrality requires a verified report subtype" \

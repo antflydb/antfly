@@ -1019,6 +1019,7 @@ jobs:
           zig build sql-test antfly-sql-pgcrypto-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='SQL relation access' -Dtest-filter='pgcrypto SQL bytea'
           zig build antfly-api-restore-owner-test antfly-api-restore-jobs-test \
+            antfly-standalone-staged-restore-test \
             antfly-table-retirement-manifest-test "${flags[@]}" -Dlocal-inference=false
           # The worker, private projection and metadata publication must use
           # the same activation count for a schema-only destination.

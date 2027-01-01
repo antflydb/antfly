@@ -101,6 +101,8 @@ CATALOG_RECOVERY_TESTS = (
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
+    "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
     "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption",
     "schema validation publication retained query recipes bind exact primary text selection",
     "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",

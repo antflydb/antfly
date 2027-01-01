@@ -161,6 +161,26 @@ def test_release_requires_named_engine_results_in_the_statement_ladder():
     } == {}
 
 
+def test_release_requires_pinned_import_and_split_payload_recovery():
+    root = Path(__file__).resolve().parents[1]
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
+    workflow = (root / ".github/workflows/zig-tests.yml").read_text()
+    assert "antfly-standalone-staged-restore-test" in workflow
+    assert "antfly-standalone-staged-restore-test" in ladder
+    assert '-Dtest-filter="data raft batch forwarding bounds"' in ladder
+    checks = _engine_results()
+    for name in (
+        "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
+        "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
+    ):
+        assert name in migration.STORAGE_TESTS
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks(
+                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
+            )
+
+
 def test_native_retirement_requires_each_retained_proof_in_catalog_and_release():
     required = (
         "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history",
