@@ -4075,6 +4075,31 @@ again rejected 1,048,577 expired IDs and recovered all 1,048,575 live
 positions and digests. The measurement covers the consensus allocations
 tracked by the benchmark. It does not bound the size of a voter’s history.
 
+On January 1, the same stripped ReleaseFast benchmark on macOS arm64
+measured the [in-memory payload layout](../../lib/quepaxa/src/replica_log.zig)
+against `cb5f174bb1`. The identity tag now shares space with the WAL offset
+and local fingerprint reference. Each distinct payload takes 16 fewer bytes.
+All five runs recovered the same request counts with zero WAL reads during
+lookup. The table gives retained voter heap in bytes, excluding the WAL.
+
+| Workload | Previous layout | Compact layout | Reduction |
+| --- | ---: | ---: | ---: |
+| 65,535 archived receipts with fingerprints | 9,886,624 | 8,838,048 | 10.6% |
+| 65,535 archived exact-only receipts | 7,362,336 | 6,313,760 | 14.2% |
+| 65,535 archived slot-bound commands | 6,182,664 | 5,134,088 | 17.0% |
+| 65,536 live windowed IDs | 7,362,336 | 6,313,760 | 14.2% |
+| 2,097,152 decisions across two windows | 216,709,984 | 183,155,552 | 15.5% |
+
+The compacted runs each keep one additional decision at the snapshot boundary.
+The slot-bound workload indexed no caller IDs. After restart the benchmark
+checked every archived command at its original slot and rejected changed
+nonces and bytes. The exact-only workload indexed all 65,536 IDs. Across the
+layout change the two workloads retained 2,883,896 and 3,408,176 WAL frame
+bytes respectively. Use a caller key whenever a retry must find the original
+result without knowing the slot. The two-window run saved 32 MiB per voter
+and expired the same 1,048,577 IDs. Retained history still grows with
+committed decisions.
+
 Two exploratory loopback pairs used the previous data build (`6daa176939`)
 and the slot-index build (`5295d720ae`) with the same metadata executable.
 Both builds used stripped Debug artifacts. The public mixed workload used
