@@ -238,21 +238,61 @@ pub fn isVirtual(document: []const u8) bool {
 }
 
 pub const table_identity_key = "\x00\x00__group_source_v1:table-identity";
+
+/// Resolve the identity from the same read cut as the grouped baseline and
+/// debt. Only a mutating owner may persist a missing root identity.
+pub fn tableIdentityAtCut(txn: anytype, table_id: u64, root_incarnation: u128) !u128 {
+    return resolveTableIdentity(txn, table_id, root_incarnation, false);
+}
+
 pub fn tableIdentity(overlay: *Overlay, table_id: u64, root_incarnation: u128) !u128 {
+    return resolveTableIdentity(overlay, table_id, root_incarnation, true);
+}
+
+fn resolveTableIdentity(txn: anytype, table_id: u64, root_incarnation: u128, comptime persist: bool) !u128 {
     if (table_id != 0) return table_id;
-    if (overlay.get(table_identity_key)) |raw| {
+    if (txn.get(table_identity_key)) |raw| {
         if (raw.len != 48 or !std.mem.eql(u8, raw[16..], &groups.digest(raw[0..16]))) return error.GroupedSourceCorrupt;
         const value = std.mem.readInt(u128, raw[0..16], .big);
         if (value == 0) return error.GroupedSourceCorrupt;
         return value;
     } else |err| if (err != error.NotFound) return err;
     if (root_incarnation == 0) return error.DurableRootIncarnationUnavailable;
-    var raw: [48]u8 = undefined;
-    std.mem.writeInt(u128, raw[0..16], root_incarnation, .big);
-    @memcpy(raw[16..], &groups.digest(raw[0..16]));
-    try overlay.put(table_identity_key, &raw);
+    if (persist) {
+        var raw: [48]u8 = undefined;
+        std.mem.writeInt(u128, raw[0..16], root_incarnation, .big);
+        @memcpy(raw[16..], &groups.digest(raw[0..16]));
+        try txn.put(table_identity_key, &raw);
+    }
     return root_incarnation;
 }
+
+test "grouped sources production reads the table identity without a writer" {
+    const Read = struct {
+        raw: ?[]const u8 = null,
+        fn get(self: *const @This(), key: []const u8) ![]const u8 {
+            try std.testing.expectEqualStrings(table_identity_key, key);
+            return self.raw orelse error.NotFound;
+        }
+    };
+    var read: Read = .{};
+    try std.testing.expectEqual(@as(u128, 11), try tableIdentityAtCut(&read, 0, 11));
+    try std.testing.expectError(error.DurableRootIncarnationUnavailable, tableIdentityAtCut(&read, 0, 0));
+    var raw: [48]u8 = undefined;
+    std.mem.writeInt(u128, raw[0..16], 23, .big);
+    @memcpy(raw[16..], &groups.digest(raw[0..16]));
+    read.raw = &raw;
+    try std.testing.expectEqual(@as(u128, 23), try tableIdentityAtCut(&read, 0, 11));
+    raw[16] ^= 1;
+    try std.testing.expectError(error.GroupedSourceCorrupt, tableIdentityAtCut(&read, 0, 11));
+    try std.testing.expectEqual(@as(u128, 7), try tableIdentityAtCut(&read, 7, 0));
+    std.mem.writeInt(u128, raw[0..16], 0, .big);
+    @memcpy(raw[16..], &groups.digest(raw[0..16]));
+    try std.testing.expectError(error.GroupedSourceCorrupt, tableIdentityAtCut(&read, 0, 11));
+    read.raw = raw[0..47];
+    try std.testing.expectError(error.GroupedSourceCorrupt, tableIdentityAtCut(&read, 0, 11));
+}
+
 pub fn stagePrepared(overlay: *Overlay, plan: *const Plan, table: u128, document: []const u8, revision: u64, changes: []const Plan.Change) !void {
     for (changes) |change| {
         if (change.entry >= plan.entries.len) return error.InvalidGroupedSourceMutation;

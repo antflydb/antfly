@@ -21134,6 +21134,10 @@ pub const DB = struct {
             const scope = try producer_readiness.localScopeAlloc(alloc, intent.index_name, source, plan.plan());
             defer alloc.free(scope);
             const counts = try DerivedCoverageCounters.load(alloc, &read, scope, generation);
+            if (producer_readiness.localGroupConfiguration(plan.plan(), source)) |group| {
+                if (!try self.localGroupSourceComplete(alloc, &read, group, counts.terminal_failed, null)) return false;
+                continue;
+            }
             const total = counts.source_total orelse return false;
             if (counts.produced == null or counts.skipped == null or counts.terminal_failed != 0 or
                 counts.produced.? +| counts.skipped.? != total) return false;
@@ -24464,6 +24468,7 @@ pub const DB = struct {
             defer read.abort();
             if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
             for (sources) |name| {
+                if (readiness.localGroupConfiguration(pin.plan(), name) != null) continue;
                 const scope = try readiness.localScopeAlloc(a, index, name, pin.plan());
                 if (try readiness.OutcomeCounts.scan(a, &read, scope, epoch, deadline)) |pending| break :blk pending;
             }
@@ -56444,8 +56449,17 @@ pub const DB = struct {
             manager.catalog_mutex.lockShared();
             defer manager.catalog_mutex.unlockShared();
             if (manager.writePlanGeneration() != plan.generation) return error.EnrichmentSourceChanged;
-            const sources = try manager.artifactSourceNamesForIndexAlloc(a, index);
-            if (sources.len == 0) return error.ArtifactCatalogDrift;
+            const inputs = try manager.artifactSourceNamesForIndexAlloc(a, index);
+            if (inputs.len == 0) return error.ArtifactCatalogDrift;
+            // This arena-backed page enumerates public rows only. Do not
+            // replay private group inputs for each document of a mixed index.
+            var count: usize = 0;
+            for (inputs) |source| {
+                if (readiness.localGroupConfiguration(plan, source) != null) continue;
+                inputs[count] = source;
+                count += 1;
+            }
+            const sources = inputs[0..count];
             const paths = try a.alloc([]const []const u8, sources.len);
             for (sources, paths) |source, *path| path.* = try manager.artifactProducerNamesForArtifactsAlloc(a, &.{source});
             break :blk .{ manager.coverageGenerationForIndex(index) orelse return error.IndexNotFound, sources, paths };
@@ -56950,6 +56964,52 @@ pub const DB = struct {
         }
     }
 
+    const GroupSourceCut = struct {
+        namespace: [24]u8,
+        table: u128,
+        generation: u64,
+
+        fn definition(cut: GroupSourceCut, configuration: @import("group_sources.zig").Digest) @import("group_source_index.zig").Definition {
+            return .{ .table_incarnation = cut.table, .configuration = configuration };
+        }
+    };
+
+    fn groupSourceCut(self: *DB, read: *docstore_mod.DocStore.Txn) !GroupSourceCut {
+        var namespace: [24]u8 = undefined;
+        doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
+        const range = self.core.byteRange();
+        return .{
+            .namespace = namespace,
+            .table = try @import("group_source_mutations.zig").tableIdentityAtCut(read, self.core.identity_namespace.table_id, self.root_incarnation),
+            .generation = @import("group_source_baseline.zig").sourceGeneration(self.core.index_manager.activeSchemaVersion() orelse 0, namespace, range.start, range.end, self.root_incarnation),
+        };
+    }
+
+    /// Private units have no primary document ordinal. Their owner certifies
+    /// the selected group definition's baseline and clears debt only after
+    /// its dependent producers settle. Observe both at the consumer's cut.
+    fn localGroupSourceComplete(
+        self: *DB,
+        alloc: Allocator,
+        read: *docstore_mod.DocStore.Txn,
+        configuration: @import("group_sources.zig").Digest,
+        failures: ?u64,
+        budget: ?*@import("artifact_scan_budget.zig").Budget,
+    ) !bool {
+        if ((failures orelse 0) != 0) return false;
+        const baseline = @import("group_source_baseline.zig");
+        if (budget) |b| try b.consume(@sizeOf(GroupSourceCut) + @sizeOf(baseline.Progress));
+        const cut = try self.groupSourceCut(read);
+        const definition = cut.definition(configuration);
+        var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+        defer arena.deinit();
+        const a = arena.allocator();
+        const progress = try baseline.load(a, read, definition, cut.generation);
+        if (progress.phase != .ready) return false;
+        if (budget) |b| try b.consume(progress.cursor.len +| @sizeOf(@TypeOf(definition)));
+        return @import("group_source_debt.zig").settled(a, read, definition, std.math.maxInt(u64));
+    }
+
     /// Pulled out of `waitForGroupSourcesThrough` so its own `try`s can be
     /// caught as a unit at that single call site (a bare block's `try`
     /// propagates out of the *function*, not the block, so there is
@@ -56961,21 +57021,17 @@ pub const DB = struct {
         var pinned = try self.core.index_manager.acquireWritePlanSnapshot();
         defer pinned.release();
         const plan = pinned.plan().group_sources orelse return true;
-        var overlay = @import("group_source_mutations.zig").Overlay{ .completion_root = self.root_incarnation, .allocator = a, .reader = @import("group_source_mutations.zig").Reader.fromStore(self.core.store) };
-        const table = try @import("group_source_mutations.zig").tableIdentity(&overlay, self.core.identity_namespace.table_id, self.root_incarnation);
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         const baseline = @import("group_source_baseline.zig");
-        var namespace: [24]u8 = undefined;
-        doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
-        const generation = baseline.sourceGeneration(self.core.index_manager.activeSchemaVersion() orelse 0, namespace, self.core.byteRange().start, self.core.byteRange().end, self.root_incarnation);
+        const cut = try self.groupSourceCut(&read);
         var settled = true;
         for (plan.entries) |entry| {
-            const definition = @import("group_source_index.zig").Definition{ .table_incarnation = table, .configuration = entry.configuration };
-            if ((try baseline.load(a, &read, definition, generation)).phase != .ready) settled = false;
+            const definition = cut.definition(entry.configuration);
+            if ((try baseline.load(a, &read, definition, cut.generation)).phase != .ready) settled = false;
             if (try @import("group_source_debt.zig").earliest(a, &read, definition, through)) |event| {
                 settled = false;
-                var source_namespace = namespace;
+                var source_namespace = cut.namespace;
                 if (std.mem.allEqual(u8, &source_namespace, 0)) std.mem.writeInt(u128, source_namespace[8..24], self.root_incarnation, .big);
                 const owner = @import("group_source_state.zig").Owner{ .namespace = source_namespace, .incarnation = @import("group_source_owner_identity.zig").fromNamespace(self.core.identity_namespace, self.root_incarnation) };
                 producer_sequence.* = @max(producer_sequence.*, try @import("group_source_visibility.zig").producerSequence(a, &read, owner, event));
@@ -57083,12 +57139,20 @@ pub const DB = struct {
         const vector = kind == .dense_vector or kind == .sparse_vector;
         // Vector coverage is certified once for the whole index generation.
         // Its counter key never depends on a per-source dependency scope.
-        const checks = if (vector) @min(sources.len, 1) else sources.len;
-        for (sources[0..checks]) |source| {
+        const readiness = @import("artifact_producer_readiness.zig");
+        var checked_vector_rows = false;
+        for (sources) |source| {
+            const grouped = readiness.localGroupConfiguration(plan, source);
+            if (vector and checked_vector_rows and grouped == null) continue;
             if (budget) |b| try b.consume(source.len);
-            const scope: ?[]u8 = if (vector) null else try @import("artifact_producer_readiness.zig").localScopeAllocWithBudget(alloc, index, source, plan, budget);
+            const scope: ?[]u8 = if (vector) null else try readiness.localScopeAllocWithBudget(alloc, index, source, plan, budget);
             defer if (scope) |value| alloc.free(value);
             const counts = try DerivedCoverageCounters.load(alloc, read, scope orelse index, generation);
+            if (grouped) |group| {
+                if (!try self.localGroupSourceComplete(alloc, read, group, counts.terminal_failed, budget)) return false;
+                continue;
+            }
+            if (vector) checked_vector_rows = true;
             const total = counts.source_total orelse (try range_cardinality.loadOrProveEmptyFromTxn(read)) orelse return false;
             if (total == 0) continue;
             if (counts.produced == null or counts.skipped == null or counts.terminal_failed != 0 or counts.produced.? +| counts.skipped.? != total) return false;
@@ -57136,11 +57200,18 @@ pub const DB = struct {
         const inputs_empty = input_count != null and input_count.? == 0;
         for (statuses) |*source| {
             const name = source.artifact_name;
+            source.target_sequence = try artifactSourceTargetSequence(&producer_read, alloc, name, source.published_sequence, aggregate_target_sequence);
+            const readiness = @import("artifact_producer_readiness.zig");
             const legacy_complete = if (legacy) blk: {
-                const local_scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_name, name, producer_plan.plan());
+                const local_scope = try readiness.localScopeAlloc(alloc, index_name, name, producer_plan.plan());
                 defer alloc.free(local_scope);
                 const generation = self.core.index_manager.coverageGenerationForIndex(index_name) orelse break :blk false;
                 const counts = try DerivedCoverageCounters.load(alloc, &producer_read, if (item.kind == .dense_vector or item.kind == .sparse_vector) index_name else local_scope, generation);
+                if (readiness.localGroupConfiguration(producer_plan.plan(), name)) |group| {
+                    // Empty primary rows cannot discharge pending group deletions.
+                    source.producer_complete = try self.localGroupSourceComplete(alloc, &producer_read, group, counts.terminal_failed, null);
+                    continue;
+                }
                 // Fresh empty stores have no cardinality record until their
                 // first primary mutation. Prove that case at the SAME source
                 // cut; a missing counter in a populated legacy store stays
@@ -57149,8 +57220,7 @@ pub const DB = struct {
                 break :blk if (total == 0) true else counts.produced != null and counts.skipped != null and counts.terminal_failed == 0 and
                     counts.produced.? +| counts.skipped.? == total;
             } else false;
-            source.target_sequence = try artifactSourceTargetSequence(&producer_read, alloc, name, source.published_sequence, aggregate_target_sequence);
-            source.producer_complete = legacy_complete or try @import("artifact_producer_readiness.zig").sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty);
+            source.producer_complete = legacy_complete or try readiness.sourceComplete(alloc, &producer_read, producer_plan.plan(), self.root_incarnation, name, inputs_empty);
         }
     }
 
@@ -62153,15 +62223,20 @@ pub const DB = struct {
                 // per-source tuples must never turn that debt into new work.
                 const aggregate = try DerivedCoverageCounters.load(alloc, &read, index_ref.name, generation);
                 if ((aggregate.terminal_failed orelse 0) != 0) continue;
-                var complete = primary_doc_count != null;
+                const readiness = @import("artifact_producer_readiness.zig");
+                var complete = true;
                 for (source_names) |source_name| {
-                    const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_ref.name, source_name, recovery_plan.plan());
+                    // The group owner recovers private units. Missing or
+                    // incomplete primary counts still require a document pass
+                    // for every ordinary input of this same index.
+                    if (readiness.localGroupConfiguration(recovery_plan.plan(), source_name) != null) continue;
+                    const scope = try readiness.localScopeAlloc(alloc, index_ref.name, source_name, recovery_plan.plan());
                     defer alloc.free(scope);
                     const counts = try DerivedCoverageCounters.load(alloc, &read, scope, generation);
                     // A retained terminal failure is known producer debt, not
                     // missing migration evidence. Its repair/retry owner keeps
                     // readiness unhealthy without reinvoking it on every open.
-                    complete = complete and counts.produced != null and counts.skipped != null and counts.terminal_failed != null and
+                    complete = complete and primary_doc_count != null and counts.produced != null and counts.skipped != null and counts.terminal_failed != null and
                         counts.produced.? +| counts.skipped.? +| counts.terminal_failed.? == primary_doc_count.?;
                 }
                 if (complete) continue;
@@ -62169,7 +62244,23 @@ pub const DB = struct {
                 try configs.append(alloc, try types.IndexConfig.clone(alloc, cfg.*));
                 continue;
             }
-            if (!try self.core.indexRequiresEnrichmentReplay(index_ref.name)) continue;
+            if (recovery_plan.plan().local_coverage.grouped_outputs.count() != 0) {
+                const inputs = try self.core.index_manager.artifactSourceNamesForIndexAlloc(alloc, index_ref.name);
+                defer {
+                    for (inputs) |name| alloc.free(name);
+                    alloc.free(inputs);
+                }
+                // Vector projections keep one aggregate receipt. A mixed
+                // index still needs its normal primary-document audit.
+                const has_primary = for (inputs) |name| {
+                    if (@import("artifact_producer_readiness.zig").localGroupConfiguration(recovery_plan.plan(), name) == null) break true;
+                } else false;
+                if (inputs.len != 0 and !has_primary) {
+                    var read = try self.core.store.beginReadTxn();
+                    defer read.abort();
+                    if (try @import("../source_authority.zig").maintenanceMode(&read) == .local) continue;
+                }
+            }
             const cfg = self.core.index_manager.get(index_ref.name) orelse continue;
             var item = types.DBIndexStats{ .name = index_ref.name, .kind = index_ref.kind };
             initializeDerivedCoverageIdentity(cfg.*, &item);
@@ -212609,6 +212700,84 @@ test "grouped sources production yields across producer replacement and resumes 
     try std.testing.expect(Probe.called);
     try std.testing.expect(try db.runGroupSourceSlice());
     try std.testing.expect(db.group_source_owner.state.submitted > 0);
+}
+
+test "producer readiness local receipt migration grouped graph survives reopen and retires stale primary debt" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("grouped-graph-receipts");
+    defer directory.cleanup();
+    const options = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    };
+    const cfg = types.IndexConfig{
+        .name = "facts",
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations","path":"$","nodes":{"source":"{{ _item.source }}","target":"{{ _item.target }}"},
+        \\ "edge":{"edge_id":"{{ _doc.key }}","type":"links"}}}
+        ,
+    };
+    const Check = struct {
+        fn serving(db: *DB, generation: u64, target: []const u8) !void {
+            const alloc = std.testing.allocator;
+            // Check the first physical read before a status call can refresh admission.
+            const edges = try db.getEdges(alloc, "facts", "thread", "links", .out);
+            defer graph_mod.GraphIndex.freeEdges(alloc, edges);
+            try std.testing.expectEqual(@as(usize, 1), edges.len);
+            try std.testing.expectEqualStrings(target, edges[0].target);
+            try std.testing.expect(@import("group_source_identity.zig").isAnchor(edges[0].owner_document));
+            try std.testing.expectEqual(@as(u64, 2), try db.primaryDocCount(alloc));
+            try std.testing.expect(try db.indexGenerationAdmitted("facts", generation));
+            try std.testing.expect(try db.indexRepairIdForIndex(alloc, "facts") == null);
+            try std.testing.expect(!try db.generatedCoverageReplayNeeded(alloc));
+        }
+    };
+    var generation: u64 = undefined;
+    {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .field = "text" } });
+        try db.addEnrichment(.{ .name = "relations", .kind = .asset, .source_artifact_name = "turns", .content_type = "application/json", .producer_json = "{\"type\":\"copy\"}" });
+        try db.addIndex(cfg);
+        generation = db.indexGeneration(cfg.name).?;
+        // Only the ordered concatenation of both rows describes a graph fact.
+        // The copy producer consumes the private unit's text as JSON.
+        const first =
+            \\{"thread":"t","ordinal":1,"text":"[{\"source\":\"thread\","}
+        ;
+        const second =
+            \\{"thread":"t","ordinal":2,"text":"\"target\":\"before\"}]"}
+        ;
+        try db.batch(.{ .writes = &.{
+            .{ .key = "one", .value = first },
+            .{ .key = "two", .value = second },
+        }, .sync_level = .write });
+        try db.runUntilIdle();
+        try Check.serving(&db, generation, "before");
+    }
+    {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        const changed =
+            \\{"thread":"t","ordinal":2,"text":"\"target\":\"after\"}]"}
+        ;
+        try db.batch(.{ .writes = &.{.{ .key = "two", .value = changed }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try Check.serving(&db, generation, "after");
+
+        // A previous audit could journal a primary-row repair for this
+        // grouped source. Only the existing projection may satisfy it here.
+        const id = try db.createGenerationRepairIntentAtTarget(a, cfg, .replay_artifact_unavailable, 0, 0, null, null, .complete, .initial_build);
+        try std.testing.expectEqual(id, (try db.indexRepairIdForIndex(a, cfg.name)).?);
+        try std.testing.expect(!try db.indexGenerationAdmitted(cfg.name, generation));
+        const result = try db.advanceIndexRepairIntent(a, id, .{ .source_replay_only = true });
+        try std.testing.expect(result.repaired);
+        try Check.serving(&db, generation, "after");
+    }
 }
 
 test "grouped sources production publishes private units incrementally across delete and reopen" {
