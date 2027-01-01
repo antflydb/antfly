@@ -29226,8 +29226,6 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
             begin = end;
         }
         if (begin != request.out_width) return error.InvalidShape;
-        // The forward's last kept restoration is used: the space goes.
-        if (request.restored == .last and self.restored_rows.items.len == 0) self.restore_space.releaseKept(&self.ctx);
     }
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
@@ -29326,9 +29324,8 @@ const RestoreSpace = struct {
         return try self.kept.borrowRange(self.used, bytes);
     }
 
-    /// Give the kept space back once a forward has used its last kept
-    /// restoration, so it is resident only while a wide append runs; the
-    /// next forward allocates it again at the size this one wanted. Not
+    /// Give the kept space back (`releaseRestorationsOp`); the next wide
+    /// forward allocates it again at the size the last one wanted. Not
     /// while a graph is being captured (the queued projections that read
     /// it are waited for first).
     fn releaseKept(self: *RestoreSpace, ctx: *context_mod.CudaContext) void {
@@ -29358,6 +29355,14 @@ fn takeRestoredRows(self: *CudaCompute, weight: *CudaTensor, first_row: u32, row
 fn freeRestoredRows(self: *CudaCompute) void {
     for (self.restored_rows.items) |*entry| if (entry.owned) releaseDeviceBuffer(self, &entry.buffer);
     self.restored_rows.clearRetainingCapacity();
+}
+
+/// `ComputeBackend.releaseRestorations`: the kept rows and the kept space.
+/// Their readers are waited for first, so it runs outside a capture only.
+fn releaseRestorationsOp(ctx: *anyopaque) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.ctx.debug_graph_capture_active) return;
+    freeRestoredRows(self);
     self.restore_space.releaseKept(&self.ctx);
 }
 
@@ -36179,6 +36184,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .denseQ8FromBlocks = &denseQ8FromBlocksOp,
     .denseBf16Pack = &denseBf16PackOp,
     .zerosBf16 = &zerosBf16Op,
+    .releaseRestorations = &releaseRestorationsOp,
     .prepareGreedyHead = &prepareGreedyHeadOp,
     .greedyHead = &greedyHeadOp,
     .elementView = &elementViewOp,
@@ -63967,8 +63973,6 @@ test "CUDA wide packed BF16 projections keep a restoration across calls with unc
         try std.testing.expectEqual(@as(usize, if (restored == .keep) 2 else 0), compute.restored_rows.items.len);
     }
     defer for (outputs) |values| a.free(values);
-    // The `.last` call used the last kept restoration: the space is gone.
-    try std.testing.expectEqual(@as(u64, 0), compute.restore_space.kept.ptr);
     try std.testing.expectEqualSlices(f32, outputs[0], outputs[1]);
     try std.testing.expectEqualSlices(f32, outputs[0], outputs[2]);
     // A narrow call frees whatever an interrupted forward kept.
@@ -63980,4 +63984,18 @@ test "CUDA wide packed BF16 projections keep a restoration across calls with unc
     const narrow = (try cb.bf16Linear(&.{ .input = one orelse return error.SkipZigTest, .weight = weight, .weight_format = .bf16_packed, .rows = 1, .in_width = k, .out_width = n })) orelse return error.SkipZigTest;
     cb.free(narrow);
     try std.testing.expectEqual(@as(usize, 0), compute.restored_rows.items.len);
+    // Two kept forwards: the second takes the kept space the first sized;
+    // releasing them gives back rows and space.
+    for (0..2) |_| {
+        const again = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .keep })) orelse return error.SkipZigTest;
+        cb.free(again);
+        const last = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .last })) orelse return error.SkipZigTest;
+        cb.free(last);
+    }
+    const kept_again = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .keep })) orelse return error.SkipZigTest;
+    cb.free(kept_again);
+    try std.testing.expect(compute.restore_space.kept.ptr != 0);
+    try cb.releaseRestorations();
+    try std.testing.expectEqual(@as(usize, 0), compute.restored_rows.items.len);
+    try std.testing.expectEqual(@as(u64, 0), compute.restore_space.kept.ptr);
 }
