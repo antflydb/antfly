@@ -2321,10 +2321,12 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
     if (plannedStepsFixed(backend, config)) return true;
+    // On Metal every Gemma 4 layout the plain-KV step serves takes it; the
+    // others (31B dense) have no other Metal decode since the live executor
+    // was deleted.
     return config.family != .gemma or
         std.mem.eql(u8, choice, "1") or
-        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
-            gemma4_runtime.hasQualifiedA4bDecoder(config.*)));
+        (backend == .metal and gpt_arch.plainKvServes(config));
 }
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
@@ -12719,6 +12721,11 @@ test "qualified A4B Metal target disables speculative verification upfront" {
         try std.testing.expect(plannedStepsRequested(.cuda, &a4b_config));
         // A dense Gemma 4 decodes through planned steps on CUDA.
         try std.testing.expect(plannedStepsRequested(.cuda, &.{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35 }));
+        // On Metal every Gemma 4 layout the plain-KV step serves does,
+        // dense layouts without shared KV (31B) included.
+        const dense: gpt_mod.Config = .{ .family = .gemma, .gemma4_channel_protocol = true, .position_encoding = .rope, .hidden_size = 5376, .num_hidden_layers = 60 };
+        try std.testing.expect(gpt_arch.plainKvServes(&dense));
+        try std.testing.expect(plannedStepsRequested(.metal, &dense));
     }
     try std.testing.expect(supportsSpeculativeTargetVerification(.metal, .{
         .family = .gemma,
