@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -2271,6 +2272,50 @@ def test_released_proof_inventory_matches_pytest_collection(module):
     cases = collected_cases(f"{module}.py")
     matrix = {module: local.VERIFIER_ARCHIVE[module]}
     assert cases == sorted(local.expected_cases(matrix))
+
+
+def _copy_proof_vectors(tmp_path, monkeypatch):
+    relative = Path("zig/pkg/antfly/src/metadata/testdata/v0.3.12")
+    target = tmp_path / relative
+    shutil.copytree(local.ROOT / relative, target)
+    monkeypatch.setattr(local, "ROOT", tmp_path)
+    return target
+
+
+@pytest.mark.parametrize(
+    "change", ["valid", "missing", "different", "extra", "replaced"]
+)
+def test_verifier_archive_requires_frozen_public_vectors(
+    tools, tmp_path, monkeypatch, change
+):
+    root = _copy_proof_vectors(tmp_path, monkeypatch)
+    batch = root / "child-enrollment.batch"
+    if change == "missing":
+        batch.unlink()
+    elif change == "different":
+        batch.write_bytes((root / "fk-enrollment.batch").read_bytes())
+    elif change == "extra":
+        (root / "other.snapshot").write_bytes(b"extra")
+
+    def run(command, **kwargs):
+        assert change in ("valid", "replaced")
+        if change == "replaced":
+            copy = root / "copy"
+            copy.write_bytes(batch.read_bytes())
+            copy.replace(batch)
+        path = next(s.split("=", 1)[1] for s in command if s.startswith("--junitxml="))
+        results(Path(path), local.expected_cases(local.VERIFIER_ARCHIVE))
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    if change != "valid":
+        with pytest.raises(ValueError, match="released proof"):
+            local.qualify_focused(tools[0], local.VERIFIER_FOCUS)
+        return
+    report = local.qualify_focused(tools[0], local.VERIFIER_FOCUS)
+    assert report["released_proofs"] == {
+        "version": "0.3.12",
+        "sha256": "750c742a14689f38b0c958cda44aa20a2a52e46ab06cc845edd9f2bea3f73764",
+    }
 
 
 def test_enrollment_runbook_matches_verifier_inputs():
@@ -7977,6 +8022,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             sha256={"antfly": digest},
             **observations,
         )
+        if focus == local.VERIFIER_FOCUS:
+            package["released_proofs"] = local.released_proof_receipt()
         if fault == suite + "-binary":
             package["sha256"]["antfly"] = "d" * 64
         if fault == "selected-" + suite:

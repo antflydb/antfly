@@ -97,6 +97,16 @@ passed the text, sparse and bidirectional graph probes. Report
 `066925d89860` covers one trial. These small runs check correctness.
 The large restore and timing gates require stripped ReleaseFast builds.
 
+The [v0.3.12 proof checks](../../zig/ENCRYPTION.md#offline-enrollment-recovery)
+now pin eight public files in addition to the Python drivers. The four
+cases that consume those files passed on CLI `83bf18629f8b` in 2.36 s
+(report `ec9588864a02`, public fixture digest `750c742a1468`).
+These four cases are a subset of the 19-case archive drill. The local
+transport and release suites passed 2,499 tests in 236.64 s (log
+`2ab650400c9a`). Two focused checks also confirmed that missing vectors
+stop a live run before dispatch and that auditing a pinned report can
+proceed without access to the original vectors.
+
 ### Released inputs for #2341
 
 Use [v0.3.12](https://github.com/antflydb/antfly/releases/tag/v0.3.12) for

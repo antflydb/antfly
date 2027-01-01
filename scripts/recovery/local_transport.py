@@ -339,6 +339,11 @@ RELEASE_VOLUME_FOCUSES = (
 )
 RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
 RELEASED_CLI_VERSION = "0.3.12"
+# Canonical SHA-256 of the name-to-SHA-256 map. The architecture guard
+# independently pins each of the eight public receipt files.
+RELEASED_PROOFS_SHA256 = (
+    "750c742a14689f38b0c958cda44aa20a2a52e46ab06cc845edd9f2bea3f73764"
+)
 # The embedded upgrade consumes a frozen export, not a separate writer binary.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
 EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
@@ -3284,6 +3289,32 @@ def fingerprint(path):
     return pins[-1][1], digest_pinned(pins)
 
 
+def released_proof_sources():
+    """Public test vectors written by the released store-root signers."""
+    directory = (
+        ROOT / "zig/pkg/antfly/src/metadata/testdata" / f"v{RELEASED_CLI_VERSION}"
+    )
+    return {
+        path.name: path
+        for path in directory.iterdir()
+        if path.suffix in (".batch", ".snapshot", ".json")
+    }
+
+
+def released_proof_inputs():
+    pins = {name: fingerprint(path) for name, path in released_proof_sources().items()}
+    if (
+        canonical_json_sha256({name: digest for name, (_, digest) in pins.items()})
+        != RELEASED_PROOFS_SHA256
+    ):
+        raise ValueError("unexpected released proof fixture set")
+    return pins
+
+
+def released_proof_receipt():
+    return {"version": RELEASED_CLI_VERSION, "sha256": RELEASED_PROOFS_SHA256}
+
+
 def embedded_upgrade_inputs():
     """Identify the actual export, local Python binding and restore driver."""
     package = EMBEDDED.parent / "src/antfly_embedded"
@@ -3324,6 +3355,13 @@ def run_suite(directory, matrix, env, *, selection=None):
             if matrix == FOCUSED[focus]:
                 selectors = [*(f"{module}.py" for module in matrix), "-k", backend]
                 break
+    historical = any(
+        node.startswith(
+            ("test_released_root_proofs.py", "test_released_enrollment_archive.py")
+        )
+        for node in selectors
+    )
+    proof_inputs = released_proof_inputs() if historical else None
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"
         subprocess.run(
@@ -3349,12 +3387,17 @@ def run_suite(directory, matrix, env, *, selection=None):
             stdout=sys.stderr,
             check=True,
         )
-        return verify_results(
+        cases, timings = verify_results(
             report,
             matrix,
             require_volume=env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1",
             selection=selection,
         )
+    if proof_inputs is not None:
+        if released_proof_inputs() != proof_inputs:
+            raise ValueError("released proof fixtures changed during qualification")
+        timings["released_proofs"] = released_proof_receipt()
+    return cases, timings
 
 
 def local_environment(tools, required):

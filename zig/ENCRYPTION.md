@@ -172,6 +172,9 @@ controller takeover, rolling QuePaxa enrollment, remote reads and
 standby promotion.
 
 The sixth drill runs all 19 [checkpoint verifier archive cases](e2e/antfly/test_checkpoint_verifier_archive.py).
+Live runs check the eight [v0.3.12 public proof files](#offline-enrollment-recovery)
+before dispatch and include them in the resume checks. The auditor
+requires the original release identifier and proof digest in the report.
 The seventh runs the [two paging cases](#verify-statement-proof-paging).
 The auditor checks both range rosters and rejects any store identity
 shared by the two clusters.
@@ -14856,6 +14859,13 @@ The full local server suite and the `checkpoint-verifier-archive` focus
 require the same checks. Use the candidate CLI with the frozen public
 proofs and [released catalog fixtures](pkg/antfly/src/metadata/testdata/v0.3.12/README.md).
 This focus runs without a separate release executable.
+
+The runner fingerprints both JSON files, four committed batches and
+two snapshots before and after the tests. Replacing a file with identical
+bytes during the run invalidates the result. `released_proofs.version`
+identifies the writer. `released_proofs.sha256` is the SHA-256 of the
+canonical JSON map from each filename to its file digest. A selected
+case that uses only generated fixtures does not issue this receipt.
 
 | Fixture | Input | Cases |
 | --- | --- | ---: |

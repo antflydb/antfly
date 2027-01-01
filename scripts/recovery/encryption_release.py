@@ -323,7 +323,9 @@ def _enrollment(report, pins):
 def _verifier_archive(report, pins):
     cases = local.expected_cases(local.VERIFIER_ARCHIVE)
     require_matrix(report, f"local-loopback/{local.VERIFIER_FOCUS}", pins, cases)
-    drill_report.require_fields(report)
+    if report.get("released_proofs") != local.released_proof_receipt():
+        raise ValueError("invalid released proof fixture evidence")
+    drill_report.require_fields(report, "released_proofs")
 
 
 def _statement_pages(report, pins):
@@ -456,6 +458,8 @@ def _drill_sources():
                 and path.name in {"pyproject.toml", "uv.lock", "pytest.ini"}
             ):
                 sources[f"{area}/{path.name}"] = path
+    for name, path in local.released_proof_sources().items():
+        sources[f"proof/v{local.RELEASED_CLI_VERSION}/{name}"] = path
     return sources
 
 
@@ -506,6 +510,9 @@ def qualify(
     # the first disposable volume or publishing any progress.
     candidate = rolling.packaged_executable(binary)
     inputs, pins, engine = _components(candidate, component_log)
+    # Stop before starting clusters if the archived public proof files are
+    # missing or different. An offline audit uses the pinned receipt instead.
+    local.released_proof_inputs()
     generations = _input_generations(inputs, pins)
     if checkpoint_dir is None:
         if resume_sha256 is not None or max_age_seconds is not None:

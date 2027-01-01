@@ -32,6 +32,7 @@ from recovery import evidence, operation_control
 from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
+    _copy_proof_vectors,
     _drill_envelope,
     _engine_results,
     _release_drills,
@@ -702,6 +703,19 @@ def test_migration_matrix_refuses_replayed_archives(original, reused):
         migration.validate_migrations(subset)
 
 
+def test_live_release_checks_public_proofs_before_any_dispatch(tmp_path, monkeypatch):
+    root = _copy_proof_vectors(tmp_path, monkeypatch)
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    (root / "fk-ack.batch").unlink()
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("started a drill before checking the historical receipts")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    with pytest.raises(ValueError, match="released proof"):
+        gate.qualify(binary, log)
+
+
 @pytest.mark.parametrize("problem", ["alias", "non-executable", "directory"])
 def test_live_release_checks_enrollment_binary_before_dispatch(
     tmp_path, monkeypatch, problem
@@ -1266,6 +1280,25 @@ def test_checkpoint_rejects_a_replaced_fixture_before_resuming(
     assert list(last.parent.iterdir()) == [last]
 
 
+def test_checkpoint_rejects_replaced_released_proof_before_resume(
+    tmp_path, monkeypatch
+):
+    root = _copy_proof_vectors(tmp_path, monkeypatch)
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    original = root / "fk-pending.snapshot"
+    scratch = root / "replacement"
+    scratch.write_bytes(original.read_bytes())
+    scratch.replace(original)
+
+    def no_dispatch(*args):
+        pytest.fail("resumed against a different released proof generation")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    with pytest.raises(ValueError, match="inconsistent release checkpoint inputs"):
+        gate.qualify(binary, log, **options)
+    assert list(last.parent.iterdir()) == [last]
+
+
 @pytest.mark.parametrize("checkpointed", [False, True])
 @pytest.mark.parametrize("change", ["add", "remove", "rewrite", "replace"])
 def test_source_change_during_a_drill_stops_before_next_dispatch(
@@ -1629,8 +1662,11 @@ def test_release_audit_rejects_unknown_evidence_in_every_drill(release, name):
         gate.audit(binary, log, path, digest, 3600)
 
 
-def test_audit_accepts_an_archived_non_executable_candidate(release):
+def test_audit_accepts_an_archived_non_executable_candidate(release, monkeypatch):
     binary, log, path, report = release
+    # The trusted report identifies the historical vectors. Its auditor
+    # only needs the archived inputs, even on a host without the fixtures.
+    monkeypatch.setattr(gate.local, "ROOT", path.parent / "no-worktree")
     archived = binary.rename(binary.with_name("archived"))
     archived.chmod(0o400)
     digest = _save_report(path, report)
@@ -1757,6 +1793,9 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("missing-catalog", "incomplete QuePaxa catalog snapshot rotation"),
         ("missing-archive", "inconsistent release inputs"),
         ("partial-archive", "mismatched package evidence"),
+        ("missing-proof-set", "released proof"),
+        ("other-proof-set", "released proof"),
+        ("other-writer", "released proof"),
         ("missing-page", "incomplete statement page evidence"),
         ("wrong-page-backend", "invalid statement page evidence"),
         ("wrong-page-group", "invalid statement page evidence"),
@@ -1813,6 +1852,12 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         del report["verifier_archive"]
     elif change == "partial-archive":
         report["verifier_archive"]["passed"].pop()
+    elif change == "missing-proof-set":
+        del report["verifier_archive"]["released_proofs"]
+    elif change == "other-proof-set":
+        report["verifier_archive"]["released_proofs"]["sha256"] = "3" * 64
+    elif change == "other-writer":
+        report["verifier_archive"]["released_proofs"]["version"] = "candidate"
     elif change in (
         "missing-page",
         "wrong-page-backend",
