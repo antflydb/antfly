@@ -242,6 +242,12 @@ pub const Model = struct {
         return .{ .owner = .{ .native = store }, .compute = cb, .weight_bytes = weight_bytes };
     }
 
+    /// Whether a checkpoint tensor is one of the encoder's matrices, which
+    /// Metal keeps as one F16 copy each: rank two under the audio tower.
+    fn halfEncoderMatrix(name: []const u8, dtype: @import("backends/tensor.zig").DType, shape: []const i64) bool {
+        return dtype == .f32 and shape.len == 2 and std.mem.startsWith(u8, name, "model.audio_tower.");
+    }
+
     fn openMetal(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: []const []const u8) !OpenedBackend {
         if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
         const store = try allocator.create(MetalWeights);
@@ -257,13 +263,18 @@ pub const Model = struct {
         source.* = null;
         errdefer compute_factory.closeMetalWeights(allocator, store);
         var weight_bytes: usize = 0;
+        // The encoder's F32 matrices load as one F16 copy each; the
+        // classifier, projection and upsampler stay F32.
+        const safetensors = tensor_store.singleSafetensorsReader();
+        const convert = safetensors != null and platform.env.getenv("ANTFLY_AB_PARAKEET_METAL_F16") == null;
         for (names) |name| {
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
-            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
-            weight_bytes += ref.byte_len;
+            const half = convert and if (safetensors.?.header.tensors.get(name)) |meta| halfEncoderMatrix(name, meta.dtype, meta.shape) else false;
+            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref, .convert_f16 = half });
+            weight_bytes += if (half) ref.byte_len / 2 else ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
         try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
