@@ -26,6 +26,11 @@ const manifest_mod = @import("manifest.zig");
 const weight_source_mod = @import("weight_source.zig");
 const DType = @import("../backends/tensor.zig").DType;
 const gguf_mod = @import("../gguf/root.zig");
+/// The descriptor behind a mapped tensor file; freestanding builds map none.
+fn mappedFileFd(region: ?c_file.MmapRegion) ?std.posix.fd_t {
+    return if (comptime builtin.os.tag == .freestanding) null else if (region) |mapped| mapped.fd else null;
+}
+
 const c_file = if (builtin.os.tag == .freestanding) struct {
     pub const MmapRegion = struct {
         data: []u8 = &.{},
@@ -881,7 +886,7 @@ fn ggufGetTensor(self: *GgufStore, name: []const u8) !weight_source_mod.LoadedWe
             .raw_owned = false,
             .raw_mmap_backed = self.mmap_region != null,
             .raw_mmap_source_bytes = if (self.mmap_region != null) self.rawData() else null,
-            .raw_file_fd = if (self.mmap_region) |region| region.fd else null,
+            .raw_file_fd = mappedFileFd(self.mmap_region),
             .allocator = self.allocator,
         };
     } else null;
@@ -960,7 +965,7 @@ fn ggufGetQuantizedStorageRef(self: *GgufStore, tensor_ref: *const LazyTensorRef
         .raw_owned = false,
         .raw_mmap_backed = self.mmap_region != null,
         .raw_mmap_source_bytes = if (self.mmap_region != null) self.rawData() else null,
-        .raw_file_fd = if (self.mmap_region) |region| region.fd else null,
+        .raw_file_fd = mappedFileFd(self.mmap_region),
         .allocator = self.allocator,
     };
 }
