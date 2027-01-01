@@ -241,7 +241,7 @@ pub const ModelSpec = struct {
         if (!models.sameConnection(self.model, next)) return error.InvalidEnrichmentExecutionConfig;
         const name = next;
         if (std.mem.eql(u8, self.provider, "antfly")) {
-            if (!immutableAntflyModel(name)) return error.InvalidEnrichmentExecutionConfig;
+            if (!validAntflyModel(name)) return error.InvalidEnrichmentExecutionConfig;
         } else if (std.mem.eql(u8, self.provider, "cloudflare")) {
             const cloudflare = @import("antfly_reader_config").cloudflare;
             switch (self.kind) {
@@ -498,6 +498,19 @@ pub const Request = struct {
     max_encoded_bytes_per_attachment: ?usize = null,
 };
 
+/// A model name follows the active installation. An explicit revision must
+/// still be enforceable by registry selection, never silently downgraded.
+pub fn validAntflyModel(name: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, name, '@') != null) return immutableAntflyModel(name);
+    const id = if (std.mem.startsWith(u8, name, "hf:")) name[3..] else name;
+    if (name.len > 256 or !models.validName(id) or std.mem.startsWith(u8, id, "connections/")) return false;
+    var components = std.mem.splitScalar(u8, id, '/');
+    while (components.next()) |part| {
+        if (part[0] == ':' or part[part.len - 1] == ':' or std.mem.indexOf(u8, part, "::") != null) return false;
+    }
+    return true;
+}
+
 pub fn immutableAntflyModel(model: ?[]const u8) bool {
     const raw = model orelse return false;
     const name = if (std.mem.startsWith(u8, raw, "hf:")) raw[3..] else raw;
@@ -536,9 +549,19 @@ pub const ProducedBatch = struct {
     execution: inference_work.ExecutionReport,
     /// Revision of the model actually dispatched, bound by an immutable model
     /// reference or a server-enforced capability lease. Discovery metadata and
-    /// model_revision_pinning alone cannot populate this field. Null means the
-    /// producer cannot prove execution identity; callers must not reuse output.
+    /// model_revision_pinning alone cannot populate this field.
     executed_model_revision: ?[32]u8 = null,
+    /// An adapter can attest to dispatching the configured selector without
+    /// claiming a weight revision. Only compatible recipes may reuse it.
+    executed_selector: bool = false,
+    observed_model_revision: ?[32]u8 = null,
+
+    pub fn matchesExecution(self: *const @This(), caps: inference_work.InferenceCapabilities) bool {
+        if (caps.model_revision) |expected|
+            return std.meta.eql(expected, self.executed_model_revision orelse return false);
+        return self.executed_selector and self.executed_model_revision == null and
+            std.meta.eql(self.observed_model_revision, caps.observed_model_revision);
+    }
 
     /// Validate the complete producer envelope against the logical requests
     /// that own its results. Execution telemetry is request-scoped at this
@@ -625,6 +648,9 @@ pub const Producer = struct {
     invocation_context: InvocationContext = .{},
 
     pub const VTable = struct {
+        /// Supports selector-level acknowledgement when discovery cannot
+        /// bind execution to a revision. Opaque adapters default to serial.
+        reports_selector: bool = false,
         /// All callbacks verify a terminal stop when requested.
         verifies_generation_completion: bool = false,
         produce: *const fn (ptr: *anyopaque, alloc: Allocator, request: Request) anyerror![]u8,
@@ -1879,6 +1905,24 @@ test "content aware OCR rotation follows reader and transcriber dispatch default
     try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseInvocation(a,
         \\{"type":"generator","config":{"provider":"openai"}}
     , policy));
+}
+
+test "content aware OCR model rotation preserves rolling names across non-vector adapters" {
+    const a = std.testing.allocator;
+    inline for (.{ "reader", "transcriber", "extractor", "generator", "decision" }) |kind| {
+        const cfg = if (comptime std.mem.eql(u8, kind, "decision")) "{\"decider\":{\"model\":\"org/before\"}}" else "{\"provider\":\"antfly\",\"model\":\"org/before\"}";
+        const raw = "{\"type\":\"" ++ kind ++ "\",\"config\":" ++ cfg ++ "}";
+        var result = try parseInvocation(a, raw, "{\"invocation_model\":\"org/after:fp16\"}");
+        defer result.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, result.config_json, "\"org/after:fp16\"") != null);
+        try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseInvocation(a, raw, "{\"invocation_model\":\"org/after@bad\"}"));
+    }
+    try std.testing.expect(validAntflyModel("reader"));
+    try std.testing.expect(!validAntflyModel("hf:"));
+    for ([_][]const u8{ "hf:.", "hf:connections/alias", "owner/:variant", "owner/name::v" }) |bad|
+        try std.testing.expect(!validAntflyModel(bad));
+    try std.testing.expect(!validAntflyModel("reader@main"));
+    try std.testing.expect(!validAntflyModel("../reader"));
 }
 
 test "content aware OCR model rotation attributes the adapter before and after replacement" {

@@ -45,6 +45,24 @@ func pinnedReader(model string) bool {
 	return m != nil && m[1] != "." && m[1] != ".." && m[2] != "." && m[2] != ".."
 }
 
+var antflyModelName = regexp.MustCompile("^[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*$")
+
+func validAntflyModel(model string) bool {
+	if strings.Contains(model, "@") {
+		return pinnedReader(model)
+	}
+	name := strings.TrimPrefix(model, "hf:")
+	if len(model) > 256 || !antflyModelName.MatchString(name) || strings.Contains(name, "..") || strings.HasPrefix(name, "connections/") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "." || strings.HasPrefix(part, ":") || strings.HasSuffix(part, ":") || strings.Contains(part, "::") {
+			return false
+		}
+	}
+	return true
+}
+
 var errMigrationSourcePending = errors.New("source index publication pending")
 
 var originalPipeline = corpusPipeline{corpusUnits, corpusChunks, corpusTextIndex, corpusUnitsIndex}
@@ -68,8 +86,8 @@ func visualPipeline(index string) (corpusPipeline, error) {
 	return p, nil
 }
 
-// Resolve reuse to a concrete immutable reference before registering the
-// producer. A later OCR migration cannot silently change caption provenance.
+// Copy the selector as supplied, including any explicit revision. A later
+// replacement of the OCR recipe cannot change this caption recipe.
 func configureCaptions(units map[string]any, model, recovery, inference, secret, executor, format, providerName, revision string, tokens int) error {
 	if tokens < 1 || tokens > 8192 {
 		return fmt.Errorf("caption tokens must be in 1..8192")
@@ -92,7 +110,7 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 		ocr, _ := config["ocr"].(map[string]any)
 		reader, _ := ocr["reader"].(map[string]any)
 		if reader["provider"] != "antfly" {
-			return fmt.Errorf("primary requires a pinned Antfly reader")
+			return fmt.Errorf("primary requires an Antfly reader")
 		}
 		if reader["api_url"] != nil || reader["url"] != nil {
 			if inference == "" {
@@ -119,15 +137,15 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 		return fmt.Errorf("unsupported caption format for %s", executor)
 	}
 	if providerName == "antfly" {
-		if revision != "" || !pinnedReader(model) {
-			return fmt.Errorf("provide a pinned caption model or resolve primary/recovery")
+		if revision != "" || !validAntflyModel(model) {
+			return fmt.Errorf("provide an Antfly caption model or resolve primary/recovery")
 		}
 	} else {
 		if inference != "" || secret != "" {
 			return fmt.Errorf("Antfly inference routing options cannot be used with external providers")
 		}
 		if !validCaptionIdentity(providerName+"/"+model, revision) || model == "" {
-			return fmt.Errorf("external captioning requires a model and --caption-revision")
+			return fmt.Errorf("invalid external caption model or deployment revision")
 		}
 		// The server validates task capabilities and provider-specific settings.
 		valid := oapi.GeneratorProvider(providerName).Valid()
@@ -195,11 +213,11 @@ func runMigration(args []string, output io.Writer) error {
 	coverage := f.String("coverage", "complete", "PDF publication policy (complete or available)")
 	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, build, attach, validate, promote or restore")
 	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
-	caption := f.String("caption-model", "", "For captions_<version>, primary, recovery or pinned model")
+	caption := f.String("caption-model", "", "For captions_<version>, primary, recovery or model")
 	executor := f.String("caption-executor", "", "reader or generator (direct models default to generator)")
 	format := f.String("caption-format", "", "grounding, regions or page")
 	provider := f.String("caption-provider", "antfly", "Caption provider")
-	revision := f.String("caption-revision", "", "External deployment revision")
+	revision := f.String("caption-revision", "", "Optional external deployment revision")
 	tokens := f.Int("caption-tokens", 1024, "Caption output budget per page")
 	var options corpusIndexOptions
 	reader := options.bindReaderFlags(f)
@@ -226,8 +244,8 @@ func runMigration(args []string, output io.Writer) error {
 		case "grounding", "content-aware", "detector-model", "preserve-from":
 			if *action != "stage" || strings.HasPrefix(*suffix, "captions_") {
 				errFlag = fmt.Errorf("--%s requires a literal PDF stage", option.Name)
-			} else if option.Name == "detector-model" && !pinnedReader(options.DetectorModel) {
-				errFlag = fmt.Errorf("--detector-model requires a pinned Antfly detector")
+			} else if option.Name == "detector-model" && !validAntflyModel(options.DetectorModel) {
+				errFlag = fmt.Errorf("--detector-model requires an Antfly detector")
 			}
 		case "batch-size", "from-key", "to-key":
 			if *action != "start" {
@@ -705,7 +723,7 @@ func pipelineTextIndex(raw []byte, artifact string) bool {
 }
 
 func validCaptionIdentity(model, revision string) bool {
-	if len(model)+len(revision)+1 > 512 || model == "" || strings.ContainsAny(model, "@ \t\n\r") || len(revision) != 40 && len(revision) != 64 {
+	if len(model)+len(revision)+1 > 512 || model == "" || strings.ContainsAny(model, "@ \t\n\r") || revision != "" && len(revision) != 40 && len(revision) != 64 {
 		return false
 	}
 	for _, c := range revision {

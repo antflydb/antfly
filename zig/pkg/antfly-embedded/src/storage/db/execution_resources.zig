@@ -2109,7 +2109,7 @@ pub const GeneratedEmbeddingMemo = struct {
         var sparse_generations = self.sparse_generations.iterator();
         while (sparse_generations.next()) |entry| {
             const provider = sparse_provider orelse return error.MissingSparseEmbedder;
-            try provider.withRequestContext(self.context).requireRevision(self.alloc, entry.key_ptr.*, entry.value_ptr.revision);
+            try provider.withRequestContext(self.context).withGeneration(entry.value_ptr.*).requireRevision(self.alloc, entry.key_ptr.*, entry.value_ptr.revision);
         }
     }
 

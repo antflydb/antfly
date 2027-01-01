@@ -275,8 +275,11 @@ pub fn main(init: std.process.Init) !void {
         generator_calls: usize = 0,
         embed_calls: usize = 0,
         revisioned: bool = false,
+        exercise_overlap: bool = false,
         webp_only: bool = false,
         prefetch_entered: std.atomic.Value(usize) = .init(0),
+        detector_entered: std.atomic.Value(usize) = .init(0),
+        const detector = "integration/detector";
 
         fn provider(self: *@This()) managed_embedder.AntflyProvider {
             return .{
@@ -287,6 +290,7 @@ pub fn main(init: std.process.Init) !void {
                 .embed_dense_parts = embedParts,
                 .read_encoded_images = readEncodedImages,
                 .read_encoded_images_reported = readEncodedImagesReported,
+                .checks_reader_publication = true,
                 .read_encoded_images_reported_with_context = readEncodedImagesReportedWithContext,
                 .model_capabilities_with_context = modelCapabilitiesWithContext,
                 .generate_messages_with_attachments = generateMessagesWithAttachments,
@@ -301,12 +305,20 @@ pub fn main(init: std.process.Init) !void {
         fn readEncodedImagesReportedWithContext(ptr: *anyopaque, result_alloc: std.mem.Allocator, model: []const u8, request: readers.EncodedRequest, context: managed_embedder.RequestContext) !readers.BatchResult {
             try context.check();
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.revisioned) {
-                _ = self.prefetch_entered.fetchAdd(1, .acq_rel);
+            if (self.exercise_overlap) {
+                const actual: [32]u8 = @splat(if (request.task == .detect) 2 else 1);
+                if (self.revisioned) {
+                    if (!std.meta.eql(context.expected_reader_publication orelse return error.MissingReaderGuard, actual)) return error.ModelArtifactsChanging;
+                } else if (context.expected_reader_publication != null) return error.UnexpectedReaderGuard;
+                if (request.task == .detect) {
+                    _ = self.detector_entered.fetchAdd(1, .acq_rel);
+                } else {
+                    _ = self.prefetch_entered.fetchAdd(1, .acq_rel);
+                }
                 const deadline = @import("antfly_platform").time.monotonicNs() + 10 * std.time.ns_per_s;
-                // The first speculative page cannot complete until its peer
-                // enters the provider. Refilling after join would time out.
-                while (self.prefetch_entered.load(.acquire) < 2) {
+                // One slot must reach the primary while the other is still
+                // detecting. A serial refill or stand-alone reader cannot pass.
+                while (self.prefetch_entered.load(.acquire) < @as(usize, if (request.task == .detect) 1 else 2) or self.detector_entered.load(.acquire) == 0) {
                     try context.check();
                     if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.IntegrationPrefetchNotOverlapped;
                     @import("antfly_platform").time.yieldNow();
@@ -318,12 +330,12 @@ pub fn main(init: std.process.Init) !void {
         fn modelCapabilities(
             ptr: *anyopaque,
             _: std.mem.Allocator,
-            _: []const u8,
+            model: []const u8,
             task: inference_work.Task,
         ) !inference_work.InferenceCapabilities {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{
-                .model_revision = if (self.revisioned) @as([32]u8, @splat(1)) else null,
+                .model_revision = if (self.revisioned) @as([32]u8, @splat(if (std.mem.eql(u8, model, detector)) 2 else 1)) else null,
                 .model_revision_pinning = self.revisioned,
                 .task = task,
                 .input_modalities = switch (task) {
@@ -418,11 +430,13 @@ pub fn main(init: std.process.Init) !void {
         ) ![]readers.Result {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             _ = self.read_calls.fetchAdd(1, .monotonic);
-            if (!std.mem.eql(u8, model, "multistage-integration") and
-                !std.mem.eql(u8, model, "integration/multistage-integration@1111111111111111111111111111111111111111"))
+            const detecting = request.task == .detect;
+            if (detecting != std.mem.eql(u8, model, detector)) return error.InvalidIntegrationDetectorModel;
+            if (!detecting and !std.mem.eql(u8, model, "multistage-integration") and
+                !std.mem.eql(u8, model, "integration/multistage-integration"))
                 return error.InvalidIntegrationReaderModel;
-            if (request.images.len == 0 or request.images.len > 8 or request.prompt == null or
-                !std.mem.eql(u8, request.prompt.?, "<OCR>"))
+            if (request.images.len == 0 or request.images.len > 8 or
+                (if (detecting) request.prompt != null else !std.mem.eql(u8, request.prompt orelse "", "<OCR>")))
                 return error.InvalidIntegrationReaderBatch;
             for (request.images) |image| {
                 if (self.webp_only) {
@@ -444,10 +458,12 @@ pub fn main(init: std.process.Init) !void {
                 if (width < 20 or height < 20) return error.InvalidIntegrationReaderImage;
                 const text = try result_alloc.dupe(
                     u8,
-                    "First line: native document reading.\nSecond line: invoice total 123.45.",
+                    if (detecting) "" else "First line: native document reading.\nSecond line: invoice total 123.45.",
                 );
                 errdefer result_alloc.free(text);
-                const regions = try readers.cloneRegions(result_alloc, &.{
+                const regions = try readers.cloneRegions(result_alloc, if (detecting) &.{
+                    .{ .text = "", .bbox = .{ 3, 4, 12, 16 }, .coordinate_space = "image_pixels_top_left", .confidence = 0.98 },
+                } else &.{
                     .{ .text = "First line: native document reading.", .bbox = .{ @floatFromInt(width / 20), @floatFromInt(height / 10), @floatFromInt(width - width / 20), @floatFromInt(height / 5 * 2) }, .coordinate_space = "image_pixels_top_left" },
                     .{ .text = "Second line: invoice total 123.45.", .bbox = .{ @floatFromInt(width / 20), @floatFromInt(height - height / 5 * 2), @floatFromInt(width - width / 20), @floatFromInt(height - height / 10) }, .coordinate_space = "image_pixels_top_left" },
                 });
@@ -613,12 +629,21 @@ pub fn main(init: std.process.Init) !void {
     // Force WebP through capability discovery, speculative rendering and the
     // encoded reader. The preceding runs cover the PNG-only contract.
     local.webp_only = true;
-    local.revisioned = true;
-    const bounded_runtime = try asset_producer_runtime.Runtime.createOwned(alloc, io_impl.io(), .{ .antfly_provider = local.provider() });
-    const bounded_producer = bounded_runtime.ownedProducer();
-    defer bounded_producer.deinit(alloc);
-    try enrichment_runtime.runNativeDocumentPreparationIntegration(alloc, io_impl.io(), fixture.reader_two_lines_scanned_pdf, bounded_producer);
-    if (local.read_calls.load(.monotonic) != 8 or local.prefetch_entered.load(.acquire) != 4) return error.IntegrationPrefetchRepeatedInference;
+    local.exercise_overlap = true;
+    for ([_]bool{ true, false }) |revisioned| {
+        local.revisioned = revisioned;
+        local.prefetch_entered.store(0, .release);
+        local.detector_entered.store(0, .release);
+        const prior = local.read_calls.load(.monotonic);
+        const bounded_runtime = try asset_producer_runtime.Runtime.createOwned(alloc, io_impl.io(), .{ .antfly_provider = local.provider() });
+        const bounded_producer = bounded_runtime.ownedProducer();
+        defer bounded_producer.deinit(alloc);
+        try enrichment_runtime.runNativeDocumentPreparationIntegration(alloc, io_impl.io(), fixture.reader_two_lines_scanned_pdf, bounded_producer);
+        // Documents two and four share pixels. Reuse only the validated
+        // detection, keeping all four independent primary reads.
+        if (local.read_calls.load(.monotonic) != prior + 5 or local.prefetch_entered.load(.acquire) != 4 or local.detector_entered.load(.acquire) != 1)
+            return error.IntegrationPrefetchRepeatedInference;
+    }
 }
 
 fn requiredEnv(name: [*:0]const u8) ![]const u8 {

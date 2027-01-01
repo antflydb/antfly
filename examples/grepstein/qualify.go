@@ -150,7 +150,7 @@ func (f ocrFailure) guidance() string {
 		case "output_limit", "ReadOutputTruncated":
 			advice = "A recovery crop reached the output limit. Inspect for repetition and review smaller crops"
 		case "unpinned_reader":
-			advice = "Pin the OCR reader revision before enabling region recovery"
+			advice = "Use an Antfly OCR reader for region recovery. Older servers may require an explicit revision"
 		}
 	case "RenderWorkerMemoryLimitExceeded", "RenderBatchAdmissionExceeded":
 		advice = "Check render memory and batch size. Test a smaller pixel bound on a sample"

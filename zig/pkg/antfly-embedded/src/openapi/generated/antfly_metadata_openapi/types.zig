@@ -1339,9 +1339,9 @@ pub const ArtifactModelReplacement = struct {
     role: ?[]const u8 = null,
     /// Existing provider for this role.
     provider: []const u8,
-    /// Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+    /// Provider model ID. An Antfly registry model accepts an optional inline @ pin.
     model: []const u8,
-    /// Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision.
+    /// Optional registry or hosted caption deployment revision. Omit when the ID includes a version.
     revision: ?[]const u8 = null,
     reprocess: ?ModelReprocessOptions = null,
 

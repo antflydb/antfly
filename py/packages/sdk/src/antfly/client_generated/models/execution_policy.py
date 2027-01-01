@@ -29,7 +29,7 @@ class ExecutionPolicy:
                 framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
                 adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own
                 budgets. Changing this setting preserves accepted artifacts.
-            max_ocr_recovery_regions (int | Unset): Opt in to bounded region reads after a pinned PDF reader truncates a
+            max_ocr_recovery_regions (int | Unset): Opt in to bounded region reads after an Antfly PDF reader truncates a
                 page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and
                 corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing
                 this execution limit preserves published generations.

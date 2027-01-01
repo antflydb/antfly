@@ -218,7 +218,16 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				t.Fatal("missing CAS guards or rewrote the document")
 			}
 			if head, ok := ledger[headKey]; ok {
-				if len(tx.Read) < 5 || tx.Read[4].Table != "decisions" || tx.Read[4].Version != "42" || !strings.HasSuffix(tx.Read[4].Key, ":event:"+head.Event) {
+				// Evidence guards come from a map. A side-journal decision
+				// can add more guards in either order.
+				found := false
+				for _, guard := range tx.Read[4:] {
+					if guard.Table == "decisions" && guard.Version == "42" && strings.HasSuffix(guard.Key, ":event:"+head.Event) {
+						found = true
+						break
+					}
+				}
+				if !found {
 					t.Fatal("missing private decision read guard")
 				}
 			}

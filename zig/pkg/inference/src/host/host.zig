@@ -470,6 +470,7 @@ const ModelCapabilitiesRequest = struct {
 };
 
 const ReadImagesRequest = struct {
+    expected_reader_publication: ?[32]u8 = null,
     model: []const u8,
     request: readers.Request,
 };
@@ -1359,7 +1360,9 @@ pub fn linkedInferenceInvokeProvider(context: *const inference_bridge.ProviderIn
         .read_images => blk: {
             var parsed = try std.json.parseFromSlice(ReadImagesRequest, alloc, request_json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
-            const result = try state.node.readImagesDirectWithControl(alloc, parsed.value.model, parsed.value.request, execution_control);
+            var read_control = execution_control;
+            read_control.expected_reader_publication = parsed.value.expected_reader_publication;
+            const result = try state.node.readImagesDirectWithControl(alloc, parsed.value.model, parsed.value.request, read_control);
             defer {
                 for (result) |*item| readers.deinitResult(alloc, item);
                 alloc.free(result);
@@ -1398,12 +1401,14 @@ pub fn linkedInferenceInvokeProvider(context: *const inference_bridge.ProviderIn
                 );
                 try validateEncodedReadCapabilities(read_capabilities, encoded_request);
             }
+            var read_control = execution_control;
+            read_control.expected_reader_publication = decoded.metadata.value.expected_reader_publication;
             if (operation == .read_encoded_images_reported and state.read_encoded_images_override == null) {
                 var batch = try state.node.readEncodedImagesReportedDirectWithControl(
                     alloc,
                     decoded.metadata.value.model,
                     encoded_request,
-                    execution_control,
+                    read_control,
                 );
                 defer batch.deinit(alloc);
                 break :blk try std.json.Stringify.valueAlloc(alloc, batch, .{});
@@ -1415,7 +1420,7 @@ pub fn linkedInferenceInvokeProvider(context: *const inference_bridge.ProviderIn
                     alloc,
                     decoded.metadata.value.model,
                     encoded_request,
-                    execution_control,
+                    read_control,
                 );
                 break :result batch.items;
             };
@@ -1495,6 +1500,7 @@ pub fn linkedInferenceInvokeProvider(context: *const inference_bridge.ProviderIn
                     alloc,
                     decoded.metadata.value.model,
                     raster_request,
+                    decoded.metadata.value.expected_reader_publication,
                     deadline_ns,
                     executor_cancellation,
                 );
@@ -3350,8 +3356,9 @@ fn localModelCapabilitiesInScope(
         result.model_aware_chunking_v1 = true;
         result.dense_output = if (manifest.denseEmbeddingOutput()) |shape| .{ .native_dimensions = shape.native_dimensions, .minimum_dimensions = shape.minimum_dimensions } else null;
     }
-    // Only a receipt-backed, immutable reader may share speculative results.
-    if (task == .read and std.mem.indexOfScalar(u8, model, '@') != null)
+    // Observation of the current installation, including a rolling alias.
+    // A speculative invocation must recheck it at the actual read boundary.
+    if (task == .read)
         result.model_revision = selected.publication;
     if (task == .embed or task == .generate) {
         // Identity inspection reads the receipt/manifest, never model weights.

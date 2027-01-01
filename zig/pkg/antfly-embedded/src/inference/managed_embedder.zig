@@ -383,6 +383,9 @@ pub const AntflyProvider = struct {
 
     document_json: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, bool, RequestContext) anyerror![]u8 = null,
 
+    /// Context-aware image reads check the selected installation before dispatch.
+    checks_reader_publication: bool = false,
+
     pub fn decideJson(self: AntflyProvider, alloc: std.mem.Allocator, body: []const u8, context: ?RequestContext) ![]u8 {
         const callback = self.decide_json orelse return error.UnsupportedDecisionProvider;
         return AntflyProviderBoundary.call("decide_json", self.boundary_dispatch, callback, .{ self.ptr, alloc, body, context });
@@ -1411,7 +1414,7 @@ pub const ManagedEmbedder = struct {
             .ptr = self,
             .clone_for_indexes_fn = cloneDenseForIndexes,
             .dense_embed_fn = embedDense,
-            .computation_key_fn = documentComputationKey,
+            .computation_namespace_fn = documentComputationNamespace,
             .dense_embed_batch_fn = embedDenseBatch,
             .dense_embed_batch_planned_fn = embedDenseBatchPlanned,
             .dense_embed_parts_fn = embedDenseParts,
@@ -1652,7 +1655,6 @@ pub const ManagedEmbedder = struct {
             const base = try queryCacheKeyForEntry(&self.entry, domain, scope, text);
             if (!self.entry.remote_query_workload) return base;
             const lease = self.entry.planned_embedding_lease orelse return error.QueryEmbeddingNotCacheable;
-            const caps = lease.capabilities orelse return error.QueryEmbeddingNotCacheable;
             const routing_scope = lease.scope_digest orelse return error.QueryEmbeddingNotCacheable;
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(&base);
@@ -1660,11 +1662,20 @@ pub const ManagedEmbedder = struct {
             // cache contract as an unversioned embedding endpoint. Keep that
             // namespace distinct from every advertised physical revision.
             hash.update(&routing_scope);
+            // A successful legacy lookup can establish the route without
+            // a catalog. Bound reuse by the same absolute TTL as aliases.
+            // An absent plan or an unknown scope is still uncacheable.
+            const caps = lease.capabilities orelse {
+                if (lease.routing_token != null or lease.descriptor_revision != null) return error.QueryEmbeddingNotCacheable;
+                hash.update(&.{2});
+                return hash.finalResult();
+            };
             if (!self.cacheHasFixedExpiration()) {
                 hash.update(&.{1});
                 hash.update(&caps.model_revision.?);
             } else {
                 hash.update(&.{0});
+                if (caps.observed_model_revision orelse caps.model_revision) |seen| hashQueryCacheField(&hash, &seen);
                 if (lease.descriptor_revision) |descriptor| hash.update(descriptor.slice());
             }
             return hash.finalResult();
@@ -1816,10 +1827,10 @@ pub const ManagedEmbedder = struct {
             error.OutOfMemory => return err,
             else => return null,
         };
-        return cacheRevisionFromModel(ptr, a, name, capabilities.model_revision orelse return null);
+        return cacheRevisionFromModel(ptr, a, name, capabilities.model_revision orelse capabilities.observed_model_revision);
     }
 
-    fn cacheRevisionFromModel(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, model: [32]u8) !?[32]u8 {
+    fn cacheRevisionFromModel(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, model: ?[32]u8) !?[32]u8 {
         const self: *ManagedEmbedder = @ptrCast(@alignCast(ptr));
         const entry = self.findArtifactEntry(name) orelse return error.EmbeddingIndexNotFound;
         const endpoint = managedEmbeddingEndpointIdentity(entry);
@@ -1845,7 +1856,10 @@ pub const ManagedEmbedder = struct {
         hasher.final(&endpoint_digest);
         return try @import("antfly_resolver").fingerprint(a, .{
             endpoint_digest,
-            model,
+            // A null revision is an operator-managed compatible space.
+            // Keep it distinct even from an all-zero physical revision.
+            model != null,
+            model orelse @as([32]u8, @splat(0)),
             entry.input_type,
             entry.query_input_type,
             entry.document_input_type,
@@ -1894,21 +1908,20 @@ pub const ManagedEmbedder = struct {
         return capabilities.model_revision;
     }
 
-    fn documentComputationKey(ptr: *anyopaque, name: []const u8, text: []const u8, dims: u32) !?[32]u8 {
+    fn documentComputationNamespace(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, planned: ?inference_work.CapabilityLease) !?[32]u8 {
         const self: *ManagedEmbedder = @ptrCast(@alignCast(ptr));
         const entry = self.findArtifactEntry(name) orelse return null;
         if (entry.sparse or entry.declaresMedia()) return null;
-        const revision = (try cacheRevision(ptr, self.alloc, name)) orelse return null;
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(&revision);
-        hashQueryCacheField(&hasher, "dense-document-computation-v1");
-        hashQueryCacheField(&hasher, EmbeddingTaskType.retrieval_document.canonical());
-        hashQueryCacheField(&hasher, entry.truncate);
-        hashQueryCacheU64(&hasher, dims);
-        hashQueryCacheField(&hasher, text);
-        var digest: [32]u8 = undefined;
-        hasher.final(&digest);
-        return digest;
+        const lease = planned orelse return cacheRevision(ptr, a, name);
+        const caps = lease.capabilities;
+        const revision = if (caps) |c| c.model_revision orelse c.observed_model_revision else null;
+        const base = (try cacheRevisionFromModel(ptr, a, name, revision)) orelse return null;
+        if (lease.scope_digest == null and lease.descriptor_revision == null) return base;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&base);
+        if (lease.scope_digest) |scope| hashQueryCacheField(&hash, &scope);
+        if (lease.descriptor_revision) |descriptor| hashQueryCacheField(&hash, descriptor.slice());
+        return hash.finalResult();
     }
 
     fn recoveryIdentity(ptr: *anyopaque, embedding_name: []const u8) ?db_embedder.RecoveryIdentity {
@@ -6720,6 +6733,7 @@ fn discoverRemoteEmbeddingLease(entry: *const ManagedEmbeddingEntry, http: *http
     // executor can pin it. Keep those routes usable, but never stamp their
     // unqualified outputs as results of that immutable generation.
     if (lease.capabilities) |*caps| if (!caps.model_revision_pinning) {
+        caps.observed_model_revision = caps.model_revision;
         caps.model_revision = null;
     };
     return lease;
@@ -6747,7 +6761,9 @@ fn resolvePlannedRemoteEmbeddingLease(
     const revision = planned.descriptor_revision orelse return error.InferenceCapabilitiesStale;
     var execution = try discoverRemoteEmbeddingLease(entry, http, placement_headers);
     const discovered_revision = execution.descriptor_revision orelse return error.InferenceCapabilitiesStale;
-    if (execution.routing_token == null or !std.mem.eql(u8, revision.slice(), discovered_revision.slice())) {
+    if (execution.routing_token == null or !std.mem.eql(u8, revision.slice(), discovered_revision.slice()) or
+        !sameTextWindowContract(planned, execution))
+    {
         // The caller records the generation it planned before dispatch.
         return error.InferenceCapabilitiesStale;
     }
@@ -8001,6 +8017,7 @@ fn sameTextWindowContract(prior: remote_capabilities.CapabilityLease, current: r
     const old_model = if (old_caps) |caps| caps.model_revision else null;
     const new_model = if (new_caps) |caps| caps.model_revision else null;
     if (!std.meta.eql(old_model, new_model)) return false;
+    if (!std.meta.eql(if (old_caps) |c| c.observed_model_revision else null, if (new_caps) |c| c.observed_model_revision else null)) return false;
     if (old_model != null and old_caps.?.model_revision_pinning and new_caps.?.model_revision_pinning) {
         return old_caps.?.output == new_caps.?.output and
             old_caps.?.result_cardinality == new_caps.?.result_cardinality and
@@ -12564,6 +12581,10 @@ pub fn testSparseCacheRevision() !void {
     const initial = (try dense_port.cache_revision_fn.?(dense_port.ptr, std.testing.allocator, "semantic_idx")).?;
     const derive = dense_port.cache_revision_from_model_fn.?;
     // Deriving the identity requires no provider capability callback.
+    const namespace = dense_port.computation_namespace_fn.?;
+    const alias = (try namespace(dense_port.ptr, std.testing.allocator, "semantic_idx", .{ .capabilities = null })).?;
+    try std.testing.expect(!std.meta.eql(alias, initial));
+    try std.testing.expect(!std.meta.eql(alias, (try derive(dense_port.ptr, std.testing.allocator, "semantic_idx", @splat(0))).?));
     managed.entries[0].antfly_provider.?.model_capabilities = null;
     try std.testing.expectEqual(initial, (try derive(dense_port.ptr, std.testing.allocator, "semantic_idx", @splat(7))).?);
     managed.entries[0].antfly_provider.?.model_capabilities = Local.capabilities;
@@ -13149,6 +13170,19 @@ test "managed embedder query cache keys follow the pinned remote generation and 
     const alias = try prepared.cacheKey(.principal, "alice", "same text");
     try std.testing.expect(!std.mem.eql(u8, &rerouted, &alias));
     try std.testing.expectEqual(alias, try prepared.cacheKey(.principal, "alice", "same text"));
+    prepared.entry.planned_embedding_lease.?.capabilities.?.observed_model_revision = @splat(1);
+    const observed = try prepared.cacheKey(.principal, "alice", "same text");
+    try std.testing.expect(prepared.cacheHasFixedExpiration() and !std.meta.eql(alias, observed));
+    prepared.entry.planned_embedding_lease.?.capabilities.?.observed_model_revision = @splat(2);
+    try std.testing.expect(!std.meta.eql(observed, try prepared.cacheKey(.principal, "alice", "same text")));
+    try std.testing.expect(prepared.entry.planned_embedding_lease.?.capabilities.?.model_revision == null);
+    prepared.entry.planned_embedding_lease = .{ .capabilities = null, .scope_digest = @splat(4) };
+    const legacy = try prepared.cacheKey(.principal, "alice", "same text");
+    try std.testing.expect(prepared.cacheHasFixedExpiration() and !std.meta.eql(alias, legacy));
+    try std.testing.expectEqual(legacy, try prepared.cacheKey(.principal, "alice", "same text"));
+    try std.testing.expect(!std.meta.eql(legacy, try prepared.cacheKey(.principal, "bob", "same text")));
+    prepared.entry.planned_embedding_lease.?.scope_digest = null;
+    try std.testing.expectError(error.QueryEmbeddingNotCacheable, prepared.cacheKey(.principal, "alice", "same text"));
 }
 
 test "managed embedder cold activation precedes default probe and query inference budgets" {

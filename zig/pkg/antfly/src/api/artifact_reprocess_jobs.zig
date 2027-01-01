@@ -1530,9 +1530,10 @@ pub const ModelChange = struct {
                 original = if (slot == 1 and !ocr.object.contains("recovery_generator")) try text(ocr, "recovery_model") else try text(spec, "model");
             }
             if (visual and !std.mem.eql(u8, self.provider, "antfly")) {
-                if (self.role != .captioner or self.revision == null) return error.InvalidModel;
+                if (self.role != .captioner or std.mem.indexOfScalar(u8, self.model, '@') != null) return error.InvalidModel;
                 visual_provider = self.provider;
-                original = try std.fmt.allocPrint(arena, "{s}@{s}", .{ original, try text(ocr, "caption_revision") });
+                if (ocr.object.contains("caption_revision"))
+                    original = try std.fmt.allocPrint(arena, "{s}@{s}", .{ original, try text(ocr, "caption_revision") });
             }
         } else {
             if (r.selection == .needs_review or (pdf and r.selection == .previous_model)) return error.InvalidSelection;
@@ -1707,7 +1708,8 @@ test "model rotation binds hosted caption and detector selectors to the outgoing
     const recipe = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "visual_descriptions", .generator = generator, .caption_revision = pin } } }, .{});
     const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "caption", .kind = "asset", .producer_json = recipe }} }, .{});
     var change = ModelChange{ .role = .captioner, .provider = "openai", .model = "new", .reprocess = .{ .selection = .previous_model } };
-    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "caption", 0));
+    const unpinned = (try change.prepare(a, catalog, "caption", 0)).?;
+    try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(db_mod.types.ModelRotation.bind(false, "openai/old@" ++ pin, recipe, "new", ""), 1), unpinned.job.?.model_binding.?);
     change.revision = pin;
     const update = (try change.prepare(a, catalog, "caption", 0)).?;
     try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(db_mod.types.ModelRotation.bind(false, "openai/old@" ++ pin, recipe, "new@" ++ pin, ""), 1), update.job.?.model_binding.?);

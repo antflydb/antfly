@@ -432,7 +432,7 @@ components:
         caption_revision:
           type: string
           pattern: '^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$'
-          description: Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead.
+          description: Optional external deployment revision. Antfly selectors accept an optional inline revision.
         prompt:
           type: string
           description: Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.
@@ -442,7 +442,7 @@ components:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
         recovery_model:
           type: string
-          description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+          description: Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
         detector:
           $ref: '#/components/schemas/DocumentExtractionReaderConfig'
         content_aware:
@@ -450,10 +450,10 @@ components:
           description: Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
         preserve_from:
           type: string
-          description: Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+          description: Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires an Antfly reader. Disagreements require review.
         compare_with:
           type: array
-          description: Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+          description: Frozen PDF producers used only to flag literal disagreements during grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
           minItems: 1
           maxItems: 4
           uniqueItems: true
@@ -1409,7 +1409,7 @@ components:
           type: integer
           minimum: 1
           maximum: 8
-          description: "Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations."
+          description: "Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations."
     IndexExecutionConfig:
       type: object
       additionalProperties: false

@@ -1248,7 +1248,7 @@ fn isBlankRange(text: []const u8, from: u32, to: u32) bool {
 pub const RenderPolicy = pdf.RenderPolicy;
 pub const ImageSamplingPolicy = pdf.ImageSamplingPolicy;
 /// Request provenance, separate from the attribution of the selected text.
-/// One recovery pass uses the same pinned recipe for all of its crops.
+/// One recovery pass uses the same configured selector for all of its crops.
 pub const Recovery = struct {
     configured_model_sha256: [64]u8,
     calls: u8,
@@ -2601,7 +2601,11 @@ pub const Config = struct {
     compare_with: []const []const u8 = &.{},
     recovery_render: ?struct { dpi: u16, pixels: u64, dimension: u32, sampling: pdf.ImageSamplingPolicy, resolution: pdf.RenderResolutionPolicy } = null,
     max_ocr_recovery_regions: ?u8 = null,
+    // Eligibility for normal OCR is independent from proof of a fixed
+    // revision. Only the latter can authorize a pin-based scan receipt.
+    antfly_ocr_reader: bool = false,
     pinned_ocr_reader: bool = false,
+
     ocr_recovery_model: []const u8 = "",
     ocr_executor: OcrExecutor = .reader,
     /// Resolved from the executor while parsing: readers own their task
@@ -2626,6 +2630,10 @@ pub const Config = struct {
     pdf_render_max_parallel_pages: usize = 1,
     pdf_render_max_inflight_pixels: u64 = 50_000_000,
     pdf_render_max_inflight_bytes: usize = 256 * 1024 * 1024,
+
+    pub fn usesAntflyReader(self: *const Config) bool {
+        return self.antfly_ocr_reader or self.pinned_ocr_reader;
+    }
 
     pub fn deinit(self: *Config, alloc: Allocator) void {
         if (self.filename.len > 0) alloc.free(@constCast(self.filename));
@@ -2684,11 +2692,12 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
         const current = try std.json.parseFromSlice(struct { provider: []const u8 }, alloc, raw.*, .{ .ignore_unknown_fields = true });
         defer current.deinit();
         if (std.mem.eql(u8, current.value.provider, "antfly")) break :blk try alloc.dupe(u8, model);
-        const pin = std.mem.lastIndexOfScalar(u8, model, '@') orelse return error.InvalidEnrichmentExecutionConfig;
-        const rev = model[pin + 1 ..];
-        if (pin == 0 or (rev.len != 40 and rev.len != 64)) return error.InvalidEnrichmentExecutionConfig;
-        for (rev) |c| if (!std.ascii.isHex(c)) return error.InvalidEnrichmentExecutionConfig;
-        wire_model = model[0..pin];
+        if (std.mem.lastIndexOfScalar(u8, model, '@')) |pin| {
+            const rev = model[pin + 1 ..];
+            if (pin == 0 or (rev.len != 40 and rev.len != 64)) return error.InvalidEnrichmentExecutionConfig;
+            for (rev) |c| if (!std.ascii.isHex(c)) return error.InvalidEnrichmentExecutionConfig;
+            wire_model = model[0..pin];
+        }
         break :blk try std.fmt.allocPrint(alloc, "{s}/{s}", .{ current.value.provider, model });
     } else try alloc.dupe(u8, model);
     errdefer alloc.free(next);
@@ -2702,7 +2711,7 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
         }
         alloc.free(raw.*);
         raw.* = invocation;
-    } else if (!recovery or !config.pinned_ocr_reader or !@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidEnrichmentExecutionConfig;
+    } else if (!recovery or !config.usesAntflyReader() or !@import("asset_producer.zig").validAntflyModel(model)) return error.InvalidEnrichmentExecutionConfig;
     if (!recovery) {
         if (config.ocr_quality.configured_reader.len > 0) config.ocr_quality.configured_reader = next;
         if (config.ocr_quality.grounded_reader.len > 0) config.ocr_quality.grounded_reader = next;
@@ -2793,7 +2802,7 @@ test "content aware OCR generator rotation binds the credentialed adapter and re
     try std.testing.expect(std.mem.indexOf(u8, effectiveOcrConfigJson(config), "\"model\":\"wrapper\"") != null);
 }
 
-test "recovery model requires immutable reader pins and inherits effective invocation settings" {
+test "content aware OCR recovery respects user selectors and inherits effective invocation settings" {
     const alloc = std.testing.allocator;
     const primary = "acme/main@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const fallback = "acme/detector@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2809,8 +2818,22 @@ test "recovery model requires immutable reader pins and inherits effective invoc
     try std.testing.expectEqualStrings("http://example.test/inference", parsed.value.object.get("api_url").?.string);
     try std.testing.expectEqual(@as(i64, 64), parsed.value.object.get("max_tokens").?.integer);
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, primary) != null);
-    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ primary ++ "\"},\"recovery_model\":\"acme/mutable\"}}"));
-    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"acme/mutable\"},\"recovery_model\":\"" ++ fallback ++ "\"}}"));
+    var rolling = try parseConfig(alloc,
+        \\{"ocr":{"reader":{"provider":"antfly","model":"acme/mutable"},"recovery_model":"large","content_aware":true,"prompt":"grounding","detector":{"provider":"antfly","model":"det"}}}
+    );
+    defer rolling.deinit(alloc);
+    try std.testing.expect(rolling.usesAntflyReader() and !rolling.pinned_ocr_reader);
+    try applyExecutionPolicy(alloc, &rolling,
+        \\{"ocr_reader_model":"reader","ocr_recovery_model":"fallback","ocr_detector_model":"det-v2"}
+    );
+    try std.testing.expectEqualStrings("reader", rolling.ocr_model);
+    try std.testing.expectEqualStrings("det-v2", rolling.detector_model);
+    const alternate = (try recoveryReaderConfigAlloc(alloc, rolling)).?;
+    defer alloc.free(alternate);
+    try std.testing.expect(std.mem.indexOf(u8, alternate, "\"fallback\"") != null);
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc,
+        \\{"ocr":{"reader":{"provider":"antfly","model":"acme/mutable"},"recovery_model":"acme/large@bad"}}
+    ));
 }
 
 test "document extraction parses explicit render resolution policy" {
@@ -3691,21 +3714,22 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
         if (ocr.contains("prompt") or producer.contains("prompt") or ocr.contains("quality") or config.ocr_recovery_model.len != 0 or
             object.contains("transcription") or std.mem.eql(u8, provider, "apple")) return error.InvalidDocumentExtractionConfig;
         if (std.mem.eql(u8, provider, "antfly")) {
-            if (ocr.contains("caption_revision") or !@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidDocumentExtractionConfig;
+            if (ocr.contains("caption_revision") or !@import("asset_producer.zig").validAntflyModel(model)) return error.InvalidDocumentExtractionConfig;
         } else {
             // Keep provider-native names on the wire. The declared pin is
             // operator metadata, never a claim of installation verification.
-            const rev = ocr.get("caption_revision") orelse return error.InvalidDocumentExtractionConfig;
-            if (rev != .string or (rev.string.len != 40 and rev.string.len != 64)) return error.InvalidDocumentExtractionConfig;
-            for (rev.string) |c| if (!std.ascii.isHex(c)) return error.InvalidDocumentExtractionConfig;
             for (model) |c| if (c <= ' ' or c == 0x7f or c == '@') return error.InvalidDocumentExtractionConfig;
-            const pinned = try std.fmt.allocPrint(alloc, "{s}/{s}@{s}", .{ provider, model, rev.string });
-            if (pinned.len > 512) {
-                alloc.free(pinned);
+            const identity = if (ocr.get("caption_revision")) |rev| blk: {
+                if (rev != .string or (rev.string.len != 40 and rev.string.len != 64)) return error.InvalidDocumentExtractionConfig;
+                for (rev.string) |c| if (!std.ascii.isHex(c)) return error.InvalidDocumentExtractionConfig;
+                break :blk try std.fmt.allocPrint(alloc, "{s}/{s}@{s}", .{ provider, model, rev.string });
+            } else try std.fmt.allocPrint(alloc, "{s}/{s}", .{ provider, model });
+            if (identity.len > 512) {
+                alloc.free(identity);
                 return error.InvalidDocumentExtractionConfig;
             }
             alloc.free(model);
-            config.ocr_model = pinned;
+            config.ocr_model = identity;
         }
         if (config.ocr_executor == .generator) {
             for ([_][]const u8{ "generator", "output_schema", "instructions", "output", "batch", "tools", "tool_choice", "tool_name", "tool_output", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
@@ -3715,6 +3739,10 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
         if (format != .string) return error.InvalidDocumentExtractionConfig;
         const instruction: []const u8 = if (std.mem.eql(u8, format.string, "page")) visual.page_prompt else if (std.mem.eql(u8, format.string, "regions")) visual.prompt else if (config.ocr_executor == .reader and std.mem.eql(u8, format.string, "grounding")) "grounding" else return error.InvalidDocumentExtractionConfig;
         if (config.native_text.captions.regions.len > 0 and std.mem.eql(u8, format.string, "page")) return error.InvalidDocumentExtractionConfig;
+        // Borrow only after external provider qualification has finalized
+        // the owned model string. Keep the selector separate from any
+        // installation the reader reports for this particular image.
+        config.ocr_quality.configured_reader = config.ocr_model;
         config.ocr_quality.caption_regions = config.native_text.captions.regions;
         config.ocr_prompt = try alloc.dupe(u8, instruction);
     }
@@ -3846,11 +3874,12 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const nested = config.ocr_executor.nested(&producer);
     config.ocr_config_json = try producerConfigJsonAlloc(alloc, producer, if (nested == null) &config.ocr_model else null);
     if (nested) |adapter| config.ocr_model = try alloc.dupe(u8, try producerModelName(adapter.*));
-    config.pinned_ocr_reader = reader != null and std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
-        @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
+    config.antfly_ocr_reader = reader != null and std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
+        @import("asset_producer.zig").validAntflyModel(config.ocr_model);
+    config.pinned_ocr_reader = config.antfly_ocr_reader and @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
     if (ocr.get("recovery_model")) |model| {
-        if (!config.pinned_ocr_reader or model != .string or
-            !@import("asset_producer.zig").immutableAntflyModel(model.string))
+        if (!config.usesAntflyReader() or model != .string or
+            !@import("asset_producer.zig").validAntflyModel(model.string))
             return error.InvalidDocumentExtractionConfig;
         config.ocr_recovery_model = try alloc.dupe(u8, model.string);
     }
@@ -3885,13 +3914,13 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
     }
-    // Visual captions have their own pinned identity and can replace the
+    // Visual captions have their own configured identity and can replace the
     // owned model string during parsing. Never borrow it for literal OCR.
     if (config.ocr_mode != .visual_descriptions) config.ocr_quality.configured_reader = config.ocr_model;
     if (config.content_aware and reader != null and std.mem.eql(u8, config.ocr_prompt, "grounding")) config.ocr_quality.grounded_reader = config.ocr_model;
     config.native_text.corroborate_scans = config.pinned_ocr_reader and config.ocr_quality.grounded_reader.len != 0;
     if (ocr.contains("preserve_from") or ocr.contains("compare_with")) {
-        if (!config.pinned_ocr_reader or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
+        if (!config.usesAntflyReader() or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
         if (ocr.get("preserve_from")) |reference| config.preserve_from = try literalProducerName(alloc, reference);
         if (ocr.get("compare_with")) |references| {
             if (references != .array or references.array.items.len == 0 or references.array.items.len > Config.max_comparisons) return error.InvalidDocumentExtractionConfig;
@@ -9098,7 +9127,7 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     try std.testing.expect(!std.mem.eql(u8, before, fingerprint));
 }
 
-test "visual descriptions require independent pinned PDF producers" {
+test "content aware OCR visual descriptions support rolling and fixed PDF producers" {
     const a = std.testing.allocator;
     const prefix = "{\"route_preset\":\"explicit_only\",\"routes\":[{\"extractor\":{\"type\":\"pdf\"}}],\"ocr\":{\"mode\":\"visual_descriptions\",";
     const pin = "@0123456789abcdef0123456789abcdef01234567";
@@ -9108,7 +9137,12 @@ test "visual descriptions require independent pinned PDF producers" {
         defer config.deinit(a);
         try std.testing.expectEqual(OcrMode.visual_descriptions, config.ocr_mode);
         try std.testing.expect(config.ocr_prompt.len > 0);
-        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, head ++ "\"}}}"));
+        var rolling = try parseConfig(a, head ++ "\"}}}");
+        defer rolling.deinit(a);
+        try std.testing.expectEqualStrings(model, rolling.ocr_model);
+        try applyExecutionPolicy(a, &rolling, "{\"ocr_reader_model\":\"next\"}");
+        try std.testing.expectEqualStrings("next", rolling.ocr_model);
+        try std.testing.expectEqualStrings("next", rolling.ocr_quality.configured_reader);
     }
 }
 
@@ -9127,6 +9161,15 @@ test "content aware OCR visual descriptions keep external provider model names s
     try std.testing.expectEqualStrings("openai/next@" ++ pin, config.ocr_model);
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "\"model\":\"next\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, pin) == null);
+    try applyExecutionPolicy(a, &config, "{\"ocr_reader_model\":\"rolling\"}");
+    try std.testing.expectEqualStrings("openai/rolling", config.ocr_model);
+    try std.testing.expectEqualStrings("openai/rolling", config.ocr_quality.configured_reader);
+    try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "\"model\":\"rolling\"") != null);
+    var plain = try parseConfig(a,
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_format":"page","generator":{"provider":"openai","model":"rolling"}}}
+    );
+    defer plain.deinit(a);
+    try std.testing.expectEqualStrings(config.ocr_model, plain.ocr_model);
 }
 
 test "visual descriptions cannot override the pinned generator or use constrained output" {
@@ -9213,7 +9256,7 @@ test "content aware OCR detail caps are independent of the primary and full-page
     }
 }
 
-test "content aware OCR literal preservation requires a pinned grounded reader and physical producer" {
+test "content aware OCR literal preservation requires an Antfly grounded reader and physical producer" {
     const a = std.testing.allocator;
     const reader =
         \\{"ocr":{"reader":{"provider":"antfly","model":"org/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"content_aware":true,"prompt":"grounding","preserve_from":
@@ -9244,7 +9287,7 @@ test "content aware OCR literal preservation requires a pinned grounded reader a
         try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, reader ++ bad ++ "}}"));
     }
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a,
-        \\{"ocr":{"reader":{"provider":"antfly","model":"fixture"},"content_aware":true,"prompt":"grounding","preserve_from":"units"}}
+        \\{"ocr":{"reader":{"provider":"openai","model":"fixture"},"content_aware":true,"prompt":"grounding","preserve_from":"units"}}
     ));
 }
 
@@ -9299,7 +9342,7 @@ test "content aware OCR model rotation changes the invocation without changing t
     const recipe = "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"owner/read" ++ pin ++ "\",\"api_url\":\"https://inference.example\"},\"recovery_model\":\"owner/recover" ++ pin ++ "\",\"content_aware\":true,\"prompt\":\"grounding\"}}";
     var cfg = try parseConfig(a, recipe);
     defer cfg.deinit(a);
-    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_reader_model\":\"owner/unstable\"}"));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_reader_model\":\"owner/unstable@bad\"}"));
     try applyExecutionPolicy(a, &cfg, "{\"ocr_reader_model\":\"owner/new" ++ pin ++ "\",\"ocr_recovery_model\":\"owner/large" ++ pin ++ "\",\"max_output_tokens_per_item\":8192}");
     try std.testing.expectEqualStrings("owner/new" ++ pin, cfg.ocr_quality.grounded_reader);
     try std.testing.expectEqualStrings("owner/new" ++ pin, cfg.ocr_model);
@@ -9353,5 +9396,5 @@ test "content aware OCR standalone transcription replacement does not require a 
     defer cfg.deinit(a);
     try applyExecutionPolicy(a, &cfg, "{\"invocation_model\":\"owner/next@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}");
     try std.testing.expect(std.mem.indexOf(u8, cfg.transcription_config_json, "owner/next@") != null);
-    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_detector_model\":\"owner/det\"}"));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_detector_model\":\"owner/det@bad\"}"));
 }

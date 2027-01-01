@@ -61,19 +61,17 @@ def advance(queue):
   One tick can audit a finished batch and submit its successor immediately.
   It cannot chain through multiple submissions.
 
-## Pinned document readers
+## Document readers and detectors
 
-For a fresh PDF append with `--grounding`, independent content-aware reads
-can now prepare the next primary while the owner finishes the current
-document. One lookahead shares the existing two slots, admission limits and
-cancellation. The owner alone runs recovery, publication and cursor advancement.
-Detector, comparison and preservation dependencies stay with the owner.
-A revision-matched, nonretryable truncated or unresolved page goes straight
-to foreground recovery evaluation without repeating the primary read.
-A missing or changed model generation leaves execution on the ordinary path.
-Both local discovery and the remote reader catalog use the validated install
-receipt generation for immutable selectors. Remote reuse also requires the
-capability lease and descriptor revision. Bare names carry no such promise.
+For independent PDF appends with `--grounding`, one upcoming document
+can use the other preparation slot while the owner finishes its current
+page. A detector can run on CPU during another document's GPU call. Recovery
+uses the validated regions and crop plan. Publication remains ordered.
+Comparison and preservation depend on owner state and stay on the owner.
+A terminal truncated or unresolved result goes directly to recovery.
+Use plain model names to follow the provider or pins for exact replay.
+Check the actual model metadata and rejection counts. A one-request server
+may refuse a simultaneous call even when both client slots are ready.
 
 Compare disjoint cohorts matched by document length and page type, with
 `ANTFLY_ENRICHMENT_DOCUMENT_PREFETCH=false` and the default enabled. Record
@@ -83,6 +81,29 @@ between batches and memory pressure. Compare source digests, page text,
 identifiers, coordinates and review flags before increasing capacity.
 The native PDF integration probe uses a synchronized test reader and checks
 that each request is consumed once in order. It cannot measure GPU throughput.
+
+### Paired CUDA smoke test
+
+We replayed the same six single-page PDFs in fresh standalone databases on
+Glowworm (GB10). The stripped v0.3.x development build included detector
+lookahead. This measurement predates the changes for unversioned model
+names. A loopback relay supplied process-bound leases for installed revisions
+and recorded request intervals. Paddle ran on CPU and LightOnOCR on CUDA.
+After warmup, the first pass ran in the order below and the second reversed it.
+
+| Pipeline | Lookahead off | Lookahead on | Calls per pass |
+| --- | ---: | ---: | --- |
+| 0.8B with 4B recovery | 89.31 s | 66.26 s | 6 primary, 5 recovery |
+| v6 tiny then 0.8B with 4B recovery | 69.18 s | 65.48 s | 6 detector, 6 primary, 11 recovery |
+| 4B alone | 28.64 s | 21.06 s | 6 primary |
+
+The initial one-slot run saw 18 HTTP 503 responses. With two concurrent
+requests and a 96 work-unit limit the paired run had no HTTP failures.
+Detector calls overlapped GPU reads for 1.49 seconds. Within each pipeline,
+transcript hashes, quality flags, search probes and citation checks agreed across
+the two runs. A successful request could still produce truncated OCR. These
+short runs establish overlap on this sample. Quality and steady-state
+throughput need separate measurements before changing the default recipe.
 
 ## Footer recovery
 
