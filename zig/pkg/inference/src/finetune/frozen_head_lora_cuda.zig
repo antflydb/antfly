@@ -116,15 +116,17 @@ pub const Trainer = struct {
     delta: Buffer = .{},
     rank_rows: Buffer = .{},
     rank_gradient: Buffer = .{},
-    loss_rows: Buffer = .{},
     scratch: Buffer = .{},
     host: cuda.HostBuffer = .{},
-    /// The planned optimizer step (`enablePlan`): null keeps the direct one.
+    /// The plan every readout and update runs on (set by `init`).
     planned: ?*Planned = null,
+    /// Clip the gradient norm of each planned update to this bound (0: no
+    /// clipping), on the device (`training_controls.Config.clipScale`).
+    max_grad_norm: f32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
-        ctx: *Context,
+        compute: *CudaCompute,
         blas: *Blas,
         head: ?Buffer,
         hidden: u32,
@@ -134,12 +136,14 @@ pub const Trainer = struct {
         cap: f32,
         seed: u64,
     ) !Trainer {
-        return initWithProjection(allocator, ctx, blas, head, hidden, vocab, rank, max_rows, .{ .softcapped_bf16 = cap }, seed);
+        return initWithProjection(allocator, compute, blas, head, hidden, vocab, rank, max_rows, .{ .softcapped_bf16 = cap }, seed);
     }
 
+    /// Every readout and update runs as plan entries over `compute`; the
+    /// trainer's context is the compute's.
     pub fn initWithProjection(
         allocator: std.mem.Allocator,
-        ctx: *Context,
+        compute: *CudaCompute,
         blas: *Blas,
         head: ?Buffer,
         hidden: u32,
@@ -165,6 +169,7 @@ pub const Trainer = struct {
                 .uncapped_f32 => try cuda.validateRegion(weight, head_bytes, 4),
             };
         } else if (projection == .uncapped_f32) return error.InvalidShape;
+        const ctx = &compute.ctx;
         var self: Trainer = .{
             .ctx = ctx,
             .blas = blas,
@@ -194,14 +199,13 @@ pub const Trainer = struct {
         for (initial) |*value| value.* = (2 * random.float(f32) - 1) * bound;
         self.a = try Parameter.init(allocator, ctx, a_count, initial);
         self.b = try Parameter.init(allocator, ctx, b_count, null);
-        const Slot = enum { workspace, rank_rows, rank_gradient, delta, base, loss };
+        const Slot = enum { workspace, rank_rows, rank_gradient, delta, base };
         const plan = try cuda.WorkspaceLayout(Slot).initAligned(.init(.{
             .workspace = 8 * 1024 * 1024,
             .rank_rows = rank_bytes,
             .rank_gradient = rank_bytes,
             .delta = logits_bytes,
             .base = if (head != null) logits_bytes else 0,
-            .loss = @as(usize, max_rows) * 4,
         }), 16);
         self.scratch = try Buffer.alloc(ctx, plan.bytes);
         const views = try plan.bindNamed(self.scratch);
@@ -210,8 +214,8 @@ pub const Trainer = struct {
         self.rank_gradient = views.get(.rank_gradient);
         self.delta = views.get(.delta);
         self.base_logits = views.get(.base);
-        self.loss_rows = views.get(.loss);
-        self.host = try cuda.HostBuffer.alloc(ctx, @max(self.loss_rows.len, 3 * @sizeOf(f32)));
+        self.host = try cuda.HostBuffer.alloc(ctx, 3 * @sizeOf(f32));
+        self.planned = try Planned.create(allocator, &self, compute);
         return self;
     }
 
@@ -230,7 +234,7 @@ pub const Trainer = struct {
     }
 
     pub fn evaluate(self: *Trainer, batch: Batch) !f64 {
-        return self.runReadout(batch, .score, .{});
+        return (try self.planned.?.run(self, batch, .score, .{}, 0, 0)).loss;
     }
 
     fn lossSchedule(self: *const Trainer) ops.TrainingLossSchedule {
@@ -238,27 +242,6 @@ pub const Trainer = struct {
             .uncapped_f32 => .uncapped,
             .softcapped_bf16 => |cap| if (self.blas.training_classic_bf16 != null and self.vocab >= 65536 and std.math.isFinite(1.0 / cap)) .wide_log_softmax else .fused,
         };
-    }
-
-    fn readLoss(self: *Trainer, rows: u32, delta: Buffer, base: Buffer, targets: Buffer) !f64 {
-        const cap: f32 = switch (self.projection) {
-            .uncapped_f32 => 1,
-            .softcapped_bf16 => |value| value,
-        };
-        try self.loss.lossAndVjp(self.ctx, delta, self.loss_rows, base, targets, rows, self.vocab, cap, switch (self.lossSchedule()) {
-            .uncapped => .uncapped,
-            .fused => .fused,
-            .wide_log_softmax => .wide_log_softmax,
-        });
-        const host = self.host.bytes()[0 .. @as(usize, rows) * 4];
-        try self.loss_rows.copyToHost(self.ctx, host);
-        try self.ctx.synchronize();
-        var total: f64 = 0;
-        for (std.mem.bytesAsSlice(f32, host)) |nll| {
-            if (!std.math.isFinite(nll)) return error.NonFiniteTrainingLoss;
-            total += nll;
-        }
-        return total / @as(f64, @floatFromInt(rows));
     }
 
     fn adapterAdjoint(self: *const Trainer, batch: Batch) linear_lora.Adjoint {
@@ -275,114 +258,30 @@ pub const Trainer = struct {
     /// supervised vocabulary loss. The frozen BF16 contraction reads rounded
     /// logit gradients and accumulates to F32. The LoRA branch stays F32.
     pub fn seedFeatureGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.runReadout(batch, .features, output);
+        return (try self.planned.?.run(self, batch, .features, output, 0, 0)).loss;
     }
 
+    /// The feature cotangent and the adapter gradients (`a.gradient`,
+    /// `b.gradient`) of the supervised loss.
     pub fn seedTrainingGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.runReadout(batch, .joint, output);
+        return (try self.planned.?.run(self, batch, .joint, output, 0, 0)).loss;
     }
 
-    fn runReadout(self: *Trainer, batch: Batch, mode: regions.ReadoutMode, output: Buffer) !f64 {
-        const program = if (self.plans.getPtrConst(mode).*) |*plan| plan else return error.UnsupportedFeatureAdjoint;
-        if (batch.rows == 0 or batch.rows > self.max_rows or (self.head != null and batch.projected.len != 0)) return error.InvalidShape;
-        const features = mode == .features or mode == .joint;
-        const count = if (features) try std.math.mul(u32, batch.rows, self.hidden) else 0;
-        const logit_count = if (features) try std.math.mul(u32, batch.rows, self.vocab) else 0;
-        var overflow: Buffer = .{};
-        defer overflow.free(self.ctx);
-        var backward = self.adapterAdjoint(batch);
-        if (features) {
-            try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
-                @as(usize, count) * 2, @as(usize, count) * 4, @as(usize, count) * 4,
-            }, .{ 2, 4, 4 }, 2);
-            // The rounded frozen gradient dies before the adapter input VJP.
-            const bytes = @as(usize, count) * 4;
-            if (bytes > self.base_logits.len) overflow = try Buffer.alloc(self.ctx, bytes);
-            backward.input = if (overflow.len != 0) overflow else try self.base_logits.borrowRange(0, bytes);
-        }
-        if (mode == .weights or mode == .joint) backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
-        const rule = if (mode != .score) try linear_lora.validate(backward) else null;
-        const lowering = linear_lora.Lowering{ .ctx = self.ctx, .blas = self.blas, .workspace = self.workspace };
-        const reg = std.EnumArray(regions.Readout, Buffer).init(.{
-            .x = batch.f32,
-            .frozen = self.merged_head orelse self.head orelse .{},
-            .a = self.a.values,
-            .b = self.b.values,
-            .labels = batch.targets,
-            .policy = .{},
-            .cached = batch.projected,
-            .base = self.base_logits,
-            .rank = self.rank_rows,
-            .delta = self.delta,
-            .seed = self.delta,
-            .frozen_dx = output,
-            .dz = self.rank_gradient,
-            .db = self.b.gradient,
-            .da = self.a.gradient,
-            .dx = backward.input,
-            .combined = output,
-        });
-        var loss: ?f64 = null;
-        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        for (program.steps()) |step| {
-            const dst = reg.get(step.dst);
-            const lhs = reg.get(step.args[0]);
-            const rhs = reg.get(step.args[1]);
-            switch (step.op) {
-                .frozen_projection => if (self.projection == .uncapped_f32)
-                    try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, self.hidden, self.vocab)
-                else
-                    try self.blas.matmulBf16WeightF32Out(self.ctx, dst, batch.bf16, rhs, self.workspace, batch.rows, self.hidden, self.vocab),
-                .linear => {
-                    const inner = step.dst == .rank;
-                    if (!inner and self.merged_head != null) {
-                        try self.loss.zeroF32(self.ctx, dst, try std.math.mul(u32, batch.rows, self.vocab));
-                        continue;
-                    }
-                    try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, if (inner) self.hidden else self.rank, if (inner) self.rank else self.vocab);
-                },
-                .vocabulary_loss_vjp => loss = try self.readLoss(batch.rows, lhs, rhs, reg.get(step.args[2])),
-                .frozen_projection_vjp => {
-                    const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
-                    try self.loss.convertF32(self.ctx, rounded, lhs, logit_count);
-                    _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(self.ctx, dst, rounded, rhs, self.workspace, batch.rows, self.hidden, self.vocab, .{});
-                },
-                .linear_input_vjp, .linear_weight_vjp => switch (step.dst) {
-                    inline .dz, .db, .da, .dx => |name| {
-                        if (name == .dx and self.merged_head != null) continue;
-                        const target = comptime std.meta.stringToEnum(graph.LowRank.Target, @tagName(name)).?;
-                        try lowering.contract(target, rule.?.product(target), dst, lhs, rhs);
-                    },
-                    else => unreachable,
-                },
-                .accumulate => if (self.merged_head == null) try self.loss.accumulateF32(self.ctx, lhs, rhs, count),
-                else => unreachable,
-            }
-        }
-        if (features) try self.ctx.synchronize();
-        return loss orelse error.InvalidTrainingGraph;
+    /// Run every readout as eager entries on the backend, without the plan
+    /// (the reference arm of the plan tests).
+    pub fn runUnplanned(self: *Trainer) void {
+        self.planned.?.unplanned = true;
     }
 
-    /// Run each later `train` as one planned step over `compute`, whose
-    /// context must be this trainer's: parameters, moments, gradients and
-    /// scratch stay plan-pinned across steps, the step count, gradient norms
-    /// and finite checks stay on the device, and the one host read is the
-    /// step's losses and norms at its end, so CUDA relaunches its frames.
-    /// A data-parallel group keeps the direct step.
-    pub fn enablePlan(self: *Trainer, allocator: std.mem.Allocator, compute: *CudaCompute) !void {
-        if (&compute.ctx != self.ctx) return error.InvalidTrainingBackend;
-        if (self.planned != null) return;
-        self.planned = try Planned.create(allocator, self, compute);
-    }
-
+    /// One update: the readout VJP, the gradient average over a data-parallel
+    /// group, the norms and the gated AdamW, all on the plan. Parameters,
+    /// moments, gradients and scratch stay plan-pinned across steps; the step
+    /// count, norms and finite checks stay on the device, and the one host
+    /// read is the step's losses and norms at its end, so CUDA relaunches its
+    /// frames.
     pub fn train(self: *Trainer, batch: Batch, step: u32, rate: f64) !struct { loss: f64, gradient_norm: f64 } {
         if (step == 0 or step > 16777216 or !validLearningRate(rate)) return error.InvalidOptimizerState;
-        if (self.planned) |planned| if (self.group == null) {
-            const result = try planned.step(self, batch, step, @floatCast(rate));
-            return .{ .loss = result.loss, .gradient_norm = result.gradient_norm };
-        };
-        var region = HeadUpdate{ .trainer = self, .batch = batch, .step = step, .rate = rate };
-        const result = try graph.Update.single(&region);
+        const result = try self.planned.?.run(self, batch, .weights, .{}, step, @floatCast(rate));
         return .{ .loss = result.loss, .gradient_norm = result.gradient_norm };
     }
 
@@ -403,10 +302,6 @@ pub const Trainer = struct {
         const norms = std.mem.bytesAsSlice(f32, host);
         for (norms) |value| if (!std.math.isFinite(value)) return error.NonFiniteTrainingGradient;
         return .{ .head = @sqrt(@as(f64, norms[0]) * norms[0] + @as(f64, norms[1]) * norms[1]), .extra = if (extra != null) norms[2] else 0 };
-    }
-
-    pub fn update(self: *Trainer, step: u32, rate: f64) !void {
-        try self.optimizer.run(self.ctx, 2, .{ self.a, self.b }, step, rate, null, 1);
     }
 
     pub fn verifyState(self: *Trainer) !void {
@@ -455,6 +350,8 @@ const Planned = struct {
     /// Batch operands wrapped once per device range and kept for the plan's
     /// life, so a step allocates nothing for its inputs.
     operands: std.AutoHashMapUnmanaged([2]usize, Operand) = .empty,
+    /// Issue the entries eagerly on the backend instead (`runUnplanned`).
+    unplanned: bool = false,
 
     const Pin = enum { a, b, da, db, ma, mb, va, vb, workspace, partial, base, rank, delta, dz, frozen, state, status, norms, losses };
 
@@ -499,7 +396,6 @@ const Planned = struct {
             self.raw.set(slot, raw);
             self.wrapped.set(slot, try self.plan.adopt(raw));
         }
-        cuda_readout.bindTrainingReadout(compute, .{ .blas = t.blas, .loss = &t.loss, .math = &t.math, .adamw = &t.optimizer.module });
         return self;
     }
 
@@ -529,7 +425,11 @@ const Planned = struct {
     }
 
     fn pin(self: *const Planned, p: Pin) !ops.CT {
-        return self.wrapped.get(p) orelse error.InvalidShape;
+        return self.pinned(p) orelse error.InvalidShape;
+    }
+
+    fn pinned(self: *const Planned, p: Pin) ?ops.CT {
+        return if (self.unplanned) self.raw.get(p) else self.wrapped.get(p);
     }
 
     /// One step's batch operand: named by its device range, so the same
@@ -537,6 +437,10 @@ const Planned = struct {
     const Operand = struct {
         raw: ?ops.CT = null,
         wrapped: ?ops.CT = null,
+
+        fn get(self: Operand, planned: *const Planned) ?ops.CT {
+            return if (planned.unplanned) self.raw else self.wrapped;
+        }
     };
 
     fn operand(self: *Planned, region: Buffer) !Operand {
@@ -553,10 +457,25 @@ const Planned = struct {
         return slot.value_ptr.*;
     }
 
-    fn step(self: *Planned, t: *Trainer, batch: Batch, step_number: u32, rate: f32) !struct { loss: f64, gradient_norm: f64 } {
-        const program = if (t.plans.getPtrConst(.weights).*) |*p| p else return error.UnsupportedFeatureAdjoint;
-        if (batch.rows == 0 or batch.rows > t.max_rows or (t.head != null and batch.projected.len != 0)) return error.InvalidShape;
-        if (step_number != self.device_step + 1) {
+    /// One readout of `mode` on the plan. `.weights` ends with the gradient
+    /// norms and the gated, device-stepped AdamW (averaged over a
+    /// data-parallel group first, clipped when `max_grad_norm` is set); the
+    /// others write only the loss rows and, for features and joint, the
+    /// feature cotangent `output`. One host read of the status at the end.
+    fn run(self: *Planned, t: *Trainer, batch: Batch, mode: regions.ReadoutMode, output: Buffer, step_number: u32, rate: f32) !struct { loss: f64, gradient_norm: f64 } {
+        const program = if (t.plans.getPtrConst(mode).*) |*p| p else return error.UnsupportedFeatureAdjoint;
+        // Exactly one logit source: the frozen head or the batch's cached logits.
+        if (batch.rows == 0 or batch.rows > t.max_rows or (t.head != null) == (batch.projected.len != 0)) return error.InvalidShape;
+        const features = mode == .features or mode == .joint;
+        const count: usize = if (features) try std.math.mul(u32, batch.rows, t.hidden) else 0;
+        if (features) {
+            try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{ count * 2, count * 4, count * 4 }, .{ 2, 4, 4 }, 2);
+            // The adapter input VJP and the rounded frozen gradient share the
+            // dead frozen logits.
+            if (count * 4 > t.base_logits.len) return error.InvalidShape;
+        }
+        const update = mode == .weights;
+        if (update and step_number != self.device_step + 1) {
             // A resumed or restarted schedule: the device count follows it.
             const state = try self.status.borrowRange((2 + @as(usize, t.max_rows)) * 4, 16);
             try state.copyFromHost(t.ctx, std.mem.sliceAsBytes(&[_]u32{ step_number - 1, 0, 0, 0 }));
@@ -564,50 +483,58 @@ const Planned = struct {
             self.device_step = step_number - 1;
         }
         var adjoint = t.adapterAdjoint(batch);
-        adjoint.weights = .{ .a = t.a.gradient, .b = t.b.gradient };
-        const rule = try linear_lora.validate(adjoint);
+        if (mode == .weights or mode == .joint) adjoint.weights = .{ .a = t.a.gradient, .b = t.b.gradient };
+        if (features) adjoint.input = try t.base_logits.borrowRange(0, count * 4);
+        const rule = if (mode != .score) try linear_lora.validate(adjoint) else null;
         const x = try self.operand(batch.f32);
         const x16 = try self.operand(batch.bf16);
         const labels = try self.operand(batch.targets);
         const cached = try self.operand(batch.projected);
         const merged: Operand = if (t.merged_head) |head| try self.operand(head) else .{};
+        const out: Operand = if (features) try self.operand(try output.borrowRange(0, count * 4)) else .{};
+        cuda_readout.bindTrainingReadout(self.compute, .{ .blas = t.blas, .loss = &t.loss, .math = &t.math, .adamw = &t.optimizer.module, .group = t.group });
         var key = std.hash.Wyhash.init(0x6672687374657031);
-        for ([_]usize{ batch.rows, batch.f32.ptr, batch.bf16.ptr, batch.targets.ptr, batch.projected.ptr, if (t.merged_head) |h| h.ptr else 0, @as(u32, @bitCast(rate)) }) |value|
+        for ([_]usize{
+            @backingInt(mode),                   batch.rows,                    batch.f32.ptr,                       batch.bf16.ptr,
+            batch.targets.ptr,                   batch.projected.ptr,           if (t.merged_head) |h| h.ptr else 0, @as(u32, @bitCast(rate)),
+            @as(u32, @bitCast(t.max_grad_norm)), @intFromBool(t.group != null), if (features) output.ptr else 0,
+        }) |value|
             key.update(std.mem.asBytes(&value));
-        const cb = self.plan.backend();
+        const cb = if (self.unplanned) self.eager else self.plan.backend();
         const rows: usize = batch.rows;
+        const base = self.pinned(.base);
         const reg = std.EnumArray(regions.Readout, ?ops.CT).init(.{
-            .x = x.wrapped,
-            .frozen = if (merged.wrapped) |m| m else self.wrapped.get(.frozen),
+            .x = x.get(self),
+            .frozen = if (merged.get(self)) |m| m else self.pinned(.frozen),
             .a = try self.pin(.a),
             .b = try self.pin(.b),
-            .labels = labels.wrapped,
+            .labels = labels.get(self),
             .policy = null,
-            .cached = cached.wrapped,
-            .base = self.wrapped.get(.base),
+            .cached = cached.get(self),
+            .base = base,
             .rank = try self.pin(.rank),
             .delta = try self.pin(.delta),
             .seed = try self.pin(.delta),
-            .frozen_dx = null,
+            .frozen_dx = out.get(self),
             .dz = try self.pin(.dz),
             .db = try self.pin(.db),
             .da = try self.pin(.da),
-            .dx = null,
-            .combined = null,
+            .dx = if (features) base else null,
+            .combined = out.get(self),
         });
-        self.plan.begin(key.final());
-        var ended = false;
+        if (!self.unplanned) self.plan.begin(key.final());
+        var ended = self.unplanned;
         errdefer if (!ended) self.plan.end() catch {};
+        const workspace = try self.pin(.workspace);
         for (program.steps()) |instruction| {
             const dst = reg.get(instruction.dst);
             const lhs = reg.get(instruction.args[0]);
             const rhs = reg.get(instruction.args[1]);
-            const workspace = try self.pin(.workspace);
             switch (instruction.op) {
                 .frozen_projection => try cb.trainingGemmF32(&.{
-                    .output = dst.?,
-                    .lhs = if (t.projection == .uncapped_f32) lhs.? else x16.wrapped.?,
-                    .rhs = rhs.?,
+                    .output = (try need(dst)),
+                    .lhs = if (t.projection == .uncapped_f32) (try need(lhs)) else (try need(x16.get(self))),
+                    .rhs = (try need(rhs)),
                     .workspace = workspace,
                     .kind = if (t.projection == .uncapped_f32) .weight_f32 else .weight_bf16,
                     .m = rows,
@@ -617,16 +544,16 @@ const Planned = struct {
                 .linear => {
                     const inner = instruction.dst == .rank;
                     if (!inner and t.merged_head != null) {
-                        try cb.trainingGemmF32(&.{ .output = dst.?, .lhs = dst.?, .rhs = dst.?, .workspace = workspace, .kind = .zero, .m = rows, .n = t.vocab, .k = 0 });
+                        try cb.trainingGemmF32(&.{ .output = (try need(dst)), .lhs = (try need(dst)), .rhs = (try need(dst)), .workspace = workspace, .kind = .zero, .m = rows, .n = t.vocab, .k = 0 });
                         continue;
                     }
-                    try cb.trainingGemmF32(&.{ .output = dst.?, .lhs = lhs.?, .rhs = rhs.?, .workspace = workspace, .kind = .weight_f32, .m = rows, .k = if (inner) t.hidden else t.rank, .n = if (inner) t.rank else t.vocab });
+                    try cb.trainingGemmF32(&.{ .output = (try need(dst)), .lhs = (try need(lhs)), .rhs = (try need(rhs)), .workspace = workspace, .kind = .weight_f32, .m = rows, .k = if (inner) t.hidden else t.rank, .n = if (inner) t.rank else t.vocab });
                 },
                 .vocabulary_loss_vjp => try cb.trainingVocabularyLossF32(&.{
-                    .seed = lhs.?,
+                    .seed = (try need(lhs)),
                     .losses = try self.pin(.losses),
-                    .base = rhs.?,
-                    .targets = reg.get(instruction.args[2]).?,
+                    .base = (try need(rhs)),
+                    .targets = (try need(reg.get(instruction.args[2]))),
                     .rows = rows,
                     .width = t.vocab,
                     .cap = switch (t.projection) {
@@ -635,32 +562,43 @@ const Planned = struct {
                     },
                     .schedule = t.lossSchedule(),
                 }),
+                .frozen_projection_vjp => try cb.trainingGemmF32(&.{ .output = (try need(dst)), .lhs = (try need(lhs)), .rhs = (try need(rhs)), .workspace = workspace, .scratch = (try need(base)), .kind = .input_gradient_bf16, .m = rows, .k = t.hidden, .n = t.vocab }),
                 .linear_input_vjp, .linear_weight_vjp => switch (instruction.dst) {
-                    inline .dz, .db, .da => |name| {
+                    inline .dz, .db, .da, .dx => |name| {
+                        if (name == .dx and t.merged_head != null) continue;
                         const target = comptime std.meta.stringToEnum(graph.LowRank.Target, @tagName(name)).?;
-                        const product = rule.product(target);
-                        try cb.trainingGemmF32(&.{ .output = dst.?, .lhs = lhs.?, .rhs = rhs.?, .workspace = workspace, .kind = .contract, .m = product.m, .n = product.n, .k = product.k, .transpose_left = product.transpose_left });
+                        const product = rule.?.product(target);
+                        try cb.trainingGemmF32(&.{ .output = (try need(dst)), .lhs = (try need(lhs)), .rhs = (try need(rhs)), .workspace = workspace, .kind = .contract, .m = product.m, .n = product.n, .k = product.k, .transpose_left = product.transpose_left });
                     },
                     else => return error.InvalidTrainingGraph,
                 },
+                .accumulate => if (t.merged_head == null) try cb.trainingGemmF32(&.{ .output = (try need(dst)), .lhs = (try need(reg.get(instruction.args[1]))), .rhs = (try need(dst)), .workspace = workspace, .kind = .accumulate, .m = rows, .n = t.hidden, .k = 0 }),
                 else => return error.InvalidTrainingGraph,
             }
         }
-        try cb.trainingNormsF32(&.{ .gradients = &.{ try self.pin(.da), try self.pin(.db) }, .results = try self.pin(.norms), .workspace = try self.pin(.partial) });
-        try cb.trainingAdamWStepF32(&.{
-            .weights = &.{ try self.pin(.a), try self.pin(.b) },
-            .grads = &.{ try self.pin(.da), try self.pin(.db) },
-            .m = &.{ try self.pin(.ma), try self.pin(.mb) },
-            .v = &.{ try self.pin(.va), try self.pin(.vb) },
-            .state = try self.pin(.state),
-            .checks = try self.pin(.status),
-            .check_count = 2 + rows,
-            .rate = rate,
-        });
+        if (update) {
+            const gradients = [_]ops.CT{ try self.pin(.da), try self.pin(.db) };
+            if (t.group != null) try cb.trainingAllReduceF32(&.{ .tensors = &gradients });
+            try cb.trainingNormsF32(&.{ .gradients = &gradients, .results = try self.pin(.norms), .workspace = try self.pin(.partial) });
+            try cb.trainingAdamWStepF32(&.{
+                .weights = &.{ try self.pin(.a), try self.pin(.b) },
+                .grads = &gradients,
+                .m = &.{ try self.pin(.ma), try self.pin(.mb) },
+                .v = &.{ try self.pin(.va), try self.pin(.vb) },
+                .state = try self.pin(.state),
+                .checks = try self.pin(.status),
+                .check_count = 2 + rows,
+                .rate = rate,
+                .norm_count = if (t.max_grad_norm > 0) 2 else 0,
+                .max_norm = t.max_grad_norm,
+            });
+        }
         const host = try cb.toFloat32(try self.pin(.status), self.allocator);
         defer self.allocator.free(host);
-        ended = true;
-        try self.plan.end();
+        if (!ended) {
+            ended = true;
+            try self.plan.end();
+        }
         const losses = host[2 .. 2 + rows];
         var total: f64 = 0;
         var finite = true;
@@ -671,6 +609,7 @@ const Planned = struct {
         // A non-finite check skipped the update on the device: the slots are
         // unchanged and the step count did not advance.
         if (!finite) return error.NonFiniteTrainingLoss;
+        if (!update) return .{ .loss = total / @as(f64, @floatFromInt(rows)), .gradient_norm = 0 };
         if (!std.math.isFinite(host[0]) or !std.math.isFinite(host[1])) return error.NonFiniteTrainingGradient;
         self.device_step = step_number;
         return .{
@@ -680,25 +619,7 @@ const Planned = struct {
     }
 };
 
-const HeadUpdate = struct {
-    trainer: *Trainer,
-    batch: Batch,
-    step: u32,
-    rate: f64,
-
-    pub fn lossAndVjp(self: *@This(), _: usize) !f64 {
-        return self.trainer.runReadout(self.batch, .weights, .{});
-    }
-    pub fn reduce(self: *@This(), comptime op: graph.Reduction) !void {
-        if (op != .mean) @compileError("expected mean of independent gradients");
-        const t = self.trainer;
-        if (t.group) |group| try group.average([_]Buffer{ t.a.gradient, t.b.gradient });
-    }
-    pub fn norm(self: *@This()) !f64 {
-        return self.trainer.gradientNorm();
-    }
-    pub fn apply(self: *@This()) !void {
-        try self.trainer.update(self.step, self.rate);
-        try self.trainer.ctx.synchronize();
-    }
-};
+/// A readout operand the batch or trainer must supply.
+fn need(value: ?ops.CT) !ops.CT {
+    return value orelse error.InvalidShape;
+}

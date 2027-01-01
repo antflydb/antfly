@@ -30101,3 +30101,140 @@ bar. The 0.8B is 22% above it, outside the bar.
   admits two such reads; `--max-work-units 128` admits eight. The switch
   and the non-plan batched reader stay.
 - **Concurrent page batching on CUDA**: not tried.
+
+## Training on plans, S1 follow-ups: the frozen head is plan-only, 2027-01-01
+
+The frozen vocabulary-head LoRA (`finetune/frozen_head_lora_cuda.zig`) no
+longer has a direct path. Every readout (scoring, the weight update, the
+decoder-seeding feature and joint readouts) and every update runs as
+`ComputeBackend` entries recorded by the trainer's `PlanCompute`.
+
+### What still ran off the plan and why
+
+- A data-parallel group kept the direct step (`HeadUpdate`): the gradient
+  all-reduce between the contractions and the norms was an NCCL call on raw
+  buffers, not a backend entry.
+- `inkling2_train.zig`'s readout head and the QAT, checkpoint and gradient
+  tests never called `enablePlan`, so they ran the direct step.
+- The feature and joint readouts (the Inkling 2 decoder's seed) interpreted
+  the readout program on raw buffers: the frozen projection's input VJP (a
+  BF16 rounding plus a cuBLASLt GEMM) and the final accumulation had no
+  entry.
+- The device-stepped AdamW had no gradient scale, so a trainer that clips
+  could not use the planned step.
+
+### Change
+
+- `trainingAllReduceF32` (`ops.zig`, a plan `.write`): averages F32 tensors
+  over the bound data-parallel group in one NCCL group call on the compute
+  stream (as `Group.average`); a rank alone leaves them unchanged. CUDA takes
+  the group from `bindTrainingReadout` (`TrainingReadoutKernels.group`). A
+  CUDA graph capture records the collective, so a relaunched frame reduces
+  again, in the same order on every rank.
+- `TrainingGemmKind` gains `input_gradient_bf16` (the upstream rounded to
+  BF16 into `scratch`, then the frozen projection's input-gradient GEMM) and
+  `accumulate` (`output += lhs`), both launching the trainer's own modules.
+- Clipping on the device: `TrainingAdamWStepRequest.norm_count`/`max_norm`.
+  The gate kernel (`antfly_adamw_f32_step_gate`) combines the first
+  `norm_count` checks as `sqrt(Σ normᵢ²)` in FP64 with explicitly rounded
+  operations and, above `max_norm`, stores `max_norm / norm` rounded to F32
+  in state word 3; `antfly_adamw_f32_fused_moments_device_step` scales each
+  gradient by it with one rounded product and writes it back before the
+  moments, as `training_controls.Config.clipScale` followed by the in-place
+  `scaleF32` does. `Trainer.max_grad_norm` turns it on. The PTX of
+  `antfly_adamw_f32_fused_moments` is unchanged (NVCC 13.0.88).
+- `Trainer.init`/`initWithProjection` take the `*CudaCompute` and build the
+  plan; `enablePlan`, `HeadUpdate`, the raw-buffer readout interpreter
+  (`runReadout`, `readLoss`) and `update` are deleted. `Planned.run` issues
+  any readout mode: the readout program's entries, then for an update the
+  all-reduce (with a group), the norms and the gated AdamW, then one host
+  read of `[norm a, norm b, losses...]`. The plan key is the mode, rows,
+  batch and output addresses, learning rate, clip bound and whether a group
+  is bound. `runUnplanned` issues the same entries eagerly on the backend
+  (the reference arm of the tests).
+- Callers: `inkling2_train.zig` now creates a `CudaCompute` (the resident
+  decoder loads on its context), so its head training and the full
+  trainer's joint readout run on the plan; `qwen4_train.zig`,
+  `gemma4_head_cuda.zig`, the QAT test and the Inkling 2 readout tests pass
+  their compute. The full Inkling 2 trainer's own norms and AdamW (three
+  parameters, a gradient window) stay on its resident path (M3).
+- `install-test-cuda-inkling2-backward-readout` installs the Inkling 2
+  readout test binary, so it can run under the GPU lock without a build.
+
+### Verification
+
+Before deleting the direct step, the planned step and the new entries ran
+against it (glowworm GB10, Debug, `frozen-head-training-tests` at the
+intermediate commit that kept `HeadUpdate`; the direct arm clips on the host
+with `clipScale` and an in-place `scaleF32`, and averages with
+`Group.average`):
+
+| Check (hidden 64, vocabulary 512, rank 4, batches of 8 and 5 rows) | Path | Result | Frames / relaunched / declined |
+|---|---|---|---|
+| 100 steps, softcapped BF16 head, uncapped F32 head, cached logits | plan vs direct | bit-identical losses, norms, A, B, moments | 96 / 92 / 0 each |
+| 40 steps clipped at 0.1 (some steps clip), BF16 and F32 heads; cached logits clipped at 1e-4 (every step) | plan (device clip) vs direct (host clip) | bit-identical | 36 / 32 / 0 each |
+| 30 steps with a one-rank NCCL group (libnccl 2 from the PyTorch wheel), BF16 head; cached logits with a group and clipping | plan (all-reduce entry) vs direct (`Group.average`) | bit-identical | 26 / 22 / 0 each |
+| 6 rounds of score, feature readout, joint readout (feature cotangent and dA), then an update | plan vs direct | bit-identical | 8 / 0 / 0 |
+
+The NCCL all-reduce is recorded in the relaunched frames; a one-rank group
+is what glowworm can run (one GPU). Multi-rank relaunch was not run.
+
+After the deletion the reference arm is the same entries issued eagerly
+(`runUnplanned`):
+
+| Check (final head) | Backend | Result |
+|---|---|---|
+| `frozen-head-training-tests`: finite differences, fused-AdamW torch bits, checkpoint, window, QAT merge, Qwen4 batches, and the plan-vs-unplanned tests above (100-step, clip, one-rank group, feature/joint) | CUDA (glowworm GB10) | 30 passed, 1 skipped (opt-in timing); every plan arm bit-identical to the unplanned arm, 0 declined frames |
+| `inkling2-backward-readout-tests` on the Inkling 2 Mini checkpoint (feature readout seeding the five residual sources, joint readout updating every attention adapter, static adjoint) | CUDA | 20 passed, peak RSS 15.7 GB |
+| `plan-tests` | CUDA | 143 passed, 28 skipped, 0 failed |
+| `antfly-inference-tests` filters `QAT`, `CUDA LoRA checkpoint`, `lora state` | CUDA | 9 passed, 4 skipped (GLiNER fixtures) |
+| Filters `plan compute runs a`, `plan compute represents the training`, `resident training`, `training AdamW` | Metal (stinkbug, `-Dtest-architectures=modern_bert`) | 20 passed, 2 skipped (CUDA-only) |
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true` | macOS, Linux | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | Linux | 68 builds, 0 failed |
+| PTX of `antfly_adamw_f32_fused_moments` after regeneration (NVCC 13.0.88) | | unchanged |
+
+The first run of the final head caught a null unwrap: a trainer without a
+frozen head scoring a batch without cached logits. A readout now needs
+exactly one logit source and returns `InvalidShape` otherwise, as the direct
+step did.
+
+Step time at these toy widths is the same in both arms (62-70 µs a step);
+the planned step's cost at vocabulary-head widths was measured in S1 (same
+kernels, same arguments). The clip adds two small loops to the one-block gate
+and one branch per element in the update.
+
+### Gemma 4 E2B head end to end
+
+glowworm, ReleaseFast `train-gemma4-head`, the E2B QAT Q4_0 GGUF, 64
+synthetic examples (8-40 token prompts, one supervised token each), rank
+16, learning rate 1e-3, 100 steps, both arms back to back in one exclusive
+GPU hold. Base is 0f747c1fb5, the direct step before S1 (non-plan). Head is
+63dacff491, the plan-only trainer; it differs from the final head only in the
+logit-source check.
+
+| Projection | Path | 100 step lines (loss, gradient norm) | Adapter (A, B) | Process wall, 100 steps / 1 step |
+|---|---|---|---|---|
+| cached logits (no QAT) | base, direct | | | 7.02 / 7.63 s |
+| | head, planned | identical to base | identical bytes | 6.93 / 6.95 s |
+| softcapped BF16 head, Q8_0 QAT | base, direct | | | 10.25 / 10.56 s |
+| | head, planned | identical to base | identical bytes | 10.13 / 8.13 s |
+
+Step 1 loss 17.0696 to step 100 11.5870 (cached) and 17.0543 to 11.5985
+(QAT), the same bits in both arms; the one-step runs match too. The wall is
+dominated by loading and the 64 forward passes (one-row steps cost well under
+a millisecond), so it shows only that the planned run is not slower. Peak
+RSS of the hold 4.2 GB.
+
+### Not done
+
+- The Qwen4-35B-A3B NVFP4 head end to end (64 conversations, batch 64, 100
+  steps, base 0f747c1fb5 against this head) was still queued on glowworm
+  behind the priority lane. Qwen4 needs a model root with `tokenizer.json`
+  at the top: the release keeps it in `tokenizer-compat/`, and the trainer
+  rejects symlinks outside the root (hard links work).
+- Multi-rank data parallelism was not run (one GPU); the one-rank group
+  exercises the entry and its capture.
+- The features and joint readouts record frames but none relaunched in the
+  readout test: each readout ends in a host read of its losses.
+- The full Inkling 2 trainer's norms, window and three-parameter AdamW stay
+  on its resident path until M3.

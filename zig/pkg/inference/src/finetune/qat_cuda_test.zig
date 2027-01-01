@@ -152,7 +152,7 @@ test "QAT CUDA live MoE heads refresh after AdamW for both projection modes" {
     inline for (.{ codec.Format.q8_0, codec.Format.q4_k }) |format| {
         for ([_]training.Projection{ .{ .softcapped_bf16 = 30 }, .uncapped_f32 }) |mode| {
             const weight = try base.borrowRange(0, if (mode == .uncapped_f32) width * vocab * 4 else width * vocab * 2);
-            var t = try training.Trainer.initWithProjection(a, ctx, &blas, weight, width, vocab, 4, 1, mode, 7);
+            var t = try training.Trainer.initWithProjection(a, device.backend, &blas, weight, width, vocab, 4, 1, mode, 7);
             defer t.deinit();
             var batch = try training.Batch.init(ctx, &t.loss, x, &.{3}, width, vocab);
             defer batch.deinit(ctx);

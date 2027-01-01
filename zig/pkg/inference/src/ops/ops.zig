@@ -935,14 +935,18 @@ pub const TrainingSumSquaresManyRequest = struct {
 /// `weight_bf16`). `contract`: the low-rank adjoint product
 /// `output[m, n] = op(lhs) · rhs` where `op` transposes a `[k, m]` lhs when
 /// `transpose_left`. `zero`: `output` (m·n values) is zeroed and the inputs
-/// are unused. `workspace` is the caller's vendor workspace; its size selects
+/// are unused. `input_gradient_bf16`: `output[m, k] = bf16(lhs[m, n]) ·
+/// rhs[n, k]` with a BF16 weight, the upstream rounded to BF16 into `scratch`
+/// (m·n BF16 values) first. `accumulate`: `output += lhs` over m·n values.
+/// `workspace` is the caller's vendor workspace; its size selects
 /// the GEMM algorithm, so a planned step and a direct one choose the same.
-pub const TrainingGemmKind = enum { weight_f32, weight_bf16, contract, zero };
+pub const TrainingGemmKind = enum { weight_f32, weight_bf16, contract, zero, input_gradient_bf16, accumulate };
 pub const TrainingGemmRequest = struct {
     output: CT,
     lhs: CT,
     rhs: CT,
     workspace: CT,
+    scratch: ?CT = null,
     kind: TrainingGemmKind,
     m: usize,
     n: usize,
@@ -973,6 +977,12 @@ pub const TrainingNormsRequest = struct {
     workspace: CT,
 };
 
+/// Average each F32 tensor over the data-parallel ranks in place (the bound
+/// collective group). A rank running alone leaves the tensors unchanged.
+pub const TrainingAllReduceRequest = struct {
+    tensors: []const CT,
+};
+
 /// AdamW over parameters whose step lives on the device. `state` holds
 /// three u32 words: applied steps, whether the current step is skipped, and
 /// skipped steps. The step first checks `checks[0..check_count]` (gradient
@@ -980,6 +990,12 @@ pub const TrainingNormsRequest = struct {
 /// updates every parameter with bias corrections derived from it, otherwise
 /// it marks the step skipped and changes no slot. Nothing is read on the
 /// host, so a recorded step serves every later step.
+///
+/// Clipping: when `max_norm > 0`, the first `norm_count` checks are gradient
+/// norms. The gate combines them as `sqrt(Σ normᵢ²)` in FP64 and, when that
+/// exceeds `max_norm`, scales every gradient by `max_norm / norm` (rounded to
+/// F32) before the update, writing the scaled gradient back, as the host
+/// clip (`training_controls.Config.clipScale` then an in-place scale) does.
 pub const TrainingAdamWStepRequest = struct {
     weights: []const CT,
     grads: []const CT,
@@ -993,10 +1009,14 @@ pub const TrainingAdamWStepRequest = struct {
     beta2: f32 = 0.999,
     eps: f32 = 1e-8,
     weight_decay: f32 = 0,
+    norm_count: usize = 0,
+    max_norm: f32 = 0,
 
     pub fn validate(self: *const TrainingAdamWStepRequest) !void {
         const n = self.weights.len;
         if (n == 0 or self.grads.len != n or self.m.len != n or self.v.len != n or self.check_count == 0) return error.InvalidTrainingGradient;
+        if (!std.math.isFinite(self.max_norm) or self.max_norm < 0 or self.norm_count > self.check_count or
+            (self.max_norm > 0 and self.norm_count == 0)) return error.InvalidOptimizerState;
     }
 };
 
@@ -5615,6 +5635,7 @@ pub const ComputeBackend = struct {
         trainingVocabularyLossF32: ?*const fn (ctx: *anyopaque, request: *const TrainingVocabularyLossRequest) anyerror!void = null,
         trainingNormsF32: ?*const fn (ctx: *anyopaque, request: *const TrainingNormsRequest) anyerror!void = null,
         trainingAdamWStepF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWStepRequest) anyerror!void = null,
+        trainingAllReduceF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAllReduceRequest) anyerror!void = null,
         synchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
         /// Return the argmax token id from the last row of a [rows, dim] tensor.
@@ -8623,7 +8644,8 @@ pub const ComputeBackend = struct {
 
     pub fn trainingGemmF32(self: *const ComputeBackend, request: *const TrainingGemmRequest) !void {
         const op = self.vtable.trainingGemmF32 orelse return error.DeviceTrainingUnavailable;
-        if (request.m == 0 or request.n == 0 or (request.kind != .zero and request.k == 0)) return error.InvalidShape;
+        if (request.m == 0 or request.n == 0 or (request.kind != .zero and request.kind != .accumulate and request.k == 0)) return error.InvalidShape;
+        if (request.kind == .input_gradient_bf16 and request.scratch == null) return error.InvalidShape;
         return op(self.ptr, request);
     }
 
@@ -8642,6 +8664,12 @@ pub const ComputeBackend = struct {
     pub fn trainingAdamWStepF32(self: *const ComputeBackend, request: *const TrainingAdamWStepRequest) !void {
         const op = self.vtable.trainingAdamWStepF32 orelse return error.DeviceTrainingUnavailable;
         try request.validate();
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingAllReduceF32(self: *const ComputeBackend, request: *const TrainingAllReduceRequest) !void {
+        const op = self.vtable.trainingAllReduceF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.tensors.len == 0) return error.InvalidTrainingGradient;
         return op(self.ptr, request);
     }
 
