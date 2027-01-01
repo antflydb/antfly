@@ -178,11 +178,39 @@ EMBEDDED_RECOVERY_TESTS = (
     "bounded Lite retirement admission is retryable while uncertain publication is not",
 )
 
+# Require both file-level checks and full operator executions. An encrypted
+# spool alone cannot establish that a builder or a join actually used it.
+PROTECTED_SCRATCH_TESTS = (
+    "encrypted full text scratch spills authenticated pages and rejects a damaged block",
+    "encrypted full text scratch rejects replay after truncation and regrowth",
+    "scratch storage seals atomic patches, protects appends and retires keys with leases",
+    "scratch storage rejects same-byte replacements across metadata and data operations",
+    "vector block scratch-only builds preserve disposable protection through reader reuse and repair",
+    "enrolled source vector payloads retain scratch-only protection without a durable vector key",
+    "protected directory text builder authenticates spill pages and pins replacement generations",
+    "encrypted sparse scratch scores spill to authenticated file blocks",
+    "encrypted full text scratch uses protected runs for root and named Lite builds after a cold reopen",
+    "encrypted sparse scratch compacts and cold reopens directory and named Lite indexes",
+    "backup preflight encrypted positional inventory uses the embedded companion and no archive scratch",
+    "backup preflight plain and encrypted portable shards validate and publish without scratch",
+    "lite restore staging authenticates promotion scratch before publishing the pinned export",
+    "protected spill ordered single table retains typed binary projections",
+    "protected spill joins wide hidden binary keys within a smaller transport budget",
+    "protected spill retains matched flags for full outer join output",
+    "protected spill streaming joins encrypt pages under a shared quota",
+    "protected spill ordinary SQL spools encrypt before delivery under host and statement quotas",
+    "protected spill rejects replay, swapped pages, truncation and partial edits to unauthenticated data",
+    "protected spill scopes preserve quotas and isolate recycled shared run blocks",
+    "protected spill default managers and scoped runs seal complete batches before dispatch",
+    "SQL managed residual joins preserve same-key ties NULLs and empty sides under protected spill",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
     *CHECKPOINT_HANDOFF_TESTS,
     *EMBEDDED_RECOVERY_TESTS,
+    *PROTECTED_SCRATCH_TESTS,
     "retained read client search cohort preserves idle close slices across lookup timeouts",
     "retained read client search cohort reuses local admission only before pinning",
     *REPLICA_RETRY_TESTS,

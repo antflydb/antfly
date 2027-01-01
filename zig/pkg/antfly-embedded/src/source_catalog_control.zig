@@ -213,6 +213,7 @@ pub const section_nested = @import("section/nested.zig");
 pub const section_synonyms = @import("section/synonyms.zig");
 pub const section_typed_doc_values = @import("section/typed_doc_values.zig");
 pub const section_vector_section = @import("section/vector_section.zig");
+pub const postings_run = @import("postings_run.zig");
 pub const segment = @import("segment.zig");
 pub const segment_source = @import("segment_source.zig");
 pub const serverless_remote_uri = @import("serverless/remote_uri.zig");

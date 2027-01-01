@@ -193,9 +193,17 @@ def test_release_requires_embedded_restore_and_graph_admission_results():
     ):
         assert f'-Dtest-filter="{selector}"' in command
 
+    assert "antfly-storage-protection-test" in targets
+    assert "lite-protected-rows-test" in targets
+    assert '"${build[@]}" sql-protected-plan-test' in ladder
     checks = _engine_results()
     complete = "".join(checks.values()) + "Build Summary: 1/1 steps succeeded\n"
-    for name in migration.EMBEDDED_RECOVERY_TESTS:
+    assert len(set(migration.PROTECTED_SCRATCH_TESTS)) == 22
+    for name in (
+        *migration.EMBEDDED_RECOVERY_TESTS,
+        *migration.PROTECTED_SCRATCH_TESTS,
+    ):
+        assert f'"{name}"' in ladder
         for replacement in ("", checks[name].replace("OK", "SKIP")):
             invalid = complete.replace(checks[name], replacement)
             with pytest.raises(ValueError, match=name):
