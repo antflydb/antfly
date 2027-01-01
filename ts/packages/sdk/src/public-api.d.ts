@@ -8862,10 +8862,12 @@ export interface components {
         /** @description A transient query dependency or read-availability failure that is safe to retry. */
         QueryTemporarilyUnavailableError: {
             /**
-             * @description Stable machine-readable retry classification.
+             * @description Stable machine-readable retry classification. `generator_outbound_overloaded`
+             *     means that local outbound workers were busy before the agent submitted
+             *     any model request. Retry after the delay in `Retry-After`.
              * @enum {string}
              */
-            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "decision_provider_unavailable";
+            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "generator_outbound_overloaded" | "decision_provider_unavailable";
             /** @description Human-readable error summary. */
             message: string;
             /**

@@ -104,6 +104,12 @@ Index types form a closed set, and one table can carry any combination of them:
 - **C API and embedded bindings**: `libantfly` is the stable C ABI for local databases and for database-free inference. Go, Python, Rust, and TypeScript bindings sit on it under the `embedded` package name. Design: [CAPI.md](https://github.com/antflydb/antfly/blob/main/zig/CAPI.md), [embedded bindings](https://github.com/antflydb/antfly/blob/main/docs/design/embedded-bindings.md).
 - **WASM extensions**: a Postgres-style extension lifecycle under `/extensions/v1`, whose WASM handlers run in a sandbox with fuel and memory limits. Today only `wasm:` MCP-tool handlers execute, and they need an external `libwasmtime` that Antfly loads at runtime (`ANTFLY_WASMTIME_LIB`). Design: [EXTENSIONS.md](https://github.com/antflydb/antfly/blob/main/zig/EXTENSIONS.md).
 
+### Agent request capacity
+
+Each API server runs up to 16 agent generation calls at once and queues up to 16 more in arrival order. A call holds its slot through provider retries and fallback. Queue time counts against the request deadline, and cancellation removes a waiting call. Generation HTTP traffic and parallel research tasks use separate workers so slow models leave the shared outbound HTTP pool available.
+
+If the queue fills before the agent sends a model request, the server returns HTTP 503 with code `generator_outbound_overloaded`, `retryable: true`, and `Retry-After: 1`. Wait at least one second before retrying. An open SSE stream reports the code and retry guidance in an `error` event. A lost generator response can mean the provider already did the work. The server marks `generator_transport_failure` as non-retryable.
+
 ## Inference
 
 [Antfly Inference](/docs/guides/inference) runs embedding, chunking, reranking, extraction, classification, decision, OCR, transcription, and generation models. It loads GGUF, safetensors, and ONNX directly; ONNX graphs are parsed and run on Antfly's own kernels, with no ONNX Runtime. Backends are CPU, Metal, and CUDA, with PJRT/XLA and WASM/WebGPU builds experimental. The runtime serves `/ai/v1` beside `/db/v1`.

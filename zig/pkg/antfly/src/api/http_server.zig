@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const agent_errors = @import("agent_errors.zig");
+const AgentGeneration = @import("agent_generation.zig");
 const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
@@ -3465,6 +3466,7 @@ pub const ApiHttpServer = struct {
     lake_query_admission: @import("lake_query_gc.zig").AdmissionCache = .{},
     pgwire_mutex: std.Io.Mutex = .init,
     pgwire_listener: ?*@import("sql/transport/pgwire.zig").Listener = null,
+    generation_pool: AgentGeneration.Pool,
     embedding_provider_runtime: managed_embedder.ProviderRuntime,
     incoming_graph_routes: distributed_graph.IncomingSourceGroupCache,
 
@@ -3699,6 +3701,7 @@ pub const ApiHttpServer = struct {
                 .heap_budget = .{ .backing = platform.allocator.processAllocator(std.heap.smp_allocator), .limit = if (cfg.node_config) |config| config.lake_indexes.text_cache.max_heap_bytes else 256 * 1024 * 1024 },
             },
             .lake_read_cache = @import("antfly_local_sources").serverless_query_lake_serving_cache.Cache.initForNode(owner_alloc, cfg.node_config),
+            .generation_pool = .{ .alloc = owner_alloc },
             .embedding_provider_runtime = managed_embedder.ProviderRuntime.init(owner_alloc, api_io),
             .mcp_sessions = mcp.InMemorySessionStore.initWithOptions(owner_alloc, api_io, .{
                 .now_ns_fn = protocolStoreNowNs,
@@ -4372,9 +4375,11 @@ pub const ApiHttpServer = struct {
         // Join agent query workers before releasing any of their query dependencies.
         platform_sync.lockYielding(&self.agent_job_mutex);
         self.agent_jobs_closing.store(true, .release);
+        self.generation_pool.closing.store(true, .release);
         const agent_owner = self.agent_job_owner_id.load(.acquire);
         self.agent_job_mutex.unlock();
         if (agent_owner != 0) self.cfg.backend_runtime.?.durable_jobs.closeOwner(agent_owner);
+        self.generation_pool.deinit();
         if (self.sql_peer_transport) |transport| {
             transport.executor.deinit();
             self.owner_alloc.destroy(transport);
@@ -11262,7 +11267,10 @@ pub const ApiHttpServer = struct {
         if (parsed.value.intent.len == 0)
             return try contextual_operations.jsonErrorAlloc(self.alloc, 400, "invalid query builder request");
         comptime std.debug.assert(request_admission_policy.publicOperationClass("queryBuilderAgent").? == .query);
-        if (!self.tryAcquireQuery()) return try self.queryOverloadedResponse();
+        if (!self.tryAcquireQuery()) {
+            if (self.generation_pool.full()) return queryBuilderFailureResponse(self.alloc, error.GeneratorOutboundOverloaded);
+            return try self.queryOverloadedResponse();
+        }
         defer self.releaseQuery();
 
         var catalog_identity = try cloneCatalogIdentity(self.alloc, authenticated_identity);
@@ -11298,6 +11306,7 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const QueryBuilderGenerationRunner = struct {
+            delivery: AgentGeneration,
             admission: ?ManagedReadFence,
             antfly_provider: ?managed_embedder.AntflyProvider,
             secret_store: ?*common_secrets.FileStore,
@@ -11317,9 +11326,7 @@ pub const ApiHttpServer = struct {
                 messages: []const generating_runtime.ChatMessage,
             ) !generating_runtime.GenerateResult {
                 const runner: *@This() = @ptrCast(@alignCast(ptr));
-                var client = httpx.Client.initWithConfig(alloc, runner.io, .{ .keep_alive = false });
-                defer client.deinit();
-                return try generating_runtime.executeChainWithOptions(alloc, &client, chain, .{
+                return runner.delivery.executeChain(alloc, runner.io, chain, .{
                     .authorization = ManagedReadFence.generationControl(&runner.admission),
                     .antfly_provider = runner.antfly_provider,
                     .secret_store = runner.secret_store,
@@ -11330,6 +11337,7 @@ pub const ApiHttpServer = struct {
             }
         };
         var generation_runner = QueryBuilderGenerationRunner{
+            .delivery = .{ .pool = &self.generation_pool },
             .admission = admission,
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
@@ -11952,6 +11960,7 @@ pub const ApiHttpServer = struct {
             .retrieval => 5 * std.time.ms_per_min,
         };
         var generation_runner = ServerAgentGenerationRunner{
+            .delivery = .{ .pool = &self.generation_pool },
             .admission = ManagedReadFence.agent(identity),
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
@@ -12050,7 +12059,7 @@ pub const ApiHttpServer = struct {
                     .scan_key_page = scanKeyPage,
                     .probe_incoming_edges = probeIncomingEdges,
                 },
-                .io = runner.server.agentConcurrencyIo(),
+                .io = runner.server.generation_pool.researchIo(),
             };
         }
 
@@ -12160,6 +12169,7 @@ pub const ApiHttpServer = struct {
     /// Generation runner for server-executed agents. `closing` lets durable
     /// job passes stop at the next generation boundary during shutdown.
     pub const ServerAgentGenerationRunner = struct {
+        delivery: AgentGeneration,
         admission: ?ManagedReadFence = null,
         antfly_provider: ?managed_embedder.AntflyProvider,
         secret_store: ?*common_secrets.FileStore,
@@ -12191,9 +12201,14 @@ pub const ApiHttpServer = struct {
             messages: []const generating_runtime.ChatMessage,
         ) !generating_runtime.GenerateResult {
             const runner: *@This() = @ptrCast(@alignCast(runner_ptr));
-            var client = httpx.Client.initWithConfig(inner_alloc, runner.io, .{ .keep_alive = false });
-            defer client.deinit();
-            return try generating_runtime.executeChainWithOptions(inner_alloc, &client, chain, .{ .authorization = ManagedReadFence.generationControl(&runner.admission), .antfly_provider = runner.antfly_provider, .secret_store = runner.secret_store, .inference_api_key = runner.inference_api_key, .managed_connections = runner.managed_connections, .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns } }, messages);
+            return runner.delivery.executeChain(inner_alloc, runner.io, chain, .{
+                .authorization = ManagedReadFence.generationControl(&runner.admission),
+                .antfly_provider = runner.antfly_provider,
+                .secret_store = runner.secret_store,
+                .inference_api_key = runner.inference_api_key,
+                .managed_connections = runner.managed_connections,
+                .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns },
+            }, messages);
         }
     };
 
@@ -12228,6 +12243,7 @@ pub const ApiHttpServer = struct {
         const RetrievalGenerationRunner = ServerAgentGenerationRunner;
 
         var generation_runner = RetrievalGenerationRunner{
+            .delivery = .{ .pool = &self.generation_pool },
             .admission = ManagedReadFence.agent(authenticated_identity),
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
@@ -12486,40 +12502,8 @@ pub const ApiHttpServer = struct {
             }
         };
 
-        const RetrievalGenerationRunner = struct {
-            antfly_provider: ?managed_embedder.AntflyProvider,
-            secret_store: ?*common_secrets.FileStore,
-            inference_api_key: ?[]const u8,
-            managed_connections: ?generating_runtime.ManagedConnections,
-            io: std.Io,
-            deadline_ns: u64,
-
-            fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
-                return .{
-                    .ptr = runner,
-                    .vtable = &.{ .execute_chain = executeChain, .check = check },
-                };
-            }
-
-            fn check(raw: *anyopaque) !void {
-                const runner: *@This() = @ptrCast(@alignCast(raw));
-                try runner.io.checkCancel();
-                if (platform_time.monotonicNs() >= runner.deadline_ns) return error.RequestDeadlineExceeded;
-            }
-
-            fn executeChain(
-                runner_ptr: *anyopaque,
-                alloc: std.mem.Allocator,
-                chain: []const generating_runtime.ChainLink,
-                messages: []const generating_runtime.ChatMessage,
-            ) !generating_runtime.GenerateResult {
-                const runner: *@This() = @ptrCast(@alignCast(runner_ptr));
-                var client = httpx.Client.initWithConfig(alloc, runner.io, .{ .keep_alive = false });
-                defer client.deinit();
-                return try generating_runtime.executeChainWithOptions(alloc, &client, chain, .{ .antfly_provider = runner.antfly_provider, .secret_store = runner.secret_store, .inference_api_key = runner.inference_api_key, .managed_connections = runner.managed_connections, .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns } }, messages);
-            }
-        };
-        var generation_runner = RetrievalGenerationRunner{
+        var generation_runner = ServerAgentGenerationRunner{
+            .delivery = .{ .pool = &self.generation_pool },
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
             .inference_api_key = self.cfg.inference_api_key,
@@ -38096,7 +38080,7 @@ fn contextualUnsupportedQueryResponse(alloc: std.mem.Allocator) !contextual_oper
 /// establish that the provider never started work.
 pub fn generationOutputErrorResponse(alloc: std.mem.Allocator, err: anyerror) !?contextual_operations.OwnedResponse {
     if (agent_errors.failure(err)) |detail| {
-        if (detail.dependency_code) |code| return try contextualQueryDependencyErrorResponse(alloc, detail.status, code, detail.message, false);
+        if (detail.dependency_code) |code| return try contextualQueryDependencyErrorResponse(alloc, detail.status, code, detail.message, detail.retryable);
         return contextual_operations.jsonWithStatus(detail.status, try std.json.Stringify.valueAlloc(alloc, detail.payload(err), .{}), false);
     }
     if (err != error.InferenceOutputIncomplete) return null;
@@ -74222,6 +74206,7 @@ test "query builder dependency 503 responses preserve public retry contract" {
     const cases = .{
         .{ error.DocIdentityNamespaceMismatch, "doc_identity_unavailable" },
         .{ error.EmbedTransientFailure, "query_embedding_temporarily_unavailable" },
+        .{ error.GeneratorOutboundOverloaded, "generator_outbound_overloaded" },
     };
     inline for (cases) |case| {
         var response = try queryBuilderFailureResponse(alloc, case[0]);
