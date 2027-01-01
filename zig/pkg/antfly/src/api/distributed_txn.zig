@@ -1954,8 +1954,9 @@ pub const HostedParticipantWorker = struct {
     /// Only the fresh coordinator can be here before any PREPARE. A quorum
     /// status read can establish that BEGIN reached the group, but pending
     /// alone cannot authenticate the producer or its participant set. Require
-    /// the same fenced, idempotent BEGIN to pass the storage identity checks
-    /// and apply. Never restart the batch or replenish the phase budget.
+    /// the same fenced BEGIN to pass the storage identity checks. A statement
+    /// owner confirms the existing record without another append. Never
+    /// restart the batch or replenish the phase budget.
     fn confirmPendingBegin(self: *HostedParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnBeginRequest, phase_deadline_ns: u64) !bool {
         if (req.source_producer != .ordinary or req.retain_terminal or req.participants.len < 2 or
             req.sql_locks != null or req.external_decision_owner != null or req.document_revision_scope != null or
@@ -2011,7 +2012,7 @@ pub const HostedParticipantWorker = struct {
                 context.document_revision_scope = req.document_revision_scope;
                 context.route_fence = req.route_fence;
                 const result = self.writes.txnBeginGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.begin_timestamp, req.topology_epoch, req.retain_terminal, req.participants, context) catch |err| {
-                    if (!isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null)) return err;
+                    try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null);
                     return try self.beginGroupFromCandidates(alloc, group_id, table_name, req, attempted_node_id, null, deadline_ns);
                 };
                 if (result == null)
@@ -2067,7 +2068,7 @@ pub const HostedParticipantWorker = struct {
                 context.route_fence = req.route_fence;
                 const result = self.writes.txnPrepareGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.topology_epoch, req.req, context) catch |err| {
                     std.log.warn("transaction prepare candidate failed group_id={} node_id={} phase=local err={s}", .{ group_id, attempted_node_id, @errorName(err) });
-                    if (!isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null)) return err;
+                    try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null);
                     return try self.prepareGroupFromCandidates(alloc, group_id, table_name, req, attempted_node_id, null, deadline_ns);
                 };
                 if (result == null)
@@ -2172,8 +2173,8 @@ pub const HostedParticipantWorker = struct {
             context.document_revision_scope = req.document_revision_scope;
             context.route_fence = req.route_fence;
             const result = self.writes.txnBeginGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.begin_timestamp, req.topology_epoch, req.retain_terminal, req.participants, context) catch |err| {
-                if (isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null)) return false;
-                return err;
+                try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null);
+                return false;
             };
             return result != null;
         }
@@ -2267,8 +2268,8 @@ pub const HostedParticipantWorker = struct {
             var context = try self.localPreDecisionContext(deadline_ns);
             context.route_fence = req.route_fence;
             const result = self.writes.txnPrepareGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.topology_epoch, req.req, context) catch |err| {
-                if (isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null)) return false;
-                return err;
+                try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null);
+                return false;
             };
             return result != null;
         }
@@ -2719,12 +2720,23 @@ fn isPreDecisionCandidateMiss(err: anyerror) bool {
     return isPreDecisionLeaderUnavailable(err) or err == error.UnknownGroup;
 }
 
-fn isLocalPreDecisionCandidateMiss(err: anyerror, supports_pre_decision_context: bool) bool {
-    if (isPreDecisionCandidateMiss(err)) return true;
-    // Only the context-aware callback contract can emit this typed proof from
-    // a checked boundary before admitting the mutation. Generic deadline and
-    // timeout errors remain ambiguous across rolling-version fallbacks.
-    return supports_pre_decision_context and err == error.PreDecisionDeadlineExceeded;
+/// The context-aware BEGIN and PREPARE ports can prove that a mounted
+/// owner refused the proposal before dispatch. Preserve that evidence for
+/// both local candidate selection and the internal HTTP response. A legacy
+/// callback cannot attest to the same boundary.
+pub fn preDecisionCallbackError(err: anyerror, supports_pre_decision_context: bool) anyerror {
+    if (err == error.PreDispatchDecisionAdmissionUnavailable)
+        return if (supports_pre_decision_context) error.GroupLeaderUnavailable else error.RaftBatchWriteOutcomeUnknown;
+    return err;
+}
+
+fn requireLocalPreDecisionMiss(err: anyerror, supports_pre_decision_context: bool) !void {
+    const failure = preDecisionCallbackError(err, supports_pre_decision_context);
+    if (isPreDecisionCandidateMiss(failure)) return;
+    // A generic timeout may include delivery. Only this typed admission
+    // cutoff on a context-aware callback proves that the request was refused.
+    if (supports_pre_decision_context and failure == error.PreDecisionDeadlineExceeded) return;
+    return failure;
 }
 
 fn beginDefinitelyCreatedNoState(err: anyerror) bool {
@@ -12337,6 +12349,12 @@ fn consumerTests() type {
         }
 
         test "hosted participant rediscovery retries only pre-decision leader unavailability" {
+            try requireLocalPreDecisionMiss(error.PreDispatchDecisionAdmissionUnavailable, true);
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, requireLocalPreDecisionMiss(error.PreDispatchDecisionAdmissionUnavailable, false));
+            for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Timeout, error.StorageReadTemporarilyUnavailable }) |failure| {
+                try std.testing.expectError(failure, requireLocalPreDecisionMiss(failure, true));
+            }
+
             const FakeRouter = ParticipantTestRouter;
             const FakeExecutor = struct {
                 const trigger = @import("antfly_local_sources").common_trigger_preparation_authority;
