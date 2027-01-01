@@ -28022,6 +28022,211 @@ as they are.
 - The KV growth transient, the E4B head without the proxy, and the
   short-prompt host heap.
 
+## Gemma 4 on Metal: the resident-decode lane deleted, A4B's short last chunk, dead KV rows, mechanism keys, 2027-01-01 (2)
+
+Branch `plan-2106-gemma-metal3` (on plan-2106 f6e26831ef, which carries the
+executor removal). Same host and method as the section above: stinkbug,
+ReleaseFast `bench-server` against `llama-server` 1.2.0 with
+`--reasoning-budget 0` (so llama.cpp's text is comparable), warm, prompt cache
+off; first token is the median wall time of `max_tokens` 1 requests, a decode
+token the (N-token request − first token) / (N − 1). Every row is the planned
+route.
+
+### The resident-decode request is gone
+
+`antfly_metal_resident_decode_request` (C) and
+`resident_experts.resident_decode_request` (Zig) were set only by
+`gemma4_logits`, which the executor removal deleted; nothing on the served
+route set them. With them go:
+- the paired HD256 local and fixed HD512 split-32 decode kernels (stage,
+  row form and pipelines; `paged_gqa_f16_pair_hd256.metal`) and
+  `ANTFLY_INFERENCE_METAL_LOCAL_DECODE_PAIR` / `..._GQA_HD512_SPLIT32`, which
+  measured no faster (table in the section above);
+- the prefill shape pilots the flag gated: 870-row four-row Q4 pair groups,
+  the packed and SIMD-group scalar norms at 870/896/166 rows
+  (`antfly_rms_norm_rows_f32_packed4_ordered`), resident ordered prefill
+  norms, the 896/166-row paired flash heads, the expert-run matmul lane,
+  shared resident prefill slots, the 896/166-row fused heads-into-pages
+  prefill write (its pipeline was never created; `trySplitHeadPrefillAttention`
+  and its kernel are deleted, the one-row decode write stays), separate K/V
+  prefill, the one-frame 870/896/166-row chunk stack and the discarded prefill
+  tail default;
+- and the switches `ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS`,
+  `..._RESIDENT_ORDERED_PREFILL_NORM`, `..._SCALAR_NORM_SIMDGROUP` and
+  `..._PREFILL_SEPARATE_KV`.
+The routed-expert schedule and the model-buffer binding now key only on the
+model (`routed_experts_shared_ffn`, `a4b_inference`, resident experts).
+
+### A4B's 8,067-token prompt: a 3-row last chunk on the compat kernel
+
+The same-window rerun against llama.cpp (b3, plan-2106 104faa99c2, two
+interleaved rounds, 128-token decode) put A4B's 8,067-token first token at
+14,276–14,286 ms against llama.cpp's 6,625–6,629, while 3,477 and 16,120
+tokens were ahead (2,648 against 2,734; 13,985 at 16,120). The prefill CPU
+trace (`ANTFLY_INFERENCE_METAL_PREFILL_CPU_TRACE`) showed nine 896-row chunks
+of 0.64–0.79 s and a 3-row last chunk of 7.9 s. A few query rows over more
+than 4,096 keys had no kernel: the split decode serves at most two rows, the
+one-row decode families at most 4,096 keys and the tiled prefill attention
+(`antfly_metal_prefill_sg8_pipeline`) took eight rows or more, so the chunk
+fell to `attention_paged_pipeline`, the serial compat kernel. The same prompt
+less its last sentence (8,063 tokens, last chunk 895 rows) took 6,421 ms.
+Both Metal launch sites now give the tiled kernel any chunk of two or more
+rows over more than `ANTFLY_METAL_SHORT_DECODE_MAX_KEYS` (4,096) keys
+(b203e1bf39). Any short request after a long history (a follow-up turn with a
+few new tokens) took the same path.
+
+### KV planes without live rows are replaced, not copied
+
+A request's first KV write (or reservation) that finds a full-history plane
+too small used to allocate the new plane, copy the old one into it and only
+then retire it, though no sequence would read those rows again (the previous
+request had ended). `reserve_attention_span_slot_buffers` now takes
+`preserve_rows`; without it a growing plane is retired first and nothing is
+copied. `KvStorageRuntime` sets `no_live_rows` on the write or reservation
+when it starts at the sequence's first token, the sequence is the only one
+attached, shares no prefix, and holds every block in use (a retained prompt
+prefix or another sequence keeps it false) (fe48bce3c2). Tests: "a device
+write from a sole sequence's first token marks the pool's other rows dead"
+and the dead-row block of "Metal compressed cyclic append writes only the
+newest physical rows". Exact estimates in `tier/memory.zig` are unchanged
+(sizes did not move, unlike the reverted bucketing).
+
+Served, a 1-token request then a 65-token one over 130,891 tokens (peak of
+the server):
+
+| model | before | after | one request (2027-01-01) | llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| E2B | 2,252 MB | 1,524 | 1,520 | 1,415 |
+| E4B | 4,983 | 2,925 | 2,887 | 2,764 |
+
+A4B's served peak over the 194–8,067-token prompts went from 1,808 (b3) to
+1,462–1,480 MB (llama.cpp 1,348), with the same texts.
+
+### Mechanism keys for the Metal prefill gates
+
+`decoder_prefill.zig` no longer names E2B or E4B (4469dcca36):
+- `metalPleSharedKvDecoder`: a dense Gemma decoder with per-layer
+  embeddings and KV-shared tail layers. It keys the idle chunk bound and the
+  deep-prompt 512-row chunks.
+- The chunk bound is the most whole 512-row steps whose widest FFN
+  activation fits `metal_chunk_ffn_elements` (16 Mi F32): 1,536 rows for
+  E4B's 10,240-wide FFN, 1,024 for E2B's 12,288-wide shared layers, the
+  measured values.
+- The greedy head screen is on where that decoder's head has at least
+  2^29 weights (E4B's 262,144 x 2,560; E2B's x 1,536 stays exhaustive).
+- The CUDA E2B 512-row fingerprint stays (CUDA's measured schedule).
+
+### Served against llama.cpp, head of this branch
+
+Head f21166a53e's tree less the A3 merge (ReleaseFast bench-server built on
+stinkbug), llama.cpp 1.2.0 with `--reasoning-budget 0`; ours / llama.cpp; two
+values are two rounds; decode in ms a token.
+
+| row | first token | decode | peak MB |
+| --- | --- | --- | --- |
+| E2B, 190 tokens | 39.3–39.5 / 43.0 | 6.84–6.86 / 7.09 | 685–686 / 332 |
+| E2B, 3,473 | 459.5–460.0 / 502.3 | 7.46 / 7.33 | 882 / 401 |
+| E2B, 32,223 | 5,864–5,867 / 7,643 | 8.69–8.73 / 9.64 | 1,056–1,130 / 643 |
+| E2B, 130,891 (1- then 65-token request) | 53,772 / 76,374 | 14.50 / not measured | 1,524 / 1,415 |
+| E2B image (285 / 292 tokens) | 211.2–211.3 / 200.5 | 6.88–6.91 / 7.06 | 805–811 / 1,482 |
+| E2B audio (754 / 761) | 182.8–183.0 / 232.1 | 6.92–6.94 / 7.09 | same server |
+| E4B, 190 | 108.7–109.0 / 120.8 | 11.51–11.83 / 11.76 | 1,096–1,101 / 412 |
+| E4B, 3,473 | 1,609 / 1,698 | 12.10–12.17 / 11.89 | 1,518–1,523 / 552 |
+| E4B, 32,223 | 17,283–17,291 / 19,633 | 13.92–14.10 / 14.89 | 1,621–1,627 / 1,075 |
+| E4B, 130,891 (1- then 65-token) | 116,847 / 140,756 | 22.88 / 22.90 | 2,925 / 2,764 |
+| E4B image | 318.9 / 319.3 | 11.62–11.66 / 11.62 | 1,176–1,182 / 1,639 |
+| E4B audio | 437.5–438.0 / 507.3 | 11.64–11.69 / 11.73 | same server |
+| A4B, 194 / 197 | 202.0–202.1 / 205.1–205.4 | 10.11–10.20 / 9.74–9.87 | 1,477–1,480 / 1,348 |
+| A4B, 797 / 800 | 590.5–590.8 / 654.5–654.8 | 10.39–10.49 / 9.96–10.15 | |
+| A4B, 3,477 / 3,480 | 2,658–2,659 / 2,751–2,755 | 10.60–11.01 / 10.42–10.61 | |
+| A4B, 8,067 / 8,070 | 6,463–6,479 / 6,655–6,658 | 11.80–11.90 / 10.90–11.06 | |
+
+Audio was never refused by the server: the generate route takes
+`input_audio` parts (and `image_url`/media parts with an audio MIME type
+through the media path); the bench script sent audio as an `image_url` part,
+which is rejected because that part type must carry an image. With
+`input_audio` both servers get the same request. Ours is ahead on audio (21%
+on E2B, 14% on E4B).
+
+Every text row's first token is ahead. Decode is level or ahead on E2B and
+E4B except at 3,473 tokens (E2B 1.8%, E4B 2% behind this session; the
+2027-01-01 session had both ahead). A4B decode is 2–4% behind up to 3,477
+tokens and 7–8% at 8,067. A same-session A/B of b3 (104faa99c2) against this
+head gave the same A4B decode within 0.1 ms (p200 10.12–10.18 against 10.13,
+p800 10.29–10.46 against 10.39, 3,477 tokens 10.90–10.94 against 11.00), so
+this session's higher decode on both sides is the host, not the branch.
+
+### A4B decode at depth, attributed
+
+Arms on the head build, same session, decode over 128 tokens:
+- `ANTFLY_METAL_TRACE_DISPATCH_REPEAT=paged_gqa=2` (the decode attention
+  stages, local and global, issued twice): +0.55 ms a token at 3,477 tokens,
+  +1.0 ms at 8,063. The stage is about 1.0 ms of the 11.6–11.8 at 8,063.
+- `paged_attention=2` (the split reduce): within noise.
+- `ANTFLY_INFERENCE_METAL_GQA_SHARED_ROWS=4` (four query heads a SIMD group on
+  the wide stage): no gain (11.83–11.84 at 8,067).
+From 3,477 to 8,067 tokens llama.cpp's decode grows 0.4 ms and ours 0.8, the
+attention stage's doubling. The gap at depth is the decode attention stage
+reading the global layers' history about twice as slowly as llama.cpp; it
+needs a kernel change (one read of each K/V row for all eight query heads of
+a KV head over long histories). Not done.
+
+### Short-prompt memory, attributed (E2B, the worker after a 190-token request)
+
+`footprint`, `vmmap --summary` and `heap -s` of the worker: 400 MB steady,
+644 MB peak.
+- Host heap: 845,210 live malloc nodes, 179.5 MB. 832,857 of them are
+  untyped, 153.8 MB at 185 bytes on average: the tokenizer's per-entry
+  allocations for 262,144 vocabulary pieces and the merges table. The large
+  nodes are 21.5, 17.4, 16.1, 2 x 10.8, 8.7, 3 x 8 and 2 x 6.6 MB.
+- `MALLOC_LARGE (empty)`: 101 MB of freed large blocks still dirty in
+  malloc's cache, counted in the footprint.
+- 13.5 MB: the two decompressed metallibs, which Metal keeps for its
+  libraries.
+- Metal buffers during a request: the 244 MB between steady and peak.
+The tokenizer table is a shared-component change (one arena for the pieces
+and merges instead of a node each). E4B's head without the Q4_0 proxy is
+0.59 ms a token slower; matching llama.cpp without the proxy needs a faster
+exhaustive Q6_K GEMV (our exhaustive E4B decode is within 1% of llama.cpp's).
+Neither is done.
+
+### Tests and checks
+
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true` (laptop).
+- Filtered Metal Debug tests (stinkbug, `-Dtest-architectures=gpt`, run from
+  `zig/pkg/inference`): 165 selected, 149 passed, 16 skipped. Filters: "a
+  device write from a sole sequence", "Metal compressed cyclic append",
+  "greedy head's Q4_0 screen", "idle prefill ceiling", "known size bounds",
+  "Metal paged KV", "Metal grouped F16 KV", "26B-A4B", "A4B", "Metal paged
+  attention", "prefill attention", "storage runtime", "routed", "Gemma 4",
+  "metal_kv".
+- `test-metal-decode-gqa-split-routes`: fails on
+  `decode_gqa_default_a4b_global_kv32` (no schedule counter moves), on this
+  branch and on its base c0e424eaea alike. Not fixed.
+- `check_pruned_builds.sh --jobs 2` (glowworm, b203e1bf39): 51 of 68 pass;
+  the 17 failures are every non-CUDA test build, all the
+  `Shadow.initEmpty` error in `decoder_checkpoint.zig` that 3bb0b18168 (A3)
+  fixes; this branch carries that fix.
+- WASM: `zig build -Dwasm=true wasm` fails on plan-2106 itself (64-bit
+  atomics in `operation_gate.zig`, `weight_source.zig` and
+  `native_compute.zig` under wasm32 with Zig 0.17); `test-page-behavior`
+  passes, `test-projector-wasm` needs the module, and `test-web-projector`
+  does not compile (`antfly_platform` / `antfly_media` imports). None of it
+  is in this branch's files.
+
+### Not done
+
+- A4B decode at depth (above) and 2–4% at short depth.
+- E2B's image first token (211.2 against 200.5).
+- E4B's head without the proxy, and the tokenizer's host heap.
+- Re-exporting a resumed fitted cache on Metal (CUDA only).
+- DiffusionGemma on Metal: the Q4_0 GGUF exists (glowworm
+  `google/diffusiongemma-26B-A4B-it-q4_0-gguf/text-q4_0.gguf`, 14.65 GB, the
+  A4B QAT layout: Q4_0 where the QAT GGUF is Q4_0, `token_embd` Q8_0, the
+  three `self_cond_*` tensors BF16; sha256 60ddb059…). It is not yet on
+  stinkbug or validated; the CUDA dev tool refuses it (the planned CUDA
+  forward needs resident BF16 expert banks).
+
 ## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
 
 Training moves onto plans (`PlanCompute` over `ComputeBackend`) like
