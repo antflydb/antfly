@@ -62,6 +62,81 @@ def test_protected_voter_fixture_cannot_substitute_for_standby():
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_voter_restart_rejection_reports_only_changed_control_roles(
+    tmp_path, monkeypatch, backend
+):
+    import voter_qualification as voter
+
+    root = tmp_path.resolve()
+    name = "group-112233/table-db"
+    table = root / name
+    journal = table / "change_journal"
+    journal.mkdir(parents=True)
+    content = b"private-key-control"
+    receipt = {"sha256": hashlib.sha256(content).hexdigest()}
+    stores = {name: receipt, name + "/change_journal": receipt}
+    for member in stores:
+        for file in ("directory.key", "wal.protection"):
+            (root / member / file).write_bytes(content)
+    plan = root / "stopped-plan"
+    plan.write_text(json.dumps({"storage_modes": stores}))
+    target = SimpleNamespace(backend=backend)
+    controller = voter._RollingRewrap(target, 6, {}, None)
+    controller.operation = dict(
+        spec=dict(
+            root=str(root),
+            plan=str(plan),
+            plan_sha256=hashlib.sha256(plan.read_bytes()).hexdigest(),
+        ),
+        limits={"max_bytes": 4096},
+    )
+    assert controller._changed_controls(stores) == {}
+    (table / "directory.key").write_bytes(b"different-key-control")
+    (journal / "wal.protection").unlink()
+    (journal / "wal.protection").symlink_to(table / "wal.protection")
+    changed = {"directory.key": {"table": 1}, "wal.protection": {"journal": 1}}
+    assert controller._changed_controls(stores) == changed
+    calls = []
+
+    def reopen(action):
+        calls.append(action)
+        if action == "advance":
+            controller.failure = [["ValueError", [["operation_voter.py", 1204]]]]
+            return None
+        assert action == "status"
+        return {"error": "rejected"}
+
+    controller.reopen = reopen
+    monkeypatch.setattr(voter, "serve_voter_observer", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(voter.backup, "wait_until", lambda poll, **kw: poll())
+    with pytest.raises(AssertionError) as failure:
+        controller.finish(stores)
+    assert calls == ["advance", "status"]
+    message = str(failure.value)
+    assert "unverified voter restart" in message and "rejected" in message
+    assert "operation_voter.py" in message and "journal" in message
+    for private in (str(root), "112233", receipt["sha256"], "key-control"):
+        assert private not in message
+    plan.write_text("changed")
+    assert controller._changed_controls(stores) == {"plan": "changed"}
+
+
+def test_voter_observer_redacts_unavailable_capture(monkeypatch):
+    import voter_qualification as voter
+
+    def capture(*args, **kwargs):
+        raise ValueError("private capture value")
+
+    monkeypatch.setattr(voter, "capture_voters", capture)
+    monkeypatch.setattr(voter.backup, "wait_until", lambda poll, **kw: poll())
+    controller = voter._RollingRewrap(None, 6, {}, None)
+    with pytest.raises(AssertionError) as failure:
+        controller.observe()
+    assert "ValueError" in str(failure.value)
+    assert "private capture value" not in str(failure.value)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
     tmp_path, monkeypatch, backend
 ):
