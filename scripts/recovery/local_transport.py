@@ -306,6 +306,8 @@ SIGNED_NATIVE = {
         )
     },
 }
+CHILD_PROOF_FOCUS = "encrypted-child-proofs"
+CHILD_PROOF_TEST = "test_initial_child_pq_floor_survives_metadata_quorum_restart"
 ROTATION_FOCUS = "encrypted-managed-rotation"
 RECLAIM_FOCUS = "encrypted-retirement-quorum"
 RECLAIM_TEST = "test_operator_reclaim_rechecks_catalog_quorum"
@@ -439,6 +441,7 @@ VOLUME_FOCUSES = (
     *RELEASE_VOLUME_FOCUSES,
     DERIVED_FOCUS,
     STANDBY_FOCUS,
+    CHILD_PROOF_FOCUS,
     ROTATION_FOCUS,
     MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
@@ -896,6 +899,9 @@ FOCUSED = {
     RECLAIM_FOCUS: {
         "test_managed_retirement_quorum": {RECLAIM_TEST: ("raft", "quepaxa")},
     },
+    CHILD_PROOF_FOCUS: {
+        "test_managed_enrollment": {CHILD_PROOF_TEST: ("raft", "quepaxa")},
+    },
     ROTATION_FOCUS: {
         "test_managed_enrollment": {
             "test_live_replica_rotation_waits_for_quorum": ("raft", "quepaxa"),
@@ -1329,6 +1335,10 @@ DATA_ACCOUNT_CASES = expected_cases(FOCUSED[DATA_ACCOUNT_FOCUS])
 STANDBY_TLS_NODES = expected_cases(STANDBY_TLS_CASES)
 PEER_DISK_CASES = expected_cases(FOCUSED[PEER_DISK_FOCUS])
 MANAGED_SQL_CASES = expected_cases(FOCUSED[MANAGED_SQL_FOCUS])
+CHILD_PROOF_CASES = {
+    f"test_managed_enrollment.py::{CHILD_PROOF_TEST}[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
 ROTATION_CASES = {
     f"test_managed_enrollment.py::test_live_replica_rotation_waits_for_quorum[{catalog}]": catalog
     for catalog in ("raft", "quepaxa")
@@ -2662,6 +2672,33 @@ def checkpoint_supersession(case, catalog, unmatched):
     return row
 
 
+def initial_child_proof(case, backend, unmatched):
+    """Both child publications must come from one fixed catalog and data host."""
+    error = "invalid initial child proof evidence"
+    props = case.findall("./properties/property[@name='initial_child_proof']")
+    if len(props) != 1:
+        raise ValueError(error)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    if (
+        not isinstance(row, dict)
+        or row.keys()
+        != {"catalog_backend", "data_backend", "incarnation_sha256", "child_table_ids"}
+        or row["catalog_backend"] != backend
+        or row["data_backend"] != backend
+        or not valid_nonempty_pin(row["incarnation_sha256"])
+        or not isinstance(ids := row["child_table_ids"], list)
+        or len(ids) != 2
+        or any(type(value) is not int or not 0 < value < 2**64 for value in ids)
+        or ids[0] == ids[1]
+    ):
+        raise ValueError(error)
+    unmatched.difference_update(props)
+    return row
+
+
 def managed_rotation_progress(receipts, backend, claimed):
     """Reconcile dedicated Raft captures on one observed cold host cluster."""
     message = "invalid local managed rotation evidence"
@@ -2766,6 +2803,7 @@ CASE_EVIDENCE = {
     "ranked_revocation": "ranked revocation",
     "peer_recovery": "peer recovery",
     "standby_tls_": "standby TLS",
+    "initial_child_": "initial child proof",
 }
 
 
@@ -3214,6 +3252,15 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("retirement_quorum", {})[backend] = reclaim_quorum(
                 case, backend, pending["reclaim_quorum"]
             )
+        if backend := CHILD_PROOF_CASES.get(name):
+            proofs = timings.setdefault("initial_child_proofs", {})
+            proof = initial_child_proof(case, backend, pending["initial_child_"])
+            if any(
+                other["incarnation_sha256"] == proof["incarnation_sha256"]
+                for other in proofs.values()
+            ):
+                raise ValueError("reused initial child proof cluster")
+            proofs[backend] = proof
         if expected_marker and name in MANAGED_SQL_CASES:
             timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
                 case, pending["managed_sql_grant"]
@@ -3648,6 +3695,7 @@ def qualify_focused(
         env[PROXY_ENV[focus]] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
         LAKE_KMS_FOCUS,
+        CHILD_PROOF_FOCUS,
         ROTATION_FOCUS,
         RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,

@@ -4517,7 +4517,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             == "test_live_replica_rotation_waits_for_quorum"
         )
         child_proof = (
-            request.node.name
+            getattr(request.node, "originalname", request.node.name)
             == "test_initial_child_pq_floor_survives_metadata_quorum_restart"
         )
         mounted = volume and (
@@ -8376,11 +8376,24 @@ def _audit_retained_rotation(cluster, replica, group, target, policy, route):
     return intent["cut_term"], copies
 
 
+_fixed_voter_hosts = pytest.mark.parametrize(
+    "managed_enrollment_cluster",
+    [
+        pytest.param({"backend": "raft", "data_backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_backend="quepaxa"),
+    ],
+    indirect=True,
+)
+
+
+@_fixed_voter_hosts
 def test_initial_child_pq_floor_survives_metadata_quorum_restart(
-    managed_enrollment_cluster,
+    managed_enrollment_cluster, record_property
 ):
     cluster = managed_enrollment_cluster
+    host = _voter_host(cluster)
     cluster.cold_restart_metadata_voters()
+    assert _voter_host(cluster) == host
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
     api = cluster.data_api_urls[0]
 
@@ -8487,11 +8500,14 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
             assert all(not key.exists() for key in checkpoints)
 
         assert wait_until(lambda: status(name), timeout_s=90), cluster.debug_logs()
+        return table_id
 
-    publish_with_recovered_signers(child)
+    before = publish_with_recovered_signers(child)
     cluster.cold_restart_metadata_voters()
+    assert _voter_host(cluster) == host
     assert wait_until(lambda: status(child), timeout_s=45), cluster.debug_logs()
-    publish_with_recovered_signers(replacement)
+    after = publish_with_recovered_signers(replacement)
+    assert before != after
     orphan = requests.post(
         f"{api}/tables/{replacement}/batch",
         auth=admin,
@@ -8499,9 +8515,15 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
         timeout=15,
     )
     assert orphan.status_code == 409, orphan.text
+    assert orphan.json()["error"] == "ForeignKeyParentMissing"
+    assert _voter_host(cluster) == host
+    record_property(
+        "initial_child_proof",
+        json.dumps(dict(host, child_table_ids=[before, after]), sort_keys=True),
+    )
 
 
-def _rotation_host(cluster):
+def _voter_host(cluster):
     """Observe the actual host processes, independently of pytest's parameter ID."""
 
     def backend(procs, flag):
@@ -8512,32 +8534,31 @@ def _rotation_host(cluster):
     catalog = backend(cluster.metadata_procs, "--quepaxa-catalog")
     data = backend(cluster.data_procs, "--quepaxa-data")
     assert (catalog, data) == (cluster.backend, cluster.data_backend)
+    assert catalog == data
     for index, proc in enumerate(cluster.data_procs):
         args = proc.args
         assert args[args.index("--store-id") + 1] == str(index + 4)
-        if cluster.rotation_recovery_configs:
-            # Verify the opened profile, not just the files offered to the audit.
-            config = args[args.index("--config") + 1]
-            assert config == str(cluster.rotation_recovery_configs[index])
     return dict(
         catalog_backend=catalog,
         data_backend=data,
-        # The managed file cohort uses dedicated Raft voters on either host.
-        managed_backend="raft",
         incarnation_sha256=hashlib.sha256(
             cluster.catalog_incarnation.encode("ascii")
         ).hexdigest(),
     )
 
 
-@pytest.mark.parametrize(
-    "managed_enrollment_cluster",
-    [
-        pytest.param({"backend": "raft", "data_backend": "raft"}, id="raft"),
-        _quepaxa_backend(data_backend="quepaxa"),
-    ],
-    indirect=True,
-)
+def _rotation_host(cluster):
+    host = _voter_host(cluster)
+    if cluster.rotation_recovery_configs:
+        # Verify the opened profile against the files offered to the audit.
+        for index, proc in enumerate(cluster.data_procs):
+            config = proc.args[proc.args.index("--config") + 1]
+            assert config == str(cluster.rotation_recovery_configs[index])
+    # The managed file cohort uses dedicated Raft voters on either host.
+    return dict(host, managed_backend="raft")
+
+
+@_fixed_voter_hosts
 def test_live_replica_rotation_waits_for_quorum(
     managed_enrollment_cluster, record_property
 ):

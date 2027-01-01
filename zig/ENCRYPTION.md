@@ -20666,6 +20666,23 @@ current boot, physical pin and enrolled verifier before accepting a native
 receipt. Publication transfers the initialized image to the public lifetime
 and removes its private directory entries in the same transaction.
 
+To check the proof requirement across a metadata quorum restart, run
+the [initial child drill](e2e/antfly/test_managed_enrollment.py) on an
+encrypted test volume.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-child-proofs --binary zig/zig-out/bin/antfly
+```
+
+Each case starts its own three metadata and three data voters. All six
+use Raft in one case and QuePaxa in the other. During two separate child
+creations, the fixture temporarily withholds all three signing checkpoints.
+Provisioning must remain pending with ML-DSA-87 required. Restoring the
+checkpoints must allow publication and enforcement. The report binds
+both child IDs to the same catalog incarnation across the restart.
+The verifier requires distinct incarnations for the two cases.
+
 The [local Raft test](e2e/antfly/test_sql_boot_enrollment.py) exercised
 inline creation and adding a reference with `ALTER TABLE` on both an
 empty child and one with an existing valid row. It checks the enrolled

@@ -931,6 +931,15 @@ LITE_REMOUNTS = {
 }
 
 
+def child_proof_evidence(backend):
+    return dict(
+        catalog_backend=backend,
+        data_backend=backend,
+        incarnation_sha256=hashlib.sha256(backend.encode()).hexdigest(),
+        child_table_ids=[41, 43],
+    )
+
+
 def standby_tls_steps(name):
     steps = [
         "classical_group:TlsAlert",
@@ -1090,6 +1099,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name="quepaxa_statement_grants",
                 value="remote-warm-current-cold-both-revoked",
+            )
+        if backend := local.CHILD_PROOF_CASES.get(name):
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="initial_child_proof",
+                value=json.dumps(child_proof_evidence(backend)),
             )
         if backend := local.ROTATION_CASES.get(name):
             props = ET.SubElement(case, "properties")
@@ -2033,6 +2049,7 @@ def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
         (local.DATA_ACCOUNT_FOCUS, "cold_data_account"),
         (local.PEER_DISK_FOCUS, "peer_recovery"),
         (local.STANDBY_TLS_FOCUS, "standby_tls_step"),
+        (local.CHILD_PROOF_FOCUS, "initial_child_proof"),
         (local.MANAGED_SQL_FOCUS, "managed_sql_grant"),
         (local.RANKED_FOCUS, "ranked_revocation"),
         (local.REMOTE_DOCUMENT_FOCUS, "remote_document_grant.get_present"),
@@ -2220,6 +2237,66 @@ def test_checkpoint_replacement_inventory_matches_pytest_collection():
     for focus in ("managed-checkpoints", "managed-encrypted-checkpoints"):
         matrix = {module: local.FOCUSED[focus][module]}
         assert cases == sorted(local.expected_cases(matrix))
+
+
+def test_child_proof_inventory_matches_both_fixed_hosts():
+    matrix = local.FOCUSED[local.CHILD_PROOF_FOCUS]
+    cases = collected_cases("test_managed_enrollment.py", "-k", local.CHILD_PROOF_TEST)
+    expected = {
+        f"test_managed_enrollment.py::{local.CHILD_PROOF_TEST}[{host}]": host
+        for host in ("raft", "quepaxa")
+    }
+    assert sorted(expected) == cases == sorted(local.expected_cases(matrix))
+    assert expected == local.CHILD_PROOF_CASES
+    assert expected.keys() <= local.VOLUME_ONLY_CASES
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "catalog",
+        "data",
+        "cluster",
+        "same child",
+        "missing child",
+        "invalid child",
+        "duplicate",
+        "missing",
+        "duplicate field",
+    ],
+)
+def test_child_proof_requires_distinct_clusters_and_tables(tmp_path, change):
+    path = tmp_path / "result.xml"
+    matrix = local.FOCUSED[local.CHILD_PROOF_FOCUS]
+    names = sorted(local.expected_cases(matrix))
+    suite = results(path, names, volume=True)
+    local.verify_results(path, matrix)
+    receipt = suite[0].find("./properties/property[@name='initial_child_proof']")
+    row = json.loads(receipt.get("value"))
+    if change == "catalog":
+        row["catalog_backend"] = "raft"
+    elif change == "data":
+        row["data_backend"] = "raft"
+    elif change == "cluster":
+        row["incarnation_sha256"] = child_proof_evidence("raft")["incarnation_sha256"]
+    elif change == "same child":
+        row["child_table_ids"] = [1, 1]
+    elif change == "missing child":
+        row["child_table_ids"].pop()
+    elif change == "invalid child":
+        row["child_table_ids"][0] = True
+    elif change == "duplicate":
+        ET.SubElement(suite[0].find("properties"), "property", receipt.attrib)
+    elif change == "missing":
+        for props in suite[0].findall("properties"):
+            if receipt in props:
+                props.remove(receipt)
+    receipt.set("value", json.dumps(row))
+    if change == "duplicate field":
+        receipt.set("value", '{"catalog_backend": "raft",' + json.dumps(row)[1:])
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="initial child proof"):
+        local.verify_results(path, matrix)
 
 
 def test_managed_sql_inventory_matches_pytest_collection():
@@ -3520,6 +3597,7 @@ def test_sdk_recovery_requires_stable_library(
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("cluster-relay", 1, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
+        ("encrypted-child-proofs", 2, {"antfly"}),
         ("encrypted-managed-rotation", 2, {"antfly"}),
         ("encrypted-managed-sql", 3, {"antfly"}),
         ("statement-selector-grants", 3, {"antfly"}),
@@ -3629,6 +3707,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
                 local.REMOTE_DOCUMENT_FOCUS,
+                local.CHILD_PROOF_FOCUS,
                 local.ROTATION_FOCUS,
                 local.REPLICA_FOCUS,
                 local.migration.TAKEOVER_FOCUS,
@@ -3664,6 +3743,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.DATA_ACCOUNT_FOCUS,
             local.PEER_DISK_FOCUS,
             local.DERIVED_FOCUS,
+            local.CHILD_PROOF_FOCUS,
             local.ROTATION_FOCUS,
             local.MANAGED_SQL_FOCUS,
             local.STANDBY_FOCUS,
@@ -3688,6 +3768,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             if focus
             in (
                 local.LAKE_KMS_FOCUS,
+                local.CHILD_PROOF_FOCUS,
                 local.ROTATION_FOCUS,
                 local.DATA_ACCOUNT_FOCUS,
                 local.REPLICA_FOCUS,
@@ -3781,6 +3862,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         }
     else:
         assert "managed_sql_grants" not in report
+    if focus == local.CHILD_PROOF_FOCUS:
+        assert report["initial_child_proofs"] == {
+            host: child_proof_evidence(host) for host in ("raft", "quepaxa")
+        }
     if focus == local.ROTATION_FOCUS:
         rotations = report["local_managed_rotation"]
         assert rotations.keys() == {"raft", "quepaxa"}
@@ -4505,6 +4590,7 @@ def volume_evidence(case):
         local.SECONDARY_FOCUS,
         local.NATIVE_FOCUS,
         local.ROTATION_FOCUS,
+        local.CHILD_PROOF_FOCUS,
         local.MANAGED_SQL_FOCUS,
         local.STANDBY_FOCUS,
         local.TENANT_VOLUME_FOCUS,
@@ -4571,6 +4657,7 @@ def test_cold_account_recovery_requires_each_voter_and_provider(tmp_path, change
             "misplaced",
         ),
         (local.ROTATION_FOCUS, "local_managed_rotation", "misplaced"),
+        (local.CHILD_PROOF_FOCUS, "initial_child_proof", "initial child proof"),
         (local.TENANT_VOLUME_FOCUS, "tenant_cold_inventory_members", "misplaced"),
         (local.SESSION_FOCUS, "session_expiry_original_voter", "misplaced"),
         (local.ISSUER_FOCUS, "issuer_rejection", "misplaced"),
