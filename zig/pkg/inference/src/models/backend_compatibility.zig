@@ -116,7 +116,6 @@ pub const NativeCompanion = struct {
 
 pub const ProjectorDecoderFamily = enum {
     diffusion_gemma,
-    gemma3,
     gemma4,
     qwen3vl,
     qwen35,
@@ -136,7 +135,6 @@ pub fn projectorDecoderFamilyForArchitecture(architecture: []const u8) Projector
     if (std.mem.eql(u8, architecture, "diffusion-gemma") or std.mem.eql(u8, architecture, "diffusion_gemma")) return .diffusion_gemma;
     if (std.mem.eql(u8, architecture, "inkling2_loop")) return .inkling2;
     if (std.mem.eql(u8, architecture, "qwen35")) return .qwen35;
-    if (std.mem.eql(u8, architecture, "gemma3")) return .gemma3;
     if (std.mem.eql(u8, architecture, "qwen3_vl") or
         std.mem.eql(u8, architecture, "qwen3vl")) return .qwen3vl;
     if (std.mem.eql(u8, architecture, "gemma4") or
@@ -152,7 +150,6 @@ pub fn projectorMatchesDecoder(
     decoder: ProjectorDecoderContract,
 ) bool {
     return switch (projector) {
-        .antfly_gemma3 => decoder.family == .gemma3,
         .clip_qwen3vl_image => decoder.family == .qwen3vl or decoder.family == .qwen35,
         .clip_inkling2v_image => decoder.family == .inkling2,
         .clip_gemma4_image => decoder.family == .gemma4 or decoder.family == .diffusion_gemma,
@@ -624,12 +621,6 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
             } else if (report.gpt_config) |config| {
                 projector_decoder.hidden_size = config.hidden_size;
                 projector_decoder.tokens_per_image = config.mm_tokens_per_image;
-                // Gemma 3 needs decoder-side image-token geometry at runtime.
-                // Gemma 4 external projectors carry their own media geometry
-                // and can validly accompany a decoder GGUF that predates the
-                // Antfly multimodal metadata namespace.
-                if (!config.isMultimodal() and projector_decoder.family == .gemma3)
-                    projector_decoder.family = .unsupported;
             }
             if (report.missing_required_tensors.len > 0) {
                 return .{

@@ -1884,7 +1884,7 @@ fn appendInferredInputs(
     else
         .unknown;
     const gguf_projector_has_image = switch (gguf_projector_kind) {
-        .antfly_gemma3, .clip_qwen3vl_image, .clip_inkling2v_image, .clip_gemma4_image, .clip_gemma4_image_audio => true,
+        .clip_qwen3vl_image, .clip_inkling2v_image, .clip_gemma4_image, .clip_gemma4_image_audio => true,
         else => false,
     };
     const gguf_projector_has_audio = switch (gguf_projector_kind) {

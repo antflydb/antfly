@@ -74,7 +74,6 @@
               }
             ]
           },
-          "envFlagNames": ["ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS"],
           "backend": "metal"
         },
         {
@@ -403,7 +402,6 @@
               }
             ]
           },
-          "envFlagNames": ["ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2"],
           "source": {
             "path": "zig/pkg/inference/src/architectures/gliner_head_graph.zig"
           },

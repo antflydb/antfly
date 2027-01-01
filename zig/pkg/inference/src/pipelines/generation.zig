@@ -52,7 +52,7 @@ const session_factory = @import("../architectures/session_factory.zig");
 const metal_runtime_mod = @import("../backends/metal_runtime.zig");
 const jinja = @import("jinja");
 const grammar_mod = @import("grammar.zig");
-const gemma3_mm = @import("gemma3_multimodal.zig");
+const media_prompt = @import("media_prompt.zig");
 const gemma4_mm = @import("../architectures/gemma4_multimodal.zig");
 const gemma4_mtp = @import("../architectures/gemma4_mtp.zig");
 const gemma4_projector = @import("../architectures/gemma4_projector.zig");
@@ -2321,10 +2321,13 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
     if (plannedStepsFixed(backend, config)) return true;
+    // On Metal every Gemma 4 layout the plain-KV step serves takes it too:
+    // the dense layouts without shared KV (31B) have no other Metal decode
+    // since the live executor was deleted.
     return config.family != .gemma or
         std.mem.eql(u8, choice, "1") or
         (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
-            gemma4_runtime.hasQualifiedA4bDecoder(config.*)));
+            gemma4_runtime.hasQualifiedA4bDecoder(config.*) or gpt_arch.plainKvServes(config)));
 }
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
@@ -3610,7 +3613,7 @@ pub const NativeGenerationPipeline = struct {
 
         var image_memory = @import("preprocessing_memory.zig").Scope.init(allocator, if (self.session) |session| session.withAdmissionControl(self.execution_control) else null, self.media_prepaid, self.media_run_budget);
         defer image_memory.deinit();
-        var prepared_multimodal_prompt: ?gemma3_mm.PreparedPrompt = null;
+        var prepared_multimodal_prompt: ?media_prompt.PreparedPrompt = null;
         defer if (prepared_multimodal_prompt) |*prepared| {
             var execution_scope = if (self.execution_lock) |mutex| self.lockExecutionForCleanup(mutex) else null;
             defer if (execution_scope) |*scope| scope.deinit();
@@ -3634,36 +3637,7 @@ pub const NativeGenerationPipeline = struct {
 
             if (shared_qwen_projector != null or self.gguf_projector_path != null) {
                 const projector_path = self.gguf_projector_path orelse "";
-                if (projector_format_mod.isAntfly(projector_kind.?)) {
-                    if (has_audio) return error.NativeAudioGenerationNotImplemented;
-                    if (!self.gpt_config.isMultimodal()) return error.InvalidModelForGeneration;
-                    const model_dir = self.model_dir orelse return error.MissingModelDirForMultimodal;
-                    const expanded_prompt = try gemma3_mm.expandPromptText(allocator, prompt, self.gpt_config, images.len);
-                    defer allocator.free(expanded_prompt);
-                    var expanded_encoded = try encodeNativeGenerationPrompt(
-                        self.tokenizer,
-                        allocator,
-                        expanded_prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                    );
-                    defer expanded_encoded.deinit();
-                    var expanded_prompt_tokens: usize = 0;
-                    while (expanded_prompt_tokens < expanded_encoded.attention_mask.len and expanded_encoded.attention_mask[expanded_prompt_tokens] != 0) : (expanded_prompt_tokens += 1) {}
-                    if (expanded_prompt_tokens == 0) return error.EmptyPrompt;
-
-                    prepared_multimodal_prompt = try gemma3_mm.prepareExpandedPromptEmbeddingsWithProjector(
-                        &self.cb,
-                        allocator,
-                        model_dir,
-                        projector_path,
-                        self.gpt_config,
-                        expanded_encoded.ids[0..expanded_prompt_tokens],
-                        images.len,
-                        images,
-                    );
-                } else if (projector_kind.? == .clip_qwen3vl_image) {
+                if (projector_kind.? == .clip_qwen3vl_image) {
                     if (has_audio or !has_images) return error.NativeAudioGenerationNotImplemented;
                     if ((self.gpt_config.family != .qwen3_vl and !self.gpt_config.hasQwen35VisionArchitectureContract()) or !decode_state.isPaged()) return error.InvalidModelForGeneration;
                     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
@@ -3787,30 +3761,7 @@ pub const NativeGenerationPipeline = struct {
                     // not hold unused growth throughout a long generation.
                     image_memory.trim() catch {};
                 } else {
-                    const expanded_prompt = try gemma3_mm.expandPromptText(allocator, prompt, self.gpt_config, images.len);
-                    defer allocator.free(expanded_prompt);
-                    var expanded_encoded = try encodeNativeGenerationPrompt(
-                        self.tokenizer,
-                        allocator,
-                        expanded_prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                    );
-                    defer expanded_encoded.deinit();
-                    var expanded_prompt_tokens: usize = 0;
-                    while (expanded_prompt_tokens < expanded_encoded.attention_mask.len and expanded_encoded.attention_mask[expanded_prompt_tokens] != 0) : (expanded_prompt_tokens += 1) {}
-                    if (expanded_prompt_tokens == 0) return error.EmptyPrompt;
-
-                    prepared_multimodal_prompt = try gemma3_mm.prepareExpandedPromptEmbeddings(
-                        &self.cb,
-                        allocator,
-                        model_dir,
-                        self.gpt_config,
-                        expanded_encoded.ids[0..expanded_prompt_tokens],
-                        images.len,
-                        images,
-                    );
+                    return error.InvalidModelForGeneration;
                 }
             }
             break :blk if (prepared_qwen3vl_prompt) |prepared|
@@ -5471,7 +5422,7 @@ pub const NativeGenerationPipeline = struct {
 
     fn executePreparedMultimodalPrefill(
         self: *NativeGenerationPipeline,
-        prepared: *gemma3_mm.PreparedPrompt,
+        prepared: *media_prompt.PreparedPrompt,
         seq_len: usize,
         decode_state: *NativeDecodeState,
         capture_last_hidden: bool,
@@ -6990,7 +6941,7 @@ pub const NativeGenerationPipeline = struct {
 
     const PlainKvOutput = union(enum) { logits: []f32, token: u32 };
 
-    /// A media prompt's assembled rows (`gemma3_mm.PreparedPrompt`) for its
+    /// A media prompt's assembled rows (`media_prompt.PreparedPrompt`) for its
     /// planned prefill chunks: text embeddings mixed with projected image,
     /// video or audio rows, `[prompt, hidden]` on the device.
     const PreparedPromptRows = struct {
@@ -7150,7 +7101,7 @@ pub const NativeGenerationPipeline = struct {
     /// Whether a prepared media prompt takes planned prefill chunks over the
     /// sequence's paged KV (the text route's `plannedPrefillServes`), and
     /// then planned decode steps.
-    fn plannedMediaPrefillServes(self: *const NativeGenerationPipeline, prepared: *const gemma3_mm.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, capture_last_hidden: bool, config: GenerationConfig) bool {
+    fn plannedMediaPrefillServes(self: *const NativeGenerationPipeline, prepared: *const media_prompt.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, capture_last_hidden: bool, config: GenerationConfig) bool {
         if (!plannedPrefillRequested(self.cb.traits(), self.cb.kind(), &self.gpt_config, true) or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
         if (self.draft_cb != null and !plannedRoundsRequested(config)) return false;
         if (capture_last_hidden or prepared.attn_or_mask != null or prepared.input_embeddings == null) return false;
@@ -9863,7 +9814,7 @@ pub const NativeGenerationPipeline = struct {
         audio_clips: []const gemma4_projector.AudioInput,
         video_bytes: ?[]const u8,
         expanded_prompt_token_limit: usize,
-    ) !gemma3_mm.PreparedPrompt {
+    ) !media_prompt.PreparedPrompt {
         var execution_scope = if (self.execution_lock) |mutex| try self.lockExecution(mutex) else null;
         defer if (execution_scope) |*scope| scope.deinit();
         const pjrt_session = if (self.usesPjrtSession()) self.session else null;
@@ -12761,6 +12712,11 @@ test "qualified A4B Metal target disables speculative verification upfront" {
         try std.testing.expect(plannedStepsRequested(.cuda, &a4b_config));
         // A dense Gemma 4 decodes through planned steps on CUDA.
         try std.testing.expect(plannedStepsRequested(.cuda, &.{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35 }));
+        // On Metal every Gemma 4 layout the plain-KV step serves does,
+        // dense layouts without shared KV (31B) included.
+        const dense: gpt_mod.Config = .{ .family = .gemma, .gemma4_channel_protocol = true, .position_encoding = .rope, .hidden_size = 5376, .num_hidden_layers = 60 };
+        try std.testing.expect(gpt_arch.plainKvServes(&dense));
+        try std.testing.expect(plannedStepsRequested(.metal, &dense));
     }
     try std.testing.expect(supportsSpeculativeTargetVerification(.metal, .{
         .family = .gemma,

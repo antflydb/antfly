@@ -26,8 +26,8 @@ const FALLIBLE_EXPORTS = new Set([
   'register_weight_gguf', 'register_weight_gguf_owned', 'register_weight_gguf_gpu', 'load_model_gpt_gguf',
   'gpt_config_json_from_gguf', 'gpt_forward', 'gpt_create_kv_cache', 'gpt_create_kv_cache_ex',
   'gpt_forward_cached', 'load_model_t5', 't5_encode', 't5_decode', 't5_create_kv_cache', 't5_forward_cached',
-  'gpt_vision_encode', 'gpt_projector_vision_encode', 'gpt_projector_image_encode', 'gpt_projector_audio_encode',
-  'gpt_forward_multimodal', 'gpt_forward_cached_multimodal', 'gpt_forward_multimodal_gemma4',
+  'gpt_projector_image_encode', 'gpt_projector_audio_encode',
+  'gpt_forward_multimodal_gemma4',
   'gpt_forward_cached_multimodal_gemma4', 'extraction_create', 'extraction_tokenizer',
   'extraction_weight', 'extraction_finalize', 'extraction_run', 'inference_run',
 ]);

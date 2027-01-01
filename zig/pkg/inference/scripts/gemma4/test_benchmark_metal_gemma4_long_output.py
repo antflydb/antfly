@@ -420,7 +420,6 @@ timing_path.write_text(json.dumps({
     "speculative": None,
     "draft_cuda": None,
     "draft_cuda_generate": None,
-    "runtime": {"decode_greedy_calls": decode_frames},
     "generation_decoder_runtime": {"forward_attempts": decode_frames},
     "metal": {
         "device": "Apple M4",
@@ -457,7 +456,6 @@ timing_path.write_text(json.dumps({
         "quant_kernel_plan": {"fast_path_misses": 0, "unsupported_routes": 0},
     },
 }))
-print("generate-setup: live whole-model executor skipped")
 print("gen_debug: executePrefill whole-model fast path seq_len=2003")
 print("prompt_token_ids:", " ".join(str(i) for i in range(2003)))
 print("token_ids:", " ".join(str(i) for i in range(tokens)))

@@ -247,7 +247,6 @@ payload = {
     "speculative": None,
     "draft_cuda": None,
     "draft_cuda_generate": None,
-    "runtime": {"decode_greedy_calls": max(tokens - 1, 0)},
     "generation_decoder_runtime": {"forward_attempts": max(tokens - 1, 0)},
     "metal": {
         "device": "Apple M4",
@@ -283,7 +282,6 @@ payload = {
 }
 json_path.write_text(json.dumps(payload))
 
-print("generate-setup: live whole-model executor skipped")
 print(f"gen_debug: executePrefill whole-model fast path seq_len={prompt_tokens}")
 print("prompt_token_ids:", " ".join(str(index) for index in range(prompt_tokens)))
 print("token_ids:", " ".join(str(index) for index in range(tokens)))

@@ -1354,8 +1354,8 @@ pub const AttentionContext = struct {
     sliding_window: usize = 0,
     /// Optional square [total_sequence_len, total_sequence_len] mask where a
     /// non-zero entry allows attention to bypass the causal future-token mask.
-    /// Used by Gemma 3 multimodal prefill to give image soft tokens
-    /// bidirectional attention within the same image block.
+    /// Media prefill uses it to give an image's or video frame's soft tokens
+    /// bidirectional attention within their block.
     attn_or_mask: ?[]const u8 = null,
     /// Ordered, disjoint `[first, end)` prompt positions whose rows see each
     /// other on a sliding-window layer's prefill (an image's soft tokens):

@@ -14,8 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Exact-token gate for chunked Gemma4 QAT prefill: frame target, live
-# whole-model target, and forced Metal MTP must produce identical tokens.
+# Exact-token gate for chunked Gemma4 QAT prefill: the frame target and
+# forced Metal MTP must produce identical tokens.
 
 set -euo pipefail
 
@@ -99,7 +99,6 @@ fi
 
 mkdir -p "$OUT_DIR"
 target_out="$OUT_DIR/target.txt"
-whole_model_out="$OUT_DIR/whole-model-target.txt"
 mtp_out="$OUT_DIR/mtp-k${SPECULATIVE_K}.txt"
 
 common_args=(
@@ -119,21 +118,11 @@ if (( ! auto_prefill )); then
 fi
 
 ANTFLY_GEN_STAGE_DEBUG=1 \
-ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1 \
 ANTFLY_METAL_TRACE_KV_GATHER="$trace_kv" \
 run_antfly_inference generate "$MODEL" "$PROMPT" \
   "${common_args[@]}" >"$target_out" 2>&1
 
-(
-  unset ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR
-  ANTFLY_GEN_STAGE_DEBUG=1 \
-  ANTFLY_METAL_TRACE_KV_GATHER="$trace_kv" \
-  run_antfly_inference generate "$MODEL" "$PROMPT" \
-    "${common_args[@]}"
-) >"$whole_model_out" 2>&1
-
 ANTFLY_GEN_STAGE_DEBUG=1 \
-ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1 \
 ANTFLY_METAL_TRACE_KV_GATHER="$trace_kv" \
 run_antfly_inference generate "$MODEL" "$PROMPT" \
   --draft-model "$DRAFT" \
@@ -144,7 +133,6 @@ run_antfly_inference generate "$MODEL" "$PROMPT" \
 fail() {
   echo "FAIL: $*" >&2
   echo "target:      $target_out" >&2
-  echo "whole-model: $whole_model_out" >&2
   echo "MTP:         $mtp_out" >&2
   exit 1
 }
@@ -162,10 +150,8 @@ chunk_size_from_output() {
 }
 
 target_ids="$(token_ids_from_output "$target_out")"
-whole_model_ids="$(token_ids_from_output "$whole_model_out")"
 mtp_ids="$(token_ids_from_output "$mtp_out")"
 [[ -n "$target_ids" ]] || fail "target run did not print token IDs"
-[[ -n "$whole_model_ids" ]] || fail "whole-model target run did not print token IDs"
 [[ -n "$mtp_ids" ]] || fail "MTP run did not print token IDs"
 if [[ -n "$EXPECTED_TOKEN_PREFIX" ]]; then
   expected_count=$((TOKENS < 64 ? TOKENS : 64))
@@ -176,18 +162,7 @@ if [[ -n "$EXPECTED_TOKEN_PREFIX" ]]; then
   [[ "${target_oracle_ids[*]:0:expected_count}" == "${expected_oracle_ids[*]:0:expected_count}" ]] \
     || fail "target's first $expected_count token IDs changed"
 fi
-[[ "$target_ids" == "$whole_model_ids" ]] || fail "live whole-model target changed greedy token IDs"
 [[ "$target_ids" == "$mtp_ids" ]] || fail "forced MTP changed greedy token IDs"
-
-grep -q '^generate-setup: live whole-model executor handled request$' "$whole_model_out" \
-  || fail "live whole-model executor did not handle the target run"
-if grep -q '^generate-setup: live whole-model executor skipped$' "$whole_model_out"; then
-  fail "live whole-model executor silently fell back"
-fi
-grep -Eq '^metal_executor_ms: .*prefill_calls=[1-9][0-9]* ' "$whole_model_out" \
-  || fail "live whole-model executor did not report prefill work"
-grep -Eq '^metal_executor_ms2: .*ensure_prepared_calls=[1-9][0-9]* ' "$whole_model_out" \
-  || fail "live whole-model executor did not prepare its decoder runtime"
 
 if (( ring_gate_active )); then
   if grep -Eq 'kv-gather-fallback|^kv-read:|RingKvRequiresPagedAttention|KvRingAttentionUnavailable' "$target_out" "$mtp_out"; then
@@ -237,17 +212,14 @@ fi
 if [[ "$EXPECTED_FINISH_REASON" == "length" ]]; then
   grep -Eq "^finish_reason=length tokens=$TOKENS$" "$target_out" \
     || fail "target did not generate exactly $TOKENS tokens"
-  grep -Eq "^finish_reason=length tokens=$TOKENS$" "$whole_model_out" \
-    || fail "whole-model target did not generate exactly $TOKENS tokens"
   grep -Eq "^finish_reason=length tokens=$TOKENS$" "$mtp_out" \
     || fail "MTP did not generate exactly $TOKENS tokens"
   generated_tokens="$TOKENS"
 else
   target_generated="$(sed -n 's/^finish_reason=stop tokens=\([0-9][0-9]*\)$/\1/p' "$target_out" | tail -n 1)"
-  whole_model_generated="$(sed -n 's/^finish_reason=stop tokens=\([0-9][0-9]*\)$/\1/p' "$whole_model_out" | tail -n 1)"
   mtp_generated="$(sed -n 's/^finish_reason=stop tokens=\([0-9][0-9]*\)$/\1/p' "$mtp_out" | tail -n 1)"
-  [[ -n "$target_generated" && "$target_generated" == "$whole_model_generated" && "$target_generated" == "$mtp_generated" ]] \
-    || fail "target, whole-model, and MTP stop token counts differ"
+  [[ -n "$target_generated" && "$target_generated" == "$mtp_generated" ]] \
+    || fail "target and MTP stop token counts differ"
   (( target_generated > 0 && target_generated < TOKENS )) \
     || fail "expected a natural stop before the $TOKENS-token budget"
   generated_tokens="$target_generated"
@@ -269,12 +241,8 @@ fi
 
 echo "metal Gemma4 MTP long-context token gate passed"
 echo "prompt_tokens=$target_prompt_tokens prefill_chunk_size=$target_chunk requested_prefill=$PREFILL_CHUNK_SIZE output_tokens=$generated_tokens finish_reason=$EXPECTED_FINISH_REASON"
-echo "whole_model_executor=handled"
 if [[ "$PRINT_TIMING" != "0" ]]; then
   echo "target $(grep '^generate_timing_ms:' "$target_out" | tail -n 1)"
-  echo "whole_model_target $(grep '^timing_ms:' "$whole_model_out" | tail -n 1)"
-  echo "whole_model_executor $(grep '^metal_executor_ms:' "$whole_model_out" | tail -n 1)"
-  echo "whole_model_executor $(grep '^metal_executor_ms2:' "$whole_model_out" | tail -n 1)"
   echo "mtp_k${SPECULATIVE_K} $(grep '^generate_timing_ms:' "$mtp_out" | tail -n 1)"
 fi
 echo "output: $OUT_DIR"

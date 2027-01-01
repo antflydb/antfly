@@ -146,13 +146,6 @@ pub fn capacityPolicy(route: Route, split_ring_eligible: bool) CapacityPolicy {
     return if ((route == .metal_whole_model or route == .metal_device) and split_ring_eligible) .split_swa_ring else .full_history;
 }
 
-pub fn lazyDeviceReservation(config: Config) bool {
-    if (config.family != .gemma or !config.hasPle()) return false;
-    const mixed_width = config.hasGlobalAttentionLayers() and
-        (config.maxKvHeads() != config.effectiveKVHeads() or config.maxHeadDim() != config.headDim());
-    return mixed_width or config.num_kv_shared_layers > 0;
-}
-
 test "decoder storage preserves physical geometry and metadata-only CUDA owners" {
     const model = Config{
         .num_hidden_layers = 8,

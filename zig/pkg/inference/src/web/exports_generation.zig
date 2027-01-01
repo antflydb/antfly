@@ -345,45 +345,6 @@ export fn t5_free_kv_cache(cache_handle: u32) void {
     ctx.caches.freeT5(cache_handle);
 }
 
-export fn gpt_vision_encode(
-    model_handle: u32,
-    pixel_values_ptr: [*]const f32,
-    pixel_values_len: web_host.HostLen,
-    batch: u32,
-    out_ptr: [*]f32,
-) u32 {
-    diagnostics.clear();
-    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
-    return web_gpt.visionEncode(
-        ctx.allocator,
-        model,
-        web_host.sliceConst(f32, pixel_values_ptr, pixel_values_len),
-        batch,
-        out_ptr,
-    ) catch |err| return diagnostics.fail(err);
-}
-
-export fn gpt_projector_vision_encode(
-    model_handle: u32,
-    projector_handle: u32,
-    pixel_values_ptr: [*]const f32,
-    pixel_values_len: web_host.HostLen,
-    batch: u32,
-    out_ptr: [*]f32,
-) u32 {
-    diagnostics.clear();
-    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
-    const projector = ctx.runtime.getProjector(projector_handle) catch |err| return diagnostics.fail(err);
-    return web_gpt.projectorVisionEncode(
-        ctx.allocator,
-        model,
-        projector,
-        web_host.sliceConst(f32, pixel_values_ptr, pixel_values_len),
-        batch,
-        out_ptr,
-    ) catch |err| return diagnostics.fail(err);
-}
-
 export fn gpt_projector_image_encode(
     projector_handle: u32,
     image_ptr: [*]const u8,
@@ -417,61 +378,6 @@ export fn gpt_projector_audio_encode(
         web_host.sliceConst(u8, audio_ptr, audio_len),
         out_ptr,
         out_tokens_ptr,
-    ) catch |err| return diagnostics.fail(err);
-}
-
-export fn gpt_forward_multimodal(
-    model_handle: u32,
-    expanded_ids_ptr: [*]const i64,
-    expanded_ids_len: web_host.HostLen,
-    image_embeddings_ptr: [*]const f32,
-    image_embeddings_len: web_host.HostLen,
-    image_offsets_ptr: [*]const u32,
-    num_images: u32,
-    batch: u32,
-    seq_len: u32,
-    out_ptr: [*]f32,
-) u32 {
-    diagnostics.clear();
-    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
-    return web_gpt.forwardMultimodal(
-        ctx.allocator,
-        model,
-        web_host.sliceConst(i64, expanded_ids_ptr, expanded_ids_len),
-        web_host.sliceConst(f32, image_embeddings_ptr, image_embeddings_len),
-        image_offsets_ptr[0..num_images],
-        batch,
-        seq_len,
-        out_ptr,
-    ) catch |err| return diagnostics.fail(err);
-}
-
-export fn gpt_forward_cached_multimodal(
-    model_handle: u32,
-    cache_handle: u32,
-    expanded_ids_ptr: [*]const i64,
-    expanded_ids_len: web_host.HostLen,
-    image_embeddings_ptr: [*]const f32,
-    image_embeddings_len: web_host.HostLen,
-    image_offsets_ptr: [*]const u32,
-    num_images: u32,
-    batch: u32,
-    seq_len: u32,
-    out_ptr: [*]f32,
-) u32 {
-    diagnostics.clear();
-    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
-    return web_gpt.forwardCachedMultimodal(
-        ctx.allocator,
-        &ctx.caches,
-        model,
-        cache_handle,
-        web_host.sliceConst(i64, expanded_ids_ptr, expanded_ids_len),
-        web_host.sliceConst(f32, image_embeddings_ptr, image_embeddings_len),
-        image_offsets_ptr[0..num_images],
-        batch,
-        seq_len,
-        out_ptr,
     ) catch |err| return diagnostics.fail(err);
 }
 

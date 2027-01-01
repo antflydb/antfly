@@ -2971,7 +2971,7 @@ fn towerPlans() *plan_mod.Cache {
     // A general-purpose heap: a plan allocates a handle and a node record per
     // entry, which the page allocator made a system call each.
     const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
-    if (tower_plans == null) tower_plans = .init(allocator, .fromEnv());
+    if (tower_plans == null) tower_plans = .init(allocator, .{});
     return &tower_plans.?;
 }
 

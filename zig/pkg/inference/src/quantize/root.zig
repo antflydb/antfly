@@ -19,6 +19,7 @@ const onnx_variant = @import("onnx_variant.zig");
 const gguf_export = @import("gguf_export.zig");
 const safetensors_export = @import("safetensors_export.zig");
 const options = @import("options.zig");
+const native_parakeet = @import("../native_parakeet.zig");
 
 const print = std.debug.print;
 const Allocator = std.mem.Allocator;
@@ -43,6 +44,10 @@ pub fn mainWithCommand(allocator: Allocator, io: std.Io, args: []const []const u
         return err;
     };
 
+    // A Parakeet checkpoint has one export form, its GGUF variants
+    // (`model.<FORMAT>.gguf`), whatever the target says.
+    if (native_parakeet.isModelDir(allocator, opts.model_dir) and native_parakeet.Precision.parse(opts.format) != null)
+        return gguf_export.run(allocator, io, opts);
     switch (opts.target) {
         .onnx => return onnx_variant.run(allocator, io, opts),
         .gguf => return gguf_export.run(allocator, io, opts),
@@ -65,7 +70,6 @@ fn printUsage(command_name: []const u8) void {
         \\  --quantize-include <csv-prefixes>
         \\  --quantize-exclude <csv-prefixes>
         \\  --projector-output <path>
-        \\  --projector-format auto|antfly|clip
         \\  --dry-run
         \\
         \\Safetensors target options:
@@ -103,9 +107,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--projector-output") and i + 1 < args.len) {
             opts.projector_output_path = args[i + 1];
-            i += 1;
-        } else if (std.mem.eql(u8, args[i], "--projector-format") and i + 1 < args.len) {
-            opts.projector_format = args[i + 1];
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--dry-run")) {
             opts.dry_run = true;

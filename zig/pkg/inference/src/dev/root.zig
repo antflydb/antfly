@@ -101,6 +101,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
         },
         .parakeet => &.{
             .{ .name = "transcribe", .summary = "<audio> [flags]: Parakeet transcription", .run = parakeetTranscribe },
+            .{ .name = "export", .summary = "<f16|q8_0|q4_0|q4_k> [--output PATH]: write model.<FORMAT>.gguf beside the checkpoint", .run = parakeetExport },
             .{ .name = "diarize", .summary = "<audio>... [--backend native|metal|cuda] [--profile NAME] [--format rttm|json|probs] [--output PATH]: Nemotron 3 or Sortformer speaker diarization", .run = parakeetDiarize },
         },
         else => &.{},
@@ -121,6 +122,16 @@ fn parakeetTranscribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Arg
     try argv.append(allocator, args.model);
     try argv.appendSlice(allocator, args.rest);
     try @import("../native_parakeet.zig").transcribeMain(allocator, io, argv.items);
+}
+
+fn parakeetExport(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+    const native_parakeet = @import("../native_parakeet.zig");
+    if (args.rest.len != 1 and !(args.rest.len == 3 and std.mem.eql(u8, args.rest[1], "--output")))
+        return usageError("export needs <f16|q8_0|q4_0|q4_k> [--output PATH]");
+    const precision = native_parakeet.Precision.parse(args.rest[0]) orelse return usageError("unknown precision");
+    if (precision == .f32) return usageError("f32 is the checkpoint itself");
+    const written = try native_parakeet.exportVariant(allocator, io, args.model, precision, if (args.rest.len == 3) args.rest[2] else null);
+    allocator.free(written);
 }
 
 /// The diarizers share the FastConformer and its front end, so they build

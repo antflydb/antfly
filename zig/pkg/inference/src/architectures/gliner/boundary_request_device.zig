@@ -241,7 +241,7 @@ fn planCache() *plan_mod.Cache {
     // per entry, and the page allocator made each one a system call (about
     // 1.3 ms of a 16-word native request).
     const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
-    if (plan_cache == null) plan_cache = plan_mod.Cache.init(allocator, plan_mod.Cache.Limits.fromEnv());
+    if (plan_cache == null) plan_cache = plan_mod.Cache.init(allocator, .{});
     return &plan_cache.?;
 }
 

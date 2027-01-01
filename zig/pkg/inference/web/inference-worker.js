@@ -729,8 +729,7 @@ self.onmessage = async (e) => {
           type: 'load-projector-done',
           id,
           handle,
-          kind: rawKind === 1 ? 'antfly_gemma3'
-            : rawKind === 2 ? 'clip_gemma4_image'
+          kind: rawKind === 2 ? 'clip_gemma4_image'
             : rawKind === 3 ? 'clip_gemma4_audio'
             : rawKind === 4 ? 'clip_gemma4_image_audio'
             : 'unknown',
@@ -1894,42 +1893,6 @@ self.onmessage = async (e) => {
 
         if (!output) throw abi.error('GPT forward pass failed');
         self.postMessage({ type: 'gpt-forward-done', id, output }, [output.buffer]);
-        break;
-      }
-
-      case 'gpt-projector-vision-encode': {
-        const { modelHandle, projectorHandle, pixelValues, batch } = e.data;
-        const pixelByteLen = pixelValues.length * 4;
-        const pixelPtr = abi.alloc(pixelByteLen);
-        if (!pixelPtr) throw abi.error('WASM alloc failed for projector pixel values');
-        abi.writeArray(Float32Array, pixelPtr, pixelValues);
-
-        const maxOutputFloats = batch * 256 * 3072;
-        const outByteLen = maxOutputFloats * 4;
-        const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) {
-          abi.free(pixelPtr, pixelByteLen);
-          throw abi.error('WASM alloc failed for projector output');
-        }
-
-        const resultLen = wasm.gpt_projector_vision_encode(
-          modelHandle,
-          projectorHandle,
-          pixelPtr, abi.size(pixelValues.length),
-          batch,
-          outPtr,
-        );
-
-        let output = null;
-        if (resultLen > 0) {
-          output = abi.readCopy(Float32Array, outPtr, resultLen);
-        }
-
-        abi.free(pixelPtr, pixelByteLen);
-        abi.free(outPtr, outByteLen);
-
-        if (!output) throw abi.error('Projector vision encode failed');
-        self.postMessage({ type: 'gpt-projector-vision-encode-done', id, output }, [output.buffer]);
         break;
       }
 

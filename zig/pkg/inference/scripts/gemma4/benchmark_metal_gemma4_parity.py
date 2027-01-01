@@ -456,13 +456,6 @@ def run_antfly(
                     f"(split/paged={split_calls}/{paged_calls}, expected "
                     f"{expected_split_calls}/{expected_paged_calls}): {json_path}"
                 )
-        expected_executor_marker = (
-            "generate-setup: live whole-model executor handled request"
-            if prepared_a4b
-            else "generate-setup: live whole-model executor skipped"
-        )
-        if expected_executor_marker not in log:
-            raise GateError(f"A4B executor marker missing: {log_path}")
         if any(
             int(value or 0)
             for key, value in frame_fallbacks.items()

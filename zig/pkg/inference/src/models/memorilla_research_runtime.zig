@@ -138,7 +138,7 @@ pub const Owner = struct {
         try control.check();
         return .{
             .allocator = backing,
-            .plan_cache = .init(backing, .fromEnv()),
+            .plan_cache = .init(backing, .{}),
             .bundle = bundle,
             .compute = compute,
             .copy_head = copy_head,

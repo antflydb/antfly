@@ -1139,8 +1139,6 @@ def parse_antfly_sample(
             raise BenchmarkContractError(
                 f"baseline A/B experiment reported {key}: {json_path}"
             )
-    if "generate-setup: live whole-model executor skipped" not in log:
-        raise BenchmarkContractError(f"compiled generation marker missing: {log_path}")
     if "gen_debug: executePrefill whole-model fast path" not in log:
         raise BenchmarkContractError(f"compiled prefill marker missing: {log_path}")
 
@@ -1459,7 +1457,6 @@ def parse_antfly_sample(
             f"{1 if repack_required else 0}: {log_path}"
         )
 
-    runtime = _mapping(payload.get("runtime"), "runtime counters", json_path)
     decoder = _mapping(
         payload.get("generation_decoder_runtime"), "decoder counters", json_path
     )
@@ -1467,7 +1464,6 @@ def parse_antfly_sample(
     # entered for the remaining N-1 tokens even though pipelining submits N
     # prepared frames (the final frame is launched before the length stop).
     decode_api_calls = max(output_tokens - 1, 0)
-    _exact_int(runtime, "decode_greedy_calls", decode_api_calls, "runtime", json_path)
     _exact_int(
         decoder,
         "forward_attempts",

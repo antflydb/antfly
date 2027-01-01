@@ -909,21 +909,6 @@ pub fn sampleTokenFromLogits(
     return sample(@constCast(logits), config, &penalty_state, allocator);
 }
 
-pub fn sampleTokenFromLogitsSuppressInPlace(
-    allocator: std.mem.Allocator,
-    logits: []f32,
-    config: SamplingConfig,
-    token_history: []const i64,
-    suppressed: []const i32,
-) !usize {
-    if (logits.len == 0) return error.InvalidModelOutput;
-    activations.applySuppressTokenMask(logits, suppressed);
-    const token = sampleTokenFromLogits(allocator, logits, config, token_history);
-    // The sampler's fallback index can have zero probability.
-    if (tokenIsSuppressed(@intCast(token), suppressed)) return argmaxUnsuppressed(logits, suppressed);
-    return token;
-}
-
 test "suppressed Metal-style greedy output honors f32 softcap ties" {
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");

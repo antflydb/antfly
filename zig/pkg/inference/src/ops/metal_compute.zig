@@ -56042,8 +56042,8 @@ test "metal_compute: checkpoint gated FFN matches CPU across prefill row counts"
     resident_request.force_host_logits = false;
     var retained = try gpu_runtime.prefill(a, resident_request);
     defer retained.deinit(a);
-    // This tiny geometry declines the specialized block route. Its host
-    // fallback must release both reserved hidden-state handles on every call.
+    // The resident request's host fallback must release its reserved
+    // hidden-state handles on every call.
     const fallback_logits = try retained.hostLogits(a);
     for (fallback_logits, reference_logits) |value, reference| try std.testing.expectApproxEqAbs(reference, value, 1e-3);
 }

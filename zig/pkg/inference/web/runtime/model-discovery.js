@@ -65,8 +65,6 @@ export function isGenerativeModelType(modelType) {
     'qwen3_5_text',
     'gemma',
     'gemma2',
-    'gemma3',
-    'gemma3_text',
     'gemma4',
     'gemma4_text',
   ].includes(lowered);
