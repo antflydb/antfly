@@ -526,6 +526,12 @@ def _worker_error_counts(path):
         "ArtifactDependencyFailed",
         "ArtifactPublicationPending",
         "EnrichmentSourceChanged",
+        "ContextDependencyNotOwner",
+        "ContextSourcesUnsupportedInOrderedPublication",
+        "SqlStatementReadUnavailable",
+        "SqlWriteCapacityUnavailable",
+        "DeadlineExceeded",
+        "ReadUnavailable",
         "StorageKernelFailure",
         "StorageReadTemporarilyUnavailable",
         "NotLeader",
@@ -534,7 +540,18 @@ def _worker_error_counts(path):
     counts = {}
     with path.open("rb") as stream:
         for line in stream:
-            if b"QuePaxa follower stopped group=" in line:
+            if b"public artifact enrichment local apply failed " in line:
+                category = "apply_failed"
+            elif (
+                b"public artifact enrichment structural reconcile enqueue failed "
+                in line
+            ):
+                category = "reconcile_failed"
+            elif b"structural reconcile requires action " in line:
+                category = "reconcile_stopped"
+            elif b"structural reconcile deferred " in line:
+                category = "reconcile_deferred"
+            elif b"QuePaxa follower stopped group=" in line:
                 category = "follower_stopped"
             elif b"err=ApplicationRecoveryRequired" in line:
                 category = "recovery_required"
@@ -544,7 +561,9 @@ def _worker_error_counts(path):
                     if b"catalog_matches=false" in line
                     else "plan_mismatch"
                 )
-            elif b"enrichment " in line and (b"failure" in line or b"failed" in line):
+            elif b"context source capture deferred " in line or (
+                b"enrichment " in line and (b"failure" in line or b"failed" in line)
+            ):
                 code = line.rstrip().rsplit(b": ", 1)[-1]
                 category = next(
                     (name for name in categories if name.encode() == code), "other"
@@ -568,6 +587,13 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         b"warning: enrichment request failed index=private: ArtifactCatalogDrift\n"
         b"warning: enrichment request failed index=private: private-value\xff\n"
         b"warning: unrelated request failed: WriterLocked\n"
+        b"error: public artifact enrichment local apply failed table=private artifact=private err=private\n"
+        b"warning: public artifact enrichment structural reconcile enqueue failed table=private\n"
+        b"error: structural reconcile requires action table=private err=private\n"
+        b"warning: structural reconcile deferred table=private failures=1 err=private\n"
+        b"warning: context source capture deferred artifact=private doc_key_bytes=5: SqlStatementReadUnavailable\n"
+        b"warning: context source capture deferred artifact=private doc_key_bytes=5: private-input\n"
+        b"warning: context source capture deferred artifact=private doc_key_bytes=5: ContextDependencyNotOwner\n"
         b"warning: QuePaxa follower stopped group=1 voter=5 source=4 err=private\n"
         b"warning: background durable job failed owner=1 err=ApplicationRecoveryRequired\n"
         b"warning: enrichment request failed index=private: ArtifactDependencyFailed\n"
@@ -583,7 +609,13 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         "ArtifactDependencyFailed": 1,
         "catalog_mismatch": 1,
         "plan_mismatch": 1,
-        "other": 1,
+        "SqlStatementReadUnavailable": 1,
+        "ContextDependencyNotOwner": 1,
+        "apply_failed": 1,
+        "reconcile_failed": 1,
+        "reconcile_stopped": 1,
+        "reconcile_deferred": 1,
+        "other": 2,
     }
 
 
@@ -841,12 +873,13 @@ def _artifact_projection_evidence(owner_url: str, key: str, name: str) -> dict |
 
 def _publication_progress(api, owner_url, key, name):
     """Report counts and closed status tags without source text or request logs."""
+    server = api._server
+    if isinstance(server, SplitAuthServer):
+        paths = (server._server.data_log_path,)
+    else:
+        paths = getattr(server, "data_log_paths", ())
     report = {
-        "worker_errors": [
-            _worker_error_counts(path)
-            for path in getattr(api._server, "data_log_paths", ())
-            if path.exists()
-        ]
+        "worker_errors": [_worker_error_counts(path) for path in paths if path.exists()]
     }
     try:
         evidence = _artifact_projection_evidence(owner_url, key, name)
@@ -5321,6 +5354,174 @@ def test_encrypted_write_during_producer_backfill(
     check()
 
 
+def _backfill_dependencies(owner, key, name):
+    """Inspect registration and publication counters only after the read failed."""
+    try:
+        result = _artifact_owner_read(
+            owner, {"op": "dependencies", "key": key, "names": [name]}
+        )
+    except (requests.RequestException, AssertionError, ValueError):
+        return {"state": "unavailable"}
+    if not isinstance(result, dict) or not isinstance(result.get("report"), dict):
+        return {"state": "unavailable"}
+    report = result["report"]
+    status = {
+        k: result[k]
+        for k in ("inbox_pending", "has_row_evidence")
+        if type(result.get(k)) is bool
+    }
+    if "freshness" in report and report["freshness"] is None:
+        return status | {"state": "unregistered"}
+    fresh = report.get("freshness")
+    if not isinstance(fresh, dict):
+        return status | {"state": "unavailable"}
+    state = fresh.get("state")
+    status["state"] = (
+        state
+        if state in ("current", "unverified", "pending", "stale", "failed")
+        else "unknown"
+    )
+    rebuild = fresh.get("rebuild")
+    if isinstance(rebuild, dict) and rebuild.get("state") in (
+        "queued",
+        "manual",
+        "idle",
+        "failed",
+    ):
+        status["rebuild"] = rebuild["state"]
+    for field in ("version", "generation", "published_generation", "subscriptions"):
+        value = (report if field == "subscriptions" else fresh).get(field)
+        if type(value) is int and 0 <= value < 2**64:
+            status[field] = value
+    return status
+
+
+def _check_policy_projection(api, table_id, key, name, generator):
+    """Wait for a declared producer, never for authorization to change."""
+    import time
+    from collections import Counter
+
+    deadline = time.monotonic() + 60
+    states = Counter()
+    path = f"/tables/people/documents/{quote(key, safe='')}?fields=_artifacts.{name}"
+
+    def observe():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        response = api.request_raw("GET", path, timeout=min(30, remaining))
+        if pending := _setup_unavailable(response):
+            states[pending] += 1
+            return None
+        if response.status_code != 200:
+            pytest.fail(f"{name} projection returned HTTP {response.status_code}")
+        statement = _statement_from_row(response.json(), name)
+        if statement is None:
+            states["unpublished"] += 1
+            return None
+        if (
+            not isinstance(statement, str)
+            or "Acme Gold" not in statement
+            or "Acme Silver" in statement
+        ):
+            pytest.fail(f"{name} violated the source row policy")
+        return True
+
+    if not _wait_until(observe, timeout=60):
+        owner = _artifact_owner_url(api, table_id, key)
+        progress = _publication_progress(api, owner, key, name)
+        progress["dependency"] = _backfill_dependencies(owner, key, name)
+        pytest.fail(
+            f"{name} backfill stalled reads={dict(states)} owner_progress={progress} "
+            f"provider_inputs={len(generator.inputs)} provider_errors={len(generator.errors)}"
+        )
+    if generator.errors or any("Acme Silver" in text for text in generator.inputs):
+        pytest.fail(f"{name} generated invalid or unauthorized input")
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 500, 503])
+def test_projection_backfill_stops_at_first_denial_or_unrecognized_error(status):
+    from unittest.mock import Mock
+
+    api = Mock()
+    api.request_raw.return_value.status_code = status
+    api.request_raw.return_value.json.return_value = {"message": "private-row"}
+    with pytest.raises(pytest.fail.Exception, match=f"HTTP {status}") as error:
+        _check_policy_projection(api, 1, "private-row", "brief", Mock())
+    api.request_raw.assert_called_once()
+    assert "private-row" not in str(error.value)
+
+
+@pytest.mark.parametrize("mode", ["ready", "stalled", "denied-input", "denied-output"])
+def test_projection_backfill_observes_only_current_authorized_publication(
+    monkeypatch, mode
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    private = "private-row"
+    pending = Mock(status_code=503)
+    pending.json.return_value = {
+        "code": "storage_read_temporarily_unavailable",
+        "message": "storage read temporarily unavailable",
+        "retryable": True,
+    }
+    waiting = Mock(status_code=200)
+    waiting.json.return_value = {"_artifacts": {}}
+    published = Mock(status_code=200)
+    content = "Acme Silver" if mode == "denied-output" else "Acme Gold"
+    published.json.return_value = {
+        "_artifacts": {"brief": {"value": {"statement": content + private}}}
+    }
+    generator = SimpleNamespace(
+        inputs=["Acme Silver" + private] if mode == "denied-input" else [], errors=[]
+    )
+    api = Mock()
+    api.request_raw.side_effect = [pending, waiting, published]
+
+    def poll(probe, *, timeout):
+        assert timeout == 60 and probe() is None and probe() is None
+        return None if mode == "stalled" else probe()
+
+    monkeypatch.setitem(globals(), "_wait_until", poll)
+    monkeypatch.setitem(globals(), "_artifact_owner_url", lambda *_: private)
+    monkeypatch.setitem(
+        globals(), "_publication_progress", lambda *_: {"owner": "absent"}
+    )
+    report = {
+        "inbox_pending": True,
+        "has_row_evidence": private,
+        "report": {
+            "subscriptions": 1,
+            "versions": [private],
+            "freshness": {
+                "state": "pending",
+                "generation": 7,
+                "published_generation": False,
+                "version": private,
+                "rebuild": {"state": "queued", "error": private},
+                "reasons": [private],
+            },
+        },
+    }
+    monkeypatch.setitem(globals(), "_artifact_owner_read", lambda *_: report)
+    if mode == "ready":
+        _check_policy_projection(api, 1, private, "brief", generator)
+        assert api.request_raw.call_count == 3
+        return
+    with pytest.raises(pytest.fail.Exception) as error:
+        _check_policy_projection(api, 1, private, "brief", generator)
+    message = str(error.value)
+    assert private not in message and "Acme Silver" not in message
+    if mode == "stalled":
+        assert "storage_read_temporarily_unavailable" in message
+        assert "unpublished" in message and "absent" in message
+        assert "pending" in message and "queued" in message
+        assert "generation" in message and "published_generation" not in message
+    else:
+        assert "stalled" not in message
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @_replicated_artifact_backends
 def test_context_sources_honor_auth_and_row_policies(
@@ -5409,29 +5610,13 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    def gold_brief():
-        statement = _statement(api, "people", "person:1", "brief")
-        return statement if statement and "Acme Gold" in statement else None
-
-    brief = _wait_until(gold_brief, timeout=60)
-    assert brief is not None, _statement(api, "people", "person:1", "brief")
+    _check_policy_projection(api, people_id, "person:1", "brief", echo_generator)
     assert _artifact_row_manifest(owner_url, "person:1", "brief") is not None
-    assert "Acme Silver" not in brief, brief
-    assert not echo_generator.errors, echo_generator.errors
-    assert not any("Acme Silver" in value for value in echo_generator.inputs)
 
-    # Registering another producer triggers a structural reconciliation.
-    # Require the new producer to honor the declarer's permissions on an
-    # existing row before exercising a foreground write with the new layout.
+    # Existing rows must gain each producer under its own declarer's policy
+    # before a foreground write exercises the new layout.
     def check_backfill(name):
-        value = _wait_until(
-            lambda: _statement(api, "people", "person:1", name), timeout=60
-        )
-        assert value and "Acme Gold" in value and "Acme Silver" not in value, (
-            name,
-            value,
-            api._server.debug_logs(),
-        )
+        _check_policy_projection(api, people_id, "person:1", name, echo_generator)
 
     # A Cypher source runs as its declarer too: graph execution applies the
     # writer's row policy, so the silver org is never a member.
@@ -5474,14 +5659,7 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    def gold_card():
-        statement = _statement(api, "people", "person:2", "org_card")
-        return statement if statement and "Acme Gold" in statement else None
-
-    card = _wait_until(gold_card, timeout=60)
-    assert card is not None, _statement(api, "people", "person:2", "org_card")
-    assert "Acme Silver" not in card, card
-    assert not echo_generator.errors, echo_generator.errors
+    _check_policy_projection(api, people_id, "person:2", "org_card", echo_generator)
 
     # So does a SQL source: the writer's row policy on `orgs` applies to
     # the statement, so the silver org's `_id` is never returned.
@@ -5512,14 +5690,7 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    def gold_rows():
-        statement = _statement(api, "people", "person:3", "org_rows")
-        return statement if statement and "Acme Gold" in statement else None
-
-    rows = _wait_until(gold_rows, timeout=60)
-    assert rows is not None, _statement(api, "people", "person:3", "org_rows")
-    assert "Acme Silver" not in rows, rows
-    assert not echo_generator.errors, echo_generator.errors
+    _check_policy_projection(api, people_id, "person:3", "org_rows", echo_generator)
 
     def current_deps():
         response = api.request_raw(

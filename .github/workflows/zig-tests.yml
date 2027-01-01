@@ -1105,6 +1105,8 @@ jobs:
             test_encrypted_split_access.py::test_split_grant_evidence
             test_context_sources_auth.py::test_public_graph_control_only_waits_for_matching_readiness
             test_context_sources_auth.py::test_publication_progress_exposes_only_closed_status_and_counts
+            test_context_sources_auth.py::test_projection_backfill_stops_at_first_denial_or_unrecognized_error
+            test_context_sources_auth.py::test_projection_backfill_observes_only_current_authorized_publication
             test_context_sources_auth.py::test_summary_revocation_rejects_partial_delivery_and_unavailable_responses
             test_encrypted_statement_pages.py::test_statement_page_roster_uses_physical_order_and_all_voters
             test_encrypted_statement_pages.py::test_statement_page_tail_evidence
