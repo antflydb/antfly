@@ -10177,6 +10177,42 @@ test "transaction resolution supports allocation-free and indexed intent filteri
     try mgr.checkOrdinaryWriteConflict("doc:select-c");
 }
 
+test "idempotent begin after a lost coordinator reply verifies the durable ordinary identity" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-confirm-ordinary-begin");
+    defer alloc.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+
+    const id: TxnId = @splat(42);
+    const roster = [_][]const u8{ "table2:4:docs:group:7", "table2:4:docs:group:8" };
+    const ordinary: MutationExtraBatch = .{ .ordinary_producer = true, .ordered_begin = true };
+    const begin = TxnManager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch;
+    {
+        var store = try DocStore.open(alloc, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(alloc, &store);
+        defer mgr.deinit();
+        try begin(&mgr, id, 1000, 900, &roster, true, false, ordinary);
+    }
+
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    var mgr = try TxnManager.init(alloc, &store);
+    defer mgr.deinit();
+    try std.testing.expectEqual(TxnStatus.pending, try mgr.getTransactionStatus(id));
+    try std.testing.expectError(error.SourceTransactionIdentityConflict, begin(&mgr, id, 1000, 1200, &roster, true, false, .{}));
+    try std.testing.expectError(error.SourceTransactionIdentityConflict, begin(&mgr, id, 1000, 1200, &roster, true, false, .{ .legacy_producer = true }));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1001, 1200, &roster, true, false, ordinary));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1000, 1200, &.{ roster[1], roster[0] }, true, false, ordinary));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1000, 1200, &roster, false, false, ordinary));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1000, 1200, &roster, true, true, ordinary));
+    try begin(&mgr, id, 1000, 1200, &roster, true, false, ordinary);
+    const record = try mgr.loadTransactionRecord(id);
+    try std.testing.expect(record.status == .pending and record.coordinator and record.ordinary_producer and !record.prepared);
+    try std.testing.expectEqual(@as(u64, 900), record.created_at);
+}
+
 test "idempotent begin upgrades a legacy transaction coordinator role" {
     const alloc = std.testing.allocator;
     const path = try tempTestPath(alloc, "txn-upgrade-legacy-coordinator-role");

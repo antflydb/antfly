@@ -1349,6 +1349,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "transaction read snapshot map keys preserve embedded delimiters",
             "transaction session commit response includes retry hints for doc identity availability conflicts",
             "hosted participant attempt deadline preserves the server outcome window",
+            "hosted participant confirms only the same pending ordinary coordinator BEGIN within its original budget",
             "hosted participant rediscovery retries only pre-decision leader unavailability",
             "distributed txn coordinator aborts only participants that may have begun",
             "distributed txn coordinator groups by range and commits all participants",

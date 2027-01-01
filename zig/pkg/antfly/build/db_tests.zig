@@ -1119,6 +1119,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "transaction protocol fences begin prepare snapshot and idempotent resolution",
             "storage.db.db.test.db batch enforces optimistic version predicates",
             "coordinator recovery durably aborts a stale prepared transaction",
+            "idempotent begin after a lost coordinator reply verifies the durable ordinary identity",
             "idempotent begin upgrades a legacy transaction coordinator role",
             "transaction participant batch",
             "version predicate conflict",

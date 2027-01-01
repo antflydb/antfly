@@ -22058,22 +22058,22 @@ pub const DataServer = struct {
             self.write_source.backup_local_node_id = if (self.store_registration) |registration| registration.node_id else router.localNodeId();
             self.write_source.routed_maintenance_source = maintenance.source();
             self.write_source.artifact_work = self.artifactPublicationPort();
+            // A distributed gateway may own none of the participant groups.
+            // Route the same authenticated phases and outcome checks through
+            // either backend. Co-located groups still use the local write port.
+            self.write_source.hosted_transaction_worker = antfly.public_api.distributed_txn.HostedParticipantWorker.init(
+                self.write_source.catalog,
+                router,
+                self.write_source.source(),
+                .{
+                    .ptr = self,
+                    .vtable = &.{ .execute = executeDistributedParticipant },
+                    .realtime_ns_fn = executor.realtime_ns_fn,
+                    .clock_io = executor.clock_io,
+                },
+            );
+            _ = self.write_source.hosted_transaction_worker.?.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
             if (self.quepaxa_shards != null) {
-                // A QuePaxa frontend may host none of a transaction's shards.
-                // Route phase messages to their voters through the participant
-                // service, with the same local port for co-located participants.
-                self.write_source.hosted_transaction_worker = antfly.public_api.distributed_txn.HostedParticipantWorker.init(
-                    self.write_source.catalog,
-                    router,
-                    self.write_source.source(),
-                    .{
-                        .ptr = self,
-                        .vtable = &.{ .execute = executeDistributedParticipant },
-                        .realtime_ns_fn = executor.realtime_ns_fn,
-                        .clock_io = executor.clock_io,
-                    },
-                );
-                _ = self.write_source.hosted_transaction_worker.?.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
                 self.routed_index_activation = antfly.raft.hosted_shard_ops.HostedShardDbAdapter.init(
                     self.alloc,
                     self.write_source.catalog,
@@ -38423,14 +38423,15 @@ pub const DataServer = struct {
         const remaining_ms: u32 = @intCast((deadline_ns -| self.dataRaftMonotonicNs()) / std.time.ns_per_ms);
         if (remaining_ms == 0) return error.Timeout;
         bounded.timeout_ms = remaining_ms;
-        // Keep the receiver's pre-decision deadline inside the transport
-        // deadline after spending part of the attempt in the local queue.
-        const header_name = @import("antfly_local_sources").api_distributed_txn_contract.pre_decision_remaining_ms_header;
+        // Charge the queue to both participant admission and status probes.
+        // Both reserve time for the receiver to return its response.
+        const contract = @import("antfly_local_sources").api_distributed_txn_contract;
         var budget_buf: [10]u8 = undefined;
         var owned_headers: ?[]antfly.common.http.RequestHeader = null;
         defer if (owned_headers) |headers| alloc.free(headers);
         for (request.headers, 0..) |header, i| {
-            if (!std.ascii.eqlIgnoreCase(header.name, header_name)) continue;
+            if (!std.ascii.eqlIgnoreCase(header.name, contract.pre_decision_remaining_ms_header) and
+                !std.ascii.eqlIgnoreCase(header.name, contract.status_remaining_ms_header)) continue;
             const original_ms = try std.fmt.parseInt(u32, header.value, 10);
             const budget_ms = original_ms -| (timeout_ms - remaining_ms);
             if (budget_ms == 0) return error.Timeout;
