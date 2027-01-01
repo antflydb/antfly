@@ -28544,6 +28544,167 @@ Neither is done.
   stinkbug or validated; the CUDA dev tool refuses it (the planned CUDA
   forward needs resident BF16 expert banks).
 
+## Gemma 4 on Metal: key-group decode attention, the split-route checks, the tokenizer trie, 2027-01-01 (3)
+
+Branch `plan-2106-gemma-metal4` (on plan-2106 c3899b6766). stinkbug (M4 Max,
+36 GB), ReleaseFast `bench-server` against `llama-server` 1.2.0 with
+`--reasoning-budget 0`, the method of the two sections above: warm, prompt
+cache off, first token the median of `max_tokens` 1 requests, a decode token
+(N-token request − first token) / (N − 1), N = 65 (E2B, E4B) or 129 (A4B).
+b0 is plan-2106 c3899b6766, built the same way. Two rounds per arm, arms
+interleaved. Every row is the planned route.
+
+### Decode attention reads each key and value row once for a key head's query heads
+
+The global HD512 layers' split decode stage gave each query head its own
+SIMD group (below 8,192 keys) or four groups a pair of heads (from 8,192), so
+a key head's rows were read once per head or pair: eight or four times for
+E2B's and A4B's eight query heads a key head.
+
+**The key-group stage** (`paged_gqa_f16_kv_group_stage<512, 8>`,
+`antfly_paged_gqa_f16_kv_group_hd512_r8_sg8`, in the split-GQA tile family
+beside the head-split stage): one threadgroup of eight SIMD groups a key head
+and split. For each block of 32 keys:
+- group (t, h) scores key tile t (8 keys) against the eight query heads over
+  column half h with 8x8 SIMD matrices (F16 query rounded after scaling, as
+  the head-split stage does, F16 keys, F32 accumulation);
+- group j runs head j's online softmax over the 32 keys (F32);
+- group g rescales and accumulates columns [64g, 64g + 64) of every head from
+  F32 probabilities and F16 values.
+A partial last tile stages its values through threadgroup memory with zeros
+past the history (a zero probability times a stale NaN row is NaN). The
+partials keep the split-innermost layout. Its merge
+(`antfly_paged_gqa_f16_kv_group_reduce_hd512`) folds up to 128 splits, four
+a lane; with 32 or fewer it is the generic merge's arithmetic in its order.
+Rows forms exist for the speculative verify batch.
+
+**Route** (`antfly_metal_decode_gqa_split_eligible`, mechanism keys only):
+- eight query heads a key head, from 512 keys: the key-group stage, with at
+  least 64 threadgroups (one key head takes 64 splits, two take 32);
+- four a key head (E4B), from 2,048 keys (was 8,192): the two-head shared-row
+  stage;
+- shorter histories and the SWA HD256 layers: a SIMD group a head, as before.
+The one-head four-group wide stage and the four-head shared-row stage, which
+no geometry reaches now, are deleted with
+`ANTFLY_INFERENCE_METAL_GQA_SHARED_ROWS`.
+
+Stage plus merge a global layer, in µs (a standalone harness that compiles the
+production shader library with the candidate, F16 paged KV with shuffled
+16-token pages and NaN-poisoned tail rows, against an F64 reference; every
+arm within 3e-8 of it):
+
+| geometry, keys | head split | four groups, shared rows (2 heads) | key group |
+| --- | ---: | ---: | ---: |
+| A4B (16 q, 2 kv), 3,477 | 90.7 (route) | 62.8 | 54.9 |
+| A4B, 8,067 | 241.8 (route) | 146.8 | 119.3 |
+| A4B, 16,120 | 481.3 | 282.5 (route) | 223.7 |
+| E2B (8 q, 1 kv), 3,473 | 78.9 (route) | | 48.4; 29.3 stage at 64 splits |
+| E2B, 32,223 | 771.1 | 270.3 (route) | 321.7 at 32 splits; 215.2 stage at 64 |
+| E4B (8 q, 2 kv), 3,473 | 79.1 (route) | 35.1 | 41.4 (four heads, half the matrix rows idle) |
+| E4B, 32,223 | 794.4 | 359.6 (route) | 404.5; 366.6 at 128 splits |
+
+The stage reaches 270–320 GB/s; a 64-key step (one barrier pair per 64 keys)
+measured the same.
+
+Served A4B, decode ms a token (b0 / head / llama.cpp, two rounds each):
+
+| prompt tokens | b0 | head | llama.cpp |
+| --- | --- | --- | --- |
+| 194 / 197 | 10.23, 10.18 | 10.19, 10.27 | 9.85, 9.88 |
+| 797 / 800 | 10.52, 10.46 | 10.46, 10.54 | 10.17, 10.17 |
+| 3,477 / 3,480 | 11.09, 11.07 | 10.75, 10.84 | 10.04, 10.42 |
+| 8,063 / 8,066 | 11.46, 11.58 | 11.08, 11.15 | 11.04, 11.05 |
+| 8,067 / 8,070 | 11.73, 11.45 | 11.03, 11.16 | 11.07, 10.92 |
+
+Same texts as b0 at every depth; first token unchanged (202 / 590 / 2,658 /
+6,470 ms against llama.cpp's 205 / 654 / 2,748 / 6,650). Peak 1,451–1,454 MB
+(b0 1,457–1,480; llama.cpp 1,346–1,348).
+At 8k A4B decode is level with llama.cpp. The gap that is left, 0.3–0.4 ms a
+token at every depth up to 3,477 tokens, is there at 194 tokens, where the
+attention stage does not run (sixteen-head geometries take the split route
+from 1,024 keys), so it is outside attention.
+
+Served E2B and E4B, decode ms a token. The key-group route's first version
+(eight and four heads a key head, always 32 splits: E2B 32 threadgroups,
+E4B at half its matrix rows) lost at 32k on both (E2B 9.28–9.29 against
+8.54–8.68, E4B 14.48–14.54 against 13.94–14.08), so the route above replaced
+it. b2 is the head; rounds 3 and 4 put b2 and b0 side by side; llama.cpp is
+from rounds 1 and 2 of the same day on the same host.
+
+| row | b0 (four rounds) | head b2 (rounds 3, 4) | llama.cpp |
+| --- | --- | --- | --- |
+| E2B, 190 | 6.88, 6.72, 6.73, 6.64 | 6.49, 6.59 | 7.14, 7.24 |
+| E2B, 3,473 | 7.38, 7.35, 7.06, 7.12 | 6.63, 6.69 | 7.31, 7.52 |
+| E2B, 32,223 | 8.54, 8.68, 8.29, 8.49 | 8.23, 8.02 | 9.51, 9.73 |
+| E4B, 190 | 11.35, 11.64, 11.05, 11.34 | 11.24, 11.11 | 11.66, 11.86 |
+| E4B, 3,473 | 11.89, 12.16, 11.51, 11.67 | 11.53, 11.31 | 12.03, 12.16 |
+| E4B, 32,223 | 14.08, 13.94, 14.61, 12.65 | 14.17, 14.44 | 15.50, 14.46 |
+
+Same texts as b0 on every row (text, image, audio). E4B at 32k runs the same
+stage in b0 and b2 (shared rows from 8,192 keys either way), so its spread
+(12.65–14.61 over b0's four rounds) is the host, not the branch. First
+tokens are unchanged: E2B 39.7 / 460 / 5,870 ms (llama.cpp 41.6 / 501 /
+7,600), E4B 109 / 1,608 / 17,300 (120.6 / 1,694 / 19,600).
+
+### The split-route checks (test-metal-decode-gqa-split-routes)
+
+`decode_gqa_default_a4b_global_kv32` expected the split route at 32 keys,
+but sixteen-query-head geometries take it only from 1,024 keys (5f317c7138),
+and the two 512-key device-policy cases had the same problem. The cases are
+now 32 and 1,023 keys (no route), 1,024 (route), and device policy at 1,024
+(local) and 8,320 (global). The oracle binary (`--split-gqa-only`, stinkbug)
+passes all 27 cases on the head. Its build step still stops first at
+`--offline-compile`, which needs the Xcode Metal compiler that stinkbug
+lacks, so the run was done with the binary directly.
+
+### Short-prompt memory (E2B worker after 190-token requests, `footprint`)
+
+| | b0 | head b2 |
+| --- | ---: | ---: |
+| phys_footprint / peak | 672 / 694 MB | 665 / 688 MB |
+| MALLOC_LARGE | 224 MB | 220 MB |
+| MALLOC_SMALL | 57 MB | 54 MB |
+| owned graphics memory | 300 MB | 300 MB |
+
+Two changes went in, and together they return only 7 MB:
+- The tokenizer's vocabulary trie is built once into contiguous node, edge
+  byte and edge child tables, instead of a hash map per node.
+- A loaded model calls `malloc_zone_pressure_relief` once
+  (`reclaimUnusedProcessMemory`, now also on macOS).
+So the earlier "832k untyped nodes are the tokenizer" attribution does not
+hold for the BPE direct-pieces trie. The owner of those nodes still needs a
+`heap`/`malloc_history` census of the worker. Not done.
+
+Tokenizer tests (`test-tokenizer`): pass on macOS. On glowworm,
+"legacy Unigram normalization ... partial strict profile" fails with
+NondeterministicMemoryUsage at base c3899b6766 as well; that failure comes
+from the Linux allocator and predates this branch.
+
+### Tests and checks
+
+- Filtered Metal Debug tests (stinkbug, `-Dtest-architectures=gpt`): 73
+  selected, 67 passed, 6 skipped. Filters: "split decode attention", "wide
+  decode attention", "Metal paged attention", "metal_kv", "Metal paged KV",
+  "Gemma 4", "26B-A4B", "prefill attention", "storage runtime".
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true`: pass
+  (glowworm).
+- Precompiled Metal libraries regenerated (laptop, Xcode toolchain).
+
+### Not done
+
+- A4B decode: 0.3–0.4 ms a token behind llama.cpp up to 3,477 tokens,
+  outside attention (shared MoE block).
+- E2B image first token (226 against 210 ms). The phase timing run is
+  queued.
+- E4B's greedy head without the Q4_0 proxy, re-exporting a resumed fitted
+  cache on Metal, and the host-heap owner above.
+- DiffusionGemma on Metal:
+  - The Q4_0 GGUF is on stinkbug with its mmproj; both sha256 checks match
+    glowworm.
+  - The dev CLI needs `--backend metal`.
+  - The planned forward accepted only BF16 streamed expert banks, so Q4_0
+    was refused. 649c689df2 admits Q4_0 banks, but that is not yet run.
+
 ## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
 
 Training moves onto plans (`PlanCompute` over `ComputeBackend`) like
