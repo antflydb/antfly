@@ -45,6 +45,7 @@ type CollaborationConfig struct {
 	MaxObjects      int          `json:"max_objects,omitempty"`
 	preview         bool
 	tokens          map[string]string
+	checkGmailReuse bool
 	Resource        string   `json:"resource,omitempty"`
 	TeamID          string   `json:"team_id,omitempty"`
 	GuildID         string   `json:"guild_id,omitempty"`
@@ -467,12 +468,20 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 			}
 		}
 		refs, removed, providerState, incremental, err = c.workspaceSelection(ctx, r, config)
+		// A message can disappear during the history label lookup, before
+		// hydration. Recheck that exact parent on this delivery and any retry.
+		if changed, ok := err.(*ParentChangeError); ok && gmailCheckKey != "" && changed.SelectionKey() != "" {
+			return Inventory{}, c.pendingGmailParent(ctx, config, gmailCheckKey, changed)
+		}
 	}
 	if err != nil {
 		return Inventory{}, err
 	}
 	inv.ProviderState = providerState
 	if incremental {
+		// Filtered Gmail history has already checked the current labels.
+		// Unfiltered messages still need a live read on checkpoint reuse.
+		config.checkGmailReuse = config.Resource == "gmail" && len(config.LabelIDs) == 0
 		changed := map[string]bool{}
 		for _, ref := range refs {
 			changed[refKey(ref.Resource, ref.Container, ref.ID)] = true

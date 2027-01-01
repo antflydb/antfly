@@ -65071,43 +65071,38 @@ pub const DB = struct {
             }
         }
 
-        var indexed_queries = std.ArrayListUnmanaged(db_query_search.HighlightQuery).empty;
+        // Resolve once, then acquire in catalog order without changing named
+        // query order or dropping a second query against the same index.
+        const Entry = index_manager_mod.IndexManager.TextIndex;
+        const capacity = @max(req.full_text_queries.len, 1);
+        const entries = try alloc.alloc(*Entry, capacity);
+        defer alloc.free(entries);
+        var indexed_queries = try std.ArrayListUnmanaged(db_query_search.HighlightQuery).initCapacity(alloc, capacity);
         defer indexed_queries.deinit(alloc);
-        var locked_entries = std.ArrayListUnmanaged(*index_manager_mod.IndexManager.TextIndex).empty;
-        defer {
-            for (locked_entries.items) |entry| entry.unlockAnalysisShared();
-            locked_entries.deinit(alloc);
-        }
         if (req.full_text_queries.len > 0) {
-            // Composed search executes named queries on their own indexes.
             for (req.full_text_queries) |named| {
                 const entry = self.core.textIndexEntry(named.index_name) orelse continue;
-                var already_locked = false;
-                for (locked_entries.items) |locked| {
-                    if (locked == entry) already_locked = true;
-                }
-                if (!already_locked) {
-                    try locked_entries.append(alloc, entry);
-                    entry.lockAnalysisShared();
-                }
-                try indexed_queries.append(alloc, .{
-                    .query = named.query,
-                    .text_analysis = entry.text_analysis,
-                    .runtime_schema = entry.runtime_schema,
-                });
+                entries[indexed_queries.items.len] = entry;
+                indexed_queries.appendAssumeCapacity(.{ .query = named.query, .text_analysis = .{}, .runtime_schema = null });
             }
         } else if (req.full_text) |query| {
-            const entry = self.core.textIndexEntry(req.primary_text_index_name orelse req.index_name) orelse
+            entries[0] = self.core.textIndexEntry(req.primary_text_index_name orelse req.index_name) orelse
                 self.core.textIndexEntry(null) orelse return;
-            try locked_entries.append(alloc, entry);
-            entry.lockAnalysisShared();
-            try indexed_queries.append(alloc, .{
-                .query = query,
-                .text_analysis = entry.text_analysis,
-                .runtime_schema = entry.runtime_schema,
-            });
+            indexed_queries.appendAssumeCapacity(.{ .query = query, .text_analysis = .{}, .runtime_schema = null });
         }
         if (indexed_queries.items.len == 0) return;
+        const ordered = entries[0..indexed_queries.items.len];
+        const lock_order = if (ordered.len > 1) try alloc.dupe(*Entry, ordered) else ordered;
+        defer if (ordered.len > 1) alloc.free(lock_order);
+        const locked = try db_query_search.acquireAnalysisEntries(lock_order, .{
+            .cancellation = req.cancellation,
+            .deadline_ns = req.execution_deadline_ns,
+        });
+        defer db_query_search.releaseAnalysisEntries(locked);
+        for (indexed_queries.items, ordered) |*query, entry| {
+            query.text_analysis = entry.text_analysis;
+            query.runtime_schema = entry.runtime_schema;
+        }
         if (passages) {
             try db_query_search.attachPassageHighlights(alloc, options, indexed_queries.items, result.hits, req.cancellation orelse .none);
         }
@@ -211893,6 +211888,164 @@ test "logical query primary lexical planning takes one analysis lease" {
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expectEqualStrings("final", result.hits[0].id);
+}
+
+test "text search pins ranking and filter analysis before replay closes admission" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("ranking-filter-analysis");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{});
+    defer db.close();
+    for ([_][]const u8{ "first", "second" }) |name| {
+        try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    }
+    try db.batch(.{ .writes = &.{
+        .{ .key = "final", .value = "{\"body\":\"keep\"}" },
+        .{ .key = "other", .value = "{\"body\":\"keep skip\"}" },
+        .{ .key = "outside", .value = "{\"body\":\"outside\"}" },
+    }, .sync_level = .full_index });
+
+    const Entry = index_manager_mod.IndexManager.TextIndex;
+    const Counter = std.atomic.Value(usize);
+    const Probe = struct {
+        db: *DB,
+        rank: []const u8,
+        filter: []const u8,
+        peers: ?*Counter = null,
+        cancel: std.atomic.Value(bool) = .init(false),
+        writer_thread: ?std.Thread = null,
+        completed: bool = false,
+        failure: ?anyerror = null,
+
+        threadlocal var active: *@This() = undefined;
+
+        fn writer(self: *@This(), text: *Entry) void {
+            const lock = &text.analysis_mutex;
+            const io = lock.io orelse std.testing.io;
+            lock.lockExclusiveDeadlineIo(io, .fromNow(io, .{ .raw = .fromMilliseconds(2000), .clock = .awake })) catch return;
+            defer lock.unlockExclusive();
+            self.completed = true;
+        }
+
+        fn rendezvous(self: *@This(), threshold: usize) !void {
+            const count = self.peers orelse return;
+            _ = count.fetchAdd(1, .acq_rel);
+            for (0..1000) |_| {
+                if (count.load(.acquire) >= threshold) return;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.PeerDidNotArrive;
+        }
+
+        // This callback comes after the local source pins its ranking reader.
+        // With two searches, let both pin before either writer queues, then
+        // wait until both writers have closed fresh reader admission.
+        fn enqueue(ctx: ?*anyopaque, a: Allocator, name: ?[]const u8) !bool {
+            const text = (try DB.textIndexEntryCallback(ctx, name)) orelse return error.IndexNotFound;
+            try active.rendezvous(2);
+            active.writer_thread = try std.Thread.spawn(.{}, writer, .{ active, text });
+            for (0..1000) |_| {
+                if (text.analysis_mutex.exclusive_waiters.load(.acquire) != 0) break;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.WriterDidNotQueue;
+            try active.rendezvous(4);
+            return DB.textIndexIsChunkBackedCallback(ctx, a, name);
+        }
+
+        fn entry(ctx: ?*anyopaque, name: ?[]const u8) anyerror!?*Entry {
+            if (active.writer_thread != null) active.cancel.store(true, .release);
+            return DB.textIndexEntryCallback(ctx, name);
+        }
+
+        fn returnHits(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, hits: types.SearchResult, _: bool) !types.SearchResult {
+            return hits;
+        }
+
+        const Mode = enum { ids, mixed, text, cancel };
+        fn run(self: *@This(), mode: Mode) !void {
+            active = self;
+            defer active = undefined;
+            defer if (self.writer_thread) |thread| thread.join();
+            var req = types.SearchRequest{ .index_name = self.rank, .primary_text_index_name = self.filter, .include_stored = false, .limit = 3 };
+            if (mode == .text) {
+                req.filter_text = .{ .match = .{ .field = "body", .text = "keep" } };
+                req.exclusion_text = .{ .match = .{ .field = "body", .text = "skip" } };
+            } else {
+                req.filter_query_json = "{\"doc_id\":{\"ids\":[\"final\",\"other\",\"missing\"]}}";
+                req.exclusion_query_json = "{\"doc_id\":{\"ids\":[\"other\"]}}";
+            }
+            if (mode == .cancel) req.cancellation = .fromAtomic(&self.cancel);
+            var result = try db_query_search.searchTextQuery(std.testing.allocator, req, .{ .match_all = {} }, .{
+                .ctx = self.db,
+                .text_index_entry = if (mode == .cancel) entry else DB.textIndexEntryCallback,
+                .text_index_is_chunk_backed = enqueue,
+                .search_match_all = DB.searchMatchAllCallback,
+                .project_stored_search = DB.projectStoredBytesForSearchCallback,
+                .load_stored = loadStoredSearchDocumentCallback,
+                .load_many_stored_values = if (mode == .mixed) loadStoredSearchDocumentManyCallback else null,
+                .live_filter_doc_set = if (mode == .mixed) DB.liveFilterDocSetCallback else null,
+                .resolve_doc_set_doc_ids = DB.resolveDocSetDocIdsCallback,
+                .resolve_doc_ids_to_doc_set = DB.resolveDocIdsToDocSetCallback,
+                .postprocess = returnHits,
+            });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            try std.testing.expectEqualStrings("final", result.hits[0].id);
+        }
+
+        fn reverse(self: *@This()) void {
+            self.run(.text) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    const first = db.core.textIndexEntry("first").?;
+    const second = db.core.textIndexEntry("second").?;
+    // A lost authorization lease during acquisition must release the first
+    // reader and propagate the exact failure without re-running the callback.
+    const Lease = struct {
+        checks: std.atomic.Value(u32) = .init(0),
+        fn check(raw: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.checks.fetchAdd(1, .monotonic) == 1) return error.LeaseExpired;
+        }
+    };
+    var lease = Lease{};
+    var requests = [_]*Entry{ second, first, first };
+    try std.testing.expectError(error.LeaseExpired, db_query_search.acquireAnalysisEntries(&requests, .{
+        .cancellation = .{ .ptr = &lease, .check_fn = Lease.check },
+    }));
+    try std.testing.expectEqual(@as(u32, 2), lease.checks.load(.monotonic));
+    try std.testing.expect(requests[0] == first);
+    for ([_]*Entry{ first, second }) |entry| {
+        try std.testing.expect(entry.analysis_mutex.tryLockExclusive());
+        entry.analysis_mutex.unlockExclusive();
+    }
+
+    for ([_]Probe.Mode{ .ids, .mixed, .text, .cancel }) |mode| {
+        const before = first.analysis_mutex.snapshot().shared_lock_calls;
+        var probe = Probe{ .db = &db, .rank = "first", .filter = "first" };
+        if (mode == .cancel) {
+            try std.testing.expectError(error.Cancelled, probe.run(mode));
+        } else {
+            try probe.run(mode);
+        }
+        try std.testing.expect(probe.completed);
+        try std.testing.expectEqual(before + 1, first.analysis_mutex.snapshot().shared_lock_calls);
+    }
+    var peers = Counter.init(0);
+    var forward = Probe{ .db = &db, .rank = "first", .filter = "second", .peers = &peers };
+    var reverse = Probe{ .db = &db, .rank = "second", .filter = "first", .peers = &peers };
+    const before_a = first.analysis_mutex.snapshot().shared_lock_calls;
+    const before_b = second.analysis_mutex.snapshot().shared_lock_calls;
+    const thread = try std.Thread.spawn(.{}, Probe.reverse, .{&reverse});
+    forward.reverse();
+    thread.join();
+    if (forward.failure) |err| return err;
+    if (reverse.failure) |err| return err;
+    try std.testing.expect(forward.completed and reverse.completed);
+    try std.testing.expectEqual(before_a + 2, first.analysis_mutex.snapshot().shared_lock_calls);
+    try std.testing.expectEqual(before_b + 2, second.analysis_mutex.snapshot().shared_lock_calls);
 }
 
 test "logical query primary sorted discovery sees a final write before text replay" {

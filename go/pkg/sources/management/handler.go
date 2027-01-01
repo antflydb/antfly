@@ -179,14 +179,18 @@ func RankedRequestID(ctx context.Context) (string, bool) {
 	return id, ok
 }
 
-func rankedRequestContext(ctx context.Context, header http.Header) context.Context {
-	const key = "X-Request-ID"
-	var id uuid.UUID
-	if values := header.Values(key); len(values) == 1 {
+func rankedResponseID(header http.Header) uuid.UUID {
+	if values := header.Values("X-Request-ID"); len(values) == 1 && len(values[0]) == 36 {
 		if parsed, err := uuid.Parse(values[0]); err == nil {
-			id = parsed
+			return parsed
 		}
 	}
+	return uuid.Nil
+}
+
+func rankedRequestContext(ctx context.Context, header http.Header) context.Context {
+	const key = "X-Request-ID"
+	id := rankedResponseID(header)
 	if id == uuid.Nil {
 		generated, err := uuid.NewRandom()
 		if err != nil {

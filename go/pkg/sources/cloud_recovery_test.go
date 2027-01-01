@@ -23,10 +23,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -185,6 +188,20 @@ func TestPublisherQueryNamedResourcesKeepWriteSemantics(t *testing.T) {
 	require.NoError(t, p.CreateSearchIndex(t.Context(), "docs", "query", map[string]any{}))
 }
 
+func TestPublisherDirectMapQueryDoesNotReplay(t *testing.T) {
+	calls := 0
+	p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("Bad Gateway"))}, nil
+	})}}
+	query := map[string]any{"consistency": map[string]string{"mode": "published"}}
+	_, err := p.call(t.Context(), http.MethodPost, tablePath("docs")+"/query", query)
+	var status *PublishHTTPError
+	require.ErrorAs(t, err, &status)
+	require.Equal(t, 503, status.Status)
+	require.Equal(t, 1, calls)
+}
+
 func TestPublisherRequiresCompleteIndexObservation(t *testing.T) {
 	for _, status := range []int{http.StatusAccepted, http.StatusPartialContent} {
 		calls := 0
@@ -225,7 +242,12 @@ func TestPublisherCompatibilityReadRetryPolicy(t *testing.T) {
 		calls      int
 	}{
 		{"transient", `{"retryable":true}`, nil, 2},
+		{"plain_gateway", "Bad Gateway", nil, 2},
 		{"permanent", `{"retryable":false}`, []string{"60"}, 1},
+		{"conflicting", `{"retryable":false,"retryable":true}`, []string{"60"}, 1},
+		{"invalid_type", `{"retryable":"true"}`, []string{"60"}, 1},
+		{"malformed", `{"retryable":false`, []string{"60"}, 1},
+		{"oversized", `{"message":"` + strings.Repeat("x", 64<<10) + `","retryable":false}`, []string{"60"}, 1},
 		{"ambiguous_header", `{}`, []string{"60", "120"}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -248,6 +270,98 @@ func TestPublisherCompatibilityReadRetryPolicy(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestPublisherKeepsStatusWhenErrorBodyStalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+		status       int
+		hint         bool
+	}{
+		{"published", "", 429, true},
+		{"index", "", 503, true},
+		{"partial", `{"message":"private","retryable":`, 503, false},
+		{"missing_eof", `{"retryable":false}`, 429, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.prefix)
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+				case <-ctx.Done():
+				}
+			}))
+			defer server.Close()
+			defer cancel()
+
+			p := &Publisher{Endpoint: server.URL}
+			var err error
+			if tc.name == "index" {
+				_, err = p.InspectSearchIndex(ctx, "docs", "text")
+			} else {
+				_, err = p.Query(ctx, "docs", []byte(`{"consistency":{"mode":"published"}}`))
+			}
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(1), calls.Load())
+			var failure *PublishHTTPError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, tc.status, failure.Status)
+			require.NotContains(t, err.Error(), "private")
+			require.Equal(t, tc.hint, failure.RetryAt.After(time.Now()))
+			require.Equal(t, tc.hint, retryableSourceRead(err))
+		})
+	}
+}
+
+type stalledPublisherBody struct{ ctx context.Context }
+
+func (b stalledPublisherBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+func (stalledPublisherBody) Close() error { return nil }
+
+func TestPublisherErrorBodyCancellationIsPerAttempt(t *testing.T) {
+	for _, cancelCaller := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancelCaller=%t", cancelCaller), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				calls := 0
+				p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					deadline, ok := r.Context().Deadline()
+					require.True(t, ok)
+					require.Equal(t, start.Add(30*time.Second), deadline)
+					if calls == 1 {
+						if cancelCaller {
+							time.AfterFunc(10*time.Millisecond, cancel)
+						}
+						return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": {"1"}}, Body: stalledPublisherBody{r.Context()}}, nil
+					}
+					require.NoError(t, r.Context().Err())
+					return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+				})}}
+				_, err := p.Query(ctx, "docs", []byte(`{}`))
+				if cancelCaller {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, 1, calls)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, 2, calls)
+				require.Equal(t, time.Second, time.Since(start))
+			})
 		})
 	}
 }

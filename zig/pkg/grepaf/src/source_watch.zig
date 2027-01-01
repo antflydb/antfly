@@ -291,6 +291,11 @@ pub const Watch = struct {
         const slot = self.get(token) orelse return null;
         return .{ .slot = token.slot, .generation = slot.generation, .sequence = slot.sequence };
     }
+    /// A changed, still-live witness whose route remains queued for validation.
+    pub fn pending(self: *Watch, token: Token) bool {
+        const slot = self.get(token) orelse return false;
+        return slot.event_seen and slot.dirty and token.sequence != slot.sequence;
+    }
     pub fn intact(self: *Watch, token: Token) bool {
         const slot = self.get(token) orelse return false;
         return !slot.dirty and token.sequence == slot.sequence;
@@ -298,8 +303,11 @@ pub const Watch = struct {
     pub fn clean(self: *Watch, token: Token, file: std.Io.File) bool {
         if (comptime !supported) return false;
         self.poll();
+        return self.intact(token) and self.identityMatchesFile(token, file);
+    }
+    pub fn identityMatchesFile(self: *Watch, token: Token, file: std.Io.File) bool {
+        if (comptime !supported) return false;
         const slot = self.get(token) orelse return false;
-        if (slot.dirty or token.sequence != slot.sequence) return false;
         const id = identity(file.handle) orelse return false;
         return id.device == slot.device and id.inode == slot.inode;
     }
