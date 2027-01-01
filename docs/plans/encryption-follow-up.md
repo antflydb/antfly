@@ -35,6 +35,36 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Post-merge checks on macOS arm64
+
+The stripped Debug CLI `ba506484c0a4` and embedded library
+`1742b31defb7` used the native sources at [`dc7c60d63c`](https://github.com/antflydb/antfly/commit/dc7c60d63c).
+They predate the integer average and CTE replay corrections.
+
+| Run | Evidence |
+| --- | --- |
+| Shared architecture and recovery suite | 16,457 passed across 140 modules in 1,288.79 s, log `249e411144d4`. This run preceded the expanded helper inventory. |
+| Encrypted secondary indexes | 32 passed on APFS in 1,480.49 s. Report `be0b897e8942` covers Raft and QuePaxa splits, merges, three- and five-voter cold recovery and six vector profiles per backend, including LEANN. |
+| Managed SQL | Three cases passed in 1,186.40 s, report `4c82d153b01f`. They cover the wide grouped query, prepared set operations, separate source revocations and failover. The release verifier accepted these and the two voter receipts for the same CLI. |
+| PostgreSQL compatibility | All 16 pgcrypto comparisons passed on encrypted APFS in 246.11 s with PostgreSQL 18.7, log `0f657eb13d17`. These tests cover the documented functions. |
+| Loopback ingress | Four Go client cases and one clustered relay case passed separately, reports `0a4735b825d5` and `8615e996e7d4`. |
+
+The [Python 3.14 worker failures](https://github.com/antflydb/antfly/actions/runs/53182109830/job/164726030951)
+had two causes. The mock producer now flushes its buffered output before
+the parent checks the descriptor size. The oversized-receipt test uses
+a system writer inside the isolated environment and checks for the exact
+budget rejection before decoding. No extra library search paths reach
+the worker. All 217 detached, voter recovery and standby tests passed
+on isolated Ubuntu with Python 3.14.11 (`4b4378731536`), on macOS with
+Python 3.14.11 (`936ca7e92f4c`) and on macOS with Python 3.12.11
+(`d9c6c6a6db7c`).
+
+Direct upgrade fixtures now recheck the resolved paths, generations
+and hashes of both binaries after a case. All 11 focused tests passed,
+including a changed candidate symlink and a byte-identical replacement
+writer. The only released writer for current runs is v0.3.12. Released
+Raft transfers stay on Raft throughout.
+
 ### Signed native backup verification on Ubuntu
 
 [The merged Linux job](https://github.com/antflydb/antfly/actions/runs/53182109830/job/164726030939)
@@ -54,6 +84,18 @@ Nix signer and Antfly executable unchanged. The CLI loaded the copy
 public policy as the Mac CLI. Both produced receipt `431429b8b0bd`.
 The replay log was `a62af31ffb8b`. All 28 workflow checks and Actionlint
 passed. This comparison covers the offline manifest verifier.
+
+The isolated Ubuntu rerun found another gap. Both cold restores reached
+the simulated provider check, where the bundle lacked the imported
+`test_verify_gcs_native_copies.py`. The [fixture inventory](../../scripts/recovery/encryption_release.py)
+now requires all five script test helpers reachable from the drills.
+The offline tests check their imports and reject omissions and changed
+bytes. The run used the 667 files at [`bda8127fac`](https://github.com/antflydb/antfly/commit/bda8127fac),
+digest `d17e78ea7245`. All six signed native cases passed on the
+merged x86_64 Linux CLI in the network-isolated Ubuntu 24.04 container
+in 944.68 s. Report `340a669509bf` matched the expected cases and
+tool fingerprints. The container used loopback clusters and a simulated
+GCS audit. No hosted backup or cloud identity participated.
 
 ### Voter replacement and grant withdrawal
 
@@ -104,7 +146,8 @@ Two-source managed SQL now checks prepared `UNION ALL`, `INTERSECT`,
 `EXCEPT` and `EXCEPT ALL` during separate grant withdrawals. The [focused
 contract run](../../scripts/test_local_transport.py) passed 137 tests
 (log `763b6ca298d8`). The kind suite requires a common node roster as
-well as the system namespace UID. Both changes require live runs.
+well as the system namespace UID. The managed SQL results above cover
+the live grant checks. They do not establish kind recovery.
 
 At `951fdc0ead` the build host matched 662 fixture files and eight
 public v0.3.12 inputs to the reviewed bundle `d5354be5da0d`. The portable
@@ -910,7 +953,7 @@ on this package in 786.30 s (log `a68e96535b45`). It used the
 300-check inventory and ran the managed SQL accounting tests, storage
 policy, voter handoff, release and authorization guards. Separate schema
 runs passed eight plan tests and eleven checkpoint tests (log
-`6a1e7bad4767`). The release gate still requires a native log with all
+`6a1e7bad4767`). At that revision the release gate required a native log with all
 mandatory checks and ten live drills on one candidate.
 
 The full native run on this candidate failed. The 148 component
@@ -2000,7 +2043,8 @@ identify the builds tested. Earlier results stay attached to those builds.
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
 every named result in the [qualification contract](../../scripts/recovery/encryption_qualification.py)
-and all ten packaged drills. The query builder must
+and all twelve packaged drills. A previously completed run with ten drills
+does not cover the voter and managed SQL checks. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior
