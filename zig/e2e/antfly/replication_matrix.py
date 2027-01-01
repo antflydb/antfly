@@ -88,16 +88,19 @@ _DROP_REPLY = (
     + "test_lost_drop_reply_cannot_retire_a_same_name_successor[drop_reply-{engine}]"
 )
 _INTEGRITY = "test_relational_integrity_recovery.py::"
-_MANAGED_HANDOFF = (
-    "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
-    "[relational-handoff-{engine}]"
-)
+MANAGED_ENROLLMENT = "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
+_MANAGED_HANDOFF = MANAGED_ENROLLMENT + "[relational-handoff-{engine}]"
 _ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
+_COHORT_REPLY = (
+    _DISCOVERY + "test_backup_observes_admitted_cohort_after_reply_and_read_loss"
+)
+_GROUPED_GRAPH = "test_grouped_sources.py::test_distributed_grouped_generation_survives_cold_data_quorum[{engine}]"
 _BATCH = f"POST {_TABLE}/batch"
 
 # A setup request can use the same route as the failed mutation. Require
 # the outcome the test explicitly asserted on its own gateway response.
 GATEWAY_OUTCOMES = {
+    _GROUPED_GRAPH: (f"PUT {_ENRICHMENT}", 409, "artifact_producer_in_use"),
     _STORE_ROOT: (_ENROLLMENT_STATUS, 503, "MetadataMutationOutcomeUnknown"),
     _CREATE_REPLY + "[create_unconfirmed-{engine}]": (
         f"POST {_TABLE}",
@@ -106,6 +109,11 @@ GATEWAY_OUTCOMES = {
     ),
     _SCHEMA_REPLY: (f"PUT {_TABLE}/schema", 409, "unknown-v1"),
     _DROP_REPLY: (f"DELETE {_TABLE}", 409, "unknown-v1"),
+    _COHORT_REPLY + "[cohort_unconfirmed-{engine}]": (
+        "POST /db/v1/backup",
+        409,
+        "backup_outcome_ambiguous",
+    ),
     _ABORT_REPLY + "[abort-{engine}]": (_BATCH, 409, "graph_cycle"),
     _ABORT_REPLY + "[unconfirmed-abort-{engine}]": (
         _BATCH,
@@ -137,6 +145,48 @@ _RECOVERY_CASES = (
 )
 RECOVERY_ROLES = {
     # A successful setup request alone cannot qualify a recovery workflow.
+    _GROUPED_GRAPH: {
+        "data": (
+            f"PUT {_ENRICHMENT}",
+            f"GET {_TABLE}/artifacts",
+            f"POST {_INDEX}",
+            _BATCH,
+            f"POST {_TABLE}/query",
+        ),
+    },
+    **{
+        "test_cypher_cluster.py::test_" + case: {
+            "data": ("GET /db/v1/graphs", "GET /db/v1/tables"),
+        }
+        for case in (
+            "authenticated_cypher_across_replicated_owner_nodes[{engine}]",
+            "authenticated_cypher_mutations_on_replicated_owners[{engine}]",
+            "authenticated_cypher_postimage_policy_on_replicated_owners[{engine}]",
+            "authenticated_cypher_producer_postimages_on_replicated_owners[False-{engine}]",
+            "authenticated_cypher_producer_postimages_on_replicated_owners[True-{engine}]",
+            "authenticated_cypher_storage_contract_on_replicated_owners[{engine}]",
+            "cypher_receipt_recovers_owner_loss_during_index_visibility[{engine}]",
+        )
+    },
+    **{
+        "test_catalog_resilience.py::test_" + case + "[{engine}]": {
+            "data": ("GET /db/v1/cluster",),
+        }
+        for case in (
+            "report_baseline_fragments_large_group_and_batches_neighbors",
+            "report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_invisible",
+            "schema_progress_batches_validate_apply_and_replay",
+            "sparse_embedding_activity_keeps_the_report_cursor",
+        )
+    },
+    "test_context_sources_auth.py::test_protected_voter_artifact_policies[{engine}-protected]": {
+        "data": (
+            _BATCH,
+            f"PUT {_TABLE}/artifacts/{{artifactName}}/enrichment",
+            f"GET {_TABLE}/documents/{{key}}/artifacts/{{artifactName}}/dependencies",
+            f"POST {_TABLE}/dependencies/impact",
+        ),
+    },
     _ARTIFACT_REPLAY
     + "maintenance_jobs_reject_recreated_table_after_issuer_restart[{engine}]": {
         "data": (
@@ -276,6 +326,8 @@ RECOVERY_ROLES = {
             "test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-donor-lost-ack-{engine}]",
         )
     },
+    "test_online_merge_recovery.py::test_pending_coordinator_begin_confirms_original_batch"
+    "[pending_coordinator-{engine}]": {"data": (_BATCH, _READ_DOCUMENT)},
     **{
         "test_online_merge_recovery.py::test_active_dag_merge_after_two_splits"
         f"[{role}-snapshot-{{engine}}]": {
@@ -319,6 +371,10 @@ RECOVERY_ROLES = {
     + "test_catalog_mutations_do_not_wait_for_diagnostic_status[all-{engine}]": {
         "data": ("POST /db/v1/databases/{databaseName}",),
     },
+    _COHORT_REPLY + "[cohort_reply-{engine}]": {
+        "data": ("POST /db/v1/backup", "GET /db/v1/backups"),
+    },
+    _COHORT_REPLY + "[cohort_unconfirmed-{engine}]": {"data": ("GET /db/v1/backups",)},
     _CREATE_REPLY + "[create_reply-{engine}]": {
         "data": (f"POST {_TABLE}", f"GET {_TABLE}"),
     },

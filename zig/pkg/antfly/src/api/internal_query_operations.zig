@@ -481,6 +481,7 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
         withdraw_on_dispatch: bool = false,
         stopped: std.atomic.Value(bool) = .init(false),
         stop_on_check: bool = false,
+        stop_on_dispatch: bool = false,
 
         fn check(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -501,11 +502,16 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
             };
         }
 
+        fn dispatch(self: *@This()) !void {
+            if (self.withdraw_on_dispatch) self.revoked = true;
+            if (self.stop_on_dispatch) self.stopped.store(true, .release);
+            if (self.failure) |err| return err;
+        }
+
         fn embedDense(ptr: *anyopaque, inner_alloc: std.mem.Allocator, _: []const u8, texts: []const []const u8) ![][]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
-            if (self.withdraw_on_dispatch) self.revoked = true;
-            if (self.failure) |err| return err;
+            try self.dispatch();
             const vectors = try inner_alloc.alloc([]f32, texts.len);
             errdefer inner_alloc.free(vectors);
             var initialized: usize = 0;
@@ -519,8 +525,7 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
 
         fn embedSparse(ptr: *anyopaque, inner_alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]db_embedder.SparseEmbedding {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.withdraw_on_dispatch) self.revoked = true;
-            if (self.failure) |err| return err;
+            try self.dispatch();
             const batch = try inner_alloc.alloc(db_embedder.SparseEmbedding, 1);
             errdefer inner_alloc.free(batch);
             const indices = try inner_alloc.dupe(u32, &.{17});
@@ -636,9 +641,28 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
     provider.failure = error.ConnectionRefused;
     try std.testing.expectError(error.EmbedTransientFailure, planSemanticQuery(base, alloc, "docs_a", "semantic_idx", "refused", null, 5));
     try std.testing.expectError(error.EmbedTransientFailure, planSemanticQueryKind(true, sparse, alloc, "docs_a", "lex", "refused", null, 5));
-    provider.failure = null;
 
+    // The same provider failure must not invite a retry after the request
+    // loses its grant or is cancelled while the provider is running.
     sparse.derived_release = guarded.derived_release;
+    sparse.query_cancellation = guarded.query_cancellation;
+    for ([_]bool{ false, true }) |is_sparse| {
+        const planning = if (is_sparse) sparse else guarded;
+        const index_name: []const u8 = if (is_sparse) "lex" else "semantic_idx";
+        provider.withdraw_on_dispatch = true;
+        try std.testing.expectError(error.Forbidden, planSemanticQueryKind(is_sparse, planning, alloc, "docs_a", index_name, "withdrawn during refusal", null, 5));
+        try std.testing.expect(provider.revoked);
+        provider.revoked = false;
+        provider.withdraw_on_dispatch = false;
+
+        provider.stop_on_dispatch = true;
+        try std.testing.expectError(error.Cancelled, planSemanticQueryKind(is_sparse, planning, alloc, "docs_a", index_name, "cancelled during refusal", null, 5));
+        try std.testing.expect(provider.stopped.load(.acquire));
+        provider.stopped.store(false, .release);
+        provider.stop_on_dispatch = false;
+    }
+
+    provider.failure = null;
     provider.withdraw_on_dispatch = true;
     try std.testing.expectError(error.Forbidden, planSemanticQueryKind(true, sparse, alloc, "docs_a", "lex", "withdrawn", null, 5));
     try std.testing.expect(provider.revoked);

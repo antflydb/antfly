@@ -17,7 +17,6 @@
 """Compare two embedded libraries on the same encrypted search directory."""
 
 import argparse
-import hashlib
 import json
 import os
 import random
@@ -42,6 +41,7 @@ from directory_primary_encryption import (
     verify_searches,
     verify_secondary,
 )
+from lite_backup_encryption import archive_sha256 as digest, generation_guard
 
 
 def worker(mode, root, rows, searches, dimensions):
@@ -115,11 +115,6 @@ def worker(mode, root, rows, searches, dimensions):
     )
 
 
-def digest(path):
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
-
-
 def immutable_files(directory, dense=False):
     digests = inventory(directory)
     if Path("directory.key") not in digests:
@@ -154,7 +149,26 @@ def paired_reads(libraries, trials, run):
 
 
 def compare(root, args):
+    # Resolve build links once, including the seed and the optional rewrap CLI.
+    libraries = {
+        "baseline": args.baseline.resolve(strict=True),
+        "candidate": args.library.resolve(strict=True),
+    }
+    binaries = dict(libraries)
+    if args.binary:
+        binaries["cli"] = args.binary.resolve(strict=True)
+    check_inputs = generation_guard(binaries.values(), "benchmark binary")
+
+    def fingerprints():
+        return {name: digest(path) for name, path in binaries.items()}
+
+    hashes = fingerprints()
+    check_inputs()
+    if hashes["baseline"] == hashes["candidate"]:
+        raise ValueError("expected two distinct library builds")
+
     def run(mode, library):
+        check_inputs()
         output = subprocess.check_output(
             [
                 sys.executable,
@@ -166,20 +180,14 @@ def compare(root, args):
                 str(args.searches),
                 str(args.dense_dimensions),
             ],
-            env={**os.environ, "ANTFLY_LIBRARY": str(library.resolve(strict=True))},
+            env={**os.environ, "ANTFLY_LIBRARY": str(library)},
             text=True,
         )
+        check_inputs()
         if mode != "seed":
             return json.loads(output)
 
-    libraries = {"baseline": args.baseline, "candidate": args.library}
-    binaries = dict(libraries)
-    if args.binary:
-        binaries["cli"] = args.binary
-    hashes = {name: digest(path) for name, path in binaries.items()}
-    if hashes["baseline"] == hashes["candidate"]:
-        raise ValueError("expected two distinct library builds")
-    run("seed", args.baseline)
+    run("seed", libraries["baseline"])
 
     def measure(mode):
         image = immutable_files(root / "db", bool(args.dense_dimensions))
@@ -196,10 +204,13 @@ def compare(root, args):
         **measure("query"),
     }
     if args.binary:
-        report["rewrap_ms"] = rewrap(root, args.binary.resolve(strict=True))
+        check_inputs()
+        report["rewrap_ms"] = rewrap(root, binaries["cli"])
+        check_inputs()
         report["recovery"] = measure("recovery")
-    if hashes != {name: digest(path) for name, path in binaries.items()}:
+    if hashes != fingerprints():
         raise ValueError("benchmark binary changed during the comparison")
+    check_inputs()
     return report
 
 

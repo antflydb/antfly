@@ -934,9 +934,8 @@ pub fn validateAndMaterializeWithCancellation(
         error.FileNotFound => return null,
         else => return err,
     };
-    defer alloc.free(raw);
-
-    var loaded = try parseManifestBytes(alloc, raw);
+    const manifest_size = raw.len;
+    var loaded = try parseOwnedManifestBytes(alloc, raw);
     errdefer loaded.deinit();
     const manifest = loaded.value();
 
@@ -970,7 +969,7 @@ pub fn validateAndMaterializeWithCancellation(
         }
     }
 
-    try validateCompleteInventory(alloc, io, snapshot_root, manifest, raw.len, cancellation);
+    try validateCompleteInventory(alloc, io, snapshot_root, manifest, manifest_size, cancellation);
     for (manifest.artifacts) |artifact| {
         try ensureActive(cancellation);
         if (!isGeneratedArtifact(artifact.path)) continue;
@@ -980,7 +979,7 @@ pub fn validateAndMaterializeWithCancellation(
         defer alloc.free(source);
         const destination = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, artifact.install_path });
         defer alloc.free(destination);
-        _ = try copyArtifact(io, source, destination, cancellation, null, artifact);
+        _ = try copyArtifact(io, source, destination, cancellation, null, ExpectedFile.fromArtifact(artifact));
     }
     return loaded;
 }
@@ -989,10 +988,27 @@ pub fn validateAndMaterializeWithCancellation(
 /// logical inventory before any artifact bytes are admitted. The caller may
 /// then materialize exactly the declared files from a local or remote source.
 pub fn parseManifestBytes(alloc: Allocator, raw: []const u8) !LoadedManifest {
+    return validateDecodedManifest(alloc, try decodeManifestBytes(alloc, raw));
+}
+
+/// Consumes an input allocated with `alloc` on success or failure. Release
+/// the encoded copy before indexing artifact paths or reading the corpus.
+pub fn parseOwnedManifestBytes(alloc: Allocator, raw: []u8) !LoadedManifest {
+    const parsed = blk: {
+        defer alloc.free(raw);
+        break :blk try decodeManifestBytes(alloc, raw);
+    };
+    return validateDecodedManifest(alloc, parsed);
+}
+
+fn decodeManifestBytes(alloc: Allocator, raw: []const u8) !std.json.Parsed(Manifest) {
     if (raw.len == 0 or raw.len > max_manifest_bytes)
         return error.InvalidNativeBackupManifest;
-    const parsed = record_reader.parseFromSlice(Manifest, alloc, raw, .{ .allocate = .alloc_always }) catch
+    return record_reader.parseFromSlice(Manifest, alloc, raw, .{ .allocate = .alloc_always }) catch
         return error.InvalidNativeBackupManifest;
+}
+
+fn validateDecodedManifest(alloc: Allocator, parsed: std.json.Parsed(Manifest)) !LoadedManifest {
     var loaded = LoadedManifest{ .alloc = alloc, .parsed = parsed };
     errdefer loaded.deinit();
     const manifest = loaded.value();
@@ -1234,6 +1250,61 @@ test "directory native checkpoint credentials reject unknown physical versions b
             .artifact_version = v,
         }));
     }
+}
+
+test "native backup origin releases the encoded protected manifest before restore" {
+    const hash: [64]u8 = @splat('a');
+    const files = [_]Artifact{
+        .{ .path = "primary-lsm/" ++ directory_key.basename, .install_path = directory_key.basename, .role = .primary, .size_bytes = 256, .sha256 = &hash, .projection_name = "" },
+        .{ .path = "primary-lsm/manifest.bin", .install_path = "manifest.bin", .role = .primary, .size_bytes = 128, .sha256 = &hash, .projection_name = "" },
+    };
+    var snapshot: Manifest = .{
+        .format_version = protected_format_version,
+        .capture_target_sequence = 1,
+        .artifacts = &files,
+        .projections = &.{},
+        .primary = .{
+            .source_backend = "lsm",
+            .artifact_format = "antfly-lsm-checkpoint",
+            .artifact_version = wal_checkpoint.managed_aes_version,
+            .row_policy_digest = @as([32]u8, @splat(17)),
+        },
+    };
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, snapshot, .{});
+    defer std.testing.allocator.free(json);
+
+    var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = measured.allocator();
+    {
+        // Trailing whitespace increases the encoded size without adding a
+        // second large logical inventory to the live restore handle.
+        const encoded_len = 256 * 1024;
+        const raw = try a.alloc(u8, encoded_len);
+        @memcpy(raw[0..json.len], json);
+        @memset(raw[json.len..], ' ');
+        var loaded = try parseOwnedManifestBytes(a, raw);
+        defer loaded.deinit();
+        try std.testing.expect(measured.allocated_bytes - measured.freed_bytes < encoded_len);
+        try std.testing.expectEqualDeep(snapshot.artifacts, loaded.value().artifacts);
+        try std.testing.expectEqualDeep(snapshot.primary.row_policy_digest, loaded.value().primary.row_policy_digest);
+        try std.testing.expectEqual(@as(u64, encoded_len + 384), try declaredGenerationBytes(loaded.value(), encoded_len));
+    }
+    // Both syntax errors and an otherwise valid checkpoint missing its
+    // wrapped key must release ownership on the failure path too.
+    try std.testing.expectError(error.InvalidNativeBackupManifest, parseOwnedManifestBytes(a, try a.dupe(u8, "{")));
+    snapshot.artifacts = files[1..];
+    const incomplete = try std.json.Stringify.valueAlloc(a, snapshot, .{});
+    try std.testing.expectError(error.InvalidNativeBackupManifest, parseOwnedManifestBytes(a, incomplete));
+    try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+}
+
+test "native backup origin releases a repair name if growing the repair list fails" {
+    var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var generation: LoadedManifest = .{ .alloc = measured.allocator(), .parsed = undefined };
+    defer generation.invalid_projections.deinit(generation.alloc);
+    try std.testing.expectError(error.OutOfMemory, generation.invalidateProjection("search", .missing_artifact));
+    try std.testing.expectEqual(0, generation.invalid_projections.items.len);
+    try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
 }
 
 test "directory native checkpoint inventory requires the bounded wrapped key for managed versions" {
@@ -1893,7 +1964,7 @@ fn validateRelativePath(path: []const u8) !void {
 }
 
 fn ensureActive(cancellation: CancellationToken) !void {
-    if (cancellation.isCancelled()) return error.Canceled;
+    try cancellation.check();
 }
 
 pub fn copyFileDurableCancellableWithSink(
@@ -1906,13 +1977,37 @@ pub fn copyFileDurableCancellableWithSink(
     return copyArtifact(io, source_path, destination_path, cancellation, sink, null);
 }
 
+// A staged manifest is re-opened only when publishing the decoder. Check
+// the bytes copied, even if the caller already parsed this path on admission.
+pub fn copyVerifiedManifest(
+    io: Io,
+    source_path: []const u8,
+    destination_path: []const u8,
+    size: u64,
+    sha256: []const u8,
+    cancellation: CancellationToken,
+) !void {
+    if (size == 0 or size > max_manifest_bytes or sha256.len != Sha256.digest_length * 2)
+        return error.NativeBackupArtifactIntegrityMismatch;
+    _ = try copyArtifact(io, source_path, destination_path, cancellation, null, .{ .size_bytes = size, .sha256 = sha256 });
+}
+
+const ExpectedFile = struct {
+    size_bytes: u64,
+    sha256: []const u8,
+
+    fn fromArtifact(artifact: Artifact) ExpectedFile {
+        return .{ .size_bytes = artifact.size_bytes, .sha256 = artifact.sha256 };
+    }
+};
+
 fn copyArtifact(
     io: Io,
     source_path: []const u8,
     destination_path: []const u8,
     cancellation: CancellationToken,
     sink: ?native_artifact_sink.Sink,
-    expected: ?Artifact,
+    expected: ?ExpectedFile,
 ) !u64 {
     if (std.fs.path.dirname(destination_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
     var source = if (std.fs.path.isAbsolute(source_path))
@@ -2899,9 +2994,9 @@ test "native restore verifies the artifact digest of the bytes copied into stagi
     const sha256 = std.fmt.bytesToHex(digest, .lower);
     const artifact = Artifact{ .path = "source", .size_bytes = payload.len, .sha256 = &sha256, .role = .primary, .projection_name = "" };
     try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = payload });
-    try std.testing.expectEqual(@as(u64, payload.len), try copyArtifact(io, source, destination, .none, null, artifact));
+    try std.testing.expectEqual(@as(u64, payload.len), try copyArtifact(io, source, destination, .none, null, ExpectedFile.fromArtifact(artifact)));
     try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "replaced bytes" });
-    try std.testing.expectError(error.NativeBackupArtifactIntegrityMismatch, copyArtifact(io, source, destination, .none, null, artifact));
+    try std.testing.expectError(error.NativeBackupArtifactIntegrityMismatch, copyArtifact(io, source, destination, .none, null, ExpectedFile.fromArtifact(artifact)));
     try std.testing.expect(!try pathExists(io, destination));
 }
 

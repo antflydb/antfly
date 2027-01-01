@@ -279,7 +279,7 @@ pub fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response
     if (err == error.MetadataMutationNotApplied) {
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
         try ctx.setHeader("Retry-After", "1");
-        return ctx.status(503).text("metadata mutation was superseded before application; retry on the current leader");
+        return ctx.status(503).text(routes.Routes.mutation_not_applied_message);
     }
     if (err == error.UnsupportedOperation) return ctx.status(405).text("unsupported operation");
     if (err == error.InvalidRestoreProgressRequest)
@@ -302,7 +302,7 @@ pub fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response
             routes.Routes.raft_mutation_outcome_header,
             routes.Routes.raft_mutation_outcome_not_proposed,
         );
-        return ctx.status(413).text("table topology exceeds the 3 MiB metadata command limit; reduce the initial shard count or table definition size");
+        return ctx.status(413).text(routes.Routes.topology_command_too_large_message);
     }
     if (metadata_authority.isMutationNotAdmittedError(err)) {
         // Raft rejected this command before assigning a log index. Only

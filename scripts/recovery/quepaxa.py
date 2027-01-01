@@ -119,8 +119,12 @@ def require_generation_selector(pin):
             != pin["selector_sha256"]
         ):
             continue
-        if (magic == b"QWG2") != ("install_tag" in pin) or (
-            magic == b"QWG2" and pin["cut_index"] != pin["snapshot_index"]
+        catalog = "catalog_owner" in pin
+        install = pin["catalog_install"] if catalog else "install_tag" in pin
+        if (
+            (catalog and magic == b"QWG3")
+            or (magic == b"QWG2") != install
+            or (install and pin["cut_index"] != pin["snapshot_index"])
         ):
             raise ValueError("wrong QuePaxa installation tag coverage")
         return
@@ -407,9 +411,78 @@ def _validate_voter(node, incarnation_hex):
 
 
 CATALOG_GROUP = (1 << 63) | 1
+CATALOG_BINDING_FIELDS = frozenset(
+    (
+        "catalog_owner",
+        "catalog_voters",
+        "catalog_node",
+        "catalog_install",
+        "voter_generation",
+    )
+)
 CATALOG_APP = int.from_bytes(b"AFMCATL1", "big")
 AGENT_APP = int.from_bytes(b"AFMJOBS4", "big")
 CATALOG_STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
+
+
+def catalog_snapshot_owner(incarnation):
+    """The snapshot is portable within a catalog, independently of the WAL."""
+    if not isinstance(incarnation, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", incarnation
+    ):
+        raise ValueError("invalid catalog snapshot incarnation")
+    encoded = bytes.fromhex(incarnation)
+    if not re.fullmatch(rb"[0-9a-f]{32}", encoded) or not int(encoded, 16):
+        raise ValueError("invalid catalog snapshot incarnation")
+    return f"quepaxa/catalog/{CATALOG_GROUP:x}/{incarnation}"
+
+
+def require_catalog_voters(node, voters):
+    """The native catalog peer key commits the ordered three- or five-voter group."""
+    if (
+        not _positive(node, 64)
+        or not isinstance(voters, list)
+        or len(voters) not in (3, 5)
+        or not all(_positive(v, 64) for v in voters)
+        or voters != sorted(set(voters))
+        or node not in voters
+    ):
+        raise ValueError("invalid QuePaxa catalog voter roster")
+
+
+def require_catalog_binding(pin):
+    """Check the signer roster separately from the shared snapshot owner."""
+    if not CATALOG_BINDING_FIELDS <= pin.keys():
+        raise ValueError("missing QuePaxa catalog recovery binding")
+    owner = pin["catalog_owner"]
+    node = pin["catalog_node"]
+    require_catalog_voters(node, pin["catalog_voters"])
+    generation = pin["voter_generation"]
+    if (
+        pin["group"] != CATALOG_GROUP
+        or not isinstance(owner, str)
+        or owner != catalog_snapshot_owner(owner.rsplit("/", 1)[-1])
+        or type(pin["catalog_install"]) is not bool
+        or (
+            generation is not None
+            and (
+                not isinstance(generation, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", generation)
+                or not int(generation, 16)
+            )
+        )
+    ):
+        raise ValueError("invalid QuePaxa catalog recovery binding")
+
+
+def catalog_wal_root(directory):
+    """Return the catalog root for either the initial or selected journal."""
+    parent = directory.parent
+    if parent.name.startswith("quepaxa-wal-"):
+        if not re.fullmatch(r"quepaxa-wal-[0-9a-f]{32}", parent.name):
+            raise ValueError("invalid QuePaxa catalog journal generation")
+        return parent.parent
+    return parent
 
 
 def metadata_role(owner):
@@ -424,6 +497,26 @@ def metadata_role(owner):
     return None
 
 
+def catalog_wal_owner(owner):
+    """Identify the catalog WAL without depending on the physical mount name."""
+    return (
+        metadata_role(owner) == "wal"
+        and parse_consensus_owner(owner)[2] == CATALOG_GROUP
+    )
+
+
+def initial_catalog_root(path, item):
+    """Match an unselected catalog WAL after resolving its inventory path."""
+    if (
+        item.get("format") == "directory_key"
+        and "quepaxa_generation" not in item
+        and path.parts[-2:] == ("wal", "directory.key")
+        and catalog_wal_owner(item.get("owner"))
+    ):
+        return path.parents[1]
+    return None
+
+
 def catalog_directory(directory, owner, directories):
     """Recognize a native catalog or agent path after validating the consensus owner."""
     role = metadata_role(owner)
@@ -433,7 +526,7 @@ def catalog_directory(directory, owner, directories):
         projection = CATALOG_STORES["metadata"]
         if directory.parts[-2:] == Path(projection).parts or (
             directory.name == CATALOG_STORES["wal"]
-            and directory.parent.absolute() / projection in directories
+            and catalog_wal_root(directory).absolute() / projection in directories
         ):
             raise ValueError("expected QuePaxa catalog or agent owner")
         return None
@@ -443,6 +536,14 @@ def catalog_directory(directory, owner, directories):
             continue
         if role != expected:
             raise ValueError("QuePaxa catalog owner differs from physical role")
+        if role == "wal":
+            root = catalog_wal_root(directory)
+            if (
+                root != directory.parent
+                and parse_consensus_owner(owner)[2] != CATALOG_GROUP
+            ):
+                raise ValueError("QuePaxa agent cannot own a catalog checkpoint")
+            return root.absolute(), role
         return directory.parents[len(suffix) - 1].absolute(), role
     raise ValueError("unrecognized live QuePaxa catalog directory")
 
@@ -490,7 +591,17 @@ def catalog_targets(node, incarnation, *, agent_group=None):
 
 def metadata_mount_digest(root, generations):
     """Identify catalog stores and any issuer directory across cold restart."""
+    # Import here because journals also use the consensus owner parser.
+    from .quepaxa_journals import SELECTOR_NAME, resolve_catalog_generation
+
     directories = list(CATALOG_STORES.values())
+    if root / SELECTOR_NAME in generations:
+        selected = resolve_catalog_generation(root, generations)
+        directories = [
+            CATALOG_STORES["metadata"],
+            str(selected.wal.parent.relative_to(root)),
+            str(selected.wal.relative_to(root)),
+        ]
     if root / CATALOG_JOBS in generations:
         directories.append(CATALOG_JOBS)
     return mount_digest(

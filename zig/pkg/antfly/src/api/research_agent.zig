@@ -888,7 +888,10 @@ const Run = struct {
         if (outcomes.len > 0) {
             for (outcomes) |outcome| {
                 if (outcome.body) |_| break else |err| if (err != error.GeneratorOutboundOverloaded) break;
-            } else return error.GeneratorOutboundOverloaded;
+            } else {
+                try self.generator.check();
+                return error.GeneratorOutboundOverloaded;
+            }
         }
         // Charge every attempt before deciding on retries: a success costs
         // what it reports, and a failure is charged its whole allocation
@@ -1585,6 +1588,13 @@ fn runResearchers(
         }
         try query_runner.authorization.check();
         if (join_failure) |err| return err;
+        // The HTTP request's cancellation lives on the generation runner,
+        // independently of the query grant. Do not turn a cancelled parent
+        // into a partial checkpoint or start more researchers. Deadlines
+        // still let the round record completed siblings before pausing.
+        generator.check() catch |err| {
+            if (!deadlineFailure(err)) return err;
+        };
         for (jobs, outcomes[offset..end]) |*job, *outcome| {
             const tables = try arena.alloc(?[]const u8, job.tables.items.len);
             for (job.tables.items, tables) |table, *copy| copy.* = if (table) |name| try arena.dupe(u8, name) else null;
@@ -2213,6 +2223,42 @@ test "research job preserves unsent work on outbound overload but keeps partial 
     try std.testing.expectEqualStrings("reflect", partial.phase);
     try std.testing.expect(partial.last_error == null);
     try std.testing.expectEqual(@as(usize, 1), busy.fake.planner_calls.load(.monotonic));
+}
+
+test "research agent request cancellation supersedes queued provider refusal" {
+    const Fixture = struct {
+        fake: TestFake = .{},
+        cancellation: anyerror,
+        refused: bool = false,
+
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.refused) return self.cancellation;
+        }
+
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // One sibling already has private evidence. The next wait ends
+            // with a local refusal just as the client cancels the request.
+            if (self.fake.queries.load(.monotonic) != 0 and messages[messages.len - 1].role != .tool) {
+                self.refused = true;
+                return error.GeneratorOutboundOverloaded;
+            }
+            return TestFake.generate(&self.fake, a, chain, messages);
+        }
+    };
+    const a = std.testing.allocator;
+    const stream = try std.mem.replaceOwned(u8, a, test_request, "\"stream\":false", "\"stream\":true");
+    defer a.free(stream);
+    for ([_]anyerror{ error.Canceled, error.Cancelled }) |cancel| for ([_][]const u8{ test_request, stream }) |request| {
+        var fixture = Fixture{ .cancellation = cancel };
+        const query = fixture.fake.runners(null)[0];
+        const generator = GenerationRunner{ .ptr = &fixture, .vtable = &.{ .execute_chain = Fixture.generate, .check = Fixture.check } };
+        try std.testing.expectError(cancel, execute(a, query, generator, request, null, .{}));
+        try std.testing.expect(fixture.refused);
+        try std.testing.expectEqual(@as(usize, 1), fixture.fake.queries.load(.monotonic));
+        try std.testing.expectEqual(@as(i64, 0), fixture.fake.max_tokens_seen.load(.monotonic));
+    };
 }
 
 test "research job connection refusal preserves its checkpoint for an explicit retry" {

@@ -1603,6 +1603,8 @@ fn consumerTests() type {
                 .{ .transport_error = error.ReadUnavailable },
                 .{ .transport_error = error.SqlStatementReadUnavailable },
                 .{ .transport_error = error.ConnectionResetByPeer, .expected = error.ConnectionResetByPeer },
+                .{ .transport_error = error.ConnectionClosed, .expected = error.ConnectionResetByPeer },
+                .{ .transport_error = error.BrokenPipe, .expected = error.ConnectionResetByPeer },
                 .{ .native = true },
                 .{ .interrupt = true, .expected = error.Canceled },
                 .{ .expired = true, .expected = error.DeadlineExceeded },
@@ -2251,7 +2253,11 @@ fn consumerTests() type {
             };
             const alloc = std.testing.allocator;
             for ([_]http.RequestDeliveryTracker.State{ .not_sent, .unknown, .may_have_been_sent }) |state| {
-                for ([_]anyerror{ error.ConcurrencyUnavailable, error.ConnectionRefused, error.ConnectionResetByPeer, error.Timeout }) |failure| {
+                for ([_]anyerror{ error.ConcurrencyUnavailable, error.ConnectionRefused, error.ConnectionResetByPeer, error.Timeout, error.SocketUnconnected, error.ConnectionReset, error.ConnectionAborted, error.BrokenPipe, error.ConnectionClosed, error.NotConnected }) |failure| {
+                    const transport: anyerror = switch (failure) {
+                        error.ConcurrencyUnavailable, error.ConnectionRefused, error.Timeout => failure,
+                        else => error.ConnectionResetByPeer,
+                    };
                     for ([_]@FieldType(rpc.Request, "operation"){ .admit, .capture, .ranked_prepare, .ranked_fence, .ranked_pin, .validate, .ranked_search, .next }) |operation| {
                         for ([_]Client.CallPhase{ .ordinary, .ranked_admission }) |phase| {
                             var fixture: Fixture = .{ .state = state, .failure = failure };
@@ -2268,12 +2274,12 @@ fn consumerTests() type {
                                 .admit, .ranked_prepare, .ranked_fence, .ranked_pin => true,
                                 else => false,
                             };
-                            const expected = if (state != .not_sent) failure else if (scheduler and failure == error.ConcurrencyUnavailable)
+                            const expected = if (state != .not_sent) transport else if (scheduler and failure == error.ConcurrencyUnavailable)
                                 error.Backpressured
                             else if (before_fence and failure == error.ConnectionRefused)
                                 error.RankedOwnerNotContacted
                             else
-                                failure;
+                                transport;
                             try std.testing.expectError(expected, client.callInPhase(alloc, request, null, client.rpcDeadline(request), &dispatched, phase));
                             try std.testing.expect(client.poisoned.load(.acquire));
                             try std.testing.expectEqual(state != .not_sent, dispatched);

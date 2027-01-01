@@ -83,10 +83,15 @@ pub const OpenWorker = struct {
         }
     }
 
-    fn run(self: *OpenWorker, job: *Job) std.Thread.SpawnError!void {
+    const RunError = std.Thread.SpawnError || error{Canceled};
+
+    fn run(self: *OpenWorker, job: *Job) RunError!void {
         const io = h.handleLockIo();
         self.submit.lockUncancelable(io);
         defer self.submit.unlock(io);
+        // Stop is terminal. A replacement thread would exit at the stop
+        // check in loop without ever signaling this job's completion.
+        if (self.stopping) return error.Canceled;
         if (self.thread == null) self.thread = try std.Thread.spawn(.{ .stack_size = runtime_open_stack_size }, loop, .{self});
         self.job = job;
         self.posted.set(io);
@@ -107,7 +112,7 @@ pub const OpenWorker = struct {
 
 fn OpenResult(comptime Func: type) type {
     const info = @typeInfo(@typeInfo(Func).@"fn".return_type.?).error_union;
-    return (info.error_set || std.Thread.SpawnError)!info.payload;
+    return (info.error_set || OpenWorker.RunError)!info.payload;
 }
 
 /// Runs a runtime open (`DB.open` and the index opens under it) on a thread
@@ -5442,7 +5447,6 @@ pub const Owner = struct {
 
     fn deinit(self: *Owner) void {
         if (self.worker) |worker| worker.join();
-        self.open_worker.stop();
         // `WriterLane.checkin` parks the kernel-level path lease
         // (`native.PathWriterLock`, a `flock`-style advisory lock held open
         // on its own file descriptor) between writers instead of releasing
@@ -5480,6 +5484,9 @@ pub const Owner = struct {
             // remains recoverable and the next owner uses ordinary proof.
             std.log.warn("native Lite allocator certificate deferred: {s}", .{@errorName(err)});
         };
+        // The final proof can refresh a stale serving runtime on the open
+        // worker. Join it after that last submission and before freeing roots.
+        self.open_worker.stop();
         self.artifact_marker_sweep.deinit(h.handleLockIo());
         if (self.maintenance_snapshot) |snapshot| closeMaintenanceSnapshot(snapshot);
         if (self.embedding_memo) |*memo| memo.deinit(&self.embedding_memo_budget);
@@ -7038,6 +7045,45 @@ test "capi native allocator proof survives close and foreground runtime replacem
         if (try certificate.inheritAllocatorCertificate() != (scenario != .canceled and !queued)) return error.CloseCertificateUnexpectedOutcome;
         try std.testing.expect((try certificate.check()).valid);
     }
+}
+
+test "capi native close refreshes a stale runtime before stopping the open worker" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    // A small reusable pool without a maintenance turn leaves the proof to
+    // the last connection. Force refresh to replace the serving generation.
+    var fixture = try AdmissionFollowupFixture.init("close-proof-refresh", 1000, .batch);
+    defer fixture.tmp.cleanup();
+    defer std.testing.allocator.free(fixture.path);
+    {
+        defer api.antfly_db_close(fixture.id);
+        const owner = fixture.connection.owner;
+        const file = &owner.current.?.owned_lite_backend.?.native_docstore.?.file;
+        try std.testing.expect(!file.free_pages_verified);
+        try std.testing.expect(!owner.allocator_verification_started);
+        try std.testing.expect((try file.file.stat(file.runtime())).size <= Owner.close_allocator_proof_max_bytes);
+        owner.allocator_certificate_pending = true;
+        owner.allocator_certificate_bootstrap_worthwhile = true;
+        owner.foreground_runtime_stale = true;
+    }
+    // Returning early on a stopped worker would skip certification silently.
+    var reopened = try native.NativeFile.openWithIo(std.testing.allocator, h.handleLockIo(), fixture.path, .{ .read_only = true, .internal_reader = true });
+    defer reopened.close();
+    try std.testing.expect(try reopened.inheritAllocatorCertificate());
+    try std.testing.expect((try reopened.check()).valid);
+}
+
+test "capi native close rejects new work on a stopped open worker" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Unexpected = struct {
+        fn run(_: *anyopaque) void {
+            unreachable;
+        }
+    };
+    var worker: OpenWorker = .{};
+    worker.stop();
+    var job: OpenWorker.Job = .{ .ctx = &worker, .run = Unexpected.run };
+    try std.testing.expectError(error.Canceled, worker.run(&job));
+    try std.testing.expect(worker.thread == null and worker.job == null);
 }
 
 test "capi native close bounds proof work and skips legacy files" {

@@ -24,6 +24,37 @@ const hot_standby_public_gate_state = @import("../storage/hot_standby/public_gat
 const hot_standby_read_gate_mod = @import("hot_standby/read_gate.zig");
 const hot_standby_standby_mod = @import("hot_standby/standby.zig");
 
+/// Report admission delays in diagnostic builds without recording table,
+/// key, query, destination or credential data. Include failed attempts.
+pub const AdmissionTrace = if (@hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) struct {
+    const clock = @import("antfly_platform").time;
+    started: ?u64,
+    phase: []const u8,
+
+    pub fn start(phase: []const u8) @This() {
+        return .{ .started = if (std.c.getenv("ANTFLY_STATEMENT_PHASES") != null) clock.monotonicNs() else null, .phase = phase };
+    }
+
+    pub fn enter(self: *@This(), phase: []const u8) void {
+        self.finish();
+        self.phase = phase;
+        if (self.started != null) self.started = clock.monotonicNs();
+    }
+
+    pub fn finish(self: @This()) void {
+        const start_ns = self.started orelse return;
+        const elapsed = clock.monotonicNs() -| start_ns;
+        if (elapsed >= 5 * std.time.ns_per_ms)
+            std.debug.print("statement_admission phase={s} total_us={d}\n", .{ self.phase, elapsed / std.time.ns_per_us });
+    }
+} else struct {
+    pub inline fn start(_: []const u8) @This() {
+        return .{};
+    }
+    pub inline fn enter(_: *@This(), _: []const u8) void {}
+    pub inline fn finish(_: @This()) void {}
+};
+
 pub const HotStandbyReadGate = union(enum) {
     standby: *const hot_standby_standby_mod.Standby,
     shared: *const hot_standby_public_gate_state.State,

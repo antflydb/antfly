@@ -10,6 +10,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from cypher_qualification_retry import await_durable_graph_commit, retry_allowed
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -33,11 +35,22 @@ def main():
             },
             method=method,
         )
-        try:
-            with urllib.request.urlopen(request, timeout=40) as response:
-                status, content = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            status, content = error.code, error.read()
+        for attempt in range(40):
+            try:
+                with urllib.request.urlopen(request, timeout=40) as response:
+                    status, content = response.status, response.read()
+            except urllib.error.HTTPError as error:
+                status, content = error.code, error.read()
+            # A retained read can expire before a graph write starts. Only
+            # the explicit pre-admission outcome permits resubmission.
+            if (
+                status in accepted
+                or attempt == 39
+                or not path.endswith("/query")
+                or not retry_allowed(status, content, path=path, body=body)
+            ):
+                break
+            time.sleep(0.25)
         assert status in accepted, (path, status, content.decode())
         return json.loads(content) if content else None
 
@@ -74,17 +87,9 @@ def main():
 
     def write(statement):
         result = query(statement)
-        receipt = result["commit"]
-        deadline = time.monotonic() + 90
-        while receipt["status"] != "committed":
-            status = call(
-                f"/transactions/{receipt['transaction_id']}/status", method="GET"
-            )
-            assert status["disposition"] != "aborted", status
-            if status["disposition"] == "committed" and status["durable"]:
-                break
-            assert time.monotonic() < deadline, status
-            time.sleep(0.2)
+        await_durable_graph_commit(
+            result, lambda txn: call(f"/transactions/{txn}/status", method="GET")
+        )
         return result
 
     try:

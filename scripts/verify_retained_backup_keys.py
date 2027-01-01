@@ -68,6 +68,7 @@ from recovery.authority import (
     read_bytes,
 )
 from recovery.evidence import (
+    check_catalog_generation,
     VerificationError,
     audit_timestamp,
     canonical_json_sha256,
@@ -153,7 +154,7 @@ from recovery.native_return import (
     require_return_coverage,
     validate_inventory_item as validate_return_inventory,
 )
-from recovery.quepaxa import native_ready_cut
+from recovery.quepaxa import initial_catalog_root, native_ready_cut
 from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_journals import (
     HISTORY_PACKAGE,
@@ -201,6 +202,7 @@ from recovery.retained_dependencies import (
 from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
+    check_detached_raft_snapshot,
     directory_envelope_members,
     restore_spool_inventory,
     restore_spool_commitment,
@@ -208,7 +210,9 @@ from recovery.retained_inventory import (
     inventory,
     match_history_pin,
     native_primary_owner_groups,
+    independent_raft_snapshots,
     raft_snapshot_members,
+    reserved_raft_snapshot_root,
 )
 from recovery.retirement_targets import RetirementTargets
 from recovery.snapshots import MOUNTED_TREES
@@ -1164,6 +1168,16 @@ def recovery_keys(copy, args):
     return keyring, profile_generation, profile
 
 
+def catalog_snapshot_keyring(copy, args):
+    name = copy.get("catalog_recovery_profile")
+    if name is None:
+        return None
+    path = args.keyring_profiles.get(name, {}).get("keyring")
+    if not path:
+        raise ValueError("missing catalog snapshot recovery profile")
+    return path
+
+
 def recovery_authorities(copy, args, managed_cache, selected):
     """Select the same keys as the format verifier before the first scan."""
     fmt = copy["format"]
@@ -1196,7 +1210,9 @@ def recovery_authorities(copy, args, managed_cache, selected):
         or (fmt == "raft_snapshot" and "transfer_scope" in copy)
     ):
         yield snapshot_transfer_keyring(args, copy.get("transfer_recovery_profile"))
-    if "quepaxa_generation" in copy or "snapshot_index" in copy.get(
+    if "catalog_recovery_profile" in copy:
+        yield catalog_snapshot_keyring(copy, args)
+    elif "quepaxa_generation" in copy or "snapshot_index" in copy.get(
         "quepaxa_history", {}
     ):
         yield os.environ.get("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING")
@@ -1220,6 +1236,7 @@ def pin_recovery_authorities(copies, args, cli_pins=()):
                 "field_recovery_profile",
                 "transfer_recovery_profile",
                 "primary_recovery_profile",
+                "catalog_recovery_profile",
             )
         ) and hasattr(args, "keyring_profiles_generation"):
             selected.append(args.keyring_profiles_generation)
@@ -1414,6 +1431,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
         append_limits(command, args)
     protection = {}
     try:
+        if fmt == "raft_snapshot":
+            check_detached_raft_snapshot(source_path.absolute(), copy)
         initial = source_path.stat()
         if not stat.S_ISREG(initial.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
@@ -1430,6 +1449,32 @@ def verify(copy, args, verified_sources, blob_reports=None):
         if transfer_keyring is not None:
             observed.append(recovery_generation(Path(transfer_keyring)))
         compaction = {}
+        if catalog := initial_catalog_root(source_path.absolute(), copy):
+            # A rebuilt voter can still be on the initial WAL. Observe the
+            # directory as well as the optional marker, including its absence.
+            root_stat = catalog.lstat()
+            if not stat.S_ISDIR(root_stat.st_mode):
+                raise ValueError("expected physical catalog root")
+            controls = {catalog: file_generation(root_stat)}
+            for child in catalog.iterdir():
+                if child.name in (
+                    "quepaxa-generation.v1",
+                    "quepaxa-generation.pending",
+                ):
+                    controls[child] = file_generation(child.lstat())
+                if child.name in (
+                    SELECTOR_NAME,
+                    SELECTOR_NAME + ".partial",
+                ) or child.name.startswith("quepaxa-wal-"):
+                    raise ValueError("unexpected journal beside initial catalog WAL")
+            check_catalog_generation(
+                catalog, controls, copy.get("quepaxa_voter_generation")
+            )
+            observed.extend(controls.items())
+            if "quepaxa_voter_generation" in copy:
+                compaction["quepaxa_voter_generation"] = copy[
+                    "quepaxa_voter_generation"
+                ]
         if "quepaxa_generation" in copy:
             if fmt != "directory_key":
                 raise ValueError("invalid QuePaxa generation format")
@@ -1441,6 +1486,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 deadline,
                 native_report,
                 args.max_input_bytes,
+                catalog_keyring=catalog_snapshot_keyring(copy, args),
             )
         history = copy.get("quepaxa_history")
         if history is not None:
@@ -1927,6 +1973,7 @@ def check_quepaxa_coverage(generations, members, inventory_dir):
     """A bare WAL receipt must not hide a separately wrapped recovery base."""
     packages = set()
     selectors = set()
+    selected_directories = set()
     returns = set()
     for item in members:
         if item["format"] == NATIVE_RETURN_BUNDLE_FORMAT:
@@ -1938,10 +1985,16 @@ def check_quepaxa_coverage(generations, members, inventory_dir):
             packages.add(wal.parent / SNAPSHOT_NAME)
             if item["quepaxa_generation"]["id"] is not None:
                 selectors.add(wal.parent.parent / SELECTOR_NAME)
+                selected_directories.add(wal.parent)
         elif "snapshot_index" in item.get("quepaxa_history", {}):
             packages.add(wal.parent / HISTORY_PACKAGE)
     require_return_coverage(generations, returns)
     require_transfer_coverage(generations, packages)
+    if any(
+        path.name.startswith("quepaxa-wal-") and path not in selected_directories
+        for path in generations
+    ):
+        raise ValueError("unaccounted QuePaxa WAL generation")
     if selectors != {
         path
         for path in generations
@@ -2176,6 +2229,15 @@ def reconcile_directory_envelopes(
                 for p in snapshot_files
                 if p.parent in voters or p.parent.parent in voters
             }
+            # A partial disk copy can contain an independently rewrapped
+            # retained link or interrupted stage without its original WAL.
+            # Another voter's successful audit cannot cover those files.
+            independent = set(independent_raft_snapshots(inventory_dir, members))
+            if any(
+                reserved_raft_snapshot_root(p) is not None
+                for p in snapshot_files - required_files - independent
+            ):
+                raise ValueError("unowned Raft snapshot or interrupted publication")
             if not required_files <= payloads.keys() or any(
                 p.resolve(strict=True) != p for p in payloads
             ):
@@ -2511,6 +2573,7 @@ def _audit(args, parser):
                     "transfer_recovery_profile",
                     "field_recovery_profile",
                     "primary_recovery_profile",
+                    "catalog_recovery_profile",
                 )
                 if field in c
             },

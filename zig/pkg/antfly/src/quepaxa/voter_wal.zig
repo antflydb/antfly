@@ -18,6 +18,7 @@ const std = @import("std");
 const Anchor = @import("quepaxa").membership.Anchor;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const snapshot_files = @import("../storage/snapshot_files.zig");
+const Journal = @import("../storage/replica_protection.zig").Journal;
 
 pub const selected_name = "quepaxa-voter-wal.v1";
 pub const snapshot_name = "quepaxa-compaction-snapshot.v1";
@@ -82,6 +83,49 @@ pub fn checkInitialWal(io: std.Io, root: std.Io.Dir, pending: bool) !void {
     };
     journal.close(io);
 }
+
+/// Captured on the private WAL directory held across the storage owner's
+/// authenticated open. A rewrite can append a suffix and flush new runs.
+/// Only the directory identity and enrollment files are immutable here.
+pub const JournalPin = struct {
+    inode: @FieldType(std.Io.File.Stat, "inode"),
+    enrollment: ?Journal.Enrollment,
+
+    pub fn capture(io: std.Io, journal: std.Io.Dir, protected: bool) !JournalPin {
+        const enrollment = try Journal.enrollment(io, journal, .retained);
+        if ((enrollment != null) != protected) return error.InvalidReplicaEnrollment;
+        return .{ .inode = (try journal.stat(io)).inode, .enrollment = enrollment };
+    }
+
+    pub fn requireCurrent(self: *const JournalPin, io: std.Io, dir: std.Io.Dir) !void {
+        const journal = try openWalDirectory(io, dir, wal_name);
+        defer journal.close(io);
+        if ((try journal.stat(io)).inode != self.inode) return error.SourceFileChanged;
+        const current = try Journal.enrollment(io, journal, .retained);
+        if (self.enrollment) |original| {
+            const selected = current orelse return error.SourceFileChanged;
+            if (!snapshot_files.sameVersion(original.key, selected.key) or
+                !snapshot_files.sameVersion(original.marker, selected.marker)) return error.SourceFileChanged;
+        } else if (current != null) return error.SourceFileChanged;
+    }
+};
+
+/// Local evidence for one pending selector change. Keep it outside the
+/// logical generation and never infer a fresh pin from a retry's pathname.
+pub const StagedFiles = struct {
+    journal: JournalPin,
+    snapshot: std.Io.File.Stat,
+
+    pub fn requireCurrent(self: *const StagedFiles, io: std.Io, dir: std.Io.Dir) !void {
+        const current = dir.statFile(io, snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return error.InvalidApplicationSnapshot,
+            else => return err,
+        };
+        if (current.kind != .file or !snapshot_files.sameVersion(self.snapshot, current))
+            return error.InvalidApplicationSnapshot;
+        try self.journal.requireCurrent(io, dir);
+    }
+};
 
 pub const Generation = struct {
     id: [16]u8,
@@ -192,24 +236,26 @@ pub const Generation = struct {
     /// closes the source without any further consensus operations. An error
     /// after replacement can be ambiguous. Reopen via read before serving
     /// again and leave the candidate in place.
-    pub fn publish(self: Generation, io: std.Io, root: std.Io.Dir) !void {
+    pub fn publish(self: Generation, io: std.Io, root: std.Io.Dir, files: *const StagedFiles) !void {
         var attempted = false;
-        try self.publishTracked(io, root, &attempted);
+        try self.publishTracked(io, root, files, &attempted);
     }
 
     /// The caller owns a fresh, unselected stage and an initially false latch.
     /// Before rename it can discard the stage and continue with the old WAL.
     /// Once rename starts, preserve both generations even on an error.
-    pub fn publishTracked(self: Generation, io: std.Io, root: std.Io.Dir, replacement_attempted: *bool) !void {
+    pub fn publishTracked(self: Generation, io: std.Io, root: std.Io.Dir, files: *const StagedFiles, replacement_attempted: *bool) !void {
         std.debug.assert(!replacement_attempted.*);
         try self.validate();
         const dir = try self.openDir(io, root);
         defer dir.close(io);
         const journal = try openWalDirectory(io, dir, wal_name);
         defer journal.close(io);
+        if ((try journal.stat(io)).inode != files.journal.inode) return error.SourceFileChanged;
         try checkSnapshot(io, dir);
         const snapshot = try dir.openFile(io, snapshot_name, .{ .follow_symlinks = false });
         defer snapshot.close(io);
+        if (!snapshot_files.sameVersion(files.snapshot, try snapshot.stat(io))) return error.InvalidApplicationSnapshot;
         try fs.syncDirectoryHandlePortable(io, journal);
         try fs.syncDirectoryHandlePortable(io, dir);
         try fs.syncDirectoryHandlePortable(io, root);
@@ -226,6 +272,10 @@ pub const Generation = struct {
         std.mem.writeInt(u64, bytes[60..68], self.snapshot.index, .little);
         bytes[68..100].* = self.snapshot.hash;
         std.crypto.hash.Blake3.hash(bytes[0..100], bytes[100..132], .{});
+        // Re-resolve from the selector's parent after all directory barriers.
+        const selected = try self.openDir(io, root);
+        defer selected.close(io);
+        try files.requireCurrent(io, selected);
         try snapshot_files.replaceControl(io, root, selected_name, &bytes, replacement_attempted);
     }
 

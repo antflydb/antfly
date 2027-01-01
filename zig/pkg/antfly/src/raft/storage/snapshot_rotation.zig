@@ -45,10 +45,8 @@ fn requireSameFile(before: File.Stat, after: File.Stat) !void {
     if (!snapshot_files.sameVersion(before, after)) return error.SourceFileChanged;
 }
 
-fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *File.Stat) !File {
-    const source = try snapshot_files.Published.openFile(io, dir, name, limit, error.InvalidSnapshot);
-    original.* = source.before;
-    return source.file;
+fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64) !snapshot_files.Published {
+    return snapshot_files.Published.openFile(io, dir, name, limit, error.InvalidSnapshot);
 }
 
 fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport, returned: ?apply_snapshot.NativeReturnReport) ![]u8 {
@@ -157,12 +155,11 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     } else null;
     const current: encrypted.Config = .{ .owner = input.owner, .keyring_path = input.keyring };
     const replacement = input.replacement orelse {
-        var before: File.Stat = undefined;
-        const file = try openSource(.cwd(), io, input.path, input.max_bytes, &before);
-        defer file.close(io);
-        const verified = try encrypted.verifyInspected(a, io, file, input.index, input.term, current, inspector);
-        try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        return encode(a, input, &verified, before.size, try checkpoint.report(false), checkpoint.nativeReturn());
+        const source = try openSource(.cwd(), io, input.path, input.max_bytes);
+        defer source.file.close(io);
+        const verified = try encrypted.verifyInspected(a, io, source.file, input.index, input.term, current, inspector);
+        try source.requireCurrent(io, .cwd());
+        return encode(a, input, &verified, source.before.size, try checkpoint.report(false), checkpoint.nativeReturn());
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -199,39 +196,33 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     const tmp = try std.fmt.bufPrint(&tmp_buf, "state-{d}-{d}.snap.tmp-{d}", .{
         input.index, input.term, std.mem.readInt(u64, &random, .little),
     });
-    var pending = false;
-    defer if (pending) snapshot_files.discardFile(io, snapshots, tmp);
-    var candidate: File.Stat = undefined;
-    var original: File.Stat = undefined;
-    const result = blk: {
-        const file = try openSource(dir, io, name, input.max_bytes, &original);
-        defer file.close(io);
-        const staged = try snapshots.createFile(io, tmp, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) });
-        defer staged.close(io);
-        pending = true;
-        const outcome = try encrypted.rewrapInspected(a, io, file, staged, input.index, input.term, current, .{ .owner = input.owner, .keyring_path = replacement }, inspector);
-        if (outcome.changed) try staged.sync(io);
-        candidate = try staged.stat(io);
-        break :blk outcome;
-    };
-    try requireSameFile(original, try dir.statFile(io, name, .{ .follow_symlinks = false }));
-    try requireSameFile(candidate, try snapshots.statFile(io, tmp, .{ .follow_symlinks = false }));
+    const source = try openSource(dir, io, name, input.max_bytes);
+    defer source.file.close(io);
+    const staged = try snapshots.createFile(io, tmp, .{ .exclusive = true, .read = true, .permissions = snapshot_files.permissions });
+    defer staged.close(io);
+    var pending = true;
+    defer if (pending) snapshot_files.discardStaging(io, snapshots, tmp, staged);
+    const result = try encrypted.rewrapInspected(a, io, source.file, staged, input.index, input.term, current, .{ .owner = input.owner, .keyring_path = replacement }, inspector);
+    const candidate = try snapshot_files.pinStaging(io, snapshots, tmp, staged);
+    if (result.changed) try staged.sync(io);
     try checkpoint.requireStable(result.changed);
-    if (result.changed) {
+    try source.requireCurrent(io, dir);
+    try candidate.requireCurrent(io, snapshots);
+    const installed = if (result.changed) changed: {
         try Dir.rename(snapshots, tmp, dir, name, io);
-    } else {
+        // A failed rebind leaves the new generation installed. Never unlink
+        // either the destination or a retry's new staging file by name.
+        pending = false;
+        break :changed try snapshot_files.rebindStaging(io, candidate, dir, name);
+    } else retry: {
         try snapshots.deleteFile(io, tmp);
-    }
-    pending = false;
-    // Rename can advance ctime. Match the staged inode and contents first,
-    // then pin its installed generation across both directory barriers.
-    const installed = try dir.statFile(io, name, .{ .follow_symlinks = false });
-    var expected = if (result.changed) candidate else original;
-    if (result.changed) expected.ctime = installed.ctime;
-    try requireSameFile(expected, installed);
+        pending = false;
+        break :retry source;
+    };
     // Retry both directory barriers even if a previous rename succeeded.
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
-    try requireSameFile(installed, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-    return encode(a, input, &result, installed.size, try checkpoint.report(result.changed), checkpoint.nativeReturn());
+    try installed.requireCurrent(io, dir);
+    try requireSameFile(installed.before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
+    return encode(a, input, &result, installed.before.size, try checkpoint.report(result.changed), checkpoint.nativeReturn());
 }

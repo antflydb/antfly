@@ -135,14 +135,13 @@ def _observe_publication_turn(operation):
 
 
 def take_over(operation):
-    from voter_qualification import _hold_data_voters
+    from voter_qualification import _submit_with_held_voters
 
     cluster = operation.target
     assert cluster.backend == cluster.data_backend == operation.plan["backend"]
     operation.prepare()
     staged = operation._staged_files()
-    with _hold_data_voters(cluster):
-        operation.submit()
+    with _submit_with_held_voters(operation):
         assert wait_until(
             lambda: observe_running(operation), timeout_s=45, interval_s=0.2
         )

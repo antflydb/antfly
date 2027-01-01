@@ -352,7 +352,18 @@ def history_bindings(item, row):
             yield ("quepaxa_successor", owner), (pin, package)
         else:
             yield ("quepaxa_generation", owner, pin["id"]), pin["selector_sha256"]
-            yield ("quepaxa_selector", pin["selector_sha256"]), (owner, pin, package)
+            # A catalog rewrap replaces only the file envelope. Keep each
+            # package's own dependency below, and bind mirrors by the
+            # authenticated image and frame commitments that survive rewrap.
+            image = package
+            if "catalog_owner" in pin:
+                receipt = row["quepaxa_catalog_snapshot"]
+                image = (
+                    receipt["digest"],
+                    receipt["ciphertext_digest"],
+                    receipt["cipher"],
+                )
+            yield ("quepaxa_selector", pin["selector_sha256"]), (owner, pin, image)
         if "install_tag" in pin:
             yield ("quepaxa_install_tag", package), pin["install_tag"]
     if package is not None:
@@ -367,7 +378,11 @@ def history_bindings(item, row):
                 application,
                 group,
                 pin["snapshot_index"],
-                row["quepaxa_transfer"],
+                (
+                    row["quepaxa_catalog_snapshot"]
+                    if "catalog_owner" in pin
+                    else row["quepaxa_transfer"]
+                ),
             ),
         )
 
@@ -771,6 +786,7 @@ def mark_unverified(result, reason):
             "transfer_recovery_profile",
             "field_recovery_profile",
             "primary_recovery_profile",
+            "catalog_recovery_profile",
         )
         if field in result
     }

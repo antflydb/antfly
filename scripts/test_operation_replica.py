@@ -19,6 +19,7 @@ import json
 import os
 import secrets
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,6 +39,26 @@ harness = restored.harness
 @pytest.fixture(params=["raft", "quepaxa"])
 def case(tmp_path, monkeypatch, request, harness):
     return staged_case(tmp_path, monkeypatch, harness, request.param)
+
+
+def _queued_job(plan, manifest_sha256):
+    return dict(
+        job_id="38",
+        attempt_id=0,
+        scope="table",
+        table_name="reports",
+        idempotency_key=replica._key(plan),
+        phase="queued",
+        backup_id="nightly",
+        table_manifest_sha256=manifest_sha256,
+        cancel_requested=False,
+        created_at_ms=200,
+        total_table_count=1,
+        published_table_count=0,
+        completed_table_count=0,
+        durability_pending_table_count=0,
+        error="SENSITIVE-NATIVE-ERROR",
+    )
 
 
 def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
@@ -139,13 +160,22 @@ def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
     )
 
     def native(
-        argv, timeout, *, scratch, memory_bytes, deadline, read_check, before_spawn
+        argv,
+        timeout,
+        *,
+        scratch,
+        memory_bytes,
+        deadline,
+        read_check,
+        before_spawn,
+        cooperative_deadline,
     ):
         assert memory_bytes == plan["limits"]["memory_bytes"]
         assert timeout > 0 and scratch == repository
         assert deadline == operation_control.current().deadline
         args = argv[4:]
-        if args[0] == "restore" and "--stage-only" not in args:
+        assert cooperative_deadline == ("--stage-only" in args)
+        if args[0] == "restore":
             before_spawn()
         else:
             assert before_spawn is None
@@ -196,23 +226,7 @@ def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
         assert option("--idempotency-key") == replica._key(plan)
         assert h.job is None
         h.jobs.append(option("--idempotency-key"))
-        h.job = dict(
-            job_id="38",
-            attempt_id=0,
-            scope="table",
-            table_name="reports",
-            idempotency_key=h.jobs[-1],
-            phase="queued",
-            backup_id="nightly",
-            table_manifest_sha256=restored._sha(h.manifest),
-            cancel_requested=False,
-            created_at_ms=200,
-            total_table_count=1,
-            published_table_count=0,
-            completed_table_count=0,
-            durability_pending_table_count=0,
-            error="SENSITIVE-NATIVE-ERROR",
-        )
+        h.job = _queued_job(plan, restored._sha(h.manifest))
         if h.lose:
             raise InterruptedError("SENSITIVE-NATIVE-ERROR")
         return h.job
@@ -366,6 +380,18 @@ def test_single_job_lost_submission_poll_and_cold_rejoin(case):
         )
 
 
+def _interrupt_cancellation(case, change):
+    with pytest.MonkeyPatch.context() as patch:
+        after_receipt_sync(patch, "cancelled", change)
+        with pytest.raises(operations.OperationFailed) as failure:
+            case.turn("cancel")
+    pending = case.turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == "cancel" and pending["claimed"]
+    assert pending["error"] == "rejected" and not pending["finished"]
+    assert not pending["evidence"] and not case.jobs
+
+
 def check_staging_limits(case):
     spec = case.plan["spec"]
     limits = case.plan["limits"]
@@ -386,12 +412,75 @@ def check_staging_limits(case):
     reject()
     limits["max_bytes"] = spec["archive_size"]
     assert case.turn("plan")["phase"] == "plan"
-    assert case.turn("cancel")["phase"] == "cancelled"
+    # Even before validation, the cancellation receipt must account for
+    # concurrent staging without dispatching an observer or archive reader.
+    partial = case.stage.parent / "partial"
+    _interrupt_cancellation(case, partial.touch)
+    cancelled = case.turn("cancel")
+    assert cancelled["phase"] == "cancelled"
+    assert cancelled["evidence"]["cancel"]["private_staging_retained"]
+    assert partial.is_file()
     assert not case.requests and not case.jobs
 
 
 def test_replica_budget_checked_before_claim(case):
     check_staging_limits(case)
+
+
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+@pytest.mark.parametrize("arrival", [True, False])
+def test_cancel_rechecks_private_stage_through_receipt_sync(case, operation, arrival):
+    case.plan["operation"] = operation
+    advance_to(case.turn, "execute")
+    before = len(case.requests)
+    repository = case.stage.parent
+    partial = repository / "partial"
+    if arrival:
+        _interrupt_cancellation(case, partial.touch)
+    else:
+        partial.touch()
+        _interrupt_cancellation(case, partial.unlink)
+    assert partial.exists() is arrival
+    result = case.turn("cancel")
+    assert result["phase"] == "cancelled"
+    assert result["evidence"]["cancel"] == dict(
+        unpublished=True, private_staging_retained=arrival, source_retired=False
+    )
+    assert result == case.turn("status") == case.turn("cancel")
+    assert partial.exists() is arrival
+    assert len(case.requests) == before and not case.jobs
+
+
+def test_cancel_observes_only_repository_occupancy(case, monkeypatch):
+    advance_to(case.turn, "execute")
+    repository = case.stage.parent
+    paths = [repository / f"partial-{i}" for i in range(8)]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+    original = os.scandir
+
+    @contextmanager
+    def bounded(path):
+        with original(path) as entries:
+            if Path(path) != repository:
+                yield entries
+                return
+
+            def first():
+                yield next(entries)
+                pytest.fail("cancellation enumerated private staging")
+
+            yield first()
+
+    late = repository / "new-partial"
+    with monkeypatch.context() as patch:
+        patch.setattr(replica.os, "scandir", bounded)
+        after_receipt_sync(patch, "cancelled", late.touch)
+        result = case.turn("cancel")
+    assert result["evidence"]["cancel"]["private_staging_retained"]
+    assert late.is_file()
+    assert all(path.read_bytes() == path.name.encode() for path in paths)
+    assert not case.jobs
 
 
 def _lose_stage(case, monkeypatch):
@@ -586,6 +675,95 @@ def test_never_credit_wrong_or_ambiguous_job(case, fault):
     assert len(case.jobs) == 1 and case.turn("status")["phase"] == "publish"
 
 
+def check_unclaimed_job(case, boundary):
+    observe = case.observe
+    if boundary != "validate":
+        advance_to(case.turn, "publish")
+        if boundary == "failed_claim":
+            case.observe = lambda challenge: [digest(challenge), None]
+            with pytest.raises(
+                operations.OperationFailed, match="observation_unavailable"
+            ):
+                case.turn()
+        elif boundary == "older_page":
+            case.cursor = "39"
+            assert case.turn()["phase"] == "publish"
+            case.cursor = None
+    pin = restored._sha(case.manifest) if case.manifest.exists() else "11" * 32
+
+    def premature(challenge):
+        response = observe(challenge)
+        response[1]["job"] = replica._public_job(_queued_job(case.plan, pin))
+        return response
+
+    case.observe = premature
+    with pytest.raises(operations.OperationFailed) as rejected:
+        case.turn()
+    assert rejected.value.report["error"] == "rejected"
+    assert str(rejected.value.__cause__) == (
+        "premature native job or placement"
+        if boundary == "validate"
+        else "native job predates restore dispatch"
+    )
+    assert "job_id" not in rejected.value.report["progress"] and not case.jobs
+    assert (
+        operations._DISPATCH
+        not in json.loads(case.checkpoint.read_bytes())["state"]["data"]
+    )
+    case.observe = observe
+    if boundary == "validate":
+        assert case.turn()["phase"] == "prepare"
+    else:
+        assert case.turn()["progress"]["job_id"] == "38"
+        assert case.jobs == [replica._key(case.plan)]
+
+
+@pytest.mark.parametrize(
+    "boundary", ["validate", "publish", "failed_claim", "older_page"]
+)
+def test_exact_restore_job_requires_submission_intent(case, boundary):
+    check_unclaimed_job(case, boundary)
+
+
+def check_lost_reply_on_older_page(case):
+    advance_to(case.turn, "publish")
+    case.lose = True
+    with pytest.raises(operations.OperationFailed, match="interrupted"):
+        case.turn()
+    # Newer jobs occupy the head page after the lost reply. Commit that
+    # page and reopen the operation before reading the matching job.
+    case.cursor = "39"
+    original, case.job = case.job, None
+    page = case.turn()
+    assert page["phase"] == "publish" and "job_id" not in page["progress"]
+    assert case.requests[-1]["cursor"] is None
+    assert case.turn("pause")["paused"] and not case.turn("resume")["paused"]
+    case.cursor, case.job = None, original
+    observe = case.observe
+    failed_pages = []
+
+    def unavailable(challenge):
+        failed_pages.append(challenge["cursor"])
+        return [digest(challenge), None]
+
+    case.observe = unavailable
+    with pytest.raises(operations.OperationFailed, match="observation_unavailable"):
+        case.turn()
+    assert failed_pages == ["39"]
+    case.observe = observe
+    assert case.turn()["progress"]["job_id"] == "38"
+    assert case.requests[-1]["cursor"] == "39"
+    assert case.jobs == [replica._key(case.plan)]
+    state = json.loads(case.checkpoint.read_bytes())["state"]
+    assert "reconciling_dispatch" not in state["data"]
+
+
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+def test_paginated_lost_submission_keeps_dispatch_proof(case, operation):
+    case.plan["operation"] = operation
+    check_lost_reply_on_older_page(case)
+
+
 def check_lost_reply_after_pagination(case):
     advance_to(case.turn, "publish")
     case.cursor = "9"
@@ -669,6 +847,39 @@ def check_expired_admission(case, monkeypatch, operation):
 @pytest.mark.parametrize("operation", ["migrate", "restore"])
 def test_restore_rechecks_observer_after_dispatch_sync(case, monkeypatch, operation):
     check_expired_admission(case, monkeypatch, operation)
+
+
+@pytest.mark.parametrize("seconds", [2, 0.0005])
+def test_private_staging_charges_setup_to_native_deadline(case, monkeypatch, seconds):
+    advance_to(case.turn, "execute")
+    now = time.monotonic()
+    started = []
+
+    def probe(path):
+        nonlocal now
+        assert path == case.stage.parent
+        now = operation_control.current().deadline - seconds
+        return {}
+
+    def spawn(command, **kwargs):
+        assert "--stage-only" in command and "--input" in command
+        assert command[-2:] == ["--deadline-ms", "1800"]
+        started.append(command)
+        raise InterruptedError("observed staging writer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: now)
+        patch.setattr(replica, "native_report", native.native_report)
+        patch.setattr(native, "scratch_environment", probe)
+        patch.setattr(native.subprocess, "Popen", spawn)
+        with pytest.raises(operations.OperationFailed) as failure:
+            case.turn()
+    assert failure.value.report["error"] == (
+        "interrupted" if seconds == 2 else "deadline"
+    )
+    assert len(started) == (1 if seconds == 2 else 0)
+    assert not case.jobs and not case.stage.exists()
+    assert case.turn()["phase"] == "verify"
 
 
 def test_restore_expired_during_native_scratch_probe_never_starts_writer(

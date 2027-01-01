@@ -70,6 +70,18 @@ pub fn completionContext(original: operation.RequestContext) !operation.RequestC
     return bounded;
 }
 
+fn connectionEditContext(original: operation.RequestContext, action: std.meta.Tag(connections.Action)) operation.RequestContext {
+    return switch (action) {
+        // Opening and binding still belong to the requesting statement.
+        .begin, .bind => original,
+        // After a decision or failed BEGIN, record the outcome even on
+        // disconnect. Bound the mutation lock and durable write together
+        // so a stalled detach cannot hold the execution stripe forever.
+        .abort_begin, .terminal, .uncertain => cleanupContext(original),
+        else => unreachable,
+    };
+}
+
 test "SQL command producer native cleanup preserves one bounded live budget and an expired fallback" {
     const now: u64 = 200 * std.time.ns_per_s;
     for ([_]?u64{ null, now - 1, now, now + std.time.ns_per_s }) |deadline| {
@@ -89,6 +101,19 @@ test "SQL command producer native cleanup preserves one bounded live budget and 
     try std.testing.expectError(error.DeadlineExceeded, completionContext(.{ .deadline_ns = start }));
     var canceled: std.atomic.Value(bool) = .init(true);
     try std.testing.expectError(error.Canceled, completionContext(.{ .cancellation = operation.CancellationToken.fromAtomic(&canceled) }));
+    const disconnected: operation.RequestContext = .{ .cancellation = .fromAtomic(&canceled), .deadline_ns = start };
+    for ([_]std.meta.Tag(connections.Action){ .begin, .bind }) |action| {
+        try std.testing.expectError(error.Canceled, connectionEditContext(disconnected, action).ensureActive());
+        try std.testing.expectEqual(short, connectionEditContext(.{ .deadline_ns = short }, action).deadline_ns.?);
+    }
+    for ([_]std.meta.Tag(connections.Action){ .terminal, .uncertain, .abort_begin }) |action| {
+        const cleanup = connectionEditContext(disconnected, action);
+        try cleanup.ensureActive();
+        try std.testing.expect(cleanup.deadline_io == null);
+        try std.testing.expect(cleanup.deadline_ns.? >= start + cleanup_timeout_ns);
+        try std.testing.expect(cleanup.deadline_ns.? <= platform_time.monotonicNs() + cleanup_timeout_ns);
+        try std.testing.expectEqual(live - std.time.ns_per_s, connectionEditContext(.{ .deadline_ns = live }, action).deadline_ns.?);
+    }
 }
 
 pub const Coordinator = struct {
@@ -108,6 +133,22 @@ pub const Coordinator = struct {
         if (self.borrowed_execution) |held| {
             if (!held.matches(&self.server.txn_sessions, id)) return error.InvalidSqlBackendResponse;
             return null;
+        }
+        return self.server.txn_sessions.tryAcquireCommitExecution(id) orelse error.SqlWriteCapacityUnavailable;
+    }
+
+    /// Both explicit ROLLBACK and private read retirement detach a durable
+    /// connection after native cleanup. Acquire once before sealing and keep
+    /// the same stripe until detachment, even when maintenance is running.
+    pub fn acquireRollbackExecution(self: *Coordinator, id: sql.Id) !transactions.SessionRegistry.CommitExecution {
+        if (self.borrowed_execution != null) return error.InvalidSqlBackendResponse;
+        try self.context.ensureActive();
+        if (self.server.sharedApiNetworkIo()) |io| {
+            var cleanup = try self.context.platformDeadline();
+            const limit = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+            cleanup.deadline_io = null;
+            cleanup.deadline_ns = @min(cleanup.deadline_ns orelse limit, limit);
+            return self.server.txn_sessions.acquireCommitExecutionControlled(id, io, cleanup);
         }
         return self.server.txn_sessions.tryAcquireCommitExecution(id) orelse error.SqlWriteCapacityUnavailable;
     }
@@ -511,12 +552,7 @@ pub const Adapter = struct {
 
     fn connectionMutation(self: *Adapter, scope: sql.Scope, action: connections.Action) !void {
         const store = self.registry.durable orelse return error.SqlConnectionUnavailable;
-        // BEGIN, its durable record and the bind all use the statement
-        // budget. A compensating abort may run after that budget expires.
-        const control: operation.RequestContext = switch (action) {
-            .begin, .bind => if (self.begin_context) |context| context.* else .{},
-            else => .{},
-        };
+        const control = connectionEditContext(if (self.begin_context) |context| context.* else .{}, std.meta.activeTag(action));
         _ = try connections.mutateCommandControlled(store, action, scope.principal, self.node_id, platform_time.realtimeNs() / std.time.ns_per_ms, self.command_fence, control);
     }
 

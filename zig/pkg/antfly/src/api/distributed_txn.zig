@@ -1940,6 +1940,52 @@ pub const HostedParticipantWorker = struct {
             if (err == error.Timeout) return error.PreDecisionNotProposed;
             return err;
         };
+        self.beginGroupBefore(alloc, group_id, table_name, req, deadline_ns) catch |first| {
+            switch (first) {
+                error.Timeout, error.RaftBatchWriteOutcomeUnknown => {},
+                else => return first,
+            }
+            // A second miss, even a certified pre-dispatch rejection, says
+            // nothing about the first submission. Keep its uncertain outcome.
+            if (!(self.confirmPendingBegin(alloc, group_id, table_name, req, deadline_ns) catch false)) return first;
+        };
+    }
+
+    /// Only the fresh coordinator can be here before any PREPARE. A quorum
+    /// status read can establish that BEGIN reached the group, but pending
+    /// alone cannot authenticate the producer or its participant set. Require
+    /// the same fenced BEGIN to pass the storage identity checks. A statement
+    /// owner confirms the existing record without another append. Never
+    /// restart the batch or replenish the phase budget.
+    fn confirmPendingBegin(self: *HostedParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnBeginRequest, phase_deadline_ns: u64) !bool {
+        if (req.source_producer != .ordinary or req.retain_terminal or req.participants.len < 2 or
+            req.sql_locks != null or req.external_decision_owner != null or req.document_revision_scope != null or
+            req.restore_staging_scope != null or req.restore_staging_plan_id != null) return false;
+        const fence = req.route_fence orelse return false;
+        if (fence.route.execution != .replicated or fence.route.group_id != group_id or fence.metadata_incarnation == null or
+            req.topology_epoch == 0 or fence.topology_epoch != req.topology_epoch) return false;
+        const coordinator = parseParticipantRef(req.participants[0]) orelse return false;
+        if (coordinator.group_id != group_id or !std.mem.eql(u8, coordinator.table_name, table_name) or
+            coordinator.restore_staging_scope != null) return false;
+
+        try fence.admission_cancellation.check();
+        const clock: table_catalog.RoutingBudget = .{ .io = self.executor.clock_io };
+        const caller_limit = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
+        const route_limit = clock.deadlineFrom(self.router.budget.clock);
+        const deadline_ns = @min(phase_deadline_ns, earlierAdmissionDeadline(caller_limit, route_limit) orelse phase_deadline_ns);
+        const budget = try self.remainingPreDecisionAttemptBudget(deadline_ns);
+        const limit = @min(deadline_ns, self.executor.monotonicNs() +| @as(u64, budget.client_timeout_ms) * std.time.ns_per_ms);
+        const probe_deadline = table_catalog.RoutingBudget.init(null).deadlineFrom(.{ .deadline_ns = limit, .io = self.executor.clock_io });
+        const status = try statusGroupWithin(self, alloc, group_id, table_name, .{ .txn_id = req.txn_id }, probe_deadline);
+        if (status != .pending) return false;
+        try fence.admission_cancellation.check();
+        try self.recovery_cancellation.check();
+        _ = try self.remainingPreDecisionAttemptBudget(deadline_ns);
+        try self.beginGroupBefore(alloc, group_id, table_name, req, deadline_ns);
+        return true;
+    }
+
+    fn beginGroupBefore(self: *HostedParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnBeginRequest, deadline_ns: u64) !void {
         const bounded_router = self.preDecisionRouter(deadline_ns);
         var route = ((if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, bounded_router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, bounded_router, group_id, .prefer_leader)) catch |err|
             return preDecisionSetupNotProposed(group_id, "initial-route", err)) orelse return error.UnknownGroup;
@@ -1966,7 +2012,7 @@ pub const HostedParticipantWorker = struct {
                 context.document_revision_scope = req.document_revision_scope;
                 context.route_fence = req.route_fence;
                 const result = self.writes.txnBeginGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.begin_timestamp, req.topology_epoch, req.retain_terminal, req.participants, context) catch |err| {
-                    if (!isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null)) return err;
+                    try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null);
                     return try self.beginGroupFromCandidates(alloc, group_id, table_name, req, attempted_node_id, null, deadline_ns);
                 };
                 if (result == null)
@@ -2022,7 +2068,7 @@ pub const HostedParticipantWorker = struct {
                 context.route_fence = req.route_fence;
                 const result = self.writes.txnPrepareGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.topology_epoch, req.req, context) catch |err| {
                     std.log.warn("transaction prepare candidate failed group_id={} node_id={} phase=local err={s}", .{ group_id, attempted_node_id, @errorName(err) });
-                    if (!isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null)) return err;
+                    try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null);
                     return try self.prepareGroupFromCandidates(alloc, group_id, table_name, req, attempted_node_id, null, deadline_ns);
                 };
                 if (result == null)
@@ -2127,8 +2173,8 @@ pub const HostedParticipantWorker = struct {
             context.document_revision_scope = req.document_revision_scope;
             context.route_fence = req.route_fence;
             const result = self.writes.txnBeginGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.begin_timestamp, req.topology_epoch, req.retain_terminal, req.participants, context) catch |err| {
-                if (isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null)) return false;
-                return err;
+                try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_begin_group_local_with_pre_decision_context != null);
+                return false;
             };
             return result != null;
         }
@@ -2222,8 +2268,8 @@ pub const HostedParticipantWorker = struct {
             var context = try self.localPreDecisionContext(deadline_ns);
             context.route_fence = req.route_fence;
             const result = self.writes.txnPrepareGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.txn_id, req.topology_epoch, req.req, context) catch |err| {
-                if (isLocalPreDecisionCandidateMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null)) return false;
-                return err;
+                try requireLocalPreDecisionMiss(err, self.writes.vtable.txn_prepare_group_local_with_pre_decision_context != null);
+                return false;
             };
             return result != null;
         }
@@ -2674,12 +2720,23 @@ fn isPreDecisionCandidateMiss(err: anyerror) bool {
     return isPreDecisionLeaderUnavailable(err) or err == error.UnknownGroup;
 }
 
-fn isLocalPreDecisionCandidateMiss(err: anyerror, supports_pre_decision_context: bool) bool {
-    if (isPreDecisionCandidateMiss(err)) return true;
-    // Only the context-aware callback contract can emit this typed proof from
-    // a checked boundary before admitting the mutation. Generic deadline and
-    // timeout errors remain ambiguous across rolling-version fallbacks.
-    return supports_pre_decision_context and err == error.PreDecisionDeadlineExceeded;
+/// The context-aware BEGIN and PREPARE ports can prove that a mounted
+/// owner refused the proposal before dispatch. Preserve that evidence for
+/// both local candidate selection and the internal HTTP response. A legacy
+/// callback cannot attest to the same boundary.
+pub fn preDecisionCallbackError(err: anyerror, supports_pre_decision_context: bool) anyerror {
+    if (err == error.PreDispatchDecisionAdmissionUnavailable)
+        return if (supports_pre_decision_context) error.GroupLeaderUnavailable else error.RaftBatchWriteOutcomeUnknown;
+    return err;
+}
+
+fn requireLocalPreDecisionMiss(err: anyerror, supports_pre_decision_context: bool) !void {
+    const failure = preDecisionCallbackError(err, supports_pre_decision_context);
+    if (isPreDecisionCandidateMiss(failure)) return;
+    // A generic timeout may include delivery. Only this typed admission
+    // cutoff on a context-aware callback proves that the request was refused.
+    if (supports_pre_decision_context and failure == error.PreDecisionDeadlineExceeded) return;
+    return failure;
 }
 
 fn beginDefinitelyCreatedNoState(err: anyerror) bool {
@@ -12198,7 +12255,106 @@ fn consumerTests() type {
             }
         }
 
+        test "hosted participant confirms only the same pending ordinary coordinator BEGIN within its original budget" {
+            const Clock = @import("vopr").vopr_io.VoprIo;
+            const Outcome = enum { applied, mismatch, lost_again, absent, aborted, committed, canceled, expired, fence_expired, participant, retained, legacy, unfenced };
+            const Fixture = struct {
+                clock: *Clock,
+                mode: Outcome,
+                calls: usize = 0,
+                original: [4096]u8 = undefined,
+                len: usize = 0,
+                canceled: bool = false,
+
+                fn check(ptr: *const anyopaque) !void {
+                    const self: *const @This() = @ptrCast(@alignCast(ptr));
+                    if (self.canceled) return error.Canceled;
+                }
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    const timeout = request.timeout_ms orelse return error.MissingTimeout;
+                    if (self.calls == 1) {
+                        try std.testing.expect(request.header(contract.pre_decision_remaining_ms_header) != null);
+                        try std.testing.expect(request.body.len <= self.original.len);
+                        @memcpy(self.original[0..request.body.len], request.body);
+                        self.len = request.body.len;
+                        request.delivery_tracker.?.markMayHaveBeenSent();
+                        self.clock.monotonic_ns += 4500 * std.time.ns_per_ms;
+                        return error.Timeout;
+                    }
+                    if (self.calls == 2) {
+                        try std.testing.expect(request.header(contract.status_remaining_ms_header) != null);
+                        try std.testing.expect(timeout > 0 and timeout <= 5500);
+                        try std.testing.expectEqual(@as(db_mod.types.TxnId, @splat(42)), try parseTxnStatusRequest(alloc, request.body));
+                        self.clock.monotonic_ns += if (self.mode == .expired) @as(u64, 5500 * std.time.ns_per_ms) else 2000 * std.time.ns_per_ms;
+                        self.canceled = self.mode == .canceled;
+                        return switch (self.mode) {
+                            .absent => http_route_helpers.textResponse(alloc, 404, "not found"),
+                            .aborted => http_route_helpers.textResponse(alloc, 200, "{\"status\":\"aborted\"}"),
+                            .committed => http_route_helpers.textResponse(alloc, 200, "{\"status\":\"committed\"}"),
+                            else => http_route_helpers.textResponse(alloc, 200, "{\"status\":\"pending\"}"),
+                        };
+                    }
+                    try std.testing.expectEqual(@as(usize, 3), self.calls);
+                    try std.testing.expectEqualStrings(self.original[0..self.len], request.body);
+                    try std.testing.expectEqual(@as(u32, 3500), timeout);
+                    try std.testing.expectEqualStrings("2500", request.header(contract.pre_decision_remaining_ms_header).?);
+                    return switch (self.mode) {
+                        .applied => .{ .status = 200 },
+                        .lost_again => error.Timeout,
+                        .mismatch => http_route_helpers.textResponse(alloc, 409, "conflict"),
+                        else => error.UnexpectedRevalidation,
+                    };
+                }
+            };
+            for (std.enums.values(Outcome)) |mode| {
+                var clock = try Clock.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
+                defer clock.deinit();
+                var fixture: Fixture = .{ .clock = &clock, .mode = mode };
+                var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), ParticipantTestRouter.iface(), undefined, .{
+                    .ptr = &fixture,
+                    .vtable = &.{ .execute = Fixture.execute },
+                    .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&clock.io()),
+                });
+                hosted.pre_decision_timeout_ms = 10_000;
+                const req: TxnBeginRequest = .{
+                    .source_producer = if (mode == .legacy) .legacy_cdc else .ordinary,
+                    .txn_id = @splat(42),
+                    .begin_timestamp = 1234,
+                    .topology_epoch = 4,
+                    .retain_terminal = mode == .retained,
+                    .participants = if (mode == .participant) &.{ "table:docs:group:8", "table:docs:group:7" } else &.{ "table:docs:group:7", "table:docs:group:8" },
+                    .route_fence = if (mode == .unfenced) null else .{
+                        .metadata_group_id = 1,
+                        .metadata_incarnation = @splat('a'),
+                        .catalog_revision = 2,
+                        .table_id = 3,
+                        .topology_epoch = 4,
+                        .route = .{ .group_id = 7, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 6 } },
+                        .admission_cancellation = .{ .ptr = &fixture, .check_fn = Fixture.check },
+                        .admission_deadline_io = hosted.executor.clock_io,
+                        .admission_deadline_ns = if (mode == .fence_expired) 12 * std.time.ns_per_s else null,
+                    },
+                };
+                const result = hosted.worker().beginGroup(std.testing.allocator, 7, "docs", req);
+                if (mode == .applied) try result else try std.testing.expectError(error.Timeout, result);
+                try std.testing.expectEqual(@as(usize, switch (mode) {
+                    .applied, .lost_again, .mismatch => 3,
+                    .fence_expired, .participant, .retained, .legacy, .unfenced => 1,
+                    else => 2,
+                }), fixture.calls);
+            }
+        }
+
         test "hosted participant rediscovery retries only pre-decision leader unavailability" {
+            try requireLocalPreDecisionMiss(error.PreDispatchDecisionAdmissionUnavailable, true);
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, requireLocalPreDecisionMiss(error.PreDispatchDecisionAdmissionUnavailable, false));
+            for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Timeout, error.StorageReadTemporarilyUnavailable }) |failure| {
+                try std.testing.expectError(failure, requireLocalPreDecisionMiss(failure, true));
+            }
+
             const FakeRouter = ParticipantTestRouter;
             const FakeExecutor = struct {
                 const trigger = @import("antfly_local_sources").common_trigger_preparation_authority;

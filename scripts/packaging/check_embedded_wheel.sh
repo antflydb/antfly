@@ -24,14 +24,17 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 python_bin=$(command -v python)
 wheel_dir=$(cd "$(dirname "$1")" && pwd)
 wheel="$wheel_dir/$(basename "$1")"
+verify="$repo/scripts/packaging/check_embedded_wheel.py"
+pin=$("$python_bin" -I "$verify" "$wheel")
 site=$(mktemp -d "$wheel_dir/wheel-test.XXXXXXXX")
 trap 'rm -rf -- "$site"' EXIT
 uv pip install --python "$python_bin" --target "$site" --no-index --no-deps "$wheel"
+"$python_bin" -I "$verify" "$wheel" --installed "$site" --pin "$pin"
 unset ANTFLY_LIBRARY ANTFLY_LIB_DIR PYTHONPATH PYTEST_ADDOPTS
 export ANTFLY_TEST_WHEEL_SITE="$site"
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 cd "$repo/py/packages/embedded"
-"$python_bin" -I -m pytest -q --strict-markers --junitxml="$site/results.xml" \
+"$python_bin" -I -m pytest -q --rootdir=. --strict-markers --junitxml="$site/results.xml" \
     tests/test_released_plaintext_upgrade.py::test_released_plaintext_upgrade \
     tests/test_protected_archives.py::test_protected_archive_after_cold_open_and_nested_redaction \
     tests/test_protected_archives.py::test_managed_named_archive_requires_all_credentials_before_publication \
@@ -46,28 +49,4 @@ cd "$repo/py/packages/embedded"
     tests/test_file_encryption.py::test_encrypted_restore_discards_interrupted_primary_generation \
     tests/test_file_encryption.py::test_directory_keys_recover_root_and_table_primaries \
     tests/test_file_encryption.py::test_directory_relational_index_and_text_segment_at_rest
-"$python_bin" -I - "$site" "$wheel" <<'CHECK'
-import hashlib
-import json
-import sys
-from pathlib import Path
-from xml.etree import ElementTree
-
-site, wheel = map(Path, sys.argv[1:])
-report = ElementTree.parse(site / "results.xml")
-cases = report.findall(".//testcase")
-if not cases or report.find(".//skipped") is not None:
-    raise SystemExit("wheel qualification requires executed tests without skips")
-library = site / "antfly_embedded" / "_lib" / ("libantfly.dylib" if sys.platform == "darwin" else "libantfly.so")
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-print(json.dumps({
-    "wheel": wheel.name,
-    "wheel_sha256": sha256(wheel),
-    "library_sha256": sha256(library),
-    "passed": len(cases),
-}, sort_keys=True))
-CHECK
+"$python_bin" -I "$verify" "$wheel" --installed "$site" --pin "$pin" --report

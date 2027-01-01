@@ -30,7 +30,7 @@ from recovery import (
     quepaxa_siblings,
     raft_transfer,
 )
-from recovery.generations import DirectoryListing, current_generations
+from recovery.generations import DirectoryListing, current_generations, path_absent
 from recovery.standby_inventory import (
     PLAINTEXT_METADATA,
     SEED_NAMES,
@@ -74,26 +74,36 @@ from recovery.key_dependency import (
     restore_decoder_owner,
     restore_spool_paths,
 )
+from recovery.quepaxa import CATALOG_STORES, initial_catalog_root
 from recovery.quepaxa_journals import (
+    REBUILD_PENDING,
     HISTORY_PACKAGE,
     SELECTOR_NAME,
     SNAPSHOT_NAME,
     resolve_generation,
+    resolve_catalog_generation,
     transfer_member,
 )
-from recovery.replica_directories import live_table_root, standby_activation_root
+from recovery.replica_directories import (
+    CATALOG_JOBS,
+    live_table_root,
+    standby_activation_root,
+)
 from recovery.retained_inventory import (
     RESTORE_DECODER_STAGE,
     RESTORE_SOURCE,
+    check_detached_raft_snapshot,
     match_history_pin,
     primary_spool_member,
     require_settled_raft_transport,
+    reserved_raft_snapshot_root,
     restore_primary_envelopes,
     restore_source_envelopes,
     restore_spool_inventory,
     rewrite_frame_owners,
 )
 from recovery.evidence import (
+    check_catalog_generation,
     auth_root_id,
     root_checkpoint_digest,
     canonical_json_sha256,
@@ -593,6 +603,15 @@ MOUNTED_TREES = {
 }
 
 
+def _retained_copy_path(base, item):
+    path = base / item["path"]
+    # The unit of destruction is a single immutable manifest. Other
+    # backup versions and orphaned blobs may still share this repository.
+    if item["format"] == "native_repository":
+        return path / "manifests" / item["sha256"]
+    return path
+
+
 def retained_path_bindings(base, item, audit, inventory_sha256):
     """Bind each approved local location to one generation on this audit cut.
 
@@ -605,11 +624,7 @@ def retained_path_bindings(base, item, audit, inventory_sha256):
         # Disposable per-node caches can have identical absolute paths
         # across different hosts. Their marker digest still binds the key.
         return
-    path = Path(os.path.abspath(base / item["path"]))
-    if fmt == "native_repository":
-        # Destruction and recovery both apply to one immutable manifest.
-        # A root may legitimately retain multiple backup versions.
-        path = path / "manifests" / item["sha256"]
+    path = Path(os.path.abspath(_retained_copy_path(base, item)))
     if item.get("disposition") == "destroyed":
         yield ("retained_absence", path), None
         return
@@ -649,6 +664,7 @@ class SnapshotPaths:
 
     def __init__(self):
         self.paths = set()
+        self.absences = set()
         self.envelopes = {}
         self.payloads = {}
         self.namespaces = {}
@@ -656,12 +672,14 @@ class SnapshotPaths:
         self.standby_roots = {}
         self.voter_wals = {}
         self.raft_snapshots = {}
+        self.raft_images = set()
         self.vectors = VectorInventory()
         self.secondary = SecondaryInventory()
         self.secondary_scopes = []
         self.inherited_journals = {}
         self.history_packages = {}
         self.generation_selectors = {}
+        self.initial_catalogs = {}
         self.managed_receipts = {}
         self.restore_spools = {}
         self.restore_owners = {}
@@ -678,11 +696,14 @@ class SnapshotPaths:
         self.secondary_scopes.extend(inventory.secondary_scopes)
         self.vectors.members.update(inventory.vectors.members)
         self.vectors.empty_active.update(inventory.vectors.empty_active)
+        self.raft_images.update(inventory.raft_images)
+        self.absences.update(inventory.absences)
         for target, pins in (
             (self.vectors.authorities, inventory.vectors.authorities),
             (self.inherited_journals, inventory.inherited_journals),
             (self.history_packages, inventory.history_packages),
             (self.generation_selectors, inventory.generation_selectors),
+            (self.initial_catalogs, inventory.initial_catalogs),
             (self.managed_receipts, inventory.managed_receipts),
             (self.restore_spools, inventory.restore_spools),
             (self.restore_owners, inventory.restore_owners),
@@ -755,7 +776,7 @@ class SnapshotPaths:
             if paths:
                 self.paths.add(root)
 
-    def check_raft_snapshot(self, path, directory):
+    def check_raft_snapshot(self, path, directory, *, managed=False):
         if path in self.raft_snapshots:
             if not directory:
                 raise ValueError("invalid mounted Raft snapshot directory")
@@ -770,6 +791,13 @@ class SnapshotPaths:
             directory or path not in self.raft_snapshots[root]
         ):
             raise ValueError("unlisted mounted Raft snapshot")
+        if (
+            root not in self.raft_snapshots
+            and not managed
+            and (directory or path not in self.raft_images)
+            and reserved_raft_snapshot_root(path, directory=directory) is not None
+        ):
+            raise ValueError("unlisted mounted Raft snapshot without voter WAL")
 
     def check_history_member(self, path, directory):
         # The publisher can leave a package in a pending archive before
@@ -785,8 +813,20 @@ class SnapshotPaths:
                     if pin["id"] is None
                     else parent / ("quepaxa-wal-" + pin["id"])
                 )
+                if (
+                    "catalog_owner" in pin
+                    and path in self.envelopes
+                    and path.parent
+                    in (
+                        parent / CATALOG_STORES["metadata"],
+                        parent / CATALOG_JOBS,
+                    )
+                ):
+                    continue
                 if path != base / "wal/directory.key":
                     raise ValueError("unexpected mounted QuePaxa WAL envelope")
+        elif path.name in REBUILD_PENDING:
+            raise ValueError("unfinished mounted QuePaxa catalog rebuild")
         elif path.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial"):
             if (
                 directory
@@ -859,15 +899,25 @@ class SnapshotPaths:
             self.paths.add(selector)
 
     def verify_generations(self, observed):
+        for root, generation in self.initial_catalogs.items():
+            if resolve_catalog_generation(root, observed).snapshot is not None:
+                raise ValueError("unexpected mounted QuePaxa catalog snapshot")
+            check_catalog_generation(root, observed, generation)
         for selector, pin in self.generation_selectors.items():
-            selected = resolve_generation(selector.parent, observed)
-            if (
-                selected.snapshot is None
-                or selected.pin(pin["group"], pin["transfer_scope"]) != pin
-            ):
+            if "catalog_owner" in pin:
+                selected = resolve_catalog_generation(selector.parent, observed)
+                check_catalog_generation(
+                    selector.parent, observed, pin["voter_generation"]
+                )
+            else:
+                selected = resolve_generation(selector.parent, observed)
+            if not selected.matches_pin(pin):
                 raise ValueError("mounted QuePaxa selector differs from audit")
 
     def register(self, base, item, audit):
+        if item.get("disposition") == "destroyed":
+            self.absences.add(_retained_copy_path(base, item))
+            return
         path = base / item["path"]
         managed_generations.register(self.managed_receipts, path, item, audit)
         if "managed_raft_binding" in item:
@@ -913,6 +963,9 @@ class SnapshotPaths:
                 (wrapper["content_sha256"] for wrapper in audit["wrappers"]),
             )
         elif item["format"] in PAYLOAD_FILES or item["format"] == "lake_cache_key":
+            if item["format"] == "raft_snapshot":
+                check_detached_raft_snapshot(path, item)
+                self.raft_images.add(path)
             if item["format"] in SEEDS:
                 identity = item["format"], item["generation"]
                 if self.standby_seeds.setdefault(path, identity) != identity:
@@ -941,6 +994,14 @@ class SnapshotPaths:
                     raise ValueError("conflicting mounted auth identity")
                 self.paths.add(identity)
             self.register_restore_sources(path, item, audit)
+            if root := initial_catalog_root(path, item):
+                generation = item.get("quepaxa_voter_generation")
+                if (
+                    generation != audit.get("quepaxa_voter_generation")
+                    or self.initial_catalogs.setdefault(root, generation) != generation
+                ):
+                    raise ValueError("conflicting mounted QuePaxa voter generation")
+                self.paths.add(root)
             if "quepaxa_generation" in item or "quepaxa_generation" in audit:
                 self.register_generation(path, item, audit)
             elif path.parent.name == "wal" and path.parent.parent.name.startswith(
@@ -998,28 +1059,42 @@ class SnapshotPaths:
             raise ValueError("missing mounted verification for retained format")
 
 
-def check_mounts(local_scopes, restored):
+def check_mounts(local_scopes, restored, *, absences=None):
     """Check lexical path ownership offline without touching the operator's mounts."""
     owners = {}
+    absent = {}
     directory_roots = set()
+
+    def claim(index, path, scope):
+        operation_control.check()
+        if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
+            raise ValueError("ambiguous snapshot audit path")
+        owner = index.setdefault(path, scope)
+        # Non-restored scopes can overlap. One representative suffices.
+        if owner != scope and (owner in restored or scope in restored):
+            raise ValueError("reused restored audit path")
+
     for scope, policy, paths in local_scopes:
         roots = tuple(map(Path, policy["directory_envelope_roots"]))
         directory_roots.update(roots)
         for path in chain(paths, roots, map(Path, policy["repository_roots"])):
-            operation_control.check()
-            if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
-                raise ValueError("ambiguous snapshot audit path")
-            owner = owners.setdefault(path, scope)
-            # Non-restored scopes can overlap. One representative suffices.
-            if owner != scope and (owner in restored or scope in restored):
-                raise ValueError("reused restored audit path")
+            claim(owners, path, scope)
+        if absences:
+            for path in absences.get(scope, ()):
+                claim(absent, path, scope)
 
     # A scope may contain many files under one coverage root. Compare paths
     # across scopes, including individual files outside any directory root.
-    for path, scope in owners.items():
+    # A negative observation also belongs to its restore, but must never
+    # be opened as a live mount or supply a root for another payload.
+    if not owners.keys().isdisjoint(absent):
+        raise ValueError("mounted path claimed both present and destroyed")
+    for path, scope in chain(owners.items(), absent.items()):
         operation_control.check()
         for parent in path.parents:
-            owner = owners.get(parent)
+            if parent in absent and path in owners:
+                raise ValueError("mounted path inside a destroyed root")
+            owner = owners.get(parent, absent.get(parent))
             if owner is None or (scope not in restored and owner not in restored):
                 continue
             if scope != owner or (
@@ -1058,9 +1133,25 @@ class MountedGenerations:
 
     def __init__(self):
         self.roots = frozenset()
+        self.absences = frozenset()
         self.observed = {}
         self.idle_locks = set()
         self.directory_listings = []
+
+    def check_absences(self):
+        for path in self.absences:
+            operation_control.check()
+            # lstat detects even dangling leaf links. The directory may
+            # itself be gone, but no surviving ancestor can be an alias.
+            try:
+                parent = path.parent
+                if parent.resolve(strict=False) == parent and path_absent(path):
+                    continue
+            except InterruptedError:
+                raise
+            except (OSError, RuntimeError) as error:
+                raise ValueError("invalid mounted payload location") from error
+            raise ValueError("mounted payload claimed destroyed is present or aliased")
 
     def check(self):
         try:
@@ -1080,6 +1171,7 @@ class MountedGenerations:
             for path in self.idle_locks:
                 operation_control.check()
                 managed_generations.require_idle(path, self.observed[path])
+            self.check_absences()
             operation_control.check()
         except InterruptedError:
             raise
@@ -1132,6 +1224,12 @@ def verify_mounted_files(
 ):
     """Verify quiescent local copies on one host, including unlisted children."""
     workspace = _MountWorkspace()
+    inventory = inventory or SnapshotPaths()
+    if len(inventory.absences) > max_entries:
+        raise ValueError("mounted snapshot scan limit exceeded")
+    max_entries -= len(inventory.absences)
+    for path in inventory.absences:
+        workspace.reserve(path)
     pending = []
     for path, owner in owners.items():
         operation_control.check()
@@ -1150,8 +1248,10 @@ def verify_mounted_files(
         if resolved != path:
             raise ValueError("snapshot path must be physical")
     scan = MountedGenerations() if generations is None else generations
-    if scan.roots or scan.observed:
+    if scan.roots or scan.observed or scan.absences:
         raise ValueError("mounted snapshot generations already in use")
+    scan.absences = frozenset(inventory.absences)
+    scan.check_absences()
     scan.roots = frozenset(path for path, _, _ in pending)
     observed = scan.observed
     listings = _discover_table_siblings(pending, max_entries, workspace.reserve)
@@ -1163,7 +1263,6 @@ def verify_mounted_files(
     # Bound digest reuse to this scan and retain no file data or descriptors.
     linked_digests = OrderedDict()
     historical_metadata = []
-    inventory = inventory or SnapshotPaths()
     inventory.vectors.validate()
     # Recheck publication names at the final decision even on filesystems
     # where a new entry need not advance the directory timestamps.
@@ -1207,6 +1306,8 @@ def verify_mounted_files(
         path, scope, aggregate = pending.pop()
         if len(observed) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
+        if path in scan.absences:
+            raise ValueError("mounted payload claimed destroyed is present")
         info = path.lstat()
         parent = path.parent
         generation = file_generation(info)
@@ -1268,8 +1369,10 @@ def verify_mounted_files(
             and (directory or path.name not in inventory.voter_wals[parent])
         ):
             raise ValueError("unlisted mounted voter WAL control")
-        if inventory.raft_snapshots:
-            inventory.check_raft_snapshot(path, directory)
+        if inventory.raft_snapshots or parent.name in ("snapshots", "retained"):
+            inventory.check_raft_snapshot(
+                path, directory, managed=isinstance(aggregate, MountedRaft)
+            )
         if checkpoints.cuts:
             checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)

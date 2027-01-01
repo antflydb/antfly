@@ -40,6 +40,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import Mock, call
 from urllib.parse import urlsplit
 
@@ -54,7 +55,13 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
-from helpers import retryable_precommit_read, wait_until
+from helpers import (
+    ddl_publication_pending,
+    ddl_statement_not_applied,
+    ddl_topology_pending,
+    retryable_precommit_read,
+    wait_until,
+)
 from helpers import write_private_fixture as _write_private_json
 from managed_rotation_retention import (
     audit_selected_generation,
@@ -76,6 +83,7 @@ from test_post_quantum_ingress import (
     _require_tls_support,
     _tls_certificate,
 )
+from urllib3.util import Timeout
 
 
 def _managed_write_headers():
@@ -276,7 +284,14 @@ def test_managed_point_receipt_reconciles_only_the_original_operation(monkeypatc
 
 
 def _managed_document_get(
-    client, url, *, params=None, auth=None, private_values=(), timeout_s=30
+    client,
+    url,
+    *,
+    params=None,
+    auth=None,
+    private_values=(),
+    timeout_s=30,
+    read_timeout_s=5,
 ):
     """Retry an unavailable read across handoff. Every access decision is final."""
     deadline = time.monotonic() + timeout_s
@@ -288,7 +303,11 @@ def _managed_document_get(
             return None
         try:
             result = client.get(
-                url, auth=auth, params=params, timeout=min(5, remaining)
+                url,
+                auth=auth,
+                params=params,
+                allow_redirects=False,
+                timeout=Timeout(total=remaining, connect=5, read=read_timeout_s),
             )
         except (requests.Timeout, requests.ConnectionError) as error:
             attempts[type(error).__name__] += 1
@@ -311,13 +330,14 @@ def _managed_document_get(
 
 
 def test_managed_document_get_preserves_the_first_access_decision():
-    for status in (200, 403, 404, 409, 500):
+    for status in (200, 307, 403, 404, 409, 500):
         client = Mock()
         decision = requests.Response()
         decision.status_code = status
         client.get.side_effect = [requests.ReadTimeout(), decision]
         assert _managed_document_get(client, "http://fixture", timeout_s=3) is decision
         assert client.get.call_count == 2
+        assert client.get.call_args.kwargs["allow_redirects"] is False
     for status in (503, 504):
         client = Mock()
         client.get.return_value = Mock(status_code=status, text="sensitive")
@@ -326,6 +346,301 @@ def test_managed_document_get_preserves_the_first_access_decision():
                 client, "http://fixture", private_values=("sensitive",)
             )
         assert client.get.call_count == 1
+
+
+def test_managed_document_get_caps_cold_reads_by_the_remaining_window(monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    client = Mock()
+    refusal = requests.Response()
+    refusal.status_code = 403
+    client.get.side_effect = [requests.ReadTimeout(), refusal]
+    clock.monotonic.side_effect = [100, 101, 138]
+    result = _managed_document_get(
+        client, "http://fixture", timeout_s=40, read_timeout_s=30
+    )
+    assert result is refusal
+    first, last = (c.kwargs["timeout"] for c in client.get.call_args_list)
+    assert first.total == 39 and first.connect_timeout == 5
+    first.start_connect()
+    assert first.read_timeout == 30
+    assert last.total == last.connect_timeout == 2
+    last.start_connect()
+    assert 0 < last.read_timeout <= 2
+
+
+def _managed_enrollment_sql(
+    post,
+    url,
+    auth,
+    action,
+    statement,
+    parameters,
+    ticket=None,
+    expected=200,
+    prepared_id=None,
+):
+    """Only an identical, authenticated ticket can recover a lost completion."""
+    if action not in ("prepare", "observe", "execute") or (
+        action != "prepare" and not ticket
+    ):
+        raise AssertionError("invalid managed SQL request")
+    if expected != 200 and (action != "observe" or expected != 403):
+        raise AssertionError("negative executions require the single-shot denial probe")
+    request = {"parameters": parameters}
+    if prepared_id is None:
+        request["statement"] = statement
+    else:
+        url += f"/prepared/{prepared_id}/execute"
+    managed = {} if ticket is None else {"ticket": ticket}
+    attempts = Counter()
+    deadline = time.monotonic() + 60
+    attempt = action
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = post(
+                url,
+                json={**request, "managed_write": {**managed, "action": attempt}},
+                auth=auth,
+                timeout=Timeout(total=remaining, connect=5, read=25),
+                allow_redirects=False,
+            )
+        except (requests.ConnectionError, requests.Timeout) as error:
+            attempts[attempt, type(error).__name__] += 1
+        else:
+            if time.monotonic() > deadline:
+                break
+            status = response.status_code
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            code = body.get("code") if isinstance(body, dict) else None
+            if not isinstance(code, str) or not re.fullmatch(r"[0-9A-Z]{5}", code):
+                code = None
+            if (
+                status in (503, 504)
+                or (status, code) == (409, "40003")
+                or (action == "execute" and (status, code) == (400, "57014"))
+            ):
+                attempts[attempt, status, code] += 1
+            else:
+                required = 200 if attempt != action else expected
+                if (
+                    status != required
+                    or response.headers.get("Cache-Control") != "no-store"
+                ):
+                    raise AssertionError(
+                        f"managed SQL {attempt} HTTP {status} code={code}"
+                    )
+                if not isinstance(body, dict):
+                    raise AssertionError("invalid managed SQL response")
+                if required == 403 and code != "42501":
+                    raise AssertionError(
+                        "expected SQLSTATE 42501 for revoked managed ticket"
+                    )
+                if attempt == action:
+                    return body
+                # A successful observation is not the EXECUTE completion.
+                # Reuse the original ticket, including when it is committed.
+                observed = body.get("managed_write")
+                if not isinstance(observed, dict) or observed.get("state") not in (
+                    "unknown",
+                    "committed",
+                ):
+                    raise AssertionError("unusable managed SQL ticket observation")
+                attempts[attempt, observed["state"]] += 1
+                attempt = action
+                continue
+        # An uncertain execution always goes through OBSERVE. Unavailable
+        # observations stay in this state and never reissue a mutation.
+        if action == "execute":
+            attempt = "observe"
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    raise AssertionError(f"managed SQL unavailable: {dict(attempts)}")
+
+
+def test_managed_enrollment_sql_observes_one_ticket_across_response_loss(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+
+    def reply(status, body):
+        response = Mock(status_code=status, headers={"Cache-Control": "no-store"})
+        response.json.return_value = body
+        return response
+
+    def run(post, action="execute", expected=200):
+        return _managed_enrollment_sql(
+            post,
+            "http://owner/sql",
+            ("user", "private"),
+            action,
+            None,
+            [24],
+            "original",
+            expected,
+            prepared_id="session",
+        )
+
+    ok = reply(200, {"rows_affected": 1})
+    denied = reply(403, {"code": "42501", "message": "private"})
+    for state in ("unknown", "committed"):
+        observed = reply(200, {"managed_write": {"state": state}})
+        post = Mock(
+            side_effect=[requests.ReadTimeout(), reply(503, None), observed, ok]
+        )
+        assert run(post) == {"rows_affected": 1}
+        assert post.call_count == 4
+        for item, action in zip(
+            post.call_args_list,
+            ("execute", "observe", "observe", "execute"),
+            strict=True,
+        ):
+            assert item.args == ("http://owner/sql/prepared/session/execute",)
+            assert item.kwargs["allow_redirects"] is False
+            assert item.kwargs["timeout"].connect_timeout == 5
+            assert item.kwargs["json"] == {
+                "parameters": [24],
+                "managed_write": {"action": action, "ticket": "original"},
+            }
+
+    for history in (
+        [denied],
+        [reply(307, None)],
+        [requests.ReadTimeout(), denied],
+        [
+            reply(409, {"code": "40003"}),
+            reply(200, {"managed_write": {"state": "expired"}}),
+        ],
+    ):
+        post = Mock(side_effect=history)
+        with pytest.raises(AssertionError) as failure:
+            run(post)
+        assert "private" not in str(failure.value)
+        assert post.call_count == len(history)
+
+    for body in ({}, {"code": "40003"}, {"code": "42501private"}):
+        post = Mock(return_value=reply(403, body))
+        with pytest.raises(AssertionError, match="42501"):
+            run(post, "observe", 403)
+        post.assert_called_once()
+    post = Mock(return_value=denied)
+    assert run(post, "observe", 403)["code"] == "42501"
+    with pytest.raises(AssertionError, match="single-shot"):
+        run(post, expected=403)
+    post.assert_called_once()
+
+    def blocked(*_args, **kwargs):
+        now[0] += min(25, kwargs["timeout"].total)
+        raise requests.ReadTimeout("private")
+
+    post = Mock(side_effect=blocked)
+    with pytest.raises(AssertionError, match="managed SQL unavailable"):
+        run(post)
+    assert [
+        p.kwargs["json"]["managed_write"]["action"] for p in post.call_args_list
+    ] == ["execute", "observe", "observe"]
+    assert post.call_args_list[-1].kwargs["timeout"].total == 9.5
+
+
+def _require_managed_intent_denial(
+    post, url, *, auth, statement, changed_parameters, ticket, observe_original
+):
+    """A denial of OBSERVE cannot stand in for a denial of EXECUTE."""
+
+    def uncommitted():
+        if observe_original()["managed_write"] != {"state": "unknown"}:
+            raise AssertionError("original ticket changed during intent denial")
+
+    uncommitted()
+    try:
+        response = post(
+            url,
+            auth=auth,
+            json={
+                "statement": statement,
+                "parameters": changed_parameters,
+                "managed_write": {"action": "execute", "ticket": ticket},
+            },
+            timeout=Timeout(total=30, connect=5, read=30),
+            allow_redirects=False,
+        )
+    except (requests.ConnectionError, requests.Timeout):
+        # A lost denial is not proof. Read only the original authorized
+        # tuple, never replay the changed request or print its contents.
+        uncommitted()
+        raise AssertionError("missing direct managed EXECUTE denial") from None
+    uncommitted()
+    if (
+        response.status_code != 403
+        or response.headers.get("Cache-Control") != "no-store"
+    ):
+        raise AssertionError(
+            f"expected no-store EXECUTE denial, got HTTP {response.status_code}"
+        )
+    try:
+        denied = response.json().get("code") == "42501"
+    except (ValueError, AttributeError):
+        denied = False
+    if not denied:
+        raise AssertionError("expected SQLSTATE 42501 for mismatched intent")
+
+
+def test_managed_intent_denial_requires_a_direct_refusal_and_unchanged_ticket():
+    def reply(status=403, code="42501", cache="no-store"):
+        response = Mock(status_code=status, headers={"Cache-Control": cache})
+        response.json.return_value = {"code": code, "message": "private"}
+        return response
+
+    def probe(post, observe):
+        _require_managed_intent_denial(
+            post,
+            "http://owner/sql",
+            auth=("writer", "private"),
+            statement="INSERT",
+            changed_parameters=[25],
+            ticket="original",
+            observe_original=observe,
+        )
+
+    pending = {"managed_write": {"state": "unknown"}}
+    committed = {"managed_write": {"state": "committed"}}
+    for result, expected in (
+        (reply(), None),
+        (reply(200), "EXECUTE denial"),
+        (reply(307), "EXECUTE denial"),
+        (reply(503), "EXECUTE denial"),
+        (reply(code="40003"), "42501"),
+        (reply(cache="public"), "no-store"),
+        (requests.ReadTimeout("private"), "missing direct"),
+        (requests.ConnectionError("private"), "missing direct"),
+    ):
+        observe = Mock(return_value=pending)
+        post = Mock(side_effect=[result])
+        if expected is None:
+            probe(post, observe)
+        else:
+            with pytest.raises(AssertionError, match=expected) as failure:
+                probe(post, observe)
+            assert "private" not in str(failure.value)
+        assert observe.call_count == 2
+        post.assert_called_once()
+        sent = post.call_args.kwargs
+        assert sent["allow_redirects"] is False
+        assert sent["timeout"].total == 30 and sent["timeout"].connect_timeout == 5
+        assert sent["json"]["parameters"] == [25]
+        assert sent["json"]["managed_write"] == {
+            "action": "execute",
+            "ticket": "original",
+        }
+    for observations in ([committed], [pending, committed]):
+        post = Mock(return_value=reply())
+        with pytest.raises(AssertionError, match="original ticket changed"):
+            probe(post, Mock(side_effect=observations))
+        assert post.call_count == len(observations) - 1
 
 
 def _submit_document_batch(send, *, timeout_s):
@@ -352,8 +667,13 @@ def test_managed_document_batch_never_retries_an_ambiguous_reply():
     assert _submit_document_batch(lambda: next(consecutive), timeout_s=5) is accepted
 
 
+_CHECKPOINT_ROSTER = hashlib.sha256(
+    b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
+).hexdigest()
 _CHECKPOINT_ENTRIES = 4096
 _CHECKPOINT_WRITES = _CHECKPOINT_ENTRIES + 64
+_CHECKPOINT_TRIGGER = "checkpoint-after-restore"
+_CHECKPOINT_SUFFIX = tuple(f"checkpoint-after-transfer-{i}" for i in range(64))
 
 
 class _CheckpointDocumentReceipts:
@@ -367,6 +687,7 @@ class _CheckpointDocumentReceipts:
         self._lock = threading.Lock()
         self._confirmed = set()
         self._unknown = set()
+        self._versions = {}
 
     def observe(self, key, response):
         if response.status_code == 201:
@@ -385,12 +706,65 @@ class _CheckpointDocumentReceipts:
             assert key not in self._confirmed and key not in self._unknown, key
             destination.add(key)
 
-    def verification_keys(self, sample):
-        # All writer lanes have joined. Keep a full checkpoint's worth of
-        # acknowledgements and prove every unconfirmed row after restart.
-        assert len(self._confirmed) >= _CHECKPOINT_ENTRIES, len(self._confirmed)
-        assert len(self._confirmed) + len(self._unknown) == _CHECKPOINT_WRITES
-        return tuple(dict.fromkeys((*sample, *sorted(self._unknown))))
+    def verification_keys(self, sample, *, transferred=False):
+        # Do not let later successes count toward the pre-transfer checkpoint.
+        # The first write after the election may have an unresolved receipt.
+        # Require a full watermark interval of confirmations across the 65
+        # later writes and verify every one of those rows after cold restart.
+        later = (_CHECKPOINT_TRIGGER, *_CHECKPOINT_SUFFIX) if transferred else ()
+        attempted = self._confirmed | self._unknown
+        # Report counts, not thousands of keys, on a failed checkpoint.
+        missing = {*sample, *later} - attempted
+        assert not missing, sorted(missing)
+        total = len(attempted)
+        assert total == _CHECKPOINT_WRITES + len(later)
+        after = len(self._confirmed.intersection(later))
+        before = len(self._confirmed) - after
+        assert before >= _CHECKPOINT_ENTRIES, before
+        if transferred:
+            assert after >= len(_CHECKPOINT_SUFFIX), after
+        return tuple(dict.fromkeys((*sample, *later, *sorted(self._unknown))))
+
+    def check_cold_row(self, key, response, expected, *, decrypted=False):
+        assert response.status_code == 200, (key, response.status_code)
+        if response.json() != expected:
+            raise AssertionError(f"checkpoint document mismatch for {key}")
+        version = int(response.headers["X-Antfly-Version"])
+        assert version > 0, key
+        if decrypted:
+            assert version == self._versions[key], key
+        else:
+            self._versions[key] = version
+
+    def check_cold_rows(
+        self, keys, read_document, tables, expected, *, decrypted=False
+    ):
+        # Check the whole recovered prefix and suffix within one catch-up
+        # window. A slow handoff can consume part of the window on any GET.
+        deadline = time.monotonic() + 120
+        params = {"decrypt": "true"} if decrypted else None
+        for position, key in enumerate(keys, 1):
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("checkpoint read deadline expired")
+                # A cold GET can make two 12 s catalog reads before the
+                # point exchange. Keep the 5 s connect cap without canceling
+                # an admitted read while the voter finishes routing.
+                response = read_document(
+                    tables + f"/documents/{key}",
+                    params,
+                    timeout_s=remaining,
+                    read_timeout_s=30,
+                )
+                self.check_cold_row(key, response, expected, decrypted=decrypted)
+                if time.monotonic() >= deadline:
+                    raise AssertionError("checkpoint read deadline expired")
+            except AssertionError as error:
+                error.add_note(
+                    f"checkpoint recovery row {position}/{len(keys)} decrypted={decrypted}"
+                )
+                raise
 
 
 def _checkpoint_metadata(cluster, deadline: float) -> dict | None:
@@ -414,6 +788,202 @@ def _checkpoint_metadata(cluster, deadline: float) -> dict | None:
     response.raise_for_status()
     snapshot = response.json()
     return snapshot if time.monotonic() < deadline else None
+
+
+def _checkpoint_voter(row, *, term, minimum):
+    # Managed file cohorts publish their own Raft status, including when
+    # the ordinary shard host is QuePaxa. The durable applied watermark
+    # can trail the live membership index while a checkpoint is flushing.
+    return (
+        type(row.get("raft_term")) is int
+        and row["raft_term"] == term
+        and row.get("local_voter") is True
+        and row.get("voter_count") == 3
+        and row.get("voter_set_known") is True
+        and _binary_hex(row["voter_set_fingerprint"]) == _CHECKPOINT_ROSTER
+        and row.get("joint_consensus") is False
+        and row.get("transition_pending") is False
+        and type(row.get("raft_applied_index")) is int
+        and row["raft_applied_index"] >= minimum
+    )
+
+
+class _CheckpointPair(NamedTuple):
+    term: int
+    roots: dict[int, int]
+    reporters: dict[int, int]
+    applied: dict[int, int]
+
+
+def _checkpoint_transfer_pair(snapshot, group, donor, spare, cut, *, before=None):
+    """One current donor and spare quorum, independent of the disk being reseeded."""
+    members = {donor, spare}
+    if len(members) != 2 or not members <= {4, 5, 6} or cut <= 0:
+        raise AssertionError("invalid managed transfer pair")
+
+    def identity(value, bits):
+        # The public numeric encoding may quote a wide unsigned integer.
+        if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,38}", value):
+            value = int(value)
+        return value if type(value) is int and 0 < value < 1 << bits else None
+
+    stores = {}
+    rows = {}
+    for store in snapshot["stores"]:
+        node = store["store_id"]
+        if node in members:
+            if node in stores:
+                return None
+            stores[node] = store
+        for row in store.get("group_statuses", ()):
+            if row["group_id"] == group:
+                if node in rows:
+                    return None
+                rows[node] = row
+    if members != stores.keys() or not members <= rows.keys():
+        return None
+    term = rows[donor].get("raft_term")
+    if type(term) is not int or term <= (before.term if before else 0):
+        return None
+    for node, row in rows.items():
+        if row["raft_term"] > term or (
+            row["raft_term"] == term and row["local_leader"] is not (node == donor)
+        ):
+            return None
+    pair = _CheckpointPair(term, {}, {}, {})
+    for node, store in stores.items():
+        row = rows[node]
+        root = identity(store.get("replica_root_incarnation"), 128)
+        reporter = identity(store.get("reporter_incarnation"), 64)
+        if (
+            store.get("node_id") != node
+            or store.get("live") is not True
+            or store.get("drain_requested") is not False
+            or not identity(store.get("status_generation"), 64)
+            or not reporter
+            or not root
+            or not _checkpoint_voter(row, term=term, minimum=cut)
+        ):
+            return None
+        if before and (
+            reporter == before.reporters[node] or root != before.roots[node]
+        ):
+            return None
+        pair.roots[node] = root
+        pair.reporters[node] = reporter
+        pair.applied[node] = row["raft_applied_index"]
+    if len(set(pair.reporters.values())) != 2 or len(set(pair.roots.values())) != 2:
+        return None
+    return pair
+
+
+def _wait_checkpoint_transfer_pair(cluster, group, donor, spare, cut, *, before=None):
+    deadline = time.monotonic() + 60
+
+    def sample():
+        snapshot = _checkpoint_metadata(cluster, deadline)
+        if snapshot is None:
+            return None
+        if snapshot["status"]["metadata_incarnation"] != cluster.catalog_incarnation:
+            raise AssertionError("checkpoint catalog incarnation changed")
+        return _checkpoint_transfer_pair(
+            snapshot, group, donor, spare, cut, before=before
+        )
+
+    ready = wait_until(sample, timeout_s=60, interval_s=0.5)
+    assert ready is not None, (
+        "managed checkpoint quorum unavailable",
+        group,
+        donor,
+        spare,
+        cut,
+    )
+    return ready
+
+
+def test_checkpoint_transfer_requires_fresh_donor_and_spare_from_one_report():
+    def sample(term, boot):
+        def store(node):
+            return dict(
+                store_id=node,
+                node_id=node,
+                live=True,
+                drain_requested=False,
+                reporter_incarnation=boot + node,
+                replica_root_incarnation=str((1 << 100) + node),
+                status_generation=1 if boot else 80,
+                group_statuses=[
+                    dict(
+                        group_id=23,
+                        local_leader=node == 4,
+                        local_voter=True,
+                        voter_count=3,
+                        voter_set_known=True,
+                        voter_set_fingerprint=list(bytes.fromhex(_CHECKPOINT_ROSTER)),
+                        raft_term=term,
+                        raft_membership_index=4210,
+                        raft_applied_index=4100 + node,
+                        joint_consensus=False,
+                        transition_pending=False,
+                    )
+                ],
+            )
+
+        # No ordinary placement or report from the lagging disk is needed.
+        return {
+            "status": {"metadata_incarnation": "cohort"},
+            "stores": [store(4), store(6)],
+        }
+
+    def select(snapshot, **kwargs):
+        return _checkpoint_transfer_pair(snapshot, 23, 4, 6, 4100, **kwargs)
+
+    old = select(sample(8, 0))
+    fresh = sample(9, 100)
+    current = select(fresh, before=old)
+    assert current.term == 9 and current.applied == {4: 4104, 6: 4106}
+    assert select(sample(8, 100), before=old) is None
+    assert select(sample(9, 0), before=old) is None
+    for node in (4, 6):
+        position = 0 if node == 4 else 1
+        for field, bad in (
+            ("reporter_incarnation", node),
+            ("replica_root_incarnation", "9"),
+            ("reporter_incarnation", 0),
+            ("status_generation", 0),
+            ("live", False),
+            ("node_id", 5),
+            ("drain_requested", True),
+        ):
+            broken = sample(9, 100)
+            broken["stores"][position][field] = bad
+            assert select(broken, before=old) is None, (node, field)
+        for field, bad in (
+            ("group_id", 24),
+            ("raft_applied_index", 4099),
+            ("raft_term", 10),
+            ("local_leader", node != 4),
+            ("local_voter", False),
+            ("voter_count", 2),
+            ("voter_set_known", False),
+            ("voter_set_fingerprint", [0] * 32),
+            ("transition_pending", True),
+            ("joint_consensus", True),
+        ):
+            broken = sample(9, 100)
+            broken["stores"][position]["group_statuses"][0][field] = bad
+            assert select(broken, before=old) is None, (node, field)
+    duplicate = sample(9, 100)
+    duplicate["stores"].append(duplicate["stores"][0])
+    assert select(duplicate, before=old) is None
+    conflicting = sample(9, 100)
+    conflicting["stores"].append(
+        dict(
+            store_id=5,
+            group_statuses=[dict(group_id=23, raft_term=9, local_leader=True)],
+        )
+    )
+    assert select(conflicting, before=old) is None
 
 
 def test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe():
@@ -515,6 +1085,57 @@ def test_checkpoint_reopen_refreshes_reports_and_requires_a_new_term(tmp_path):
     cluster.metadata_snapshot.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("mode", "retain_copy"), [("local", False), ("transfer", True)]
+)
+def test_document_checkpoint_audits_stopped_voters_before_restart(
+    monkeypatch, mode, retain_copy
+):
+    observed = Mock()
+
+    class Cluster(ManagedEnrollmentCluster):
+        def __init__(self):
+            self.data_procs = [observed.first, observed.second, observed.third]
+            self.catalog_read = observed.route
+            self.restart_crashed_node = observed.restart
+
+    cluster = Cluster()
+    artifact = Path("snapshots/state-4100-5.snap")
+    route = {"range": {"group_id": 23}}
+    observed.route.return_value = route
+    monkeypatch.setattr(
+        sys.modules[__name__], "_audit_ordinary_checkpoint", observed.audit
+    )
+    cluster.cold_restart_document_checkpoint(23, 5, artifact, mode)
+    assert observed.mock_calls == [
+        call.route(
+            {
+                "managed_table_point_route": {
+                    "target": {"table": "enrolled_records"},
+                    "key_hex": b"visit-a".hex(),
+                    "require_serving": True,
+                }
+            }
+        ),
+        call.first.kill(),
+        call.second.kill(),
+        call.third.kill(),
+        call.first.wait(timeout=10),
+        call.second.wait(timeout=10),
+        call.third.wait(timeout=10),
+        call.audit(cluster, route, artifact, 5, retain_copy=retain_copy),
+        call.restart(metadata=False, index=0),
+        call.restart(metadata=False, index=1),
+        call.restart(metadata=False, index=2),
+    ]
+
+    observed.reset_mock()
+    observed.audit.side_effect = AssertionError("retained inventory rejected")
+    with pytest.raises(AssertionError, match="retained inventory rejected"):
+        cluster.cold_restart_document_checkpoint(23, 5, artifact, mode)
+    observed.restart.assert_not_called()
+
+
 def test_checkpoint_prefix_requires_all_voters_in_one_report():
     cluster = Mock(spec=ManagedEnrollmentCluster)
     cluster.checkpoint_voter_indexes.side_effect = [
@@ -565,6 +1186,120 @@ def test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart():
             receipts.observe("unexpected", pending)
 
 
+def test_checkpoint_document_recovery_shares_one_deadline_across_rows(monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    receipts = _CheckpointDocumentReceipts()
+    row = requests.Response()
+    row.status_code = 200
+    row._content = b'{"visits":3}'
+    row.headers["X-Antfly-Version"] = "4181"
+    read = Mock(return_value=row)
+    keys = ("prefix", "suffix")
+    expected = {"visits": 3}
+
+    # The first row took longer than the ordinary interactive GET budget.
+    clock.monotonic.side_effect = [100, 101, 156, 157, 159]
+    receipts.check_cold_rows(keys, read, "/t", expected)
+    assert [call.kwargs["timeout_s"] for call in read.call_args_list] == [119, 63]
+    assert [call.args for call in read.call_args_list] == [
+        ("/t/documents/prefix", None),
+        ("/t/documents/suffix", None),
+    ]
+
+    for times in ([100, 101, 219, 220], [100, 101, 220]):
+        read.reset_mock()
+        clock.monotonic.side_effect = times
+        with pytest.raises(AssertionError, match="deadline expired"):
+            receipts.check_cold_rows(keys, read, "/t", expected, decrypted=True)
+        read.assert_called_once_with(
+            "/t/documents/prefix", {"decrypt": "true"}, timeout_s=119, read_timeout_s=30
+        )
+
+    read.reset_mock()
+    row.status_code = 403
+    clock.monotonic.side_effect = [100, 101]
+    with pytest.raises(AssertionError, match="403"):
+        receipts.check_cold_rows(keys, read, "/t", expected, decrypted=True)
+    assert read.call_count == 1
+
+
+def test_checkpoint_transfer_reconciles_the_first_write_without_replay():
+    ack = requests.Response()
+    ack.status_code = 201
+    ack._content = b'{"inserted":1}'
+    lost = requests.Response()
+    lost.status_code = 409
+    lost.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
+    lost._content = b'{"code":"managed_batch_outcome_unknown","retryable":false}'
+    receipts = _CheckpointDocumentReceipts()
+    for i in range(_CHECKPOINT_WRITES):
+        receipts.observe(f"checkpoint-compaction-{i}", ack)
+    trigger = "checkpoint-after-restore"
+    send = Mock(return_value=lost)
+    receipts.observe(trigger, _submit_document_batch(send, timeout_s=1))
+    send.assert_called_once_with()
+    sample = ("checkpoint-compaction-0", trigger, "checkpoint-after-transfer-63")
+    with pytest.raises(AssertionError):
+        receipts.verification_keys(sample, transferred=True)
+    for i in range(64):
+        receipts.observe(f"checkpoint-after-transfer-{i}", ack)
+    keys = receipts.verification_keys(sample, transferred=True)
+    assert len(keys) == 66 and trigger in keys and "checkpoint-after-transfer-0" in keys
+    with pytest.raises(AssertionError):
+        receipts.verification_keys(sample)
+    with pytest.raises(AssertionError):
+        receipts.observe(trigger, ack)
+
+    row = requests.Response()
+    row.status_code = 404
+    with pytest.raises(AssertionError):
+        receipts.check_cold_row(trigger, row, {})
+    row.status_code = 200
+    row._content = b'{"visits":3}'
+    row.headers["X-Antfly-Version"] = "4181"
+    receipts.check_cold_row(trigger, row, {"visits": 3})
+    private = {"visits": 3, "notes": "expected"}
+    with pytest.raises(AssertionError):
+        receipts.check_cold_row(trigger, row, private, decrypted=True)
+    row._content = json.dumps(private).encode()
+    row.headers["X-Antfly-Version"] = "4182"
+    with pytest.raises(AssertionError):
+        receipts.check_cold_row(trigger, row, private, decrypted=True)
+    row.headers["X-Antfly-Version"] = "4181"
+    receipts.check_cold_row(trigger, row, private, decrypted=True)
+
+
+def _startup_admission_refused(error):
+    # Before libpq has a session, it formats the ErrorResponse into one
+    # string. Never combine a retry flag from one attempt with another
+    # attempt's refusal or ignore a conflicting receipt.
+    lines = str(error).strip().splitlines()
+    if len(lines) != 2 or lines[1].split() != ["DETAIL:", '{"retryable":true}']:
+        return False
+    prefix, marker, primary = lines[0].partition("ERROR:")
+    if not marker or (prefix and not prefix.rstrip().endswith("failed:")):
+        return False
+    read = "A consistent SQL statement read is temporarily unavailable."
+    command = "The metadata group could not admit the SQL command."
+    busy = "The database was busy with competing work; the statement was not applied."
+    # Direct quorum loss has a different SQLSTATE from a login settings
+    # read or a command refused before proposal. libpq may drop SQLSTATE
+    # during startup, but a supplied one must match the entire diagnostic.
+    retry = " Retry the complete statement after a bounded delay."
+    refused = " No SQL statement was executed. Retry after a bounded delay."
+    expected = {
+        "The database is temporarily unavailable for new connections.": "57P03",
+        read: "53300",
+        read + retry: "53300",
+        command: "53300",
+        command + refused: "53300",
+        busy: "55P03",
+        busy + retry: "55P03",
+    }.get(primary.strip())
+    return expected is not None and error.sqlstate in (None, expected)
+
+
 def _connect_after_publication(connect, *args):
     # The client has sent only startup/authentication frames. The owner
     # may need a quorum read and a durable connection enrollment before
@@ -577,15 +1312,12 @@ def _connect_after_publication(connect, *args):
         try:
             return connect(*args, connect_timeout=connect_timeout)
         except psycopg.OperationalError as exc:
-            diagnostic = str(exc)
-            refused = '{"retryable":true}' in diagnostic and any(
-                reason in diagnostic
-                for reason in (
-                    "A consistent SQL statement read is temporarily unavailable.",
-                    "The metadata group could not admit the SQL command.",
-                )
+            timed_out = (
+                isinstance(exc, psycopg.errors.ConnectionTimeout)
+                and exc.sqlstate is None
+                and str(exc).strip() in ("", "connection timeout expired")
             )
-            if not (isinstance(exc, psycopg.errors.ConnectionTimeout) or refused):
+            if not (timed_out or _startup_admission_refused(exc)):
                 raise
             # libpq enforces a two-second minimum connect timeout.
             if deadline - time.monotonic() < 2.25:
@@ -597,33 +1329,66 @@ def _connect_after_publication(connect, *args):
 
 
 @pytest.mark.parametrize(
-    "diagnostic",
+    ("diagnostic", "sqlstate"),
     [
-        None,
-        "A consistent SQL statement read is temporarily unavailable.",
-        "The metadata group could not admit the SQL command.",
+        (None, None),
+        ("The database is temporarily unavailable for new connections.", "57P03"),
+        ("A consistent SQL statement read is temporarily unavailable.", "53300"),
+        ("The metadata group could not admit the SQL command.", "53300"),
+        (
+            "A consistent SQL statement read is temporarily unavailable. "
+            "Retry the complete statement after a bounded delay.",
+            "53300",
+        ),
+        (
+            "The metadata group could not admit the SQL command. "
+            "No SQL statement was executed. Retry after a bounded delay.",
+            "53300",
+        ),
+        (
+            "The database was busy with competing work; the statement was not applied.",
+            "55P03",
+        ),
+        (
+            "The database was busy with competing work; the statement was not applied. "
+            "Retry the complete statement after a bounded delay.",
+            "55P03",
+        ),
     ],
 )
 def test_managed_pgwire_startup_retries_only_before_a_session_exists(
-    monkeypatch, diagnostic
+    monkeypatch, diagnostic, sqlstate
 ):
     psycopg = pytest.importorskip("psycopg")
     connection = object()
-    refusal = (
-        psycopg.errors.ConnectionTimeout()
-        if diagnostic is None
-        else psycopg.OperationalError(
+    if diagnostic is None:
+        refusals = [psycopg.errors.ConnectionTimeout("connection timeout expired")]
+    else:
+        message = (
+            'connection failed: connection to server at "127.0.0.1", port 5000 failed: '
             f'ERROR:  {diagnostic}\nDETAIL:  {{"retryable":true}}'
         )
-    )
-    connect = Mock(side_effect=[refusal, connection])
-    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 135, 135.25]))
+        refusals = [
+            psycopg.OperationalError(message),
+            psycopg.errors.lookup(sqlstate)(message),
+        ]
     monkeypatch.setattr(time, "sleep", Mock())
-    assert _connect_after_publication(connect, 1) is connection
-    assert connect.call_args_list == [
-        call(1, connect_timeout=35),
-        call(1, connect_timeout=9),
-    ]
+    for refusal in refusals:
+        connect = Mock(side_effect=[refusal, connection])
+        monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 135, 135.25]))
+        assert _connect_after_publication(connect, 1) is connection
+        assert connect.call_args_list == [
+            call(1, connect_timeout=35),
+            call(1, connect_timeout=9),
+        ]
+    if diagnostic is not None:
+        for conflict in ("40003", "53300" if sqlstate != "53300" else "57P03"):
+            failure = psycopg.errors.lookup(conflict)(message)
+            connect = Mock(side_effect=[failure, connection])
+            monkeypatch.setattr(time, "monotonic", Mock(return_value=100))
+            with pytest.raises(type(failure)):
+                _connect_after_publication(connect, 1)
+            connect.assert_called_once_with(1, connect_timeout=35)
 
 
 @pytest.mark.parametrize(
@@ -634,6 +1399,18 @@ def test_managed_pgwire_startup_retries_only_before_a_session_exists(
         "A consistent SQL statement read is temporarily unavailable.",
         'The mutation outcome is unknown; it may already have committed.\nDETAIL:  {"retryable":false}',
         'Unexpected error\nDETAIL:  {"retryable":true}',
+        "ERROR:  The connection enrollment outcome is unknown.\n"
+        'DETAIL:  {"retryable":false}\n'
+        "ERROR:  A consistent SQL statement read is temporarily unavailable.\n"
+        'DETAIL:  {"retryable":true}',
+        "ERROR:  The metadata group could not admit the SQL command.\n"
+        'DETAIL:  {"retryable":true}\nDETAIL:  {"transaction_id":"pending"}',
+        "ERROR:  The metadata group could not admit the SQL command. "
+        'Reconcile the supplied enrollment receipt.\nDETAIL:  {"retryable":true}',
+        "ERROR:  The database is temporarily unavailable for new connections.\n"
+        'DETAIL:  {"retryable":true,"transaction_id":"pending"}',
+        "ERROR:  The database was busy with competing work; the statement was not applied.\n"
+        'DETAIL:  {"retryable":false}',
     ],
 )
 def test_managed_pgwire_startup_propagates_unproven_refusals(diagnostic):
@@ -646,10 +1423,28 @@ def test_managed_pgwire_startup_propagates_unproven_refusals(diagnostic):
     connect.assert_called_once_with(1, connect_timeout=35)
 
 
-def test_managed_pgwire_startup_does_not_extend_connection_budget(monkeypatch):
+@pytest.mark.parametrize(
+    "elapsed,diagnostic,sqlstate",
+    [
+        (43, "connection timeout expired", None),
+        (1, "connection timeout expired", "40003"),
+        (1, "connection timeout expired\ntransaction receipt", None),
+        # A timeout class cannot override an explicit server diagnostic.
+        (
+            1,
+            'ERROR:  The connection enrollment outcome is unknown.\nDETAIL:  {"retryable":false}',
+            None,
+        ),
+    ],
+)
+def test_managed_pgwire_startup_does_not_extend_connection_budget(
+    monkeypatch, elapsed, diagnostic, sqlstate
+):
     psycopg = pytest.importorskip("psycopg")
-    connect = Mock(side_effect=psycopg.errors.ConnectionTimeout())
-    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 143]))
+    failure = psycopg.errors.ConnectionTimeout(diagnostic)
+    failure.sqlstate = sqlstate
+    connect = Mock(side_effect=failure)
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 100 + elapsed]))
     delay = Mock()
     monkeypatch.setattr(time, "sleep", delay)
     with pytest.raises(psycopg.errors.ConnectionTimeout):
@@ -662,16 +1457,41 @@ def _binary_hex(value: str | list[int]) -> str:
     return (value.encode() if isinstance(value, str) else bytes(value)).hex()
 
 
+def _idle_managed_refusal(connection, error):
+    """Allow only a bare retry flag, without receipts or conflicting outcomes."""
+    from recovery.evidence import unique_fields
+
+    psycopg = pytest.importorskip("psycopg")
+    if (
+        not connection.autocommit
+        or connection.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+    ):
+        return {}
+    try:
+        detail = json.loads(
+            error.diag.message_detail or "{}", object_pairs_hook=unique_fields
+        )
+    except ValueError:
+        return {}
+    if (
+        not isinstance(detail, dict)
+        or detail.keys() != {"retryable"}
+        or detail["retryable"] is not True
+    ):
+        return {}
+    return {
+        "code": error.sqlstate,
+        "message": error.diag.message_primary,
+        "retryable": True,
+        "transaction_status": "idle",
+    }
+
+
 def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
+    from recovery.evidence import unique_fields
+
     psycopg = pytest.importorskip("psycopg")
     assert conn.autocommit
-    preadmission_messages = (
-        "The metadata group could not admit the SQL command. No SQL statement was executed.",
-        "The relation catalog publication is not ready to authorize this DDL. "
-        "No schema change was admitted.",
-        "The metadata cluster is not yet ready for coordinated catalog publication. "
-        "No schema change was admitted.",
-    )
     last_rejection = None
 
     def reserve():
@@ -682,31 +1502,27 @@ def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
             psycopg.errors.TooManyConnections,
             psycopg.errors.LockNotAvailable,
         ) as error:
-            # Other 55P03 errors report lock contention without saying
-            # whether this enrollment took effect. Require the exact proof
-            # of rejection in addition to the retry flag.
-            primary = error.diag.message_primary or ""
-            if isinstance(error, psycopg.errors.LockNotAvailable):
-                refusal = "The database was busy with competing work; the statement was not applied."
-                rejected = primary in (
-                    refusal,
-                    refusal + " Retry the complete statement after a bounded delay.",
+            # A retryable catalog read or an arbitrary lock error does not
+            # prove this DDL was refused. Match the complete public diagnostic.
+            diagnostic = _idle_managed_refusal(conn, error)
+            if not (
+                ddl_statement_not_applied(diagnostic)
+                or ddl_publication_pending(diagnostic)
+                or ddl_topology_pending(diagnostic)
+                or (
+                    diagnostic.get("code") == "53300"
+                    and diagnostic.get("message")
+                    == "The metadata group could not admit the SQL command. "
+                    "No SQL statement was executed. Retry after a bounded delay."
                 )
-            else:
-                rejected = primary.startswith(preadmission_messages)
-            detail = json.loads(error.diag.message_detail or "{}")
-            if (
-                conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
-                or not rejected
-                or not isinstance(detail, dict)
-                or detail.keys() != {"retryable"}
-                or detail["retryable"] is not True
             ):
                 raise
             last_rejection = str(error)
             return None
         except psycopg.errors.ObjectNotInPrerequisiteState as pending:
-            receipt = json.loads(pending.diag.message_detail)
+            receipt = json.loads(
+                pending.diag.message_detail, object_pairs_hook=unique_fields
+            )
             assert receipt["state"] == "pending"
             assert receipt["idempotency_key"] == enrollment_id
             return receipt
@@ -725,10 +1541,21 @@ def test_managed_enrollment_retries_only_a_proven_prefix_refusal():
         def diag(self):
             return Mock(message_primary=str(self), message_detail='{"retryable":true}')
 
+    class Refused(psycopg.errors.TooManyConnections):
+        def __init__(self, message, detail='{"retryable":true}'):
+            super().__init__(message)
+            self._diagnostic = Mock(message_primary=message, message_detail=detail)
+
+        @property
+        def diag(self):
+            return self._diagnostic
+
     class Pending(psycopg.errors.ObjectNotInPrerequisiteState):
         @property
         def diag(self):
-            return Mock(message_detail='{"state":"pending","idempotency_key":"p"}')
+            return Mock(
+                message_detail=str(self) or '{"state":"pending","idempotency_key":"p"}'
+            )
 
     rejected = Busy(
         "The database was busy with competing work; the statement was not applied."
@@ -736,14 +1563,38 @@ def test_managed_enrollment_retries_only_a_proven_prefix_refusal():
     )
     conn = Mock(autocommit=True)
     conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
-    conn.execute.side_effect = [rejected, Pending()]
-    receipt = _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
-    assert receipt["idempotency_key"] == "p"
-    assert [call.args for call in conn.execute.call_args_list] == [
-        ("CREATE TABLE t",)
-    ] * 2
+    command = (
+        "The metadata group could not admit the SQL command. "
+        "No SQL statement was executed. Retry after a bounded delay."
+    )
+    catalog = (
+        "The relation catalog publication is not ready to authorize this DDL. "
+        "No schema change was admitted. Wait for catalog publication, "
+        "then retry the complete DDL."
+    )
+    topology = (
+        "The metadata cluster is not yet ready for coordinated catalog publication. "
+        "No schema change was admitted. Upgrade all metadata voters and learners, "
+        "then retry the complete DDL."
+    )
+    for refusal in (rejected, Refused(command), Refused(catalog), Refused(topology)):
+        conn.reset_mock()
+        conn.execute.side_effect = [refusal, Pending()]
+        receipt = _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
+        assert receipt["idempotency_key"] == "p"
+        assert conn.execute.call_args_list == [call("CREATE TABLE t")] * 2
 
     for failure in (
+        Refused(command + " Reconcile the original submission."),
+        Refused(catalog.partition(" Wait")[0]),
+        Refused(topology + " A prior submission remains unresolved."),
+        Refused("A consistent SQL statement read is temporarily unavailable."),
+        Refused(command, '{"retryable":false,"retryable":true}'),
+        Refused(command, '{"retryable":true,"transaction_id":"pending"}'),
+        Refused(command, '{"retryable":1}'),
+        Refused(command, "truncated"),
+        Refused(str(rejected)),
+        Busy(command),
         Busy("The database resource is temporarily locked."),
         Busy(str(rejected) + " A prior submission remains unresolved."),
         psycopg.errors.StatementCompletionUnknown(),
@@ -753,6 +1604,13 @@ def test_managed_enrollment_retries_only_a_proven_prefix_refusal():
         with pytest.raises(type(failure)):
             _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
         conn.execute.assert_called_once()
+    conn.reset_mock()
+    conn.execute.side_effect = Pending(
+        '{"state":"pending","idempotency_key":"other","idempotency_key":"p"}'
+    )
+    with pytest.raises(ValueError, match="repeated JSON field"):
+        _reserve_enrollment_through_pgwire(conn, "CREATE TABLE t", "p")
+    conn.execute.assert_called_once()
     conn.reset_mock()
     conn.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
     conn.execute.side_effect = rejected
@@ -804,6 +1662,9 @@ def _document_confirmation_cluster(resources):
     class ConfirmationCluster(ManagedEnrollmentCluster):
         def __init__(self, *args, **kwargs):
             self.point_proxies = {}
+            self.withhold_next_write = False
+            self.withheld_position = None
+            self.replayed_write = False
             self.before_confirmation = None
             self.observe_read = None
             self.unavailable_once = set()
@@ -818,6 +1679,7 @@ def _document_confirmation_cluster(resources):
                     deny=lambda path, body: self._observe_confirmation(
                         index, path, body
                     ),
+                    before_reply=self._before_point_reply,
                 )
             return [
                 *super()._data_command(index),
@@ -825,7 +1687,61 @@ def _document_confirmation_cluster(resources):
                 self.point_proxies[index][0],
             ]
 
+        def _before_point_reply(self, path, status, payload):
+            if (
+                self.withhold_next_write
+                and path == "/internal/v1/managed/point-write-v1"
+                and status == 200
+            ):
+                self.withhold_next_write = False
+                receipt = json.loads(payload)
+                self.withheld_position = int(receipt["term"]), int(receipt["index"])
+                # The recorder closes this exchange before sending any headers.
+                raise ConnectionResetError
+
+        def check_lost_document_reply(
+            self, session, tables, read_document, public_row, private_row
+        ):
+            # Lose a real voter receipt after commit. Only the test knows
+            # that this fresh key has a single writer. The gateway must
+            # surface uncertainty and must not issue a second mutation.
+            lost_key = "withheld-voter-reply"
+            windows = [
+                (entries, len(entries)) for _, entries in self.point_proxies.values()
+            ]
+            self.withhold_next_write = True
+            uncertain = _submit_document_batch(
+                lambda: session.post(
+                    tables + "/batch",
+                    json={"inserts": {lost_key: private_row}},
+                    timeout=10,
+                ),
+                timeout_s=30,
+            )
+            assert self.withheld_position and min(self.withheld_position) > 0
+            assert uncertain is not None and uncertain.status_code == 409
+            receipt = _CheckpointDocumentReceipts()
+            receipt.observe(lost_key, uncertain)
+            statuses = [
+                status
+                for entries, start in windows
+                for _, path, status, _ in entries[start:]
+                if path == "/internal/v1/managed/point-write-v1"
+            ]
+            assert statuses.count(200) == 1 and not self.replayed_write, statuses
+            self.cold_restart_data_voters()
+            url = tables + f"/documents/{lost_key}"
+            receipt.check_cold_row(lost_key, read_document(url), public_row)
+            receipt.check_cold_row(
+                lost_key,
+                read_document(url, {"decrypt": "true"}),
+                private_row,
+                decrypted=True,
+            )
+
         def _observe_confirmation(self, index, path, body):
+            if self.withheld_position and path == "/internal/v1/managed/point-write-v1":
+                self.replayed_write = True
             if (
                 path == "/internal/v1/managed/point-read-v1"
                 and index in self.unavailable_once
@@ -1232,6 +2148,10 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
     ]
 
 
+def _idle_managed_read_refusal(connection, error):
+    return retryable_precommit_read(_idle_managed_refusal(connection, error))
+
+
 def _execute_after_read_refusal(connection, statement, *args, **kwargs):
     """Repeat the exact autocommit command only on a proven precommit refusal."""
     psycopg = pytest.importorskip("psycopg")
@@ -1241,24 +2161,9 @@ def _execute_after_read_refusal(connection, statement, *args, **kwargs):
             return connection.execute(statement, *args, **kwargs)
         except psycopg.errors.TooManyConnections as error:
             delay = 0.25 * (attempt + 1)
-            try:
-                detail = json.loads(error.diag.message_detail or "{}")
-            except ValueError:
-                detail = None
             if (
                 attempt == 2
-                or not connection.autocommit
-                or connection.info.transaction_status
-                != psycopg.pq.TransactionStatus.IDLE
-                or detail != {"retryable": True}
-                or not retryable_precommit_read(
-                    {
-                        **detail,
-                        "code": error.sqlstate,
-                        "message": error.diag.message_primary,
-                        "transaction_status": "idle",
-                    }
-                )
+                or not _idle_managed_read_refusal(connection, error)
                 or time.monotonic() + delay >= deadline
             ):
                 raise
@@ -1297,6 +2202,7 @@ def test_prepared_managed_point_preserves_uncertain_outcomes(monkeypatch, prepar
         Refused(detail='{"retryable":true,"transaction_id":"pending"}'),
         Refused(detail='{"retryable":true,"ddl_receipt":"pending"}'),
         Refused(detail='{"retryable":1}'),
+        Refused(detail='{"retryable":false,"retryable":true}'),
         Refused(detail='{"retryable":false}'),
         Refused(detail="truncated"),
         psycopg.errors.StatementCompletionUnknown(),
@@ -1488,12 +2394,15 @@ def _managed_error_classes(offsets):
                     rb"stage=(?:preparation|connection|admission|binding|receipt|execution|completion) "
                     rb"request=(?:signaled|expired|active) err="
                     rb"(?=(?:Canceled|Cancelled|QueryCanceled|DeadlineExceeded|Timeout)(?:\s|$))|"
-                    rb"pgwire statement failed internally err=|managed checkpoint "
+                    rb"pgwire (?:startup|statement) failed internally err=|managed checkpoint "
                     rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
                     rb"managed SQL (?:failed|deferred) action=(?:prepare|execute|observe) stage=[a-z_]+ err=|"
                     rb"SQL command busy stage=[a-z_]+ phase=[a-z_]+ pending=|"
                     rb"SQL command admission changed phase=[a-z_]+ revisions=[0-9]+ pending=[a-z_]+ "
                     rb"renewed=(?:true|false) recovery=(?:true|false) advanced=|"
+                    rb"managed write delivery unconfirmed group=[0-9]+ err=|"
+                    rb"managed write observation failed group=[0-9]+ term=[0-9]+ "
+                    rb"index=[0-9]+ budget_ms=[0-9]+ err=|"
                     rb"transaction session proposal outcome unavailable err=|"
                     rb"pgwire enrollment unresolved phase=(?:discovery|connection|command|notification|finish) class=|"
                     rb"managed_read_failure "
@@ -1517,6 +2426,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         + b"managed SQL deferred action=prepare stage=admission err=SqlConnectionBusy ticket=private\n"
         + b"pgwire enrollment unresolved phase=notification class=DeadlineExceeded principal=private\n"
         + b"pgwire enrollment unresolved phase=other class=private\n"
+        + b"pgwire startup failed internally err=StartupTimeout detail=private\n"
         + b"pgwire statement stopped job=execute stage=execution request=active err=Timeout sql=private\n"
         + b"pgwire statement stopped job=probe stage=preparation request=expired err=QueryCanceled catalog=private\n"
         + b"pgwire statement stopped job=private stage=preparation request=expired err=Timeout\n"
@@ -1524,6 +2434,8 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         + b"pgwire statement stopped job=describe stage=private request=expired err=QueryCanceled\n"
         + b"pgwire statement stopped job=execute stage=admission request=private err=DeadlineExceeded\n"
         + b"managed SQL deferred action=other stage=unexpected err=private\n"
+        + b"managed write delivery unconfirmed group=7 err=Timeout body=private\n"
+        + b"managed write observation failed group=8 term=1 index=93 budget_ms=5900 err=DeadlineExceeded raft=private\n"
     )
     live = SimpleNamespace(poll=lambda: None)
     exited = SimpleNamespace(poll=lambda: -9)
@@ -1532,6 +2444,9 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "metadata-2" in result and "data-4" in result and "-9" in result
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
     assert "phase=notification class=DeadlineExceeded" in result
+    assert "pgwire startup failed internally err=StartupTimeout" in result
+    assert "delivery unconfirmed group=7 err=Timeout" in result
+    assert "term=1 index=93 budget_ms=5900 err=DeadlineExceeded" in result
     assert "job=execute stage=execution request=active err=Timeout" in result
     assert "job=probe stage=preparation request=expired err=QueryCanceled" in result
     assert (
@@ -1894,12 +2809,35 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         for index in range(len(self.data_procs)):
             self.restart_crashed_node(metadata=False, index=index)
 
+    def cold_restart_document_checkpoint(
+        self, group: int, donor: int, artifact: Path, mode: str
+    ) -> None:
+        assert mode in ("local", "transfer")
+        route = wait_until(
+            lambda: self.catalog_read(
+                {
+                    "managed_table_point_route": {
+                        "target": {"table": "enrolled_records"},
+                        "key_hex": b"visit-a".hex(),
+                        "require_serving": True,
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert route is not None, self.debug_logs()
+        assert int(route["range"]["group_id"]) == group
+        # A completed transfer may already have released its snapshot pin.
+        # Exercise retirement against a separate copy while all voters are down.
+        self.cold_restart_data_voters(
+            before_start=lambda: _audit_ordinary_checkpoint(
+                self, route, artifact, donor, retain_copy=mode == "transfer"
+            )
+        )
+
     def checkpoint_data_leader(
         self, group: int, *, offline: int | None = None, after_term: int = 0
     ) -> int:
-        expected_roster = hashlib.sha256(
-            b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
-        ).hexdigest()
         last_reports = []
         probes = Counter()
         deadline = time.monotonic() + 45
@@ -1929,15 +2867,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             leaders = [
                 store
                 for store, report in reports
-                if int(report["raft_term"]) == term
-                and report["local_leader"]
-                and report["local_voter"]
-                and int(report["voter_count"]) == 3
-                and report["voter_set_known"]
-                and _binary_hex(report["voter_set_fingerprint"]) == expected_roster
-                and not report["joint_consensus"]
-                and not report["transition_pending"]
-                and int(report["raft_applied_index"]) > 0
+                if report["local_leader"] is True
+                and _checkpoint_voter(report, term=term, minimum=1)
             ]
             if len(leaders) == 1 and leaders[0] != offline:
                 return leaders[0]
@@ -1960,7 +2891,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     "joint": report["joint_consensus"],
                     "transition": report["transition_pending"],
                     "roster": report["voter_set_known"]
-                    and _binary_hex(report["voter_set_fingerprint"]) == expected_roster,
+                    and _binary_hex(report["voter_set_fingerprint"])
+                    == _CHECKPOINT_ROSTER,
                 }
                 for store, report in last_reports
             }
@@ -2606,10 +3538,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         write_row: Callable[[str], None],
     ) -> tuple[str, str]:
         voter, saved = lagging
-        assert self.checkpoint_data_leader(group) == donor, self.debug_logs()
         _, cut_index, cut_term = artifact.stem.split("-")
         cut = int(cut_index)
-        applied_before = self.require_checkpoint_prefix(group, donor, minimum=cut)
+        spare = next(node for node in range(4, 7) if node not in (donor, voter))
+        before = _wait_checkpoint_transfer_pair(self, group, donor, spare, cut)
+        applied_before = before.applied[donor]
         replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
         traffic = _CheckpointTraffic(self.cohort_tls_log, donor, voter)
         errors_since = _managed_log_offsets(self)
@@ -2630,13 +3563,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             / f"group-{group}-18446744073709551615.sealed-partial"
         )
         partial.touch(exist_ok=False)
-        spare = next(node for node in range(4, 7) if node not in (donor, voter))
         self.restart_crashed_node(metadata=False, index=donor - 4)
         self.restart_crashed_node(metadata=False, index=voter - 4)
         try:
             assert (
                 self.checkpoint_data_leader(
-                    group, offline=spare, after_term=int(cut_term)
+                    group, offline=spare, after_term=max(before.term, int(cut_term))
                 )
                 == donor
             ), self.debug_logs()
@@ -2644,7 +3576,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             self.restart_crashed_node(metadata=False, index=spare - 4)
 
         assert not partial.exists(), partial
-        trigger = "checkpoint-after-restore"
+        # Listener readiness cannot establish recovery. Require the donor
+        # and the returning spare on their original disks before enrolling a
+        # writer. The lagging voter still needs the following write to catch up.
+        _wait_checkpoint_transfer_pair(self, group, donor, spare, cut, before=before)
+        trigger = _CHECKPOINT_TRIGGER
         write_row(trigger)
         selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
         deadline = time.monotonic() + 120
@@ -2669,13 +3605,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         selected = selection.read_bytes()
         # Store reports use the durable watermark. Cross its batching interval
         # after cutover so an unchanged report cannot hide in-memory progress.
-        suffix_writes = 64
-        for index in range(suffix_writes):
-            suffix = f"checkpoint-after-transfer-{index}"
+        for suffix in _CHECKPOINT_SUFFIX:
             write_row(suffix)
         self.require_checkpoint_prefix(group, voter, minimum=recovered + 1)
         assert selection.read_bytes() == selected
-        return trigger, suffix
+        return trigger, _CHECKPOINT_SUFFIX[-1]
 
     def compact_checkpoint(
         self,
@@ -2873,13 +3807,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert public.headers["Cache-Control"] == "private, no-store"
             assert int(public.headers["X-Antfly-Version"]) > 0
 
-            def read_document(url, params=None, *, timeout_s=30):
+            def read_document(url, params=None, *, timeout_s=30, read_timeout_s=5):
                 return _managed_document_get(
                     session,
                     url,
                     params=params,
                     private_values=(notes, diagnosis),
                     timeout_s=timeout_s,
+                    read_timeout_s=read_timeout_s,
                 )
 
             def check_projection(fields, expected, endpoint=document, *, decrypt=True):
@@ -3083,6 +4018,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     writer_role,
                     private_row,
                 )
+                self.check_lost_document_reply(
+                    session, tables, read_document, public_row, private_row
+                )
             assert private.headers["Cache-Control"] == "private, no-store"
             assert (
                 private.headers["X-Antfly-Version"]
@@ -3203,9 +4141,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     checkpoint_table_id
                 )
                 group = int(activation_request["data_group"])
-                checkpoint_audit = None
                 if checkpoint_compaction:
                     receipts = _CheckpointDocumentReceipts()
+                    offsets = _managed_log_offsets(self)
 
                     @contextmanager
                     def open_writer(replica_index):
@@ -3225,11 +4163,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                                     timeout_s=30,
                                 )
                                 assert response is not None, (key, self.debug_logs())
-                                if key.startswith("checkpoint-compaction-"):
-                                    receipts.observe(key, response)
-                                    return
-                                assert response.status_code == 201, (key, response.text)
-                                assert response.json()["inserted"] == 1, key
+                                receipts.observe(key, response)
+                                if response.status_code == 409 and (
+                                    key == _CHECKPOINT_TRIGGER
+                                    or key in _CHECKPOINT_SUFFIX
+                                ):
+                                    print(
+                                        key,
+                                        _managed_checkpoint_diagnostics(self, offsets),
+                                    )
 
                             yield write_row
 
@@ -3238,23 +4180,17 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         open_writer,
                         exercise_transfer=checkpoint_compaction == "transfer",
                     )
-                    later_keys = receipts.verification_keys(later_keys)
-                    if checkpoint_compaction == "local":
-                        route = self.catalog_read(
-                            {
-                                "managed_table_point_route": {
-                                    "target": {"table": "enrolled_records"},
-                                    "key_hex": b"visit-a".hex(),
-                                    "require_serving": True,
-                                }
-                            }
+                    try:
+                        later_keys = receipts.verification_keys(
+                            later_keys, transferred=checkpoint_compaction == "transfer"
                         )
-                        assert route is not None, self.debug_logs()
-
-                        def checkpoint_audit():
-                            _audit_ordinary_checkpoint(
-                                self, route, artifact, compacted_voter
-                            )
+                    except AssertionError as error:
+                        raise AssertionError(
+                            _managed_checkpoint_diagnostics(self, offsets)
+                        ) from error
+                    self.cold_restart_document_checkpoint(
+                        group, compacted_voter, artifact, checkpoint_compaction
+                    )
                 else:
                     worker = self.wait_for_metadata_work_owner()
                     self.metadata_procs[worker].kill()
@@ -3326,17 +4262,35 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     finally:
                         self.restart_crashed_node(metadata=False, index=donor - 4)
                     later_keys = ("checkpoint-failover",)
-                self.cold_restart_data_voters(before_start=checkpoint_audit)
+                    self.cold_restart_data_voters()
 
                 reopened = read_document(document, timeout_s=45)
                 assert reopened.status_code == 200, self.debug_logs()
                 assert reopened.json() == public_row
-                for key in later_keys:
-                    result = read_document(tables + f"/documents/{key}")
-                    assert result.status_code == 200, result.text
-                    assert result.json() == public_row
                 if checkpoint_compaction:
+
+                    def check_recovered_rows(expected, *, decrypted=False):
+                        try:
+                            receipts.check_cold_rows(
+                                later_keys,
+                                read_document,
+                                tables,
+                                expected,
+                                decrypted=decrypted,
+                            )
+                        except AssertionError as error:
+                            error.add_note(
+                                _managed_checkpoint_diagnostics(self, offsets)
+                            )
+                            raise
+
+                    check_recovered_rows(public_row)
                     self.require_reopened_checkpoint(group, compacted_voter, artifact)
+                else:
+                    for key in later_keys:
+                        result = read_document(tables + f"/documents/{key}")
+                        assert result.status_code == 200, result.text
+                        assert result.json() == public_row
                 assert self.wait_for_checkpoint_policy(activation_request) == activated
                 assert (
                     reopened.headers["X-Antfly-Version"]
@@ -3397,12 +4351,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 assert filtered_lookup(nonmatching, decrypt=True).status_code == 404
                 check_derivative_denials()
                 if checkpoint_compaction:
-                    for key in later_keys:
-                        decrypted = read_document(
-                            tables + f"/documents/{key}", {"decrypt": "true"}
-                        )
-                        assert decrypted.status_code == 200, decrypted.text
-                        assert decrypted.json() == private_row
+                    check_recovered_rows(private_row, decrypted=True)
 
             if hasattr(self, "point_proxies"):
                 peers = [url.removesuffix("/db/v1") for url in user_endpoints]
@@ -3568,7 +4517,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             == "test_live_replica_rotation_waits_for_quorum"
         )
         child_proof = (
-            request.node.name
+            getattr(request.node, "originalname", request.node.name)
             == "test_initial_child_pq_floor_survives_metadata_quorum_restart"
         )
         mounted = volume and (
@@ -5828,12 +6777,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
     def connect(node_id, user="admin", password=AUTH_BOOTSTRAP_PASSWORD):
         offsets = _managed_log_offsets(cluster)
+        started = time.monotonic()
         try:
             return _connect_after_publication(open_session, node_id, user, password)
         except psycopg.OperationalError as exc:
             # The encrypted volume is detached at teardown. Keep the phase
             # and error class without copying credentials or signed tickets.
-            exc.add_note(_managed_checkpoint_diagnostics(cluster, offsets))
+            exc.add_note(
+                f"pgwire startup metadata={node_id} elapsed_s={time.monotonic() - started:.2f} "
+                + _managed_checkpoint_diagnostics(cluster, offsets)
+            )
             raise
 
     origin = cluster.current_metadata_worker_id()
@@ -6058,82 +7011,17 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         def managed_sql(
             action, statement, parameters, ticket=None, expected=200, prepared_id=None
         ):
-            managed = {"action": action}
-            if ticket is not None:
-                managed["ticket"] = ticket
-            request = {"parameters": parameters, "managed_write": managed}
-            if prepared_id is None:
-                url = http_sql_url
-                request["statement"] = statement
-            else:
-                url = http_sql_url + f"/prepared/{prepared_id}/execute"
-
-            reconcile = False
-            attempts = Counter()
-
-            def call():
-                nonlocal reconcile
-                attempt = "observe" if reconcile else action
-                payload = {**request, "managed_write": {**managed, "action": attempt}}
-                try:
-                    response = requests.post(
-                        url,
-                        json=payload,
-                        auth=(writer, password),
-                        timeout=5,
-                    )
-                except (requests.ConnectionError, requests.Timeout) as error:
-                    attempts[attempt, type(error).__name__] += 1
-                    reconcile = action == "execute"
-                    return None
-                if (
-                    response.status_code in (503, 504)
-                    or (
-                        response.status_code == 409
-                        and response.json().get("code") == "40003"
-                    )
-                    or (
-                        action == "execute"
-                        and ticket is not None
-                        and expected == 200
-                        and response.status_code == 400
-                        and response.json().get("code") == "57014"
-                    )
-                ):
-                    # Do not include ticket bytes, SQL parameters or response
-                    # bodies in the retry diagnostics.
-                    try:
-                        code = response.json().get("code")
-                    except (ValueError, AttributeError):
-                        code = None
-                    if not isinstance(code, str) or len(code) != 5:
-                        code = None
-                    attempts[attempt, response.status_code, code] += 1
-                    # Observe the original ticket before retrying an execution
-                    # whose completion may have been lost at the deadline.
-                    reconcile = action == "execute"
-                    return None
-                if reconcile:
-                    assert response.status_code == 200, response.text
-                    state = response.json()["managed_write"]["state"]
-                    assert state in ("unknown", "committed"), state
-                    attempts[attempt, state] += 1
-                    # Reissue the same ticket to check the original SQL
-                    # completion, including when OBSERVE found its receipt.
-                    reconcile = False
-                    return None
-                return response
-
-            response = wait_until(
-                call,
-                timeout_s=20,
-                interval_s=0.25,
-                ready_when=lambda result: result is not None,
+            return _managed_enrollment_sql(
+                requests.post,
+                http_sql_url,
+                (writer, password),
+                action,
+                statement,
+                parameters,
+                ticket,
+                expected,
+                prepared_id,
             )
-            assert response is not None, (dict(attempts), cluster.debug_logs())
-            assert response.status_code == expected, response.text
-            assert response.headers.get("Cache-Control") == "no-store"
-            return response.json()
 
         with ExitStack() as sql_connections:
             reader_conn = sql_connections.enter_context(
@@ -6232,12 +7120,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             insert_ticket = managed_sql("prepare", http_insert, insert_parameters)[
                 "managed_write"
             ]["ticket"]
-            managed_sql(
-                "execute",
-                http_insert,
-                [http_key, 25, insert_parameters[2]],
-                insert_ticket,
-                expected=403,
+            _require_managed_intent_denial(
+                requests.post,
+                http_sql_url,
+                auth=(writer, password),
+                statement=http_insert,
+                changed_parameters=[http_key, 25, insert_parameters[2]],
+                ticket=insert_ticket,
+                observe_original=lambda: managed_sql(
+                    "observe", http_insert, insert_parameters, insert_ticket
+                ),
             )
             assert (
                 managed_sql("execute", http_insert, insert_parameters, insert_ticket)[
@@ -7484,11 +8376,24 @@ def _audit_retained_rotation(cluster, replica, group, target, policy, route):
     return intent["cut_term"], copies
 
 
+_fixed_voter_hosts = pytest.mark.parametrize(
+    "managed_enrollment_cluster",
+    [
+        pytest.param({"backend": "raft", "data_backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_backend="quepaxa"),
+    ],
+    indirect=True,
+)
+
+
+@_fixed_voter_hosts
 def test_initial_child_pq_floor_survives_metadata_quorum_restart(
-    managed_enrollment_cluster,
+    managed_enrollment_cluster, record_property
 ):
     cluster = managed_enrollment_cluster
+    host = _voter_host(cluster)
     cluster.cold_restart_metadata_voters()
+    assert _voter_host(cluster) == host
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
     api = cluster.data_api_urls[0]
 
@@ -7595,11 +8500,14 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
             assert all(not key.exists() for key in checkpoints)
 
         assert wait_until(lambda: status(name), timeout_s=90), cluster.debug_logs()
+        return table_id
 
-    publish_with_recovered_signers(child)
+    before = publish_with_recovered_signers(child)
     cluster.cold_restart_metadata_voters()
+    assert _voter_host(cluster) == host
     assert wait_until(lambda: status(child), timeout_s=45), cluster.debug_logs()
-    publish_with_recovered_signers(replacement)
+    after = publish_with_recovered_signers(replacement)
+    assert before != after
     orphan = requests.post(
         f"{api}/tables/{replacement}/batch",
         auth=admin,
@@ -7607,21 +8515,60 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
         timeout=15,
     )
     assert orphan.status_code == 409, orphan.text
+    assert orphan.json()["error"] == "ForeignKeyParentMissing"
+    assert _voter_host(cluster) == host
+    record_property(
+        "initial_child_proof",
+        json.dumps(dict(host, child_table_ids=[before, after]), sort_keys=True),
+    )
 
 
-@pytest.mark.parametrize(
-    "managed_enrollment_cluster",
-    [
-        pytest.param({"backend": "raft", "data_backend": "raft"}, id="raft"),
-        _quepaxa_backend(data_backend="quepaxa"),
-    ],
-    indirect=True,
-)
+def _voter_host(cluster):
+    """Observe the actual host processes, independently of pytest's parameter ID."""
+
+    def backend(procs, flag):
+        assert len(procs) == 3 and all(proc.poll() is None for proc in procs)
+        (observed,) = {"quepaxa" if flag in proc.args else "raft" for proc in procs}
+        return observed
+
+    catalog = backend(cluster.metadata_procs, "--quepaxa-catalog")
+    data = backend(cluster.data_procs, "--quepaxa-data")
+    assert (catalog, data) == (cluster.backend, cluster.data_backend)
+    assert catalog == data
+    for index, proc in enumerate(cluster.data_procs):
+        args = proc.args
+        assert args[args.index("--store-id") + 1] == str(index + 4)
+    return dict(
+        catalog_backend=catalog,
+        data_backend=data,
+        incarnation_sha256=hashlib.sha256(
+            cluster.catalog_incarnation.encode("ascii")
+        ).hexdigest(),
+    )
+
+
+def _rotation_host(cluster):
+    host = _voter_host(cluster)
+    if cluster.rotation_recovery_configs:
+        # Verify the opened profile against the files offered to the audit.
+        for index, proc in enumerate(cluster.data_procs):
+            config = proc.args[proc.args.index("--config") + 1]
+            assert config == str(cluster.rotation_recovery_configs[index])
+    # The managed file cohort uses dedicated Raft voters on either host.
+    return dict(host, managed_backend="raft")
+
+
+@_fixed_voter_hosts
 def test_live_replica_rotation_waits_for_quorum(
     managed_enrollment_cluster, record_property
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
+    host = _rotation_host(cluster)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.evidence import canonical_json_sha256, root_checkpoint_digest
+
     policy = secrets.token_hex(16)
     enrollment = secrets.token_hex(16)
     _write_keyring(
@@ -7933,6 +8880,7 @@ def test_live_replica_rotation_waits_for_quorum(
     assert set(cluster.rotation_recovery_configs) == {0, 1, 2}
     voters = (target, other, leader)
     cluster.cold_restart_data_voters()
+    assert _rotation_host(cluster) == host
     recovered_leader = cluster.checkpoint_data_leader(
         group, after_term=max(cut_terms.values())
     )
@@ -8033,6 +8981,8 @@ def test_live_replica_rotation_waits_for_quorum(
         ).raise_for_status()
     check_access(False)
 
+    receipts = {}
+
     def audit_recovered_roster():
         # Re-pin only the selected state after its committed suffix. All old
         # roots, captures, selectors and directory envelopes must still match
@@ -8045,10 +8995,45 @@ def test_live_replica_rotation_waits_for_quorum(
             )
             assert selected["sha256"] != digest
             selected["sha256"] = digest
-        audit_stopped_rotation(cluster, policy, inventories, recovered=True)
+        audit = audit_stopped_rotation(cluster, policy, inventories, recovered=True)
+        for voter, copies in inventories.items():
+            # Hash the independently reconciled cold inventory, including WAL
+            # controls. Exclude the voter label so relabeling cannot make a
+            # repeated inventory appear distinct.
+            owner = f"{voter}/"
+            pins = {
+                ref.removeprefix(owner): row["expected_sha256"]
+                for ref, row in audit.items()
+                if ref.startswith(owner)
+            }
+            assert all(pins[item["ref"]] == item["sha256"] for item in copies)
+            (state,) = (item for item in copies if item["ref"] == "ordinary-state")
+            binding = state["managed_raft_binding"]
+            assert binding["metadata_incarnation"] == cluster.catalog_incarnation
+            capture = audit[owner + "capture"]
+            assert capture["format"] == "raft_rotation_capture"
+            assert capture["donor"] == voter and capture["group"] == group
+            receipt = dict(
+                **host,
+                root_sha256=root_checkpoint_digest(binding["root_id"]),
+                capture_sha256=pins["capture"],
+                physical_sha256=pins["physical"],
+                inventory_sha256=canonical_json_sha256(pins),
+                cut=[
+                    group,
+                    voter,
+                    capture["term"],
+                    capture["index"],
+                    prefix,
+                    applied[voter],
+                ],
+            )
+            receipt["receipt_sha256"] = canonical_json_sha256(receipt)
+            receipts[voter] = receipt
 
     cluster.cold_restart_data_voters(before_start=audit_recovered_roster)
     cluster.checkpoint_data_leader(group)
+    assert _rotation_host(cluster) == host
     check_access(False)
     for membership in memberships:
         requests.post(
@@ -8059,21 +9044,7 @@ def test_live_replica_rotation_waits_for_quorum(
     # Report the audited cuts in rotation order only after the successor-only
     # roster has reopened and rechecked access. Never export key IDs or paths.
     for voter in voters:
-        (capture,) = (item for item in inventories[voter] if item["ref"] == "capture")
-        assert capture["donor"] == voter
-        record_property(
-            "local_managed_rotation",
-            json.dumps(
-                [
-                    capture["group"],
-                    voter,
-                    capture["term"],
-                    capture["index"],
-                    prefix,
-                    applied[voter],
-                ]
-            ),
-        )
+        record_property("local_managed_rotation", json.dumps(receipts[voter]))
 
 
 def _managed_sql_check(record_property, check):
@@ -9287,6 +10258,259 @@ def test_reader_grant_reconciles_only_the_original_transition(monkeypatch, case)
     )
 
 
+def _managed_select(connection, statement, *args, **kwargs):
+    # A guard against accidentally routing a write through the fixture's
+    # read path. These are fixed SQL templates with separately bound values.
+    if not statement.startswith(
+        ("SELECT ", "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT ")
+    ) or re.search(r";|\b(?:INTO|UPDATE|DELETE|INSERT|MERGE|CALL)\b", statement, re.I):
+        raise ValueError("expected one buffered SELECT or its plan")
+    return connection.execute(statement, *args, **kwargs)
+
+
+def _managed_buffered_read(
+    cluster, connection, query, *args, after_election=False, **kwargs
+):
+    """Run a single positive buffered read, never a sequence of assertions."""
+    psycopg = pytest.importorskip("psycopg")
+    idle = psycopg.pq.TransactionStatus.IDLE
+    # A command can leave a transaction idle. Check both sides of the call.
+    if not connection.autocommit or connection.info.transaction_status != idle:
+        return query(*args, **kwargs)
+    offsets = _managed_log_offsets(cluster)
+    started = time.monotonic()
+    # Independent owners can still be electing after the first route is
+    # available. Outside that drill, allow only two short retries.
+    deadline = started + (30 if after_election else 20)
+    limit = 30 if after_election else 3
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            result = query(*args, **kwargs)
+        except psycopg.errors.QueryCanceled as exc:
+            # Preserve bounded diagnostics before teardown detaches the volume.
+            exc.add_note(
+                f"{query.__name__} canceled on attempt {attempts} after "
+                f"{time.monotonic() - started:.1f}s, diagnostics={_managed_error_classes(offsets)}"
+            )
+            raise
+        except psycopg.errors.TooManyConnections as exc:
+            if not _idle_managed_read_refusal(connection, exc):
+                raise
+            delay = 1 if after_election else 0.25 * attempts
+            if attempts < limit and time.monotonic() + delay < deadline:
+                time.sleep(delay)
+                if (
+                    time.monotonic() < deadline
+                    and connection.autocommit
+                    and connection.info.transaction_status == idle
+                ):
+                    continue
+            exc.add_note(
+                f"{query.__name__} failed after {attempts} attempts in "
+                f"{time.monotonic() - started:.1f}s, diagnostics={_managed_error_classes(offsets)}"
+            )
+            raise
+        if attempts > 1:
+            print(
+                f"Managed read {query.__name__} took {attempts} attempts "
+                f"({after_election=}), diagnostics={_managed_error_classes(offsets)}"
+            )
+        return result
+
+
+@pytest.mark.parametrize("after_election", [False, True])
+def test_managed_buffered_read_retries_only_one_idle_refused_statement(
+    monkeypatch, after_election
+):
+    psycopg = pytest.importorskip("psycopg")
+    cluster = Mock(metadata_log_paths=(), data_log_paths=())
+    conn = Mock(autocommit=True)
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+    message = (
+        "A consistent SQL statement read is temporarily unavailable. "
+        "Retry the complete statement after a bounded delay."
+    )
+
+    class Refused(psycopg.errors.TooManyConnections):
+        def __init__(self, detail='{"retryable":true}', primary=message):
+            super().__init__()
+            self._diagnostic = Mock(message_primary=primary, message_detail=detail)
+
+        @property
+        def diag(self):
+            return self._diagnostic
+
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+
+    def read(param, *, prepare=True):
+        return conn.execute("SELECT %s", (param,), prepare=prepare)
+
+    def run(query, *args, **kwargs):
+        return _managed_buffered_read(
+            cluster, conn, query, *args, after_election=after_election, **kwargs
+        )
+
+    conn.execute.side_effect = [None, Refused(), []]
+    assert run(read, 1) is None
+    assert run(read, 2, prepare=False) == []
+    assert conn.execute.call_args_list == [
+        call("SELECT %s", (1,), prepare=True),
+        call("SELECT %s", (2,), prepare=False),
+        call("SELECT %s", (2,), prepare=False),
+    ]
+    assert now == (1 if after_election else 0.25)
+
+    for error in (
+        Refused(primary="SQL execution capacity is temporarily exhausted."),
+        Refused('{"retryable":true,"rows":[]}'),
+        Refused('{"retryable":true,"transaction_id":"pending"}'),
+        Refused('{"retryable":false}'),
+        Refused('{"retryable":1}'),
+        Refused("{}"),
+        Refused("truncated"),
+        psycopg.errors.QueryCanceled(),
+        psycopg.errors.InsufficientPrivilege(),
+        psycopg.errors.StatementCompletionUnknown(),
+        AssertionError(),
+    ):
+        conn.execute.reset_mock()
+        conn.execute.side_effect = [error, []]
+        with pytest.raises(type(error)) as caught:
+            run(read, 3)
+        assert caught.value is error
+        conn.execute.assert_called_once_with("SELECT %s", (3,), prepare=True)
+
+    # A grant can disappear during the wait. The new denial must surface.
+    conn.execute.reset_mock()
+    conn.execute.side_effect = [Refused(), psycopg.errors.InsufficientPrivilege(), []]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        run(read, 3)
+    assert conn.execute.call_count == 2
+
+    for autocommit, status in (
+        (False, psycopg.pq.TransactionStatus.IDLE),
+        (True, psycopg.pq.TransactionStatus.INTRANS),
+    ):
+        conn.autocommit = autocommit
+        conn.info.transaction_status = status
+        conn.execute.reset_mock()
+        conn.execute.side_effect = [Refused(), []]
+        with pytest.raises(Refused):
+            run(read, 4)
+        conn.execute.assert_called_once_with("SELECT %s", (4,), prepare=True)
+
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
+
+    def leaves_transaction():
+        conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+        raise Refused()
+
+    closed = Mock(__name__="leaves_transaction", side_effect=leaves_transaction)
+    with pytest.raises(Refused):
+        run(closed)
+    closed.assert_called_once_with()
+
+    def enters_transaction():
+        conn.info.transaction_status = psycopg.pq.TransactionStatus.INERROR
+        raise Refused()
+
+    aborted = Mock(__name__="enters_transaction", side_effect=enters_transaction)
+    with pytest.raises(Refused):
+        run(aborted)
+    aborted.assert_called_once_with()
+
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+    conn.execute.reset_mock()
+    conn.execute.side_effect = Refused()
+    with pytest.raises(Refused, match="failed after"):
+        run(read, 5)
+    assert conn.execute.call_count == (30 if after_election else 3)
+
+    def slow_read():
+        advance(15)
+        raise Refused()
+
+    delayed = Mock(__name__="slow_read", side_effect=slow_read)
+    with pytest.raises(Refused):
+        run(delayed)
+    assert delayed.call_count == 2
+
+    # A process pause during backoff does not renew the retry budget.
+    monkeypatch.setattr(time, "sleep", lambda delay: advance(31))
+    conn.execute.reset_mock()
+    conn.execute.side_effect = [Refused(), []]
+    with pytest.raises(Refused):
+        run(read, 6)
+    conn.execute.assert_called_once_with("SELECT %s", (6,), prepare=True)
+
+
+def test_managed_buffered_select_preserves_plans_and_rejects_mutations(
+    monkeypatch, tmp_path, capsys
+):
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setattr(time, "sleep", Mock())
+    log = tmp_path / "managed.log"
+    log.write_text("managed_read_failure stage=owner class=OldError\n")
+    cluster = Mock(metadata_log_paths=(), data_log_paths=(log,))
+    conn = Mock(autocommit=True)
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+
+    class Refused(psycopg.errors.TooManyConnections):
+        diag = Mock(
+            message_primary="A consistent SQL statement read is temporarily unavailable.",
+            message_detail='{"retryable":true}',
+        )
+
+    sql = (
+        "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
+        "FROM range_records r JOIN range_counts c ON r.visits = c.visits WHERE c.id = %s"
+    )
+    params = ("private-query-parameter",)
+    result = Mock()
+
+    def execute(*args, **kwargs):
+        if conn.execute.call_count == 1:
+            with log.open("a") as trace:
+                trace.write(
+                    "managed_read_failure stage=owner class=NotLeader private-field\n"
+                )
+            raise Refused()
+        return result
+
+    conn.execute.side_effect = execute
+    assert (
+        _managed_buffered_read(
+            cluster, conn, _managed_select, conn, sql, params, prepare=True
+        )
+        is result
+    )
+    assert conn.execute.call_args_list == [call(sql, params, prepare=True)] * 2
+    trace = capsys.readouterr().out
+    assert "managed_read_failure stage=owner class=NotLeader" in trace
+    assert "OldError" not in trace and "private" not in trace and sql not in trace
+    conn.execute.reset_mock()
+    for statement in (
+        "BEGIN",
+        "SELECT 1; DELETE FROM range_records",
+        "SELECT * INTO copied FROM range_records",
+        "SELECT * FROM range_records FOR UPDATE",
+        "WITH d AS (DELETE FROM range_records RETURNING *) SELECT * FROM d",
+        "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) DELETE FROM range_records",
+    ):
+        with pytest.raises(ValueError, match="expected one buffered SELECT"):
+            _managed_select(conn, statement)
+    conn.execute.assert_not_called()
+
+
 def test_clustered_managed_relational_range_reads(
     managed_enrollment_cluster, monkeypatch, record_property
 ):
@@ -9627,6 +10851,20 @@ def test_clustered_managed_relational_range_reads(
         )
 
     with connect(reader) as reads, ExitStack() as refreshed:
+        # Opt in at the positive assertion, so the same prepared function
+        # remains single-shot when used to prove a denial or measure latency.
+        # Resolve reads on every call: the load drill refreshes the session.
+        after_election = False
+
+        def read_mixed(query, *args, **kwargs):
+            return _managed_buffered_read(
+                cluster, reads, query, *args, after_election=after_election, **kwargs
+            )
+
+        def read_select(statement, *args, **kwargs):
+            # Only the fixture's single buffered SELECTs and their plans.
+            # Never route cursors, updates or grant changes through this path.
+            return read_mixed(_managed_select, reads, statement, *args, **kwargs)
 
         def joined_rows():
             return reads.execute(
@@ -9639,7 +10877,7 @@ def test_clustered_managed_relational_range_reads(
             joined_rows()
         change_grant(3, grant=True)
         expected_join = [("0-lower", 13), ("z-upper", 15)]
-        assert joined_rows() == expected_join
+        assert read_mixed(joined_rows) == expected_join
         change_grant(3, grant=False)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_rows()
@@ -9753,12 +10991,16 @@ def test_clustered_managed_relational_range_reads(
 
         def check_private_keys():
             for query in (private_in, private_or, private_guarded_or):
-                assert query(rows[0][0], rows[-1][0]) == [
+                assert read_mixed(query, rows[0][0], rows[-1][0]) == [
                     (rows[0][0], rows[0][2]),
                     (rows[-1][0], rows[-1][2]),
                 ]
-                assert query("0-absent", split_key) == [(split_key, rows[1][2])]
-                assert query(split_key, split_key) == [(split_key, rows[1][2])]
+                assert read_mixed(query, "0-absent", split_key) == [
+                    (split_key, rows[1][2])
+                ]
+                assert read_mixed(query, split_key, split_key) == [
+                    (split_key, rows[1][2])
+                ]
 
         # Only the managed input has notes. A bare reference must resolve
         # identically in projections, join residuals and hidden filters.
@@ -9833,6 +11075,31 @@ def test_clustered_managed_relational_range_reads(
                 (minimum,),
                 prepare=True,
             ).fetchall()
+
+        def hidden_group_counts(minimum):
+            # The outer consumer sees only counts. Resolving GROUP BY 1 must
+            # retain the decrypt grant even when the public filter finds no rows.
+            return reads.execute(
+                "SELECT q.n FROM (SELECT octet_length(notes) AS bucket, "
+                "count(*) AS n FROM range_records WHERE visits >= %s GROUP BY 1) q "
+                "ORDER BY q.n",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def check_hidden_group_granted():
+            groups = Counter(len(notes) for _, _, notes in rows)
+            assert read_mixed(hidden_group_counts, 3) == sorted(
+                (size,) for size in groups.values()
+            )
+            assert read_mixed(hidden_group_counts, 100) == []
+
+        def check_hidden_group_revoked():
+            for minimum in (3, 100):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege) as denied:
+                    hidden_group_counts(minimum)
+                assert denied.value.sqlstate == "42501"
+            assert read_mixed(public_rows) == [("z-upper", 5)]
 
         def nested_rank(minimum=5):
             return reads.execute(
@@ -9943,21 +11210,21 @@ def test_clustered_managed_relational_range_reads(
             ).fetchall()
 
         def check_nested_reads():
-            assert conditional_private_count(3) == [(1,)]
-            assert conditional_private_count(100) == [(0,)]
-            assert filtered_private_count(3) == [(1,)]
-            assert filtered_private_count(100) == [(0,)]
-            assert nested_values() == [(5, len(rows[-1][2]))]
-            assert nested_public() == [(5,)]
-            assert nested_scalar() == [(len(rows[-1][2]),)]
-            assert nested_rank() == [(5, 1)]
-            assert nested_join() == [("three", len(rows[0][2]))]
-            assert nested_unused_join() == [(3, 1)]
-            assert nested_unused_union() == [(6, 2)]
-            assert nested_distinct_union() == [(6, 2)]
-            assert nested_repeated_value() == [(2 * len(rows[0][2]), 2)]
-            assert nested_shared_demand() == [(3 + len(rows[0][2]), 2)]
-            assert nested_lateral() == [(6,), (6,), (10,), (10,)]
+            assert read_mixed(conditional_private_count, 3) == [(1,)]
+            assert read_mixed(conditional_private_count, 100) == [(0,)]
+            assert read_mixed(filtered_private_count, 3) == [(1,)]
+            assert read_mixed(filtered_private_count, 100) == [(0,)]
+            assert read_mixed(nested_values) == [(5, len(rows[-1][2]))]
+            assert read_mixed(nested_public) == [(5,)]
+            assert read_mixed(nested_scalar) == [(len(rows[-1][2]),)]
+            assert read_mixed(nested_rank) == [(5, 1)]
+            assert read_mixed(nested_join) == [("three", len(rows[0][2]))]
+            assert read_mixed(nested_unused_join) == [(3, 1)]
+            assert read_mixed(nested_unused_union) == [(6, 2)]
+            assert read_mixed(nested_distinct_union) == [(6, 2)]
+            assert read_mixed(nested_repeated_value) == [(2 * len(rows[0][2]), 2)]
+            assert read_mixed(nested_shared_demand) == [(3 + len(rows[0][2]), 2)]
+            assert read_mixed(nested_lateral) == [(6,), (6,), (10,), (10,)]
 
         def check_bare_denied():
             # An empty filtered point must still check the decrypt grant.
@@ -9996,14 +11263,14 @@ def test_clustered_managed_relational_range_reads(
                     query()
 
         check_bare_denied()
-        assert public_rows() == [("z-upper", 5)]
+        assert read_mixed(public_rows) == [("z-upper", 5)]
         # A nonshared protected column is never a NATURAL key. The reader
         # has neither decrypt role at this point.
-        assert reads.execute(
+        assert read_select(
             "SELECT c.id, r._id FROM range_counts c NATURAL JOIN range_records r",
             prepare=True,
         ).fetchall() == [("three", "0-lower")]
-        assert reads.execute(
+        assert read_select(
             "SELECT visits AS notes FROM range_records ORDER BY notes DESC LIMIT 1",
             prepare=True,
         ).fetchall() == [(5,)]
@@ -10017,15 +11284,15 @@ def test_clustered_managed_relational_range_reads(
         change_grant(2, grant=True)
         check_nested_reads()
         for key, visits, notes in rows:
-            assert private_point(key, visits) == [(notes,)]
-            assert private_point(key, visits + 1) == []
-        assert private_rows() == rows
+            assert read_mixed(private_point, key, visits) == [(notes,)]
+            assert read_mixed(private_point, key, visits + 1) == []
+        assert read_mixed(private_rows) == rows
         check_private_keys()
         grouped = sorted((row[2].hex(), 1) for row in (rows[0], rows[-1]))
-        assert protected_cast_group() == grouped
-        assert protected_cast_group(5) == [(rows[-1][2].hex(), 1)]
-        assert explain_sparse()
-        (raw,) = reads.execute(
+        assert read_mixed(protected_cast_group) == grouped
+        assert read_mixed(protected_cast_group, 5) == [(rows[-1][2].hex(), 1)]
+        assert read_mixed(explain_sparse)
+        (raw,) = read_select(
             "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT notes FROM range_records "
             "WHERE _id IN (%s, %s, %s)",
             (rows[0][0], rows[-1][0], rows[-1][0]),
@@ -10040,7 +11307,7 @@ def test_clustered_managed_relational_range_reads(
         # An exact key fixes its cut during capture. Hits and misses both
         # spend one owner request, but only a hit opens a private cell.
         for key, hits in ((rows[0][0], 1), ("0-absent", 0)):
-            (raw,) = reads.execute(
+            (raw,) = read_select(
                 "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) "
                 "SELECT notes FROM range_records WHERE _id = %s",
                 (key,),
@@ -10057,12 +11324,12 @@ def test_clustered_managed_relational_range_reads(
             assert work["decrypted_cells"] == hits
             assert (work["projected_bytes"] > 0) == bool(hits)
 
-        assert bare_projection() == [("three", rows[0][2])]
+        assert read_mixed(bare_projection) == [("three", rows[0][2])]
         # This native filter is unrelated to the join key. An empty
         # public build needs no remote data page after cut confirmation.
         # Reusing the syntax with a real build must still open the probe.
         for identifier in ("absent", "three", "absent"):
-            hits, work = explain_public_build(identifier)
+            hits, work = read_mixed(explain_public_build, identifier)
             if identifier == "absent":
                 assert hits == 0
                 assert work["owner_pages"] == work["records_examined"] == 0
@@ -10074,7 +11341,7 @@ def test_clustered_managed_relational_range_reads(
         # Its equality class also limits the protected input before any
         # values are revealed. Reusing the plan must rebind this operand.
         for visits, hits in ((3, 1), (97, 0), (3, 1)):
-            (raw,) = reads.execute(
+            (raw,) = read_select(
                 "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
                 "FROM range_counts c JOIN range_records r ON c.visits = r.visits "
                 "WHERE c.visits = %s",
@@ -10086,25 +11353,25 @@ def test_clustered_managed_relational_range_reads(
             (managed,) = [n for n in runtime["nodes"] if n.get("managed_access")]
             assert managed["managed_access"]["public_conditions"] == 1
             assert managed["managed_work"]["decrypted_cells"] == hits
-        assert bare_residual(rows[0][2]) == [("three", "0-lower")]
-        assert bare_residual(b"miss") == [("three", None)]
-        assert bare_filter() == (1,)
+        assert read_mixed(bare_residual, rows[0][2]) == [("three", "0-lower")]
+        assert read_mixed(bare_residual, b"miss") == [("three", None)]
+        assert read_mixed(bare_filter) == (1,)
 
         joined = "FROM range_records r JOIN range_labels l ON r._id = l._id"
         for key, expected in (("0-lower", [(13,)]), (split_key, [])):
             assert (
-                reads.execute(
+                read_select(
                     f"SELECT l.visits {joined} WHERE r._id = %s", (key,), prepare=True
                 ).fetchall()
                 == expected
             )
 
-        assert reads.execute(
+        assert read_select(
             "SELECT visits FROM range_records ORDER BY notes DESC", prepare=True
         ).fetchall() == [
             (v,) for _, v, _ in sorted(rows, key=lambda r: r[2], reverse=True)
         ]
-        assert reads.execute(
+        assert read_select(
             "SELECT notes FROM range_records ORDER BY visits DESC LIMIT 1 OFFSET 1",
             binary=True,
             prepare=True,
@@ -10234,22 +11501,24 @@ def test_clustered_managed_relational_range_reads(
             ).fetchall()
 
         def check_public_candidates():
-            assert aliased_rank(3) == [(rows[-1][2],)]
-            assert aliased_rank(6) == []
+            assert read_mixed(aliased_rank, 3) == [(rows[-1][2],)]
+            assert read_mixed(aliased_rank, 6) == []
             size = len(rows[-1][2])
-            assert read_length(ranked_lengths, 3) == [(size, size, 8 * size)]
-            assert read_length(qualified_length, 3) == [(size,)]
-            assert read_length(qualified_length, 6) == []
-            assert reads.execute(
+            assert read_mixed(read_length, ranked_lengths, 3) == [
+                (size, size, 8 * size)
+            ]
+            assert read_mixed(read_length, qualified_length, 3) == [(size,)]
+            assert read_mixed(read_length, qualified_length, 6) == []
+            assert read_select(
                 "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
                 "ORDER BY r.visits DESC LIMIT 1",
                 (3, rows[-1][2]),
                 binary=True,
                 prepare=True,
             ).fetchall() == [(rows[1][2],)]
-            assert late_rank(0) == expected_private[-1:]
-            assert late_rank(6) == []
-            assert reads.execute(
+            assert read_mixed(late_rank, 0) == expected_private[-1:]
+            assert read_mixed(late_rank, 6) == []
+            assert read_select(
                 "SELECT _id, notes FROM range_records WHERE visits >= %s "
                 "ORDER BY visits DESC LIMIT 1 OFFSET 1",
                 (3,),
@@ -10341,7 +11610,7 @@ def test_clustered_managed_relational_range_reads(
                 ),
             ):
                 try:
-                    (raw,) = reads.execute(
+                    (raw,) = read_select(
                         "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + query,
                         arguments,
                         prepare=True,
@@ -10368,7 +11637,7 @@ def test_clustered_managed_relational_range_reads(
                     assert work["owner_pages"] > 1, query
                 else:
                     assert work["public_scores"] == 0, query
-            assert reads.execute(
+            assert read_select(
                 "SELECT _id, notes FROM range_records WHERE visits >= %s "
                 "AND notes <> %s ORDER BY visits DESC LIMIT 1",
                 (3, rows[-1][2]),
@@ -10528,7 +11797,7 @@ def test_clustered_managed_relational_range_reads(
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     mapped_label(key, link_rows[0][2])
 
-        def check_links(read_mixed):
+        def check_links():
             assert read_mixed(lambda: composite_link(rows[0][0], link_rows[0][2])) == []
             assert read_mixed(lambda: composite_link(split_key, identity_link[2])) == [
                 (split_key, rows[1][2])
@@ -10575,13 +11844,13 @@ def test_clustered_managed_relational_range_reads(
             optional_mixed_chain(split_key)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             shared_native_key(split_key)
-        assert mixed_rows() == expected_mixed
+        assert read_mixed(mixed_rows) == expected_mixed
         check_public_candidates()
-        assert wrapped_mixed_sum(rows[0][2], 0) == (10,)
-        assert wrapped_mixed_sum(rows[-1][2], 0) == (12,)
-        assert wrapped_mixed_sum(rows[-1][2], 12) == (1,)
+        assert read_mixed(wrapped_mixed_sum, rows[0][2], 0) == (10,)
+        assert read_mixed(wrapped_mixed_sum, rows[-1][2], 0) == (12,)
+        assert read_mixed(wrapped_mixed_sum, rows[-1][2], 12) == (1,)
         for (key, _, notes), score in zip((rows[0], rows[-1]), (9, 11), strict=True):
-            assert reads.execute(
+            assert read_select(
                 "SELECT n.score, r.notes FROM range_native n "
                 "LEFT JOIN range_records r ON n.id = r._id WHERE n.id = %s",
                 (key,),
@@ -10590,10 +11859,10 @@ def test_clustered_managed_relational_range_reads(
             ).fetchall() == [(score, notes)]
         # Rebind the managed range on each shard without filtering away
         # the preserved native rows when no private cell qualifies.
-        assert mixed_point(rows[0][0], 3) == [(9, rows[0][2]), (11, None)]
-        assert mixed_point(rows[-1][0], 5) == [(9, None), (11, rows[-1][2])]
-        assert mixed_point(rows[-1][0], 6) == [(9, None), (11, None)]
-        assert joined_private() == expected_private
+        assert read_mixed(mixed_point, rows[0][0], 3) == [(9, rows[0][2]), (11, None)]
+        assert read_mixed(mixed_point, rows[-1][0], 5) == [(9, None), (11, rows[-1][2])]
+        assert read_mixed(mixed_point, rows[-1][0], 6) == [(9, None), (11, None)]
+        assert read_mixed(joined_private) == expected_private
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
 
@@ -11326,6 +12595,14 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchone()
 
+        def filtered_offset():
+            return reads.execute(
+                "SELECT visits FROM range_labels WHERE notes = %s "
+                "ORDER BY visits LIMIT 1 OFFSET 1",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
         def wide_groups():
             # Each protected key is unique and omitted from the result. The
             # sum identifies exactly which input row contributed to a group.
@@ -11476,39 +12753,36 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchone()
 
-        def read_once(query):
-            return query()
-
-        def check_distinct(read_mixed=read_once):
+        def check_distinct():
             offsets = _managed_log_offsets(cluster)
             try:
-                check_distinct_results(read_mixed)
+                check_distinct_results()
             except psycopg.InternalError as exc:
                 exc.add_note(
                     f"managed SQL diagnostics={_managed_error_classes(offsets)}"
                 )
                 raise
 
-        def check_distinct_results(read_mixed):
+        def check_distinct_results():
             # With decryption authorized, both the native and managed
             # columns participate in standard SQL ambiguity checks.
             for query in (ambiguous_key, ambiguous_private):
                 with pytest.raises(psycopg.errors.AmbiguousColumn):
                     query()
-            assert distinct_values() == sorted(
+            assert read_mixed(distinct_values) == sorted(
                 [(label_marker,), (rows[0][2],), (b"public-code",)]
             )
-            assert distinct_visits() == [(9,), (15,), (42,)]
-            assert count_matches() == (len(expected_matches),)
-            assert filtered_labels() == [(13,), (42,)]
-            assert filtered_count() == (2,)
-            assert filtered_join() == [("0-lower",)]
-            assert projected_comparisons() == [
+            assert read_mixed(distinct_visits) == [(9,), (15,), (42,)]
+            assert read_mixed(count_matches) == (len(expected_matches),)
+            assert read_mixed(filtered_labels) == [(13,), (42,)]
+            assert read_mixed(filtered_count) == (2,)
+            assert read_mixed(filtered_join) == [("0-lower",)]
+            assert read_mixed(projected_comparisons) == [
                 ("0-lower", False, True),
                 (split_key, None, None),
                 ("z-upper", False, False),
             ]
-            assert conditional_projection() == [
+            assert read_mixed(conditional_projection) == [
                 (
                     "0-lower",
                     label_marker,
@@ -11537,7 +12811,7 @@ def test_clustered_managed_relational_range_reads(
                     len(rows[0][2]),
                 ),
             ]
-            assert derived_bytes() == [
+            assert read_mixed(derived_bytes) == [
                 (
                     hashlib.sha256(rows[0][2]).digest(),
                     hmac.digest(label_marker, rows[0][2], "sha256"),
@@ -11629,109 +12903,120 @@ def test_clustered_managed_relational_range_reads(
                 (None, None),
                 (None, pgp_bytes),
             ]
-            assert protected_armor() == [
+            assert read_mixed(protected_armor) == [
                 (rows[0][2], "0123456789ABCDEF"),
                 (rows[1][2], None),
                 (rows[-1][2], None),
             ]
-            assert protected_text() == [
+            assert read_mixed(protected_text) == [
                 (True, label_marker.upper()),
                 (None, None),
                 (None, None),
             ]
-            assert protected_convert() == [(b"\xc2\x80",), (b"\x80",), (b"\x80",)]
-            assert protected_escape() == [(True,), (False,), (False,)]
-            assert protected_rank() == [(rows[0][0],)]
-            assert protected_cosine() == [(1.0,), (-1.0,), (-1.0,)]
-            assert protected_ordered_text() == ("z-upper/0-lower",)
-            assert protected_percentile() == (3.0,)
+            assert read_mixed(protected_convert) == [
+                (b"\xc2\x80",),
+                (b"\x80",),
+                (b"\x80",),
+            ]
+            assert read_mixed(protected_escape) == [(True,), (False,), (False,)]
+            assert read_mixed(protected_rank) == [(rows[0][0],)]
+            assert read_mixed(protected_cosine) == [(1.0,), (-1.0,), (-1.0,)]
+            assert read_mixed(protected_ordered_text) == ("z-upper/0-lower",)
+            assert read_mixed(protected_percentile) == (3.0,)
             assert read_mixed(mixed_ordered_scores) == ([11, 9],)
             assert read_mixed(mixed_percentiles) == expected_percentiles
-            assert protected_text_part() == [
+            assert read_mixed(protected_text_part) == [
                 ("second",),
                 ("first-second",),
                 ("first-second",),
             ]
-            assert protected_text_slice() == [
+            assert read_mixed(protected_text_slice) == [
                 ("bcd", "ba"),
                 ("ab", "ba"),
                 ("ab", "ba"),
             ]
-            assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
-            assert protected_overlay() == [("aXX",), ("aXc",), ("aXc",)]
-            assert protected_regex() == [("Xbc",), ("Yc",), ("Yc",)]
-            assert protected_array_predicates() == [
+            assert read_mixed(protected_padding) == [("--Row",), ("/Row",), ("/Row",)]
+            assert read_mixed(protected_overlay) == [("aXX",), ("aXc",), ("aXc",)]
+            assert read_mixed(protected_regex) == [("Xbc",), ("Yc",), ("Yc",)]
+            assert read_mixed(protected_array_predicates) == [
                 ("b", True, False, True),
                 ("c", False, True, False),
                 ("c", False, True, False),
             ]
-            assert protected_array_concat() == [
+            assert read_mixed(protected_array_concat) == [
                 ("p-a-b-q",),
                 ("x-a-b-y",),
                 ("x-a-b-y",),
             ]
-            assert protected_json_operators() == [("lower",), (None,), (None,)]
-            assert protected_json_path() == [("lower",), (None,), (None,)]
-            assert protected_tokens() == [(1,), (2,), (2,)]
-            assert protected_phonetic() == [("R163", 4), ("S530", 2), ("S530", 2)]
-            assert protected_numeric_label() == [("rows-3",), ("rows/1",), ("rows/1",)]
-            assert conditional_values() == [
+            assert read_mixed(protected_json_operators) == [
+                ("lower",),
+                (None,),
+                (None,),
+            ]
+            assert read_mixed(protected_json_path) == [("lower",), (None,), (None,)]
+            assert read_mixed(protected_tokens) == [(1,), (2,), (2,)]
+            assert read_mixed(protected_phonetic) == [
+                ("R163", 4),
+                ("S530", 2),
+                ("S530", 2),
+            ]
+            assert read_mixed(protected_numeric_label) == [
+                ("rows-3",),
+                ("rows/1",),
+                ("rows/1",),
+            ]
+            assert read_mixed(conditional_values) == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
                 (split_key, rows[1][2], rows[1][2], rows[1][2]),
                 ("z-upper", rows[0][2], rows[0][2], rows[-1][2]),
             ]
-            assert conditional_fallback() == (2,)
+            assert read_mixed(conditional_fallback) == (2,)
             assert read_mixed(mixed_fallback) == [(9, label_marker), (11, b"unrelated")]
-            assert conditional_unreachable() == [(True,), (True,)]
-            assert conditional_aggregate() == (13, 1)
+            assert read_mixed(conditional_unreachable) == [(True,), (True,)]
+            assert read_mixed(conditional_aggregate) == (13, 1)
             assert read_mixed(mixed_conditional) == [(11, None), (9, 13)]
-            assert projected_truth_tests() == [
+            assert read_mixed(projected_truth_tests) == [
                 (True, False, False, True, False, True),
                 (False, True, False, True, True, False),
                 (False, True, True, False, False, True),
             ]
-            assert projected_branch() == [(True,), (True,)]
-            assert projected_label() == [
+            assert read_mixed(projected_branch) == [(True,), (True,)]
+            assert read_mixed(projected_label) == [
                 (9, False),
                 (13, True),
                 (15, False),
                 (42, True),
             ]
-            assert boolean_join_filter() == [("0-lower",), ("z-upper",)]
+            assert read_mixed(boolean_join_filter) == [("0-lower",), ("z-upper",)]
             assert read_mixed(mixed_boolean_filter) == [(9,)]
-            assert boolean_count() == (2,)
-            assert outer_residual() == [
+            assert read_mixed(boolean_count) == (2,)
+            assert read_mixed(outer_residual) == [
                 ("0-lower", 13),
                 (split_key, None),
                 ("z-upper", None),
             ]
-            assert full_residual() == expected_full
-            assert both_residual() == [("0-lower",), ("z-upper",)]
-            assert branch_residual() == [("0-lower",), ("z-upper",)]
+            assert read_mixed(full_residual) == expected_full
+            assert read_mixed(both_residual) == [("0-lower",), ("z-upper",)]
+            assert read_mixed(branch_residual) == [("0-lower",), ("z-upper",)]
             assert read_mixed(mixed_residual) == [(11,)]
-            assert reads.execute(
-                "SELECT visits FROM range_labels WHERE notes = %s "
-                "ORDER BY visits LIMIT 1 OFFSET 1",
-                (label_marker,),
-                prepare=True,
-            ).fetchall() == [(42,)]
-            assert grouped_visits() == [(1, 9), (1, 15), (2, 55)]
-            assert grouped_join() == [(1, 13), (1, 15)]
-            assert aggregate_filter() == (2, 42)
-            assert boolean_aggregates() == (True, False, None)
-            assert predicate_counts() == (2, 1, 0)
-            assert conditional_arithmetic() == (54,)
-            assert hidden_having() == [(9,), (13,), (15,), (42,)]
-            assert joined_having() == [("0-lower",)]
-            assert hidden_aggregate_order() == [(42,), (9,), (13,), (15,)]
-            assert joined_aggregate_order() == [("z-upper",), ("0-lower",)]
-            assert grouped_predicate() == [(13,), (15,)]
-            assert distinct_predicate() == [("0-lower",), ("z-upper",)]
-            assert ordered_predicate() == [("z-upper",), ("0-lower",)]
+            assert read_mixed(filtered_offset) == [(42,)]
+            assert read_mixed(grouped_visits) == [(1, 9), (1, 15), (2, 55)]
+            assert read_mixed(grouped_join) == [(1, 13), (1, 15)]
+            assert read_mixed(aggregate_filter) == (2, 42)
+            assert read_mixed(boolean_aggregates) == (True, False, None)
+            assert read_mixed(predicate_counts) == (2, 1, 0)
+            assert read_mixed(conditional_arithmetic) == (54,)
+            assert read_mixed(hidden_having) == [(9,), (13,), (15,), (42,)]
+            assert read_mixed(joined_having) == [("0-lower",)]
+            assert read_mixed(hidden_aggregate_order) == [(42,), (9,), (13,), (15,)]
+            assert read_mixed(joined_aggregate_order) == [("z-upper",), ("0-lower",)]
+            assert read_mixed(grouped_predicate) == [(13,), (15,)]
+            assert read_mixed(distinct_predicate) == [("0-lower",), ("z-upper",)]
+            assert read_mixed(ordered_predicate) == [("z-upper",), ("0-lower",)]
             assert read_mixed(mixed_predicate_order) == [(11,), (9,)]
-            assert shadowed_order() == [(9,), (15,), (13,), (42,)]
-            assert distinct_count() == (3,)
-            assert distinct_joined() == [("0-lower",), ("z-upper",)]
+            assert read_mixed(shadowed_order) == [(9,), (15,), (13,), (42,)]
+            assert read_mixed(distinct_count) == (3,)
+            assert read_mixed(distinct_joined) == [("0-lower",), ("z-upper",)]
 
         # Two independently encrypted copies of label_marker on separate
         # shards must form a complete 2 x 2 match, even with both aliases
@@ -11787,9 +13072,9 @@ def test_clustered_managed_relational_range_reads(
                 ).fetchall()
             )
 
-        def check_computed_keys(read_mixed=read_once):
-            assert computed_matches() == expected_matches
-            assert computed_outer_pairs() == [
+        def check_computed_keys():
+            assert read_mixed(computed_matches) == expected_matches
+            assert read_mixed(computed_outer_pairs) == [
                 (left, None if left == "label-only" else right)
                 for left, right in expected_pairs
             ]
@@ -11880,7 +13165,7 @@ def test_clustered_managed_relational_range_reads(
                 ).fetchall()
             )
 
-        def check_mixed_outer(extra_keys=(), read_mixed=read_once):
+        def check_mixed_outer(extra_keys=()):
             unmatched = [("0-lower", None), ("y-duplicate", None), ("z-upper", None)]
             unmatched.extend((key, None) for key in extra_keys)
             assert read_mixed(mixed_outer) == sorted([*unmatched, ("label-only", 9)])
@@ -11918,7 +13203,7 @@ def test_clustered_managed_relational_range_reads(
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        assert public_star() == [(13,), (15,)]
+        assert read_mixed(public_star) == [(13,), (15,)]
         for query in (
             matched_ids,
             computed_matches,
@@ -12032,56 +13317,64 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[-1][0], rows[0][0])
         change_grant(4, grant=True)
-        assert bounded_labels(rows[0][0]) == [(*expected_private[0], label_marker)]
-        assert bounded_labels(split_key) == [(split_key, rows[1][2], None)]
-        assert bounded_labels(rows[-1][0]) == [(*expected_private[1], rows[0][2])]
-        assert label_interval(rows[0][0], rows[-1][0]) == [
+        assert read_mixed(bounded_labels, rows[0][0]) == [
+            (*expected_private[0], label_marker)
+        ]
+        assert read_mixed(bounded_labels, split_key) == [(split_key, rows[1][2], None)]
+        assert read_mixed(bounded_labels, rows[-1][0]) == [
+            (*expected_private[1], rows[0][2])
+        ]
+        assert read_mixed(label_interval, rows[0][0], rows[-1][0]) == [
             (rows[0][0], rows[0][2], None),
             (split_key, rows[1][2], None),
             (*expected_private[1], rows[0][2]),
         ]
         # An empty right-hand interval may still have a preserved left row.
-        assert label_interval(split_key, split_key) == [(split_key, rows[1][2], None)]
-        assert native_interval(rows[0][0], split_key) == [(9, label_marker)]
-        assert native_interval(split_key, "zz") == [(11, rows[0][2])]
-        assert native_prefix("0", "0!-%") == [(9, label_marker)]
-        assert native_prefix("z", "z-__per") == [(11, rows[0][2])]
-        assert native_prefix("", "z-!%") == [(9, None), (11, None)]
-        assert native_prefix("", "0%") == [(9, label_marker), (11, None)]
-        assert native_prefix("missing", "%") == []
-        assert native_slice() == [(9, 13)]
-        assert native_slice("z-", "z") == [(11, 15)]
-        assert native_slice("0-", "0-") == [(9, None)]
-        assert native_slice("0", "0") == []
-        assert native_slice(None, "0") == []
-        assert native_guarded(rows[-1][0], rows[0][0]) == [(9,), (11,)]
+        assert read_mixed(label_interval, split_key, split_key) == [
+            (split_key, rows[1][2], None)
+        ]
+        assert read_mixed(native_interval, rows[0][0], split_key) == [(9, label_marker)]
+        assert read_mixed(native_interval, split_key, "zz") == [(11, rows[0][2])]
+        assert read_mixed(native_prefix, "0", "0!-%") == [(9, label_marker)]
+        assert read_mixed(native_prefix, "z", "z-__per") == [(11, rows[0][2])]
+        assert read_mixed(native_prefix, "", "z-!%") == [(9, None), (11, None)]
+        assert read_mixed(native_prefix, "", "0%") == [(9, label_marker), (11, None)]
+        assert read_mixed(native_prefix, "missing", "%") == []
+        assert read_mixed(native_slice) == [(9, 13)]
+        assert read_mixed(native_slice, "z-", "z") == [(11, 15)]
+        assert read_mixed(native_slice, "0-", "0-") == [(9, None)]
+        assert read_mixed(native_slice, "0", "0") == []
+        assert read_mixed(native_slice, None, "0") == []
+        assert read_mixed(native_guarded, rows[-1][0], rows[0][0]) == [(9,), (11,)]
         # Reversing the keys leaves the span unchanged but rejects both rows.
-        assert native_guarded(rows[0][0], rows[-1][0]) == []
-        assert native_guarded(rows[-1][0], rows[-1][0]) == [(11,)]
-        assert native_guarded(None, rows[0][0]) == [(9,)]
-        assert native_guarded("!", "zz") == []
+        assert read_mixed(native_guarded, rows[0][0], rows[-1][0]) == []
+        assert read_mixed(native_guarded, rows[-1][0], rows[-1][0]) == [(11,)]
+        assert read_mixed(native_guarded, None, rows[0][0]) == [(9,)]
+        assert read_mixed(native_guarded, "!", "zz") == []
         expected_digests = [
             (9, hashlib.sha256(label_marker).digest()),
             (11, hashlib.sha256(rows[0][2]).digest()),
         ]
         for lookup in digest_reads:
-            assert lookup(rows[-1][0], rows[0][0]) == expected_digests
-            assert lookup(rows[-1][0], rows[-1][0]) == expected_digests[1:]
+            assert read_mixed(lookup, rows[-1][0], rows[0][0]) == expected_digests
+            assert read_mixed(lookup, rows[-1][0], rows[-1][0]) == expected_digests[1:]
             # The bounding interval spans both rows, but neither key is listed.
-            assert lookup("!", "zz") == []
-        assert joined_private(both=True) == [
+            assert read_mixed(lookup, "!", "zz") == []
+        assert read_mixed(joined_private, both=True) == [
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
         ]
-        assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
-        assert mixed_chain(split_key) == []
-        assert mixed_chain(rows[-1][0]) == [(11, rows[-1][2], rows[0][2])]
-        assert optional_mixed_chain(rows[0][0]) == [(9, rows[0][2], 13)]
-        assert optional_mixed_chain(split_key) == []
-        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
-        assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
-        assert shared_native_key(split_key) == []
-        assert shared_native_key(rows[-1][0]) == [(11, rows[-1][2])]
+        assert read_mixed(mixed_chain, rows[0][0]) == [(9, rows[0][2], label_marker)]
+        assert read_mixed(mixed_chain, split_key) == []
+        assert read_mixed(mixed_chain, rows[-1][0]) == [(11, rows[-1][2], rows[0][2])]
+        assert read_mixed(optional_mixed_chain, rows[0][0]) == [(9, rows[0][2], 13)]
+        assert read_mixed(optional_mixed_chain, split_key) == []
+        assert read_mixed(optional_mixed_chain, rows[-1][0]) == [
+            (11, rows[-1][2], None)
+        ]
+        assert read_mixed(shared_native_key, rows[0][0]) == [(9, rows[0][2])]
+        assert read_mixed(shared_native_key, split_key) == []
+        assert read_mixed(shared_native_key, rows[-1][0]) == [(11, rows[-1][2])]
 
         # A decrypt grant does not authorize a read on the mapping table.
         change_grant(6, grant=True)
@@ -12090,34 +13383,37 @@ def test_clustered_managed_relational_range_reads(
         check_link_denied()
         check_composite_denied()
         change_grant(5, grant=True)
-        check_links(read_once)
+        check_links()
         # Both inputs exceed the sparse-key estimate. JSON escaping alone
         # pushes the second one over the owner request limit. Falling back
         # to a private point read would incorrectly return an empty result.
         filter_bytes = 384 * 1024
         large_reference = "x" * filter_bytes
-        assert filtered_link(identity_link[1]) == [(identity_link[2],)]
-        assert filtered_link(large_reference) == []
+        assert read_mixed(filtered_link, identity_link[1]) == [(identity_link[2],)]
+        assert read_mixed(filtered_link, large_reference) == []
         with pytest.raises(psycopg.errors.ProgramLimitExceeded):
             filtered_link("\x01" * filter_bytes)
-        assert filtered_link(identity_link[1]) == [(identity_link[2],)]
+        assert read_mixed(filtered_link, identity_link[1]) == [(identity_link[2],)]
         change_grant(6, grant=False)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             filtered_link(large_reference)
         _managed_sql_check(record_property, "bounded-filtered-point")
         check_link_denied()
         check_composite_denied()
-        assert public_links() == expected_links
-        assert optional_links(rows[0][0]) == [expected_links[0], (11, "0-link", None)]
+        assert read_mixed(public_links) == expected_links
+        assert read_mixed(optional_links, rows[0][0]) == [
+            expected_links[0],
+            (11, "0-link", None),
+        ]
         change_grant(6, grant=True)
-        check_links(read_once)
-        assert hidden_order() == (
+        check_links()
+        assert read_mixed(hidden_order) == (
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
-        assert matched_ids() == expected_matches
+        assert read_mixed(matched_ids) == expected_matches
         # A column grant cannot replace the source table's reader role.
         # Keep the prepared statement open across both catalog changes.
-        assert computed_mixed_outer() == [(9, "label-only"), (11, None)]
+        assert read_mixed(computed_mixed_outer) == [(9, "label-only"), (11, None)]
         change_grant(3, grant=False)
         try:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -12134,31 +13430,33 @@ def test_clustered_managed_relational_range_reads(
         finally:
             change_grant(3, grant=True)
         check_computed_keys()
-        assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
-        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
-        assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
-        assert label_pairs() == expected_pairs
+        assert read_mixed(mixed_chain, rows[0][0]) == [(9, rows[0][2], label_marker)]
+        assert read_mixed(optional_mixed_chain, rows[-1][0]) == [
+            (11, rows[-1][2], None)
+        ]
+        assert read_mixed(shared_native_key, rows[0][0]) == [(9, rows[0][2])]
+        assert read_mixed(label_pairs) == expected_pairs
         check_distinct()
-        assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
-        assert mixed_using() == [(9, "label-only")]
-        assert public_star() == [(13,), (15,)]
-        assert natural_star() == [(9, "0-lower", 9)]
-        assert qualified_star() == [(9, 9)]
-        assert star_with_explicit_key() == [(9, b"public-code")]
-        assert natural_count() == [(0,)]
-        assert mixed_natural() == [(9, "label-only", b"public-code")]
-        assert sorted(mixed_natural_hidden()) == [
+        assert read_mixed(using_rows) == [(rows[0][2], "0-lower", "z-upper")]
+        assert read_mixed(mixed_using) == [(9, "label-only")]
+        assert read_mixed(public_star) == [(13,), (15,)]
+        assert read_mixed(natural_star) == [(9, "0-lower", 9)]
+        assert read_mixed(qualified_star) == [(9, 9)]
+        assert read_mixed(star_with_explicit_key) == [(9, b"public-code")]
+        assert read_mixed(natural_count) == [(0,)]
+        assert read_mixed(mixed_natural) == [(9, "label-only", b"public-code")]
+        assert sorted(read_mixed(mixed_natural_hidden)) == [
             ("0-lower", None),
             ("label-only", 9),
             ("y-duplicate", None),
             ("z-upper", None),
         ]
         check_mixed_outer()
-        assert mixed_key_rows() == [(9, "label-only")]
-        assert mixed_key_rows(composite=True) == [(9, "label-only")]
+        assert read_mixed(mixed_key_rows) == [(9, "label-only")]
+        assert read_mixed(mixed_key_rows, composite=True) == [(9, "label-only")]
         # The only equal protected pair has different public IDs.
         assert (
-            reads.execute(hidden_keys + " AND l._id = r._id", prepare=True).fetchall()
+            read_select(hidden_keys + " AND l._id = r._id", prepare=True).fetchall()
             == []
         )
         with (
@@ -12175,9 +13473,9 @@ def test_clustered_managed_relational_range_reads(
                 "SELECT DISTINCT ON (notes) visits FROM range_labels ORDER BY notes"
             )
         for analyze in (False, True):
-            explain_mixed(analyze)
+            read_mixed(explain_mixed, analyze)
         change_grant(4, grant=False)
-        assert public_links() == expected_links
+        assert read_mixed(public_links) == expected_links
         check_link_denied()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             optional_links(split_key)
@@ -12200,7 +13498,7 @@ def test_clustered_managed_relational_range_reads(
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        assert public_star() == [(13,), (15,)]
+        assert read_mixed(public_star) == [(13,), (15,)]
         for query in (
             matched_ids,
             computed_matches,
@@ -12296,15 +13594,15 @@ def test_clustered_managed_relational_range_reads(
             hidden_order()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
-        assert joined_private() == expected_private
-        assert payload_only() == [(data,) for _, _, data in rows]
+        assert read_mixed(joined_private) == expected_private
+        assert read_mixed(payload_only) == [(data,) for _, _, data in rows]
         wrong_password = secrets.token_hex(24)
         with pytest.raises(psycopg.Error) as rejected:
             packet_only(wrong_password)
         assert rejected.value.sqlstate == "39000"
         assert wrong_password not in str(rejected.value)
-        assert packet_only() == [(pgp_bytes,)]
-        assert open_packet(encrypt_packet()) == rows[0][2]
+        assert read_mixed(packet_only) == [(pgp_bytes,)]
+        assert open_packet(read_mixed(encrypt_packet)) == rows[0][2]
 
         # A decrypt grant permits streaming, but does not make protected
         # cells eligible for a held cursor's materialized result.
@@ -12329,24 +13627,24 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 cursor.execute("FETCH ALL FROM held_public")
             change_grant(0, grant=True)
-        assert private_rows() == rows
+        assert read_mixed(private_rows) == rows
 
         # The exclusive bound at the start of the upper shard skips it.
         bounded = (
             "SELECT _id, visits, notes FROM range_records "
             "WHERE _id >= %s AND _id <= %s AND _id < %s"
         )
-        assert reads.execute(
+        assert read_select(
             bounded, ("0-lower", split_key, split_key), prepare=True
         ).fetchall() == [rows[0]]
         assert (
-            reads.execute(
+            read_select(
                 bounded, (split_key, "z-upper", "z-upperx"), prepare=True
             ).fetchall()
             == rows[1:]
         )
         assert (
-            reads.execute(
+            read_select(
                 bounded, (split_key, "z-upper", split_key), prepare=True
             ).fetchall()
             == []
@@ -12362,12 +13660,12 @@ def test_clustered_managed_relational_range_reads(
             (split_key, split_key, []),
         ):
             assert (
-                reads.execute(reversed_bounds, (lower, upper), prepare=True).fetchall()
+                read_select(reversed_bounds, (lower, upper), prepare=True).fetchall()
                 == expected
             )
 
         for key in ("0-lower", split_key, "z-upper", "missing", None):
-            assert reads.execute(
+            assert read_select(
                 "SELECT _id, visits, notes FROM range_records "
                 "WHERE _id IS NOT DISTINCT FROM %s",
                 (key,),
@@ -12385,7 +13683,7 @@ def test_clustered_managed_relational_range_reads(
                 f"WHERE {predicate} ORDER BY _id"
             )
             for prefix in ("0-", split_key, "z-", "missing", ""):
-                assert reads.execute(
+                assert read_select(
                     prefix_query, (prefix,), prepare=True
                 ).fetchall() == [row for row in rows if row[0].startswith(prefix)]
 
@@ -12405,7 +13703,7 @@ def test_clustered_managed_relational_range_reads(
                 )
 
             for prefix in ("", "0", "0-", part(split_key), "z-", "missing"):
-                assert reads.execute(query, (prefix,), prepare=True).fetchall() == [
+                assert read_select(query, (prefix,), prepare=True).fetchall() == [
                     row for row in rows if part(row[0]) == prefix
                 ]
 
@@ -12421,7 +13719,7 @@ def test_clustered_managed_relational_range_reads(
                     ("0-lower", "z-upper"),
                     ("z-", "z-"),
                 ):
-                    assert reads.execute(
+                    assert read_select(
                         window, (lower, upper), prepare=True
                     ).fetchall() == [
                         row for row in rows if lower < part(row[0]) <= upper
@@ -12436,7 +13734,7 @@ def test_clustered_managed_relational_range_reads(
                 (part(split_key), part(split_key)),
                 ("missing", "other"),
             ):
-                assert reads.execute(alternatives, parts, prepare=True).fetchall() == [
+                assert read_select(alternatives, parts, prepare=True).fetchall() == [
                     row for row in rows if part(row[0]) in parts
                 ]
 
@@ -12452,7 +13750,7 @@ def test_clustered_managed_relational_range_reads(
             ("ILIKE", "Z-%", rows[-1:]),
         ):
             assert (
-                reads.execute(
+                read_select(
                     f"SELECT _id, visits, notes FROM range_records WHERE _id {operator} %s ORDER BY _id",
                     (pattern,),
                     prepare=True,
@@ -12469,7 +13767,7 @@ def test_clustered_managed_relational_range_reads(
             ("missing!", None, []),
         ):
             assert (
-                reads.execute(
+                read_select(
                     "SELECT _id, visits, notes FROM range_records "
                     "WHERE _id LIKE %s ESCAPE %s ORDER BY _id",
                     (pattern, escape),
@@ -12576,6 +13874,9 @@ def test_clustered_managed_relational_range_reads(
             assert not more and not examined and not payload
             return token
 
+        # Warm the same parameterized statement just before the revision
+        # changes so the other SQL probes cannot evict its prepared plan.
+        check_hidden_group_granted()
         # Revoke between capture and the first page. The direct voter has
         # no SQL principal and must derive the same new revision as pgwire.
         stale = open_lease()
@@ -12594,6 +13895,7 @@ def test_clustered_managed_relational_range_reads(
             denied.status_code == 409 and "CatalogGenerationChanged" in denied.text
         ), denied.text
         retained({"close": stale}).raise_for_status()
+        check_hidden_group_revoked()
         change_grant(2, grant=True)
         routes = [point_route(lookup) for lookup in lookups]
         upper_route = routes[1]
@@ -12601,6 +13903,7 @@ def test_clustered_managed_relational_range_reads(
             upper_route["publication"]["grant_revision"]
             > revoked["publication"]["grant_revision"]
         )
+        check_hidden_group_granted()
         denied = retained({"open": {}})
         assert (
             denied.status_code == 409 and "CatalogGenerationChanged" in denied.text
@@ -12822,9 +14125,9 @@ def test_clustered_managed_relational_range_reads(
                 with reads.cursor(binary=True) as cursor:
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         next(cursor.stream(load_query, binary=True))
-                assert public_rows() == [("z-upper", 5)]
+                assert read_mixed(public_rows) == [("z-upper", 5)]
                 change_grant(2, grant=True)
-                assert private_rows() == rows
+                assert read_mixed(private_rows) == rows
             if wide_join:
                 change_grant(4, grant=True)
 
@@ -12848,10 +14151,10 @@ def test_clustered_managed_relational_range_reads(
                 # own row can match it, including after leader replacement.
                 expected_pairs.extend((key, key) for key in extra_keys)
                 expected_pairs.sort()
-                assert label_pairs() == expected_pairs
+                assert read_mixed(label_pairs) == expected_pairs
                 check_mixed_outer(extra_keys)
-                assert full_residual() == expected_full
-                assert wide_outer() == expected_outer
+                assert read_mixed(full_residual) == expected_full
+                assert read_mixed(wide_outer) == expected_outer
 
                 def wide_ordered():
                     return reads.execute(
@@ -12876,7 +14179,7 @@ def test_clustered_managed_relational_range_reads(
                         (load_key(1), None),
                     ]
                 )
-                assert wide_ordered() == expected_top
+                assert read_mixed(wide_ordered) == expected_top
                 # Observe the private query directory while the server owns
                 # the unlinked files. A clean directory afterward is also
                 # possible when execution stays entirely in memory.
@@ -12926,11 +14229,11 @@ def test_clustered_managed_relational_range_reads(
                     if dense_join
                     else [(1, -load_rows), (load_rows - 1, -1)]
                 )
-                assert wide_partition() == expected_partition
-                assert wide_conditional() == expected_conditional
+                assert read_mixed(wide_partition) == expected_partition
+                assert read_mixed(wide_conditional) == expected_conditional
                 assert not list(spill_root.iterdir())
                 expected_groups = [(1, -i) for i in range(load_rows, 0, -1)]
-                assert sorted(wide_groups()) == expected_groups
+                assert sorted(read_mixed(wide_groups)) == expected_groups
                 assert not list(spill_root.iterdir())
                 if repetitions:
                     # The observed run warms the prepared statement. Time only
@@ -13002,7 +14305,7 @@ def test_clustered_managed_relational_range_reads(
             assert expired_page.status_code == 409, expired_page.text
             expired = retained({"close": abandoned})
             assert expired.status_code == 409, expired.text
-            assert private_rows() == rows
+            assert read_mixed(private_rows) == rows
 
             # The cancellation and revocation drills advanced the publication
             # revision. Sign the election probes against the current routes,
@@ -13031,88 +14334,47 @@ def test_clustered_managed_relational_range_reads(
                 timeout_s=30,
             )
             assert successor is not None, cluster.debug_logs()
-        assert public_rows() == [("z-upper", 5)]
-        assert private_rows() == rows
 
-        # Native scores and managed labels have their own Raft elections.
-        # Probing range_records does not establish read readiness for
-        # those groups. Routes can change after the first successful read.
-        # Only retry whole read-only statements explicitly marked retryable.
-        def read_after_election(query):
-            last_error = None
-            attempts = 0
-            offsets = _managed_log_offsets(cluster)
-            started = time.monotonic()
+        # Records, labels and native scores have independent elections. Each
+        # positive query opens a new read, even on a warmed prepared plan.
+        # Never repeat the surrounding assertions, grants or denial probes.
+        after_election = True
 
-            def attempt():
-                nonlocal last_error, attempts
-                attempts += 1
-                try:
-                    return query()
-                except psycopg.errors.QueryCanceled as exc:
-                    # Cancellation is terminal. Preserve bounded diagnostics
-                    # before the disposable volume is detached at teardown.
-                    exc.add_note(
-                        f"{query.__name__} canceled on attempt {attempts} after "
-                        f"{time.monotonic() - started:.1f}s, diagnostics={_managed_error_classes(offsets)}"
-                    )
-                    raise
-                except psycopg.errors.TooManyConnections as exc:
-                    if (
-                        json.loads(exc.diag.message_detail or "{}").get("retryable")
-                        is not True
-                    ):
-                        raise
-                    last_error = exc
-                    return None
-
-            result = wait_until(
-                attempt,
-                ready_when=lambda value: value is not None,
-                timeout_s=30,
-            )
-            if result is None and last_error is not None:
-                last_error.add_note(
-                    f"{query.__name__} failed after {attempts} attempts in "
-                    f"{time.monotonic() - started:.1f}s, diagnostics={_managed_error_classes(offsets)}"
-                )
-                raise last_error
-            if attempts > 1:
-                print(f"Post-election read {query.__name__} took {attempts} attempts")
-            return result
-
-        assert read_after_election(mixed_rows) == expected_mixed
-        assert read_after_election(lambda: late_rank(0)) == expected_private[-1:]
-        assert read_after_election(lambda: aliased_rank(3)) == [(rows[-1][2],)]
-        assert read_after_election(joined_private) == expected_private
-        assert read_after_election(joined_rows) == expected_join
+        assert read_mixed(public_rows) == [("z-upper", 5)]
+        assert read_mixed(private_rows) == rows
+        assert read_mixed(mixed_rows) == expected_mixed
+        assert read_mixed(late_rank, 0) == expected_private[-1:]
+        assert read_mixed(aliased_rank, 3) == [(rows[-1][2],)]
+        assert read_mixed(joined_private) == expected_private
+        assert read_mixed(joined_rows) == expected_join
         check_private_keys()
-        read_after_election(check_nested_reads)
-        assert read_after_election(protected_cast_group) == grouped
-        assert read_after_election(explain_sparse)
+        check_nested_reads()
+        assert read_mixed(protected_cast_group) == grouped
+        assert read_mixed(explain_sparse)
         change_grant(4, grant=True)
-        check_links(read_after_election)
-        assert read_after_election(native_slice) == [(9, 13)]
-        assert matched_ids() == expected_matches
-        check_computed_keys(read_mixed=read_after_election)
-        assert label_pairs() == expected_pairs
-        check_distinct(read_mixed=read_after_election)
-        check_mixed_outer(
-            extra_keys if wide_join else (), read_mixed=read_after_election
-        )
+        check_links()
+        assert read_mixed(native_slice) == [(9, 13)]
+        assert read_mixed(matched_ids) == expected_matches
+        check_computed_keys()
+        assert read_mixed(label_pairs) == expected_pairs
+        check_distinct()
+        check_mixed_outer(extra_keys if wide_join else ())
         if wide_join:
             # Each aggregate opens its own consistent read, even when a
             # preceding prepared query succeeded on the same connection.
-            assert read_after_election(wide_outer) == expected_outer
-            assert read_after_election(wide_ordered) == expected_top
-            assert sorted(read_after_election(wide_groups)) == expected_groups
-            assert read_after_election(wide_partition) == expected_partition
-            assert read_after_election(wide_conditional) == expected_conditional
+            assert read_mixed(wide_outer) == expected_outer
+            assert read_mixed(wide_ordered) == expected_top
+            assert sorted(read_mixed(wide_groups)) == expected_groups
+            assert read_mixed(wide_partition) == expected_partition
+            assert read_mixed(wide_conditional) == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
+        check_hidden_group_granted()
         change_grant(2, grant=False)
+        check_hidden_group_revoked()
+        _managed_sql_check(record_property, "hidden-group-grants")
         check_link_denied()
         check_composite_denied()
-        assert read_after_election(public_links) == expected_links
+        assert read_mixed(public_links) == expected_links
         _managed_sql_check(record_property, "mixed-mapping-grants")
         _managed_sql_check(record_property, "composite-mapping-grants")
         check_bare_denied()
@@ -13121,7 +14383,7 @@ def test_clustered_managed_relational_range_reads(
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 explain_mixed(analyze)
-        assert label_pairs() == expected_pairs
+        assert read_mixed(label_pairs) == expected_pairs
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             ambiguous_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -13180,12 +14442,17 @@ def test_clustered_managed_relational_range_reads(
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
-        assert read_after_election(mixed_conditional) == [(11, None), (9, 13)]
+        assert read_mixed(mixed_conditional) == [(11, None), (9, 13)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_truth_tests()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_branch()
-        assert projected_label() == [(9, False), (13, True), (15, False), (42, True)]
+        assert read_mixed(projected_label) == [
+            (9, False),
+            (13, True),
+            (15, False),
+            (42, True),
+        ]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             boolean_join_filter()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -13204,13 +14471,13 @@ def test_clustered_managed_relational_range_reads(
         for query in (grouped_predicate, distinct_predicate, ordered_predicate):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
-        assert read_after_election(mixed_predicate_order) == [(11,), (9,)]
-        assert read_after_election(mixed_ordered_scores) == ([11, 9],)
-        assert read_after_election(mixed_percentiles) == expected_percentiles
-        assert shadowed_order() == [(9,), (15,), (13,), (42,)]
-        assert read_after_election(mixed_boolean_filter) == [(9,)]
-        assert branch_residual() == [("0-lower",), ("z-upper",)]
-        assert read_after_election(mixed_residual) == [(11,)]
+        assert read_mixed(mixed_predicate_order) == [(11,), (9,)]
+        assert read_mixed(mixed_ordered_scores) == ([11, 9],)
+        assert read_mixed(mixed_percentiles) == expected_percentiles
+        assert read_mixed(shadowed_order) == [(9,), (15,), (13,), (42,)]
+        assert read_mixed(mixed_boolean_filter) == [(9,)]
+        assert read_mixed(branch_residual) == [("0-lower",), ("z-upper",)]
+        assert read_mixed(mixed_residual) == [(11,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -13228,7 +14495,7 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
         _managed_sql_check(record_property, "decrypt-revoked")
-        assert public_rows() == [("z-upper", 5)]
+        assert read_mixed(public_rows) == [("z-upper", 5)]
         _managed_sql_check(record_property, "public-retained")
 
     markers = (

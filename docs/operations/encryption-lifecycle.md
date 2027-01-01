@@ -233,6 +233,13 @@ replica restore verification or stopped-voter inspection. It rechecks
 the same deadline between managed inventory calls, after syncing the
 temporary checkpoint and between batches of retained-copy checks.
 
+The archive rewrap, rekey and local restore staging commands also receive
+the time remaining after scratch setup and admission. Their native
+`--deadline-ms` allows a stop between batches. The controller reserves
+up to 250 ms for startup and cleanup and keeps the original hard deadline
+even if the native process stalls. A job submitted to the cluster can
+outlive a controller turn.
+
 An adapter already writing a batch keeps its lease until the command
 finishes or reaches its hard deadline. Stopping a verification read does
 not undo an earlier write. If you receive `interrupted`, reach the
@@ -267,7 +274,12 @@ therefore leave a claim without authorizing the controller to accept an
 existing destination or a missing predecessor. A lost reply after dispatch
 requires the same verified inputs and reconciliation of the recorded write.
 The private intent stays in the authenticated checkpoint until the turn
-commits. For operations with a live admission guard, the controller holds
+commits. If a restore reply is lost, the first recovery poll starts at the
+newest job. A paginated search records the pending dispatch with its cursor
+so a retry or pause cannot discard the authority to reconcile that job.
+A matching observer result before dispatch cannot authorize adoption.
+
+For operations with a live admission guard, the controller holds
 it until the receipt is committed. It checks the guard again after syncing
 the staged receipt and before replacing the claim. If leadership changes
 during that interval, fetch the latest checkpoint and have the new owner

@@ -1089,6 +1089,14 @@ const MountedApplyGate = struct {
     }
 };
 
+fn expectSlotBoundDecision(replica: anytype, index: u64) !void {
+    const peer = &replica.peer;
+    try peer.mutex.lock(peer.io);
+    defer peer.mutex.unlock(peer.io);
+    const decision = try replica.log.committedPosition(index);
+    try std.testing.expect(try replica.log.matchesCommittedSlotBound(index, decision.value));
+}
+
 test "QuePaxa routed rows survive a linked owner restart" {
     // This fixture invokes the linked native storage path directly while
     // another peer is inside checkpoint apply. Use the same stack budget
@@ -1700,7 +1708,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 try std.testing.expectEqual(1, try old.submit(983, "", rng.random(), 32));
                 try old.applyThrough(1, &statement_sink, 1);
                 const original_reads = survivor.readSafetyBarrier();
-                retained_statement = try original_reads.vtable.capture_frozen.?(original_reads.ptr, successor_group);
+                retained_statement = try original_reads.captureFrozen(successor_group);
                 try original_reads.vtable.validate_frozen.?(original_reads.ptr, successor_group, retained_statement.?, null, .none);
                 const last = try old.reconfigurePlanned(&cfg.members, try plan.digest(), rng.random(), 32);
                 successor_cut = .{ .index = last, .hash = try old_log.prefixHash(last) };
@@ -2614,6 +2622,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             const worker_io = worker.io();
             var publication = try worker_io.concurrent(Publisher.run, .{ second_replica, a, right_fence, publish, replacement });
             try publication.await(worker_io);
+            try expectSlotBoundDecision(second_replica, try second_replica.appliedIndex());
             var published = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/zulu?consistency=read_index" });
             defer published.deinit(a);
             try std.testing.expectEqual(@as(u16, 200), published.status);
@@ -6006,7 +6015,9 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.UnsupportedTableCommand, voters[0].table_host.batchOwned(a, fence, binding.table, request, .none, original));
         const read = voters[0].table_host.readSafetyBarrier();
         try std.testing.expectError(error.ReadUnavailable, read.waitReadSafe(group, "hidden-destination"));
-        try std.testing.expectError(error.ReadUnavailable, read.vtable.capture_frozen.?(read.ptr, group));
+        // A hidden destination cannot serve even with an uncontended driver.
+        try std.testing.expectError(error.ReadUnavailable, read.vtable.try_capture_frozen.?(read.ptr, group));
+        try std.testing.expectError(error.ReadUnavailable, read.captureFrozen(group));
         try std.testing.expectEqual(original.generation, try voters[0].replica.appliedIndex());
 
         const baseline: app.db.types.SplitReplicationContext = .{
@@ -7027,6 +7038,10 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(.installed, try successor.baselinePhase(group));
             const installed = try successor.observeStatement(request);
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
+            // A drain and its matching installation survive compaction
+            // without allocating client receipts in either configuration.
+            try expectSlotBoundDecision(voters[1].replica, committed.index);
+            try expectSlotBoundDecision(voters[1].replica, installed.proof.applied_index);
             try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);
             try std.testing.expectEqual(recovered.primary_root, installed.observed.progress.binding.root);
             // Simulate recovery from the previous owner selection after
@@ -7078,6 +7093,12 @@ const QuePaxaWorkHandoff = struct {
             stale = installed;
             stale.proof.quepaxa.?.prefix[0] ^= 1;
             try std.testing.expectError(error.PrefixChanged, successor.submitStatement(client_read, stale, action));
+            const receipt_voter = voters[1].replica;
+            const prior_requests = count: {
+                try receipt_voter.peer.mutex.lock(io);
+                defer receipt_voter.peer.mutex.unlock(io);
+                break :count receipt_voter.log.indexedRequestCount();
+            };
             const written = try successor.submitStatement(client_read, installed, action);
             try std.testing.expectEqual(installed.proof.applied_index + 1, written);
             try first_order.requireRows();
@@ -7193,6 +7214,23 @@ const QuePaxaWorkHandoff = struct {
                     try std.testing.expectEqual(closed + 3, try voter.replica.appliedIndex());
                 }
             }
+            // A busy timeline can close continuously without client traffic.
+            // Neither closes nor anonymous writes may create durable lookup
+            // keys. Both client identities still have to survive every close.
+            {
+                try receipt_voter.peer.mutex.lock(io);
+                defer receipt_voter.peer.mutex.unlock(io);
+                const log = &receipt_voter.log;
+                const first = (try log.committedRequest(first_order.id)) orelse return error.MissingFirstReceipt;
+                const second = (try log.committedRequest(4552)) orelse return error.MissingSecondReceipt;
+                try std.testing.expectEqual(written, first.index);
+                try std.testing.expectEqual(closed + 2, second.index);
+                try std.testing.expectEqual(prior_requests + 2, log.indexedRequestCount());
+                for ([_]u64{ physical, closed, closed + 1, closed + 3 }) |index| {
+                    const decision = try log.committedPosition(index);
+                    try std.testing.expect(try log.matchesCommittedSlotBound(index, decision.value));
+                }
+            }
             const idle = try successor.observeStatement(request);
             try std.testing.expectEqual(closed + 3, idle.proof.applied_index);
             try std.testing.expectEqual(local.storage_statement_read_fence.timeline.Time.tick(next_second), idle.observed.progress.progress.closed);
@@ -7227,7 +7265,53 @@ const QuePaxaWorkHandoff = struct {
             };
             try voters[1].expectRow(io, "{\"count\":5}");
             {
-                // A real prepared intent rejects the first write at ordered
+                // Only doc is locked. A rejected combined increment must not
+                // make either caller ambiguous or double-apply its neighbor.
+                const seed: app.db.types.BatchRequest = .{
+                    .writes = &.{.{ .key = "neighbor", .value = "{\"count\":0}" }},
+                    .source_producer = .ordinary,
+                    .sync_level = .write,
+                };
+                try writer.batchGroupRoutedWithCancellation(a, request.fence, binding.table, seed, .none);
+                const neighbor: app.db.types.BatchRequest = .{
+                    .transforms = &.{.{ .key = "neighbor", .operations = identified.transforms[0].operations }},
+                    .source_producer = .ordinary,
+                    .sync_level = .write,
+                };
+                // Transforms discover the intent while preparing their
+                // postimages. Blind writes only discover it at ordered apply.
+                const replacement: app.db.types.BatchRequest = .{
+                    .writes = &.{.{ .key = "neighbor", .value = "{\"count\":2}" }},
+                    .source_producer = .ordinary,
+                    .sync_level = .write,
+                };
+                var rejected_write: [1]app.db.types.BatchWrite = undefined;
+                for ([_]bool{ false, true }) |blind| {
+                    const blocked = if (blind) batch("{\"count\":7}", &rejected_write) else identified;
+                    const other = if (blind) replacement else neighbor;
+                    const before = try voters[1].replica.appliedIndex();
+                    var hold = try mounted.TableHost.HeldStatementQueue.hold(successor, group);
+                    defer hold.release();
+                    const submit = @TypeOf(writer).batchGroupRoutedWithCancellation;
+                    var locked = try io.concurrent(submit, .{ writer, a, request.fence, binding.table, blocked, .none });
+                    defer locked.cancel(io) catch {};
+                    var adjacent = try io.concurrent(submit, .{ writer, a, request.fence, binding.table, other, .none });
+                    defer adjacent.cancel(io) catch {};
+                    try hold.waitForPair();
+                    hold.release();
+                    try std.testing.expectError(error.IntentConflict, locked.await(io));
+                    try adjacent.await(io);
+                    // A rejected combined blind write and both individual
+                    // decisions must consume three slots. Preparation failures
+                    // leave just the successful increment in the log.
+                    const slots: u64 = if (blind) 3 else 1;
+                    try std.testing.expectEqual(before + slots, try voters[1].replica.appliedIndex());
+                    try voters[1].expectRow(io, "{\"count\":5}");
+                    try voters[1].expectRowInGroup(io, group, "neighbor", if (blind) "{\"count\":2}" else "{\"count\":1}");
+                }
+            }
+            {
+                // A real prepared intent rejects the identified write at ordered
                 // apply. Its public receipt survives a change in graph policy.
                 const key = local.api_operation.ShardWriteIdentity{ .group = group, .id = 4554 };
                 var conflicting_row: [1]app.db.types.BatchWrite = undefined;
@@ -7463,6 +7547,16 @@ const QuePaxaWorkHandoff = struct {
                     cursor.statement.?.prefix.hash[0] ^= 1;
                     try std.testing.expectError(error.PrefixChanged, successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed));
                     cursor.statement = first.statement;
+                    // The unrelated write survived the ownership change and
+                    // belongs to the same certified split cut as the commit.
+                    var second = try successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed);
+                    defer second.deinit(a);
+                    try std.testing.expectEqual(first.index, second.index);
+                    try std.testing.expectEqualDeep(first.statement, second.statement);
+                    try std.testing.expectEqual(1, second.rows.entries.len);
+                    try std.testing.expectEqualStrings("neighbor", second.rows.entries[0].key);
+                    try std.testing.expectEqualStrings("{\"count\":2}", second.rows.entries[0].value);
+                    cursor.after_key = second.rows.entries[0].key;
                     var last = try successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed);
                     defer last.deinit(a);
                     try std.testing.expectEqual(0, last.rows.entries.len);
@@ -7546,14 +7640,35 @@ const QuePaxaWorkHandoff = struct {
         forged.decision ^= 1;
         try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
         const read = successor.readSafetyBarrier();
-        const retained = try read.vtable.capture_frozen.?(read.ptr, group);
+        // An applier can hold the driver while waiting for the storage
+        // fence. A ranked capture must return busy immediately, while
+        // callers requiring a proof must still fail closed.
+        {
+            const driver = &voters[1].replica.peer;
+            try driver.mutex.lock(io);
+            defer driver.mutex.unlock(io);
+            try std.testing.expect(try read.vtable.try_capture_frozen.?(read.ptr, group) == null);
+            try std.testing.expectError(error.ReadUnavailable, read.captureFrozen(group));
+        }
+        const retained = try read.captureFrozen(group);
+        try std.testing.expectEqualDeep(retained, (try read.vtable.try_capture_frozen.?(read.ptr, group)).?);
+        const LaggingProjection = struct {
+            index: u64,
+
+            pub fn appliedIndex(self: @This(), _: u64) !u64 {
+                return self.index;
+            }
+        };
+        // With the lock released, a real apply gap still requires repair.
+        try std.testing.expect(retained.applied_index != 0);
+        try std.testing.expectError(error.ReadUnavailable, voters[1].replica.peer.tryCaptureFrozenPrefix(LaggingProjection{ .index = retained.applied_index - 1 }));
         const observe = read.vtable.published_prefix.?;
         try std.testing.expectEqualDeep(retained, try observe(read.ptr, group, null));
         try read.vtable.validate_frozen.?(read.ptr, group, retained, null, .none);
         try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
         try voters[2].expectRow(io, "{\"count\":2}");
 
-        const captured = try read.vtable.capture_frozen.?(read.ptr, group);
+        const captured = try read.captureFrozen(group);
         try std.testing.expectEqual(try voters[1].replica.appliedIndex(), captured.applied_index);
         try std.testing.expect(captured.applied_index > retained.applied_index);
         try read.validateRetainedProof(group, retained, null, .none);
@@ -8044,7 +8159,12 @@ const QuePaxaWorkHandoff = struct {
             defer journal.close();
             var log = try Log.create(a, &journal, cfg);
             defer log.deinit();
-            try candidate.publish(io, claim.dir);
+            const wal_dir = try stage.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+            defer wal_dir.close(io);
+            try candidate.publish(io, claim.dir, &.{
+                .journal = try voter_wal.JournalPin.capture(io, wal_dir, true),
+                .snapshot = try stage.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }),
+            });
             break :blk candidate;
         };
         try std.testing.expectError(error.ReplicaAlreadyParticipated, Replica.stageRaftImport(a, io, target.node, &target.machine, bundle));

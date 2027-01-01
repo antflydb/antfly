@@ -35,6 +35,10 @@ pub const Options = struct {
     }
 };
 
+/// Probe another voter before a slow first contact consumes the read
+/// budget. Mutation dispatch uses its own delivery evidence.
+pub const initial_read_probe_ms: u32 = 500;
+
 pub fn attemptDeadline(now_ns: u64, deadline_ns: u64, attempts_remaining: usize) u64 {
     if (now_ns >= deadline_ns) return deadline_ns;
     const divisor: u64 = @intCast(@max(attempts_remaining, 1));

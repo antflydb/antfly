@@ -24,6 +24,7 @@ import pytest
 
 from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_journals import (
+    SNAPSHOT_NAME,
     TRANSFER_NAMES,
     check_result_journals,
     confirmed_learner_progress,
@@ -86,8 +87,11 @@ def test_voter_transfer_names_match_native_storage():
         *src.glob("data/quepaxa*.zig"),
         *src.glob("metadata/quepaxa*.zig"),
     ):
-        for name in re.findall(r'"(quepaxa-[a-z0-9.-]+)"', path.read_text()):
-            if name.endswith(".partial"):
+        source = path.read_text()
+        for suffix in re.findall(r'\bsnapshot_name\s*\+\+\s*"(\.[a-z0-9.-]+)"', source):
+            names.add(SNAPSHOT_NAME + suffix)
+        for name in re.findall(r'"(quepaxa-[a-z0-9.-]+)"', source):
+            if name.endswith((".partial", ".rewrap")):
                 names.add(name)
             elif any(kind in name for kind in ("snapshot", "archive", "learner")):
                 if re.search(r"\.v[0-9]+$", name):

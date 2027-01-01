@@ -52,6 +52,7 @@ class Case:
     indexed: bool = False
     rows_per_arm: int | None = None
     shared_input: bool = False
+    join_inputs: tuple[tuple[str, int], ...] = ()
 
 
 def cases(count, width):
@@ -101,12 +102,14 @@ def cases(count, width):
         "AND octet_length(a.notes)>0 ORDER BY a._id,b._id",
         expected,
         len(selected),
+        join_inputs=(("scan", len(selected)), ("sparse", 0)),
     )
     yield Case(
         "private_join",
         "SELECT COUNT(*) FROM reports a JOIN reports b ON a.notes=b.notes",
         [[str(count)]],
         2 * count,
+        join_inputs=(("scan", count), ("scan", count)),
     )
     yield Case(
         "private_group",
@@ -233,10 +236,26 @@ def cases(count, width):
 
 def counters(plan, case):
     profile = json.loads(plan)["runtime"]
-    if profile["nodes_omitted"] or profile["result_rows"] != len(case.expected):
+    if (
+        profile.get("nodes_omitted") is not False
+        or type(profile.get("result_rows")) is not int
+        or profile["result_rows"] != len(case.expected)
+    ):
         raise ValueError(f"{case.name} has an incomplete execution profile")
-    scans = [node for node in profile["nodes"] if node.get("managed_access")]
-    paths = [node["managed_access"]["path"] for node in scans]
+    scans = []
+    paths = []
+    for node in profile["nodes"]:
+        access = node.get("managed_access")
+        work = node.get("managed_work")
+        if access is None and work is None:
+            continue
+        if not isinstance(access, dict) or not isinstance(work, dict):
+            raise ValueError(f"{case.name} has unpaired managed access and work")
+        path = access.get("path")
+        if path not in ("point", "sparse", "range", "scan", "empty", "public_index"):
+            raise ValueError(f"{case.name} has an unknown managed access path")
+        scans.append(node)
+        paths.append(path)
     if not scans or ("public_index" in paths) != case.indexed:
         raise ValueError(f"{case.name} chose unexpected paths {paths}")
     work = dict.fromkeys(
@@ -259,6 +278,16 @@ def counters(plan, case):
         raise ValueError(
             f"{case.name} decrypted {work['decrypted_cells']} cells, expected {case.opened}"
         )
+    # The optimizer can change build order. Bind each disclosure count to
+    # its access path so extra opens on one input cannot cancel missing opens
+    # on another, even if both use the same path.
+    opened = [node["managed_work"]["decrypted_cells"] for node in scans]
+    if case.join_inputs:
+        if sorted(zip(paths, opened, strict=True)) != sorted(case.join_inputs):
+            raise ValueError(f"{case.name} has unexpected join input work")
+    elif case.rows_per_arm is None and len(scans) != 1:
+        raise ValueError(f"{case.name} has unexpected scan count")
+    work["decrypted_cells_per_scan"] = opened
     if case.rows_per_arm is not None:
         # Use delivered scan rows to detect missing or duplicated arms. A
         # byte-limited native page can examine one row that does not fit,

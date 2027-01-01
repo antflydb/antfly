@@ -8296,6 +8296,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         behind,
         snapshot,
         quepaxa,
+        missing_decoder,
         earlier_decoder,
         later_decoder,
         votes,
@@ -8322,7 +8323,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
         defer store.active_resolver_apply_position = .{};
         switch (cut) {
-            .bound_session => {},
+            .bound_session, .missing_decoder => {},
             .standalone => store.active_resolver_apply_position = .{},
             .no_term => store.active_resolver_apply_position.term = 0,
             .behind => cp.commit_index = 1,
@@ -8349,7 +8350,12 @@ test "initial child root receipt requires enrollment current reporter and exact 
         } else {
             try tx.put(cp_key, &encodeMetadataCheckpoint(cp));
         }
-        try tx.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id), try std.json.Stringify.valueAlloc(a, decoder, .{}));
+        const decoder_key = try ApplyStore.topologyActivationKeyForGroup(&buf, group_id);
+        if (cut == .missing_decoder) {
+            try tx.delete(decoder_key);
+        } else {
+            try tx.put(decoder_key, try std.json.Stringify.valueAlloc(a, decoder, .{}));
+        }
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .submission));
         const admission = store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .ordered);
         switch (cut) {
@@ -8452,7 +8458,7 @@ test "initial child root receipt requires enrollment across released Raft provis
         .namespace_id = system_catalog.default_namespace_id,
         .logical_name = "nodes",
         .min_ranges_explicit = true,
-        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1, .desired_replica_count = 3 },
+        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1 },
     });
     const prepared = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialCreatePrepare, a, prepared_bytes, .{});
     try std.testing.expectEqual(@as(usize, 1), prepared.child_ranges.len);
@@ -8477,13 +8483,20 @@ test "initial child root receipt requires enrollment across released Raft provis
     };
     const digest = try plan.digest(a);
     const begin: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 0, .action = .begin, .plan = plan };
-    // Committed stale plans can advance the checkpoint without reserving a
-    // child. Check the fixture against the default placement policy first.
+    // A committed stale begin advances the log without reserving a group.
+    // Keep the catalog's placement policy even though only one replica
+    // will supply this historical receipt.
     const begin_bytes = try std.json.Stringify.valueAlloc(a, begin, .{});
-    try store.preflightFkInitialCreateCommand(group, begin_bytes);
+    _ = try store.preflightFkInitialCreateCommand(group, begin_bytes);
     const reserve = try encodeTransitionCommand(a, .{ .apply_fk_initial_create = begin_bytes });
+    const proof: fk_generation_publication.InitialPlacementProof = .{
+        .plan_id = plan.id,
+        .plan_digest = digest,
+        .child_table_id = child.table_id,
+        .range_id = range.range_id,
+    };
     const place = try encodeTransitionCommand(a, .{ .upsert_fk_initial_replica_intent = .{
-        .proof = .{ .plan_id = plan.id, .plan_digest = digest, .child_table_id = child.table_id, .range_id = range.range_id },
+        .proof = proof,
         .expected_metadata_version = null,
         .expected_version_fence = 0,
         .expected_target_drain_requested = false,
@@ -8495,7 +8508,10 @@ test "initial child root receipt requires enrollment across released Raft provis
             .{ .index = 3, .term = 1, .data = place },
         });
         defer outcome.deinit();
+        if (outcome.failure) |err| return err;
     }
+    const reservation = (try store.initialGroupReservation(group, range.group_id)) orelse return error.MissingInitialGroupReservation;
+    try std.testing.expect(proof.activeMatches(reservation));
     const replica = blk: {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
@@ -10917,6 +10933,32 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         // the separate clone above exercises committed acceptance and reopen.
     }
 
+    fn expectDeliveryAdmission(
+        alloc: std.mem.Allocator,
+        clone: *ApplyStore,
+        group: u64,
+        bytes: []const u8,
+        floor: u16,
+        comptime validate: anytype,
+    ) !void {
+        // Checkpointable journals already require paired evidence. Simulate
+        // losing the decoder floor separately from replaying a valid image.
+        const active = (try clone.topologyActivation(group)).?;
+        try std.testing.expect(floor >= ProofPolicy.index_publication.version() and active.version >= floor);
+        try std.testing.expect((try validate(clone, group, bytes)).submit);
+        var key_buf: [160]u8 = undefined;
+        const key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
+        const original = try std.json.Stringify.valueAlloc(alloc, active, .{});
+        defer alloc.free(original);
+        var lowered = active;
+        lowered.version = floor - 1;
+        const stale = try std.json.Stringify.valueAlloc(alloc, lowered, .{});
+        defer alloc.free(stale);
+        try clone.store.put(key, stale);
+        defer clone.store.put(key, original) catch unreachable;
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, validate(clone, group, bytes));
+    }
+
     fn testDurableSourceCompletion(alloc: std.mem.Allocator, group: u64, initial: []const u8, first: index_delivery.Request, second: index_delivery.Request, request: index_delivery.CompletionRequest, signing_root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
         var ack_arena = std.heap.ArenaAllocator.init(alloc);
         defer ack_arena.deinit();
@@ -10948,7 +10990,23 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 defer alloc.free(entries);
                 try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = entries });
             }
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, clone.validateRelationalIndexSourceCompletion(group, bytes));
+            try expectDeliveryAdmission(alloc, &clone, group, bytes, request.decoderVersion(), ApplyStore.validateRelationalIndexSourceCompletion);
+            // Keep the classical signature valid and strip only the required
+            // countersignature. Apply must leave this batch available for a
+            // fully signed completion, including after an ordered retry.
+            var stripped = request;
+            stripped.consumed.consumption_mldsa87 = null;
+            const stripped_bytes = try std.json.Stringify.valueAlloc(alloc, stripped, .{});
+            defer alloc.free(stripped_bytes);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, clone.validateRelationalIndexSourceCompletion(group, stripped_bytes));
+            {
+                var txn = try clone.store.beginWriteTxn();
+                defer txn.abort();
+                try clone.completeRelationalIndexSourceTxn(&txn, group, stripped_bytes);
+                var still_pending = try clone.parseRelationalIndexSourceCompletionTxn(&txn, group, bytes);
+                defer still_pending.deinit();
+                try std.testing.expect(still_pending.source_bytes != null);
+            }
             {
                 var read = try clone.store.beginReadTxn();
                 defer read.abort();
@@ -11011,6 +11069,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 103, .entries_bytes = entries });
             try std.testing.expect(!(try clone.validateRelationalIndexSourceCompletion(group, bytes)).submit);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, clone.validateRelationalIndexSourceCompletion(group, stripped_bytes));
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, request.query);
             defer alloc.free(reply);
             var status = try record_reader.parseFromSlice(index_delivery.Status, alloc, reply, .{});
@@ -12285,7 +12344,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var clone = try ApplyStore.init(alloc, .{ .root_dir = path });
             defer clone.deinit();
             try std.testing.expect(try clone.snapshotBuilder().installSnapshot(alloc, group, 100, initial));
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, clone.validateRelationalIndexSourceAcceptance(group, bytes));
+            try expectDeliveryAdmission(alloc, &clone, group, bytes, request.decoderVersion(), ApplyStore.validateRelationalIndexSourceAcceptance);
             const entries = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 101, .entry_type = .normal, .data = encoded }});
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 101, .entries_bytes = entries });
@@ -14658,7 +14717,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
         try std.testing.expectEqualSlices(u8, before_race, after_race);
         try store.applyStandaloneCommand(group_id, .{ .comment_column = source_note.? });
     }
-    try store.preflightFkInitialCreateCommand(group_id, begin);
+    _ = try store.preflightFkInitialCreateCommand(group_id, begin);
     try store.applyStandaloneCommand(group_id, .{ .apply_fk_initial_create = begin });
     if (with_copy) {
         // Copied values are self-contained after admission. A source without
@@ -14896,7 +14955,26 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
     };
     const provisioned = try std.json.Stringify.valueAlloc(alloc, fk_generation_publication.InitialCommand{ .plan_id = id, .child_table_id = child.table_id, .expected_revision = 1, .action = .child_provisioned, .child_receipt = receipt }, .{});
     defer alloc.free(provisioned);
+    // Two proposers may both pass preflight against revision one. Once
+    // provisioning wins, the committed cancellation is a stale no-op.
+    const competing: fk_generation_publication.InitialCommand = .{
+        .plan_id = id,
+        .child_table_id = child.table_id,
+        .expected_revision = 1,
+        .action = .cancel,
+    };
+    const cancellation = try std.json.Stringify.valueAlloc(alloc, competing, .{});
+    defer alloc.free(cancellation);
+    const canceled_result = try store.preflightFkInitialCreateCommand(group_id, cancellation);
+    const provisioned_result = try store.preflightFkInitialCreateCommand(group_id, provisioned);
     try store.applyStandaloneCommand(group_id, .{ .apply_fk_initial_create = provisioned });
+    try store.applyStandaloneCommand(group_id, .{ .apply_fk_initial_create = cancellation });
+    {
+        const observed = try store.fkInitialCreateStatusJson(alloc, group_id, child.table_id);
+        defer alloc.free(observed);
+        try provisioned_result.requireObserved(observed);
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, canceled_result.requireObserved(observed));
+    }
     const work_json = try store.fkInitialCreateWorkJson(alloc, group_id, 0);
     defer alloc.free(work_json);
     var work = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, work_json, .{});
@@ -14964,7 +15042,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
     };
     var signals = PublicationSignals{ .child_id = child.table_id };
     try store.addProjectionListener(.{ .ptr = &signals, .vtable = &.{ .on_projection_signal = PublicationSignals.onProjection } });
-    try store.preflightFkInitialCreateCommand(group_id, published);
+    const expected_published = try store.preflightFkInitialCreateCommand(group_id, published);
     try std.testing.expectEqual(@as(usize, 0), signals.table);
     try std.testing.expectEqual(@as(usize, 0), signals.ranges);
     if (with_counters or source_generation != null) {
@@ -14975,7 +15053,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
                 const saved = target.alloc;
                 target.alloc = failing;
                 defer target.alloc = saved;
-                try target.preflightFkInitialCreateCommand(group, command);
+                _ = try target.preflightFkInitialCreateCommand(group, command);
             }
         };
         try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Fault.run, .{ &store, group_id, published });
@@ -14986,6 +15064,12 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
         try std.testing.expectEqual(@as(usize, 0), signals.ranges);
     }
     try store.applyStandaloneCommand(group_id, .{ .apply_fk_initial_create = published });
+    {
+        const observed = try store.fkInitialCreateStatusJson(alloc, group_id, child.table_id);
+        defer alloc.free(observed);
+        try expected_published.requireObserved(observed);
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, provisioned_result.requireObserved(observed));
+    }
     try std.testing.expectEqual(@as(usize, 1), signals.table);
     try std.testing.expectEqual(plan.child_ranges.len, signals.ranges);
     const resolved = (try store.resolveSystemCatalogIdentity(alloc, group_id, .{ .table = "nodes" })).?;
@@ -17330,7 +17414,7 @@ test "initial partial support begin survives restart and cancellation before chi
             .action = .begin,
             .plan = plan,
         }, .{});
-        try store.preflightFkInitialCreateCommand(group_id, begin);
+        _ = try store.preflightFkInitialCreateCommand(group_id, begin);
         try store.applyStandaloneCommand(group_id, .{ .apply_fk_initial_create = begin });
         const tables = try store.listTables(a, group_id);
         try std.testing.expectEqual(@as(usize, 1), tables.len);
@@ -23646,7 +23730,7 @@ fn testReleasedRestorePublication(source: enum { retained, replayed }) !void {
         const cp_key = try a.dupe(u8, try ApplyStore.keyForGroup(&buf, group));
         const decoder_key = try a.dupe(u8, try ApplyStore.topologyActivationKeyForGroup(&buf, group));
         // A syntactically valid reservation alone cannot bypass the marker.
-        for (0..10) |fault| {
+        for (0..11) |fault| {
             var tx = try store.store.beginWriteTxn();
             defer tx.abort();
             store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
@@ -23676,6 +23760,7 @@ fn testReleasedRestorePublication(source: enum { retained, replayed }) !void {
                     try std.testing.expectError(error.NotFound, tx.get(try restore_staging.jobKey(&buf, group, other.id)));
                     continue;
                 },
+                10 => try tx.delete(decoder_key),
                 else => unreachable,
             }
             try applyRestoreStagingForTest(&store, &tx, group, reserve);
@@ -38848,7 +38933,13 @@ pub const ApplyStore = struct {
             return error.InitialChildRootReceiptChanged;
     }
 
-    fn applyFkInitialCreateTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8, committed: bool) !void {
+    const InitialCreateMode = union(enum) {
+        preflight: *fk_generation_publication.InitialConfirmation,
+        committed,
+    };
+
+    fn applyFkInitialCreateTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8, mode: InitialCreateMode) !void {
+        const committed = mode == .committed;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -39295,13 +39386,19 @@ pub const ApplyStore = struct {
             if (previous_source_digest == null or !std.mem.eql(u8, &previous_source_digest.?, &digest)) try relation_reconciliation.advanceSource(txn, group_id);
         }
         try txn.put(publication_key, encoded);
+        if (mode == .preflight) {
+            const revision = std.math.add(u64, command.expected_revision, 1) catch return error.InvalidGenerationPublication;
+            if (publication.revision != revision or publication.plan.child.table_id != command.child_table_id or
+                !std.mem.eql(u8, &publication.plan.id, &command.plan_id)) return error.InvalidGenerationPublication;
+            mode.preflight.* = .capture(encoded);
+        }
     }
 
     /// Evaluate the exact state-machine command against the current
     /// projection before proposing it. The write transaction is always
     /// aborted: validation and the candidate's writes share one code path,
-    /// but no hidden reservation becomes visible before Raft commits it.
-    pub fn preflightFkInitialCreateCommand(self: *ApplyStore, group_id: u64, bytes: []const u8) !void {
+    /// and the result binds the proposed transition to its exact stored bytes.
+    pub fn preflightFkInitialCreateCommand(self: *ApplyStore, group_id: u64, bytes: []const u8) !fk_generation_publication.InitialConfirmation {
         const io = self.io_impl.io();
         self.apply_mutex.lockUncancelable(io);
         defer self.apply_mutex.unlock(io);
@@ -39318,11 +39415,13 @@ pub const ApplyStore = struct {
             self.active_outcome = null;
             discarded.deinit();
         }
-        self.applyFkInitialCreateTxn(&txn, group_id, bytes, false) catch |err| switch (err) {
+        var expected: fk_generation_publication.InitialConfirmation = undefined;
+        self.applyFkInitialCreateTxn(&txn, group_id, bytes, .{ .preflight = &expected }) catch |err| switch (err) {
             error.StaleInitialFkCreateCommand => return error.GenerationPublicationChanged,
             else => return err,
         };
         if (discarded.failure) |err| return err;
+        return expected;
     }
 
     fn applyCommittedFkInitialCreateTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
@@ -39341,7 +39440,7 @@ pub const ApplyStore = struct {
             try record_json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, publication_arena.allocator(), try txn.get(publication_key), .{})
         else
             null;
-        self.applyFkInitialCreateTxn(txn, group_id, bytes, true) catch |err| {
+        self.applyFkInitialCreateTxn(txn, group_id, bytes, .committed) catch |err| {
             if (err == error.StaleInitialConstraintNameAdmission) return;
             if (err == error.StaleInitialCreationCopyAdmission) return;
             if (err == error.StaleInitialFkCreateCommand) return;
@@ -89420,7 +89519,7 @@ test "relational index publication snapshot key registry requires the QuePaxa de
     var activation_buffer: [160]u8 = undefined;
     const activation_key = try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group);
     try values.put(a, try metadataIncarnationKeyForGroup(&incarnation_buffer, group), &incarnation);
-    var activation: topology_protocol.Activation = .{ .version = topology_protocol.quepaxa_index_receipt_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
+    var activation: topology_protocol.Activation = .{ .version = topology_protocol.quepaxa_index_delivery_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
     const old = try std.json.Stringify.valueAlloc(a, activation, .{});
     defer a.free(old);
     try values.put(a, activation_key, old);
@@ -89429,14 +89528,18 @@ test "relational index publication snapshot key registry requires the QuePaxa de
     // The decoder floor reads only the retained wire marker. The snapshot
     // record validator separately authenticates the canonical delivery row.
     const header: [index_delivery.SourceRecord.prefix_len]u8 = @splat(0);
-    var retained = header ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
+    var retained = header ++ "{\"proof\":{\"quepaxa_prefix\":{}},\"closure_mldsa87\":\"proof\"}".*;
     const rows = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = &retained }};
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
-    activation.version = topology_protocol.quepaxa_index_delivery_version;
+    activation.version = ProofPolicy.index_publication.version();
     const upgraded = try std.json.Stringify.valueAlloc(a, activation, .{});
     defer a.free(upgraded);
     try values.put(a, activation_key, upgraded);
     try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
+    // Even a current decoder cannot admit a source without its PQ proof.
+    var unpaired = header ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
+    const invalid = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = &unpaired }};
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &invalid, &values, null));
 }
 
 test "relational index publication terminal ACK snapshot key registry includes exact lock retirement" {
@@ -112374,7 +112477,7 @@ test "SQL command fence ordinary catalog DDL journals exact topology outcomes ac
                 try std.testing.expectEqual(@as(?C.Outcome, null), try H.outcome(&store, a, first));
                 try std.testing.expectEqual(first.expected_revision, (try store.systemCatalogMeta(a, T.group)).revision);
                 try H.activation(&store, a, @max(topology_protocol.sql_catalog_journal_version, L.decoder_version));
-                try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 17, .name = "owner_rows" } });
+                try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 17, .name = "owner_rows", .schema_json = catalog_snapshot_row_schema } });
                 try adoptRelationWriterForTest(&store, a, T.group);
                 _ = try publishLiveRelationRootWithCoverageForTest(&store, a, T.group, .constraint_names);
                 try H.scope(&store, a, fence, 40, .{ .register = .{ .lease = .{ .backend = fence.backend, .database = 1, .node = if (standalone) 0 else 9, .principal = fence.principal, .expires_at_ms = 1000 }, .connection = @splat('2'), .nonce = @splat(5), .standalone = standalone } });
@@ -114988,6 +115091,7 @@ test "privacy retained capacity denies staging atomically and releases only on f
 }
 
 test "SQL native initial foreign-key boot admission binds the unpublished reservation" {
+    var preview: fk_generation_publication.InitialConfirmation = undefined;
     const backing = std.testing.allocator;
     var region = std.heap.ArenaAllocator.init(backing);
     defer region.deinit();
@@ -115086,7 +115190,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     };
     const begin: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 0, .action = .begin, .plan = plan };
     const encoded = try std.json.Stringify.valueAlloc(a, begin, .{});
-    try store.preflightFkInitialCreateCommand(group, encoded);
+    _ = try store.preflightFkInitialCreateCommand(group, encoded);
     try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = encoded });
 
     const range = plan.child_ranges[0];
@@ -115143,7 +115247,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         try std.testing.expectEqual(.cancel_native_unpublished, selected.action);
         const cancel_bytes = try std.json.Stringify.valueAlloc(a, selected, .{});
         try std.testing.expectEqual(topology_protocol.native_initial_fk_cancel_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = cancel_bytes }));
-        try store.applyFkInitialCreateTxn(&cancelled, group, cancel_bytes, false);
+        try store.applyFkInitialCreateTxn(&cancelled, group, cancel_bytes, .{ .preflight = &preview });
         try std.testing.expect((try store.sqlRelationUninitializedAdmissionTxn(a, &cancelled, group, query, boot)) == null);
     }
 
@@ -115247,7 +115351,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         var key: [320]u8 = undefined;
         try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
         for ([_]bool{ false, true }) |committed|
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&older, group, ack_bytes, committed));
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&older, group, ack_bytes, if (committed) .committed else .{ .preflight = &preview }));
     }
     {
         // Native SQL child bindings first ship with both signatures. An
@@ -115269,12 +115373,12 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
             const original = try a.dupe(u8, try txn.get(reservation));
             const rejection = if (active) error.InvalidGenerationPublication else error.TableTopologyProtocolUpgradeRequired;
             for ([_]bool{ false, true }) |committed| {
-                try std.testing.expectError(rejection, store.applyFkInitialCreateTxn(&txn, group, legacy_bytes, committed));
+                try std.testing.expectError(rejection, store.applyFkInitialCreateTxn(&txn, group, legacy_bytes, if (committed) .committed else .{ .preflight = &preview }));
                 try std.testing.expectEqualSlices(u8, original, try txn.get(reservation));
             }
         }
     }
-    try store.preflightFkInitialCreateCommand(group, ack_bytes);
+    _ = try store.preflightFkInitialCreateCommand(group, ack_bytes);
     try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
     try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
     const initialized = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, query), .{});
@@ -115310,9 +115414,9 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         old_activation.version = topology_protocol.native_initial_fk_receipt_version;
         var key: [320]u8 = undefined;
         try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
-        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, canceled.applyFkInitialCreateTxn(&older, group, cancel_bytes, false));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, canceled.applyFkInitialCreateTxn(&older, group, cancel_bytes, .{ .preflight = &preview }));
     }
-    try canceled.preflightFkInitialCreateCommand(group, cancel_bytes);
+    _ = try canceled.preflightFkInitialCreateCommand(group, cancel_bytes);
     cancel_after_provision.action = .cancel_native_lost;
     const loss_bytes = try std.json.Stringify.valueAlloc(a, cancel_after_provision, .{});
     try std.testing.expectError(error.GenerationPublicationChanged, canceled.preflightFkInitialCreateCommand(group, loss_bytes));
@@ -115334,7 +115438,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
             try std.testing.expectError(error.GenerationPublicationChanged, canceled.preflightFkInitialCreateCommand(group, loss_bytes));
         }
     }
-    try canceled.preflightFkInitialCreateCommand(group, loss_bytes);
+    _ = try canceled.preflightFkInitialCreateCommand(group, loss_bytes);
     try canceled.applyStandaloneCommand(group, .{ .apply_fk_initial_create = loss_bytes });
     try canceled.applyStandaloneCommand(group, .{ .apply_fk_initial_create = loss_bytes });
     const retired = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try canceled.sqlRelationBootJson(a, group, retirement_query), .{});
@@ -115406,7 +115510,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     };
     const recover_bytes = try std.json.Stringify.valueAlloc(a, recover, .{});
     try std.testing.expectEqual(ProofPolicy.native_initial_child.version(), try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = recover_bytes }));
-    try lost_reply.preflightFkInitialCreateCommand(group, recover_bytes);
+    _ = try lost_reply.preflightFkInitialCreateCommand(group, recover_bytes);
     try lost_reply.applyStandaloneCommand(group, .{ .apply_fk_initial_create = recover_bytes });
     try lost_reply.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
     const after_recovery = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try lost_reply.sqlRelationBootJson(a, group, query), .{});
@@ -115444,7 +115548,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         var key: [320]u8 = undefined;
         try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
         for ([_]bool{ false, true }) |committed|
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, restored.applyFkInitialCreateTxn(&older, group, adopt_bytes, committed));
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, restored.applyFkInitialCreateTxn(&older, group, adopt_bytes, if (committed) .committed else .{ .preflight = &preview }));
     }
     adopt_template.binding.physical_root_incarnation += 1;
     const substituted = try Proof.issue(adopt_template, root, &pq);
@@ -115453,7 +115557,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     const substituted_adoption = try std.json.Stringify.valueAlloc(a, adopt, .{});
     try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, substituted_adoption));
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = substituted_adoption });
-    try restored.preflightFkInitialCreateCommand(group, adopt_bytes);
+    _ = try restored.preflightFkInitialCreateCommand(group, adopt_bytes);
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = adopt_bytes });
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = adopt_bytes });
     const resumed = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try restored.sqlRelationBootJson(a, group, query), .{});
@@ -115469,7 +115573,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     const release_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
     try std.testing.expectError(error.InitialChildRootReceiptChanged, canceled.preflightFkInitialCreateCommand(group, release_bytes));
     try canceled.applyStandaloneCommand(group, .{ .apply_fk_initial_create = release_bytes });
-    try restored.preflightFkInitialCreateCommand(group, release_bytes);
+    _ = try restored.preflightFkInitialCreateCommand(group, release_bytes);
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = release_bytes });
     const publish: fk_generation_publication.InitialCommand = .{
         .plan_id = plan.id,
@@ -115478,8 +115582,9 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         .action = .publish_child,
     };
     const publish_bytes = try std.json.Stringify.valueAlloc(a, publish, .{});
-    try restored.preflightFkInitialCreateCommand(group, publish_bytes);
+    const expected_publication = try restored.preflightFkInitialCreateCommand(group, publish_bytes);
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = publish_bytes });
+    try expected_publication.requireObserved(try restored.fkInitialCreateStatusJson(a, group, child.table_id));
     const visible = (try restored.getTable(a, group, child.table_id)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(child.name, visible.name);
     query.creation_scope = null;

@@ -26,6 +26,14 @@ pub const coordinatorFailure = response.coordinatorFailure;
 pub const permissionFailure = response.permissionFailure;
 pub const ownerRequest = response.ownerRequest;
 
+/// Keep the grant last in the exact outer conjunction recognized by
+/// stripInjectedPolicyAlloc. An ordinary retained owner verifies the grant
+/// is already present before consuming the complete filter on its own.
+pub fn filterWithRowGrantAlloc(alloc: std.mem.Allocator, filter_json: []const u8, row_filter_json: []const u8) ![]u8 {
+    if (filter_json.len == 0) return alloc.dupe(u8, row_filter_json);
+    return std.fmt.allocPrint(alloc, "{{\"conjuncts\":[{s},{s}]}}", .{ filter_json, row_filter_json });
+}
+
 pub const Membership = enum {
     /// Candidate membership and final hydration use the admitted retrieval
     /// predicate, which already includes row authorization.

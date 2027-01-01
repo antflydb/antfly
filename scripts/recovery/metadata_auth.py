@@ -45,11 +45,16 @@ from .replica_directories import Directory, data_auth_path, raft_catalog_locatio
 from .retained_inventory import pin_inventory_mount, validate_standalone_mounts
 
 
-def default_catalog_auth(catalog, pins):
+def catalog_auth_path(catalog):
     """Only resolvePaths' default replica layout determines a sibling auth store."""
     if catalog.parts[-2:] != ("metadata", "replicas"):
         return None
-    return _default_auth(catalog.with_name("auth"), pins, "catalog")
+    return catalog.with_name("auth")
+
+
+def default_catalog_auth(catalog, pins):
+    auth = catalog_auth_path(catalog)
+    return _default_auth(auth, pins, "catalog") if auth is not None else None
 
 
 DATA_AUTH_KEYRINGS = (

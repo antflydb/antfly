@@ -32,6 +32,18 @@ const WindowedKey = @import("quepaxa").WindowedKey;
 const Checkpoint = @import("checkpoint.zig").CheckpointedApply;
 const operation = @import("antfly_local_sources").api_operation;
 
+/// A cold storage owner can need several scheduler turns before the
+/// same ordered entry can be applied. Yield outside the voter lock.
+/// The caller owns the retry count, cancellation and absolute deadline.
+pub const WriterBackoff = struct {
+    delay_ms: u8 = 0,
+
+    pub fn nextNs(self: *WriterBackoff, remaining_ns: u64) u64 {
+        self.delay_ms = @min(8, @max(1, self.delay_ms *| 2));
+        return @min(remaining_ns, @as(u64, self.delay_ms) * std.time.ns_per_ms);
+    }
+};
+
 pub fn Peer(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
     const n = Log.voter_count;
@@ -327,14 +339,22 @@ pub fn Peer(comptime Log: type) type {
             var range_storage: std.Io.Writer.Allocating = .init(a);
             defer range_storage.deinit();
             const message: Wire.Message = blk: {
-                // A fresh ordinary probe needs only the recorder's durable
-                // upper bound. It can linearize at this load while the
-                // application is busy. The reader still has to recover and
-                // apply the quorum prefix before it can serve a snapshot.
-                if (receiver == null and req.message == .read_probe) {
-                    const upper = self.applying_vote_bound.load(.seq_cst);
-                    if (upper != 0) break :blk .{ .read_bound = upper };
-                }
+                // Apply publishes only an unsealed, healthy recorder's
+                // durable upper bound. Capabilities are immutable while
+                // mounted. Never extend this shortcut to a handoff or a
+                // decoder probe. A reader still has to recover and apply
+                // the quorum prefix before serving a snapshot.
+                if (receiver == null) switch (req.message) {
+                    .read_probe, .capability_read_probe => {
+                        const upper = self.applying_vote_bound.load(.seq_cst);
+                        if (upper != 0) {
+                            if (req.message == .capability_read_probe)
+                                try self.requireReadCapabilities(req.message.capability_read_probe.required);
+                            break :blk .{ .read_bound = upper };
+                        }
+                    },
+                    else => {},
+                };
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
                 if (receiver) |node| {
@@ -417,8 +437,7 @@ pub fn Peer(comptime Log: type) type {
                     },
                     .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
                     .capability_read_probe => |request| {
-                        if (self.config.read_capabilities & request.required != request.required)
-                            return error.ReadCapabilityUnavailable;
+                        try self.requireReadCapabilities(request.required);
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         break :blk .{ .read_bound = try self.log.readUpperBound() };
                     },
@@ -995,10 +1014,13 @@ pub fn Peer(comptime Log: type) type {
             };
             errdefer self.unlockAfterMutation(protection);
             if (admission) |cut| try self.validateAppliedPrefixLocked(cut);
-            if (deadline_awake_ns) |deadline| {
-                if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
-            }
+            try self.requireProposalTime(deadline_awake_ns);
             return protection;
+        }
+
+        fn requireProposalTime(self: *Self, deadline_awake_ns: ?u64) !void {
+            const deadline = deadline_awake_ns orelse return;
+            if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
         }
 
         fn unlockAfterMutation(self: *Self, previous: std.Io.CancelProtection) void {
@@ -1305,7 +1327,7 @@ pub fn Peer(comptime Log: type) type {
         /// Keep the binding check and the start of a new proposal under one
         /// lock. If an earlier writer has bound this slot, only help that
         /// writer. No bytes for the new request reach the WAL or the wire.
-        pub fn submitFreshAfter(self: *Self, prefix: u64, request: FreshRequest, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: ?*bool) !u64 {
+        pub fn submitFreshAfter(self: *Self, prefix: u64, request: FreshRequest, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: ?*bool, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const index = try std.math.add(u64, prefix, 1);
             const value = switch (request) {
@@ -1315,7 +1337,7 @@ pub fn Peer(comptime Log: type) type {
             const prior = if (submitted) |sent| sent.* else false;
             var helping = false;
             const started: Start = blk: {
-                const protection = try self.lockForMutation();
+                const protection = try self.lockForProposal(null, deadline_awake_ns);
                 defer self.unlockAfterMutation(protection);
                 if (self.log.committed != prefix) return error.PrefixChanged;
                 if (self.log.sealed != null) return error.ConfigurationSealed;
@@ -1325,6 +1347,9 @@ pub fn Peer(comptime Log: type) type {
                         break :blk .{ .proposal = bound };
                     }
                 }
+                // Looking up a preferred value can touch cold storage with
+                // cancellation masked. Check again before binding this ID.
+                try self.requireProposalTime(deadline_awake_ns);
                 if (submitted) |sent| sent.* = true;
                 break :blk switch (request) {
                     .identified => |id| self.startLocked(prefix, id, bytes, false, value) catch |err| {
@@ -1339,7 +1364,9 @@ pub fn Peer(comptime Log: type) type {
                     },
                 };
             };
-            const chosen = self.finishAfter(started, value, random, max_rounds) catch |err| {
+            const result: anyerror!u64 = self.finishAfter(started, value, random, max_rounds) catch |err|
+                self.resolveInterruptedFreshDecision(index, value, err);
+            const chosen = result catch |err| {
                 if (err == error.PrefixChanged) if (submitted) |sent| {
                     sent.* = prior;
                 };
@@ -1351,6 +1378,23 @@ pub fn Peer(comptime Log: type) type {
             };
             if (submitted) |sent| sent.* = true;
             return chosen;
+        }
+
+        /// Only a private, single-slot attempt can use a different decision
+        /// as proof of non-application. A failed vote can race an announcement
+        /// or catch-up. Inspect only an already durable local decision, never
+        /// wait for the driver or submit a replacement command here.
+        pub fn resolveInterruptedFreshDecision(self: *Self, index: u64, value: u256, err: anyerror) anyerror!u64 {
+            switch (err) {
+                error.Canceled, error.QuorumUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted => {},
+                else => return err,
+            }
+            if (!self.mutex.tryLock()) return err;
+            defer self.mutex.unlock(self.io);
+            const position = self.log.committedPosition(index) catch return err;
+            if (position.epoch != self.log.config.epoch) return err;
+            if (position.value != value) return error.PrefixChanged;
+            return index;
         }
 
         /// Submit within the authenticated key's original shard and
@@ -1567,11 +1611,23 @@ pub fn Peer(comptime Log: type) type {
         /// alone says nothing about whether the admitted history changed.
         pub fn submitAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !AppliedPrefix {
             const index = try self.chooseAtPrefix(admission, request_id, bytes, random, max_rounds);
+            return self.applyChosenPrefix(index, Log.digest(request_id, bytes), sink, max_entries);
+        }
+
+        /// Internal transitions recover from their projection at a verified
+        /// prefix. They need the same authorization and proof of application
+        /// as a keyed write, without a permanent client lookup entry.
+        pub fn submitSlotBoundAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !AppliedPrefix {
+            const index = try self.chooseSlotBoundAtPrefix(admission, nonce, bytes, random, max_rounds);
+            return self.applyChosenPrefix(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
+        }
+
+        fn applyChosenPrefix(self: *Self, index: u64, value: u256, sink: anytype, max_entries: usize) !AppliedPrefix {
             try self.applyThrough(index, sink, max_entries);
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const applied = try self.appliedPrefixLocked(index);
-            try sink.checkResult(self.log.config.group, index, Log.digest(request_id, bytes), applied.cut.hash);
+            try sink.checkResult(self.log.config.group, index, value, applied.cut.hash);
             return applied;
         }
 
@@ -1602,13 +1658,6 @@ pub fn Peer(comptime Log: type) type {
                 else => return err,
             };
             if (!std.mem.eql(u8, &hash, &admission.cut.hash)) return error.PrefixChanged;
-        }
-
-        /// Claims use slot-bound identity, but their authority also depends
-        /// on the exact application and roster observed at the predecessor.
-        pub fn submitSlotBoundResultAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
-            const index = try self.chooseSlotBoundAtPrefix(admission, nonce, bytes, random, max_rounds);
-            return self.applicationResult(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
         }
 
         pub fn chooseSlotBoundAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
@@ -1649,6 +1698,18 @@ pub fn Peer(comptime Log: type) type {
             return self.tryCommandResultByDigest(index, Log.digest(request_id, bytes), sink);
         }
 
+        /// A windowed request also needs its live receipt. An archived
+        /// application result cannot extend the retry window or cross an
+        /// incarnation, even if the request ID and payload happen to match.
+        pub fn tryWindowedCommandResult(self: *Self, index: u64, key: WindowedKey, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            const digest = Log.windowedDigest(key.request, bytes);
+            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            defer self.mutex.unlock(self.io);
+            const receipt = (try self.log.scopedWindowedReceipt(key)) orelse return error.ApplicationResultPending;
+            if (receipt.index != index or receipt.value != digest) return error.WrongApplicationResult;
+            return self.commandResultLocked(index, digest, sink);
+        }
+
         pub fn trySlotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes);
             return self.tryCommandResultByDigest(index, value, sink);
@@ -1687,7 +1748,10 @@ pub fn Peer(comptime Log: type) type {
             var remaining = max_entries;
             while (true) switch (try self.advanceApplication(sink, index, &remaining)) {
                 .ready => return,
-                .advanced => continue,
+                // The final cursor was checked under cancellation protection.
+                // Do not reacquire the lock merely to learn that it reached
+                // the requested slot. A later slot still needs its own turn.
+                .advanced => |applied| if (applied == index) return,
                 .missing => return error.MissingCommittedPrefix,
                 .limit => return error.ApplyBudgetExhausted,
             };
@@ -2208,10 +2272,21 @@ pub fn Peer(comptime Log: type) type {
             return .{ .voter = voter, .upper = bound };
         }
 
+        fn requireReadCapabilities(self: *Self, required: u64) !void {
+            if (self.config.read_capabilities & required != required) return error.ReadCapabilityUnavailable;
+        }
+
         fn runReadProbes(self: *Self, local_bound: ?u64, required: u64, all: bool, preferred: ?*[n]bool, caller: enum { normal, storage }) !u64 {
-            if (required != 0 and (local_bound != null or self.config.read_capabilities & required != required))
-                return error.ReadCapabilityUnavailable;
+            if (required != 0) {
+                if (local_bound != null) return error.ReadCapabilityUnavailable;
+                try self.requireReadCapabilities(required);
+            }
             const local = if (caller == .storage) blk: {
+                // A storage callback may itself hold the lease that apply
+                // needs. Use the same recorder proof as a remote voter and
+                // never wait for the mutex. Other contention stays busy.
+                const upper = self.applying_vote_bound.load(.seq_cst);
+                if (upper != 0) break :blk upper;
                 if (!self.mutex.tryLock()) return error.ReadUnavailable;
                 defer self.mutex.unlock(self.io);
                 if (self.log.sealed != null) return error.ConfigurationSealed;
@@ -2271,7 +2346,11 @@ pub fn Peer(comptime Log: type) type {
         /// Called while storage publication is frozen. Never wait for an apply
         /// task that can in turn be waiting for that storage fence.
         pub fn captureFrozenPrefix(self: *Self, sink: anytype) !FrozenPrefix {
-            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            return (try self.tryCaptureFrozenPrefix(sink)) orelse error.ReadUnavailable;
+        }
+
+        pub fn tryCaptureFrozenPrefix(self: *Self, sink: anytype) !?FrozenPrefix {
+            if (!self.mutex.tryLock()) return null;
             defer self.mutex.unlock(self.io);
             const upper = try self.log.readUpperBound();
             const applied = try sink.appliedIndex(self.log.config.group);
@@ -2469,6 +2548,7 @@ pub fn Peer(comptime Log: type) type {
             defer if (repair.retained) |frame| frame.deinit();
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);
             var retry_ms: u8 = 0;
+            var writer_backoff: WriterBackoff = .{};
             while (true) {
                 if (wait_for_writer and retry_ms != 0)
                     try self.io.sleep(.fromMilliseconds(retry_ms), .awake);
@@ -2500,6 +2580,7 @@ pub fn Peer(comptime Log: type) type {
                         repair.retained = null;
                     }
                     retry_ms = 0;
+                    writer_backoff = .{};
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         if (prefix) |hash| hash.* = try self.log.prefixHash(progress.ready);
@@ -2511,7 +2592,9 @@ pub fn Peer(comptime Log: type) type {
                 // Let the writer and inbound peers run without the replica
                 // lock. Cancellation remains observable between entries.
                 switch (progress orelse {
-                    try self.io.sleep(.fromMilliseconds(1), .awake);
+                    // Up to 239 ms of requested sleep over 32 retries. Keep
+                    // the original quorum and reset the delay only on progress.
+                    try self.io.sleep(.fromNanoseconds(writer_backoff.nextNs(std.math.maxInt(u64))), .awake);
                     continue;
                 }) {
                     .ready => unreachable,
@@ -2527,7 +2610,13 @@ pub fn Peer(comptime Log: type) type {
             }
         }
 
-        const ApplyProgress = union(enum) { ready: u64, advanced, missing: Log.SlotId, limit };
+        const ApplyProgress = union(enum) {
+            ready: u64,
+            // A resumed storage completion has no newly verified index here.
+            advanced: ?u64,
+            missing: Log.SlotId,
+            limit,
+        };
 
         // Yield the replica lock between entries. Both write acknowledgments
         // and read barriers require a sink which durably advances its cursor.
@@ -2541,7 +2630,7 @@ pub fn Peer(comptime Log: type) type {
             _ = try self.log.readUpperBound();
             if (remaining.* != 0 and try self.resumeApplicationCompletion(sink)) {
                 remaining.* -= 1;
-                return .advanced;
+                return .{ .advanced = null };
             }
             const group = self.log.config.group;
             const cursor = try sink.appliedIndex(group);
@@ -2557,7 +2646,7 @@ pub fn Peer(comptime Log: type) type {
             if (!try self.applyProjectionLocked(sink, retained)) return error.MissingReadyEntry;
             if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
             remaining.* -= 1;
-            return .advanced;
+            return .{ .advanced = next.index };
         }
 
         fn resumeApplicationCompletion(self: *Self, sink: anytype) !bool {

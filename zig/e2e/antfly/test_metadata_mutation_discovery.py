@@ -53,6 +53,7 @@ class CatalogReply:
     success: dict | bool
     replayed: bool = False
     decoder_prepared: bool = False
+    refused_cohort_reads: int = 0
 
     def matches_outcome(self, operation, request):
         # Sequences echo the mutation. Other DDL uses an observation
@@ -104,8 +105,7 @@ def metadata_transport_fault(monkeypatch, request):
         "prepared_abort_reply": "abort",
         "prepared_abort_unconfirmed": "abort",
     }.get(mode)
-    drop_cohort = mode == "cohort_reply"
-    refused_cohort_read = False
+    drop_cohort = mode in ("cohort_reply", "cohort_unconfirmed")
     ddl_target = DDL_REPLY_TARGETS.get(mode)
     drop_ddl = ddl_target is not None
     drop_schema = mode in ("schema_reply", "schema_rediscovery")
@@ -135,7 +135,7 @@ def metadata_transport_fault(monkeypatch, request):
                 self.close_connection = True
 
         def forward_once(self):
-            nonlocal handoff_operation, refused_cohort_read
+            nonlocal handoff_operation
             with fault_lock:
                 if (
                     self.command == "GET"
@@ -192,8 +192,11 @@ def metadata_transport_fault(monkeypatch, request):
                             call.get("backup_cohort_read")
                             == committed_reply[0].mutation["job_id"]
                         )
-                        if cohort_read and not refused_cohort_read:
-                            refused_cohort_read = True
+                        if cohort_read and (
+                            mode == "cohort_unconfirmed"
+                            or not committed_reply[0].refused_cohort_reads
+                        ):
+                            committed_reply[0].refused_cohort_reads += 1
                             refuse_read = True
                 if refuse_read:
                     self.send_error(503)
@@ -319,7 +322,7 @@ def metadata_transport_fault(monkeypatch, request):
                             observed.set()
                             self.close_connection = True
                             return
-                        if cohort_read and refused_cohort_read:
+                        if cohort_read:
                             actual = response.json()
                             if (
                                 actual
@@ -475,9 +478,16 @@ def test_backup_restore_discovers_leader_past_stalled_topology(
 
 
 @backups.both_replication_backends
-@pytest.mark.parametrize("metadata_transport_fault", ["cohort_reply"], indirect=True)
+@pytest.mark.parametrize(
+    ("metadata_transport_fault", "can_observe"),
+    [
+        pytest.param("cohort_reply", True, id="cohort_reply"),
+        pytest.param("cohort_unconfirmed", False, id="cohort_unconfirmed"),
+    ],
+    indirect=["metadata_transport_fault"],
+)
 def test_backup_observes_admitted_cohort_after_reply_and_read_loss(
-    stalled_discovery_backup_cluster, metadata_transport_fault
+    stalled_discovery_backup_cluster, metadata_transport_fault, can_observe
 ):
     cluster = stalled_discovery_backup_cluster
     _, lost, confirmed, receipts = metadata_transport_fault
@@ -507,16 +517,29 @@ def test_backup_observes_admitted_cohort_after_reply_and_read_loss(
             timeout=90,
         )
         assert lost.is_set(), (reply.text, cluster.debug_logs())
-        assert confirmed.is_set(), (reply.text, cluster.debug_logs())
         (admission,) = receipts
         assert admission.success is True and not admission.replayed
-        assert backups._check_response(reply)["status"] == "completed"
+        assert admission.refused_cohort_reads > 0
+        assert confirmed.is_set() is can_observe
+        if can_observe:
+            assert backups._check_response(reply)["status"] == "completed"
+        else:
+            # The proxy saw a committed admission. Only the gateway lost
+            # the proof. A fresh submission would create a second attempt.
+            assert_catalog_outcome(reply, "backup_outcome_ambiguous")
+            assert reply.json()["backup_id"] == "first"
+            assert "Retry-After" not in reply.headers
         cluster.restart_cold_majority(metadata=True)
         listing = session.get(
             cluster.data_api_urls[1] + "/backups", params=repository, timeout=30
         )
-        (item,) = backups._check_response(listing)["backups"]
-        assert item["backup_id"] == "first" and item["tables"] == [table]
+        items = backups._check_response(listing)["backups"]
+        if can_observe:
+            (item,) = items
+            assert item["backup_id"] == "first" and item["tables"] == [table]
+        else:
+            # Admission alone cannot publish a backup without owner seals.
+            assert items == []
         assert not admission.replayed
 
 

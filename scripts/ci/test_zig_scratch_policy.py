@@ -1469,7 +1469,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("countersignBoot", "boot", 2, 1),
             ],
             lifecycle + "recovery_store.zig": [
-                ("testRetainedNativeLossCustody", "SignedBinding", 2, 1),
+                ("testRetainedLossProof", "SignedBinding", 2, 1),
             ],
             lifecycle + "restore_terminal.zig": [
                 ("testTerminalReopen", "SignedBinding", 2, 1),
@@ -1778,7 +1778,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/schema_validation/ledger.zig", "root"),
                 (
                     "metadata/sql/relation_lifecycle/recovery_store.zig",
-                    "testRetainedNativeLossCustody",
+                    "testRetainedLossProof",
                 ),
                 *[
                     (
@@ -3769,11 +3769,17 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             "if(!ready)tryquorum.run(.admission,Peer.requireAllCapabilities,", work
         )
-        self.assertLess(
-            work.index("Peer.requireAllCapabilities"), work.index("Peer.submitAtPrefix")
+        submit = work.index(
+            "quorum.run(.admission,Peer.submitSlotBoundAtPrefix,"
+            ".{self.peer,observation.prefix,random.int(u64),barrier,"
         )
-        self.assertIn("Peer.submitAtPrefix,.{self.peer,observation.prefix,", work)
-        installed = work[work.index("Peer.submitAtPrefix") :]
+        self.assertLess(work.index("Peer.requireAllCapabilities"), submit)
+        self.assertLess(work.index("Peer.requireDecoderVersion"), submit)
+        installed = work[submit:]
+        self.assertLess(
+            installed.index("quorum.run(.admission,observeWork,"),
+            installed.index("self.requireLocalWork(observation)"),
+        )
         self.assertIn(
             "if(!token.equals(tryself.requireLocalWork(observation)))", installed
         )
@@ -4418,6 +4424,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/apply_store.zig", "exerciseManagedCheckpointArchive"),
                 ("storage/apply_store.zig", "testIndexClaimActivation"),
                 ("storage/apply_store.zig", "expectReturnTargetPreflight"),
+                ("sql/relation_lifecycle/recovery_store.zig", "testRetainedLossProof"),
                 ("schema_validation/ledger.zig", "enrollRoot"),
                 ("schema_validation/ledger.zig", "testBootstrapRootRecovery"),
             ],
@@ -4427,12 +4434,21 @@ class HybridProofPolicy(unittest.TestCase):
         for path, helper in (
             ("metadata/storage/apply_store.zig", "exerciseNativeSettlement"),
             ("api/kernel_owner_source.zig", "exerciseNativeRetirement"),
+            (
+                "metadata/sql/relation_lifecycle/recovery_store.zig",
+                "testRetainedLossProof",
+            ),
         ):
             with self.subTest(helper=helper):
                 source = (ROOT / "antfly/src" / path).read_text()
                 body = function_flow(source, helper)
                 guard = body.index('if(!@import("builtin").is_test)@compileError(')
                 self.assertLess(guard, body.index(".sign("))
+                if helper == "testRetainedLossProof":
+                    self.assertLess(
+                        body.index("before.signHybrid(root,&pq)"),
+                        body.index("before.proofKey("),
+                    )
 
     def test_public_verifier_recovery_shares_the_read_only_merge(self):
         source = (ROOT / "antfly/src/metadata/verifier_archive.zig").read_text()
@@ -5272,8 +5288,7 @@ class HybridProofPolicy(unittest.TestCase):
         runtime = (data / "runtime.zig").read_text()
         preflight = function_flow(runtime, "preflightBackupControl")
         for check in (
-            "protocol.supportsStatementDecoder(",
-            "caps.artifact_effect_protocol<protocol.statement_audience_protocol",
+            "!plan.supportsStatementPeer(caps)",
             "affirmative<scope.voters/2",
             "store.installedStatementRoute(",
             "store.committedNormalEntry(",
@@ -5323,6 +5338,11 @@ class HybridProofPolicy(unittest.TestCase):
         limit = function_flow(group, "learnerCompactionLimit")
         self.assertIn("!self.snapshotTransferAdmitted()", limit)
         self.assertIn("@max(floor,peer.match_index)", limit)
+        self.assertIn("@min(acknowledged,retained)", limit)
+        grant = function_flow(group, "grantSnapshotTransfer")
+        self.assertIn("cut<self.pending_compact_index", grant)
+        self.assertIn("error.SnapshotRetentionConflict", grant)
+        self.assertIn("!conf.eql(current.conf_state)", grant)
         ready = function_flow(group, "learnerReadyForPromotion")
         for condition in (
             "state.applied_index!=through",
@@ -5353,7 +5373,7 @@ class HybridProofPolicy(unittest.TestCase):
             prepare.index(
                 "live.learnerReadyForPromotion(incoming,observed.applied_index)"
             ),
-            prepare.index("self.dataRaftBatchProtocolPreflight("),
+            prepare.index("self.probeStatementReplacement("),
         )
         addition = runtime.split("const StatementAddition = struct", 1)[1]
         self.assertIn(
@@ -5375,7 +5395,7 @@ class HybridProofPolicy(unittest.TestCase):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
         check = function_flow(runtime, "prepareStatementAddition")
-        probe = check.index("self.dataRaftBatchProtocolPreflight(")
+        probe = check.index("self.probeStatementReplacement(")
         first = check.index("self.directorySnapshotPins(")
         last = check.rindex("self.directorySnapshotPins(")
         self.assertLess(
@@ -5383,8 +5403,33 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertLess(first, probe)
         self.assertLess(probe, last)
-        self.assertIn("protocol.statement_version", check[probe:last])
-        self.assertIn("trychecked.requireStatementInstall(", check[probe:last])
+        self.assertIn("!protocol.isMountedStatementFloor(", check[:first])
+        self.assertIn("trysource.requireInstalled(", check[probe:last])
+        self.assertIn("!after.confirms(retained)", check[last:])
+        decoder = function_flow(runtime, "supportsStatementPeer")
+        for binding in (
+            "caps.data_raft_batch_protocol_version==self.statement_carrier",
+            "protocol.supportsStatementDecoder(caps.statement_v1)",
+            "caps.artifact_effect_protocol>=protocol.statement_audience_protocol",
+        ):
+            self.assertIn(binding, decoder)
+        ordinary = function_flow(
+            runtime, "dataRaftBatchProtocolPreflightWithRegistration"
+        )
+        self.assertIn("!plan.supportsStatementPeer(capabilities)", ordinary)
+        replacement = function_flow(runtime, "probeStatementReplacement")
+        for binding in (
+            "plan.conf_state_fingerprint!=dataRaftConfStateFingerprint(conf)",
+            "!handoff.change.matches(conf.voters,conf.learners)",
+            "self.readDataRaftCapabilities(",
+            "if(peer.node_id==handoff.change.outgoing).onceelse.retry_timeout",
+            "err!=error.ConnectionRefusedorpeer.node_id!=handoff.change.outgoing",
+            "handoff.drainingorelsereturnerror.ReadUnavailable",
+            "!plan.supportsStatementPeer(caps)",
+            "!self.dataRaftProtocolProbeActive(deadline,cancellation)",
+        ):
+            self.assertIn(binding, replacement)
+        self.assertNotIn("self.probeDataRaftCapabilities(", replacement)
         admission = function_flow(runtime, "requireStatementInstall")
         self.assertIn("self.admitsStatementInstall(current_fingerprint)", admission)
         self.assertIn("self.failure==.unavailable", admission)
@@ -5423,12 +5468,93 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("context.origin!=.local", exact)
         self.assertIn("!self.conf.eql(conf)", exact)
         self.assertIn(
-            "std.mem.eql(u8,expected,context.proposed_entries[0].data)", exact
+            "canonicalEntry(context.proposed_entries[0],self.incoming,self.promotion)",
+            exact,
         )
+        canonical = function_flow(policy, "canonicalEntry")
+        for binding in (
+            "entry.entry_type!=.conf_change_v2",
+            ".node_id=incoming",
+            ".add_nodeelse.add_learner_node",
+            "raft.ConfChangeV2{.changes=&changes}",
+            "std.mem.eql(u8,expected,entry.data)",
+        ):
+            self.assertIn(binding, canonical)
         peer = (root / "raft/transport/managed_snapshot_peer.zig").read_text()
         self.assertIn(
             "directoryReplacementAt(intents,group,.replay)",
             function_flow(peer, "directoryReplacement"),
+        )
+
+    def test_drain_receipt_is_bound_to_the_mounted_learner_and_stable_suffix(self):
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        receipt = runtime.split("const DrainingVoter = struct", 1)[1]
+        capture = function_flow(receipt, "capture")
+        for binding in (
+            "store.store_id!=change.outgoing_store",
+            "!store.drain_requested",
+            "store.reporter_incarnation==0",
+            "store.replica_root_incarnation==0",
+            "!std.meta.eql(report.voter_set_fingerprint,expected)",
+            "report.raft_membership_index!=report.raft_applied_index",
+        ):
+            self.assertIn(binding, capture)
+        installed = function_flow(receipt, "requireInstalled")
+        self.assertIn("!self.covers(observed,route.installed)", installed)
+        cover = function_flow(receipt, "covers")
+        self.assertIn("installed.index<=self.applied", cover)
+        self.assertIn("installed.term<=self.term", cover)
+        self.assertIn("head.seal==null", cover)
+        self.assertIn("Stamp.Route.capture(&route.fence)", installed)
+        self.assertIn("!protocol.isMountedStatementFloor(", installed)
+        self.assertIn("route.target().admissionDigest(a)", installed)
+        stable = function_flow(receipt, "current")
+        self.assertIn("status.hard.commit_index!=applied", stable)
+        self.assertIn("core.log.stable_index<applied", stable)
+        suffix = function_flow(receipt, "matches")
+        active = function_flow(receipt.split("const Budget = struct", 1)[1], "active")
+        self.assertIn("background_jobs_shutdown.load(.acquire)", active)
+        self.assertIn(
+            "dataRaftProtocolProbeActive(self.deadline,self.cancellation)", active
+        )
+        self.assertLess(
+            suffix.index("!budget.active()"),
+            suffix.index("continuesAppliedRoute(entry.data,route)"),
+        )
+        self.assertIn("returnadded==(learner!=null)andbudget.active()", suffix)
+        self.assertIn("self.receipt.applied<base", suffix)
+        self.assertIn("head.term!=self.head_term", suffix)
+        self.assertIn("self.head_index==baseandself.head_term!=base_term", suffix)
+        self.assertIn("entry.entry_type==.normalandentry.data.len==0", suffix)
+        self.assertIn("entry.index<=self.head_index", suffix)
+        self.assertIn("continuesAppliedRoute(entry.data,route)", suffix)
+        entries = (ROOT / "antfly/src/data/statement_entry.zig").read_text()
+        continuation = function_flow(entries, "continuesAppliedRoute")
+        self.assertIn("Stamp.decodeBound(&stamp,route)", continuation)
+        self.assertIn(".seal,.topology,.owner_control,.merge_copy=>false", continuation)
+        self.assertIn("Addition.canonicalEntry(", suffix)
+        addition = runtime.split("const StatementAddition = struct", 1)[1]
+        self.assertIn("!source.current(", function_flow(addition, "current"))
+        checkpoint = function_flow(runtime, "mountedLearnerCheckpoint")
+        probe = checkpoint.index("self.probeStatementReplacement(")
+        self.assertLess(checkpoint.index("self.directorySnapshotPins("), probe)
+        self.assertLess(probe, checkpoint.rindex("self.directorySnapshotPins("))
+        self.assertIn("trysource.requireInstalled(", checkpoint)
+        self.assertIn("!after.confirms(retained)", checkpoint)
+        compact = function_flow(runtime, "admitDirectoryCompaction")
+        self.assertIn(
+            "conf.learners.len==1andprotocol.isMountedStatementFloor(marker)", compact
+        )
+        self.assertIn("self.dataRaftBatchProtocolPreflight(", compact)
+        self.assertLess(
+            compact.index("!source.current(group,applied,conf.learners[0],budget)"),
+            compact.index(
+                "group.admitLearnerSnapshotTransfer(term,conf,source.receipt.applied)"
+            ),
+        )
+        self.assertLess(
+            compact.index("!source.current(group,applied,conf.learners[0],budget)"),
+            compact.index("group.admitSnapshotTransfer("),
         )
 
     def test_selinux_approval_families_share_mandatory_ml_dsa(self):
@@ -6171,13 +6297,17 @@ class HybridProofPolicy(unittest.TestCase):
                 )
 
 
-def function_flow(source, name):
-    """Read a named Zig function through its closing brace, ignoring comments."""
-    start = source.index(f"fn {name}(")
+def declaration_flow(source, signature):
+    """Read one formatted Zig function or test, including nested declarations."""
+    start = source.index(signature)
     # Limit lexing for the large storage and HTTP modules.
     indent = source[source.rfind("\n", 0, start) + 1 : start].removesuffix("pub ")
     end = source.index("\n" + indent + "}", start) + len(indent) + 2
     return "".join(token.value for token in tokens(source[start:end]))
+
+
+def function_flow(source, name):
+    return declaration_flow(source, f"fn {name}(")
 
 
 class EncryptionQualificationPolicy(unittest.TestCase):
@@ -6205,9 +6335,24 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         )
         release = function_flow(source, "retireReadLocks")
         self.assertIn("Adapter.admissionFor(self.session.owner,id)", release)
-        self.assertIn("self.coordinator.context,guard)", release)
+        # One execution lease must survive the private native decision and
+        # the durable connection detach. Reacquisition can race maintenance.
+        acquire = release.index("tryself.coordinator.acquireRollbackExecution(id)")
+        borrow = release.index("self.coordinator.borrowed_execution=&lease;")
+        seal_read = release.index("&lease,self.coordinator.context,guard)")
+        detach = release.index("tryself.finishRetiredRead(id,previous_outcome);")
+        self.assertLess(acquire, borrow)
+        self.assertLess(borrow, seal_read)
+        self.assertLess(seal_read, detach)
+        self.assertIn("deferlease.release();", release[acquire:borrow])
+        self.assertIn(
+            "deferself.coordinator.borrowed_execution=null;", release[borrow:seal_read]
+        )
+        self.assertEqual(release.count("lease.release()"), 1)
         coordinator = (root / "session/prepared_coordinator.zig").read_text()
         retire = function_flow(coordinator, "retireReadLocks")
+        self.assertIn("lease.matches(&server.txn_sessions,id)", retire)
+        self.assertNotIn("tryAcquireCommitExecution(", retire)
         self.assertIn("tryexecution.Adapter.hasOnlyReadLocks(", retire)
         self.assertIn(
             "completeScoped(server,user,context,id,&.{},.retire_read,guard)", retire
@@ -6729,24 +6874,24 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         owner = (src / "storage/kernel_owner_test.zig").read_text()
         standby = (src / "api/standby_reader_test.zig").read_text()
         fixture = (src / "storage/retained_grant_fixture.zig").read_text()
+
         # Process tests can observe rows and policy failures, but only the
         # retained owner can prove the original key generation stayed pinned.
         for backend, heading, helper, prefix in (
             (
                 "raft",
-                "opaque protected Raft snapshot authenticates",
+                "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient",
                 "checkRaftEnrollment",
                 "",
             ),
             (
                 "quepaxa",
-                "opaque protected QuePaxa encrypted readers survive",
+                "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment",
                 "checkQuePaxaEnrollment",
                 "true,",
             ),
         ):
-            body = owner.split(f'test "{heading}', 1)[1].split("\n}", 1)[0]
-            calls = "".join(token.value for token in tokens(body[body.index("{") :]))
+            calls = declaration_flow(owner, f'test "{heading}"')
             for mode in ("document", "relational"):
                 self.assertIn(f"try{helper}({prefix}.{mode});", calls)
             flow = function_flow(owner, helper)
@@ -6768,6 +6913,22 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         self.assertIn("self.provider.readStats()", stats)
         self.assertIn("expectEqual(self.store_id,stats.store_id)", stats)
         self.assertIn("expectEqual(count,stats.retained_snapshots)", stats)
+        calls = declaration_flow(
+            (src / "api/table_reads.zig").read_text(),
+            'test "protected owner-local statement pins across storage.hot_standby replay and promotion"',
+        )
+        setup, run, checks = calls.partition(
+            'try@import("standby_reader_test.zig").run(&routed);'
+        )
+        self.assertIn(".prepare_for_read=tracker.iface()", setup)
+        self.assertTrue(
+            run, "standby reader fixture is disconnected from its release test"
+        )
+        self.assertIn("trystd.testing.expect(tracker.begins>0);", checks)
+        self.assertIn("trystd.testing.expectEqual(0,tracker.active);", checks)
+        self.assertIn(
+            "trystd.testing.expectEqual(tracker.begins,tracker.ends);", checks
+        )
         for mode in ("document", "relational"):
             self.assertIn(f"tryrunMode(route,.{mode});", function_flow(standby, "run"))
         promotion = function_flow(standby, "runMode")
@@ -6830,6 +6991,37 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             {},
         )
 
+    def test_ci_checks_cli_and_selected_catalog_recovery(self):
+        workflow = (ROOT.parents[1] / ".github/workflows/zig-tests.yml").read_text()
+        job = workflow.split(
+            "name: Verify CLI compilation and catalog checkpoint recovery", 1
+        )[1].split("\n      - name:", 1)[0]
+        for part in (
+            "zig build antfly quepaxa-successor-reconciliation-test antfly-metadata-scope-retirement-test",
+            "-Dlocal-inference=false",
+            "-Dstrip=true",
+            "-j1",
+            "--summary all",
+            'tee "$log"',
+            'python3 -B - "$log"',
+            "from recovery.encryption_qualification import CATALOG_RECOVERY_TESTS",
+            "from recovery.zig_evidence import require_passes",
+            "require_passes(log, CATALOG_RECOVERY_TESTS)",
+        ):
+            self.assertIn(part, job)
+        # These filters select the native proof readers and the counted
+        # publication writer in the same catalog build as cold scope recovery.
+        metadata = (ROOT / "antfly/build/metadata_tests.zig").read_text()
+        scope = metadata.split("const scope_retirement_tests = b.addTest(", 1)[1].split(
+            "\n    });", 1
+        )[0]
+        for name in ("SQL scope retirement", "SQL native generation retirement"):
+            self.assertIn(f'"{name}"', scope)
+        self.assertIn("scripts/fixtures/quepaxa_catalog.py", workflow)
+        self.assertGreaterEqual(
+            workflow.count("scripts/test_quepaxa_catalog_restart.py"), 2
+        )
+
     def test_ci_reconciles_both_bounded_statement_proof_profiles(self):
         workflow = (ROOT.parents[1] / ".github/workflows/zig-tests.yml").read_text()
         job = workflow.split("name: Check bounded statement activation", 1)[1].split(
@@ -6854,6 +7046,10 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "antfly-storage-owner-test",
             "antfly-api-restore-owner-test",
             "antfly-retained-graph-db-test",
+            "antfly-api-mcp-auth-test",
+            "antfly-raft-storage-test",
+            '-Dtest-filter="QuePaxa slot admission rejects replaced successor"',
+            '-Dtest-filter="QuePaxa inherited statement replay"',
             "capi-cypher-test",
             "docstore-row-heap-test",
             "antfly-common-secrets-test",
@@ -6912,10 +7108,55 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         restore = build.split("const restore_owner_tests = b.addTest(", 1)[1].split(
             'b.step("antfly-api-restore-owner-test"', 1
         )[0]
+        data = (ROOT / "antfly/build/data_tests.zig").read_text()
+        defaults = data.split("const lib_data_runtime_default_filters =", 1)[1].split(
+            "const lib_data_runtime_tests =", 1
+        )[0]
+        for name in (
+            "QuePaxa inherited statement replay",
+            "QuePaxa slot admission rejects replaced successor",
+            "raft model encrypted statement replacement",
+        ):
+            self.assertIn(f'"{name}"', defaults)
+        api = (ROOT / "antfly/build/api_tests.zig").read_text()
+        auth = api.split("const mcp_auth_filters =", 1)[1].split(";", 1)[0]
+        self.assertIn('"MCP restore forwards destination policy"', auth)
+        adapter = ROOT / "antfly/src/api_http_runtime_test_root.zig"
+        self.assertIn('@import("api/protocol_adapters.zig")', adapter.read_text())
         self.assertIn('"restore owner canceled empty voter"', restore)
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_ranked_planning_uses_the_reader_analysis_lease(self):
+        root = ROOT / "antfly-embedded/src/storage/db"
+        db = (root / "db.zig").read_text()
+        search = (root / "query/search_exec.zig").read_text()
+        # Only the three kernel probes have no execution control. A new
+        # request path must use the cancellable reader or an existing pin.
+        for name in ("searchTextKernel", "textKernelTermStats", "countTextKernel"):
+            self.assertEqual(function_flow(db, name).count(".lockAnalysisShared("), 1)
+        self.assertEqual(db.count(".lockAnalysisShared("), 3)
+        self.assertNotIn(".lockAnalysisShared(", search)
+        for source in (db, search):
+            self.assertNotIn(".analysis_mutex.lockShared(", source)
+        for source, name, admission in (
+            (db, "captureTextReaderLocked", "acquireAnalysisEntry("),
+            (search, "searchTextQueryScoped", "acquireAnalysisEntries("),
+        ):
+            body = function_flow(source, name)
+            self.assertLess(
+                body.index(admission), body.index("proveTextQueryAccessPathsLocked(")
+            )
+            self.assertNotIn("planFullTextLexicalAccessPathAlloc(", body)
+        for name in ("proveTextFieldAccessPath", "proveOptionalTextFieldAccessPath"):
+            body = function_flow(search, name)
+            self.assertIn("planFullTextLexicalAccessPathLocked(", body)
+        shared = function_flow(search, "acquireAnalysisEntry")
+        self.assertIn(".analysis_mutex.lockSharedChecked(", shared)
+        for field in ("cancellation", "worker_stop", "deadline_ns"):
+            self.assertIn(f"control.{field}", shared)
+        self.assertIn("retainShared(", function_flow(search, "lockAnalysis"))
+
     def test_pgwire_portals_confirm_authority_after_the_last_catalog_wait(self):
         source = (ROOT / "antfly/src/api/sql/transport/pgwire.zig").read_text()
 
@@ -8507,6 +8748,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "trygate.revalidate()", after[: after.index("rerankContentWithOptions(")]
         )
 
+    def test_buffered_query_routes_validate_original_admission_before_release(self):
+        handlers = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        for name in ("globalQuery", "queryTable", "queryBuilderAgent", "mcpRoute"):
+            with self.subTest(route=name):
+                route = function_flow(handlers, name)
+                capture = route.index("ManagedReadFence.agent(authenticated_identity)")
+                self.assertLess(route.index("self.authorizeRequest("), capture)
+                release = route.index("returnreleaseBufferedRead(ctx,admission,")
+                self.assertLess(capture, release)
+                if name == "queryBuilderAgent":
+                    body = route.index("tryctx.body()")
+                    dispatch = route.index(".executeQueryBuilderAgentWithContext(")
+                    self.assertLess(capture, body)
+                    self.assertIn(".checkAgent()catchreturn", route[body:dispatch])
+                    self.assertLess(dispatch, release)
+                    self.assertNotIn("ctx.setHeader(", route)
+                    self.assertNotIn("ctx.response.", route)
+        release = function_flow(handlers, "releaseBufferedRead")
+        revoke = release.index("live.checkAgent()catch")
+        adopt = release.index("respondOwnedContextualResponse(")
+        self.assertIn("resp.deinit(alloc)", release[revoke:adopt])
+        self.assertIn("jsonErrorResponse(ctx,403,", release[revoke:adopt])
+        self.assertIn("jsonErrorResponse(ctx,404,", release[revoke:adopt])
+        self.assertNotIn("ctx.setHeader(", release[:adopt])
+
     def test_generation_attempts_keep_the_original_admission(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()
@@ -8952,10 +9218,16 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         src = ROOT / "antfly/src/metadata"
         rebuild = (src / "quepaxa_rebuild.zig").read_text()
         seed = function_flow(rebuild, "seed")
-        replay = function_flow(rebuild, "rebuild")
+        replay = function_flow(rebuild, "rebuildPlanned")
+        stage = function_flow(rebuild, "stageGeneration")
+        verify = function_flow(rebuild, "verifyCandidate")
+        finish = function_flow(rebuild, "finish")
+        self.assertIn("rebuildPlanned(", function_flow(rebuild, "rebuild"))
         self.assertNotIn("WAL.open(", seed)
         self.assertNotIn("exportHotStandbyCheckpoint(", rebuild)
-        self.assertLess(seed.index("replica_wal.zig"), seed.index("log.copyDecisions("))
+        self.assertLess(
+            seed.index("replica_wal.open("), seed.index("log.copyDecisions(")
+        )
         self.assertLess(
             seed.index("replica.openProjection("),
             seed.index("fresh.copyHotStandbyCheckpoint("),
@@ -8967,9 +9239,64 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         store = (src / "storage/apply_store.zig").read_text()
         for name in ("copyHotStandbyCheckpoint", "importHotStandbyCheckpoint"):
             self.assertIn("self.importCheckpointRows(", function_flow(store, name))
+        self.assertIn("log.applyOne(", function_flow(rebuild, "applyThrough"))
         self.assertLess(
-            replay.index("rebuilt.log.applyOne("),
-            replay.index("publish(io,rebuilt.genesis.dir"),
+            replay.index("catchUpSurvivor("), replay.index("settleOfflinePair(")
+        )
+        catch_up = function_flow(rebuild, "catchUpSurvivor")
+        self.assertLess(
+            catch_up.index(".catch_up=recipient"), catch_up.index("operation.open(")
+        )
+        self.assertIn("recipient.profile.voter_generation,plan.prior", stage)
+        self.assertLess(
+            replay.index("applyThrough(rebuilt,anchor)"),
+            replay.index("operation.finish(io,rebuilt,anchor)"),
+        )
+        self.assertLess(
+            replay.index("operation.finish(io,rebuilt,anchor)"),
+            replay.index("Dir.renamePreserve("),
+        )
+        self.assertLess(
+            replay.index("stageGeneration("),
+            replay.index("operation.finish(io,slot.*.?,anchor)"),
+        )
+        self.assertIn("snapshots.protection(", stage)
+        self.assertIn("snapshots.Snapshot.openGeneration(", verify)
+        self.assertIn("replica_wal.readRetained(", verify)
+        self.assertIn("confirmCompactedApplication(", verify)
+        publication = stage.index("selected.publishTracked(")
+        for check in (
+            "writeCaughtUpVoter(",
+            "writeCompactedVoter(",
+            "verifyCandidate(",
+            "plan.pending(",
+        ):
+            self.assertLess(stage.index(check), publication)
+        self.assertLess(
+            finish.index("publish(io,root,"),
+            finish.index("dir.deleteFile(io,pending_name)"),
+        )
+        self.assertIn("error.CatalogRebuildPending", function_flow(rebuild, "peerKey"))
+        sealed = (src / "quepaxa_catalog_checkpoint.zig").read_text()
+        selection = function_flow(sealed, "open")
+        self.assertLess(
+            selection.index("runtime.lockMetadataRoot("),
+            selection.index("replica.lockReplica("),
+        )
+        self.assertIn("held.requireCurrent(io)", function_flow(sealed, "check"))
+        self.assertIn("tryRebuild.acquire(", replay)
+        self.assertLess(stage.index("plan.requireCurrent(io)"), publication)
+        self.assertGreater(stage.rindex("plan.requireCurrent(io)"), publication)
+        inspection = function_flow(sealed, "inspect")
+        swap = inspection.index("files.moveStaging(")
+        self.assertLess(inspection.rindex("selection.check(io,input,source)"), swap)
+        self.assertGreater(
+            inspection.index("selection.check(io,input,installed)"), swap
+        )
+        self.assertIn("protected.verifyInspected(", inspection)
+        self.assertLess(
+            inspection.index("protected.rewrapInspected("),
+            inspection.index("files.moveStaging("),
         )
         host = (src / "quepaxa_replica_host.zig").read_text()
         for entry in ("openOnRouter", "openRestoring"):
@@ -9360,14 +9687,28 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         destination = function_flow(hosted, "destinationLookupOptions")
         check = destination.index(
-            "self.internal_service_secretorelsereturnerror.StorageReadTemporarilyUnavailable"
+            "self.internal_service_secretorelsereturnerror.InternalServiceSecretMissing"
         )
         clear = destination.index("forwarded.route_captured_group=false")
         self.assertIn("if(remote){", destination[:check])
         self.assertIn(
-            "if(secret.len==0)returnerror.StorageReadTemporarilyUnavailable",
+            "if(secret.len==0)returnerror.InternalServiceSecretMissing",
             destination[check:clear],
         )
+        # A missing credential is terminal for every voter. Translate it to
+        # public unavailability before considering another discovery pass.
+        retry = function_flow(hosted, "retryReadIndexLookup")
+        self.assertNotIn("error.InternalServiceSecretMissing", retry)
+        self.assertIn("else=>returnerr,", retry)
+        boundary = (ROOT / "antfly-embedded/src/api/table_read_source.zig").read_text()
+        capture = function_flow(boundary, "lookupCapturedGroup")
+        attempt = capture.index("local.lookupGroupLocal(")
+        refusal = capture.index(
+            "if(err==error.InternalServiceSecretMissing)"
+            "returnerror.StorageReadTemporarilyUnavailable;",
+            attempt,
+        )
+        self.assertLess(refusal, capture.index("if(attempt!=0", attempt))
         for name, remote in (
             ("lookupViaRoute", "route==.remote"),
             ("lookupAcrossActivePlacements", "true"),
@@ -9924,7 +10265,18 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
     def test_filter_and_ranked_producers_follow_the_physical_read(self):
         scope = (ROOT / "antfly/src/api/context_index_access.zig").read_text()
-        selection = function_flow(scope, "selectAlloc")
+        self.assertIn(
+            "selectForStatementAlloc(a,indexes_json,request,false)",
+            function_flow(scope, "selectAlloc"),
+        )
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        self.assertIn(
+            "scope.selectForStatementAlloc(a,table.indexes_json,query.*,tables_api.hasDocumentStatementOwner(&table))",
+            function_flow(server, "requireContextIndexQueryRead"),
+        )
+        selection = function_flow(scope, "selectForStatementAlloc")
+        self.assertIn("tables_api.liveDocumentStatement(active,request)", selection)
+        self.assertIn("activeandtables_api.graphIdentityOnly(request)", selection)
         self.assertIn(
             "trycollectFilterTextIndex(a,&membership,request,catalog)", selection
         )
@@ -9954,7 +10306,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         walk = function_flow(scope, "producerScopeAlloc")
         self.assertIn("trywalk.pushGraph(target,source.graph.graph_index)", walk)
         self.assertIn("trywalk.pushRanked(target,source.search)", walk)
-        selection = function_flow(scope, "selectAlloc")
+        selection = function_flow(scope, "selectForStatementAlloc")
         self.assertIn("selected_inputs:IndexInputs=", selection)
         self.assertIn("tryselected_inputs.collect(a,name,config)", selection)
         inputs = function_flow(
@@ -10380,17 +10732,41 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             enrollment,
         )
         capture = function_flow(server, "authorizeArtifacts")
-        route = capture.index("table_catalog.routedGroupSnapshotUntil(")
-        owner = capture.index("fence.table_id!=self.table_id", route)
-        send = capture.index("tryserver.contextGroupRead(", owner)
-        approve = capture.index("tryself.approvedInputs(", send)
+        catalog = (ROOT / "antfly/src/api/table_catalog.zig").read_text()
+        discover = function_flow(catalog, "routedGroupSnapshotForRead")
+        self.assertIn("constbudget=catalog.requestBudget(request);", discover)
+        self.assertIn(
+            "takeGroupSnapshot(alloc,tryresolveReadRoute(alloc,catalog,table_name,.{.key=key},budget))",
+            discover,
+        )
+        bounded = capture.index("constbounded=tryartifactReadBudget(context);")
+        route = capture.index(
+            "constroute=trytable_catalog.routedGroupSnapshotForRead("
+            "tmp,server.catalogSource(),self.table,member.key,bounded)",
+            bounded,
+        )
+        fence = capture.index(
+            "constfence=route.fence()orelsereturnerror.TopologyChanged", route
+        )
+        owner = capture.index(
+            "if(fence.table_id!=self.table_id)returnerror.CatalogGenerationChanged",
+            fence,
+        )
+        send = capture.index(
+            "tryserver.contextGroupRead(tmp,bounded,fence,self.table,", owner
+        )
+        approve = capture.index(
+            "tryself.approvedInputs(tmp,server,bounded,admitted,evidence)", send
+        )
         self.assertIn('.op="statement_artifact_inputs"', capture[send:approve])
         self.assertIn(".own_table_id=projection.source", capture[send:approve])
         self.assertIn(".key=member.key", capture[send:approve])
         self.assertIn(".source_digest=member.source_digest", capture[send:approve])
+        self.assertIn(".names=projection.names", capture[send:approve])
         budget = capture.index("size>transport.max_reply_bytes", approve)
+        active = capture.index("trybounded.ensureActive();", budget)
         capture.index(
-            "member.statement_artifact_inputs_json=trya.dupe(u8,approved)", budget
+            "member.statement_artifact_inputs_json=trya.dupe(u8,approved)", active
         )
         checks = function_flow(server, "approvedInputs")
         validated = checks.index("tryevidence.capture.resolved(a)")
@@ -10689,15 +11065,57 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertLess(body.index("redirects.rejected_count"), attempt)
             self.assertGreater(body.index("redirects.advanced(prior,err)"), attempt)
         self.assertIn("prior<self.rejected_count", function_flow(scope, "advanced"))
-        reject = function_flow(scope, "refusal")
-        self.assertIn("cause!=error.NotLeader", reject)
-        self.assertIn("table_catalog.routeMatchesFence(", reject)
-        self.assertIn("fence.admission_cancellation.check()", reject)
-        self.assertLess(
-            reject.index("entry.nodes.append("), reject.index("self.rejected_count+=1")
-        )
+        refusal = function_flow(scope, "refusal")
+        record = refusal.index("self.reject(fence,node)")
+        self.assertIn("cause!=error.NotLeader", refusal[:record])
+        self.assertIn("fence.admission_cancellation.check()", refusal[:record])
+
+        # A failed sibling's terminal authority result must win before
+        # ranked admission records a placement hint for any participant.
+        ranked = sql.split("const RankedGroup = struct", 1)[1]
+        admission = function_flow(ranked, "acquire")
+        dispatch = admission.index("prepared.noteRedirect(")
         self.assertIn(
-            "table_catalog.routeMatchesFence(", function_flow(scope, "resolve")
+            "switch(err){error.IndexRebuilding,error.ReadUnavailable,"
+            "error.GroupLeaderUnavailable=>{},else=>returnerr,}",
+            admission[:dispatch],
+        )
+        redirect = function_flow(ranked, "noteRedirect")
+        record = redirect.index("self.redirects.?.reject(group.catalog_fence,node)")
+        for guard in (
+            "group.retry_routeorelsereturn",
+            "group.catalog_fence.route.execution!=.replicated",
+            "group.consistency==.stale",
+            "req.native_query_cut!=null",
+            "req.remote_snapshot!=null",
+            "req.identity_read_generation!=null",
+            "if(owners.sealed)return",
+            "trycheckQueryDeadline(req.*)",
+            "platform_time.monotonicNs()>=end",
+        ):
+            self.assertIn(guard, redirect[:record])
+        # SQL and ranked reads both remember all refused voters until
+        # admission finishes. Reordering membership cannot create a cycle.
+        reject = function_flow(scope, "reject")
+        append = reject.index("entry.nodes.append(")
+        self.assertIn("table_catalog.routeMatchesFence(", reject[:append])
+        self.assertIn(
+            "std.mem.indexOfScalar(u64,entry.nodes.items,node)!=null)"
+            "returnerror.StatementPlacementExhausted",
+            reject[:append],
+        )
+        self.assertLess(append, reject.index("self.rejected_count+=1"))
+        resolve = function_flow(scope, "resolve")
+        walk = resolve.index("table_router.placementRouteExcluding(")
+        self.assertIn("table_catalog.routeMatchesFence(", resolve[:walk])
+        self.assertIn("fence.admission_cancellation.check()", resolve[:walk])
+        self.assertIn("entry.nodes.items", resolve[:walk])
+        self.assertIn("fence.route.group_id,rejected)", resolve[walk:])
+        retry = function_flow(sql, "acquireStatementInner")
+        self.assertIn("deferprepared.clearRedirects()", retry)
+        self.assertLess(
+            retry.index("err==error.StatementPlacementExhausted"),
+            retry.index("turn.canRediscoverOwner(err)"),
         )
 
     def test_retained_graph_calls_borrow_the_current_cancellation(self):
@@ -10951,6 +11369,39 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             runtime.split("fn evaluateCore(", 1)[1].split(
                 "fn evaluateOrdinaryCore(", 1
             )[0],
+        )
+
+    def test_agent_queue_preserves_the_read_grant_until_dispatch(self):
+        api = ROOT / "antfly/src/api"
+        handler = (api / "httpx_handler.zig").read_text()
+        runner = handler.split("const AgentGenerationRunner = struct", 1)[1]
+        handoff = function_flow(runner, "executeChain")
+        self.assertIn(
+            ".authorization=ApiHttpServer.ManagedReadFence.generationControl(&runner.admission)",
+            handoff[handoff.index("runner.delivery.executeChain(") :],
+        )
+        source = (api / "agent_generation.zig").read_text()
+        dispatch = function_flow(source, "executeChain")
+        lease = dispatch.index("self.pool.acquire(context,options.authorization)")
+        self.assertLess(lease, dispatch.index("self.pool.networkIo()"))
+        self.assertLess(lease, dispatch.index("generating.executeChainWithOptions("))
+
+        # An idle slot, an oversubscribed pool and a delayed handoff must
+        # all consult the same read fence. A queue cancellation carries the
+        # original error so a denial cannot become retryable overload.
+        acquire = function_flow(source, "acquire")
+        check = function_flow(source.split("const Wait = struct", 1)[1], "check")
+        self.assertIn("tryself.authorization.check();", check)
+        reserve = acquire.index("self.outstanding.tryAcquireLease(")
+        self.assertIn(".authorization=authorization,", acquire[:reserve])
+        self.assertIn("trywait.check();", acquire[:reserve])
+        queue = acquire.index("self.active.acquire(", reserve)
+        self.assertIn("trywait.check();", acquire[reserve:queue])
+        release = acquire.index("errdeferslot.release();", queue)
+        self.assertIn(".is_cancelled=Wait.cancelled,", acquire[queue:release])
+        self.assertIn("if(failure)|cause|returncause;", acquire[queue:release])
+        self.assertIn(
+            "trywait.check();", acquire[release : acquire.index("return.{.ticket=")]
         )
 
     def test_typed_decisions_recheck_after_provider_admission(self):
@@ -11231,9 +11682,14 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         dispatch = function_flow(
             retrievers.split("pub const AcrossGroupsFanout", 1)[1], "call"
         )
-        before, after = dispatch.split("tryself.func(")
-        self.assertIn(check, before)
-        self.assertIn("errdeferresult.deinit();" + check + "returnresult;", after)
+        before, after = dispatch.split("self.func(")
+        handoff = "tryquery_authorization.checkCoordinator(&req);"
+        self.assertTrue(before.endswith(handoff + "varresult="))
+        self.assertIn(
+            "catch|err|returnquery_authorization.coordinatorFailure(&req,err);"
+            "errdeferresult.deinit();" + handoff + "returnresult;",
+            after,
+        )
 
     def test_ranked_graph_followups_keep_the_selected_shard_generations(self):
         api = ROOT / "antfly/src/api"
@@ -11450,7 +11906,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     # Includes hierarchy, vector routing, graph anchor grants
                     # and role or grant loss at the group handoff, plus the
                     # graph fusion and page projection request fixtures.
-                    ("table_reads.zig", "consumerTests"): 41,
+                    # Includes the pre-admission readiness fallback and its
+                    # terminal denial case on a single request.
+                    ("table_reads.zig", "consumerTests"): 43,
                     ("internal_group_operations.zig", "consumerTests"): 1,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
@@ -11546,6 +12004,47 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             ".filter_query_json=if(req.filter_query_json.len>0)"
             "req.filter_query_jsonelsereq.authorization_filter_query_json,",
             graph,
+        )
+
+    def test_retained_match_anchors_share_the_search_row_grant_encoding(self):
+        api = ROOT / "antfly/src/api"
+        auth = (api / "query_authorization.zig").read_text()
+        encoder = function_flow(auth, "filterWithRowGrantAlloc")
+        self.assertIn("returnalloc.dupe(u8,row_filter_json)", encoder)
+        self.assertIn(
+            r'"{{\"conjuncts\":[{s},{s}]}}",.{filter_json,row_filter_json}', encoder
+        )
+        server = (api / "http_server.zig").read_text()
+        for producer in (
+            "injectRowFilterIntoSearchRequest",
+            "injectRowFilterIntoScanRequest",
+        ):
+            flow = function_flow(server, producer)
+            self.assertIn(
+                ".filterWithRowGrantAlloc(alloc,req.filter_query_json,row_filter_json)",
+                flow,
+            )
+            self.assertIn("req.filter_query_json=effective;", flow)
+        reads = (api / "table_reads.zig").read_text()
+        anchor = function_flow(reads, "completeGraphMatchAnchorFilterAlloc")
+        self.assertIn("constfilter=anchor.filter.filter_query_json;", anchor)
+        self.assertIn("constauthorization=req.authorization_filter_query_json;", anchor)
+        self.assertIn(
+            'returntryquery_authorization.filterWithRowGrantAlloc(alloc,filterorelse"",authorization);',
+            anchor,
+        )
+        owner = function_flow(reads, "prepareInlineAuthority")
+        self.assertLess(
+            owner.index("trylocal_query_contract.validateInlineAuthority(a,req.*);"),
+            owner.index('req.authorization_filter_query_json="";'),
+        )
+        contract = (
+            ROOT / "antfly-embedded/src/api/query_execution_contract.zig"
+        ).read_text()
+        self.assertIn(
+            "stripInjectedPolicyAlloc(a,req.filter_query_json,req.authorization_filter_query_json)"
+            "orelsereturnerror.Forbidden;",
+            function_flow(contract, "validateInlineAuthority"),
         )
 
     def test_graph_alias_inherits_source_cut_after_physical_resolution(self):
@@ -11838,10 +12337,28 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "tryself.runReadProbes(null,required,true,null,.storage);",
             function_flow(peer, "requireStorageReaders"),
         )
+        # A recorder bound can be served while apply holds the mutex. Both
+        # that path and the locked voter must enforce the full requested mask.
+        self.assertIn(
+            "if(self.config.read_capabilities&required!=required)returnerror.ReadCapabilityUnavailable;",
+            function_flow(peer, "requireReadCapabilities"),
+        )
+        self.ordered(
+            function_flow(peer, "handle"),
+            "if(receiver==null)switch(req.message){",
+            "if(req.message==.capability_read_probe)tryself.requireReadCapabilities(req.message.capability_read_probe.required);",
+            "break:blk.{.read_bound=upper};",
+            "tryself.mutex.lock(self.io);",
+            ".capability_read_probe=>|request|{tryself.requireReadCapabilities(request.required);",
+            "if(self.log.sealed!=null)returnerror.ConfigurationSealed;",
+            "break:blk.{.read_bound=tryself.log.readUpperBound()};",
+        )
         self.ordered(
             function_flow(peer, "runReadProbes"),
-            "self.config.read_capabilities&required!=required",
+            "if(required!=0){if(local_bound!=null)returnerror.ReadCapabilityUnavailable;",
+            "tryself.requireReadCapabilities(required);",
             "if(caller==.storage)",
+            "if(upper!=0)break:blkupper;",
             "if(!self.mutex.tryLock())returnerror.ReadUnavailable;",
             "if(self.log.sealed!=null)returnerror.ConfigurationSealed;",
             "tryself.log.readUpperBound()",
@@ -12260,7 +12777,12 @@ class StorageKeyPolicy(unittest.TestCase):
         activated = activation.index(
             "if(!tryneedsProtectedCompactionBarrier(active))returnprefix;", floor
         )
-        self.assertLess(activated, activation.index("self.peer.submitAfter("))
+        submit = activation.index(
+            "self.peer.submitSlotBoundAfter(prefix,random.int(u64),barrier,"
+        )
+        self.assertLess(activated, submit)
+        self.assertIn("error.PrefixChanged=>continue,", activation[submit:])
+        self.assertIn("else=>returnerr,", activation[submit:])
         gate = function_flow(mount, "needsProtectedCompactionBarrier")
         self.assertIn("if(protocol.isQuePaxaDirectoryMarker(active))returnfalse;", gate)
         self.assertIn(
@@ -13918,7 +14440,16 @@ class StorageKeyPolicy(unittest.TestCase):
             projection,
         )
         self.assertIn("field.len!=prefix.len+name.len", projection)
-        self.assertIn("std.mem.eql(u8,list.index_name,name)", projection)
+        pinned = function_flow(db, "requirePinnedEmbeddingProjection")
+        for check in (
+            "if(entry.memberBacked())returnerror.UnsupportedQueryRequest",
+            "entry.embedding_names.len!=1orpins.len!=1orreq.dense_queries.len!=1",
+            "if(entry.external)entry.config.nameelseentry.embedding_names[0]",
+            "if(!std.mem.eql(u8,name,producer))continue",
+            "if(matched)returnerror.UnsupportedQueryRequest",
+            "if(!matched)returnerror.UnsupportedQueryRequest",
+        ):
+            self.assertIn(check, pinned)
         capture = function_flow(db, "captureRankedStatement")
         self.assertIn("constvector_only=fence!=nullandhybrid", capture)
         self.assertIn(
@@ -13927,9 +14458,27 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertNotIn("req.recorded_context_audience=null", capture)
         self.assertLess(
             capture.index(
-                "tryself.requirePublicationAudienceAt(tryinput.pins[0].documentReadTxn(),req.recorded_context_audience.?)"
+                "tryself.requireRankedAudience(req,&input.reader,input.pins,"
             ),
+            capture.index("tryrequirePinnedEmbeddingProjection(req,input.pins)"),
+        )
+        self.assertLess(
+            capture.index("tryrequirePinnedEmbeddingProjection(req,input.pins)"),
             capture.index("input.reader.request.defer_stored_projection=false"),
+        )
+        self.assertLess(
+            capture.index("tryself.requireRankedAudience(req,&reader,vectors,"),
+            capture.index("tryself.bindStatementFence(&reader,held_fence)"),
+        )
+        captured = function_flow(db, "requireRankedAudience")
+        self.assertIn("req.recorded_context_audienceorelsereturn", captured)
+        self.assertIn(
+            "tryself.requirePublicationAudienceAt(&reader.txn,audience)", captured
+        )
+        self.assertIn(
+            "for(vectors)|*pin|{trydb_query_search.checkSearchRequestDeadline(req);"
+            "tryself.requirePublicationAudienceAt(trypin.documentReadTxn(),audience);}",
+            captured,
         )
         delivery = function_flow(db, "validateDelivery")
         self.assertLess(
@@ -14259,11 +14808,39 @@ class StorageKeyPolicy(unittest.TestCase):
         ranked = db.split("pub const RankedStatement = struct", 1)[1]
         capture = function_flow(db, "captureRankedStatement")
         self.assertEqual(2, capture.count(".retention=.capture(self)"))
-        cleanup = function_flow(ranked, "deinit")
-        self.assertLess(
-            cleanup.index("statement.reader.release()"),
-            cleanup.index("statement.retention.deinit()"),
-        )
+        # Namespace descriptors borrow catalog data. Release each child
+        # (including unused reservations) before its parent lease, then
+        # drop the statement's storage retention after all reader cleanup.
+        sparse = db.split("const SparsePin = struct", 1)[1]
+        reservations = function_flow(ranked, "discardReservations")
+        self.assertIn("for(statement.reserved_vectors)|*pin|pin.deinit()", reservations)
+        for owner, method, releases in (
+            (sparse, "deinit", ("pin.txn.abort()", "pin.lease.release()")),
+            (
+                ranked,
+                "releaseVector",
+                (
+                    "statement.discardReservations()",
+                    "for(statement.vectors)|*pin|pin.deinit()",
+                    "statement.reader.db.endPublishedDenseSearch()",
+                ),
+            ),
+            (
+                ranked,
+                "deinit",
+                (
+                    "statement.releaseVector()",
+                    "if(statement.sparse_pin)|*pin|pin.deinit()",
+                    "statement.reader.release()",
+                    "statement.arena.deinit()",
+                    "statement.retention.deinit()",
+                ),
+            ),
+        ):
+            with self.subTest(method=method, releases=releases):
+                cleanup = function_flow(owner, method)
+                positions = [cleanup.index(step) for step in releases]
+                self.assertEqual(positions, sorted(positions))
         lease = (
             (api / "kernel_owner_source.zig")
             .read_text()
@@ -16214,6 +16791,68 @@ class ScratchPolicy(unittest.TestCase):
                 package,
             )
 
+    def test_native_manifest_ownership_ends_before_materialization(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        server = ROOT / "antfly/src"
+        native = (storage / "db/native_backup.zig").read_text()
+        decode = function_flow(native, "decodeManifestBytes")
+        self.assertIn("raw.len>max_manifest_bytes", decode)
+        self.assertIn(".allocate=.alloc_always", decode)
+        owned = function_flow(native, "parseOwnedManifestBytes")
+        self.assertLess(
+            owned.index("deferalloc.free(raw)"), owned.index("trydecodeManifestBytes(")
+        )
+        self.assertLess(
+            owned.index("trydecodeManifestBytes("),
+            owned.index("returnvalidateDecodedManifest("),
+        )
+        for module, function in (
+            ("db/native_backup.zig", "validateAndMaterializeWithCancellation"),
+            ("backup_restore.zig", "applyManifestNativeRestore"),
+            ("backup_bundle_io.zig", "loadOneNativeDigestInventory"),
+            ("lite/restore_staging.zig", "inspectIndexedNativeBundle"),
+            ("lite/restore_staging.zig", "inspectNativeShard"),
+        ):
+            with self.subTest(function):
+                body = function_flow((storage / module).read_text(), function)
+                self.assertIn("parseOwnedManifestBytes(", body)
+                self.assertNotIn("parseManifestBytes(", body)
+        materialization = (server / "api/restore_materialization.zig").read_text()
+        verify = function_flow(materialization, "parsePinnedNativeManifest")
+        self.assertLess(
+            verify.index("requireNativeManifestDigest("),
+            verify.index("native.parseOwnedManifestBytes("),
+        )
+        retain = function_flow(materialization, "retainPinnedNativeManifest")
+        copy = retain.index("native.copyVerifiedManifest(")
+        publish = retain.index("Dir.rename(")
+        self.assertIn(
+            "source.native_manifest_size_bytes,source.native_manifest_sha256",
+            retain[copy:publish],
+        )
+        self.assertIn("trycancellation.check()", retain[copy:publish])
+        self.assertIn("tryfs.syncDirPortable(", retain[publish:])
+        for body in (
+            function_flow(materialization, "stepWithBudget"),
+            function_flow(
+                (server / "storage/restore_owner.zig").read_text(),
+                "publishSinglePassDecoder",
+            ),
+        ):
+            self.assertIn("retainPinnedNativeManifest(", body)
+            self.assertNotIn("parseManifestBytes(", body)
+        decoder = function_flow(
+            (server / "storage/restore_owner.zig").read_text(),
+            "publishSinglePassDecoder",
+        )
+        self.assertLess(
+            decoder.index("vector_spool.View.open("), decoder.index("&view.manifest")
+        )
+        self.assertLess(
+            decoder.index("retainPinnedNativeManifest("),
+            decoder.index("candidate.seal()"),
+        )
+
     def test_native_bundle_inspection_and_restore_share_indexed_reads(self):
         storage = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"
         methods = {
@@ -16943,6 +17582,8 @@ FILE_ACQUISITION = {
     "copyFileToLocationUsingIoWithCancellation",
     "copyFileToLocationWithCancellation",
     "copyFileVerified",
+    "copyVerifiedManifest",
+    "retainPinnedNativeManifest",
     "createUploadStage",
     "downloadDirectoryRecursive",
     "downloadDirectoryRecursiveWithCancellation",
@@ -17265,9 +17906,11 @@ class DatabaseFilePolicy(unittest.TestCase):
                 write.index("protected_text." + direct + "("),
                 write.index(".beginAtomicWrite("),
             )
+        forwarding = function_flow(text, "prepareMergedSegmentToFileWithSourceMap")
+        self.assertIn("self.prepareMergedSegmentToFileWithOptions(", forwarding)
         for name, segment_id in (
             ("indexSegmentFromSinkBuilder", "seg_id"),
-            ("prepareMergedSegmentToFileWithSourceMap", "new_seg_id"),
+            ("prepareMergedSegmentToFileWithOptions", "new_seg_id"),
         ):
             write = function_flow(text, name)
             self.assertIn(
@@ -17939,12 +18582,13 @@ class DatabaseFilePolicy(unittest.TestCase):
             for method in methods
         )
         actual = Counter(storage_io_sites(ROOT))
-        self.assertEqual(
-            actual,
-            expected,
-            "Review inheritance of storage, staging and key dependencies. "
-            f"New I/O {actual - expected}. Removed {expected - actual}",
-        )
+        # A diff of both complete inventories can hide the changed sites
+        # when CI truncates the failure. Preserve the count at each site.
+        if actual != expected:
+            self.fail(
+                "Review inheritance of storage, staging and key dependencies. "
+                f"New I/O {actual - expected}. Removed {expected - actual}"
+            )
 
     def test_leann_statement_pin_preserves_generation_and_protection(self):
         graph = (ROOT / "antfly-embedded/src/storage/leann_store.zig").read_text()

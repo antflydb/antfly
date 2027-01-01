@@ -1122,47 +1122,8 @@ def test_raft_catalog_binds_both_owners_to_each_voter():
     assert len(owners) == 6
 
 
-@pytest.mark.parametrize(
-    "fault", [None, "duplicate", "missing", "voter", "path", "other_disk", "swapped"]
-)
-def test_raft_catalog_pair_requires_same_voter_and_physical_disk(tmp_path, fault):
-    from recovery.envelope_rotation import _check_metadata_pairs, voter_control_family
-    from recovery.replica_directories import raft_catalog_targets
-
-    def pair(node, disk):
-        return [
-            dict(
-                format="directory_key",
-                path=str(disk / target.path / "directory.key"),
-                owner=target.owner,
-            )
-            for target in raft_catalog_targets(node)
-        ]
-
-    root = tmp_path / "metadata"
-    keys = pair(1, root)
-    assert all(voter_control_family(tmp_path, key) == "metadata" for key in keys)
-    if fault == "duplicate":
-        keys.extend(pair(2, root))
-    elif fault == "missing":
-        keys.pop()
-    elif fault == "voter":
-        keys[1] = pair(2, root)[1]
-    elif fault == "path":
-        keys[0]["path"] = pair(2, root)[0]["path"]
-    elif fault == "other_disk":
-        keys[1] = pair(1, tmp_path / "retained")[1]
-    elif fault == "swapped":
-        keys[0]["owner"], keys[1]["owner"] = keys[1]["owner"], keys[0]["owner"]
-    else:
-        _check_metadata_pairs(tmp_path, keys + pair(1, tmp_path / "retained"))
-        return
-    with pytest.raises(ValueError, match="Raft catalog"):
-        _check_metadata_pairs(tmp_path, keys)
-
-
-def test_raft_catalog_inventory_binds_live_and_retained_controls(tmp_path):
-    import collect_raft_catalog_inventory as catalog
+@pytest.fixture
+def raft_catalog_disks(tmp_path):
     from recovery.replica_directories import raft_catalog_targets
 
     root = tmp_path.resolve() / "live"
@@ -1173,7 +1134,93 @@ def test_raft_catalog_inventory_binds_live_and_retained_controls(tmp_path):
         (store / "wal.protection").write_bytes(bytes(64))
         (store / "wal").mkdir()
         (store / "wal/index").write_bytes(bytes(68))
-    retained = shutil.copytree(root, tmp_path.resolve() / "old")
+    return root, shutil.copytree(root, tmp_path.resolve() / "old")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "duplicate",
+        "missing",
+        "voter",
+        "path",
+        "other_disk",
+        "swapped",
+        "retained_control",
+    ],
+)
+def test_raft_catalog_pair_requires_same_voter_and_physical_disk(
+    raft_catalog_disks, fault
+):
+    import collect_raft_catalog_inventory as catalog
+    from recovery.envelope_rotation import check_voter_controls, voter_control_family
+    from recovery.replica_directories import raft_catalog_targets
+    from recovery.retained_inventory import directory_envelope_members
+
+    root, retained = raft_catalog_disks
+    copies = catalog.collect(
+        [1], [("1", root, "current")], [("1", retained, "previous")]
+    )["copies"]
+    keys = {
+        Path(row["path"]): row for row in copies if row["format"] == "directory_key"
+    }
+    assert all(
+        voter_control_family(root.parent, key) == "metadata" for key in keys.values()
+    )
+    receipts = {
+        row["ref"]: dict(
+            object_id=row["owner"], wrapping_key_id=row["recovery_profile"]
+        )
+        for row in copies
+    }
+    journal, projection = raft_catalog_targets(1)
+    wal = keys[root / journal.path / "directory.key"]
+    apply = keys[root / projection.path / "directory.key"]
+    other_wal, other_apply = raft_catalog_targets(2)
+
+    def audit():
+        # Scan the declared roots independently of the submitted rows.
+        generations = (
+            directory_envelope_members(root)[2]
+            | directory_envelope_members(retained)[2]
+        )
+        return check_voter_controls(
+            root.parent, copies, receipts, family="metadata", generations=generations
+        )
+
+    assert audit() == sorted(
+        row["ref"] for row in copies if row["format"] == "directory_manifest_artifact"
+    )
+    if fault is None:
+        return
+    reason = "Raft catalog"
+    if fault == "duplicate":
+        copies.append(dict(apply, owner=other_apply.owner))
+    elif fault == "missing":
+        copies.remove(apply)
+    elif fault == "voter":
+        apply["owner"] = other_apply.owner
+    elif fault == "path":
+        wal["path"] = str(root / other_wal.path / "directory.key")
+    elif fault == "other_disk":
+        # Identical owner IDs must not join the live WAL to the retained projection.
+        copies.remove(apply)
+        copies.remove(keys[retained / journal.path / "directory.key"])
+    elif fault == "swapped":
+        wal["owner"], apply["owner"] = apply["owner"], wal["owner"]
+    elif fault == "retained_control":
+        (retained / projection.path / "wal/index").write_bytes(b"x" * 68)
+        reason = "metadata WAL control changed"
+    with pytest.raises(ValueError, match=reason):
+        audit()
+
+
+def test_raft_catalog_inventory_binds_live_and_retained_controls(raft_catalog_disks):
+    import collect_raft_catalog_inventory as catalog
+    from recovery.replica_directories import raft_catalog_targets
+
+    root, retained = raft_catalog_disks
     voters = [("1", root, "current")]
     history = [("1", retained, "previous")]
     partial = catalog.collect([1], voters, [("1", retained, "current", "previous")])

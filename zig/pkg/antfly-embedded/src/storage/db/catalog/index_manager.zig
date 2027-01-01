@@ -1772,7 +1772,7 @@ pub const IndexManager = struct {
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
     // An exemption is valid only for this exact catalog generation. It grants
     // no producer authority and never makes a failed index runnable.
-    vector_ingress_exempt_generation: std.atomic.Value(u64) = .init(0),
+    vector_ingress_exempt_generation: platform.atomic.Value(u64) = .init(0),
     cached_default_text_members: std.atomic.Value(bool) = .init(false),
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
@@ -2067,8 +2067,8 @@ pub const IndexManager = struct {
         cut_mutex: std.atomic.Mutex = .unlocked,
         cut: ?*TextCut = null,
         pending_cut: ?*PendingCut = null,
-        text_requested: std.atomic.Value(u64) = .init(0),
-        text_group: std.atomic.Value(u64) = .init(0),
+        text_requested: platform.atomic.Value(u64) = .init(0),
+        text_group: platform.atomic.Value(u64) = .init(0),
         cohort_cut: ?*TextCut = null,
         // Protected by cut_mutex. A replay reader can select a newer
         // primary while a candidate transaction is being opened.
@@ -3031,17 +3031,17 @@ pub const IndexManager = struct {
         hybrid_mutex: std.atomic.Mutex = .unlocked,
         // Coalesce demand without retaining a pre-replay primary. Vector
         // mappings become durable only when that worker finishes replay.
-        statement_requested: std.atomic.Value(u64) = .init(0),
+        statement_requested: platform.atomic.Value(u64) = .init(0),
         test_miss_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
         test_busy_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
         hybrid_cut: ?HybridCut = null,
         // Share the last common generation while independent replay moves
         // the current cuts forward. These references own no new snapshots.
         cohort_cut: ?HybridCut = null,
-        cohort_until: std.atomic.Value(u64) = .init(0),
-        vector_group: std.atomic.Value(u64) = .init(0),
-        text_cohort_revision: std.atomic.Value(u64) = .init(0),
-        text_group: std.atomic.Value(u64) = .init(0),
+        cohort_until: platform.atomic.Value(u64) = .init(0),
+        vector_group: platform.atomic.Value(u64) = .init(0),
+        text_cohort_revision: platform.atomic.Value(u64) = .init(0),
+        text_group: platform.atomic.Value(u64) = .init(0),
         append_snapshot_reported: std.atomic.Value(bool) = .init(false),
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -16110,15 +16110,87 @@ pub const IndexManager = struct {
     fn appendEnrichmentLocked(self: *IndexManager, store: anytype, internal: enrichment_catalog.EnrichmentConfig) !void {
         try self.enrichments.append(self.alloc, internal);
         errdefer _ = self.enrichments.pop();
-        try self.publishEnrichmentsLocked(store, &.{});
+        try self.publishEnrichmentsLocked(store, self.enrichments.items.len - 1, &.{});
     }
 
     const EnrichmentReplacement = struct { index: usize, previous: enrichment_catalog.EnrichmentConfig };
 
-    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype, replaced: []const EnrichmentReplacement) !void {
+    /// A settled group certifies only its own units. Retargeting a live
+    /// projection to another already-settled group cannot reuse that proof:
+    /// no input mutation would enqueue publication under the new mapping.
+    /// Model and execution settings can change without moving these units.
+    fn requireRetainedProducerInputs(self: *const IndexManager, original_len: usize, replaced: []const EnrichmentReplacement) !void {
+        if (replaced.len == 0 or self.count() == 0) return;
+        const candidate = self.enrichments.items;
+        for (replaced) |change| {
+            const current = candidate[change.index];
+            if (change.previous.kind != current.kind or change.previous.full_text_index != current.full_text_index or
+                !std.mem.eql(u8, change.previous.chunker_json, current.chunker_json) or
+                !std.mem.eql(u8, change.previous.source_artifact_name, current.source_artifact_name) or
+                !std.mem.eql(u8, change.previous.group_source_json, current.group_source_json)) break;
+        } else return;
+        const grouped = self.hasGroupSources() or for (candidate) |cfg| {
+            if (cfg.group_source_json.len != 0) break true;
+        } else false;
+
+        // A batch may replace one slot several times. Reconstruct the same
+        // borrowed catalog rollback would restore, excluding new definitions.
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const original = try scratch.dupe(enrichment_catalog.EnrichmentConfig, candidate[0..original_len]);
+        var i = replaced.len;
+        while (i > 0) {
+            i -= 1;
+            const change = replaced[i];
+            if (change.index < original.len) original[change.index] = change.previous;
+        }
+        for (try self.managedIndexNames(scratch)) |name| {
+            const sources = try self.artifactSourceNamesForIndexAlloc(scratch, name);
+            for (sources) |source| {
+                if (!grouped) break;
+                for (original) |producer| {
+                    if (!std.mem.eql(u8, producer.name, source)) continue;
+                    try requireSameGroupInput(scratch, original, candidate, source);
+                    break;
+                }
+            }
+            if (sources.len != 0) continue;
+            const cfg = self.get(name) orelse return error.InvalidIndexConfig;
+            if (cfg.kind != .full_text) continue;
+            // Removing an implicit route strands the existing postings:
+            // no later mutation would drive their retirement. Match the
+            // default text admission rule at the public catalog boundary.
+            for (original, candidate[0..original.len]) |*before, *after| {
+                if (before.kind == .embedding or !try before.declaresDefaultText(scratch)) continue;
+                if (after.kind == .embedding or !try after.declaresDefaultText(scratch)) return error.EnrichmentInUse;
+                if (grouped) try requireSameGroupInput(scratch, original, candidate, before.name);
+            }
+        }
+    }
+
+    fn requireSameGroupInput(alloc: Allocator, before: []const enrichment_catalog.EnrichmentConfig, after: []const enrichment_catalog.EnrichmentConfig, source: []const u8) !void {
+        const groups = @import("../group_sources.zig");
+        const old = enrichment_types.groupRoot(before, source);
+        const next = enrichment_types.groupRoot(after, source);
+        if (old == null and next == null) return;
+        if (old == null or next == null or !std.mem.eql(u8, old.?, next.?)) return error.EnrichmentInUse;
+        for (before, after[0..before.len]) |previous, current| {
+            if (!std.mem.eql(u8, previous.name, old.?)) continue;
+            if (std.mem.eql(u8, previous.group_source_json, current.group_source_json)) return;
+            const left = try record_reader.parseFromSliceLeaky(groups.Config, alloc, previous.group_source_json, .{});
+            const right = try record_reader.parseFromSliceLeaky(groups.Config, alloc, current.group_source_json, .{});
+            if (!std.meta.eql(left.semanticDigest(), right.semanticDigest())) return error.EnrichmentInUse;
+            return;
+        }
+        return error.InvalidEnrichmentConfig;
+    }
+
+    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype, original_len: usize, replaced: []const EnrichmentReplacement) !void {
         // Validate the complete candidate before checking live consumers.
         // Invalid definitions must fail independently of index ownership.
         try self.validateEnrichmentCatalogGraph();
+        try self.requireRetainedProducerInputs(original_len, replaced);
         for (replaced) |change| {
             const current = self.enrichments.items[change.index];
             // A cardinality change requires rebuilding persisted member
@@ -16221,7 +16293,7 @@ pub const IndexManager = struct {
 
         const summary = EnrichmentEnsureSummary{ .added = self.enrichments.items.len - checkpoint, .updated = replaced.items.len };
         if (!summary.changed()) return summary;
-        try self.publishEnrichmentsLocked(store, replaced.items);
+        try self.publishEnrichmentsLocked(store, checkpoint, replaced.items);
         for (replaced.items) |*undo| undo.previous.deinit(self.alloc);
         return summary;
     }
@@ -20725,14 +20797,22 @@ pub const IndexManager = struct {
         entry.analysis_mutex.lockShared();
         defer entry.analysis_mutex.unlockShared();
         if (@import("builtin").is_test) if (test_after_analysis_lock) |hook| try hook(entry);
+        _ = alloc;
+        return planFullTextLexicalAccessPathLocked(entry, field, analyzer, fragment);
+    }
+
+    /// The caller already holds this entry's analysis lease. Never re-enter
+    /// admission: replay can queue a writer behind the outstanding read.
+    pub fn planFullTextLexicalAccessPathLocked(
+        entry: *const TextIndex,
+        field: []const u8,
+        analyzer: ?[]const u8,
+        fragment: algebraic_mod.ir.TensorFragment,
+    ) !?algebraic_mod.ir.AccessPathPlan {
         const resolved_analyzer = if (analyzer) |explicit| blk: {
             if (!textFieldAnalyzerMatches(entry, field, explicit)) return null;
             break :blk explicit;
         } else textFieldAnalyzerName(entry, field) orelse return null;
-        // The resolved analyzer and its dictionary belong to this lease.
-        // Re-entering the generic planner would take analysis_mutex again
-        // and deadlock if replay queued a writer after the first acquisition.
-        _ = alloc;
         const identity = algebraic_mod.lexical.DictionaryIdentity.analyzedText(entry.config.name, field, resolved_analyzer);
         const path = algebraic_mod.ir.lexicalAccessPath(entry.config.name, .full_text_postings, identity, true);
         return algebraic_mod.ir.selectUniqueAccessPath(&.{path}, .{
@@ -21162,7 +21242,8 @@ pub const IndexManager = struct {
             }
             const name = try alloc.dupe(u8, entry.config.name);
             errdefer alloc.free(name);
-            try out.append(alloc, .{ .index_name = name, .records = try records.toOwnedSlice(alloc) });
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(.{ .index_name = name, .records = try records.toOwnedSlice(alloc) });
         }
         return out.toOwnedSlice(alloc);
     }
@@ -21184,6 +21265,20 @@ pub const IndexManager = struct {
         }
     }
 
+    // Record keys for an index differ only in their final big-endian u64.
+    // Keep the original bound alive for the whole read transaction. No page
+    // transition needs to allocate or retain an item from the previous page.
+    fn advanceLeannCursor(cursor: []u8, key: []const u8, inclusive: bool) !u64 {
+        const index = internal_keys.leannRecordRaftIndex(key) orelse return error.InvalidLeannRecordKey;
+        if (key.len != cursor.len) return error.InvalidLeannRecordKey;
+        const suffix = key.len - 8;
+        if (!std.mem.eql(u8, cursor[0..suffix], key[0..suffix])) return error.InvalidLeannRecordKey;
+        const before = std.mem.readInt(u64, cursor[suffix..][0..8], .big);
+        if (index < before or (index == before and !inclusive)) return error.InvalidLeannRecordKey;
+        @memcpy(cursor[suffix..], key[suffix..]);
+        return index;
+    }
+
     fn drainLeannRecordsFor(self: *IndexManager, store: *docstore_mod.DocStore, index_name: []const u8, incarnation: u64, leann_store: *leann_store_mod.LeannStore) !void {
         var fetch_ctx = LeannChunkFetch{ .manager = self, .store = store, .index_name = index_name, .incarnation = incarnation, .leann_store = leann_store };
         const fetcher: leann_store_mod.GenerationFetcher = .{ .ctx = &fetch_ctx, .fetch = LeannChunkFetch.fetch };
@@ -21191,16 +21286,14 @@ pub const IndexManager = struct {
         defer self.alloc.free(lower);
         const upper = try leannRecordUpperAlloc(self.alloc, index_name);
         defer self.alloc.free(upper);
-        var cursor = try self.alloc.dupe(u8, lower);
-        defer self.alloc.free(cursor);
         var txn = try store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer txn.abort();
         while (true) {
-            var page = try store.scanReadTxnPage(self.alloc, &txn, cursor, true, upper, 64, 64 << 20);
+            var page = try store.scanReadTxnPage(self.alloc, &txn, lower, true, upper, 64, 64 << 20);
             defer page.deinit(self.alloc);
             if (page.items.len == 0) return;
             for (page.items) |item| {
-                const raft_index = internal_keys.leannRecordRaftIndex(item.key) orelse return error.InvalidLeannRecordKey;
+                const raft_index = try advanceLeannCursor(lower, item.key, false);
                 const own = leann_replicated_mod.unwrapIncarnation(item.value) orelse {
                     leann_store.skipRecord(raft_index);
                     continue;
@@ -21216,8 +21309,6 @@ pub const IndexManager = struct {
                 };
                 if (outcome == .rejected) std.log.warn("leann record rejected index={s} raft_index={d}", .{ index_name, raft_index });
             }
-            self.alloc.free(cursor);
-            cursor = try self.alloc.dupe(u8, page.items[page.items.len - 1].key);
         }
     }
 
@@ -21247,7 +21338,8 @@ pub const IndexManager = struct {
                 defer txn.abort();
                 var page = try store.scanReadTxnPage(self.alloc, &txn, lower, false, upper, 4096, 256 << 20);
                 defer page.deinit(self.alloc);
-                for (page.items) |item| try doomed.append(self.alloc, try self.alloc.dupe(u8, item.key));
+                try doomed.ensureUnusedCapacity(self.alloc, page.items.len);
+                for (page.items) |item| doomed.appendAssumeCapacity(try self.alloc.dupe(u8, item.key));
             }
             if (doomed.items.len == 0) continue;
             var txn = try store.beginWriteTxn();
@@ -21275,7 +21367,8 @@ pub const IndexManager = struct {
                 defer txn.abort();
                 var page = try store.scanReadTxnPage(self.alloc, &txn, lower, false, upper, 4096, 256 << 20);
                 defer page.deinit(self.alloc);
-                for (page.items) |item| try doomed.append(self.alloc, try self.alloc.dupe(u8, item.key));
+                try doomed.ensureUnusedCapacity(self.alloc, page.items.len);
+                for (page.items) |item| doomed.appendAssumeCapacity(try self.alloc.dupe(u8, item.key));
             }
             if (doomed.items.len == 0) return;
             var txn = try store.beginWriteTxn();
@@ -21312,15 +21405,14 @@ pub const IndexManager = struct {
             var floor: ?u64 = null;
             var txn = try self.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer txn.abort();
-            var cursor = try m.alloc.dupe(u8, lower);
-            defer m.alloc.free(cursor);
             var first = true;
             while (true) {
-                var page = try self.store.scanReadTxnPage(m.alloc, &txn, cursor, !first, upper, 64, 64 << 20);
+                var page = try self.store.scanReadTxnPage(m.alloc, &txn, lower, !first, upper, 64, 64 << 20);
                 defer page.deinit(m.alloc);
-                first = false;
                 if (page.items.len == 0) break;
                 for (page.items) |item| {
+                    const raft_index = try advanceLeannCursor(lower, item.key, first);
+                    first = false;
                     const own = leann_replicated_mod.unwrapIncarnation(item.value) orelse continue;
                     if (own.incarnation != self.incarnation or !leann_replicated_mod.isChunkRecord(own.record)) continue;
                     const chunk = leann_replicated_mod.decodeChunkRecord(own.record) catch continue;
@@ -21331,11 +21423,8 @@ pub const IndexManager = struct {
                     }
                     if (chunk.total != parts.?.len) return error.InvalidRecord;
                     if (parts.?[chunk.seq] == null) parts.?[chunk.seq] = try alloc.dupe(u8, chunk.data);
-                    const raft_index = internal_keys.leannRecordRaftIndex(item.key).?;
                     floor = if (floor) |f| @min(f, raft_index) else raft_index;
                 }
-                m.alloc.free(cursor);
-                cursor = try m.alloc.dupe(u8, page.items[page.items.len - 1].key);
             }
             const ps = parts orelse return error.GenerationUnavailable;
             var total: usize = 0;
@@ -22281,7 +22370,11 @@ pub const IndexManager = struct {
         else
             null;
         const resolved = entry orelse return false;
-        return textEntryHasExplicitArtifactSources(resolved) or self.cached_default_text_members.load(.acquire);
+        return self.textEntryIsChunkBacked(resolved);
+    }
+
+    pub fn textEntryIsChunkBacked(self: *const IndexManager, entry: *const TextIndex) bool {
+        return textEntryHasExplicitArtifactSources(entry) or self.cached_default_text_members.load(.acquire);
     }
 
     fn assetGroupRoot(self: *const IndexManager, name: []const u8) []const u8 {
@@ -23259,7 +23352,25 @@ pub const IndexManager = struct {
                 break :blk built;
             };
             const entry = self.entry;
-            view.* = .{ .config = entry.config, .field_name = entry.field_name, .dims = entry.dims, .metric = entry.metric, .external = entry.external, .managed_direct_field = entry.managed_direct_field, .chunk_name = null, .embedding_name = entry.embedding_name, .index = index, .apply_mutex = entry.apply_mutex, .vector_loader_context = self.source.context };
+            // Borrow the producer identity under the same catalog lease as
+            // the config. A namespace pin changes the posting reader, never
+            // the meaning of the stored document or artifact keys.
+            view.* = .{
+                .config = entry.config,
+                .field_name = entry.field_name,
+                .dims = entry.dims,
+                .metric = entry.metric,
+                .external = entry.external,
+                .managed_direct_field = entry.managed_direct_field,
+                .chunk_name = entry.chunk_name,
+                .embedding_name = entry.embedding_name,
+                .embedding_names = entry.embedding_names,
+                .supports_unit_grouping = entry.supports_unit_grouping,
+                .has_pdf_page_members = entry.has_pdf_page_members,
+                .index = index,
+                .apply_mutex = entry.apply_mutex,
+                .vector_loader_context = self.source.context,
+            };
             self.namespace_entry = view;
         }
 
@@ -23323,10 +23434,30 @@ pub const IndexManager = struct {
                 if (try self.memberMatches(preferred, document)) return preferred;
                 return null;
             };
-            const key = (try manager.lookupDenseDocKeyByVectorIdTxn(txn, name, id)) orelse return error.DenseSnapshotNeedsPrimary;
+            try self.requireScopedMapping(document, id);
+            return id;
+        }
+        fn requireScopedMapping(self: *@This(), document: []const u8, id: u64) !void {
+            const manager = self.source.context.manager;
+            const key = (try manager.lookupDenseDocKeyByVectorIdTxn(try self.documentReadTxn(), self.entry.config.name, id)) orelse return error.DenseSnapshotNeedsPrimary;
             defer manager.alloc.free(key);
             if (!std.mem.eql(u8, key, document)) return error.DenseSnapshotNeedsPrimary;
             if (!try self.memberMatches(id, document)) return error.DenseSnapshotNeedsPrimary;
+        }
+        /// A filter selects primary rows, whereas a named whole-document
+        /// producer stores the typed embedding key in the ANN generation.
+        /// Resolve the exact producer on this pin before applying top-k.
+        pub fn lookupScopedParentVectorId(self: *@This(), document: []const u8) !?u64 {
+            if (self.entry.embedding_names.len == 0) return self.lookupScopedVectorId(document);
+            if (self.entry.memberBacked() or self.entry.embedding_names.len != 1) return error.DenseSnapshotNeedsPrimary;
+            const a = self.source.context.manager.alloc;
+            const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, document, self.entry.embedding_names[0]);
+            defer a.free(key);
+            const txn = try self.documentReadTxn();
+            if (!try txn.contains(key)) return null;
+            // Never infer a posting ID from the parent's ordinal.
+            const id = (try self.source.context.manager.lookupDenseVectorIdTxn(txn, self.entry.config.name, key)) orelse return error.DenseSnapshotNeedsPrimary;
+            try self.requireScopedMapping(key, id);
             return id;
         }
         fn memberMatches(self: *@This(), id: u64, document: []const u8) !bool {
@@ -23363,6 +23494,24 @@ pub const IndexManager = struct {
             errdefer alloc.free(ids);
             const txn = try self.documentReadTxn();
             const manager = self.source.context.manager;
+            if (self.entry.embedding_names.len != 0) {
+                // The ordinary ordinal cache describes document IDs, not
+                // producer identities. Verify the full chain on this cut.
+                var matched: usize = 0;
+                for (ordinals) |ordinal| {
+                    try control.check();
+                    const state = try doc_identity.lookupStateTxn(txn, ordinal) orelse return error.DenseSnapshotNeedsPrimary;
+                    if (!state.isLive()) continue;
+                    const key = (try doc_identity.lookupDocIdTxn(alloc, txn, ordinal)) orelse return error.DenseSnapshotNeedsPrimary;
+                    defer alloc.free(key);
+                    if ((try doc_identity.lookupLiveOrdinalTxn(alloc, txn, key)) != ordinal) return error.DenseSnapshotNeedsPrimary;
+                    ids[matched] = (try self.lookupScopedParentVectorId(key)) orelse continue;
+                    matched += 1;
+                }
+                try control.check();
+                self.ordinal_lookups += ordinals.len;
+                return if (matched == ids.len) ids else try alloc.realloc(ids, matched);
+            }
             if (manager.resource_manager) |rm| if (rm.dense_snapshot_ordinal_ranges) {
                 var reader = SnapshotOrdinalReader{ .alloc = alloc, .txn = txn, .index_name = self.entry.config.name, .control = control };
                 defer reader.close();
@@ -30979,6 +31128,23 @@ pub const IndexManager = struct {
     }
 
     fn enrichmentInUse(self: *const IndexManager, kind: enrichment_catalog.EnrichmentType, name: []const u8) bool {
+        // Deletion must not detach a grouped ancestor or bypass implicit
+        // full-text routing by deleting the producer and reusing its name.
+        const producer = self.getEnrichment(kind, name) orelse return false;
+        for (self.enrichments.items) |entry| {
+            if (std.mem.eql(u8, entry.source_artifact_name, name)) return true;
+        }
+        if (kind != .embedding and (producer.declaresDefaultText(self.alloc) catch true)) {
+            for (self.text_indexes.items) |*index| {
+                if (!textEntryHasExplicitArtifactSources(index)) return true;
+            }
+            for (self.status_only_index_configs) |cfg| {
+                if (cfg.kind != .full_text) continue;
+                var refs = self.artifactRefsFromConfig(cfg) catch return true;
+                defer refs.deinit(self.alloc);
+                if (refs.chunk_name == null and refs.source_artifact_names.len == 0) return true;
+            }
+        }
         switch (kind) {
             .chunk => {
                 for (self.text_indexes.items) |entry| {
@@ -31004,9 +31170,6 @@ pub const IndexManager = struct {
                     for (entry.artifact_sources) |source| {
                         if (std.mem.eql(u8, source.artifact_name, name)) return true;
                     }
-                }
-                for (self.enrichments.items) |entry| {
-                    if (entry.kind == .embedding and std.mem.eql(u8, entry.source_artifact_name, name)) return true;
                 }
             },
             .embedding => {
@@ -31035,9 +31198,6 @@ pub const IndexManager = struct {
                     for (entry.artifact_sources) |source| {
                         if (std.mem.eql(u8, source.artifact_name, name)) return true;
                     }
-                }
-                for (self.enrichments.items) |entry| {
-                    if (entry.kind == .chunk and std.mem.eql(u8, entry.source_artifact_name, name)) return true;
                 }
             },
         }
@@ -31735,7 +31895,7 @@ pub const IndexManager = struct {
     }
 
     /// Refreshes taken from changed records rather than the whole tip.
-    pub var text_change_refreshes: std.atomic.Value(u64) = .init(0);
+    pub var text_change_refreshes: platform.atomic.Value(u64) = .init(0);
 
     /// Runs between a refresh's preparation and its install.
     pub var test_after_tip_refresh_prepared: ?*const fn (entry: *TextIndex) void = null;
@@ -50914,8 +51074,16 @@ test "multi-source consumers participate in generation routing and preserve sour
         .config_json = "{\"sources\":[{\"artifact\":\"graph_chunks\",\"format\":\"extraction_relation\"}]}",
     }, "graph_chunks"));
 
-    // Candidate routing is computed before opening the write. If opening
-    // fails, both the producer and its old routing must remain visible.
+    // Default text consumes this producer implicitly. Refuse to detach
+    // the route before attempting to open a catalog writer.
+    try std.testing.expectError(error.EnrichmentInUse, manager.removeEnrichment(&store, .chunk, "unrelated_chunks"));
+    try std.testing.expect(manager.getEnrichment(.chunk, "unrelated_chunks") != null);
+    try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
+
+    // Once the implicit consumer is gone the producer is removable. A
+    // failed catalog write must still preserve its published routing bit.
+    try std.testing.expect(try manager.remove(&store, "default_text"));
+    try std.testing.expect(manager.cached_default_text_members.load(.acquire));
     {
         var runtime = try initRuntimeStore(alloc, &store);
         defer runtime.deinit();
@@ -50929,9 +51097,11 @@ test "multi-source consumers participate in generation routing and preserve sour
         failing.vtable = &vtable;
         try std.testing.expectError(error.OutOfMemory, manager.removeEnrichment(&failing, .chunk, "unrelated_chunks"));
         try std.testing.expect(manager.getEnrichment(.chunk, "unrelated_chunks") != null);
-        try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
+        try std.testing.expect(manager.cached_default_text_members.load(.acquire));
     }
     try std.testing.expect(try manager.removeEnrichment(&store, .chunk, "unrelated_chunks"));
+    try std.testing.expect(!manager.cached_default_text_members.load(.acquire));
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "default_text", .kind = .full_text, .config_json = "{}" }});
     try std.testing.expect(!try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
     try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "selected_text"));
 }
@@ -68260,6 +68430,27 @@ fn checkPersistentBackfillAfterElision(hbc_json: []const u8) !void {
     defer results.deinit();
     try std.testing.expect(results.items.items.len > 0);
     try std.testing.expectEqual(after_backfill, embedder.documents);
+}
+
+test "LEANN statement reader advances one owned record key across pages and rejects misplaced records" {
+    const a = std.testing.allocator;
+    const cursor = try internal_keys.leannRecordKeyAlloc(a, "profiles", 0);
+    defer a.free(cursor);
+    const first = try a.dupe(u8, cursor);
+    defer a.free(first);
+    try std.testing.expectEqual(@as(u64, 0), try IndexManager.advanceLeannCursor(cursor, first, true));
+    try std.testing.expectError(error.InvalidLeannRecordKey, IndexManager.advanceLeannCursor(cursor, first, false));
+    for (1..134) |i| {
+        const key = try internal_keys.leannRecordKeyAlloc(a, "profiles", i);
+        defer a.free(key);
+        try std.testing.expectEqual(@as(u64, i), try IndexManager.advanceLeannCursor(cursor, key, false));
+    }
+    const other = try internal_keys.leannRecordKeyAlloc(a, "sibling!", 135);
+    defer a.free(other);
+    for ([_][]const u8{ first, other, other[0 .. other.len - 1] }) |bad| {
+        try std.testing.expectError(error.InvalidLeannRecordKey, IndexManager.advanceLeannCursor(cursor, bad, false));
+        try std.testing.expectEqual(@as(u64, 133), internal_keys.leannRecordRaftIndex(cursor).?);
+    }
 }
 
 test "LEANN statement reader retains the replay origin when ordered catalog activation comes after the first checkpoint" {
