@@ -1371,6 +1371,26 @@ def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter):
         wal.unlink()
 
 
+def test_stopped_inventory_waits_for_secondary_writer_recovery(voter):
+    import sys
+
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    command = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "new"]
+    ready = rotate.run(command)
+    # Even after rewrap, an index control left unpublished by a crash
+    # blocks clearance. A read-only audit cannot promote or discard it.
+    pending = voter.paths[1] / "indexes" / "body" / "wal" / "index.tmp-171"
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"unfinished control")
+    with pytest.raises(ValueError, match="unfinished secondary index publication"):
+        rotate.run(command)
+    assert pending.read_bytes() == b"unfinished control"
+    assert not pending.with_name("index").exists()
+    # Simulate the native owner's subsequent cleanup and collect afresh.
+    pending.unlink()
+    assert rotate.run(command) == ready
+
+
 def test_stopped_inventory_binds_independent_journal_to_its_group(voter):
     import sys
     from recovery.index_controls import secondary_commitment
