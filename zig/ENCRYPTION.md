@@ -2448,10 +2448,12 @@ space for the archive, the new generation and the cold reader's copy.
 The local run used a 16 GiB sparse image. Set `REPORTS` to a fresh
 private directory outside the test volume.
 
-This unindexed example requires an archive of at least 2 GiB. The
-three 1 GiB limits cover restore through close, verification in that
-process and verification in a new process. RSS records the high-water
-mark of each process. A new reader can still use the OS file cache.
+This unindexed example requires an archive of at least 2 GiB. It checks
+a 1 GiB RSS limit at four points. The exporter runs in a fresh process
+after seeding. The restore worker reports its high-water mark through
+close and again after verification. A new process then opens the
+restored file and verifies it independently. The OS file cache can
+remain warm. These checks evaluate observed peaks after the work runs.
 
 ```sh
 set -eu
@@ -2461,7 +2463,7 @@ export TMPDIR ANTFLY_LIBRARY ANTFLY_LITE_REQUIRE_LIBRARY=1
 export ANTFLY_BACKUP_WRITE_CIPHER=aes256-gcm ANTFLY_LITE_WRITE_CIPHER=aes256-gcm
 python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
   --encrypted-source --rows 34816 --value-bytes 31744 --without-text \
-  > "$REPORTS/prepare.json"
+  --max-export-rss-bytes 1073741824 > "$REPORTS/prepare.json"
 archive_sha=$(jq -er .archive_sha256 "$REPORTS/prepare.json")
 python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE" \
   --source-sha256 "$archive_sha" --profile --cold-reopen \
@@ -2479,7 +2481,7 @@ from that record to check the saved results.
 python3 scripts/bench/verify_embedded_archive_restore.py \
   --prepare-report "$REPORTS/prepare.json" --prepare-sha256 "$PREPARE_SHA256" \
   --restore-report "$REPORTS/restore.json" --restore-sha256 "$RESTORE_SHA256" \
-  --library-sha256 "$LIBRARY_SHA256" \
+  --library-sha256 "$LIBRARY_SHA256" --max-export-rss-bytes 1073741824 \
   --min-archive-bytes 2147483648 --max-peak-rss-bytes 1073741824 \
   --max-verification-rss-bytes 1073741824 --max-cold-reopen-rss-bytes 1073741824
 ```
@@ -2494,7 +2496,11 @@ while its stored value is still stale.
 The [offline check](../scripts/bench/verify_embedded_archive_restore.py)
 matches the source archive, workload, library, restored rows and cold
 reader to the measurements. It recomputes throughput, peak growth and
-the recorded memory and size checks. Each nonempty table with a text
+the recorded memory and size checks. The native phase samples must
+also pass the live checks for reservations, allocator mode, scheduling
+and merge counters. For a saved encrypted export, the reviewer can
+set `--max-export-rss-bytes` even if the producer recorded the RSS
+without a limit. Each nonempty table with a text
 index must have active segments on both readers. For each search batch,
 the rate must match its query count and duration. The first request and
 the ordered latency percentiles must fit within that duration.
@@ -2872,7 +2878,8 @@ zero failed merges and no worker retries. Other tests shared the host.
 For an independently reviewable 32,768-row trial, use fresh paths and
 the same [encrypted volume and library setup](#check-saved-export-and-cold-restore-measurements).
 The example uses a 48 MiB minimum archive size for this fixture, 2 GiB
-through close and verification, and 1 GiB for the separate reader.
+for export, restore through close and verification, and 1 GiB for the
+separate reader.
 Record the thresholds before running the trial.
 
 ```sh
@@ -2883,7 +2890,8 @@ export TMPDIR ANTFLY_LIBRARY ANTFLY_LITE_REQUIRE_LIBRARY=1
 export ANTFLY_BACKUP_WRITE_CIPHER=aes256-gcm ANTFLY_LITE_WRITE_CIPHER=aes256-gcm
 python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
   --encrypted-source --rows 32768 --value-bytes 512 \
-  --index-searches 128 --vector-dimensions 128 > "$REPORTS/prepare.json"
+  --max-export-rss-bytes 2147483648 --index-searches 128 \
+  --vector-dimensions 128 > "$REPORTS/prepare.json"
 archive_sha=$(jq -er .archive_sha256 "$REPORTS/prepare.json")
 python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE" \
   --source-sha256 "$archive_sha" --profile --cold-reopen --timeout-seconds 900 \
@@ -2894,9 +2902,9 @@ shasum -a 256 "$ANTFLY_LIBRARY" "$REPORTS/prepare.json" "$REPORTS/restore.json"
 ```
 
 Recheck the saved reports with the [offline verifier](../scripts/bench/verify_embedded_archive_restore.py).
-Use the same four size and memory limits and the independently saved
-digests for this trial. In `compare` mode the limits apply to every
-candidate trial.
+Use the same five size and memory limits and the independently saved
+digests for this trial. The export limit applies to the shared input.
+In `compare` mode the restore limits apply to every candidate trial.
 
 Two alternating pairs on a fresh archive (`52fd25d75505`) tested
 metadata-only page caching for the private writer and its snapshot reader.

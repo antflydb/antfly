@@ -16,9 +16,10 @@
 
 """Recheck independently pinned encrypted-source and profiled cold restore JSON.
 
-The producer must use --source-sha256, --min-archive-bytes and the three RSS
-limits. Recompute the recorded checks and apply any independently supplied
-review limits without loading an SDK, key or archive.
+The producer must use --source-sha256, --min-archive-bytes and the three
+restore RSS limits. The isolated export can also use --max-export-rss-bytes.
+Recompute the recorded checks and apply any independently supplied review
+limits without loading an SDK, key or archive.
 """
 
 import argparse
@@ -116,35 +117,34 @@ def _profile(report):
     phases = report.get("restore_phases")
     if not isinstance(phases, list) or report.get("native_errors") != []:
         raise ValueError("missing or failed native restore profile")
-    peak = _counter(report, "peak_before_restore_bytes", 1)
-    for phase in phases:
-        if not isinstance(phase, dict) or not isinstance(phase.get("phase"), str):
-            raise ValueError("invalid restore phase")
-        _counter(phase, "ns")
-        _counter(phase, "rss_bytes", 1)
-        peak = _counter(phase, "peak_rss_bytes", peak)
-        if "file_bytes" in phase:
-            _counter(phase, "file_bytes")
-        if "failed_merges" in phase and _counter(phase, "failed_merges"):
-            raise ValueError("failed text merge")
-    _match(report, bench.profile_metrics(bench.validate_profile(phases)))
+    bench.validate_profile(
+        phases, initial_peak=_counter(report, "peak_before_restore_bytes", 1)
+    )
+    if any(phase.get("failed_merges") for phase in phases):
+        raise ValueError("failed text merge")
+    _match(report, bench.profile_metrics(phases))
 
 
-def _limits(report):
+def _limits(source, report):
     # Use the benchmark's candidate checks with the limits in the pinned report.
-    def bound(name, key="limit_bytes"):
-        row = report.get(name)
+    def bound(document, name, key="limit_bytes"):
+        row = document.get(name)
         if not isinstance(row, dict) or row.get("passed") is not True:
             raise ValueError(f"missing or failed {name}")
         return _counter(row, key, 1)
 
+    if "export_memory_check" in source:
+        limit = bound(source, "export_memory_check")
+        _match(
+            source, {"export_memory_check": bench.export_memory_check(source, limit)}
+        )
     checks = bench.measurement_checks(
         report,
-        bound("memory_check"),
-        minimum=bound("archive_size_check", "minimum_bytes"),
-        verification_limit=bound("verification_memory_check"),
-        cold_limit=bound("cold_reopen_memory_check"),
-        merge_limit=bound("merge_memory_check")
+        bound(report, "memory_check"),
+        minimum=bound(report, "archive_size_check", "minimum_bytes"),
+        verification_limit=bound(report, "verification_memory_check"),
+        cold_limit=bound(report, "cold_reopen_memory_check"),
+        merge_limit=bound(report, "merge_memory_check")
         if "merge_memory_check" in report
         else None,
     )
@@ -231,7 +231,7 @@ def _measurements(source, report, library_sha256):
         math.fsum(timing), report["restore_seconds"]
     ):
         raise ValueError("inconsistent restore phase timing")
-    _limits(report)
+    _limits(source, report)
     cold_retries = _counter(cold, "worker_retry_warnings")
     retries = _counter(report, "worker_retry_warnings", cold_retries)
     return {
@@ -245,12 +245,15 @@ def _measurements(source, report, library_sha256):
     }
 
 
-def _review_limits(report, **limits):
+def _review_limits(source, report, **limits):
     """Independently assess the measured samples against the caller's limits."""
     for name, value in limits.items():
         if value is not None and (type(value) is not int or value <= 0):
             raise ValueError(f"expected a positive integer for {name}")
+    export_limit = limits.pop("export_limit", None)
     checks = bench.measurement_checks(report, **limits)
+    if export_limit is not None:
+        checks["export_memory_check"] = bench.export_memory_check(source, export_limit)
     for name, result in checks.items():
         if not result["passed"]:
             raise ValueError(f"independent {name} failed: {result}")
@@ -265,6 +268,7 @@ def verify(
     restore_sha256,
     library_sha256,
     min_archive_bytes=None,
+    max_export_rss_bytes=None,
     max_peak_rss_bytes=None,
     max_verification_rss_bytes=None,
     max_cold_reopen_rss_bytes=None,
@@ -277,8 +281,10 @@ def verify(
     try:
         metrics = _measurements(source.document, restored.document, library_sha256)
         checks = _review_limits(
+            source.document,
             restored.document,
             minimum=min_archive_bytes,
+            export_limit=max_export_rss_bytes,
             limit=max_peak_rss_bytes,
             verification_limit=max_verification_rss_bytes,
             cold_limit=max_cold_reopen_rss_bytes,
@@ -309,6 +315,7 @@ def main():
     )
     for option in (
         "min-archive-bytes",
+        "max-export-rss-bytes",
         "max-peak-rss-bytes",
         "max-verification-rss-bytes",
         "max-cold-reopen-rss-bytes",

@@ -22,8 +22,10 @@ build or allocator comparison. Use --pinned-candidate alone to measure the
 cost of checking the digest. The latter derives the pin from the fixture.
 
 The encrypted-source report identifies the SDK shared by the writer and
-exporter. Seed timings separate streaming the generated input from batch_json
-calls, and record explicit graph/vector run_until_idle work where requested.
+exporter. Pass --max-export-rss-bytes to bound the fresh export process
+through close, excluding seeding and archive hashing. Seed timings separate
+streaming the generated input from batch_json calls, and record explicit
+graph/vector run_until_idle work where requested.
 These are wall times. Indexing may overlap input generation. Schema setup,
 source validation and writer close fall outside the seed timers.
 
@@ -206,12 +208,22 @@ def validate_preparation(info):
         )
 
 
+def _validate_export_limit(encrypted_source, limit):
+    if limit is not None and (
+        not encrypted_source or type(limit) is not int or limit <= 0
+    ):
+        raise ValueError(
+            "--max-export-rss-bytes requires a positive value and --encrypted-source"
+        )
+
+
 def prepare(
     root,
     rows,
     size,
     *,
     encrypted_source=False,
+    max_export_rss_bytes=None,
     without_text=False,
     term_only=False,
     index_searches=0,
@@ -220,6 +232,7 @@ def prepare(
     primary_sparse=False,
     graph=False,
 ):
+    _validate_export_limit(encrypted_source, max_export_rss_bytes)
     import antfly_embedded as af
 
     if graph and not index_searches:
@@ -374,20 +387,26 @@ def prepare(
     fixture = root / "fixture.json"
     fixture.write_text(json.dumps(info))
     if encrypted_source:
-        print(
-            json.dumps(
-                {
-                    **info,
-                    **cost,
-                    "library_sha256": digest,
-                    "fixture_sha256": _digest(fixture),
-                    "seed_input_ns": input_ns,
-                    "seed_batch_json_ns": submit_ns,
-                    "seed_run_until_idle_ns": drain_ns,
-                    **input_rates(info, cost["export_seconds"], "export"),
-                }
+        report = {
+            **info,
+            **cost,
+            "library_sha256": digest,
+            "fixture_sha256": _digest(fixture),
+            "seed_input_ns": input_ns,
+            "seed_batch_json_ns": submit_ns,
+            "seed_run_until_idle_ns": drain_ns,
+            **input_rates(info, cost["export_seconds"], "export"),
+        }
+        if max_export_rss_bytes is not None:
+            report["export_memory_check"] = export_memory_check(
+                report, max_export_rss_bytes
             )
-        )
+        print(json.dumps(report))
+        if (
+            max_export_rss_bytes is not None
+            and not report["export_memory_check"]["passed"]
+        ):
+            raise SystemExit("export exceeded --max-export-rss-bytes")
 
 
 def verify_index(table, expected):
@@ -714,9 +733,28 @@ RESERVATIONS = (
     "full_text_build_working_set",
     "text_merge_buffers",
 )
+MERGE_COUNTERS = (
+    "completed_merges",
+    "failed_merges",
+    "merge_input_bytes",
+    "merge_output_bytes",
+    "merge_peak_task_alloc_bytes",
+)
+MERGE_SCHEDULING = (
+    "skipped_stale_merges",
+    "deferred_for_pressure",
+    "pending_segments",
+)
 
 
-def parse_profile(stderr):
+def _read_counter(fields, name, kind):
+    value = fields.get(name, "")
+    if not value.isdecimal():
+        raise ValueError(f"invalid restore {kind} counter {name}")
+    return int(value)
+
+
+def parse_profile(stderr, *, initial_peak=0):
     """Keep nested index measurements in execution order, including retries."""
     events = []
     for line in stderr.splitlines():
@@ -727,75 +765,85 @@ def parse_profile(stderr):
         fields = dict(item.split("=", 1) for item in pairs)
         if len(fields) != len(pairs):
             raise ValueError("duplicate restore profile field")
-        event = {"phase": fields["phase"]}
+        event = {"phase": fields.get("phase")}
         if "low_memory" in fields:
-            if fields["phase"] != "open_generation" or fields["low_memory"] not in (
-                "0",
-                "1",
-            ):
+            if fields["low_memory"] not in ("0", "1"):
                 raise ValueError("invalid restore allocator mode")
             event["low_memory"] = fields["low_memory"] == "1"
         for key in ("ns", "rss_bytes", "peak_rss_bytes", "file_bytes"):
-            value = fields[key]
-            if value == "null" and key == "file_bytes":
+            if key == "file_bytes" and fields.get(key) == "null":
                 continue
-            if not value.isdecimal():
-                raise ValueError(f"invalid restore profile counter {key}")
-            event[key] = int(value)
-        # Native pressure snapshots return zero counters when unavailable.
-        # A process high-water mark spans every phase, including retries.
-        if (
-            not event["rss_bytes"]
-            or not event["peak_rss_bytes"]
-            or (events and event["peak_rss_bytes"] < events[-1]["peak_rss_bytes"])
-        ):
-            raise ValueError("missing or decreasing native restore RSS")
-        # A snapshot belongs to the shared manager. Its high water marks
-        # span phases and are independent of the resident process peak.
+            event[key] = _read_counter(fields, key, "profile")
         if any(key in fields or key + "_peak" in fields for key in RESERVATIONS):
-            snapshot = {}
-            for key in RESERVATIONS:
-                used = fields.get(key, "")
-                peak = fields.get(key + "_peak", "")
-                if (
-                    not used.isdecimal()
-                    or not peak.isdecimal()
-                    or int(used) > int(peak)
-                ):
-                    raise ValueError(f"invalid restore reservation counter {key}")
-                snapshot[key] = {"used_bytes": int(used), "peak_bytes": int(peak)}
-            event["reservations"] = snapshot
-        # Older libraries omit the entire merge sample. A partial sample
-        # cannot establish how much merge work a trial actually performed.
-        counters = (
-            "completed_merges",
-            "failed_merges",
-            "merge_input_bytes",
-            "merge_output_bytes",
-            "merge_peak_task_alloc_bytes",
-        )
-        scheduling = (
-            "skipped_stale_merges",
-            "deferred_for_pressure",
-            "pending_segments",
-        )
-        if any(key in fields for key in scheduling):
-            counters += scheduling
-        if any(key in fields for key in counters):
-            for key in counters:
-                if (
-                    event["phase"] != "runUntilIdle"
-                    or not fields.get(key, "").isdecimal()
-                ):
-                    raise ValueError(f"invalid restore merge counter {key}")
-                event[key] = int(fields[key])
+            event["reservations"] = {
+                key: {
+                    "used_bytes": _read_counter(fields, key, "reservation"),
+                    "peak_bytes": _read_counter(fields, key + "_peak", "reservation"),
+                }
+                for key in RESERVATIONS
+            }
+        for key in MERGE_COUNTERS + MERGE_SCHEDULING:
+            if key in fields:
+                event[key] = _read_counter(fields, key, "merge")
         events.append(event)
 
-    return validate_profile(events)
+    return validate_profile(events, initial_peak=initial_peak)
 
 
-def validate_profile(events):
+def _valid_count(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def _validate_resources(event):
+    if "low_memory" in event and (
+        event["phase"] != "open_generation" or type(event["low_memory"]) is not bool
+    ):
+        raise ValueError("invalid restore allocator mode")
+    # A snapshot belongs to the shared manager. Its high-water marks are
+    # independent of the resident process peak. Every counter is a pair.
+    if "reservations" in event:
+        snapshot = event["reservations"]
+        if not isinstance(snapshot, dict) or snapshot.keys() != set(RESERVATIONS):
+            raise ValueError("incomplete restore reservation counters")
+        for key, pair in snapshot.items():
+            if (
+                not isinstance(pair, dict)
+                or pair.keys() != {"used_bytes", "peak_bytes"}
+                or not _valid_count(pair["used_bytes"])
+                or not _valid_count(pair["peak_bytes"], pair["used_bytes"])
+            ):
+                raise ValueError(f"invalid restore reservation counter {key}")
+    # An older library can omit the entire merge or scheduling group. A
+    # partial group cannot establish how much work the drain performed.
+    counters = MERGE_COUNTERS
+    if event.keys() & MERGE_SCHEDULING:
+        counters += MERGE_SCHEDULING
+    if event.keys() & counters:
+        for key in counters:
+            if event["phase"] != "runUntilIdle" or not _valid_count(event.get(key)):
+                raise ValueError(f"invalid restore merge counter {key}")
+
+
+def validate_profile(events, *, initial_peak=0):
     """Check the ordered phase evidence shared by fresh and saved profiles."""
+    if not _valid_count(initial_peak):
+        raise ValueError("invalid restore RSS before import")
+    peak = max(1, initial_peak)
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get("phase"), str):
+            raise ValueError("invalid restore phase")
+        if not _valid_count(event.get("ns")) or (
+            "file_bytes" in event and not _valid_count(event["file_bytes"])
+        ):
+            raise ValueError("invalid restore profile counter")
+        # Native pressure snapshots return zero when unavailable. A process
+        # high-water mark spans every phase, including retries.
+        if not _valid_count(event.get("rss_bytes"), 1) or not _valid_count(
+            event.get("peak_rss_bytes"), peak
+        ):
+            raise ValueError("missing or decreasing native restore RSS")
+        peak = event["peak_rss_bytes"]
+        _validate_resources(event)
     labels = [event["phase"] for event in events]
     # The current library splits file adoption from live runtime activation.
     # Compare their sum with the single publication phase on older builds.
@@ -984,7 +1032,9 @@ def profiled_restore(
             raise TimeoutError(f"restore worker exceeded {timeout}s") from exc
     if report.get("verified_source_sha256") != source_sha256:
         raise ValueError("restore source digest missing or unexpected")
-    phases = parse_profile(result.stderr)
+    phases = parse_profile(
+        result.stderr, initial_peak=report.get("peak_before_restore_bytes", 0)
+    )
     if low_memory is not None:
         modes = [p.get("low_memory") for p in phases if p["phase"] == "open_generation"]
         if not modes or any(mode is not low_memory for mode in modes):
@@ -1428,6 +1478,11 @@ def _memory_check(peaks, limit):
     }
 
 
+def export_memory_check(source, limit):
+    """Check the isolated exporter independently of both restore readers."""
+    return _memory_check([source.get("peak_rss_bytes")], limit)
+
+
 def merge_sample(row):
     """Keep each table's drain separate so omitted work cannot lower the peak."""
     work = []
@@ -1565,6 +1620,11 @@ def main():
         "--encrypted-source",
         action="store_true",
         help="seed with a temporary file key and measure export in a new process",
+    )
+    create.add_argument(
+        "--max-export-rss-bytes",
+        type=int,
+        help="fail after reporting if the isolated --encrypted-source export exceeds this RSS through close",
     )
     create.add_argument(
         "--without-text",
@@ -1710,6 +1770,7 @@ def main():
     if args.command == "prepare":
         try:
             validate_preparation(vars(args))
+            _validate_export_limit(args.encrypted_source, args.max_export_rss_bytes)
         except ValueError as exc:
             parser.error(str(exc))
         prepare(
@@ -1717,6 +1778,7 @@ def main():
             args.rows,
             args.value_bytes,
             encrypted_source=args.encrypted_source,
+            max_export_rss_bytes=args.max_export_rss_bytes,
             without_text=args.without_text,
             term_only=args.term_only,
             index_searches=args.index_searches,
