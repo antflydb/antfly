@@ -21838,7 +21838,10 @@ Builds that link no system BLAS, such as the GB10's, computed Whisper's
 log-mel with a per-frame Bluestein FFT on one thread. That took 5.6 ms of a
 38 ms whisper-tiny request at 9.6 s, and 14 ms of 86 ms at 29 s; on Metal,
 with Accelerate, it takes 1 to 2 ms. It now takes the same dense DFT and
-filterbank products on `inference_linalg`'s GEMM. Measured on the GB10 with
+filterbank products on `inference_linalg`'s GEMM, in fixed 256-row blocks
+(that GEMM rounds differently by row count, so without blocks skipping
+silent frames changed values; the CUDA plan tests caught it). Measured,
+before the blocks, on the GB10 with
 pruned ReleaseFast whisper dev CLIs (whisper-tiny, host mel, two
 interleaved rounds, medians), mel went from 4.85 to 3.39 ms on a 9.6 s
 clip and from 13.13 to 7.6 ms on a 29.4 s clip. That is still 3 to 4 times
