@@ -9393,13 +9393,15 @@ fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
     return if (planSafe(self) or qwen3RerankerPlanned(self)) .hidden else .fallback;
 }
 
-/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
-/// and CUDA by default, with regions hidden: the yes/no forward takes its
-/// fast paths through backend rewrites, not the decoder region frame
-/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans").
+/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal,
+/// CUDA and native by default, with regions hidden: the yes/no forward takes
+/// its fast paths through backend rewrites, not the decoder region frame
+/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans";
+/// native scores identically at the eager forward's time, "Qwen3-Reranker on
+/// native plans").
 fn qwen3RerankerPlanned(self: *const ArchSession) bool {
     if (self.task != .classifier) return false;
-    if (self.backend_type != .metal and self.backend_type != .cuda) return false;
+    if (self.backend_type != .metal and self.backend_type != .cuda and self.backend_type != .native) return false;
     return switch (self.arch_config) {
         .gpt => |cfg| isQwen3GenerativeRerankerFamily(cfg.family),
         else => false,
@@ -9467,6 +9469,8 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     };
     if (qwen3RerankerPlanned(self)) {
         if (try runReranker(self, cb, allocator, inputs, cache)) |result| return result;
+        // Native has no unplanned reranker forward to fall back to.
+        if (self.backend_type == .native) return error.UnsupportedOperation;
         self.plans_unsupported.store(true, .monotonic);
         return null;
     }
@@ -9911,8 +9915,13 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             const seq_len: usize = @intCast(input_ids_tensor.shape[1]);
             const input_ids = input_ids_tensor.asInt64();
 
-            if (self.task == .classifier and isQwen3GenerativeRerankerFamily(cfg.family))
+            if (self.task == .classifier and isQwen3GenerativeRerankerFamily(cfg.family)) {
+                // Native scores only through the plan (`runPlannedDispatch`):
+                // its unplanned forward was deleted once the plan matched it
+                // (plan-execution.md, "Native CPU kernels, round 9").
+                if (self.backend_type == .native) return error.UnsupportedOperation;
                 return (try runReranker(self, cb, allocator, inputs, null)) orelse error.UnsupportedOperation;
+            }
 
             const H = cfg.hidden_size;
             const shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(H) };
