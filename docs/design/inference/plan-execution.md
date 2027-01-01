@@ -20260,6 +20260,161 @@ and executable updates before the frame verifies, not confirmed).
   `runEmbeddingGemma2`, as do the vision tower entries the Gemma 4 tower
   agent is moving.
 
+## EmbeddingGemma 2 text on CUDA plans: the FFN, norms and packed projections, 2026-12-31
+
+Follows "EmbeddingGemma 2 text on CUDA plans against the resident engine".
+Branch `plan-2106-eg2cuda` on plan-2106 8b653208ee. "N x T" below is N texts of
+T tokens (dev CLI `--batch N --tokens T`, padded cohorts: item `i` keeps
+`T - i*T/(2N)` tokens). The row called "128 x 32" earlier (128 tokens, 32
+texts) is 32 x 128 here. Served cohorts hold at most 64 texts and 8,192
+active rows (`embedding_gemma2_admission.zig`), so 128 texts run as two
+64-text cohorts; the 64 x 32 and 64 x 128 rows stand for them.
+
+### What was slow, verified cause
+
+A per-entry device profile of the planned forward at 32 x 128
+(`ANTFLY_INFERENCE_PLAN_STATS=1 ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1
+ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0`), and of the resident engine with a
+temporary synchronize-after-each-step patch (not committed), both
+ReleaseFast on the GB10:
+
+| planned, base (8b653208ee) | ms | resident engine (4,096 padded rows) | ms |
+|---|---|---|---|
+| `linearNoBias` x241 | 30.0 | Q/K/V projection | 4.0 |
+| `activationMultiply` x48 | 9.1 | heads (norm, rotary) | 5.0 |
+| `segmentAttentionGrouped` x24 | 6.9 | attention | 9.9 |
+| `rmsNorm` x145 | 5.4 | O projection | 1.7 |
+| `embeddingHeadPrepare` x72 | 4.4 | norms and residuals | 5.8 |
+| `add` x72 | 4.0 | gate/up projection | 7.3 |
+| `multiplyScalar` x49 | 1.9 | packed GELU | 5.0 |
+| | | down projection | 2.5 |
+| | | per-layer inputs (bank, copy, gate, GELU, projection) | 6.0 |
+| total | 61.9 | total | 47.3 |
+
+- **Packing was never on in plans.** `embeddingModelLinear` (packed Q/K/V and
+  gate/up) declined because the CUDA encoder policy's `packed_projections` is
+  an automatic bit that `resolve` promotes only on a qualified device, and
+  qualification is a device-name check (`NVIDIA L4`). The GB10 never packs, so
+  the planned forward ran 10 separate projections a layer (241 `linearNoBias`),
+  each converting its F32 input to BF16 first. Fix: the plan entries pack
+  whatever that policy says (no device gate).
+- **Gate/up halves were copied.** CUDA had no `packedGeluMultiply`; the forward
+  sliced the packed gate/up rows into two copies (`sliceLastDim` copies on
+  CUDA) and multiplied. Fix: CUDA `packedGeluMultiply` over the packed rows in
+  one kernel (`antfly_activation_multiply_fused_gate_up_f32`, the same
+  arithmetic as the slices and `activationMultiply`, so bit-identical for every
+  caller, Gemma 4 vision's F32 path included).
+- **F32 rows between the FFN projections.** The packed projection wrote
+  2 x 2,048 F32 columns a row, the product F32, and the down projection
+  converted it again. Fix: CUDA `embeddingStreamedFFN` (the model's existing
+  FFN entry, which Metal implements): packed gate/up GEMM to BF16, the packed
+  GELU product in BF16 (`launchPackedGelu`), down GEMM to F32, as the
+  checkpoint's arithmetic and the resident engine keep it.
+- **Norms as three passes.** CUDA had no `embeddingWorkspaceNorm`, so each
+  residual norm ran `rmsNorm`, `add` and (after the per-layer inputs)
+  `multiplyScalar`. Fix: CUDA `embeddingWorkspaceNorm` with the existing norm
+  kernels: residual norms as `rms_norm_add_f32` (scaled: `..._output_scale_f32`
+  with the layer scalar's device value); the input and pre-FFN norms write the
+  F32 rows and a BF16 copy (`rms_norm_f32_bf16`), which the next projection
+  reads instead of converting; the post-FFN residual norm carries a BF16 copy
+  for the per-layer input gate (`rms_norm_add_f32_bf16`).
+
+The earlier diagnosis ("a BF16 norm output and CUDA fusion rewrites") was part
+of it: the BF16 copies matter, but the larger causes were the unpacked
+projections, the gate/up copies and the F32 FFN rows. No plan rewrite was
+needed; every change is a backend entry the planned forward already calls.
+
+After the fixes (41b4ff05be "a3"; 268c7a95eb "a4" adds the post-FFN copy): the a4 profile at 32 x 128 is 46 ms:
+`embeddingStreamedFFN` 10.9, `linearNoBias` x97 7.5 (O projection, per-layer
+input projection, gate and projection, final projection), `embeddingWorkspaceNorm`
+x120 7.1, `embeddingHeadPrepare` x72 6.6, `segmentAttentionGrouped` 6.4,
+`embeddingModelLinear` (Q/K/V) 4.5, then per-layer `activationMultiply`,
+`multiplyScalar` and `rmsNorm` about 1 each.
+
+### Time (GB10, exclusive priority lane, quiet GPU, outside gate windows)
+
+`embedding_gemma2 embed --compare --repeat 9`, medians of passes 1 to 8;
+resident and planned arms interleaved in one process. vLLM 0.35.0 offline
+`LLM.embed` (pooling runner, BF16, CUDA graphs, warm, median of 10, Python
+included) and PyTorch 2.14 / transformers 5.25.1 (`AutoModel`, padded, warm,
+synchronized readback) on the same token ids.
+
+| cohort | resident (ms) | planned base (ms) | planned a3 (ms) | resident, second session (ms) | planned a4 (ms) | vLLM (ms) | PyTorch BF16 / F32 (ms) |
+|---|---|---|---|---|---|---|---|
+| 1 x 32 | 4.97 | 3.87 | 3.64 | 5.10 | 3.41 | 5.10 | 12.2 / 11.0 |
+| 1 x 512 | 11.0 | 9.20 | 7.85 | 11.8 | 7.89 | 8.41 | 17.0 / 30.0 |
+| 8 x 128 | 11.8 | 12.0 | 10.1 | 12.1 | 10.2 | 13.7 | 24.4 / 47.2 |
+| 32 x 128 | 47.3 | 60.8 | 45.8 | 46.3 | 45.3 | 32.8 | 111 / 204 |
+| 64 x 32 | 20.4 | 25.4 | 20.6 | 20.4 | 19.6 | 25.3 | 49.1 / 96.0 |
+| 64 x 128 | 101 | 130 | 99.8 | 101 | 99.8 | 69.5 | 261 / 448 |
+| 32 x 256 | 115 | 131 | 100 | 115 | 101 | 65.4 | 270 / 458 |
+| 4 x 2,048 | 248 | 153 | 120 | 245 | 120 | 81.6 | 353 / 639 |
+| 1 x 8,192 | 600 | 250 | 205 | 599 | 206 | 172 | 638 / 1,269 |
+
+(Base and a3 arms in one session, resident from that session's base binary;
+a4 and its resident arm in a second session, where a3 repeated within 1.3%.
+a4's outputs are bit-identical to a3's: the BF16 copy holds the values the
+projection would have converted. Planned times are no longer bimodal: passes
+1 to 8 are within 2%.)
+
+### Accuracy
+
+Lowest cosine and largest absolute difference to PyTorch F32 (`AutoModel`,
+float32, masked mean, L2) over each cohort's texts:
+
+| cohort | resident | planned base | planned a4 |
+|---|---|---|---|
+| 1 x 32 | 0.999981 / 8.5e-4 | 0.999997 / 2.8e-4 | 0.999996 / 3.9e-4 |
+| 1 x 512 | 0.999997 / 2.9e-4 | 0.999999 / 1.7e-4 | 0.999999 / 1.8e-4 |
+| 8 x 128 | 0.999986 / 8.1e-4 | 0.999998 / 2.5e-4 | 0.999998 / 3.3e-4 |
+| 32 x 128 | 0.999986 / 8.5e-4 | 0.999998 / 2.8e-4 | 0.999998 / 3.4e-4 |
+| 64 x 32 | 0.999932 / 1.5e-3 | 0.999992 / 4.8e-4 | 0.999991 / 6.9e-4 |
+| 64 x 128 | 0.999986 / 8.5e-4 | 0.999998 / 2.9e-4 | 0.999997 / 3.4e-4 |
+| 32 x 256 | 0.999989 / 7.3e-4 | 0.999999 / 2.2e-4 | 0.999998 / 2.6e-4 |
+| 4 x 2,048 | 0.999995 / 4.3e-4 | 0.999999 / 1.6e-4 | 0.999999 / 1.8e-4 |
+| 1 x 8,192 | 0.999994 / 4.0e-4 | 0.999999 / 1.6e-4 | 0.999999 / 1.9e-4 |
+
+The BF16 FFN rows move the planned forward slightly toward the resident
+engine, but it stays closer to F32 than the resident engine at every row
+(largest difference at most half the resident's). vLLM's vectors are within
+cosine 0.99995 of the base planned ones (0.99990 of the resident's) on every
+cohort.
+
+### Memory
+
+Peak process RSS 701 to 724 MiB in every arm. Device memory used by the
+process (`nvidia-smi --query-compute-apps`, sampled every 0.5 s, both arms in
+one process): 1.6 to 2.7 GB, largest at 1 x 8,192 (a3 2,711 MiB, base 2,647).
+PyTorch BF16 allocates 1.5 to 5.5 GB (`max_memory_allocated`; process 7.8 GB
+on the device with both dtypes loaded); vLLM's process used 3.0 GB at 12%
+`gpu_memory_utilization`.
+
+### Tests
+
+On 268c7a95eb: the pruned CUDA Debug test binary (`-Dtest-architectures=embedding_gemma2`)
+filtered to `embeddinggemma2` and `EmbeddingGemma2` on the GB10: 500
+selected, 350 passed, 150 skipped, 0 failed (the mixed-cohort CUDA test among
+them). `zig build check -Dstrip=true` with and without `-Dcuda=true`, and
+`scripts/check_pruned_builds.sh --jobs 2` (68 builds, 0 failed). Every change
+is in `ops/cuda/cuda_compute.zig`, so Metal and native forwards are unchanged.
+
+### Not done
+
+- vLLM is faster from 32 texts of 128 tokens and at long inputs (32 x 128 45.8
+  against 32.8 ms; 1 x 8,192 205 against 172). The forward is bandwidth bound
+  on F32 activations: by the a3 profile the next items are the residual norms
+  (fuse post-attention add with the pre-FFN norm, and the scaled post-PLE add
+  with the next layer's input norm), the head preparation (three passes over
+  the packed F32 Q/K/V rows, then two F16 conversions of K and V inside the
+  attention entry), the per-layer input chain (projection, scale, norm and the
+  gated product in F32), and the F32 attention output converted again for the
+  O projection. Each needs a new or changed kernel.
+- The default switch for CUDA text (`plan-2106-nonplan-b-eg2switch`
+  10fea10a96) and deletion of the resident text route: held until no row is
+  slower than the fastest reference.
+- 64 x 32 planned is 4% ahead of the resident engine (19.6 against 20.4 ms),
+  a thin margin.
+
 ## Standalone CUDA producers move into lib/tile, 2026-12-29
 
 Branch `plan-2106-standalonemove` (on plan-2106 5ec71d99d2). The hand-written

@@ -12379,8 +12379,8 @@ pub const EncoderOperations = struct {
 /// use the existing F32-output linear dispatch, not the backbone's BF16 GEMM.
 /// The packed Q/K/V and gate/up projections of one EmbeddingGemma 2 layer
 /// by kind, for forwards that cannot pass weight names (a plan): the
-/// same packed weights and GEMM as `linearPackedNamed`. Null for single
-/// projections and when packing is off.
+/// same packed weights and GEMM as `linearPackedNamed`, whatever the
+/// resident encoder's packing policy. Null for single projections.
 fn embeddingModelLinearOp(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingModelProjection, input: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .embedding_gemma2) return null;
@@ -12401,12 +12401,17 @@ fn embeddingModelLinearOp(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingMode
         total += widths[i];
     }
     if (total != out_dim) return error.InvalidTensorShape;
-    return embeddingGemma2PackedNamed(ctx, input, names[0..suffixes.len], widths[0..suffixes.len], rows, in_dim);
+    return packedNamedProjection(self, input, names[0..suffixes.len], widths[0..suffixes.len], rows, in_dim);
 }
 
 fn embeddingGemma2PackedNamed(ctx: *anyopaque, input: CT, names: []const []const u8, widths: []const usize, rows: usize, in_dim: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2.policy.packed_projections) return null;
+    return packedNamedProjection(self, input, names, widths, rows, in_dim);
+}
+
+fn packedNamedProjection(self: *CudaCompute, input: CT, names: []const []const u8, widths: []const usize, rows: usize, in_dim: usize) anyerror!?CT {
+    const ctx: *anyopaque = self;
     if (names.len < 2 or names.len > 3 or names.len != widths.len or in_dim == 0) return error.InvalidTensorShape;
     var width: usize = 0;
     for (widths) |value| width = try checkedAdd(width, value);
@@ -30054,6 +30059,151 @@ fn activationMultiply(ctx: *anyopaque, gate: CT, up: CT, activation: ops.Decoder
     return result;
 }
 
+/// `r + rmsNorm(x)` in F32 with a BF16 copy of the sum for a projection
+/// that reads it next (the `rmsNormAddTensor` rows). Null where the kernel
+/// or the BF16 GEMM is unavailable.
+fn rmsNormAddBf16Mirror(self: *CudaCompute, input: CT, weight: CT, residual: CT, dim: usize, eps: f32) !?CT {
+    const input_tensor = tensorFromCt(input);
+    const weight_tensor = tensorFromCt(weight);
+    const residual_tensor = tensorFromCt(residual);
+    try ensureF32(input_tensor);
+    try ensureF32(residual_tensor);
+    if (input_tensor.elem_count != residual_tensor.elem_count or !sameShape(input_tensor.shape, residual_tensor.shape)) return error.InvalidShape;
+    if (dim == 0 or input_tensor.elem_count % dim != 0) return error.InvalidShape;
+    try ensureCount(weight_tensor, dim);
+    const rows = input_tensor.elem_count / dim;
+    if (rows < 2 or self.kernels.rms_norm_add_f32_bf16 == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or self.cublaslt == null) return null;
+    const shape = try dupeShape(self.allocator, input_tensor.shape);
+    errdefer self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    var mirror = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16));
+    errdefer discardUnpublishedDeviceBuffer(self, &mirror);
+    var norm_profile_scope = beginPrefillProfile(self, .norm, rows);
+    defer if (norm_profile_scope) |*scope| scope.end();
+    try self.kernels.launchRmsNormAddF32Bf16(&self.ctx, device, mirror, input_tensor.buffer, weight_tensor.buffer, residual_tensor.buffer, rows, dim, eps);
+    self.stats.launch_norm += 1;
+    self.stats.launch_norm_rms_add += 1;
+    self.stats.rms_norm_add_fused += 1;
+    self.stats.rms_norm_bf16_mirror_hits += 1;
+    const result = try createTensorWithDTypeAndBf16Mirror(self, device, mirror, shape, input_tensor.elem_count, .f32);
+    tensorFromCt(result).owns_bf16_mirror = true;
+    return result;
+}
+
+/// An EmbeddingGemma 2 layer norm by weight kind, as one kernel. Alone it
+/// writes the F32 rows and a BF16 copy, which the projection that follows
+/// reads instead of converting the rows itself. With a residual it is the
+/// residual add (`r + rmsNorm(x)`), times the layer's scalar when `scale` is
+/// not 1 (`scale` is that scalar's value, read before the forward).
+fn embeddingWorkspaceNorm(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingModelWeight, input: CT, residual: ?CT, dim: usize, eps: f32, scale: f32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    var name_buffer: [192]u8 = undefined;
+    const name = switch (kind) {
+        .final_norm, .ple_norm => kind.suffix(),
+        else => try std.fmt.bufPrint(&name_buffer, "language_model.layers.{d}.{s}", .{ layer, kind.suffix() }),
+    };
+    const weight = try getWeight(ctx, name);
+    if (tensorFromCt(weight).dtype != .f32) return null;
+    if (residual) |sum_with| {
+        // The post-FFN sum feeds the per-layer input gate's projection
+        // next: it carries a BF16 copy for it (same rows as the F32 add).
+        if (scale == 1 and kind == .post_ffn_norm) if (try rmsNormAddBf16Mirror(self, input, weight, sum_with, dim, eps)) |result| return result;
+        if (scale == 1) return rmsNormAddTensor(ctx, input, weight, sum_with, dim, eps);
+        const scalar = try getWeight(ctx, try std.fmt.bufPrint(&name_buffer, "language_model.layers.{d}.layer_scalar", .{layer}));
+        if (tensorFromCt(scalar).dtype != .f32 or tensorFromCt(scalar).elem_count != 1) return null;
+        return rmsNormAddOutputScaleTensor(ctx, input, weight, sum_with, scalar, dim, eps);
+    }
+    const input_tensor = tensorFromCt(input);
+    try ensureF32(input_tensor);
+    if (dim == 0 or input_tensor.elem_count % dim != 0) return error.InvalidShape;
+    try ensureCount(tensorFromCt(weight), dim);
+    const rows = input_tensor.elem_count / dim;
+    if (rows < 2 or self.kernels.rms_norm_f32_bf16 == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or self.cublaslt == null) return null;
+    const shape = try dupeShape(self.allocator, input_tensor.shape);
+    errdefer self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    var mirror = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16));
+    errdefer discardUnpublishedDeviceBuffer(self, &mirror);
+    var norm_profile_scope = beginPrefillProfile(self, .norm, rows);
+    defer if (norm_profile_scope) |*scope| scope.end();
+    try self.kernels.launchRmsNormF32Bf16(&self.ctx, device, mirror, input_tensor.buffer, tensorFromCt(weight).buffer, rows, dim, eps);
+    self.stats.launch_norm += 1;
+    self.stats.launch_norm_rms += 1;
+    self.stats.rms_norm_bf16_mirror_hits += 1;
+    const result = try createTensorWithDTypeAndBf16Mirror(self, device, mirror, shape, input_tensor.elem_count, .f32);
+    tensorFromCt(result).owns_bf16_mirror = true;
+    return result;
+}
+
+/// An EmbeddingGemma 2 layer's FFN, `down(gelu(gate x) * up x)`, with BF16
+/// rows between its projections as the checkpoint's own arithmetic keeps
+/// them: the packed gate/up projection writes BF16, the packed GELU product
+/// reads and writes BF16, and the down projection reads it and writes the
+/// F32 rows the residual norm takes. The F32 route writes the packed rows
+/// and the product at four bytes and converts the product again.
+fn embeddingStreamedFFN(ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    if (rows < 2 or hidden == 0 or intermediate == 0) return null;
+    const blas = if (self.cublaslt) |*value| value else return null;
+    const input_tensor = tensorFromCt(input);
+    try ensureF32(input_tensor);
+    try ensureCount(input_tensor, try checkedMul(rows, hidden));
+    var name_buffers: [3][128]u8 = undefined;
+    const names = [_][]const u8{
+        try std.fmt.bufPrint(&name_buffers[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
+        try std.fmt.bufPrint(&name_buffers[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
+    };
+    const width = try checkedMul(intermediate, 2);
+    const packed_weights = (try preparePackedNamedWeights(self, &names, &.{ intermediate, intermediate }, hidden, width)) orelse return null;
+    const down_weight = try self.embeddingGemma2Bf16Weight(try std.fmt.bufPrint(&name_buffers[2], "language_model.layers.{d}.mlp.down_proj.weight", .{layer}));
+    if (down_weight.len < try checkedMul(try checkedMul(hidden, intermediate), 2)) return error.InvalidTensorShape;
+    const module = try self.encoderMultimodalModule();
+    const activation = (try acquireBf16ActivationForCublasLt(self, input_tensor, rows, hidden, rows)) orelse return null;
+    var joined = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, width), 2));
+    defer releaseDeviceBuffer(self, &joined);
+    var product = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, intermediate), 2));
+    defer releaseDeviceBuffer(self, &product);
+    var output = try OwnedF32Output.alloc2(self, rows, hidden, try checkedMul(rows, hidden));
+    defer output.deinit();
+    const workspace = cublasLtWorkspace(self);
+    var down = (try prepareBf16Projection(self, output.buffer, product, down_weight, workspace, rows, intermediate, hidden, false)) orelse return null;
+    defer down.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    var profile_scope = beginPrefillProfile(self, .bf16_pair, rows);
+    defer if (profile_scope) |*scope| scope.end();
+    try convertBf16ActivationForCublasLt(self, input_tensor, activation, rows);
+    _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, activation.buffer, packed_weights, workspace, rows, hidden, width, .{});
+    try module.launchPackedGelu(&self.ctx, product, joined, @intCast(rows), @intCast(intermediate));
+    try down.submit(self);
+    self.stats.bf16_cublaslt_linear_calls += 2;
+    module.notePackedProjection();
+    return output.intoTensor();
+}
+
+/// `gelu(x[:, :width]) * x[:, width:]` over packed gate/up rows in one pass,
+/// the same arithmetic as two `sliceLastDim` copies and `activationMultiply`
+/// (`.gelu`) without materializing the halves.
+fn packedGeluMultiply(ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const input_tensor = tensorFromCt(input);
+    try ensureF32(input_tensor);
+    if (rows == 0 or width == 0) return error.InvalidShape;
+    try ensureCount(input_tensor, try checkedMul(try checkedMul(rows, width), 2));
+    if (self.kernels.activation_multiply_fused_gate_up_f32 == null) return null;
+    var output = try OwnedF32Output.alloc2(self, rows, width, try checkedMul(rows, width));
+    defer output.deinit();
+    var elementwise_profile_scope = beginPrefillProfile(self, .elementwise, rows);
+    defer if (elementwise_profile_scope) |*scope| scope.end();
+    try self.kernels.launchActivationMultiplyFusedGateUpF32(&self.ctx, output.buffer, input_tensor.buffer, rows, width, @backingInt(ops.DecoderRuntimeActivationKind.gelu));
+    self.stats.launch_elementwise += 1;
+    self.stats.activation_multiply_fused += 1;
+    return output.intoTensor();
+}
+
 fn activationMultiplySliceLastDim(ctx: *anyopaque, gate: CT, source: CT, start: usize, stop: usize, activation: ops.DecoderRuntimeActivationKind) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const gate_tensor = tensorFromCt(gate);
@@ -35877,6 +36027,9 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .siluMultiply = &siluMultiply,
     .activationMultiply = &activationMultiply,
     .activationMultiplySliceLastDim = &activationMultiplySliceLastDim,
+    .packedGeluMultiply = &packedGeluMultiply,
+    .embeddingWorkspaceNorm = &embeddingWorkspaceNorm,
+    .embeddingStreamedFFN = &embeddingStreamedFFN,
     .linearNoBiasActivationSliceLastDim = &linearNoBiasActivationSliceLastDim,
     .addMultiplyScalarTensor = &addMultiplyScalarTensor,
     .addWeightedScalars = &addWeightedScalars,
