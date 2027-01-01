@@ -574,7 +574,7 @@ pub const Plan = struct {
         try active.check();
         try self.session.?.base().validateBackend(cb);
         const transfer_admission = try self.transferAdmission();
-        if (self.session.?.base().options.execution != .native and cb.vtable.boundaryDownload == null) return error.UnsupportedSeededTrainingBackend;
+        if (self.session.?.base().options.execution.isResident() and cb.vtable.boundaryDownload == null) return error.UnsupportedSeededTrainingBackend;
         var controlled = cb.*;
         controlled.execution_control = active;
         self.host_owner.resetFailure();
@@ -600,7 +600,7 @@ pub const Plan = struct {
 
     fn admitCudaLossMath(self: *Plan, result: *transfer.Admission) !void {
         const base = self.session.?.base();
-        if (base.options.execution != .resident_cuda) return;
+        if (base.options.execution.backendKind() != .cuda) return;
         for (self.outputs) |output| switch (output.kind) {
             .start, .end, .inside, .pair, .classification, .relation, .abstention, .count => {
                 const bytes = try transfer.shapeBytes(self.graph.node(output.node).output_shape);
@@ -672,7 +672,7 @@ pub const Plan = struct {
         if (self.session == null) return error.BoundaryTrainingPlanNotFinalized;
         const base = self.session.?.base();
         var result = transfer.Admission{};
-        if (base.options.execution == .native) return result;
+        if (!base.options.execution.isResident()) return result;
         for (self.graph.parameters.items) |id| {
             const name = self.graph.parameterName(self.graph.node(id));
             if (!std.mem.startsWith(u8, name, "__") or std.mem.startsWith(u8, name, "__gliner25.seed.") or !required(self, id) or replayInput(self, id)) continue;

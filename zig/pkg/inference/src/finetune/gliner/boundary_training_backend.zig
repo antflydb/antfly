@@ -99,8 +99,8 @@ pub fn estimate(originals: []const run.Parameter, selected: []const controller.P
     if (limits.max_parameters == 0 or limits.max_parameters > 4096 or limits.max_host_metadata_bytes <= @sizeOf(Owner) or
         limits.max_combined_bytes == 0 or originals.len == 0 or originals.len > limits.max_parameters or selected.len > limits.max_parameters)
         return error.InvalidBoundaryTrainingBackendLimits;
-    if (comptime !build_options.enable_metal) if (execution == .resident_metal) return error.UnsupportedBoundaryTrainingBackend;
-    if (comptime !build_options.enable_cuda) if (execution == .resident_cuda) return error.UnsupportedBoundaryTrainingBackend;
+    if (comptime !build_options.enable_metal) if (execution.backendKind() == .metal) return error.UnsupportedBoundaryTrainingBackend;
+    if (comptime !build_options.enable_cuda) if (execution.backendKind() == .cuda) return error.UnsupportedBoundaryTrainingBackend;
     var frozen_count: usize = 0;
     var payload: usize = 0;
     var largest: usize = 0;
@@ -126,7 +126,7 @@ pub fn estimate(originals: []const run.Parameter, selected: []const controller.P
         payload = try add(payload, bytes);
         largest = @max(largest, bytes);
     }
-    if (execution == .native) {
+    if (!execution.isResident()) {
         // Preserve the existing CPU path: Source.store resolves frozen graph
         // parameters, so no frozen map, payload copy, or explicit binding is
         // created by this owner.
@@ -136,7 +136,7 @@ pub fn estimate(originals: []const run.Parameter, selected: []const controller.P
         return .{ .execution = execution, .original_parameters = originals.len, .selected_parameters = selected.len, .frozen_parameters = frozen_count, .frozen_device_bytes = 0, .upload_staging_bytes = 0, .host_metadata_upper_bound_bytes = metadata, .initialize_upper_bound_bytes = metadata, .binding_metadata_upper_bound_bytes = 0 };
     }
     const bindings = try mul(frozen_count, @sizeOf(interpreter.RuntimeInput) + 2048);
-    const metadata = try add(try add(@sizeOf(Owner), (if (execution == .resident_cuda) @sizeOf(cuda.CudaCompute) else @sizeOf(MetalOwner))), try add(strings, try add(bindings, try mul(try add(originals.len, selected.len), 4096))));
+    const metadata = try add(try add(@sizeOf(Owner), (if (execution.backendKind() == .cuda) @sizeOf(cuda.CudaCompute) else @sizeOf(MetalOwner))), try add(strings, try add(bindings, try mul(try add(originals.len, selected.len), 4096))));
     const combined = try add(payload, try add(largest, metadata));
     if (payload > limits.max_frozen_device_bytes or largest > limits.max_upload_staging_bytes or
         metadata > limits.max_host_metadata_bytes or combined > limits.max_combined_bytes)
@@ -164,10 +164,10 @@ pub const Owner = struct {
 
     pub fn init(a: Allocator, source_store: *native.WeightStore, originals: []const run.Parameter, selected: []const controller.Parameter, execution: Execution, limits: Limits, control: ?Control) !*Owner {
         try check(control);
-        if (comptime !build_options.enable_metal) if (execution == .resident_metal) return error.UnsupportedBoundaryTrainingBackend;
-        if (comptime !build_options.enable_cuda) if (execution == .resident_cuda) return error.UnsupportedBoundaryTrainingBackend;
+        if (comptime !build_options.enable_metal) if (execution.backendKind() == .metal) return error.UnsupportedBoundaryTrainingBackend;
+        if (comptime !build_options.enable_cuda) if (execution.backendKind() == .cuda) return error.UnsupportedBoundaryTrainingBackend;
         const admission = try estimate(originals, selected, execution, limits);
-        if (execution != .native) {
+        if (execution.isResident()) {
             // Reject invalid source payloads before any uploads. Selected
             // values are independently validated by the optimizer owner.
             for (originals) |parameter| {
@@ -181,7 +181,7 @@ pub const Owner = struct {
         const self = try a.create(Owner);
         self.* = .{ .backing = a, .metadata = .{ .backing = a, .limit = limits.max_host_metadata_bytes - @sizeOf(Owner) }, .cb = undefined, .execution = execution, .limits = limits, .admission = admission };
         errdefer self.deinit();
-        if (execution == .native) {
+        if (!execution.isResident()) {
             const backend = try a.create(native.NativeCompute);
             backend.* = native.NativeCompute.init(a, source_store, null);
             backend.quantized_activation_policy = .strict_f32;
@@ -193,6 +193,8 @@ pub const Owner = struct {
         {
             switch (execution) {
                 .native => unreachable,
+                // The boundary trainer records no plan yet.
+                .planned_metal, .planned_cuda => return error.UnsupportedBoundaryTrainingBackend,
                 .resident_metal => if (comptime build_options.enable_metal) {
                     self.metal_backend = try createMetal(a);
                     self.cb = self.metal_backend.?.backend.computeBackend();
@@ -295,7 +297,7 @@ pub const Owner = struct {
     pub fn bindFrozen(self: *Owner, graph: *const ml.Graph, control: ?Control) !Bindings {
         try check(control);
         if (self.active_bindings != 0) return error.TrainingBackendBindingStillLive;
-        if (self.execution == .native) {
+        if (!self.execution.isResident()) {
             self.active_bindings += 1;
             return .{ .owner = self, .inputs = &.{} };
         }

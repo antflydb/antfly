@@ -281,8 +281,8 @@ pub const Trainer = struct {
         for (original) |parameter| if (parameter.kind != .original) return error.InvalidBoundaryTrainingParameters;
         const self = try a.create(Trainer);
         errdefer a.destroy(self);
-        if (options.execution != .native and (options.limits.max_backend_host_bytes == 0 or options.limits.max_backend_host_bytes >= options.limits.max_backend_bytes)) return error.BoundaryTrainingRunLimitExceeded;
-        self.* = .{ .backing = a, .host_budget = .{ .backing = a, .limit = options.limits.max_host_bytes }, .backend_budget = .{ .backing = a, .limit = if (options.execution != .native) options.limits.max_backend_host_bytes else options.limits.max_backend_bytes }, .backend = undefined, .cb = undefined, .optimizer = undefined, .validators = undefined, .model_config = config, .options = options, .run_plan = undefined, .dataset = dataset, .tokenizer = tokenizer, .fingerprint = undefined };
+        if (options.execution.isResident() and (options.limits.max_backend_host_bytes == 0 or options.limits.max_backend_host_bytes >= options.limits.max_backend_bytes)) return error.BoundaryTrainingRunLimitExceeded;
+        self.* = .{ .backing = a, .host_budget = .{ .backing = a, .limit = options.limits.max_host_bytes }, .backend_budget = .{ .backing = a, .limit = if (options.execution.isResident()) options.limits.max_backend_host_bytes else options.limits.max_backend_bytes }, .backend = undefined, .cb = undefined, .optimizer = undefined, .validators = undefined, .model_config = config, .options = options, .run_plan = undefined, .dataset = dataset, .tokenizer = tokenizer, .fingerprint = undefined };
         self.synthetic_fixture = fixture;
         errdefer std.debug.assert(self.host_budget.live == 0 and self.backend_budget.live == 0);
         self.host_observer = .{ .failures = &self.memory_failures, .domain = .host };
@@ -301,7 +301,7 @@ pub const Trainer = struct {
         const host = self.host_budget.allocator();
         self.validators = regex.Context.init(host, options.regex);
         errdefer self.validators.deinit();
-        if (options.qat) |q| try qat_mod.validate(q, options.peft, options.execution == .resident_cuda);
+        if (options.qat) |q| try qat_mod.validate(q, options.peft, options.execution.backendKind() == .cuda);
         var run_config = options.run;
         if (options.peft) |p| {
             self.adapter_layout = try self.initializeAdapterLayout(host, source, p, original);
@@ -349,13 +349,13 @@ pub const Trainer = struct {
         const backend_limits = backend_mod.Limits{
             .max_frozen_device_bytes = options.limits.max_backend_bytes,
             .max_combined_bytes = options.limits.max_backend_bytes,
-            .max_device_allocation_bytes = if (options.execution == .resident_cuda)
+            .max_device_allocation_bytes = if (options.execution.backendKind() == .cuda)
                 options.limits.max_backend_bytes - options.limits.max_backend_host_bytes
             else
                 options.limits.max_backend_bytes,
         };
         const backend_admission = try backend_mod.estimate(original, selected, options.execution, backend_limits);
-        if (options.execution != .native) {
+        if (options.execution.isResident()) {
             var device_state_bytes: usize = 0;
             var upload_bytes = backend_admission.upload_staging_bytes;
             for (selected) |parameter| {
@@ -372,21 +372,21 @@ pub const Trainer = struct {
         self.cb = self.backend.cb;
         self.cb.execution_control = control;
         defer self.cb.execution_control = null;
-        if (options.execution == .resident_cuda) try self.run_plan.enableCudaFusedAdamW();
+        if (options.execution.backendKind() == .cuda) try self.run_plan.enableCudaFusedAdamW();
         var optimizer_config = self.run_plan.optimizerConfig(options.limits.optimizer);
         optimizer_config.execution = options.execution;
         // Full/heads use the independently captured released-model order.
         // PEFT retains its existing profile until adapter registration order
         // has its own pinned CUDA oracle; base parameter order cannot stand in.
-        if (options.execution == .resident_cuda and options.run.mode != .lora and options.run.mode != .dora)
+        if (options.execution.backendKind() == .cuda and options.run.mode != .lora and options.run.mode != .dora)
             optimizer_config.pytorch_clip_order = try self.run_plan.pytorchClippingOrder(scratch, parameters.items, selected);
         self.optimizer = try controller.Trainer.init(host, &self.cb, selected, optimizer_config);
         errdefer self.optimizer.deinit();
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly.boundary-native-trainer.v1\x00");
         hash.update("pinned_all_trainable_zero_loss_fallback_v1\x00");
-        if (options.execution != .native) hash.update("resident_f32_optimizer_v1\x00");
-        if (@import("build_options").enable_cuda and options.execution == .resident_cuda) {
+        if (options.execution.isResident()) hash.update("resident_f32_optimizer_v1\x00");
+        if (@import("build_options").enable_cuda and options.execution.backendKind() == .cuda) {
             hash.update("cuda_f32_training_v41_blas_identity\x00");
             // Identical SGEMM operands can follow different reduction orders
             // across cuBLAS releases. Never resume under an unrecorded runtime.
@@ -521,7 +521,7 @@ pub const Trainer = struct {
     }
 
     fn restorePinnedOwned(self: *Trainer, path: []const u8, expected_state_sha256: ?[32]u8, control: ?Control) !controller.RestoreReceipt {
-        if (self.options.execution != .native) {
+        if (self.options.execution.isResident()) {
             var upload: usize = 2 * 1024 * 1024;
             for (self.optimizer.owner.regular_params.items) |slot| upload = @max(upload, try std.math.mul(usize, slot.weights.len, 4));
             try self.admitResident(try std.math.add(usize, self.optimizer.owner.device_trainable_bytes, upload));
@@ -625,7 +625,7 @@ pub const Trainer = struct {
             // A restored epoch-end partial window can flush before a plan has
             // been built. Admit the pending optimizer state independently of
             // the forward/backward admission performed by ensurePlan.
-            if (self.options.execution != .native) {
+            if (self.options.execution.isResident()) {
                 const update = try self.optimizer.residentUpdateAdmission(self.host_budget.allocator());
                 try self.admitResident(update.device_upper_bound_bytes);
             }
@@ -755,7 +755,7 @@ pub const Trainer = struct {
             }
         }
         var gradient_control_bytes: usize = 0;
-        const updated = if (self.options.execution == .native) cpu: {
+        const updated = if (!self.options.execution.isResident()) cpu: {
             var gradients = std.ArrayListUnmanaged(controller.Gradient).empty;
             for (slots, routes) |slot, route| {
                 if (route.kind == .absent) continue;
@@ -970,10 +970,10 @@ pub const Trainer = struct {
         step_limits.targets.allow_unsupervised = self.options.distillation != null;
         step_limits.recomputation.max_backend_bytes = @min(step_limits.recomputation.max_backend_bytes, self.options.limits.max_backend_bytes);
         step_limits.recomputation.max_host_bytes = @min(step_limits.recomputation.max_host_bytes, try std.math.add(usize, self.options.source_reserved_bytes, self.options.limits.max_host_bytes));
-        const arithmetic: step.AttentionArithmetic = if (self.options.execution == .resident_cuda and self.options.attention_profile == .materialized_v1) .pytorch_fp32 else .scale_after_sum;
-        var plan = try step.buildWithObjectives(a, self.model_config, prepared, schemas, self.options.capacities, .training, self.options.attention_profile, self.options.activation_profile, .{ .encoder = arithmetic, .boundary = if (self.options.execution == .resident_cuda and self.backend.cuda_backend.?.boundary_attention != null) .cuda_fused_d32_v1 else .materialized_v1, .prefix = if (self.options.execution == .resident_cuda) .cuda_pytorch_v1 else .tree_v1, .score = if (self.options.execution == .resident_cuda) .pytorch_sequential_v1 else .grouped_v1, .candidate_features = if (self.options.execution == .resident_cuda) .cuda_pytorch_v1 else .host_v1, .input_gradients = if (self.options.execution == .resident_cuda) .pytorch_v2 else .grouped_v1, .gather = if (self.options.execution == .resident_cuda) .pytorch_gather_v1 else .serial_v1, .sigmoid = if (self.options.execution == .resident_cuda) .pytorch_saved_v1 else .decomposed_v1, .record = if (self.options.execution == .resident_cuda) .pytorch_batch_v1 else .per_group_v1 }, self.options.stepObjectives(), step_limits);
+        const arithmetic: step.AttentionArithmetic = if (self.options.execution.backendKind() == .cuda and self.options.attention_profile == .materialized_v1) .pytorch_fp32 else .scale_after_sum;
+        var plan = try step.buildWithObjectives(a, self.model_config, prepared, schemas, self.options.capacities, .training, self.options.attention_profile, self.options.activation_profile, .{ .encoder = arithmetic, .boundary = if (self.options.execution.backendKind() == .cuda and self.backend.cuda_backend.?.boundary_attention != null) .cuda_fused_d32_v1 else .materialized_v1, .prefix = if (self.options.execution.backendKind() == .cuda) .cuda_pytorch_v1 else .tree_v1, .score = if (self.options.execution.backendKind() == .cuda) .pytorch_sequential_v1 else .grouped_v1, .candidate_features = if (self.options.execution.backendKind() == .cuda) .cuda_pytorch_v1 else .host_v1, .input_gradients = if (self.options.execution.backendKind() == .cuda) .pytorch_v2 else .grouped_v1, .gather = if (self.options.execution.backendKind() == .cuda) .pytorch_gather_v1 else .serial_v1, .sigmoid = if (self.options.execution.backendKind() == .cuda) .pytorch_saved_v1 else .decomposed_v1, .record = if (self.options.execution.backendKind() == .cuda) .pytorch_batch_v1 else .per_group_v1 }, self.options.stepObjectives(), step_limits);
         errdefer plan.deinit();
-        if (self.options.execution == .resident_cuda) try plan.enableCudaTrainingFusion();
+        if (self.options.execution.backendKind() == .cuda) try plan.enableCudaTrainingFusion();
         if (self.adapter_layout) |adapter_layout| {
             const selected = try adapter_layout.targetsForGraph(a, plan.graph);
             defer a.free(selected);
@@ -995,12 +995,12 @@ pub const Trainer = struct {
         var differentiation = self.options.limits.differentiation;
         differentiation.allow_no_gradients = true;
         differentiation.execution = self.options.execution;
-        if (self.options.execution == .resident_cuda) differentiation.resident.program.instruction.cuda_reduction = self.backend.cuda_backend.?.training_math.?.reductionDevice();
-        if (self.options.execution != .native) differentiation.resident.max_device_bytes = @min(differentiation.resident.max_device_bytes, self.options.limits.max_backend_bytes);
+        if (self.options.execution.backendKind() == .cuda) differentiation.resident.program.instruction.cuda_reduction = self.backend.cuda_backend.?.training_math.?.reductionDevice();
+        if (self.options.execution.isResident()) differentiation.resident.max_device_bytes = @min(differentiation.resident.max_device_bytes, self.options.limits.max_backend_bytes);
         try plan.finalizeWithActivationProfile(wrt.items, differentiation, self.options.activation_profile);
         if (self.options.activation_profile == .layer_recompute_v1) {
             try self.admitRecomputed(&plan, control);
-        } else if (self.options.execution != .native) {
+        } else if (self.options.execution.isResident()) {
             const execution = try plan.transferAdmission();
             const transaction = try self.optimizer.residentUpdateAdmission(a);
             // Conservatively retain the complete Step bound while staging an
@@ -1027,7 +1027,7 @@ pub const Trainer = struct {
             .head_host_metadata_bytes = try std.math.add(usize, self.options.limits.step.max_step_host_bytes, self.options.limits.max_recomputed_batch_scratch_bytes),
             .head_work = self.options.limits.step.max_step_work,
         };
-        if (self.options.execution != .native) {
+        if (self.options.execution.isResident()) {
             const update = try self.optimizer.residentUpdateAdmission(self.host_budget.allocator());
             owner.fixed_backend_bytes = try std.math.add(usize, self.options.limits.max_backend_host_bytes, try std.math.add(usize, self.backend.admission.frozen_device_bytes, self.optimizer.owner.device_trainable_bytes));
             if (self.options.qat) |q| owner.fixed_backend_bytes = try std.math.add(usize, owner.fixed_backend_bytes, try qat_mod.shadowBytes(self.adapter_layout.?, q));
@@ -1050,7 +1050,7 @@ pub const Trainer = struct {
         const local_host = admitted.host_upper_bound_bytes - self.options.source_reserved_bytes;
         if (local_host > self.options.limits.max_host_bytes or local_host < host_live) return error.BoundaryTrainingRunLimitExceeded;
         self.recomputed_future_host_bytes = local_host - host_live;
-        if (self.options.execution != .native) self.resident_device_upper_bound_bytes = @max(self.resident_device_upper_bound_bytes, admitted.backend_upper_bound_bytes);
+        if (self.options.execution.isResident()) self.resident_device_upper_bound_bytes = @max(self.resident_device_upper_bound_bytes, admitted.backend_upper_bound_bytes);
         try self.checkRecomputedHost();
         try check(control);
     }
@@ -1065,7 +1065,7 @@ pub const Trainer = struct {
     /// exists. Its optimizer still requires host and work admission first.
     fn admitRecomputedFlush(self: *Trainer) !void {
         const limits = self.options.limits;
-        const host_bytes, const work = if (self.options.execution != .native) resident: {
+        const host_bytes, const work = if (self.options.execution.isResident()) resident: {
             const update = try self.optimizer.residentUpdateAdmission(self.host_budget.allocator());
             break :resident .{ update.host_metadata_upper_bound_bytes, update.total_work };
         } else native_update: {

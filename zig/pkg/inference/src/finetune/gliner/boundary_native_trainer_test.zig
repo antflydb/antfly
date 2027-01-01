@@ -31,7 +31,7 @@ const metal_runtime = @import("../../backends/metal_runtime.zig");
 const metal_tensor = @import("../../backends/metal_tensor.zig");
 
 pub fn nextObserved(owner: *trainer.Trainer) !?trainer.Report {
-    if (owner.options.execution == .native) return owner.next(null);
+    if (!owner.options.execution.isResident()) return owner.next(null);
     const before = metal_tensor.memoryStatsSnapshot();
     const frozen_uploads = owner.backend.receipt;
     const report = (try owner.next(null)) orelse return null;
@@ -57,7 +57,7 @@ pub fn nextObserved(owner: *trainer.Trainer) !?trainer.Report {
     try std.testing.expectEqual(report.optimizer.optimizer_stepped, receipt.optimizer_stepped);
     try std.testing.expectEqual(@as(usize, 0), receipt.scalar_upload_bytes % 4);
     const clipping_bytes: usize = if (owner.optimizer.pytorch_clip_order != null) 4 else 0;
-    if (owner.options.execution == .resident_cuda) {
+    if (owner.options.execution.backendKind() == .cuda) {
         // CUDA boolean validation reads one flags word per bounded batch.
         try std.testing.expectEqual(@as(usize, 0), receipt.scalar_download_bytes % 4);
     } else try std.testing.expectEqual(clipping_bytes, receipt.scalar_download_bytes % 12);
@@ -190,7 +190,7 @@ fn exerciseConfig(a: std.mem.Allocator, execution: controller.Execution, attenti
         }
         var expected = try trainer.Trainer.init(a, &store, tokenizer.tokenizer(), source, config, &samples, parameters.items, options, null);
         defer expected.deinit();
-        if (execution != .native) {
+        if (execution.isResident()) {
             try std.testing.expectEqual(@as(usize, if (mode == .full) 0 else expected.backend.admission.frozen_parameters), expected.backend.receipt.upload_tensors);
             if (mode == .heads) try std.testing.expect(expected.backend.receipt.upload_bytes > 0);
         }
@@ -204,7 +204,7 @@ fn exerciseConfig(a: std.mem.Allocator, execution: controller.Execution, attenti
                 }
                 try std.testing.expect(found);
             }
-            if (execution == .resident_cuda and report.terms != null) {
+            if (execution.backendKind() == .cuda and report.terms != null) {
                 var found_scan = false;
                 for (expected.plan.?.graph.nodes.items) |node| {
                     if (node.op == .fused_prefix_scan_v1) found_scan = true;

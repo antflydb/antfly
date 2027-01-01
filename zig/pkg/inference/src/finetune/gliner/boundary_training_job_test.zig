@@ -90,7 +90,7 @@ fn publishedSmall(source_path: []const u8, execution: Execution, mode: @import("
         .dataset_limits = .{ .max_file_bytes = mib, .max_host_bytes = 32 * mib },
         .timeout_seconds = 600,
     };
-    if (execution != .native) {
+    if (execution.isResident()) {
         config.memory.backend_bytes = 1024 * mib;
         config.memory.backend_metadata_bytes = 64 * mib;
         config.memory.combined_bytes = 3 * 1024 * mib;
