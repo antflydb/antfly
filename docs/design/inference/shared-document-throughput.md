@@ -19,18 +19,32 @@ speculative OCR. Existing manifests, privacy-managed artifacts, causal graph/pri
 retain their normal repair and idempotent paths. Equal source URLs are excluded
 from overlap so that mutable PDF sessions are not used concurrently.
 
-With a model revision, the task can also execute that first page through the
-normal asset producer. Reuse requires a successful result reporting the revision
-actually dispatched, matching the discovery expectation. The native adapter binds
-remote readers and generators to the exact server-enforced capability lease used
-for dispatch; a changed revision is rejected before inference. Linked readers and
-attachment generators require an immutable registry model reference. A catalog's revision
-or embedding-pinning support flag alone never establishes execution identity.
-Unknown or mixed execution revisions are not reusable. The owner rechecks source
-allocation identity, OCR/render/quality policy, page identity, native text and current model capabilities before copying the
-selected unit. Providers unable to establish execution identity retain render-ahead
-only. Failed speculative calls fall back to ordinary owner execution and do not record document retry debt,
-completion credit, artifacts or replay advancement.
+Content-aware auto OCR can overlap one upcoming document with the owner.
+Keep the default PDF dispatch and exclude comparison and preservation
+dependencies. Use the [foreground routing rules](../pdf/content-aware-ocr.md#decision-and-evidence).
+Each slot works on one page at a time. Its detector sees the full image.
+Run the primary after detection, and prepare bounded crop coordinates for
+the owner. Only validated detections enter the runtime cache at join. This
+lets the owner reuse evidence after a failed primary. Discard windows that
+routing may have modified, including on cancellation and admission refusal.
+Scan corroboration, recovery calls, review decisions and publication stay
+with the owner. Identical document keys cannot occupy both slots.
+
+A plain reader or detector name follows the installed model. Registry pins
+remain explicit. Local managed readers check the publication at selection
+using the existing install receipt, without reading weights again. Hosted
+execution can bind the dispatched revision through a capability lease. A
+direct endpoint can instead acknowledge dispatch of the requested selector.
+Compare observed revisions when available. Never turn a catalog observation
+or the HTTP embedding pinning flag into a reader execution receipt. An
+opaque provider without either guarantee retains render-ahead only.
+
+The owner checks source identity, policy, page, native spans, geometry and
+current capabilities for the primary and detector before taking the result.
+Reject a changed or missing expected revision, including on retries. Typed
+terminal truncation and unresolved completions go to recovery without
+repeating the primary. A transport or admission error cannot produce a
+page failure, completion credit or cursor advancement in the worker.
 
 All workers join before source-cache destruction or ownership transfer. Cancellation
 combines the lifecycle, visibility guard and producer cancellation. PDF/render and

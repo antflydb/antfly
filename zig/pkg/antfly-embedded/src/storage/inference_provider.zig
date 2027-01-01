@@ -557,6 +557,7 @@ pub fn inferenceBoundaryProvider(lifetime: *EmbeddedInferenceProviderLifetime) i
         .decide_json = inferenceProviderDecideJson,
         .document_json = inferenceProviderDocumentJson,
         .read_images = inferenceProviderReadImages,
+        .checks_reader_publication = true,
         .read_images_with_context = inferenceProviderReadImagesWithContext,
         .read_encoded_images = inferenceProviderReadEncodedImages,
         .read_encoded_images_with_context = inferenceProviderReadEncodedImagesWithContext,
@@ -1599,6 +1600,7 @@ pub fn inferenceProviderReadImagesWithContext(
     context: inference.RequestContext,
 ) anyerror![]readers.Result {
     return try invokeInferenceProvider([]readers.Result, alloc, handle, .read_images, .{
+        .expected_reader_publication = context.expected_reader_publication,
         .model = model,
         .request = request,
     }, context);
@@ -1646,12 +1648,14 @@ pub fn inferenceProviderReadEncodedImagesControlled(
     if (request.images.len == 0) return error.ReadBatchTooLarge;
     var encoded = try encodedImageProviderPayloadsAlloc(alloc, request.images);
     defer encoded.deinit(alloc);
+    var metadata = encodedImageProviderMetadata(model, request);
+    if (request_context) |ctx| metadata.expected_reader_publication = ctx.expected_reader_publication;
     return try invokeInferenceProviderWithBinaryContext(
         []readers.Result,
         alloc,
         handle,
         .read_encoded_images,
-        encodedImageProviderMetadata(model, request),
+        metadata,
         request_context,
         encoded.payloads,
         encoded.refs,
@@ -1697,12 +1701,14 @@ pub fn inferenceProviderReadEncodedImagesReportedControlled(
     if (request.images.len == 0) return error.ReadBatchTooLarge;
     var encoded = try encodedImageProviderPayloadsAlloc(alloc, request.images);
     defer encoded.deinit(alloc);
+    var metadata = encodedImageProviderMetadata(model, request);
+    if (request_context) |ctx| metadata.expected_reader_publication = ctx.expected_reader_publication;
     return try invokeInferenceProviderWithBinaryContext(
         readers.BatchResult,
         alloc,
         handle,
         .read_encoded_images_reported,
-        encodedImageProviderMetadata(model, request),
+        metadata,
         request_context,
         encoded.payloads,
         encoded.refs,
@@ -1813,6 +1819,7 @@ pub fn inferenceProviderReadRasterImagesReportedControlled(
         .read_raster_images_reported,
         inference_bridge.ReadRasterImagesRequest{
             .model = model,
+            .expected_reader_publication = if (request_context) |ctx| ctx.expected_reader_publication else null,
             .raster_count = request.images.len,
             .rasters = borrowed.metadata,
             .prompt = request.prompt,

@@ -1634,7 +1634,7 @@ pub const PendingDocumentUnitDenseChunkEmbedding = struct {
 };
 
 pub const PendingDocumentUnitSparseChunkEmbedding = struct {
-    revision: ??[32]u8 = null,
+    generation: ?embedder_mod.SparseEmbedder.Generation = null,
     reprocess_generation: ?u64 = null,
     embedding_name: []const u8,
     producer_json: []const u8,
@@ -2109,7 +2109,7 @@ pub const GeneratedEmbeddingMemo = struct {
         var sparse_generations = self.sparse_generations.iterator();
         while (sparse_generations.next()) |entry| {
             const provider = sparse_provider orelse return error.MissingSparseEmbedder;
-            try provider.withRequestContext(self.context).requireRevision(self.alloc, entry.key_ptr.*, entry.value_ptr.revision);
+            try provider.withRequestContext(self.context).withGeneration(entry.value_ptr.*).requireRevision(self.alloc, entry.key_ptr.*, entry.value_ptr.revision);
         }
     }
 
