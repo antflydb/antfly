@@ -16,6 +16,12 @@
 //! Process fixture for the offline storage CLI on memory-limited builders.
 const std = @import("std");
 
+comptime {
+    // This offline executable links no storage archive. Its codecs still
+    // record operations, so the fixture owns their process and worker state.
+    @import("antfly_local_sources").api_query_contract.operation_trace.provideState();
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
