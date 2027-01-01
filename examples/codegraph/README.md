@@ -92,6 +92,39 @@ Three limits found while building this, on Antfly v0.3.9-rc.2:
 
 A relational table has a closed schema, so the loader declares `_edges` as an object property; without that, writes carrying edges are rejected as `invalid batch request`.
 
+## Branch and commit views
+
+`views.py` keeps one full table per snapshot and one small overlay table per branch, commit or working tree:
+
+```bash
+python views.py snapshot code colony=/src/colony@main        # full table at a commit
+python views.py create feature colony my-branch              # overlay: documents that differ, plus tombstones
+python views.py create wip colony WORKTREE --git /src/colony # uncommitted and untracked files
+python views.py merge feature                                # the branch merged: fold the overlay into the snapshot
+python views.py delete wip                                   # the branch is gone: drop the overlay
+CODEGRAPH_VIEW=feature python mcp_server.py                  # every tool reads the view
+```
+
+Document keys are the same in every layer (`repo:path#Qualified.Name`, with no line numbers), so an edge stored in the snapshot reaches the overlay's version of its target. `create` re-parses only the files `git diff` reports, resolves names against the whole repository at that commit, and writes the documents whose content or edges differ. That includes unchanged callers whose call now resolves to a different symbol. A view picks the snapshot the fewest commits away; for history, keep a snapshot every so often and build a commit's view against the nearest one. `merge` rebuilds the other views of the same snapshot, since they were diffs against the old commit.
+
+Two readers understand the layers:
+
+- The MCP tools merge by hand, with no server change: search and lookup query both tables and drop snapshot hits whose key the overlay holds; traversal goes hop by hop, taking outgoing edges from the current version of each source and incoming edges from both tables minus sources the overlay replaced.
+- Cypher reads a named graph `<table>__<view>` whose `Node` label has the overlay table as an overlay (`overlay_of`, added to the engine on this branch). The merge then happens inside the engine for any pattern, and `codegraph_cypher` uses that graph. A server without overlay labels rejects the definition and `create` prints a warning; the MCP tools are unaffected.
+
+Measured on colony (25,926 documents), with a snapshot 105 commits behind the branch head:
+
+| | |
+|---|---|
+| Full snapshot | 15 s |
+| View of the head commit (212 changed paths) | 3.7 s; 1,922 documents and 7 tombstones |
+| View of a working tree (2 edited files, 1 deleted) | 2.9 s; 25 documents and 7 tombstones |
+| `merge`, including the rebuild of one other view | 7.3 s |
+
+Checked against a second full snapshot taken at the head commit: the merged view has the same 25,926 documents; 300 one- and two-hop traversals through the MCP merge return the same nodes; `codegraph_explore` and `codegraph_impact` give the same output for 40 symbols, apart from one equal-depth predecessor; 360 Cypher statements over the layered graph (lookups, callers and callees by key and by name, two-hop and undirected patterns, file members) return the same rows, at 15–51 ms per statement against 17–90 ms on the full snapshot, on a debug build. After `merge` the snapshot table equals the head snapshot. Full-text ranking is the one difference: scores come from two tables with different statistics, so the top hits of a search can differ from a full snapshot's.
+
+Limits: a view covers one repository, so edges from another repository into a changed file keep pointing at the snapshot's symbols by key. Overlay graphs are read-only in Cypher. A `CALL antfly.search` seed reads one table, not the merged view.
+
 ## Loading notes
 
 - Rewriting a document without `_edges` keeps its previous edges. `load.py` always sends every edge type, with an empty list where there are none, so a re-index retires stale edges.

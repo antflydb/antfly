@@ -34,10 +34,14 @@ def split_ident(s: str) -> list[str]:
 
 
 class Repo:
-    def __init__(self, name: str, jsonl: str, root: str):
+    def __init__(self, name: str, records: str | list, root: str):
+        """`records` is an extract.py JSONL path or its parsed file records."""
         self.name, self.root = name, root
-        with open(jsonl) as fh:
-            self.files = [json.loads(line) for line in fh]
+        if isinstance(records, str):
+            with open(records) as fh:
+                records = [json.loads(line) for line in fh]
+        # Resolution annotates records in place; keep the caller's copies clean.
+        self.files = [dict(f) for f in sorted(records, key=lambda f: f["path"])]
         self.paths = {f["path"] for f in self.files}
         self.sym = []  # dicts: file, name, kind, parent(gid|-1), key, ...
         self.file_names = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -84,9 +88,11 @@ class Repo:
             if s.get("recv_type") and s["parent"] < 0:
                 chain.append(s["recv_type"])
             s["qual"] = ".".join(reversed(chain))
+            # A key must survive edits elsewhere in the file, so a repeated
+            # qualified name is numbered in source order, not by line.
             key = f"{self.name}:{s['file']}#{s['qual']}"
             seen[key] += 1
-            s["key"] = key if seen[key] == 1 else f"{key}~{s['start']}"
+            s["key"] = key if seen[key] == 1 else f"{key}~{seen[key]}"
             if s["kind"] in CALLABLE:
                 self.file_names[s["file"]][s["name"]].append(s["gid"])
                 self.by_name[s["name"]].append(s["gid"])
@@ -383,6 +389,8 @@ def create_table(client: httpx.Client, table: str):
         "repo": kw, "path": kw, "kind": kw, "lang": kw, "name": kw, "qual": kw,
         "search_text": tx, "doc": tx, "signature": {"type": "string"},
         "start_line": num, "end_line": num,
+        # Set on a view's tombstone for a document its snapshot still holds.
+        "deleted": {"type": "boolean"},
         "_edges": {"type": "object", "additionalProperties": True},
     }  # fmt: skip
     body = {
@@ -413,26 +421,45 @@ def create_table(client: httpx.Client, table: str):
         raise SystemExit(f"create table failed: {r.status_code} {r.text[:300]}")
 
 
-def create_graph(client: httpx.Client, table: str):
-    """Named graph over the table, so Cypher can query it at /graphs/<table>/query."""
+def no_edges() -> dict:
+    return {"_edges": {"code": {t: [] for t in EDGE_TYPES}}}
+
+
+def create_graph(
+    client: httpx.Client, name: str, table: str, overlay: str | None = None
+):
+    """Named graph over the table, so Cypher can query it at /graphs/<name>/query.
+
+    With an overlay table the graph reads as the view: a document in the
+    overlay replaces the snapshot's document with the same key, a tombstone
+    hides it, and relationships come from the replacing document.
+    """
+    labels = [{"name": "Node", "table": table}]
     rels = [
-        {
-            "name": t.upper(),
-            "index": "code",
-            "source_label": "Node",
-            "target_label": "Node",
-            "stored_type": t,
-        }
+        {"name": t.upper(), "index": "code", "source_label": "Node", "target_label": "Node", "stored_type": t}
         for t in EDGE_TYPES
-    ]
-    definition = {"labels": [{"name": "Node", "table": table}], "relationships": rels}
-    r = client.post(f"/graphs/{table}", json=definition)
+    ]  # fmt: skip
+    if overlay:
+        labels.append(
+            {
+                "name": "NodeView",
+                "table": overlay,
+                "overlay_of": "Node",
+                "tombstone": "deleted",
+            }
+        )
+        rels += [
+            {"name": f"{t.upper()}_VIEW", "index": "code", "source_label": "NodeView", "target_label": "Node", "stored_type": t}
+            for t in EDGE_TYPES
+        ]  # fmt: skip
+    definition = {"labels": labels, "relationships": rels}
+    r = client.post(f"/graphs/{name}", json=definition)
     if r.status_code >= 300:
-        # The graph exists. Rebind it, in case the table was dropped and recreated.
-        current = client.get(f"/graphs/{table}")
+        # The graph exists. Rebind it, in case a table was dropped and recreated.
+        current = client.get(f"/graphs/{name}")
         if current.status_code < 300:
             r = client.put(
-                f"/graphs/{table}",
+                f"/graphs/{name}",
                 json={
                     "expected_revision": current.json()["revision"],
                     "definition": definition,
@@ -440,55 +467,71 @@ def create_graph(client: httpx.Client, table: str):
             )
     if r.status_code >= 300:
         print(
-            f"warning: named graph not created: {r.status_code} {r.text[:200]}",
+            f"warning: named graph {name} not created: {r.status_code} {r.text[:200]}",
             file=sys.stderr,
         )
+        return False
+    return True
+
+
+def send_batches(
+    client: httpx.Client,
+    table: str,
+    docs: list,
+    deletes: list | None = None,
+    label: str = "",
+):
+    """Write (key, document) pairs and delete keys, 500 per batch."""
+
+    def send(body):
+        # Antfly answers 429 table_backpressured while indexing catches up.
+        for attempt in range(120):
+            r = client.post(f"/tables/{table}/batch", json=body)
+            if r.status_code < 300:
+                return len(body.get("inserts") or body.get("deletes"))
+            if r.status_code != 429 and attempt >= 5:
+                break
+            time.sleep(min(10, 1 + attempt))
+        raise RuntimeError(f"batch failed: {r.status_code} {r.text[:300]}")
+
+    bodies = [{"inserts": dict(docs[i : i + 500])} for i in range(0, len(docs), 500)]
+    deletes = deletes or []
+    bodies += [{"deletes": deletes[i : i + 500]} for i in range(0, len(deletes), 500)]
+    t0, done = time.time(), 0
+    with ThreadPoolExecutor(4) as pool:
+        for n in pool.map(send, bodies):
+            done += n
+            if label and done % 50000 < 500:
+                print(
+                    f"  {label}: {done}/{len(docs) + len(deletes)}, {time.time() - t0:.0f}s",
+                    file=sys.stderr,
+                )
+
+
+def resolve(name: str, records: str | list, root: str) -> list:
+    """Resolved (key, document) pairs for one repository."""
+    t0 = time.time()
+    repo = Repo(name, records, root)
+    repo.resolve_imports()
+    docs = list(repo.documents())
+    n_edges = sum(len(v) for _, d in docs for v in d["_edges"]["code"].values())
+    print(
+        f"{name}: {len(repo.files)} files, {len(repo.sym)} symbols, {n_edges} edges, resolved in {time.time() - t0:.0f}s",
+        file=sys.stderr,
+    )
+    return docs
 
 
 def main():
     url, table, specs = sys.argv[1], sys.argv[2], sys.argv[3:]
     client = httpx.Client(base_url=url.rstrip("/") + "/db/v1", timeout=600)
     create_table(client, table)
-    create_graph(client, table)
-
-    def send(batch):
-        # Antfly answers 429 table_backpressured while indexing catches up.
-        for attempt in range(120):
-            r = client.post(f"/tables/{table}/batch", json={"inserts": dict(batch)})
-            if r.status_code < 300:
-                return len(batch)
-            if r.status_code != 429 and attempt >= 5:
-                break
-            time.sleep(min(10, 1 + attempt))
-        raise RuntimeError(f"batch failed: {r.status_code} {r.text[:300]}")
-
+    create_graph(client, table, table)
     for spec in specs:
         name, jsonl, root = spec.split("=")
+        docs = resolve(name, jsonl, root)
         t0 = time.time()
-        repo = Repo(name, jsonl, root)
-        repo.resolve_imports()
-        docs = list(repo.documents())
-        n_edges = sum(
-            len(v)
-            for _, d in docs
-            for v in d.get("_edges", {}).get("code", {}).values()
-        )
-        print(
-            f"{name}: {len(repo.files)} files, {len(repo.sym)} symbols, {n_edges} edges, resolved in {time.time() - t0:.0f}s",
-            file=sys.stderr,
-        )
-        print(f"{name}: {dict(repo.stats)}", file=sys.stderr)
-        t0 = time.time()
-        batches = [docs[i : i + 500] for i in range(0, len(docs), 500)]
-        with ThreadPoolExecutor(4) as pool:
-            done = 0
-            for n in pool.map(send, batches):
-                done += n
-                if done % 50000 < 500:
-                    print(
-                        f"  {name}: {done}/{len(docs)} docs, {time.time() - t0:.0f}s",
-                        file=sys.stderr,
-                    )
+        send_batches(client, table, docs, label=name)
         print(
             f"{name}: loaded {len(docs)} docs in {time.time() - t0:.0f}s",
             file=sys.stderr,

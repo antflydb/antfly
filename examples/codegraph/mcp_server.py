@@ -9,6 +9,7 @@ Environment:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -36,20 +37,69 @@ FIELDS = [
     "doc",
 ]
 IDENT = re.compile(r"^[A-Za-z_][\w.]*$")
+# A view (see views.py) is an overlay table of documents that differ from the
+# snapshot table. With CODEGRAPH_VIEW set every tool reads the overlay first.
+VIEW = os.environ.get("CODEGRAPH_VIEW", "")
+OVERLAY = ""
 
 mcp = FastMCP("antfly-codegraph")
 http = httpx.Client(timeout=60)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
-def query(body: dict) -> dict:
-    r = http.post(f"{URL}/tables/{TABLE}/query", json=body)
-    r.raise_for_status()
+def query(body: dict, table: str | None = None) -> dict:
+    r = http.post(f"{URL}/tables/{table or TABLE}/query", json=body)
+    if r.status_code >= 300:
+        raise RuntimeError(f"query failed: {r.status_code} {r.text[:300]}")
     return r.json()["responses"][0]
 
 
+def table_hits(table: str, body: dict) -> list[dict]:
+    return [
+        dict(h["_source"], key=h["_id"], score=h.get("_score") or 0)
+        for h in query(body, table)["hits"]["hits"]
+    ]
+
+
+def present(keys: list[str]) -> set[str]:
+    """Keys the overlay holds, tombstones included."""
+    found = set()
+    for i in range(0, len(keys), 500):
+        body = {
+            "filter_query": {"ids": keys[i : i + 500]},
+            "limit": 500,
+            "fields": ["kind"],
+        }
+        found.update(d["key"] for d in table_hits(OVERLAY, body))
+    return found
+
+
 def hits(body: dict) -> list[dict]:
-    return [dict(h["_source"], key=h["_id"]) for h in query(body)["hits"]["hits"]]
+    base = table_hits(TABLE, body)
+    if not OVERLAY:
+        return base
+    # The overlay's version of a document replaces the snapshot's, whether or
+    # not that version still matches the query.
+    over = [d for d in table_hits(OVERLAY, body) if d.get("kind") != "tombstone"]
+    shadowed = present([d["key"] for d in base])
+    merged = over + [d for d in base if d["key"] not in shadowed]
+    merged.sort(key=lambda d: -d["score"])
+    return merged[: body.get("limit", len(merged))]
+
+
+def documents(keys: list[str]) -> dict[str, dict]:
+    """Current documents by key."""
+    out = {}
+    for table in [OVERLAY, TABLE] if OVERLAY else [TABLE]:
+        missing = [k for k in keys if k not in out]
+        for i in range(0, len(missing), 500):
+            body = {
+                "filter_query": {"ids": missing[i : i + 500]},
+                "limit": 500,
+                "fields": FIELDS,
+            }
+            out.update((d["key"], d) for d in table_hits(table, body))
+    return {k: d for k, d in out.items() if d.get("kind") != "tombstone"}
 
 
 def filters(
@@ -90,7 +140,7 @@ def rank(ds: list[dict]) -> list[dict]:
 def find(symbol: str, repo: str | None, limit: int = 5) -> list[dict]:
     """Resolve a key, qualified name or bare name to symbol documents."""
     if "#" in symbol or (":" in symbol and "/" in symbol):
-        found = hits({"filter_query": {"ids": [symbol]}, "limit": 1, "fields": FIELDS})
+        found = list(documents([symbol]).values())
         if found:
             return found
         symbol = symbol.rsplit("#", 1)[-1]
@@ -129,7 +179,17 @@ def read_source(d: dict, max_lines: int) -> str:
     return "\n".join(out)
 
 
-def neighbors(key: str, direction: str, edge_types: list[str], depth: int, limit: int):
+def traverse(
+    table: str,
+    keys: list[str],
+    direction: str,
+    edge_types: list[str],
+    depth: int,
+    limit: int,
+    with_documents: bool,
+):
+    if not keys:
+        return [], False
     res = query(
         {
             "limit": 0,
@@ -137,18 +197,21 @@ def neighbors(key: str, direction: str, edge_types: list[str], depth: int, limit
                 "n": {
                     "index": "code",
                     "traverse": {
-                        "start": {"identities": [{"key": key, "table": TABLE}]},
+                        "start": {
+                            "identities": [{"key": k, "table": table} for k in keys]
+                        },
                         "direction": direction,
                         "edge_types": edge_types,
                         "max_depth": depth,
                         "limit": limit,
                         "include_paths": True,
-                        "include_documents": True,
-                        "fields": FIELDS,
+                        "include_documents": with_documents,
+                        **({"fields": FIELDS} if with_documents else {}),
                     },
                 }
             },
-        }
+        },
+        table,
     )["graph_results"]["n"]
     out = []
     for n in res.get("nodes", []):
@@ -159,6 +222,80 @@ def neighbors(key: str, direction: str, edge_types: list[str], depth: int, limit
             d["via"] = edges[-1]["from"]["key"]
         out.append(d)
     return out, bool(res.get("stats", {}).get("truncated"))
+
+
+def neighbors(key: str, direction: str, edge_types: list[str], depth: int, limit: int):
+    if not OVERLAY:
+        return traverse(TABLE, [key], direction, edge_types, depth, limit, True)
+    # Edges live on their source document, so each hop is merged by hand:
+    # outgoing edges come from the current version of the source, incoming
+    # edges from both layers minus sources the overlay replaced.
+    seen, frontier, out, truncated = {key}, [key], [], False
+    for hop in range(1, depth + 1):
+        if not frontier or len(out) >= limit:
+            break
+        if direction == "out":
+            replaced = present(frontier)
+            a, ta = traverse(
+                OVERLAY,
+                [k for k in frontier if k in replaced],
+                "out",
+                edge_types,
+                1,
+                limit,
+                False,
+            )
+            b, tb = traverse(
+                TABLE,
+                [k for k in frontier if k not in replaced],
+                "out",
+                edge_types,
+                1,
+                limit,
+                False,
+            )
+            step = a + b
+        else:
+            a, ta = traverse(OVERLAY, frontier, "in", edge_types, 1, limit, False)
+            b, tb = traverse(TABLE, frontier, "in", edge_types, 1, limit, False)
+            replaced = present([d["key"] for d in b])
+            step = a + [d for d in b if d["key"] not in replaced]
+        truncated = truncated or ta or tb
+        step = [d for d in step if d["key"] not in seen]
+        docs = documents([d["key"] for d in step])
+        frontier = []
+        for d in step:
+            if d["key"] in seen or d["key"] not in docs:
+                continue
+            seen.add(d["key"])
+            frontier.append(d["key"])
+            out.append(
+                dict(
+                    docs[d["key"]],
+                    depth=hop,
+                    call_line=d.get("call_line"),
+                    via=d.get("via"),
+                )
+            )
+    return out[:limit], truncated or len(out) > limit
+
+
+def use_view(name: str):
+    """Read through a view's overlay; its tree is the source of its repository."""
+    global OVERLAY, GRAPH
+    body = {"filter_query": {"ids": [f"view:{name}"]}, "limit": 1}
+    found = query(body, "codegraph_views")["hits"]["hits"]
+    if not found:
+        raise SystemExit(f"no view {name}; create it with views.py")
+    record = json.loads(found[0]["_source"]["record"])
+    if record["base_table"] != TABLE:
+        raise SystemExit(
+            f"view {name} is over table {record['base_table']}, not {TABLE}"
+        )
+    OVERLAY = record["overlay"]
+    # The layered named graph of the view, when the server supports overlays.
+    GRAPH = os.environ.get("CODEGRAPH_GRAPH", record.get("graph") or GRAPH)
+    ROOTS[record["repo"]] = record["tree"]
 
 
 def edge_lines(
@@ -367,4 +504,6 @@ def codegraph_cypher(
 
 
 if __name__ == "__main__":
+    if VIEW:
+        use_view(VIEW)
     mcp.run()
