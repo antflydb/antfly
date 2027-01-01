@@ -903,3 +903,25 @@ slightly beyond the physical page. Allow a bounded overhang only in the margin
 test used to suggest a private review. Keep the original evidence and
 publication requirements intact. A corroborated footer does not establish
 that a redacted interior is blank or that its transcript has been verified.
+
+### Retry a cold recovery reader without repeating a terminal primary
+
+For eligible durable PDF enrichment, checkpoint a terminal failed primary
+before dispatching the recovery reader. The private journal is scoped to the
+logical request, replay sequence, source bytes, producer and execution
+settings, catalog revision, target generation and preservation witnesses.
+The checkpoint holds the native fallback and failure evidence. It cannot
+publish text or schedule work on its own.
+
+A retry verifies the native page identity, geometry and text. Recovery
+reuses the same bounded crop response or terminal output limit only under
+the matching slot, request, rendered bytes and revision identity. Cached
+responses still pass through decoding, evidence checks and the page budget.
+An admission refusal leaves the slot open. A different crop or model remains
+eligible. Existing backoff, retry limits and manual reprocess semantics
+remain in effect. The applied watermark retires the private entries.
+
+Read profiling reports primary checkpoint/reuse and crop dispatch/reuse.
+Measure dispatches separately from source starts. A replay can reopen a PDF
+without making a new model call. A crash before the result is checkpointed
+can still require a call. Inline extraction has no durable retry owner.
