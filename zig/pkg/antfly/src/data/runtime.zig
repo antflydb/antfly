@@ -475,20 +475,7 @@ const LocalWriteObservation = struct {
     result: ?replicated_write.CommandResult = null,
 };
 
-const RaftLocalWork = struct {
-    term: u64,
-    replica_epoch: u64,
-
-    fn fromProof(proof: antfly.raft.ReadSafetyBarrier.FrozenProof) !@This() {
-        if (proof.quepaxa != null or proof.term == 0) return error.NotLeader;
-        return .{ .term = proof.term, .replica_epoch = proof.local_mount orelse return error.NotLeader };
-    }
-
-    fn requireCurrent(self: @This(), current: ?@This()) !void {
-        const active = current orelse return error.GroupLeaderUnavailable;
-        if (!std.meta.eql(self, active)) return error.GroupLeaderUnavailable;
-    }
-};
+const RaftLocalWork = @import("raft_work.zig").LocalWork;
 
 // Encoding a large document can occupy the Raft progress lock for an entire
 // election interval. Only a plain write may encode without that lock. Reject
@@ -22183,26 +22170,8 @@ pub const DataServer = struct {
         return self.localRaftWorkLocked(group_id) orelse error.NotLeader;
     }
 
-    fn encodeRaftWork(group_id: u64, authority: RaftLocalWork) artifact_publication_dispatch.WorkToken {
-        // The kernel only borrows these bytes and returns them to this host.
-        // Leave the QuePaxa assignment encoding intact.
-        var token: artifact_publication_dispatch.WorkToken = @splat(0);
-        token[0..8].* = "RAFTWORK".*;
-        std.mem.writeInt(u64, token[8..16], group_id, .big);
-        std.mem.writeInt(u64, token[16..24], authority.term, .big);
-        std.mem.writeInt(u64, token[24..32], authority.replica_epoch, .big);
-        return token;
-    }
-
-    fn decodeRaftWork(group_id: u64, token: artifact_publication_dispatch.WorkToken) !RaftLocalWork {
-        const authority: RaftLocalWork = .{
-            .term = std.mem.readInt(u64, token[16..24], .big),
-            .replica_epoch = std.mem.readInt(u64, token[24..32], .big),
-        };
-        if (group_id == 0 or authority.term == 0 or authority.replica_epoch == 0 or
-            !std.mem.eql(u8, &encodeRaftWork(group_id, authority), &token)) return error.NotLeader;
-        return authority;
-    }
+    const encodeRaftWork = RaftLocalWork.encode;
+    const decodeRaftWork = RaftLocalWork.decode;
 
     pub fn resolveQuePaxaShardWork(ptr: *anyopaque, group: u64, request: @import("../replication/shard_work_routing.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("quepaxa_table.zig").WorkToken.Encoded {
         const self: *DataServer = @ptrCast(@alignCast(ptr));

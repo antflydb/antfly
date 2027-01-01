@@ -4815,15 +4815,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn requireLocalWork(self: *@This(), observation: WorkObservation) !WorkToken {
             const holder = observation.assignment orelse return error.ShardWorkChanged;
-            const token = holder.token(self.peer.log.config, observation.decision) orelse return error.ShardWorkChanged;
-            if (token.node != self.peer.log.config.node) return error.ShardWorkChanged;
-            return token;
+            return holder.requireLocal(self.peer.log.config, observation.decision);
         }
 
         fn ownedPredecessor(self: *@This(), token: WorkToken, random: std.Random) !u64 {
             var observation: WorkObservation = .{ .mount = self };
             const index = try self.observeWork(&observation, random);
-            if (!token.equals(try self.requireLocalWork(observation))) return error.ShardWorkChanged;
+            try token.requireCurrent(try self.requireLocalWork(observation));
             return index;
         }
 

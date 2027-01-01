@@ -4203,10 +4203,7 @@ pub const ApplyStore = struct {
                 key = try workAssignmentKey(&key_buf, group_id);
                 next = try loadWorkAssignment(store, alloc, key.?);
             }
-            const previous = if (next) |old| old.generation else 0;
-            if (previous != claim.previous) continue;
-            if (entry.index <= previous or entry.term == 0) return error.InvalidShardWorkClaim;
-            next = .{ .claim = claim, .generation = entry.index, .configuration = entry.term };
+            next = try shard_work.Assignment.advance(next, claim, entry.index, entry.term);
         }
         const assignment = next orelse return;
         if (assignment.generation <= applied) return;

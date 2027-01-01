@@ -52,6 +52,10 @@ pub const Token = struct {
         };
     }
 
+    pub fn requireCurrent(self: Token, current: Token) !void {
+        if (!self.equals(current)) return error.ShardWorkChanged;
+    }
+
     pub fn equals(self: Token, other: Token) bool {
         return std.meta.eql(self, other);
     }
@@ -142,6 +146,21 @@ pub const Assignment = struct {
         if (result.configuration == 0 or result.generation <= result.claim.previous)
             return error.InvalidShardWorkClaim;
         return result;
+    }
+
+    /// A stale claim is an ordered no-op. A valid successor is scoped to
+    /// the exact log position and configuration that admitted the claim.
+    pub fn advance(current: ?Assignment, claim: Claim, index: u64, configuration: u64) !?Assignment {
+        const previous = if (current) |old| old.generation else 0;
+        if (previous != claim.previous) return current;
+        if (index <= previous or configuration == 0) return error.InvalidShardWorkClaim;
+        return .{ .claim = claim, .generation = index, .configuration = configuration };
+    }
+
+    pub fn requireLocal(self: Assignment, config: anytype, decision: u256) !Token {
+        const current = self.token(config, decision) orelse return error.ShardWorkChanged;
+        if (current.node != config.node) return error.ShardWorkChanged;
+        return current;
     }
 
     pub fn contextReady(self: Assignment, configuration: u64) bool {
