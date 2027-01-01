@@ -39823,6 +39823,57 @@ fn gqaPagedDecodeReuseRows(
     for (accumulators[0..num_heads], 0..) |accumulator, head| accumulator.normalize(output[head * head_dim ..][0..head_dim]);
 }
 
+test "Native chunked paged decode reads a layer's heads from rows wider than the layer" {
+    const a = std.testing.allocator;
+    const heads = 8;
+    const dim = 64;
+    const width = 128;
+    const keys = 300;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    // One KV head of 64 values in rows of 128 (a pool sized for wider layers).
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = dim, .key_values_per_token = width, .value_values_per_token = width });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, keys);
+    const k = try a.alloc(f32, keys * width);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    var query: [heads * dim]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(0x71de);
+    for ([_][]f32{ k, v, &query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, keys, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const ids = manager.blockTable(sequence).?.blocks.items;
+    const attention: AttentionContext = .{ .mode = .paged_decode, .total_sequence_len = keys, .query_sequence_len = 1, .kv_sequence_len = keys, .layer_index = 0 };
+    try std.testing.expect(pagedDecodeSplitAdmits(pool, attention, null, null, heads, 1, dim));
+    var split: [query.len]f32 = undefined;
+    try gqaPagedDecodeSplit(null, pool.hostPool().?, ids, 0, &query, attention, heads, 1, dim, &split, linalg.pool.max_workers);
+    // Against an F64 softmax over the first 64 values of each stored row.
+    for (0..heads) |h| {
+        var scores: [keys]f64 = undefined;
+        var maximum: f64 = -std.math.inf(f64);
+        for (0..keys) |t| {
+            var dot: f64 = 0;
+            for (0..dim) |d| dot += @as(f64, query[h * dim + d]) * @as(f64, @as(f16, @floatCast(k[t * width + d])));
+            scores[t] = dot / @sqrt(@as(f64, dim));
+            maximum = @max(maximum, scores[t]);
+        }
+        var total: f64 = 0;
+        for (&scores) |*score| {
+            score.* = @exp(score.* - maximum);
+            total += score.*;
+        }
+        for (0..dim) |d| {
+            var want: f64 = 0;
+            for (0..keys) |t| want += scores[t] / total * @as(f64, @as(f16, @floatCast(v[t * width + d])));
+            try std.testing.expectApproxEqAbs(want, split[h * dim + d], 2e-5);
+        }
+    }
+}
+
 test "Native chunked paged decode matches the serial softmax and any worker count" {
     for ([_]runtime.kv.pool.KvDType{ .f16, .f32 }) |dtype| {
         try checkPagedDecodeSplit(dtype, 8, 2, 256, 273);
