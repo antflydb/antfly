@@ -25683,3 +25683,164 @@ six prompts): base 0.0073, head 0.0068, top-1 36/36 both.
   are still gathered from the mapping. The one-row GGUF-block program
   improved this round, so the repack's one-row form would need the same
   changes before it is compared again.
+## LightOnOCR-3: the tower's allocations, cuBLASLt against the prompt chunks, and the Q8_0 GGUF on Metal, 2027-01-01
+
+### The tower's 1–3 s swing
+
+The last section guessed that the CUDA temporary cache caused the tower's
+swing, since the tower's segments run unframed and without an arena. This
+round tested that guess. `gpt vision` ran the 4B 16,384-row page (65,536
+patches) on glowworm (GB10, ReleaseFast, exclusive lane, quiet GPU). Each
+process made four passes, and the arms were interleaved twice. Milliseconds
+per pass (`encode_ms`). All arms gave the same `rows_sha256` (`22a63ea0…`):
+
+| Arm | Round 1 | Round 2 | Device peak (MiB) |
+|---|---|---|---|
+| Base (plan-2106 f12b5edfef) | 7,944 / 6,431 / 6,393 / 6,404 | 7,942 / 6,476 / 6,427 / 6,422 | 11,724 / 11,916 |
+| Base, `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=8192` | 6,517 / 7,518 / 6,316 / 7,590 | 6,492 / 7,569 / 7,571 / 6,343 | 11,276 |
+| Request high-water reuse (this branch) | 6,564 / 6,470 / 6,507 / 6,490 | 6,549 / 6,474 / 6,482 / n/a | 11,276 |
+
+The swing is real, and it comes from allocation. Each of the 24 blocks
+allocates planes of 268 MB to 1 GB (65,536 × 4,096 F32 for the MLP). These
+are larger than the ordinary 1 GiB temporary cache, so every plane went back
+to the driver after use. The next block then called `cuMemAlloc` again
+(`request_high_water.zig` measured about 20 ms per gigabyte on the GB10). On
+the base, a process's first pass costs 1.5 s more than its later passes. An
+8 GiB cache removes that cost but adds its own: passes split between 6.3 and
+7.6 s, because cached buffers that fit loosely get reused.
+
+The fix uses a mechanism that already existed. The Decider already reuses a
+request's idle temporaries under its own in-use peak
+(`request_high_water.zig`, opened by the plan's `begin_temporaries`).
+LightOnOCR-3 now shares its `.lightonocr3` CUDA profile's setting
+(`cuda_weights.zig`). Each pass now takes 6.47 to 6.56 s, and the first pass
+is no slower than the rest. The device peak went from 11,724–11,916 MiB down
+to 11,276 MiB, because the request never holds more than its own peak. Once
+warm, a pass is about 1% slower than the base's warm passes (6.48 against
+6.42 s).
+
+Served, the 4B read its first token with the tower's host timing
+(`ANTFLY_QWEN3VL_HOST_TIMING=1`). Two servers per build were interleaved,
+each making two first-token requests per page. Seconds:
+
+| Page | Base, first token | High-water reuse, first token | Base tower blocks | New tower blocks |
+|---|---|---|---|---|
+| 1,024 rows | 0.3 to 0.4 | 0.3 to 0.4 | | |
+| dense 8,160 | 3.9 | 3.9 | 1.72 to 1.77 | 1.75 to 1.76 |
+| 16,384 | 12.8 / 12.9 / 13.0 / 12.9 | 12.7 / 11.8 / 12.4 / 11.9 | 8.17 to 8.38 | 7.21 to 7.98 |
+
+Served device peak: base 12,530 MiB, new 12,421 to 12,589 MiB.
+
+The served 16 Mpx first token improves by 0.5 to 1.0 s. The served tower is
+still 0.7 to 1.5 s slower than the same tower in `gpt vision`. The first
+request on each server is the slower one (7.8 to 8.0 against 7.2 s). When a
+request ends, its cache is trimmed back to the ordinary budget, so each
+request's tower allocates its planes again at least once.
+
+### cuBLASLt at the prompt chunks' shapes
+
+A standalone harness ran on the same GPU: cuBLASLt from CUDA 13.5, BF16
+operands, F32 compute, cudaEvent mean of 20, and the weight laid out as the
+runtime lays it out (`Y[M,N] = X[M,K] W[N,K]ᵀ`). It compared heuristic
+algorithm 0 against the best of the heuristic's 8 candidates, at workspaces
+of 0, 4 and 32 MiB, with F32 and BF16 outputs. TFLOP/s at 1,024 rows (one
+prompt chunk):
+
+| K × N (4B) | F32 out, no workspace, heuristic | F32 out, best | BF16 out, best |
+|---|---|---|---|
+| 2,560 × 8,192 (Q/K/V, gate) | 81 | 92 | 107 |
+| 2,560 × 4,096 | 90 | 91 | 109 |
+| 2,560 × 9,216 (FFN gate, up) | 82 | 92 | 107 |
+| 2,560 × 18,432 (joined gate and up) | 83 | 92 | 108 |
+| 9,216 × 2,560 (FFN down) | 79 | 96 | 101 |
+| 4,096 × 2,560 (output) | 85 | 95 | 104 |
+| 2,560 × 1,024 | 106 | 105 | 108 |
+
+The runtime calls cuBLASLt without a workspace
+(`runtime_policy.workspace_bytes = 0`). Algorithm 0 reaches 79 to 106 TFLOP/s
+on these shapes. A workspace changes little: with no workspace the best is
+92; 4 MiB sometimes makes algorithm 0 worse. The best candidate is 10 to 20%
+faster. On the 4B's projection FLOPs (7.14 GFLOP a row, 117 TFLOP over the
+16,398-row prompt), 80 to 90 TFLOP/s comes to 1.3 to 1.5 s. The last
+section's 42 TFLOP/s came from the event profile, about 3.1 s
+(`bf16_projection` plus `bf16_linear`). So the 1.6 to 1.8 s gap is not in
+cuBLASLt's algorithm choice at these shapes. It is in what happens around the
+GEMMs (activation staging inside the profiled scope, the events themselves,
+or another entry on the route), which needs an in-situ per-kernel profile. A
+sync-after-launch profile build (a temporary patch timing every launch and
+cuBLASLt call by name) was built and queued on glowworm's GPU, but it did not
+run before this round ended. The projections are unchanged.
+
+### The attention tiles' F64 oracle
+
+The last section reported that "attention tiles match the F64 oracle" fails
+its d32 case, with an error of 1.675 against the 4e-3 bound. It does not
+fail. The error is 1.675e-4. The Debug CUDA test binary of f12b5edfef on
+glowworm passes all six cases: d32 (8 × 510 rows, padded keys) 1.68e-4,
+d64 1.19e-4, d128 2.48e-4, d72 7.62e-5, long d64 4.24e-5 and long d72
+4.52e-5. "attention F16 key/value long tiles match the F32 long tiles bit for
+bit" passes too. Nothing was changed there.
+
+### LightOnOCR-3 0.8B Q8_0 on Metal
+
+The server refused llama.cpp's Q8_0 GGUF (`LightOnOCR-3-0.8B-Q8_0.gguf`,
+file type 7) for two reasons:
+
+- The bundle had no checkpoint sidecars. The model guide's GGUF bundle
+  copies the safetensors checkpoint's JSON, template and merges next to the
+  GGUF, and the architecture is read from `config.json`. Symlinks are
+  refused (`ModelArtifactOutsideRoot`), so the files must be copies.
+- `validateLightOnGguf` accepted only Q4_K_M: file type 15, with Q4_K and
+  Q6_K matrices.
+
+The validator now also takes file type 7, with Q8_0 matrices and F32
+vectors and convolution. With the sidecars copied in, stinkbug (M4 Max)
+serves the bundle. On the 1,024-row page its text is identical to the BF16
+checkpoint's: 540 tokens, 2,369 characters.
+
+It is not fast yet. stinkbug, ReleaseFast, warm servers, two requests each.
+Other tenants' compilers ran during these arms, so the figures are
+indicative, not final:
+
+| 0.8B, 1,024-row page | First token (s) | Full read (s), tokens | Decode |
+|---|---|---|---|
+| Ours, BF16 checkpoint (planned tower, chunks, steps) | 0.3 / 0.3 | 3.7 / 3.7, 540 | about 159 tok/s |
+| Ours, Q8_0 GGUF | 4.0 to 4.5 | 8.7 to 10.7, 540 | about 86 to 115 tok/s |
+| llama.cpp v1.2.0, Q8_0 + F16 mmproj | 0.343 / 0.343 | 2.68 / 2.68, 527 | 225 tok/s |
+
+The GGUF bundle takes two routes that the BF16 checkpoint does not:
+
+- The tower reads the external F16 projector (`SharedGgufWeights`). Its
+  attention goes through the plain `scaledDotProductAttention` entry, which
+  takes 2.0 to 2.1 s for 12 calls at 4,096 patches, instead of the
+  checkpoint's qualified vision attention.
+- The decode runs unplanned (`plain kv: decode unplanned (serves=false
+  enabled=false …)`): `plannedStepServes` declines the GGUF model's
+  configuration, while the BF16 checkpoint's steps are planned
+  (`serves=true`). The Q8_0 bandwidth advantage can't show until the steps
+  are planned.
+
+### Not done
+
+- Served, the 4B 16 Mpx first token is 11.8 to 12.7 s against vLLM's 8.1 to
+  8.3 s. The remaining time is in the tower (7.2 to 8.0 s served) and the
+  prompt chunks (about 4.2 s, whose projections cuBLASLt alone would run in
+  1.3 to 1.5 s).
+- Task 1, the prompt-chunk projections: not fixed. The in-situ profile is
+  still to be run.
+- Tower attention (task 3): no new kernel. The oracle test it depended on
+  was not failing.
+- Concurrent page batching, the 0.8B memory bar and the 4B's fair vLLM peak
+  were not measured this round.
+- Metal Q8_0: the GGUF tower's attention and the unplanned decode above.
+  The segment breaks at host-visible entries are unchanged.
+- The throughput profile (`ANTFLY_LIGHTONOCR3_THROUGHPUT=1`) was neither
+  qualified nor deleted. It selects the whole prepared, batched Metal
+  reader (`reader_execution_config.selectProfile` → `metal_lighton08` /
+  `metal_lighton4b`: vision batching, packed mixed steps, GPU token bursts,
+  OCR weight residency sets of up to 12 GB). That is the non-plan continuous
+  reader. Deleting the switch makes all of it unreachable, so it should go
+  in one round together with that reader. Its 2026-12-26 single-page
+  result was identical text on 40 pages and 1% faster.
+- The 0.8B repetition on long outputs and the 4,096-row projector cap were
+  not investigated.

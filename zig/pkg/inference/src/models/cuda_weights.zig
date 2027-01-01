@@ -1029,10 +1029,12 @@ pub fn prepareWithOptions(
     const decider_fp32 = model_manifest.decider_declared and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_FP32");
     if (decider_nf4 and decider_fp32) return error.IncompatibleDeciderPrecision;
     cuda_compute.decider.cuda = model_manifest.decider_declared;
-    // Readout requests reuse their per-layer temporaries under their own
-    // in-use peak (`request_high_water.zig`).
-    cuda_compute.request_high_water.enabled = model_manifest.decider_declared and
-        true;
+    // Readout requests and LightOnOCR-3 pages reuse their per-layer
+    // temporaries under their own in-use peak (`request_high_water.zig`):
+    // a 16,384-row page's vision tower allocates planes of 268 MB to 1 GB in
+    // every block, past the ordinary 1 GiB cache, and gave each back to the
+    // driver after use.
+    cuda_compute.request_high_water.enabled = model_manifest.decider_declared or cuda_profile == .lightonocr3;
     cuda_compute.decider.grouped_chunk16 = model_manifest.decider_declared and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.decider.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.decider_declared and !decider_fp32;
