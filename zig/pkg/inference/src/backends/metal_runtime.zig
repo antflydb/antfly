@@ -20072,6 +20072,8 @@ pub extern fn antfly_metal_decode_runtime_end_planned_compute_scope(runtime: ?*R
 pub extern fn antfly_metal_decode_runtime_push_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_pop_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime: ?*RawMetalDecodeRuntime, requested: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_concurrent_planned_dispatch_active(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_planned_dispatch_fence_probe(runtime: ?*RawMetalDecodeRuntime, declare: c_int) c_int;
 pub extern fn antfly_metal_configure_grouped_flash_prefill(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_q4_pair_f32_tile(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_q4_pair_f32_tile_selected(runtime: ?*RawMetalDecodeRuntime) c_int;
@@ -52882,6 +52884,42 @@ test "metal concurrent planned dispatch policy only mutates at frame boundaries"
     try std.testing.expectEqual(@as(c_int, -2), antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 1));
     try cancelFrame(runtime);
     try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 0));
+}
+
+test "metal resident experts take the concurrent planned encoder and no undeclared dispatch runs unfenced" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+
+    // A serial encoder orders every dispatch itself: the fence adds nothing.
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_concurrent_planned_dispatch_active(runtime));
+    try beginFrame(runtime);
+    try beginPlannedComputeScope(runtime, 4, .ffn);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_planned_dispatch_fence_probe(runtime, 0));
+    try endPlannedComputeScope(runtime);
+    try cancelFrame(runtime);
+
+    antfly_metal_decode_runtime_set_resident_experts(runtime, true);
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_concurrent_planned_dispatch_active(runtime));
+    try beginFrame(runtime);
+    try beginPlannedComputeScope(runtime, 4, .ffn);
+    // A dispatch that declared nothing waits for all earlier work...
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_planned_dispatch_fence_probe(runtime, 0));
+    // ...and the next dispatch waits for it, even a declared one.
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_planned_dispatch_fence_probe(runtime, 1));
+    // A declared dispatch with no conflicting range overlaps its neighbours.
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_planned_dispatch_fence_probe(runtime, 1));
+    // A further dispatch under the same declaration is fenced.
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_planned_dispatch_fence_probe(runtime, 0));
+    // Barrier suppression, which serial frames use, does not lift the fence.
+    try pushPlannedComputeBarrierSuppression(runtime);
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_planned_dispatch_fence_probe(runtime, 0));
+    try popPlannedComputeBarrierSuppression(runtime);
+    try endPlannedComputeScope(runtime);
+    try cancelFrame(runtime);
 }
 
 test "Metal mixed numerical regimes preserve submission and exclude whole-frame stage attribution" {
