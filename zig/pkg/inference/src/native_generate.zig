@@ -8290,12 +8290,9 @@ const DiffusionMediaInputs = struct {
         }
     }
 
-    fn addToMemoryPlan(self: *const @This(), plan: *@import("pipelines/block_diffusion.zig").TextMemoryPlan, prompt: usize, width: usize, source_cuda: bool) !void {
-        const projector = self.projector orelse return;
-        const workspace = if (source_cuda)
-            try std.math.mul(usize, try Projector.diffusionSourceVisionWorkspace(projector, self.video != null), if (self.video != null) 1 else self.count)
-        else
-            self.workspace_bytes;
+    fn addToMemoryPlan(self: *const @This(), plan: *@import("pipelines/block_diffusion.zig").TextMemoryPlan, prompt: usize, width: usize) !void {
+        if (self.projector == null) return;
+        const workspace = self.workspace_bytes;
         plan.host_weights +|= self.host_bytes;
         plan.backend_weights +|= self.backend_bytes;
         plan.request.scratch_bytes +|= workspace;
@@ -8389,7 +8386,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     defer _ = arithmetic.setResidentText(previous_resident);
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
     var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
-    try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, false);
+    try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size);
     trace("end", "gguf");
     if (backend == .cuda) {
         if (comptime build_options.enable_cuda) {
@@ -8412,9 +8409,8 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                     std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
                 } else |err| std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
             }
-            const resident_text = arithmetic.cudaEnabled();
             plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
-            try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, resident_text);
+            try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size);
             const decoder = @import("architectures/diffusion_gemma.zig");
             defer {
                 compute.prepared_bf16_banks = null;

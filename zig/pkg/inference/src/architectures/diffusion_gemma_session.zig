@@ -370,17 +370,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (backend_kind == .metal) self.device.deinit(self.allocator) else self.device.deinit();
         }
 
-        /// The vision tower keeps one copy of its weights on the device, as the
-        /// projector stores them (BF16 matrices), and every image or video
-        /// request borrows them instead of uploading and widening the
-        /// projector again. The source linear consumes a BF16 matrix as it
-        /// would its packed F32 copy, so the tower's output bits do not
-        /// change.
-        fn configureResidentVision(projector: *projector_mod.ProjectorStore) void {
-            if (comptime backend_kind != .cuda) @compileError("CUDA only");
-            projector.cuda_resident_bf16_vision = projector.diffusion_source;
-        }
-
         /// The temporary cache's policy while the vision tower runs, put back
         /// by `restore` once it is done, so prompt prefill, refinement and the
         /// idle server keep the ordinary policy (both measured slower with the
@@ -476,7 +465,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
                 self.projector.?.max_image_tokens = try imageTokenBudget(a, path, backend_kind);
-                if (comptime backend_kind == .cuda) configureResidentVision(self.projector.?);
             }
             errdefer if (self.projector) |source| source.close();
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
@@ -609,7 +597,6 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.planned.destroy();
             self.weights.deinit(&self.device.computeBackend());
             if (self.source_provider) |*provider| provider.close();
-            if (self.projector) |source| source.releaseResidentWeights(&self.device.computeBackend());
             self.deinitDevice();
             if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(self.allocator);
             if (self.projector) |source| source.close();
