@@ -3371,12 +3371,25 @@ enabled, five ten-second trials at each of two and four writers passed the
 read-only integrity check and recovered each worker's final write. These
 trials used the default full-text index. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
 
-The [CLI upgrade test](e2e/antfly/test_encrypted_volume_recovery.py)
-uses `ANTFLY_BIN` and the v0.3.12 CLI in `ANTFLY_PRE_ENCRYPTION_LITE_BIN`.
-Set `ANTFLY_PRE_ENCRYPTION_LITE_SHA256` to its independently verified
-executable digest. The earlier CLI must be able to
-write an ordinary database and refuse to read, modify or compact a
-protected file without changing its digest.
+Run the [v0.3.12 Lite handoff](e2e/antfly/test_encrypted_volume_recovery.py)
+with independently pinned release and candidate binaries. From the
+worktree root, set `RELEASED` to the v0.3.12 executable and
+`RELEASED_SHA256` to its verified digest.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.local_transport \
+  --focus released-lite-upgrade --binary zig/zig-out/bin/antfly \
+  --released "$RELEASED" --released-sha256 "$RELEASED_SHA256"
+```
+
+The first case remounts the export before import. An attempt with a
+different valid export must leave the target unchanged. The case then
+imports the selected generation, updates its index and checks it after
+a second remount. The report records a digest for each reopened file.
+The second case verifies that the old CLI can write a plaintext file
+and refuses to read, modify or compact the protected generation. It
+contributes no remounts. For the cutover procedure, see
+[migrating a released Lite root](#migrate-a-released-lite-root-from-a-portable-export).
 
 Four additional pairs on a macOS arm64 debug library used four
 writers with encryption and the default full-text index. Each ten-second
@@ -14966,7 +14979,7 @@ separately.
 
 #### Local encrypted replica recovery
 
-For the 82 encrypted replica cases and 32 secondary index cases, build a
+For the 86 encrypted replica cases and 32 secondary index cases, build a
 stripped Debug CLI without local inference. These tests use supplied vectors and
 HTTP fixtures for embeddings. Keep the default model runtime for tests
 that exercise local models. The two compacted QuePaxa cases check each
@@ -14987,6 +15000,12 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 Use `--list-cases` with either focus to inspect its current cases without
 starting voters. The runner fingerprints the binary and checks the volume
 evidence recorded by each case.
+
+The replica roster includes the QuePaxa full-text index change after
+portable restore. Two [row-policy cases](e2e/antfly/test_relational_integrity_recovery.py)
+use six QuePaxa data voters and check streamed reads of both document
+and relational data after a cold restart. All three use encrypted
+workspaces and retain the same replication backend throughout.
 
 Eight cases in `encrypted-replica-recovery` require a cold destination
 remount. Handoff and lost-volume recovery each cover document and relational

@@ -6,6 +6,48 @@ includes the QuePaxa recovery work from #2333. Checks were still pending
 at merge time. Keep results from older binaries separate from the merged
 tree's qualification.
 
+## Current review guide
+
+The [local release audit](../../zig/ENCRYPTION.md#recheck-an-existing-local-release-report)
+requires one CLI, its component log, the enrollment driver and all ten
+packaged drills. The checks below can diagnose a failure independently.
+Passing subsets on different binaries cannot qualify a release.
+
+| Review area | What to check |
+| --- | --- |
+| [Storage and proof paging](../../zig/ENCRYPTION.md#verify-statement-proof-paging) | Each backend keeps its own read frontier. A live 65-range request exercises a page boundary. The 4,096-range proof measurement uses metadata state machines. |
+| [Migration](../../zig/ENCRYPTION.md#verify-a-cold-migration) | Keep the original backend through restart. Use v0.3.12 for released-writer runs. Verify the old Lite executable and the selected export separately. |
+| [Replication](../../zig/ENCRYPTION.md#local-encrypted-replica-recovery) | Require original acknowledgements and fencing for standby. Distinguish a cold voter restart from a detached and remounted volume. |
+| [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
+| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Reconcile the four kind reports against one installed image. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
+
+The dated entries below record observations on specific builds. The
+[latest checks](#current-follow-up-checks) track the updated acceptance criteria.
+
+### Current follow-up checks
+
+The release verifier requires 292 named checks. Two new results cover
+buffered delivery after a grant change and global distance bounds on
+worker requests. The retained embedding test now keeps both a positive
+result and an empty distance band across a write and revocation. The CLI
+below predates those changes.
+
+| Build or input | Result | Evidence SHA-256 prefix |
+| --- | --- | --- |
+| CLI `83bf18629f8b`, library `36a9519d03b5` | 11 Lite cases covering recovery, wide keys, dependencies and retained generations in 18.84 s. | Log `9da772368ac1` |
+| Same CLI, Go probe `433b171f4a11` | All four local Go ingress cases and the cluster relay passed. | Reports `e03e1367e5f6` and `84171ea1142c` |
+| Same CLI, v0.3.12 writer `d9c0ce1e605d` | Both Lite upgrades passed in 7.28 s on encrypted APFS. The source export `8064f0368b13` and the updated file `b8d80a849ce8` survived two separate remounts. | Report `f08e936102bb` |
+| Additional offline coverage | 4,991 checks and 345 subtests in 109.86 s across recovery providers, retirement evidence, benchmarks, SDKs and local Kubernetes fixtures. | Log `3f8b82eba25b` |
+| Release and query guards | 403 verifier tests in 13.33 s and 379 offline CI cases in 26.59 s. The denial cases reject stale `Location` and `Retry-After` headers on 401 and 403 responses. | Logs `48490cad3ec4` and `30f34668288b` |
+| Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
+
+On CLI `712570ccae2d`, 32 of 33 SQL owner cases passed. The remaining
+case encountered local address exhaustion while reading boot status
+after a QuePaxa owner restart (log `f126aaf48ffa`). Positive readiness
+polls now bound each read by the remaining deadline. The check for a
+fenced owner requires a live response identifying the replacement in
+the recovering phase. A failed read cannot establish that fence.
+
 ### Released inputs for #2341
 
 Use [v0.3.12](https://github.com/antflydb/antfly/releases/tag/v0.3.12) for
@@ -920,14 +962,17 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-290 engine regressions and ten packaged drills. Five agent checks cover
-revocation, queue cancellation, prior submission, producer changes and
-research cancellation after a provider refusal. Nine checks added after
-#2340 cover HTTP vote repair, retained prefixes, queued writes, committed
-WAL replacements, coordinator retries and canceled catalog polling.
-Eight backup admission
-checks cover explicit metadata refusals, unresolved write outcomes,
-owner seals and exact recovery after a lost reply. The SQL checks
+292 engine regressions and ten packaged drills. The query builder must
+recheck the original grant before returning a buffered reply, including
+an overload response. Distance bounds must survive worker transport.
+Five other agent checks cover revocation, queue cancellation, prior
+submission, producer changes and research cancellation after a provider
+refusal. Nine checks added after #2340 cover HTTP vote repair, retained
+prefixes, queued writes, committed WAL replacements, coordinator retries
+and canceled catalog polling.
+Eight backup admission checks cover explicit metadata refusals,
+unresolved write outcomes, owner seals and exact recovery after a lost
+reply. The SQL checks
 include native read retirement under the original execution lease and
 the bounded connection edit after a disconnect. The statement tests
 cover both a single transient miss and a stalled prefix that requires a
