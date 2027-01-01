@@ -1331,9 +1331,35 @@ def exercise_routed_table(binary, directory):
         b.kill()
         start(a)
         expect(state(c, 12, 10), state(a, 12, 10))
+
+        # Only a matching durable result can upgrade an interrupted apply.
+        # The first confirmation must survive losing its proposer. The second
+        # receipt is inaccessible to the caller, so it must report uncertainty
+        # even though both cold survivors will observe the effect.
+        a.check("arm lose_apply_reply", "armed")
+        a.send(increment)
+        expect(a.receive(), "cut applied reply")
+        expect(a.receive(), "probe matched receipt")
+        expect(a.receive(), "ok")
+        confirmed = state(a, 13, 11)
+        a.kill()
+        c.kill()
+        start(b, c)
+        expect(state(b, 13, 11), confirmed)
+        expect(state(c, 13, 11), confirmed)
+
+        c.check("arm hide_apply_receipt", "armed")
+        c.send(increment)
+        expect(c.receive(), "cut applied reply")
+        expect(c.receive(), "probe matched receipt")
+        expect(c.receive(), "error RaftBatchWriteOutcomeUnknown")
+        c.kill()
+        b.kill()
+        start(a, b)
+        expect(state(a, 14, 12), state(b, 14, 12))
         a.check('batch docs {"deletes":["counter"],"sync_level":"propose"}', "ok")
-        row = json.loads(c.request("read", retry_writer=True))
-        expect((row["cursor"], row["document"]), (13, None))
+        row = json.loads(b.request("read", retry_writer=True))
+        expect((row["cursor"], row["document"]), (15, None))
     finally:
         for peer in nodes:
             peer.kill(verify=False)

@@ -39,8 +39,8 @@ pub const Admission = struct {
     /// Require stable ownership, no topology/restore fence, compatible
     /// membership and active format. The normal write gate still applies.
     maintenance_allowed: bool,
-    // Captured under the mounted peer snapshot. submitAtPrefix checks
-    // this exact predecessor again under the peer's mutation lock.
+    // The mounted peer rechecks the exact predecessor under its
+    // mutation lock before admitting a slot-bound close.
     mounted: ?Proof.QuePaxaCut = null,
     local_statement: ?Proof.LocalStatement = null,
 

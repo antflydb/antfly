@@ -52,7 +52,7 @@ const Mode = enum {
     }
 };
 
-const Cut = enum(u8) { none, genesis_claim, genesis_manifest, genesis_checkpoint, genesis_ready, raft_manifest, raft_image, vote, decision, lose_decision_reply, projection, document, cancel_read_at_document, retry_document, applied, inherited, activation };
+const Cut = enum(u8) { none, genesis_claim, genesis_manifest, genesis_checkpoint, genesis_ready, raft_manifest, raft_image, vote, decision, lose_decision_reply, lose_apply_reply, hide_apply_receipt, projection, document, cancel_read_at_document, retry_document, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
@@ -109,7 +109,7 @@ const Fault = struct {
             .applied => "cut applied\n",
             .inherited => "cut inherited\n",
             .activation => "cut activation\n",
-            .none, .cancel_read_at_document, .retry_document, .lose_decision_reply => unreachable,
+            .none, .cancel_read_at_document, .retry_document, .lose_decision_reply, .lose_apply_reply, .hide_apply_receipt => unreachable,
         });
         self.stopped.waitUncancelable(self.io);
     }
@@ -192,6 +192,8 @@ const Sink = struct {
     checkpoint: ?*antfly.quepaxa.CheckpointedApply = null,
     fault: *Fault,
     calls: usize = 0,
+    // Both the apply callback and result lookup hold the peer mutex.
+    interrupted: ?struct { index: u64, value: u256, hide: bool } = null,
 
     pub fn appliedIndex(self: *Sink, id: u64) !u64 {
         if (self.checkpoint) |cp| return cp.appliedIndex(id);
@@ -213,7 +215,14 @@ const Sink = struct {
 
     pub fn commandResult(self: *Sink, id: u64, index: u64, value: u256, hash: [32]u8) !antfly.common.replicated_write.CommandResult {
         const checkpoint = self.checkpoint orelse return error.ApplicationResultsUnavailable;
-        return checkpoint.commandResult(id, index, value, hash);
+        const result = try checkpoint.commandResult(id, index, value, hash);
+        if (self.interrupted) |pending| {
+            if (index != pending.index or value != pending.value) return error.WrongApplicationResult;
+            try std.Io.File.stdout().writeStreamingAll(self.fault.io, "probe matched receipt\n");
+            if (pending.hide) return error.ApplicationResultPending;
+            self.interrupted = null;
+        }
+        return result;
     }
 
     pub fn checkResult(self: *Sink, id: u64, index: u64, value: u256, hash: [32]u8) !void {
@@ -224,6 +233,17 @@ const Sink = struct {
     pub fn applyEntry(self: *Sink, entry: Log.Entry) !void {
         if (self.checkpoint) |cp| try cp.applyEntry(entry) else try self.machine.applyEntry(entry);
         self.calls += 1;
+        // Lose the response *after* the real projection, result and cursor
+        // have been published. The caller must still prove its exact write.
+        const point = self.fault.armed.load(.acquire);
+        if ((point == .lose_apply_reply or point == .hide_apply_receipt) and
+            self.fault.armed.cmpxchgStrong(point, .none, .acq_rel, .acquire) == null)
+        {
+            if (entry.request_class != .slot_bound or self.interrupted != null) return error.UnexpectedInterruptedCommand;
+            self.interrupted = .{ .index = entry.slot.index, .value = entry.value, .hide = point == .hide_apply_receipt };
+            try std.Io.File.stdout().writeStreamingAll(self.fault.io, "cut applied reply\n");
+            return error.InjectedApplyReplyFailure;
+        }
         try self.fault.visit(.applied);
     }
 };
