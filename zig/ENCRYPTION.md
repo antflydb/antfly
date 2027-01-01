@@ -15009,10 +15009,18 @@ clear its key dependencies.
 
 #### Derived access on encrypted volumes, Raft and QuePaxa
 
-Run the 29 mounted-volume, 45 encrypted Raft and 50 encrypted QuePaxa
+Run the 30 mounted-volume, 46 encrypted Raft and 51 encrypted QuePaxa
 cases with the packaged CLI. The [inventory check](../scripts/test_local_transport.py)
 compares each suite with pytest collection. Earlier run counts below
 refer to the tests available on the named build.
+
+Each suite includes an in-flight grant change during passage generation.
+A loopback provider checks the exact projected input before withdrawing
+and restoring the grant. The buffered response must be denied. A stream
+may already have sent the hit but must stop before the generated answer,
+citations and completion. The test checks the source field and byte range
+of the citation on a new request. The `passage-regrant` receipt binds
+these outcomes to the individual backend.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \

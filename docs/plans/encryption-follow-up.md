@@ -60,6 +60,14 @@ IDs. Fixture digest `fd2baad1672e` replaces `b0f1c0391d71`. The SDK
 package drill separately requires all six clients on each of Raft and
 QuePaxa. Its 28 offline tests passed.
 
+The next three [live revocation scenarios](../../zig/e2e/antfly/test_context_sources_auth.py)
+check what a loopback passage provider receives and what the original
+caller can still see after a regrant. At [`8b7fee123f`](https://github.com/antflydb/antfly/commit/8b7fee123f)
+both hosts selected 363 identical cases, digest `332d90663050`, from
+668 source files and eight released inputs. Use fixture digest
+`920a9babd677` for that set. The 151 focused inventory and evidence
+tests passed. Collection alone does not establish live coverage.
+
 ### SQL regressions before #2105
 
 The stripped Debug CLI `a78022f51d89` and library `10ef6a3863be` matched
