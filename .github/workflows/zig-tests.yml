@@ -1052,6 +1052,7 @@ jobs:
             test_encrypted_indexes.py
             test_encrypted_mixed_split.py::test_split_rankings_share_one_deadline_across_independent_voter_sessions
             test_encrypted_mixed_split.py::test_split_posting_diagnostics
+            test_encrypted_mixed_split.py::test_split_topology_progress_keeps_only_current_owner_signals
             test_encrypted_mixed_split.py::test_split_generated_coverage_requires_exact_shards
             test_encrypted_mixed_merge.py::test_merge_requires_bound_statement_witness
             test_encrypted_mixed_merge.py::test_merged_postings_check_each_voter_and_owner

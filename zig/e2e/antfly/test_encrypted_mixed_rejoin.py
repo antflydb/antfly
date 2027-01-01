@@ -601,19 +601,28 @@ def _check_local_postings(
     def settled():
         for label, (url, name, expected, group, node) in list(pending.items()):
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            # Give each pending voter a share of this round. The replica
+            # needs the same bound as the HTTP client so an abandoned
+            # probe cannot keep waiting for a storage owner on the peer.
+            timeout = min(5, remaining / len(pending))
+            timeout_ms = int(timeout * 1000)
+            if timeout_ms <= 0:
                 return False
             vector, sources = indexes[name]
             try:
                 response = session.post(
                     url,
-                    headers={"Authorization": None, **internal_service_headers()},
+                    headers={
+                        "Authorization": None,
+                        **internal_service_headers(),
+                        "X-Antfly-Timeout-Ms": str(timeout_ms),
+                    },
                     json={
                         "embeddings": {name: vector},
                         "indexes": [name],
                         "limit": max(4, len(sources) + len(retired) + 1),
                     },
-                    timeout=min(5, remaining / len(pending)),
+                    timeout=timeout,
                     allow_redirects=False,
                 )
             except (requests.Timeout, requests.ConnectionError) as exc:

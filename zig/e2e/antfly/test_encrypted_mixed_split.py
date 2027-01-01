@@ -166,6 +166,9 @@ def test_split_posting_diagnostics(monkeypatch, recover, body, expected):
 
     def post(url, *, headers, json, timeout, allow_redirects):
         assert headers and not allow_redirects and 0 < timeout <= 5
+        assert int(headers["X-Antfly-Timeout-Ms"]) == int(timeout * 1000) > 0
+        if not calls:
+            assert timeout == 4
         (name,) = json["indexes"]
         left = "/groups/50/" in url
         calls.append((left, name))
@@ -188,7 +191,9 @@ def test_split_posting_diagnostics(monkeypatch, recover, body, expected):
     monkeypatch.setattr(mixed, "internal_service_headers", lambda: {"auth": "ok"})
     monkeypatch.setattr(mixed, "wait_until", lambda fn, **kwargs: fn() or fn())
 
-    def check():
+    monkeypatch.setattr(mixed, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    def check(seconds=24):
         return _check_split_postings(
             cluster,
             SimpleNamespace(post=post),
@@ -199,8 +204,14 @@ def test_split_posting_diagnostics(monkeypatch, recover, body, expected):
             {"b-private", "z-private"},
             {"a-private", "y-private"},
             {"x-private"},
-            time.monotonic() + 45,
+            100.0 + seconds,
         )
+
+    # Six pending probes would get less than one millisecond each.
+    # Sending a zero timeout would remove the remote execution limit.
+    with pytest.raises(pytest.fail.Exception, match="not reached"):
+        check(0.005)
+    assert not calls
 
     if recover:
         assert check() == [
@@ -332,6 +343,79 @@ def _run_mixed_split(
     assert provider.stats() == cut
 
 
+def _topology_progress(cluster, offsets, groups):
+    """Only report progress produced during this wait, never raw node logs."""
+
+    def observe(path):
+        try:
+            return backups._replay_observation(path, offsets[path], groups=groups)
+        except OSError:
+            return {"unavailable": True}
+
+    return {
+        "metadata": [observe(path) for path in cluster.metadata_log_paths],
+        "voters": {
+            node: observe(path)
+            for node, path in zip(
+                cluster.data_node_ids, cluster.data_log_paths, strict=True
+            )
+        },
+        "range_counts": [
+            len(snapshot["ranges"])
+            if isinstance(snapshot, dict) and isinstance(snapshot.get("ranges"), list)
+            else None
+            for snapshot in cluster.last_metadata_snapshots
+        ],
+    }
+
+
+def test_split_topology_progress_keeps_only_current_owner_signals(tmp_path):
+    from types import SimpleNamespace
+
+    metadata = tmp_path / "metadata.log"
+    data = tmp_path / "data.log"
+    other = tmp_path / "stopped.log"
+    cluster = SimpleNamespace(
+        metadata_log_paths=[metadata],
+        data_node_ids=[4, 5],
+        data_log_paths=[data, other],
+        last_metadata_snapshots=[{"ranges": ["private"]}, None],
+    )
+    old = b"warning: QuePaxa statement split publication deferred err=Timeout\n"
+    metadata.write_bytes(
+        old
+        + b"warning: QuePaxa statement split publication deferred err=GroupLeaderUnavailable\n"
+        + b"warning: QuePaxa statement split parent work deferred err=private\n"
+    )
+    data.write_bytes(
+        b"error: storage owner open failed table=table:0123456789abcdef0123456789abcdef group_id=42 err=DeadlineExceeded\n"
+        b"warning: statement successor deferred group=42 phase=mounted\n"
+        b"warning: statement successor deferred group=42 phase=private\n"
+        b"warning: dense serving sidecar differs from recovered native WAL index=generated sidecar_vectors=null native_vectors=3 source_sequence=100\n"
+        b"error: storage owner open failed table=private group_id=42 err=DeadlineExceeded\n"
+    )
+    progress = _topology_progress(
+        cluster, {metadata: len(old), data: 0, other: 0}, (42,)
+    )
+    assert progress["range_counts"] == [1, None]
+    assert progress["metadata"] == [
+        {
+            "split_publication_deferred": 1,
+            "split_publication_deferred_GroupLeaderUnavailable": 1,
+            "split_parent_deferred": 1,
+            "by_group": {42: {}},
+        }
+    ]
+    assert progress["voters"][5] == {"unavailable": True}
+    assert progress["voters"][4] == {
+        "owner_open_deadline": 2,
+        "generated_sidecar_cold": 1,
+        "successor_deferred_mounted": 1,
+        "by_group": {42: {"owner_open_deadline": 1, "successor_deferred_mounted": 1}},
+    }
+    assert "private" not in repr(progress)
+
+
 def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
     seed = int(os.environ.get("ANTFLY_VECTOR_FIXTURE_SEED", "683"))
     fixture = random.Random(seed)
@@ -352,12 +436,22 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         cluster, session, table, {"num_shards": 1, "indexes": indexes}
     )
 
-    def topology(count):
+    def topology(count, groups=()):
+        offsets = {}
+        for path in (*cluster.metadata_log_paths, *cluster.data_log_paths):
+            try:
+                offsets[path] = path.stat().st_size
+            except OSError:
+                offsets[path] = 0
         result = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=count),
             timeout_s=180,
         )
-        assert result, cluster.debug_logs()
+        if not result:
+            progress = _topology_progress(cluster, offsets, groups)
+            pytest.fail(
+                f"{cluster.backend} expected {count} replicated ranges: {progress}"
+            )
         return result
 
     parent = topology(1)
@@ -506,7 +600,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         )
         assert written and written["inserted"] == len(sources)
     assert_indexes(parent, _ranges(cluster, parent), voters, {})
-    assert topology(1) == parent
+    assert topology(1, parent[1]) == parent
     provider.deny_requests()
     cut = provider.stats()
     assert cut["total_requests"] == cut["successful_requests"] > 0
@@ -528,7 +622,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
     assert written and written["inserted"] == len(filler)
     for key in ("m:000", "m:031"):
         markers.extend(backups._retained_row_markers(filler[key], prefix_length=48))
-    split = topology(2)
+    split = topology(2, parent[1])
     assert parent[0] == split[0] and parent[1] < split[1]
     split_ranges = _ranges(cluster, split)
     assert next(iter(split_ranges)) in parent[1]
@@ -539,7 +633,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
             i for i, proc in enumerate(cluster.data_procs) if proc.poll() is None
         } == set(active)
         if active == voters:
-            assert topology(2) == split
+            assert topology(2, split[1]) == split
         if _ranges(cluster, split) != split_ranges:
             pytest.fail("split ownership changed during recovery")
         assert provider.stats() == cut

@@ -9918,6 +9918,13 @@ _REPLAY_CAUSES = {
         b"PersistentDescriptorAdmissionExhausted StorageDescriptorPressure "
         b"ProcessFdQuotaExceeded SystemFdQuotaExceeded".split()
     ),
+    "split_publication_deferred": frozenset(
+        b"GroupLeaderUnavailable Timeout DeadlineExceeded ReadUnavailable StorageBusy "
+        b"StatementOwnerDeferred InvalidTimelineOwner".split()
+    ),
+    "split_parent_deferred": frozenset(
+        b"StatementPlacementChanged ReadUnavailable GroupLeaderUnavailable Timeout".split()
+    ),
     "publication_deferred": _PUBLICATION_DEFERRALS,
     "proposal_deferred": _PUBLICATION_DEFERRALS | {b"TopologyChanged"},
     "publication_rejected": frozenset(
@@ -9933,6 +9940,8 @@ _REPLAY_GROUP = re.compile(
     rb'(?:^|: |\] |"msg":")(?:data raft (?:document apply deferred|owner retry) group_id='
     rb"|artifact publication (?:admission|proposal) deferred group_id="
     rb"|generated range repair group="
+    rb"|storage owner open failed table=table:[0-9a-f]{32} group_id="
+    rb"|statement successor deferred group="
     rb"|provisioned index repair (?:group pass failed|operator activity|pass) group="
     rb"|antfly_stall_owner_(?:open|close) group=|QuePaxa follower stopped group=)"
     rb"([0-9]{1,20}) "
@@ -9977,6 +9986,27 @@ def _replay_observation(path, offset=0, *, groups=()):
         for line in stream:
             if b"QuePaxa follower stopped group=" in line:
                 event = "follower_stopped"
+            elif b"QuePaxa statement split publication deferred err=" in line:
+                event = "split_publication_deferred"
+            elif b"QuePaxa statement split parent work deferred err=" in line:
+                event = "split_parent_deferred"
+            elif b"storage owner open failed table=" in line and line.rstrip().endswith(
+                b" err=DeadlineExceeded"
+            ):
+                event = "owner_open_deadline"
+            elif (
+                b"dense serving sidecar differs from recovered native WAL "
+                b"index=generated sidecar_vectors=null " in line
+            ):
+                event = "generated_sidecar_cold"
+            elif b"statement successor deferred group=" in line and (
+                match := re.search(
+                    rb"statement successor deferred group=\d{1,20} phase=(decision|descriptor|"
+                    rb"barrier|binding|mounted|predecessor|proposal|installed|receipt|revalidate)\s*$",
+                    line,
+                )
+            ):
+                event = "successor_deferred_" + match[1].decode("ascii")
             elif b"err=ApplicationRecoveryRequired" in line:
                 event = "recovery_required"
             elif b"antfly_stall_owner_open " in line and b" phase=begin " in line:

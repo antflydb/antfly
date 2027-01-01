@@ -1188,6 +1188,7 @@ def test_merged_postings_check_each_voter_and_owner(monkeypatch, fault):
 
     def post(url, *, headers, json, timeout, allow_redirects):
         assert headers["Authorization"] == "service" and not allow_redirects
+        assert int(headers["X-Antfly-Timeout-Ms"]) == int(timeout * 1000) > 0
         assert json["limit"] >= 5
         (name,) = json["indexes"]
         calls.add((url, name))
