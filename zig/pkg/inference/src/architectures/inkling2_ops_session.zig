@@ -64,7 +64,7 @@ const Slot = struct {
 };
 
 /// Rows of one prompt append: the widest the paged attention's prefill
-/// tiles take.
+/// tiles take, or the backend's `prompt_append_rows` where narrower.
 pub const prefill_rows = 2304;
 
 /// Rows of one prompt append when the wide append's workspace is not
@@ -510,7 +510,9 @@ pub const Pipeline = struct {
             media_host = @max(media_host, @as(usize, item.image.width) * item.image.height * 11);
         }
         if (self.prompt.media.len != 0 and model.tower == null) image_workspace +|= vision_ops.weightBytes();
-        var rows: u32 = @max(step_rows, @min(prefill_rows, capacity));
+        const backend_rows = model.cb().vtable.prompt_append_rows;
+        const widest: u32 = if (backend_rows != 0) @min(prefill_rows, backend_rows) else prefill_rows;
+        var rows: u32 = @max(step_rows, @min(widest, capacity));
         while (true) {
             var state = try inkling2.Sequence.deviceBytes(text, capacity, step_rows, rows);
             if (drafting) state +|= dspark.requestBytes(capacity, @max(step_rows, rows));

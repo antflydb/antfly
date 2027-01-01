@@ -42961,6 +42961,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.rope = ropeOp;
         vt.mrope = mropeOp;
         vt.mrope_strided_prefix = true;
+        // Prompt appends of 256 rows: measured on an M4 Max (Inkling 2,
+        // 3,854 tokens, plan), 256-row appends took 10.1-10.3 s to the
+        // first token at a 21.4 GB peak footprint and 512-row ones 9.4-9.6 s
+        // at 25.3 GB; 1,024 rows pushed the 36 GB machine into swap. The
+        // device's matrix tiles are full by 256 rows, and the temporaries of
+        // wider appends share the memory the weights use.
+        vt.prompt_append_rows = 256;
         vt.visionRope = visionRopeOp;
         vt.embeddingHeadPrepare = embeddingHeadPrepareOp;
         vt.visionNormRope = visionNormRopeOp;
