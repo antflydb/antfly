@@ -13,7 +13,7 @@ T = TypeVar("T", bound="QueryDependencyError")
 
 @_attrs_define
 class QueryDependencyError:
-    """A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
+    """A stable error for query policy, embeddings, reranking, generation, or decisions.
 
     Attributes:
         code (QueryDependencyErrorCode):

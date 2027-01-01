@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
 const record_reader = @import("antfly-json").records;
 const ascii_compat = @import("../common/ascii_compat.zig");
 const connections_api = @import("connections.zig");
@@ -487,7 +488,7 @@ pub const GenerationRunner = struct {
         var result = self.vtable.execute_chain(self.ptr, alloc, chain, messages) catch |err| {
             if (isReadPolicyError(err)) return err;
             try self.check();
-            return err;
+            return agent_errors.generationError(err);
         };
         errdefer result.deinit();
         try self.check();
@@ -822,7 +823,7 @@ fn failAgentResult(
     if (abortsDerivation(err)) return err;
     try live.finishPipeline(true);
     if (format == .json) return err;
-    if (agent_context.failure(err)) |detail| return sseFailureResult(alloc, live, detail.payload(err));
+    if (agent_errors.failure(err)) |detail| return sseFailureResult(alloc, live, detail.payload(err));
     if (if (kind == .retrieval) retryableReadFailure(err) else null) |payload| return sseFailureResult(alloc, live, payload);
     if (err == error.GenerationCapacityUnavailable) return sseFailureResult(alloc, live, connections_api.generationCapacityFailure());
     // Only explicitly classified public errors cross the generation boundary.
@@ -1877,8 +1878,8 @@ fn executeLowered(
             var budget = AgentGenerationBudget{ .runner = exec, .used = 1, .limit = exec_options.budget.max_model_calls orelse (summary_limit + 1) };
             const prepared = agent_context.prepareWithSources(arena, &budget, config, cfg.chain, source, .{}, exec.control(), &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = selected_source_ids }}) catch |err| {
                 // Preserve transport cancellation and provider-specific HTTP
-                // handling; only classified context errors become SSE payloads.
-                if (agent_context.failure(err) == null) return err;
+                // handling. Only classified failures become SSE payloads.
+                if (agent_errors.failure(err) == null) return err;
                 return failAgentResult(alloc, format, &live, err, .generation);
             };
             messages = prepared.messages;
@@ -11660,6 +11661,41 @@ test "retrieval agent supports fixed-body sse streaming" {
     try std.testing.expectEqualStrings("prior", tables.items[0].?);
 }
 
+test "retrieval agent sse reports generator disconnects in model-directed rounds" {
+    const Fake = struct {
+        failure: anyerror,
+
+        fn generate(ptr: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.failure;
+        }
+
+        fn query(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const a = std.testing.allocator;
+    const request =
+        \\{"query":"hello?","queries":[{"table":"docs"}],"max_internal_iterations":2,"steps":{"generation":{}},"generator":{"provider":"openai","model":"fixture","api_key":"unused"},"stream":
+    ;
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.ResourceTemporarilyUnavailable, error.EndOfStream, error.BrokenPipe }) |err| {
+        var fake = Fake{ .failure = err };
+        const runner = QueryRunner{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } };
+        const model = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } };
+        try std.testing.expectError(error.GeneratorTransportFailure, executeJson(a, runner, model, request ++ "false}"));
+        const response = try execute(a, runner, model, request ++ "true}");
+        defer a.free(response.body);
+        const events = try parseSseEventsAlloc(a, response.body);
+        defer a.free(events);
+        try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "done"));
+        try std.testing.expectEqual(@as(usize, 1), countSseEvents(events, "error"));
+        const payload = try std.json.parseFromSlice(agent_errors.ErrorPayload, a, firstSseEventData(events, "error").?, .{});
+        defer payload.deinit();
+        try std.testing.expectEqualStrings("generator_transport_failure", payload.value.code);
+        try std.testing.expect(!payload.value.retryable);
+    }
+}
+
 test "retrieval agent sse uses a stable generation failure name" {
     const FakeRunner = struct {
         fn iface() QueryRunner {
@@ -13757,11 +13793,11 @@ test "retrieval compaction validates exact structured source identities before d
                 if (case.err) |err| {
                     try std.testing.expectEqual(@as(usize, 1), countSseEvents(events, "error"));
                     try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "done"));
-                    const payload = try std.json.parseFromSlice(agent_context.ErrorPayload, std.testing.allocator, firstSseEventData(events, "error").?, .{});
+                    const payload = try std.json.parseFromSlice(agent_errors.ErrorPayload, std.testing.allocator, firstSseEventData(events, "error").?, .{});
                     defer payload.deinit();
                     try std.testing.expectEqualStrings(@errorName(err), payload.value.code);
                     try std.testing.expectEqualStrings(@errorName(err), payload.value.@"error");
-                    try std.testing.expectEqualStrings(agent_context.failure(err).?.message, payload.value.message);
+                    try std.testing.expectEqualStrings(agent_errors.failure(err).?.message, payload.value.message);
                     try std.testing.expect(!payload.value.retryable);
                 } else {
                     try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "error"));
