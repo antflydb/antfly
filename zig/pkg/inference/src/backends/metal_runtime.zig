@@ -14272,7 +14272,9 @@ test "metal Q4_0 pair activation portfolios are exact gated and observable" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"shared_ffn_nr4_nsg2\""));
+    // The shared-FFN pair variant follows the routed-expert schedule property
+    // (the "shared_ffn_nr4_nsg2" schedule switch is deleted).
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT_AUTO &&\n        antfly_metal_routed_experts_shared_ffn(runtime))"));
     inline for (.{ "nr4_nsg2", "nr8_nsg2", "nr4_nsg4", "nr8_nsg4" }) |variant| {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_pair_activation_1x_reduce_" ++ variant));
     }
