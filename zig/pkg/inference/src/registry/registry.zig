@@ -61,6 +61,8 @@ pub const ModelKind = enum {
 };
 
 pub const ModelEntry = struct {
+    /// Set by selector inventory from the same validated receipt as the names.
+    publication: ?[32]u8 = null,
     name: []const u8,
     kind: ModelKind,
     path: []const u8,
