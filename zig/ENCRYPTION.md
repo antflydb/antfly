@@ -161,6 +161,13 @@ to the command, using the latest approved digest from that log. Keep
 the original maximum age. Use a fresh directory if the latest digest
 is unavailable, the inputs changed or the run expired.
 
+A stop request before publication leaves the previous checkpoint in
+place. Once publication starts, the runner finishes the directory sync
+and verifies the checkpoint and its inputs. It prints the new digest
+before honoring a pending stop. A sync error, expired deadline or input
+change during this step prevents acknowledgement. If a crash leaves a
+newer file with no trusted digest, start in a fresh directory.
+
 The runner checks the entire prefix again, including case membership,
 receipts and time order. It reruns the interrupted drill from the start.
 It refuses to mix file generations even when the bytes match. The age

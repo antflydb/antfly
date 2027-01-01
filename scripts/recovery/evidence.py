@@ -428,7 +428,14 @@ def _publish_new_checkpoint(directory, staged, target):
 
 
 def publish_checkpoint_bytes(
-    directory, path, expected, *, replace_if=None, resume_from=None, check_current=None
+    directory,
+    path,
+    expected,
+    *,
+    replace_if=None,
+    resume_from=None,
+    check_current=None,
+    before_publish=None,
 ):
     """Sync private progress, then publish once or replace a locked cursor."""
     prefix = ".rotation-" if replace_if is None else ".lifecycle-"
@@ -455,6 +462,8 @@ def publish_checkpoint_bytes(
                 or named.st_size != len(expected)
             ):
                 raise ValueError("checkpoint changed during staging")
+            if before_publish is not None:
+                before_publish()
             if replace_if is None:
                 _publish_new_checkpoint(directory, name, path.name)
             else:
