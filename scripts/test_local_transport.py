@@ -977,6 +977,31 @@ def standby_tls_report():
     }
 
 
+def voter_grant_evidence(name):
+    return dict(
+        backend=name.rsplit("[", 1)[1].removesuffix("]"),
+        gateway=4,
+        departing=6,
+        incoming=7,
+        survivors=[4, 5, 7],
+        modes={
+            mode: dict(
+                group=index,
+                held="200:200:403:200",
+                gateway="403:200:200",
+                rejoin="200:200:403:200:403:200:200",
+                before_sha256=hashlib.sha256(
+                    f"{name}/{mode}/before".encode()
+                ).hexdigest(),
+                after_sha256=hashlib.sha256(
+                    f"{name}/{mode}/after".encode()
+                ).hexdigest(),
+            )
+            for index, mode in enumerate(("document", "relational"), 1)
+        },
+    )
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -1011,6 +1036,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name="replica_takeover",
                 value=json.dumps(takeover_evidence(name)),
+            )
+        if name in local.VOTER_GRANT_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="voter_read_grants",
+                value=json.dumps(voter_grant_evidence(name)),
             )
         if name in local.PAGE_CASES:
             groups = list(range(local.PAGE_WIDTH + 1, 0, -1))
@@ -1308,7 +1340,7 @@ def results(path, names, *, volume=False):
             )
             for step in ("rerank-regrant", "embedding-regrant", outcome):
                 ET.SubElement(props, "property", name="ranked_revocation", value=step)
-        if module == "test_remote_document_revocation":
+        if name in local.REMOTE_DOCUMENT_CASES:
             backend = test.rsplit("[", 1)[1].removesuffix("]")
             props = ET.SubElement(case, "properties")
             for surface, status in REMOTE_DOCUMENT_STATUS.items():
@@ -2060,7 +2092,9 @@ def test_shared_checkpoint_inventory_is_the_only_dual_volume_mode():
     assert not local.VOLUME_ONLY_CASES.intersection(local.expected_cases(local.SERVER))
 
 
-@pytest.mark.parametrize("focus", [local.SECONDARY_FOCUS, local.REPLICA_FOCUS])
+@pytest.mark.parametrize(
+    "focus", [local.SECONDARY_FOCUS, local.REPLICA_FOCUS, local.VOTER_GRANT_FOCUS]
+)
 def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
     case = min(local.expected_cases(local.FOCUSED[focus]) & local.VOLUME_ONLY_CASES)
     module, node = case.split(".py::")
@@ -2083,6 +2117,7 @@ def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
         (local.MANAGED_SQL_FOCUS, "managed_sql_grant"),
         (local.RANKED_FOCUS, "ranked_revocation"),
         (local.REMOTE_DOCUMENT_FOCUS, "remote_document_grant.get_present"),
+        (local.VOTER_GRANT_FOCUS, "voter_read_grants"),
     ],
 )
 def test_partial_inventory_requires_the_same_case_receipts(tmp_path, focus, marker):
@@ -2454,10 +2489,90 @@ def test_statement_evidence_is_bound_to_the_mounted_backend(
         local.verify_results(path, matrix, selection=[case])
 
 
+@pytest.mark.parametrize("case", sorted(local.VOTER_GRANT_CASES))
+@pytest.mark.parametrize(
+    "change",
+    [
+        "backend",
+        "gateway",
+        "departing",
+        "incoming",
+        "survivors",
+        "document",
+        "relational",
+        "group",
+        "duplicate-group",
+        "held",
+        "rejoin",
+        "control",
+        "before",
+        "after",
+        "same-view",
+        "alias",
+        "duplicate",
+        "extra",
+    ],
+)
+def test_voter_grants_require_distinct_images_and_successful_control(
+    tmp_path, case, change
+):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.VOTER_GRANT_FOCUS]
+    suite = results(path, [case], volume=True)
+    prop = suite.find(".//property[@name='voter_read_grants']")
+    row = json.loads(prop.get("value"))
+    doc, sql = (row["modes"][mode] for mode in ("document", "relational"))
+    if change == "backend":
+        row["backend"] = "quepaxa" if row["backend"] == "raft" else "raft"
+    elif change in ("gateway", "departing", "incoming"):
+        row[change] = float(row[change])
+    elif change == "survivors":
+        row["survivors"] = [4, 5, 6]
+    elif change in ("document", "relational"):
+        del row["modes"][change]
+    elif change == "group":
+        doc["group"] = True
+    elif change == "duplicate-group":
+        sql["group"] = doc["group"]
+    elif change == "held":
+        doc["held"] = "200:200:200:200"
+    elif change == "rejoin":
+        sql["rejoin"] = "200:200:403:200:200:200:200"
+    elif change == "control":
+        sql["gateway"] = "403:403:200"
+    elif change in ("before", "after"):
+        doc[change + "_sha256"] = "a" * 63
+    elif change == "same-view":
+        sql["after_sha256"] = sql["before_sha256"]
+    elif change == "alias":
+        sql["after_sha256"] = doc["before_sha256"]
+    elif change == "duplicate":
+        suite.find(".//properties").append(prop)
+    else:
+        doc["unknown"] = True
+    prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="voter read grant"):
+        local.verify_results(path, matrix, selection=[case])
+
+
+def test_voter_grants_reject_reused_images_across_backends(tmp_path):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.VOTER_GRANT_FOCUS]
+    suite = results(path, sorted(local.VOTER_GRANT_CASES), volume=True)
+    first, second = suite.findall(".//property[@name='voter_read_grants']")
+    row = json.loads(second.get("value"))
+    row["modes"] = json.loads(first.get("value"))["modes"]
+    second.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="voter read grant"):
+        local.verify_results(path, matrix)
+
+
 def test_remote_document_inventory_matches_pytest_collection():
     cases = collected_cases("test_remote_document_revocation.py")
-    matrix = local.FOCUSED[local.REMOTE_DOCUMENT_FOCUS]
-    assert cases == sorted(local.expected_cases(matrix))
+    assert cases == sorted(local.REMOTE_DOCUMENT_CASES | local.VOTER_GRANT_CASES)
+    assert len(local.VOTER_GRANT_CASES) == 2
 
 
 @pytest.mark.parametrize(
@@ -3657,6 +3772,7 @@ def test_sdk_recovery_requires_stable_library(
         ("protected-tenant-recovery", 2, {"antfly", "tenant_sdk"}),
         ("ranked-grant-revocation", 2, {"antfly", "go"}),
         ("remote-document-grants", 2, {"antfly"}),
+        ("encrypted-voter-grants", 2, {"antfly"}),
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("s3-loopback-tls", 1, {"antfly", "proxy", "minio", "aws"}),
         ("gcs-loopback-tls", 1, {"antfly", "proxy", "fake-gcs-server"}),
@@ -3774,6 +3890,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
                 local.REMOTE_DOCUMENT_FOCUS,
+                local.VOTER_GRANT_FOCUS,
                 local.CHILD_PROOF_FOCUS,
                 local.ROTATION_FOCUS,
                 local.REPLICA_FOCUS,
@@ -3807,6 +3924,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
         mounted = focus in (
+            local.VOTER_GRANT_FOCUS,
             local.DATA_ACCOUNT_FOCUS,
             local.PEER_DISK_FOCUS,
             local.DERIVED_FOCUS,
@@ -3855,6 +3973,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 "managed-encrypted-checkpoints",
                 local.QUEPAXA_DERIVED_FOCUS,
                 local.REMOTE_DOCUMENT_FOCUS,
+                local.VOTER_GRANT_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
                 local.TENANT_CHAIN_FOCUS,
                 local.TENANT_FLEET_FOCUS,
@@ -3960,6 +4079,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     for row in receipts
                 ],
             )
+    if focus == local.VOTER_GRANT_FOCUS:
+        assert report["voter_read_grants"] == {
+            case: voter_grant_evidence(case) for case in expected
+        }
     if focus == local.REMOTE_DOCUMENT_FOCUS:
         assert report["remote_document_grants"] == {
             backend: {

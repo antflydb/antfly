@@ -409,6 +409,7 @@ RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
 RANKED_CASE = "test_standalone_ranked_grant_revocation"
 REMOTE_DOCUMENT_FOCUS = "remote-document-grants"
+VOTER_GRANT_FOCUS = "encrypted-voter-grants"
 REMOTE_DOCUMENT_STATUS = {
     "present": 200,
     "hidden": 404,
@@ -438,6 +439,7 @@ DERIVED_BACKENDS = {
 DATA_ACCOUNT_FOCUS = "data-account-rotation"
 DATA_ACCOUNT_VOTERS = {4: "primary", 5: "metadata", 6: "accounts"}
 VOLUME_FOCUSES = (
+    VOTER_GRANT_FOCUS,
     DATA_ACCOUNT_FOCUS,
     PEER_DISK_FOCUS,
     *RELEASE_VOLUME_FOCUSES,
@@ -951,6 +953,11 @@ FOCUSED = {
     GCS_FOCUS: GCS_CASES,
     LAKE_KMS_FOCUS: {"test_lake_sql": LAKE_KMS_CASES},
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
+    VOTER_GRANT_FOCUS: {
+        "test_remote_document_revocation": {
+            "test_encrypted_voter_read_grant_rejoin": ("raft", "quepaxa")
+        }
+    },
     REMOTE_DOCUMENT_FOCUS: {
         "test_remote_document_revocation": {
             "test_remote_document_grant_revocation": ("raft", "quepaxa")
@@ -1348,6 +1355,7 @@ ROTATION_CASES = {
 }
 RANKED_CASES = expected_cases(FOCUSED[RANKED_FOCUS])
 REMOTE_DOCUMENT_CASES = expected_cases(FOCUSED[REMOTE_DOCUMENT_FOCUS])
+VOTER_GRANT_CASES = expected_cases(FOCUSED[VOTER_GRANT_FOCUS])
 RELEASE_ROLL_CASES = {
     f"test_backup_restore.py::{RELEASE_ROLL_TEST}[{variant}]": profile
     for variant, profile in RELEASE_ROLLS.items()
@@ -2129,6 +2137,54 @@ def release_observation(case, field, unmatched, error):
     return row
 
 
+def voter_read_grants(case, name, unmatched, images):
+    """Bind two independent SQL grants to the same replacement and rejoin."""
+    error = f"invalid voter read grant evidence: {name}"
+    row = release_observation(case, "voter_read_grants", unmatched, error)
+    modes = row.get("modes")
+    if not isinstance(modes, dict) or modes.keys() != set(migration.MODES):
+        raise ValueError(error)
+    # The fixture drains voter 6. Both groups must return on the same
+    # replacement. The unchanged gateway keeps both transactions open.
+    expected = dict(
+        backend=name.rsplit("[", 1)[1].removesuffix("]"),
+        gateway=4,
+        departing=6,
+        incoming=7,
+        survivors=[4, 5, 7],
+        modes={},
+    )
+    groups = set()
+    for mode, receipt in modes.items():
+        if not isinstance(receipt, dict):
+            raise ValueError(error)
+        group = receipt.get("group")
+        if type(group) is not int or not 0 < group < 1 << 64 or group in groups:
+            raise ValueError(error)
+        groups.add(group)
+        # Randomized bodies are independent for every mode and backend.
+        for key in ("before_sha256", "after_sha256"):
+            value = receipt.get(key)
+            if (
+                not isinstance(value, str)
+                or not re.fullmatch("[0-9a-f]{64}", value)
+                or value in images
+            ):
+                raise ValueError(error)
+            images.add(value)
+        expected["modes"][mode] = dict(
+            group=group,
+            held="200:200:403:200",
+            gateway="403:200:200",
+            rejoin="200:200:403:200:403:200:200",
+            before_sha256=receipt["before_sha256"],
+            after_sha256=receipt["after_sha256"],
+        )
+    if json.dumps(row, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(error)
+    return row
+
+
 def reclaim_quorum(case, backend, unmatched):
     error = f"invalid retirement quorum evidence: {backend}"
     row = release_observation(case, "reclaim_quorum", unmatched, error)
@@ -2803,6 +2859,7 @@ CASE_EVIDENCE = {
     "cold_data_account": "cold data account recovery",
     "query_revocation": "query revocation",
     "remote_document_grant": "remote document grant",
+    "voter_read_grants": "voter read grant",
     "ranked_revocation": "ranked revocation",
     "peer_recovery": "peer recovery",
     "standby_tls_": "standby TLS",
@@ -2995,6 +3052,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     seen = set()
     timings = {}
     rotation_identities = set()
+    voter_images = set()
     report = ET.parse(path)
     for node in report.iter():
         if node.tag == "testcase" and any(
@@ -3352,6 +3410,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("ranked_revocation", {})[engine] = checks
         elif case.find("./properties/property[@name='ranked_revocation']") is not None:
             raise ValueError(f"misplaced ranked revocation evidence: {name}")
+        if name in VOTER_GRANT_CASES:
+            timings.setdefault("voter_read_grants", {})[name] = voter_read_grants(
+                case, name, pending["voter_read_grants"], voter_images
+            )
         if name in REMOTE_DOCUMENT_CASES:
             backend = name.rsplit("[", 1)[1].removesuffix("]")
             timings.setdefault("remote_document_grants", {})[backend] = (
@@ -3719,6 +3781,7 @@ def qualify_focused(
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
         REMOTE_DOCUMENT_FOCUS,
+        VOTER_GRANT_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
         TENANT_FLEET_FOCUS,

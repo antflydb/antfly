@@ -15196,6 +15196,29 @@ Use `--list-cases` with either focus to inspect its current cases without
 starting voters. The runner fingerprints the binary and checks the volume
 evidence recorded by each case.
 
+Run the [two-user voter cases](e2e/antfly/voter_read_grants.py) separately
+from the replica and remote document suites.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.local_transport \
+  --focus encrypted-voter-grants --binary zig/zig-out/bin/antfly
+```
+
+Each backend holds two repeatable-read transactions per table on voter
+4 while voter 7 replaces voter 6. A document table and a relational
+table each have one group. The replacement must recover both overwrites
+after restarting on its original disk. The gateway and returning voter
+have separate accounts. The test revokes one reader on each and keeps a
+second reader authorized. A denial must return HTTP 403 and SQLSTATE
+`42501` without the protected rows. The authorized transaction retains
+its original view while fresh reads see the updates.
+
+Check the two `voter_read_grants` receipts for the final roster, distinct
+groups, separate before and after hashes, and successful reads after
+regrant. The fixture also checks the replacement’s local rows and
+primary envelopes. A routed SQL response alone cannot demonstrate local
+recovery. Native owner tests check physical retention and reclamation.
+
 The replica roster includes the QuePaxa full-text index change after
 portable restore. Two [row-policy cases](e2e/antfly/test_relational_integrity_recovery.py)
 use six QuePaxa data voters and check streamed reads of both document
