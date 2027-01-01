@@ -3954,3 +3954,102 @@ within one pair of builds. They cannot separate tree geometry, runtime
 placement and ingestion timing from the allocator and lookup settings.
 Keep the new settings experimental. The observed 8% throughput loss and
 1,305 ms dense p95 both missed the qualification targets.
+
+### Measuring posting eviction between requests
+
+On Linux, add `--posting-turnover` to the retained pressure observer with
+`--layout`, `ANTFLY_BENCH_LEAF_LOOKUPS=1` and
+`ANTFLY_BENCH_RETAINED_STAGE_IO=1`. Use the same instrumented worker
+and settings for every arm. Compare fresh processes against one
+disposable copy with `--cold --queries 408 --passes 2 --stride 12 --idle 8`.
+Use a separate results file for each arm.
+
+The observer takes a baseline after the idle interval, then samples
+posting file residency with `mincore` while the worker waits after each
+request. The separate all-file observer still runs at its configured
+stride. `new` counts pages seen for the first time since the baseline.
+`returned` requires a page observed resident, then absent, then resident
+again. `evicted` counts resident-to-absent transitions. These snapshots
+miss changes within a request and include any other accesses to the
+same files. A transition is a page observation, not a device operation.
+Sampling time is recorded separately in `observer_ns`. Pauses are outside
+request timings and can change cache behavior.
+
+The worker measures native leaf acquisition through view creation.
+`rows` counts members in those views, including ineligible rows.
+`cached` counts borrows of application-owned scoring copies.
+`faulting_ns` sums entire lookup spans with at least one major fault on
+the acquiring thread, including any CPU work and admission delays in
+those spans. It excludes subsequent scoring and cannot measure total
+storage wait. Divide `longest_ns` by requests for the mean per-request
+maximum. The layout, position and latency partitions each reconcile
+to the full pass. Never sum across partitions or add thread counters
+to stage I/O.
+
+On one retained four-bit OfficeQA tree, the capacity check changed
+only the memory limit. It used 4 CPUs, no swap, a 512 MiB LSM budget
+and 6,000 read IOPS. The worker used mapped postings, the cache slab
+allocator, compact vector references and hash prefixes. I/O pressure
+detection was on, transient admission and compact metadata reads off.
+The effort stayed at 0.50. Both runs reproduced the archived results
+on all 408 requests in each pass.
+
+| Limit | First / repeat device reads in requests | First / repeat p95 ms | First / repeat p99 ms | First / repeat over 795 ms |
+|---|---:|---:|---:|---:|
+| 2 GiB | 582,191 / 350,178 | 421 / 235 | 3,351 / 3,895 | 11 / 5 |
+| 4 GiB | 246,478 / 6,845 | 180 / 88 | 496 / 89 | 4 / 0 |
+
+The repeat at 2 GiB observed 514,010 posting page returns. At 4 GiB it
+observed zero. On the 2 GiB first pass, two-copy and three-copy requests
+each acquired 2,048 leaves containing about 245,000 rows on average.
+They averaged 279 and 760 traversal reads respectively. The slowest 21
+requests averaged 6,438 traversal reads and took 1,572 ms, of which only
+74 ms came from acquiring native leaf views. Timings in that check did
+not yet isolate the subsequent experiment's flat routing interval.
+The largest 4 GiB cold request still took 6,975 ms.
+
+### Isolating the flat centroid scan
+
+The retained probe also records `routing_*` counters after the flat
+directory is acquired. They include counting, scoring and selecting
+centroids, and exclude the initial directory load. Device deltas cover
+the whole cgroup over those intervals. The major faults count only the
+query thread. `over_without_routing_ns` counts requests still above
+795 ms after subtracting that interval from each request. It is an
+optimistic bound. It cannot predict the effect of a storage change.
+
+Linux normally uses random-read advice for mapped posting segments.
+The flat router scans all exact centroids in order. With
+`ANTFLY_EXPERIMENT_CENTROID_READAHEAD=1`, the native reader restores
+`MADV_NORMAL` on whole pages inside the validated base centroid
+directory. Both unaligned boundary pages keep their original advice.
+This applies only to a borrowed mapping inside the pinned generation.
+It changes no persisted bytes, coverage checks, selection or scoring.
+Advice failure preserves ordinary demand reads. The benchmark reports
+the successful advice length in `routing_advised_bytes`.
+
+To isolate the effect, run this test from `zig/` on a disposable Linux
+volume in a cgroup v2 container. Set the environment variable
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the major and minor number of the
+capped device as reported by `io.stat`. The temporary file must be on
+that device.
+
+```sh
+ANTFLY_BENCH_CENTROID_REFAULT=1 zig test -lc -OReleaseFast -fstrip \
+  pkg/antfly-embedded/src/benchmark_device_io_test_root.zig \
+  --test-filter 'mapped centroid refault'
+```
+
+The fixture verifies eviction and scans the same unaligned 96 MiB
+range in random, normal, normal, random order. Each cold scan has an
+immediate warm repeat. All eight cold scans returned identical sums.
+Each warm scan issued zero device reads and took 27–29 ms.
+
+| Cold scan | Device reads | Bytes read | Major faults | 300 IOPS | 6,000 IOPS |
+|---|---:|---:|---:|---:|---:|
+| Random | 24,577 | 100,667,392 | 24,577 | 81.82–81.86 s | 4.04–4.06 s |
+| Normal on interior pages | 770 | 100,794,368 | 2 | 2.48–2.57 s | 74–146 ms |
+
+This is a synthetic sequential read over a directory-sized range.
+It excludes all other query work and permits 124 KiB of extra I/O in
+the measured kernel configuration.

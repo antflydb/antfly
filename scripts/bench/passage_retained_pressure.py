@@ -519,6 +519,113 @@ def layout_totals(rows, copies):
     )
 
 
+def turnover_counts(row, paths, state):
+    """Observe .afps pages while the worker is paused between queries."""
+    start = time.monotonic_ns()
+    pages = state.observe("posting", *file_pages(paths))
+    observer_ns = time.monotonic_ns() - start
+    buckets = lookup_totals([row])
+    if buckets is None or not isinstance(row.get("acquisition"), dict):
+        raise ValueError("missing native lookup sampling")
+    counts = row["acquisition"]
+    if counts.keys() != {
+        "rows",
+        "cached",
+        "elapsed_ns",
+        "faulting",
+        "faulting_ns",
+        "longest_ns",
+    }:
+        raise ValueError("invalid acquisition schema")
+    routing = row.get("routing")
+    if (
+        not isinstance(routing, dict)
+        or routing.keys() != ROUTING_KEYS
+        or type(routing["elapsed_ns"]) is not int
+    ):
+        raise ValueError("invalid routing schema")
+    result = {
+        **{key: pages[key] for key in ("new", "returned", "evicted")},
+        **{"routing_" + k: v for k, v in routing.items()},
+        "over_without_routing_ns": int(
+            row["elapsed_ns"] - routing["elapsed_ns"] > LAYOUT_TARGET_NS
+        ),
+        "observer_ns": observer_ns,
+        "query_ns": row["elapsed_ns"],
+        "hbc_ns": row["ordinal"]["hbc_ns"],
+        "lookup_ns": counts["elapsed_ns"],
+        **{
+            key: counts[key]
+            for key in ("rows", "cached", "faulting", "faulting_ns", "longest_ns")
+        },
+        **{
+            key: sum(item[key] for item in buckets.values())
+            for key in ("lookups", "charged_bytes", "major_faults")
+        },
+    }
+    validate_turnover(result)
+    return result
+
+
+ROUTING_KEYS = frozenset(
+    ("calls", "elapsed_ns", "major_faults", "reads", "bytes", "advised_bytes")
+)
+TURNOVER_KEYS = frozenset(
+    (
+        *("routing_" + key for key in ROUTING_KEYS),
+        "over_without_routing_ns",
+        "new",
+        "returned",
+        "evicted",
+        "observer_ns",
+        "query_ns",
+        "hbc_ns",
+        "lookup_ns",
+        "rows",
+        "cached",
+        "faulting",
+        "faulting_ns",
+        "longest_ns",
+        "lookups",
+        "charged_bytes",
+        "major_faults",
+    )
+)
+
+
+def validate_turnover(counts):
+    if (
+        not isinstance(counts, dict)
+        or counts.keys() != TURNOVER_KEYS
+        or any(type(v) is not int or v < 0 for v in counts.values())
+        or not counts["query_ns"]
+        or (
+            not counts["routing_calls"]
+            and any(counts["routing_" + key] for key in ROUTING_KEYS)
+        )
+        or counts["cached"] > counts["lookups"]
+        or counts["faulting"] > min(counts["lookups"], counts["major_faults"])
+        or (counts["faulting_ns"] and not counts["faulting"])
+        or max(counts["faulting_ns"], counts["longest_ns"]) > counts["lookup_ns"]
+        or counts["lookup_ns"] + counts["routing_elapsed_ns"] > counts["query_ns"]
+    ):
+        raise ValueError("invalid posting turnover counters")
+
+
+def turnover_totals(group):
+    # Includes every request or none. Sum request maxima separately so
+    # all fields reconcile across the three independent partitions.
+    if all("turnover" not in r for r in group):
+        return {}
+    for row in group:
+        validate_turnover(row.get("turnover"))
+    return {
+        "turnover": {
+            k: sum(r["turnover"][k] for r in group) for k in sorted(TURNOVER_KEYS)
+        }
+    }
+
+
 def summarize_groups(groups):
     out = {}
     for name, group in groups.items():
@@ -544,6 +651,7 @@ def summarize_groups(groups):
                 for k in ORDINAL_TIMERS
             },
             "stage_io": stage_totals(group),
+            **turnover_totals(group),
         }
     return out
 
@@ -578,6 +686,7 @@ def summarize(rows, copies=None):
         raise ValueError("invalid duration")
     return dict(
         requests=len(rows),
+        **turnover_totals(rows),
         **(location_profile(rows, copies) if copies is not None else {}),
         stage_io=stage_totals(rows),
         lookup_stats=lookup_totals(rows),
@@ -633,6 +742,12 @@ def measure(args):
         if os.environ.get("ANTFLY_BENCH_RETAINED_STAGE_IO") != "1":
             raise ValueError("layout requires stage instrumentation")
         copies = layout_selection(args.plan, args.layout, args.queries)
+    turnover = None
+    if getattr(args, "posting_turnover", False):
+        if copies is None or os.environ.get("ANTFLY_BENCH_LEAF_LOOKUPS") != "1":
+            raise ValueError("posting turnover requires lookup counters and layout")
+        # Keep the original all-file observer's sampling cadence independent.
+        turnover = PageHistory()
     if args.cold or not os.statvfs(root).f_flag & os.ST_RDONLY:
         # Even query_readonly can need write access for storage open. A
         # writable fixture must be a separate, explicitly designated copy.
@@ -780,6 +895,8 @@ def measure(args):
                             raise ValueError("no validation pages released")
                     time.sleep(args.idle)
                     sample("idle", 0, process.pid)
+                    if turnover is not None:
+                        turnover.observe("posting", *file_pages(targets["posting"]))
                     resume()
                 elif "retained_query " in line:
                     if not opened or len(passes) >= args.passes:
@@ -798,6 +915,10 @@ def measure(args):
                     if not re.fullmatch("[a-f0-9]{64}", key):
                         raise ValueError("invalid result digest")
                     digest.update(bytes.fromhex(key))
+                    if turnover is not None:
+                        row["turnover"] = turnover_counts(
+                            row, targets["posting"], turnover
+                        )
                     rows.append(row)
                     if len(rows) % args.stride == 0 or len(rows) == args.queries:
                         sample("pass" + str(len(passes) + 1), len(rows), process.pid)
@@ -877,6 +998,11 @@ if __name__ == "__main__":
     ap.add_argument("--queries", type=int, default=408)
     ap.add_argument(
         "--layout", type=Path, help="Private plan-bound copy multiplicities"
+    )
+    ap.add_argument(
+        "--posting-turnover",
+        action="store_true",
+        help="Sample posting residency after every request with --layout and leaf lookups",
     )
     ap.add_argument("--passes", type=int, default=2)
     ap.add_argument("--stride", type=int, default=8)

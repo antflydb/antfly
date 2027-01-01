@@ -236,9 +236,27 @@ pub const SearchIo = struct {
     // inblock and major-fault counters cover acquisition through decode,
     // excluding later scoring and work done by other threads. These overlap
     // the stage totals and must never be added to device operations.
+    // Keep these timers separate from LeafStats to preserve the counters
+    // understood by older retained observers. A faulting span includes CPU
+    // and admission time too. It is not a measure of pure device wait.
+    pub const Acquisition = struct {
+        rows: u64 = 0,
+        cached: u64 = 0,
+        elapsed_ns: u64 = 0,
+        faulting: u64 = 0,
+        faulting_ns: u64 = 0,
+        longest_ns: u64 = 0,
+    };
     const Lookup = struct {
         dst: *LeafStats,
+        acquisition: *Acquisition,
+        start_ns: u64,
         before: Maintenance.Counters,
+
+        pub fn recordView(self: @This(), rows: usize, cached: bool) void {
+            self.acquisition.rows += rows;
+            self.acquisition.cached += @intFromBool(cached);
+        }
 
         pub fn recordRead(self: @This(), bytes: usize) void {
             if (bytes == 0) return;
@@ -248,7 +266,18 @@ pub const SearchIo = struct {
 
         pub fn finish(self: @This()) void {
             if (comptime !supported) return;
-            const end = Maintenance.Counters.capture();
+            const elapsed = @import("antfly_platform").time.monotonicNs() -| self.start_ns;
+            self.recordEnd(elapsed, Maintenance.Counters.capture());
+        }
+
+        fn recordEnd(self: @This(), elapsed: u64, end: Maintenance.Counters) void {
+            const a = self.acquisition;
+            a.elapsed_ns += elapsed;
+            a.longest_ns = @max(a.longest_ns, elapsed);
+            if (end.faults > self.before.faults) {
+                a.faulting += 1;
+                a.faulting_ns += elapsed;
+            }
             self.dst.lookups += 1;
             self.dst.charged_bytes += end.reads -| self.before.reads;
             self.dst.major_faults += end.faults -| self.before.faults;
@@ -261,9 +290,71 @@ pub const SearchIo = struct {
         return .{
             .dst = if (singleton) &meter.lookup_stats.singleton else &meter.lookup_stats.multi,
             .before = Maintenance.Counters.capture(),
+            .acquisition = &meter.acquisition,
+            .start_ns = @import("antfly_platform").time.monotonicNs(),
         };
     }
 
+    pub const Routing = struct {
+        calls: u64 = 0,
+        elapsed_ns: u64 = 0,
+        major_faults: u64 = 0,
+        reads: u64 = 0,
+        bytes: u64 = 0,
+        advised_bytes: u64 = 0,
+    };
+
+    // A subinterval of traversal. Do not change the existing exclusive
+    // phase totals or add these counters to them.
+    const RoutingSpan = struct {
+        meter: *SearchIo,
+        before: Device,
+        faults: u64,
+        start: u64,
+
+        pub fn finish(self: @This()) void {
+            if (comptime !supported) return;
+            const elapsed = @import("antfly_platform").time.monotonicNs() -| self.start;
+            const faults = Maintenance.Counters.capture().faults;
+            const after = self.meter.routingDevice() orelse return;
+            const diff = after.difference(self.before) catch {
+                self.meter.invalid = true;
+                return;
+            };
+            const total = &self.meter.routing;
+            total.calls += 1;
+            total.elapsed_ns += elapsed;
+            total.major_faults += faults -| self.faults;
+            total.reads += diff.reads;
+            total.bytes += diff.bytes;
+        }
+    };
+
+    fn routingDevice(self: *SearchIo) ?Device {
+        const device = Device.sample() catch null;
+        if (device == null) self.invalid = true;
+        return device;
+    }
+
+    pub fn beginRouting() ?RoutingSpan {
+        if (comptime !supported) return null;
+        const meter = active orelse return null;
+        if (!meter.measure_lookups) return null;
+        return .{
+            .meter = meter,
+            .before = meter.routingDevice() orelse return null,
+            .faults = Maintenance.Counters.capture().faults,
+            .start = @import("antfly_platform").time.monotonicNs(),
+        };
+    }
+
+    pub fn noteCentroidAdvice(bytes: usize) void {
+        if (comptime !supported) return;
+        if (active) |meter| meter.routing.advised_bytes += bytes;
+    }
+
+    acquisition: Acquisition = .{},
+    routing: Routing = .{},
     lookup_stats: struct { singleton: LeafStats = .{}, multi: LeafStats = .{} } = .{},
     measure_lookups: bool = false,
     last: Device,
@@ -436,6 +527,34 @@ pub const Device = struct {
     }
 };
 
+test "retained lookup charges one span per faulting leaf even with multiple major faults" {
+    var totals: SearchIo.Acquisition = .{};
+    var stats: SearchIo.LeafStats = .{};
+    const lookup: SearchIo.Lookup = .{
+        .dst = &stats,
+        .acquisition = &totals,
+        .start_ns = 0,
+        .before = .{ .reads = 512, .writes = 0, .faults = 3 },
+    };
+    lookup.recordView(17, false);
+    lookup.recordEnd(90, .{ .reads = 8704, .writes = 0, .faults = 5 });
+    lookup.recordView(11, true);
+    lookup.recordEnd(100, lookup.before);
+    try std.testing.expectEqual(SearchIo.Acquisition{
+        .elapsed_ns = 190,
+        .longest_ns = 100,
+        .faulting = 1,
+        .faulting_ns = 90,
+        .rows = 28,
+        .cached = 1,
+    }, totals);
+    try std.testing.expectEqual(SearchIo.LeafStats{
+        .lookups = 2,
+        .charged_bytes = 8192,
+        .major_faults = 2,
+    }, stats);
+}
+
 test "checkpoint device counters include writeback and reject resets" {
     try checkLifecycleCounters();
 }
@@ -520,6 +639,46 @@ pub fn evictMappedFile(alloc: std.mem.Allocator, file: std.Io.File, mapping: []a
     if (std.os.linux.mincore(mapping.ptr, mapping.len, residency.ptr) != 0) return error.ResidencyUnavailable;
     for (residency) |page| if (page & 1 != 0) return error.FixturePagesStillResident;
     return pages;
+}
+
+// The 96 MiB scan models 32,768 contiguous 768-dimensional f32 centroids.
+// Read the whole range twice, including both unaligned boundary pages.
+test "mapped centroid refault with random posting neighbours" {
+    if (@import("builtin").os.tag != .linux or !@import("builtin").link_libc or
+        std.c.getenv("ANTFLY_BENCH_CENTROID_REFAULT") == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "centroids", .{ .read = true });
+    defer file.close(io);
+    const buf: [128 * 1024]u8 = @splat(71);
+    const size = 96 * 1024 * 1024;
+    for (0..size / buf.len) |_| try file.writeStreamingAll(io, &buf);
+    try file.writeStreamingAll(io, &buf);
+    try file.sync(io);
+    const map = try std.posix.mmap(null, size + buf.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    defer std.posix.munmap(map);
+    const data = map[128..][0..size];
+    for ([_]bool{ false, true, true, false }) |normal| {
+        try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
+        _ = try evictMappedFile(std.testing.allocator, file, map);
+        const interior = if (normal) @import("dense_perf_experiments.zig").adviseCentroidScan(map, data) else 0;
+        if (normal) try std.testing.expectEqual(size - std.heap.pageSize(), interior);
+        for ([_]bool{ false, true }) |warm| {
+            const before = try Device.baseline() orelse return error.MissingBenchmarkDevice;
+            const major = Maintenance.Counters.capture().faults;
+            const start = std.Io.Clock.awake.now(io).nanoseconds;
+            var sum: u64 = 0;
+            for (data) |b| sum += b;
+            const ns = std.Io.Clock.awake.now(io).nanoseconds - start;
+            const faults = Maintenance.Counters.capture().faults -| major;
+            const after = try Device.sample() orelse return error.MissingBenchmarkDevice;
+            const delta = try after.difference(before);
+            try std.testing.expectEqual(71 * @as(u64, size), sum);
+            if (!warm and delta.bytes < size) return error.MissingColdReads;
+            std.debug.print("centroid_scan normal={} warm={} reads={d} bytes={d} major={d} ns={d}\n", .{ normal, warm, delta.reads, delta.bytes, faults, ns });
+        }
+    }
 }
 
 test "cold benchmark verifies zero resident file pages before reading" {

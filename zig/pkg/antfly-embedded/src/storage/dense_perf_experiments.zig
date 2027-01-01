@@ -85,6 +85,38 @@ pub const FrozenMappingAdvice = struct {
     }
 };
 
+/// HBC reads every centroid in order, even when it probes only a small
+/// subset of the postings. Allow kernel read-ahead on *whole* interior
+/// pages of the checked directory. Keep random advice on both neighbours.
+/// No generation state depends on this hint succeeding.
+pub fn adviseCentroidScan(mapping: []const u8, data: []const u8) usize {
+    if (comptime @import("builtin").os.tag != .linux) return 0;
+    const range = centroidInterior(mapping, data, std.heap.pageSize()) orelse return 0;
+    std.posix.madvise(@ptrFromInt(range.start), range.len, std.posix.MADV.NORMAL) catch return 0;
+    return range.len;
+}
+
+fn centroidInterior(mapping: []const u8, data: []const u8, page: usize) ?struct { start: usize, len: usize } {
+    const base = @intFromPtr(mapping.ptr);
+    const address = @intFromPtr(data.ptr);
+    if (data.len < page or address < base or address - base > mapping.len or data.len > mapping.len - (address - base)) return null;
+    const begin = std.mem.alignForward(usize, address, page);
+    const end = std.mem.alignBackward(usize, address + data.len, page);
+    if (begin >= end) return null;
+    return .{ .start = begin, .len = end - begin };
+}
+
+test "centroid read-ahead excludes shared boundary pages and foreign mappings" {
+    var bytes: [64]u8 align(16) = undefined;
+    const inside = centroidInterior(&bytes, bytes[1..55], 16).?;
+    try std.testing.expectEqual(@intFromPtr(&bytes[16]), inside.start);
+    try std.testing.expectEqual(32, inside.len);
+    try std.testing.expectEqual(16, centroidInterior(&bytes, bytes[16..32], 16).?.len);
+    try std.testing.expect(centroidInterior(&bytes, bytes[1..31], 16) == null);
+    try std.testing.expect(centroidInterior(bytes[16..], bytes[0..32], 16) == null);
+    try std.testing.expect(centroidInterior(bytes[0..32], bytes[16..48], 16) == null);
+}
+
 /// A diagnostic for an immutable file mapping. Charge faults to index open.
 pub fn primeFrozenDirectory(data: []const u8) !void {
     if (data.len > 32 * 1024 * 1024) return error.FrozenDirectoryExceedsBudget;
