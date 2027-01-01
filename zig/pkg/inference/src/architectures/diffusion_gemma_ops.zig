@@ -720,9 +720,11 @@ pub const Planned = struct {
         const ffn = layer.ffn;
         const moe = layer.moe;
         const width = ffn.width;
-        const bare = try need(try f.rmsNormBare(residual, width, ffn.epsilon), "rmsNormBare");
-        defer f.free(bare);
-        const product = try f.multiply(bare, ffn.router_scale);
+        // The bare norm times the router scale, as one weighted norm: each
+        // value is (x * inverse RMS) * scale either way, so the bits are the
+        // bare norm's product (a broadcast multiply took 0.94 s of a
+        // 31,770-token prefill on CUDA).
+        const product = try f.rmsNorm(residual, ffn.router_scale, width, ffn.epsilon);
         defer f.free(product);
         const router_input = try scaled(f, product, 1.0 / @sqrt(@as(f32, @floatFromInt(width))));
         defer f.free(router_input);
@@ -993,5 +995,39 @@ test "DiffusionGemma soft-signal projection records in a CUDA plan and matches i
         defer compute.deinit();
         const cb = compute.computeBackend();
         try expectSoftSignalPlanMatchesEager(&cb, source_arithmetic);
+    }
+}
+
+test "DiffusionGemma router norm with its scale equals the bare norm times the scale bit for bit on CUDA" {
+    try @import("built.zig").skipUnless(.diffusion_gemma);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const allocator = std.testing.allocator;
+    var compute = cuda.CudaCompute.testing.init(allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const width = 2816;
+    for ([_]usize{ 3, 300, 1100 }) |rows| {
+        var prng = std.Random.DefaultPrng.init(rows);
+        const x = try allocator.alloc(f32, rows * width);
+        defer allocator.free(x);
+        for (x) |*v| v.* = prng.random().floatNorm(f32) * 7;
+        var scale: [width]f32 = undefined;
+        for (&scale) |*v| v.* = prng.random().floatNorm(f32);
+        const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(x, &.{ @intCast(rows), width }));
+        defer cb.free(input);
+        const weight = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&scale, &.{width}));
+        defer cb.free(weight);
+        const bare = (try cb.rmsNormBare(input, width, 1e-6)).?;
+        defer cb.free(bare);
+        const product = try cb.multiply(bare, weight);
+        defer cb.free(product);
+        const fused = try cb.rmsNorm(input, weight, width, 1e-6);
+        defer cb.free(fused);
+        const want = try cb.toFloat32(product, allocator);
+        defer allocator.free(want);
+        const got = try cb.toFloat32(fused, allocator);
+        defer allocator.free(got);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
     }
 }
