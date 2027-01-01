@@ -25326,9 +25326,18 @@ to 15 tokens for Qwen3 and 17 for E2B):
 | Gemma 4 E2B ~1k | 1,042-1,107 / 1,012-1,045 / 879-947 | 82-83 / 76 / 89-94 |
 
 Token ids are identical between base and head on every row. The head decode
-loss is the "four columns at once" one-row change (Q4_0 and K-quant), which is
-reverted on the branch; the final build's rows are in the hand-back. Plan
-profiles of the short prefills:
+loss there came from the one-row change that reads four columns at once (Q4_0
+and K-quant). It is reverted on the branch. The final branch build (stripped,
+the branch head) against base in a quieter session, two interleaved rounds:
+
+| Model / prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head / llama-server |
+|---|---|---|---|
+| Qwen3 0.6B Q4_K_M short (15) | 27 / 27 / 12.8 | 277-278 / 284-286 / 342-345 | 0.52 / 0.52 / 1.80 |
+| Qwen3 0.6B Q4_K_M ~1k | 1,205-1,206 / 1,170-1,175 / 1,040-1,044 | 154.6-155.0 / 156.1-156.9 / 112.8-114.5 | 1.25-1.27 / 1.25-1.26 |
+| Gemma 4 E2B short (17) | 60 / 60 / 19.6 | 98.2-98.5 / 98.5-98.8 / 127-128 | 1.62-1.63 / 1.62 / 4.83-4.86 |
+| Gemma 4 E2B ~1k | 1,018-1,026 / 979-1,031 / 870-898 | 85.8-86.0 / 85.4-86.8 / 101.8-107.1 | 2.10-2.30 / 2.10-2.11 |
+
+Plan profiles of the short prefills:
 
 - **Qwen3, 15 rows, 34 ms.** `linearNoBias` 18.6 ms and `linearNoBiasPair`
   8.3 ms (K-quant GGUF-block row pairs), `cacheAttention` 2.9, `silu` 1.3,
