@@ -458,15 +458,21 @@ def _private_directory(directory):
     )
 
 
+def check_checkpoint_directory(path, directory):
+    _private_directory(directory)
+    lifecycle._check_directory(path, directory)
+
+
 @contextmanager
-def _locked(path, writable):
+def locked_checkpoint_directory(path, writable):
+    """Hold exclusive progress or shared observation on a private directory."""
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        _private_directory(directory)
+        check_checkpoint_directory(path, directory)
         fcntl.flock(
             directory, (fcntl.LOCK_EX if writable else fcntl.LOCK_SH) | fcntl.LOCK_NB
         )
-        lifecycle._check_directory(path, directory)
+        check_checkpoint_directory(path, directory)
         yield directory
     finally:
         os.close(directory)
@@ -943,7 +949,9 @@ def run(
 
     with (
         operation_control.admitted(deadline, request["limits"]),
-        _locked(path, action not in ("plan", "status")) as directory,
+        locked_checkpoint_directory(
+            path, action not in ("plan", "status")
+        ) as directory,
     ):
         cursor = Cursor(
             directory,

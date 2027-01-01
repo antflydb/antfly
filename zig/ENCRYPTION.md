@@ -111,6 +111,33 @@ at 4,096 ranges with partial staging, cold checkpoint recovery and
 bounded command sizes. The live CREATE endpoint accepts up to 1,024
 ranges. The scale test exercises the metadata state machine directly.
 
+### Resume a local release run
+
+The combined run can take hours. To keep verified work if the process
+stops, create an empty private directory on persistent storage and use
+the same CLI, component log and enrollment driver throughout the run.
+
+```sh
+mkdir -m 700 "$REPORTS/drills"
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_release \
+  --binary zig/zig-out/bin/antfly --component-log "$REPORTS/component.log" \
+  --checkpoint-dir "$REPORTS/drills" --max-age-seconds 86400 \
+  > "$REPORTS/encryption-release.json"
+```
+
+Each completed drill before the last leaves a private checkpoint.
+Record the `checkpoint_sha256` printed to stderr in the trusted build
+log. After interruption, add `--resume-sha256 "$CHECKPOINT_SHA256"`
+to the command, using the latest approved digest from that log. Keep
+the original maximum age. Use a fresh directory if the latest digest
+is unavailable, the inputs changed or the run expired.
+
+The runner checks the entire prefix again, including case membership,
+receipts and time order. It reruns the interrupted drill from the start.
+It refuses to mix file generations even when the bytes match. The age
+limit runs from the first start through the final check. Only the
+complete report can pass the release audit.
+
 ### Recheck an existing local release report
 
 Keep the CLI, component log, recovery driver and complete
