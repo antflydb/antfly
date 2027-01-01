@@ -1047,6 +1047,19 @@ jobs:
         run: |
           test -x "$ANTFLY_BIN"
           uv run --locked --project zig/e2e/antfly python -m pytest -q \
+            zig/e2e/antfly/test_migration_index_probes.py \
+            zig/e2e/antfly/test_replica_takeover_contract.py \
+            zig/e2e/antfly/test_standby_promotion_proof.py \
+            zig/e2e/antfly/test_backup_restore.py::test_restored_split_statement_shares_one_deadline \
+            zig/e2e/antfly/test_backup_restore.py::test_restored_split_statement_rejects_first_error \
+            zig/e2e/antfly/test_encrypted_merge_access.py::test_merge_grant_evidence \
+            zig/e2e/antfly/test_encrypted_merge_access.py::test_merge_ranking_failure_is_bounded \
+            zig/e2e/antfly/test_hourly_statement.py::test_query_diagnostics_require_new_complete_lines \
+            zig/e2e/antfly/test_relational_integrity_recovery.py::test_cold_unique_owner_seed_requires_both_scans \
+            zig/e2e/antfly/test_scaling.py::test_metadata_mutation_response_distinguishes_rejection_from_ambiguity \
+            zig/e2e/antfly/test_scaling.py::test_metadata_mutation_routes_only_explicit_non_admission_proof \
+            zig/e2e/antfly/test_scaling.py::test_metadata_mutation_submission_is_state_driven_and_at_most_once \
+            zig/e2e/antfly/test_scaling.py::test_direct_metadata_mutation_retries_only_definitive_non_admission \
             zig/e2e/antfly/test_catalog_mutations.py \
             zig/e2e/antfly/test_backup_restore.py::test_stopped_catalog_omission_checks_the_retained_wal \
             zig/e2e/antfly/test_backup_restore.py::test_quepaxa_fixture_selected_wal_and_recovery_cut \
