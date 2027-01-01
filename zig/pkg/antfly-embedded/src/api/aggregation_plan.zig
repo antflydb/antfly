@@ -15,6 +15,7 @@
 
 //! Shared aggregation collection and budget rules for coordinators and local owners.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const types = @import("../storage/db/types.zig");
 const aggregation_contract = @import("../storage/db/aggregations_contract.zig");
 const local_query_contract = @import("query_execution_contract.zig");
@@ -34,7 +35,7 @@ pub fn aggregationFullResultBudgetFromRaw(raw: ?[*:0]u8) u32 {
 }
 
 pub fn aggregationFullResultBudget() u32 {
-    return aggregationFullResultBudgetFromRaw(std.c.getenv("ANTFLY_AGGREGATION_FULL_RESULT_BUDGET\x00"));
+    return aggregationFullResultBudgetFromRaw(platform.env.getenvZ("ANTFLY_AGGREGATION_FULL_RESULT_BUDGET"));
 }
 
 pub fn identityGenerationForAggregationFullResultRerun(

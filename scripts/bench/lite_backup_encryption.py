@@ -443,11 +443,32 @@ def verified_search_metrics(search, searches, label):
         ):
             raise ValueError(f"incomplete {label} {phase} latency sample")
         prefix = f"{label}_{phase}"
-        metrics[f"{prefix}_p95_ms"] = sample.get("p95_ms")
-        metrics[f"{prefix}_seconds"] = search.get(f"{phase}_batch_seconds")
-    for key, value in metrics.items():
-        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-            raise ValueError(f"invalid search measurement {key}")
+        seconds = search.get(f"{phase}_batch_seconds")
+        rate = sample.get("queries_per_second")
+        if (
+            type(seconds) not in (int, float)
+            or not math.isfinite(seconds)
+            or seconds <= 0
+            or type(rate) not in (int, float)
+            or not math.isfinite(rate)
+            or rate != searches / seconds
+        ):
+            raise ValueError(f"inconsistent search throughput {prefix}")
+        # The worker measures each request inside the batch. Its first
+        # request is always reported, even if it falls outside the sample.
+        first = sample.get("first_query_ms")
+        percentiles = [sample.get(f"p{rank}_ms") for rank in (50, 95, 99)]
+        if any(
+            type(ms) not in (int, float)
+            or not math.isfinite(ms)
+            or not 0 < ms <= seconds * 1000
+            for ms in (first, *percentiles)
+        ) or percentiles != sorted(percentiles):
+            raise ValueError(f"invalid search measurement {prefix}")
+        if searches == 1 and any(ms != first for ms in percentiles):
+            raise ValueError(f"inconsistent single search {prefix}")
+        metrics[f"{prefix}_p95_ms"] = sample["p95_ms"]
+        metrics[f"{prefix}_seconds"] = seconds
     return metrics
 
 
@@ -1161,7 +1182,7 @@ def main():
     comparison.add_argument(
         "--restore-baseline",
         type=Path,
-        help="Compare this earlier CLI with --binary on the same encrypted archive",
+        help="Compare a distinct earlier CLI build with --binary on the same encrypted archive",
     )
     parser.add_argument(
         "--work-dir",
@@ -1300,6 +1321,8 @@ def main():
     )
     before = fingerprints()
     check_inputs()
+    if before.get("baseline_binary_sha256") == before["binary_sha256"]:
+        parser.error("--restore-baseline and --binary must be distinct CLI builds")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         report = benchmark(
             args, Path(directory).resolve(), check_inputs, reader_library

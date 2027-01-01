@@ -475,6 +475,27 @@ only affected sources carry a `retry_after` in seconds. grepaf keeps healthy
 hits, reports partial success with exit code 2 and leaves retry timing to the
 caller. A delay never substitutes for consent or a current permission check.
 
+The Go management client exposes a validated delay and request ID through
+`errors.As` with `*management.RankedHTTPError`. It also supports the existing
+`*management.HTTPError` match. Missing, duplicate and invalid delay hints
+produce a zero delay. A successful search needs a complete HTTP 200 response
+with one outcome per selected source and at least one successful source. The
+client matches outcomes by source ID and returns them in selection order.
+Both grepaf and the Go client require a successful `published` observation
+to include either one freshness record or a list of distinct shard records.
+A reader may lag its target. The `caught_up` flag must agree with the two
+revisions. Inconsistent evidence invalidates the response before delivery.
+For a request with `require_snapshot`, every successful source must report
+`retained_snapshot`. Failed sources can still explain a partial result.
+A repeated retry hint is ignored. Duplicate response fields that could
+change the meaning of a result invalidate it.
+
+Each Google Drive viewer check resolves the credential once per pass and
+verifies every candidate file independently. Delivery checks the credential
+and permissions again. A stalled viewer can lose its page while the other
+sources remain usable. If the final grant check cannot complete, the
+service withholds the entire response.
+
 To diagnose an indexed failure, correlate the response `X-Request-ID` with
 the indexed search warning. The record names the failed phase and reason.
 It excludes query text, source identities, access evidence and provider bodies.
@@ -660,6 +681,13 @@ standalone state lock or Colony's job admission). Distinct sources can sync
 independently. `grepaf` continues to use the catalog and ordinary queries;
 it does not schedule ingestion.
 
+
+An expired Gmail history or Calendar sync token triggers a fresh inventory.
+A missing Gmail message during a history refresh requires a separate check
+of that message against the same mailbox and selection. An interrupted check
+resumes before the next inventory. Label filters are checked before reading
+a body. With no label filter, one full read checks a new message and a live
+metadata read checks a reused checkpoint.
 
 Workspace consent expansion preserves standalone acquisition checkpoints and the
 published Gmail/Calendar incremental baseline. Only the connection's service list

@@ -353,7 +353,7 @@ pub fn buildPlan(arena: std.mem.Allocator, id: staging.Id, cohort_digest: stagin
         var target: staging.Target = .{
             .source_table_id = source.source_table_id,
             .source_table_name = if (admissions.len != 0) manifest.table_name else "",
-            .table = .{ .table_id = table_id, .name = source.destination_name orelse manifest.table_name, .description = manifest.description, .schema_json = manifest.schema_json, .read_schema_json = manifest.read_schema_json, .indexes_json = restored_indexes, .sql_native_indexes_json = manifest.sql_native_indexes_json, .replication_sources_json = if (manifest.replication_sources_json.len == 0) "[]" else manifest.replication_sources_json, .placement_role = if (existing) |table| table.placement_role else "data", .desired_replica_count = if (existing) |table| table.desired_replica_count else 3, .min_ranges = @intCast(ranges.len) },
+            .table = .{ .table_id = table_id, .name = source.destination_name orelse manifest.table_name, .description = manifest.description, .schema_json = manifest.schema_json, .read_schema_json = manifest.read_schema_json, .indexes_json = restored_indexes, .sql_native_indexes_json = manifest.sql_native_indexes_json, .replication_sources_json = if (manifest.replication_sources_json.len == 0) "[]" else manifest.replication_sources_json, .placement_role = if (existing) |table| table.placement_role else "data", .desired_replica_count = if (existing) |table| table.desired_replica_count else if (deployment.isStandalone()) 1 else 3, .min_ranges = @intCast(ranges.len) },
             .ranges = ranges,
             .source_artifacts = artifacts,
             .source_generation_admissions = admissions,
@@ -481,6 +481,8 @@ test "restore staging driver shares stable identities and existing destination m
     try std.testing.expect(first.plan.?.targets[0].table.table_id != 9);
     try std.testing.expect(first.plan.?.targets[0].table.awaitingStatementTimeline());
     const lite = try buildPlan(a, id, @splat(3), &sources, &.{}, &.{}, "fail_if_exists", .standalone);
+    try std.testing.expectEqual(3, first.plan.?.targets[0].table.desired_replica_count);
+    try std.testing.expectEqual(1, lite.plan.?.targets[0].table.desired_replica_count);
     try std.testing.expect(!lite.plan.?.targets[0].table.requires_statement_timeline);
     try first.plan.?.requireDistributedTimelines(std.testing.allocator);
     try std.testing.expectError(error.InvalidRestoreStaging, lite.plan.?.requireDistributedTimelines(std.testing.allocator));

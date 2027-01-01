@@ -95,16 +95,30 @@ pub fn reconcileDbIndexesWithOptions(
     // race the single-writer root contract.
     if (!dbIndexReconciliationCanMutate(db)) return .{};
 
-    const enrichment_summary = try ensureEnrichments(db, desired_enrichments.items);
+    var retry_arena = std.heap.ArenaAllocator.init(alloc);
+    defer retry_arena.deinit();
+    var retired: ProducerRetirements = .{};
+    const enrichment_summary = ensureEnrichments(db, desired_enrichments.items) catch |err| switch (err) {
+        error.EnrichmentInUse => blk: {
+            // The usual resolver pass checks this before any index retirement.
+            try stored_destination_authorization.authorizeIndexesJson(alloc, indexes_json, options.source_table, options.destination_authorizer);
+            const scratch = retry_arena.allocator();
+            const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, indexes_json, .{});
+            if (root != .object) return error.InvalidTableIndexMetadata;
+            const current = try db.listIndexes(scratch);
+            break :blk try retired.retry(scratch, db, current, root.object, null, desired_enrichments.items);
+        },
+        else => return err,
+    };
     const resolver_summary = try ensureResolversWithOptions(alloc, db, indexes_json, .{
         .drain_backfill = options.drain_resolver_backfill,
         .source_table = options.source_table,
         .destination_authorizer = options.destination_authorizer,
     });
-    const missing_indexes_removed = try removeMissingIndexes(alloc, db, indexes_json);
-    const index_summary = try ensureIndexes(alloc, db, indexes_json);
+    const removed_before_admission = if (retired.count != 0) retired.count else try removeMissingIndexes(alloc, db, indexes_json);
+    const index_summary = try ensureIndexesScoped(alloc, db, indexes_json, false, &retired);
     const enrichments_removed = try removeMissingEnrichments(alloc, db, desired_enrichments.items);
-    const indexes_removed = missing_indexes_removed + index_summary.removed;
+    const indexes_removed = removed_before_admission + index_summary.removed;
     if (index_summary.added > 0 or indexes_removed > 0 or enrichment_summary.changed() or enrichments_removed > 0 or resolver_summary.changed()) {
         const pending = db.pendingWorkStats();
         if (pending.enrichment.error_count == 0) {
@@ -241,9 +255,19 @@ pub fn reconcileDbIndexTargetWithOptions(
     const target_json = if (target_value) |value| try std.json.Stringify.valueAlloc(alloc, value, .{}) else null;
     defer if (target_json) |json| alloc.free(json);
     if (target_json) |json| try stored_destination_authorization.authorizeIndexesJson(alloc, json, options.source_table, options.destination_authorizer);
-    const enrichment_summary = try ensureEnrichments(db, target_enrichments.items);
+    var retry_arena = std.heap.ArenaAllocator.init(alloc);
+    defer retry_arena.deinit();
+    var retired: ProducerRetirements = .{};
+    const enrichment_summary = ensureEnrichments(db, target_enrichments.items) catch |err| switch (err) {
+        error.EnrichmentInUse => try retired.retry(retry_arena.allocator(), db, current, object, index_name, target_enrichments.items),
+        else => return err,
+    };
 
-    if (target_value) |value| {
+    if (retired.count != 0) {
+        target_summary.removed = retired.count;
+        target_summary.pending = 1;
+        target_summary.missing_graph_index = retired.missing_graph_index;
+    } else if (target_value) |value| {
         try ensureIndexDefinition(
             alloc,
             db,
@@ -302,7 +326,7 @@ pub fn reconcileDbIndexTargetWithOptions(
 pub fn reconcileReplicaLocalIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !IndexReconcileSummary {
     if (!dbIndexReconciliationCanMutate(db)) return error.ReadOnly;
     const removed = try removeMissingIndexesScoped(alloc, db, indexes_json, true);
-    const indexes = try ensureIndexesScoped(alloc, db, indexes_json, true);
+    const indexes = try ensureIndexesScoped(alloc, db, indexes_json, true, null);
     return .{
         .indexes_added = indexes.added,
         .indexes_removed = removed + indexes.removed,
@@ -342,10 +366,10 @@ pub const IndexEnsureSummary = struct {
 };
 
 pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !IndexEnsureSummary {
-    return ensureIndexesScoped(alloc, db, indexes_json, false);
+    return ensureIndexesScoped(alloc, db, indexes_json, false, null);
 }
 
-fn ensureIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8, replica_local_only: bool) !IndexEnsureSummary {
+fn ensureIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8, replica_local_only: bool, retired: ?*const ProducerRetirements) !IndexEnsureSummary {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
@@ -360,6 +384,11 @@ fn ensureIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: [
     var indexes = try indexes_api.index_metadata.PhysicalIndexes.init(object);
     while (try indexes.next()) |entry| {
         const kind = try parseIndexKind(entry.definition);
+        if (retired) |prior| if (prior.recreated.contains(entry.name)) {
+            summary.pending += 1;
+            if (kind == .graph) summary.missing_graph_index = true;
+            continue;
+        };
         try ensureIndexDefinitionScoped(alloc, db, current, &summary, entry.name, kind, entry.config, entry.stored, replica_local_only);
     }
     return summary;
@@ -433,6 +462,72 @@ fn reconcileMetricControls(alloc: std.mem.Allocator, db: *db_mod.DB, desired: db
     }
 }
 
+fn replacesArtifactGraph(alloc: std.mem.Allocator, current: db_mod.types.IndexConfig, config: std.json.Value) !bool {
+    const incarnation = coverage_policy.incarnation(config) orelse return false;
+    if (incarnation == current.coverage_generation or !config.object.contains("artifact")) return false;
+    const previous = try std.json.parseFromSlice(std.json.Value, alloc, current.config_json, .{});
+    defer previous.deinit();
+    return previous.value == .object and previous.value.object.contains("artifact");
+}
+
+/// A lagging owner can see a committed drop and producer change together.
+/// Upsert validates the whole candidate and rolls it back on EnrichmentInUse.
+/// Only then consider retiring superseded consumers. Never admit a replacement
+/// in the same pass as its cleanup tombstone, even if cleanup runs immediately.
+const ProducerRetirements = struct {
+    count: usize = 0,
+    recreated: std.StringHashMapUnmanaged(void) = .empty,
+    missing_graph_index: bool = false,
+
+    fn retry(
+        self: *@This(),
+        scratch: std.mem.Allocator,
+        db: *db_mod.DB,
+        current: []const db_mod.types.IndexConfig,
+        object: std.json.ObjectMap,
+        target: ?[]const u8,
+        desired: []const db_mod.types.EnrichmentConfig,
+    ) !EnrichmentEnsureSummary {
+        const Physical = indexes_api.index_metadata.PhysicalIndexes;
+        var declarations: std.StringHashMapUnmanaged(Physical.Entry) = .empty;
+        var indexes = try Physical.init(object);
+        while (try indexes.next()) |entry| {
+            if (target) |name| if (!std.mem.eql(u8, entry.name, name)) continue;
+            const slot = try declarations.getOrPut(scratch, entry.name);
+            if (slot.found_existing) return error.InvalidTableIndexMetadata;
+            slot.value_ptr.* = entry;
+        }
+
+        var retiring: std.ArrayList(db_mod.types.IndexConfig) = .empty;
+        for (current) |cfg| {
+            if (target) |name| if (!std.mem.eql(u8, cfg.name, name)) continue;
+            if (declarations.get(cfg.name)) |entry| {
+                const incarnation = coverage_policy.incarnation(entry.config) orelse continue;
+                if (incarnation == cfg.coverage_generation) continue;
+                const kind = try parseIndexKind(entry.definition);
+                if (cfg.kind == .graph and kind == .graph and !try replacesArtifactGraph(scratch, cfg, entry.config)) continue;
+                if (kind == .algebraic and cfg.kind == .algebraic) continue;
+                // Validate public lowering before authorizing any deletion.
+                _ = if (entry.stored)
+                    try extractStoredIndexConfigJson(scratch, entry.config)
+                else
+                    try extractIndexConfigJsonForKind(scratch, entry.name, kind, entry.config);
+                try self.recreated.put(scratch, cfg.name, {});
+                if (kind == .graph) self.missing_graph_index = true;
+            } else if (target != null) continue;
+            try retiring.append(scratch, cfg);
+        }
+        if (retiring.items.len == 0) return error.EnrichmentInUse;
+        for (retiring.items) |cfg| {
+            if (!try db.retireIndexGeneration(cfg.name, cfg.kind, cfg.coverage_generation)) return error.EnrichmentInUse;
+            self.count += 1;
+        }
+        // Another retained consumer still blocks this mutation. Propagate
+        // that refusal so the owner cannot publish the new producer layout.
+        return ensureEnrichments(db, desired);
+    }
+};
+
 fn ensureIndexDefinitionScoped(
     alloc: std.mem.Allocator,
     db: *db_mod.DB,
@@ -471,17 +566,11 @@ fn ensureIndexDefinitionScoped(
             // activation or full catalog reconciliation. Only an explicit
             // incarnation change authorizes retirement. Replay only calls
             // this helper for absent indexes.
-            if (existing_cfg.coverage_generation != desired.coverage_generation and
-                coverage_policy.incarnation(config_value) != null and config_value.object.contains("artifact"))
-            {
-                const previous = try std.json.parseFromSlice(std.json.Value, alloc, existing_cfg.config_json, .{});
-                defer previous.deinit();
-                if (previous.value == .object and previous.value.object.contains("artifact")) {
-                    if (try db.retireGraphGeneration(name, existing_cfg.coverage_generation)) summary.removed += 1;
-                    summary.pending += 1;
-                    summary.missing_graph_index = true;
-                    return;
-                }
+            if (try replacesArtifactGraph(alloc, existing_cfg, config_value)) {
+                if (try db.retireGraphGeneration(name, existing_cfg.coverage_generation)) summary.removed += 1;
+                summary.pending += 1;
+                summary.missing_graph_index = true;
+                return;
             }
             if (existing_cfg.coverage_generation == desired.coverage_generation)
                 try reconcileMetricControls(alloc, db, desired, config_value);

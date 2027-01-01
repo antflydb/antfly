@@ -21,6 +21,7 @@ const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Timeline = local.common_topology_records.TableRecord.StatementTimeline;
 const Placement = local.storage_read_consistency.ReadSafetyBarrier.Placement;
+const OrderedPosition = local.storage_db_apply_receipts.OrderedApplyReceipt;
 const visibility = local.storage_db_apply_receipts.visibility;
 const Time = @FieldType(visibility.Progress, "closed");
 const statement_seal = @import("statement_seal.zig");
@@ -171,6 +172,16 @@ pub const Range = struct {
     }
 };
 
+/// Borrowed from the private QuePaxa checkpoint replay. This is never
+/// part of a range, proof, or acknowledgment. Its owner must still be
+/// replaying the original decision under the certified successor plan.
+pub const InheritedSlot = struct {
+    ptr: *const anyopaque,
+    original: Range,
+    position: OrderedPosition,
+    require: *const fn (*const anyopaque, Intent, Range, Placement, OrderedPosition) anyerror!void,
+};
+
 pub const Intent = struct {
     metadata_group: u64,
     incarnation: [32]u8,
@@ -242,9 +253,13 @@ pub const Intent = struct {
     /// resolves the local member and database under the apply lease at this
     /// position. Only the selected placement can sign the metadata receipt.
     pub fn installReplica(self: Intent, a: std.mem.Allocator, mounted: Range, db: anytype, position: local.storage_db_apply_receipts.OrderedApplyReceipt, predecessor: u64) !visibility.InstalledBaseline {
+        return self.installOrderedReplica(a, mounted, db, position, predecessor, null);
+    }
+
+    pub fn installOrderedReplica(self: Intent, a: std.mem.Allocator, mounted: Range, db: anytype, position: OrderedPosition, predecessor: u64, inherited: ?InheritedSlot) !visibility.InstalledBaseline {
         _ = try self.digest(a);
         if (mounted.quepaxa) |config| if (position.term != config.epoch) return error.InvalidTimelinePosition;
-        const expected = try self.validateMountedRange(mounted);
+        const expected = try self.validateOrderedMount(mounted, position, inherited);
         return db.applyOrderedTimelineBaseline(.{
             .owner = .{ .lineage = (try self.timeline()).lineage, .incarnation = try mounted.domain(self.table) },
             .term = position.term,
@@ -278,6 +293,14 @@ pub const Intent = struct {
     }
 
     pub fn validateMountedRange(self: Intent, mounted: Range) !Range {
+        return self.checkMount(mounted, null, null);
+    }
+
+    pub fn validateOrderedMount(self: Intent, mounted: Range, position: OrderedPosition, inherited: ?InheritedSlot) !Range {
+        return self.checkMount(mounted, position, inherited);
+    }
+
+    fn checkMount(self: Intent, mounted: Range, position: ?OrderedPosition, inherited: ?InheritedSlot) !Range {
         const expected = for (self.ranges) |r| {
             if (r.group == mounted.group) break r;
         } else return error.InvalidTimelineOwner;
@@ -288,7 +311,20 @@ pub const Intent = struct {
             return error.InvalidTimelineOwner;
         // Moving the selected database requires a new metadata preparation.
         // A different replica must never adopt its peer's physical root.
-        if (expected.bindsPlacement(p)) {
+        if (inherited) |slot| {
+            // A voter ordinal is local to one configuration. Only a
+            // certified handoff can reuse it for another physical owner.
+            const at = position orelse return error.InvalidTimelineOwner;
+            if (!std.meta.eql(at, slot.position) or expected.group != slot.original.group or
+                expected.shard != slot.original.shard or expected.range != slot.original.range or
+                !std.meta.eql(expected.placement, slot.original.placement) or expected.primary_root != slot.original.primary_root or
+                !std.meta.eql(expected.quepaxa, slot.original.quepaxa) or
+                expected.quepaxa == null or p.replica != expected.placement.replica or
+                p.node == expected.placement.node or p.store == expected.placement.store)
+                return error.InvalidTimelineOwner;
+            try slot.require(slot.ptr, self, expected, p, at);
+        }
+        if (inherited == null and expected.bindsPlacement(p)) {
             if (!std.meta.eql(mounted, expected)) return error.InvalidTimelineOwner;
         } else {
             if (p.root == expected.placement.root) return error.InvalidTimelineOwner;
@@ -732,8 +768,12 @@ pub const Split = struct {
         }
 
         pub fn derive(self: *const Parents, plan: *const Prepared, mounted: Range, predecessor: u64, position: local.storage_db_apply_receipts.OrderedApplyReceipt) !Successor {
+            return self.deriveOrdered(plan, mounted, predecessor, position, null);
+        }
+
+        pub fn deriveOrdered(self: *const Parents, plan: *const Prepared, mounted: Range, predecessor: u64, position: OrderedPosition, inherited: ?InheritedSlot) !Successor {
             if (self.proofs.len == 0 or self.proofs.len > 2) return error.InvalidTimelineOwner;
-            return Installed.derive(plan, mounted, self.proofs, self.keys[0..self.proofs.len], self.sequence, predecessor, position);
+            return Installed.derive(plan, mounted, self.proofs, self.keys[0..self.proofs.len], self.sequence, predecessor, position, inherited);
         }
 
         pub fn recover(self: *const Parents, a: std.mem.Allocator, plan: *const Prepared, range: Range, record: anytype, db: anytype, signer: *const StatementSigner, prefix: ?QuePaxaPrefix) !Installed {
@@ -1366,8 +1406,8 @@ pub const Split = struct {
         }
     };
 
-    fn mountedSuccessor(prepared: *const Prepared, mounted: Range, position: local.storage_db_apply_receipts.OrderedApplyReceipt) !Range {
-        const next = try prepared.next.validateMountedRange(mounted);
+    fn mountedSuccessor(prepared: *const Prepared, mounted: Range, position: OrderedPosition, inherited: ?InheritedSlot) !Range {
+        const next = try prepared.next.validateOrderedMount(mounted, position, inherited);
         if (prepared.kind == .merge) {
             // The donor is absent in next. Check the old cover as well so
             // an alternate receiver cannot alias its database.
@@ -1377,7 +1417,7 @@ pub const Split = struct {
                 if (mounted.primary_root == pair[1 - prepared.receiver_slot].primary_root) return error.InvalidTimelineOwner;
                 old.bounds = pair[prepared.receiver_slot].bounds;
             }
-            _ = try prepared.prior.validateMountedRange(old);
+            _ = try prepared.prior.validateOrderedMount(old, position, inherited);
         }
         if (position.index == 0 or position.term == 0) return error.InvalidTimelinePosition;
         if (mounted.quepaxa) |config| {
@@ -1399,8 +1439,21 @@ pub const Split = struct {
         copy_predecessor: u64,
         position: local.storage_db_apply_receipts.OrderedApplyReceipt,
     ) !Successor {
+        return orderedSuccessor(prepared, mounted, proof, enrolled_key, sequence, copy_predecessor, position, null);
+    }
+
+    fn orderedSuccessor(
+        prepared: *const Prepared,
+        mounted: Range,
+        proof: Frozen,
+        enrolled_key: StatementPin,
+        sequence: u64,
+        copy_predecessor: u64,
+        position: OrderedPosition,
+        inherited: ?InheritedSlot,
+    ) !Successor {
         if (prepared.isMergeParent(mounted.group)) return error.InvalidTableTransitionFence;
-        const next = try mountedSuccessor(prepared, mounted, position);
+        const next = try mountedSuccessor(prepared, mounted, position, inherited);
         const destination = mounted.group == prepared.destination;
         // A copied child has its own ordered bootstrap log. Never
         // substitute its parent's Raft index or the host applied cursor.
@@ -1446,8 +1499,20 @@ pub const Split = struct {
         sequence: u64,
         position: local.storage_db_apply_receipts.OrderedApplyReceipt,
     ) !Successor {
+        return orderedSuccessorPair(prepared, mounted, proofs, keys, sequence, position, null);
+    }
+
+    fn orderedSuccessorPair(
+        prepared: *const Prepared,
+        mounted: Range,
+        proofs: [2]Frozen,
+        keys: [2]StatementPin,
+        sequence: u64,
+        position: OrderedPosition,
+        inherited: ?InheritedSlot,
+    ) !Successor {
         if (prepared.kind != .merge or mounted.group != prepared.destination) return error.InvalidTableTransitionFence;
-        const next = try mountedSuccessor(prepared, mounted, position);
+        const next = try mountedSuccessor(prepared, mounted, position, inherited);
         _ = try Frozen.validatePair(prepared, sequence, proofs);
         for (proofs, keys, 0..) |proof, key, i| try proof.verify(prepared, prepared.parent_start + i, sequence, key);
         const slot = prepared.receiver_slot;
@@ -1666,10 +1731,10 @@ pub const Split = struct {
             return recoverFrom(a, plan, range, &proofs, &keys, sequence, record, db, signer, prefix);
         }
 
-        fn derive(plan: *const Prepared, range: Range, proofs: []const Frozen, keys: []const StatementPin, sequence: u64, copy_predecessor: u64, position: local.storage_db_apply_receipts.OrderedApplyReceipt) !Successor {
-            if (proofs.len == 1) return successor(plan, range, proofs[0], keys[0], sequence, copy_predecessor, position);
+        fn derive(plan: *const Prepared, range: Range, proofs: []const Frozen, keys: []const StatementPin, sequence: u64, copy_predecessor: u64, position: OrderedPosition, inherited: ?InheritedSlot) !Successor {
+            if (proofs.len == 1) return orderedSuccessor(plan, range, proofs[0], keys[0], sequence, copy_predecessor, position, inherited);
             if (copy_predecessor != 0) return error.InvalidTimelinePosition;
-            return successorPair(plan, range, proofs[0..2].*, keys[0..2].*, sequence, position);
+            return orderedSuccessorPair(plan, range, proofs[0..2].*, keys[0..2].*, sequence, position, inherited);
         }
 
         fn recoverFrom(a: std.mem.Allocator, plan: *const Prepared, range: Range, proofs: []const Frozen, keys: []const StatementPin, sequence: u64, record: anytype, db: anytype, signer: *const StatementSigner, prefix: ?QuePaxaPrefix) !Installed {
@@ -1681,7 +1746,7 @@ pub const Split = struct {
             }
             if (record.fence.route.group_id != range.group) return error.InvalidTimelineOwner;
             try record.verifySplitSide(a, plan, .next);
-            const cut = try derive(plan, range, proofs, keys, sequence, record.copy_predecessor, record.installed);
+            const cut = try derive(plan, range, proofs, keys, sequence, record.copy_predecessor, record.installed, null);
             const checked = try db.verifyOrderedTimelineSuccessor(cut.entry, cut.bounds, cut.parents(), cut.receiver);
             return signAt(plan, range, cut, checked, signer, prefix);
         }
@@ -1700,7 +1765,7 @@ pub const Split = struct {
             if (ordinal >= plan.next.ranges.len or plan.next.ranges[ordinal].group != self.mounted.group) return error.InvalidTimelineOwner;
             try self.ack.validatePosition(self.mounted);
             const term = if (self.ack.quepaxa) |prefix| prefix.config.epoch else self.ack.term;
-            const cut = try derive(plan, self.mounted, proofs, keys, sequence, self.copy_predecessor, .{ .term = term, .index = self.ack.index });
+            const cut = try derive(plan, self.mounted, proofs, keys, sequence, self.copy_predecessor, .{ .term = term, .index = self.ack.index }, null);
             try self.ack.verifyPlacement(try digest(plan, self.mounted, cut), self.mounted, current_key);
         }
     };

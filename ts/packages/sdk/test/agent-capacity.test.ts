@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AntflyClient, QueryTemporarilyUnavailableError } from "../src/client.js";
+import {
+  AntflyClient,
+  QUERY_TEMPORARILY_UNAVAILABLE_CODES,
+  QueryTemporarilyUnavailableError,
+} from "../src/client.js";
 import { InferenceCapacityError } from "../src/inference-client.js";
 
 const capacity = {
@@ -184,10 +188,9 @@ describe("streaming chat terminal lifecycle", () => {
   });
 });
 
-it.each([
-  "doc_identity_unavailable",
-  "query_embedding_temporarily_unavailable",
-])("preserves typed query-builder dependency failure %s", async (code) => {
+it.each(
+  QUERY_TEMPORARILY_UNAVAILABLE_CODES
+)("preserves typed query-builder dependency failure %s", async (code) => {
   vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
     new Response(JSON.stringify({ code, message: "temporarily unavailable", retryable: true }), {
       status: 503,
@@ -200,6 +203,31 @@ it.each([
   });
   await expect(result).rejects.toBeInstanceOf(QueryTemporarilyUnavailableError);
   await expect(result).rejects.toMatchObject({ code, retryable: true, retryAfterSeconds: 1 });
+});
+
+it.each([
+  [503, "generator_outbound_overloaded", true, true],
+  [503, "generator_outbound_overloaded", false, false],
+  [403, "generator_outbound_overloaded", true, false],
+  [400, "57014", false, false],
+  [502, "generator_transport_failure", false, false],
+  [503, "generator_transport_failure", true, false],
+] as const)("classifies agent HTTP %i %s with retryable=%s without replay", async (status, code, retryable, temporary) => {
+  const send = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    new Response(JSON.stringify({ code, message: "refused", retryable }), {
+      status,
+      headers: { "Content-Type": "application/json", "Retry-After": "2" },
+    })
+  );
+  const result = new AntflyClient({ baseUrl: "http://localhost:8080" }).retrievalAgent(request);
+  if (temporary) {
+    await expect(result).rejects.toBeInstanceOf(QueryTemporarilyUnavailableError);
+    await expect(result).rejects.toMatchObject({ code, retryable: true, retryAfterSeconds: 2 });
+  } else {
+    await expect(result).rejects.toBeInstanceOf(Error);
+    await expect(result).rejects.not.toBeInstanceOf(QueryTemporarilyUnavailableError);
+  }
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it.each([

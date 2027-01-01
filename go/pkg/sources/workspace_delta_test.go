@@ -151,6 +151,210 @@ func TestGmailDeltaMergesNewMessagesAndValidatedTombstones(t *testing.T) {
 	require.Equal(t, 2, lists)
 }
 
+func TestWorkspaceCursorRecoveryIsLimitedToCursorRequests(t *testing.T) {
+	for _, resource := range []string{"gmail", "calendar"} {
+		t.Run(resource+" identity unavailable", func(t *testing.T) {
+			req := Request{SourceNamespace: "job/identity"}
+			c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, GmailBase: "https://test/gmail", CalendarBase: "https://test/calendar"}
+			c.Baseline = &Inventory{Authoritative: true, ProviderState: map[string]string{"config": workspaceSelectionKey(req), "gmail": "10", "calendar:team": "token"}}
+			checks := 0
+			c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
+				checks++
+				if resource == "gmail" {
+					require.Equal(t, "/gmail/profile", r.URL.Path)
+				} else {
+					require.Equal(t, "/calendar/users/me/calendarList/team", r.URL.Path)
+				}
+				return http.StatusNotFound, nil
+			})
+			_, _, _, _, err := c.workspaceSelection(t.Context(), req, CollaborationConfig{Resource: resource, CalendarIDs: []string{"team"}})
+			var failure *ProviderHTTPError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, http.StatusNotFound, failure.Status)
+			require.Equal(t, 1, checks)
+		})
+	}
+	t.Run("expired calendar token", func(t *testing.T) {
+		req := Request{SourceNamespace: "job/calendar"}
+		c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, CalendarBase: "https://test/calendar"}
+		c.Baseline = &Inventory{Authoritative: true, ProviderState: map[string]string{"config": workspaceSelectionKey(req), "calendar:team": "old"}}
+		var tokens []string
+		c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
+			if r.URL.Path == "/calendar/users/me/calendarList/team" {
+				return 200, map[string]string{"id": "team", "accessRole": "reader"}
+			}
+			require.Equal(t, "/calendar/calendars/team/events", r.URL.Path)
+			token := r.URL.Query().Get("syncToken")
+			tokens = append(tokens, token)
+			if token != "" {
+				return http.StatusGone, nil
+			}
+			return 200, map[string]any{"items": []any{map[string]string{"id": "event"}}, "nextSyncToken": "new"}
+		})
+		rows, _, state, delta, err := c.workspaceSelection(t.Context(), req, CollaborationConfig{Resource: "calendar", CalendarIDs: []string{"team"}})
+		require.NoError(t, err)
+		require.False(t, delta)
+		require.Len(t, rows, 1)
+		require.Equal(t, "new", state["calendar:team"])
+		require.Equal(t, []string{"old", ""}, tokens)
+	})
+}
+
+func TestGmailDeltaDoesNotTreatMissingMessageAsExpiredHistory(t *testing.T) {
+	for _, s := range []string{"removed", "still selected", "account changed", "scope denied", "incomplete", "interrupted", "gone", "malformed identity"} {
+		t.Run(s, func(t *testing.T) {
+			const owner = "owner@example.test"
+			req := Request{Mode: ImportModeSource, SourceNamespace: "job/mail", Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
+			cache := &FileAcquisitionCache{Directory: t.TempDir()}
+			baseline := &Inventory{Authoritative: true, ProviderState: map[string]string{"config": workspaceSelectionKey(req), "gmail": "12", "account": owner}}
+			checks, lookups, hydrates := 0, 0, 0
+			c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, GmailBase: "https://test/gmail", Cache: cache, Baseline: baseline}
+			c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
+				switch r.URL.Path {
+				case "/gmail/profile":
+					if s == "account changed" && lookups > 0 {
+						return 200, map[string]string{"emailAddress": "other@example.test", "historyId": "15"}
+					}
+					return 200, map[string]string{"emailAddress": owner, "historyId": "15"}
+				case "/gmail/labels/INBOX":
+					return 200, map[string]string{"id": "INBOX"}
+				case "/gmail/history":
+					require.Equal(t, "12", r.URL.Query().Get("startHistoryId"))
+					return 200, map[string]any{"historyId": "15", "history": []any{map[string]any{"messages": []any{map[string]string{"id": "changed"}}}}}
+				case "/gmail/messages/changed":
+					require.Equal(t, "minimal", r.URL.Query().Get("format"))
+					lookups++
+					if s == "gone" {
+						return 410, nil
+					}
+					if s == "malformed identity" {
+						return 200, map[string]string{"id": "another"}
+					}
+					return 404, nil
+				case "/gmail/messages":
+					if r.URL.Query().Get("q") != "" {
+						checks++
+						if s == "scope denied" {
+							return 403, nil
+						}
+						return 200, map[string]any{}
+					}
+					require.Equal(t, []string{"INBOX"}, r.URL.Query()["labelIds"])
+					if s == "interrupted" && checks == 1 {
+						return 503, nil
+					}
+					if s == "incomplete" {
+						return 200, map[string]any{"nextPageToken": "loop"}
+					}
+					id := "unchanged"
+					if s == "still selected" {
+						id = "changed"
+					}
+					return 200, map[string]any{"messages": []any{map[string]string{"id": id}}}
+				case "/gmail/messages/unchanged":
+					hydrates++
+					return 200, map[string]any{"id": "unchanged", "labelIds": []string{"INBOX"}}
+				default:
+					t.Fatalf("unexpected route %s", r.URL.Path)
+					return 500, nil
+				}
+			})
+			inv, err := c.Enumerate(t.Context(), req)
+			require.Error(t, err)
+			require.False(t, inv.Authoritative)
+			require.Empty(t, inv.Objects)
+			require.Zero(t, hydrates)
+			if s == "interrupted" {
+				var failure *ProviderHTTPError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, 503, failure.Status)
+				// Losing the cursor on redelivery must not change the identity being checked.
+				c.Baseline = nil
+				inv, err = c.Enumerate(t.Context(), req)
+				require.False(t, inv.Authoritative)
+				require.Empty(t, inv.Objects)
+				require.Zero(t, hydrates)
+			}
+			require.Equal(t, 1, lookups)
+			if s == "removed" || s == "interrupted" {
+				var changed *SelectionChangeError
+				require.ErrorAs(t, err, &changed)
+				require.True(t, changed.Confirms(&ParentChangeError{account: owner, parent: "changed"}))
+				require.False(t, changed.Confirms(&ParentChangeError{account: owner, parent: "unchanged"}))
+			} else {
+				require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+			}
+			switch s {
+			case "still selected":
+				require.ErrorAs(t, err, new(*ParentChangeError))
+			case "account changed", "malformed identity":
+				require.ErrorIs(t, err, ErrInvalidInput)
+			case "incomplete":
+				require.ErrorIs(t, err, ErrInventoryIncomplete)
+			case "gone", "scope denied":
+				var failure *ProviderHTTPError
+				require.ErrorAs(t, err, &failure)
+				if s == "gone" {
+					require.Equal(t, 410, failure.Status)
+				} else {
+					require.Equal(t, 403, failure.Status)
+				}
+			}
+		})
+	}
+}
+
+func TestGmailDeltaFreshUnfilteredBodyDoesNotNeedPreliminaryLabelRead(t *testing.T) {
+	req := Request{Mode: ImportModeSource, SourceNamespace: "job/mail", Config: SourceConfig(`{"resource":"gmail"}`)}
+	const owner = "owner@example.test"
+	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, GmailBase: "https://test/gmail"}
+	c.Baseline = &Inventory{Authoritative: true, ProviderState: map[string]string{"config": workspaceSelectionKey(req), "gmail": "10", "account": owner}}
+	c.Cache = &FileAcquisitionCache{Directory: t.TempDir()}
+	var formats []string
+	var removed bool
+	c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
+		switch r.URL.Path {
+		case "/gmail/profile":
+			return 200, map[string]string{"emailAddress": owner, "historyId": "11"}
+		case "/gmail/history":
+			return 200, map[string]any{"historyId": "11", "history": []any{map[string]any{"messages": []any{map[string]string{"id": "new"}}}}}
+		case "/gmail/messages":
+			require.True(t, removed)
+			return 200, map[string]any{"messages": []any{map[string]string{"id": "other"}}}
+		case "/gmail/messages/new":
+			formats = append(formats, r.URL.Query().Get("format"))
+			if removed {
+				return http.StatusNotFound, nil
+			}
+			return 200, map[string]any{"id": "new", "historyId": "11", "payload": map[string]any{"mimeType": "text/plain", "body": map[string]string{"data": "bmV3"}}}
+		default:
+			t.Fatalf("unexpected route %s", r.URL.Path)
+			return 500, nil
+		}
+	})
+	inv, err := c.Enumerate(t.Context(), req)
+	require.NoError(t, err)
+	require.Len(t, inv.Objects, 1)
+	require.Equal(t, "11", inv.ProviderState["gmail"])
+	require.Equal(t, []string{"full"}, formats)
+
+	// A checkpoint can replace the body read, never the provider check.
+	formats = nil
+	resumed, err := c.Enumerate(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, inv.Objects[0].ID, resumed.Objects[0].ID)
+	require.Equal(t, []string{"minimal"}, formats)
+
+	removed, formats = true, nil
+	resumed, err = c.Enumerate(t.Context(), req)
+	require.False(t, resumed.Authoritative)
+	require.Empty(t, resumed.Objects)
+	var changed *SelectionChangeError
+	require.ErrorAs(t, err, &changed)
+	require.True(t, changed.Confirms(&ParentChangeError{account: owner, parent: "new"}))
+	require.Equal(t, []string{"minimal"}, formats)
+}
+
 func TestLargeWorkspaceInventoryUsesChangeCursorBeyondTenThousandItems(t *testing.T) {
 	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, GmailBase: "https://test/gmail", HTTPClient: fixtureClient(t, func(r *http.Request) (int, any) {
 		if r.URL.Path == "/gmail/profile" {

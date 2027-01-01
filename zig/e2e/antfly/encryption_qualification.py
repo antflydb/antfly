@@ -68,14 +68,54 @@ def range_rows(phase):
     return {f"{prefix}:{secrets.token_hex(24)}": _row(phase) for prefix in "08z"}
 
 
+def document_index_ids(payload, index):
+    """Only a complete, successful query can prove that a posting is absent."""
+    if not isinstance(payload, dict) or payload.get("error") is not None:
+        return None
+    pages = payload.get("responses")
+    if not isinstance(pages, list) or not pages:
+        return None
+    ids = []
+    for page in pages:
+        if (
+            not isinstance(page, dict)
+            or type(page.get("status")) is not int
+            or page["status"] != 200
+            or page.get("error") is not None
+        ):
+            return None
+        if index is not None:
+            resolved = page.get("resolved_indexes")
+            if not isinstance(resolved, list) or index not in resolved:
+                return None
+        hits = page.get("hits")
+        if not isinstance(hits, dict) or not isinstance(hits.get("hits"), list):
+            return None
+        for hit in hits["hits"]:
+            if not isinstance(hit, dict) or not isinstance(hit.get("_id"), str):
+                return None
+            ids.append(hit["_id"])
+    return ids
+
+
 def assert_index_rows(
-    post, url, rows, *, schema_version, text_index, absent=(), deadline=None
+    post,
+    url,
+    rows,
+    *,
+    schema_version,
+    text_index,
+    absent=(),
+    deadline=None,
+    group_local=False,
 ):
     """Probe exact body values through one serving endpoint within one deadline."""
     if deadline is None:
         deadline = time.monotonic() + 60
     relational = schema_version is not None
-    route = "rows/query" if relational else "query"
+    route = "query"
+    if relational:
+        route = "documents" if group_local else "rows/query"
     probes = [(key, row["body"]) for key, row in rows.items()]
     probes.extend((None, body) for body in absent)
     assert rows and len({body for _, body in probes}) == len(probes)
@@ -93,6 +133,15 @@ def assert_index_rows(
                     "upper": {"values": [body]},
                     "limit": 2,
                 }
+                if group_local:
+                    # Match encodeScanRequest in table_reads.zig. Group scans
+                    # carry the original row query inside the document route.
+                    payload = {
+                        "fields": payload["fields"],
+                        "limit": payload["limit"],
+                        "exclusive_to": True,
+                        "_relational_query": payload,
+                    }
             else:
                 payload = {
                     "full_text_index": text_index,
@@ -123,20 +172,28 @@ def assert_index_rows(
                         last["error"] = code
                 return None
             response.raise_for_status()
+            if response.status_code != 200:
+                return None
             if relational:
                 items = [json.loads(line) for line in response.text.splitlines()]
+                # A primary scan cannot establish that the local secondary
+                # opened at this epoch. Named index hits carry row cursors.
+                if group_local and any(
+                    type(item.get("schema_version")) is not int
+                    or item["schema_version"] != schema_version
+                    or not isinstance(item.get("cursor"), str)
+                    or not item["cursor"]
+                    for item in items
+                ):
+                    last["error"] = "missing or mismatched index receipt"
+                    return None
                 if any(item["row"] != {"body": body} for item in items):
                     return None
                 found = [item["_id"] for item in items]
             else:
-                pages = response.json()["responses"]
-                # An unresolved index or an empty response is not evidence
-                # that the stale posting disappeared.
-                if not pages or not all(
-                    text_index in page.get("resolved_indexes", ()) for page in pages
-                ):
+                found = document_index_ids(response.json(), text_index)
+                if found is None:
                     return None
-                found = [hit["_id"] for page in pages for hit in page["hits"]["hits"]]
             if found != ([] if key is None else [key]):
                 last.update(count=len(found), retired=key is None)
                 return None
@@ -180,6 +237,18 @@ class Workload:
 @dataclass(frozen=True)
 class VoterAdapter:
     backend: str
+
+    def protected_options(self):
+        """Open a fully protected voter without changing its replication mode."""
+        if self.backend not in ("raft", "quepaxa"):
+            raise ValueError("unsupported encrypted voter backend")
+        return {
+            "backend": self.backend,
+            "protect_primary": True,
+            "protect_raft_wal": self.backend == "raft",
+            "protect_raft_transfer": self.backend == "raft",
+            "protect_quepaxa_replica": self.backend == "quepaxa",
+        }
 
     def run(self, work, offline, monkeypatch, workload, evidence, *, controller):
         import test_backup_restore as backup

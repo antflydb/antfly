@@ -989,6 +989,53 @@ func TestDistributedQueryUnavailableIsRetryableAvailabilityCode(t *testing.T) {
 	}
 }
 
+func TestRetrievalAgentRefusalPreservesGuidanceWithoutReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		code      string
+		retryable bool
+		temporary bool
+	}{
+		{"overload before submission", 503, "generator_outbound_overloaded", true, true},
+		{"reranking", 503, "reranker_temporarily_unavailable", true, true},
+		{"decision", 503, "decision_provider_unavailable", true, true},
+		{"terminal refusal", 503, "generator_outbound_overloaded", false, false},
+		{"access denied", 403, "generator_outbound_overloaded", true, false},
+		{"canceled", 400, "57014", false, false},
+		{"delivery unknown", 502, "generator_transport_failure", false, false},
+		{"unrecognized", 503, "generator_transport_failure", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"code":%q,"message":"refused","retryable":%t}`, tc.code, tc.retryable)
+			}))
+			defer server.Close()
+			client, err := NewAntflyClientWithOptions(server.URL, oapi.WithHTTPClient(server.Client()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.RetrievalAgent(context.Background(), RetrievalAgentRequest{})
+			if err == nil || calls.Load() != 1 {
+				t.Fatalf("got %v after %d calls, want one refusal", err, calls.Load())
+			}
+			var temporary *QueryTemporarilyUnavailableError
+			if errors.As(err, &temporary) != tc.temporary {
+				t.Fatalf("unexpected retry classification for %s: %v", tc.code, err)
+			}
+			if temporary != nil && (temporary.Code != tc.code || !temporary.Retryable || temporary.RetryAfterSeconds != 2) {
+				t.Fatalf("lost refusal guidance: %#v", temporary)
+			}
+		})
+	}
+}
+
 func TestBatchRejectsOversizedRequestBeforeSending(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

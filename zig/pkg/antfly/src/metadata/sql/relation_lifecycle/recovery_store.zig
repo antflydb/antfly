@@ -155,12 +155,51 @@ test "SQL native generation retirement index alone grants no lost-generation aut
     const reader: TestReader = .{ .key = try recovery.indexKey(&key, 1, query.physical_pin), .value = encoded.slice() };
     try std.testing.expectError(error.InvalidCatalogRecord, read(std.testing.allocator, &reader, 1, "0123456789abcdef0123456789abcdef".*, query));
 }
-test "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history" {
+
+const TestLossProof = struct {
+    const Row = struct { key: []const u8, value: []const u8 };
+    before: @import("attestation.zig").SignedBinding,
+    rows: [4]Row,
+};
+
+// Both the component reader and the cold metadata writer must recover the
+// original image proof without consulting the current reporter or Boot.
+fn testRetainedLossProof(a: std.mem.Allocator, group: u64) !TestLossProof {
+    if (!@import("builtin").is_test) @compileError("Synthetic native loss evidence is test only");
     const attestation = @import("attestation.zig");
+    const enrollment = @import("../../store_root_enrollment.zig");
+    const fixture = @import("../../consensus_proof_fixture.zig");
+    const seed: [32]u8 = @splat(7);
+    var pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    const root: fixture.State = .{ .root_incarnation = 11, .seed = seed, .public_key = pair.public_key.toBytes() };
+    var pq = try fixture.signer(root);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const public = try pq.verifier();
+    var before = try attestation.SignedBinding.sign(.{
+        .kind = .initialized,
+        .metadata_group_id = group,
+        .boot_generation = 2,
+        .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
+        .reporter_incarnation = 3,
+        .binding = .{ .descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 7 }, .native_instance = @splat(1), .table_id = 7, .shard_id = 172, .range_id = 272, .physical_root_incarnation = std.math.maxInt(u128) - 1, .schema_version = 1, .schema_digest = @splat(5), .catalog_generation = 1, .catalog_fingerprint = @splat(6) },
+    }, root);
+    const signature = try before.signHybrid(root, &pq);
+    var enrolled = before.identity;
+    enrolled.pq_key_id = pq.key_id;
+    var key: [256]u8 = undefined;
+    return .{ .before = before, .rows = .{
+        .{ .key = try a.dupe(u8, try enrollment.key(&key, group, enrolled.store_id, enrolled.root_incarnation)), .value = try std.json.Stringify.valueAlloc(a, enrolled, .{}) },
+        .{ .key = try a.dupe(u8, try enrollment.pqKey(&key, group, enrolled.store_id, enrolled.root_incarnation)), .value = try a.dupe(u8, &public) },
+        .{ .key = try a.dupe(u8, try attestation.floorKey(&key, group, enrolled.store_id)), .value = &.{2} },
+        .{ .key = try a.dupe(u8, try before.proofKey(&key)), .value = try a.dupe(u8, &signature) },
+    } };
+}
+
+test "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history" {
     const records = @import("antfly_local_sources").common_topology_records;
     const MapReader = struct {
-        const Row = struct { key: []const u8, value: []const u8 };
-        rows: []const Row,
+        rows: []const TestLossProof.Row,
         pub fn get(self: *const @This(), key: []const u8) anyerror![]const u8 {
             for (self.rows) |row| if (std.mem.eql(u8, row.key, key)) return row.value;
             return error.NotFound;
@@ -169,17 +208,8 @@ test "SQL native generation retirement canonical fence survives repeated success
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const seed: [32]u8 = @splat(7);
-    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
-    const root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .root_incarnation = 11, .seed = seed, .public_key = pair.public_key.toBytes() };
-    const before = try attestation.SignedBinding.sign(.{
-        .kind = .initialized,
-        .metadata_group_id = 1,
-        .boot_generation = 2,
-        .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
-        .reporter_incarnation = 3,
-        .binding = .{ .descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 7 }, .native_instance = @splat(1), .table_id = 7, .shard_id = 172, .range_id = 272, .physical_root_incarnation = std.math.maxInt(u128) - 1, .schema_version = 1, .schema_digest = @splat(5), .catalog_generation = 1, .catalog_fingerprint = @splat(6) },
-    }, root);
+    const proof = try testRetainedLossProof(a, 1);
+    const before = proof.before;
     const guard: recovery.Guard = .{ .before = before, .source_group_id = 42, .lost_boot_generation = 3, .lost_native_instance = @splat(2), .catalog_revision = 13 };
     const old_ranges: [1]records.RangeRecord = .{.{ .group_id = 42, .table_id = 7, .start_key = "", .doc_identity_shard_id = 172, .doc_identity_range_id = 272 }};
     const targets: [1]restore.Target = .{.{ .table = .{ .table_id = 8, .name = "rows" }, .source_table_id = 7, .empty_generation = true, .native_reset = guard, .ranges = &.{}, .replace = .{ .table = .{ .table_id = 7, .name = "rows", .sql_persistence = before.binding.descriptor }, .ranges = &old_ranges } }};
@@ -191,14 +221,16 @@ test "SQL native generation retirement canonical fence survives repeated success
     const encoded_pointer = try recovery.PointerRecord.init(.{ .reset = .{ .plan_id = plan.id, .plan_digest = plan_digest, .source_table_id = 7 } });
     const encoded_fence = try recovery.LossFenceRecord.init(fence);
     var keys: [4][320]u8 = undefined;
-    var rows: [4]MapReader.Row = .{
+    var rows = [4]TestLossProof.Row{
         .{ .key = try recovery.indexKey(&keys[0], 1, pin), .value = encoded_pointer.slice() },
         .{ .key = try restore.jobKey(&keys[1], 1, plan.id), .value = try std.json.Stringify.valueAlloc(a, restore.Job{ .plan = plan, .plan_digest = plan_digest }, .{}) },
         .{ .key = try recovery.resetFenceKey(&keys[2], 1, plan.id, 7), .value = encoded_fence.slice() },
         .{ .key = try restore.progressKey(&keys[3], 1, plan.id), .value = try std.json.Stringify.valueAlloc(a, restore.Progress{ .state = .published, .revision = 9 }, .{}) },
-    };
+    } ++ proof.rows;
     const reader: MapReader = .{ .rows = &rows };
     const query: recovery.Query = .{ .table_id = 7, .physical_pin = pin };
+    const missing_signature: MapReader = .{ .rows = rows[0 .. rows.len - 1] };
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, read(a, &missing_signature, 1, @splat('a'), query));
     const retired = (try read(a, &reader, 1, @splat('a'), query)).?;
     try retired.requireCaptured(1, @splat('a'), 42, pin);
     // No successor Boot participates in consumption: generation N+2 cannot
@@ -220,7 +252,6 @@ test "SQL native generation retirement cold loss evidence outlives public job ex
 /// No physical engine, participant vote or native ACK is produced here.
 pub fn testRetainedNativeLossCustody(comptime Observer: type) !void {
     const local = @import("antfly_local_sources");
-    const attestation = @import("attestation.zig");
     const records = local.common_topology_records;
     const group = local.common_group_ids.main_metadata_group_id;
     const P = @import("../../../system_catalog/prepared_transactions.zig");
@@ -232,17 +263,8 @@ pub fn testRetainedNativeLossCustody(comptime Observer: type) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/retained-native-loss", .{tmp.sub_path});
-    const seed: [32]u8 = @splat(7);
-    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
-    const root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .root_incarnation = 11, .seed = seed, .public_key = pair.public_key.toBytes() };
-    const before = try attestation.SignedBinding.sign(.{
-        .kind = .initialized,
-        .metadata_group_id = group,
-        .boot_generation = 2,
-        .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
-        .reporter_incarnation = 3,
-        .binding = .{ .descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 7 }, .native_instance = @splat(1), .table_id = 7, .shard_id = 172, .range_id = 272, .physical_root_incarnation = std.math.maxInt(u128) - 1, .schema_version = 1, .schema_digest = @splat(5), .catalog_generation = 1, .catalog_fingerprint = @splat(6) },
-    }, root);
+    const proof = try testRetainedLossProof(a, group);
+    const before = proof.before;
     const guard: recovery.Guard = .{ .before = before, .source_group_id = 42, .lost_boot_generation = 3, .lost_native_instance = @splat(2), .catalog_revision = 13 };
     const old_ranges: [1]records.RangeRecord = .{.{ .group_id = 42, .table_id = 7, .start_key = "", .doc_identity_shard_id = 172, .doc_identity_range_id = 272 }};
     var successor = before.binding.descriptor;
@@ -283,6 +305,7 @@ pub fn testRetainedNativeLossCustody(comptime Observer: type) !void {
             var key: [320]u8 = undefined;
             // Canonical already-captured loss evidence, with no invented
             // physical completion: the mutable progress is only ACTIVATING.
+            for (proof.rows) |row| try txn.put(row.key, row.value);
             try txn.put(try recovery.indexKey(&key, group, pin), encoded_pointer.slice());
             try txn.put(try restore.jobKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, job, .{}));
             try txn.put(try recovery.resetFenceKey(&key, group, plan.id, 7), encoded_fence.slice());
@@ -334,6 +357,17 @@ pub fn testRetainedNativeLossCustody(comptime Observer: type) !void {
         var wrong_progress = stored_progress;
         wrong_progress.revision += 1;
         try std.testing.expectError(error.RestoreStagingProgressChanged, permitsRetainedParticipants(a, &txn, group, @splat('a'), stored_job, wrong_progress, stored_job.plan.targets[0]));
+        // The separately retained countersignature must still match the
+        // original image after the user-visible restore job has expired.
+        {
+            var altered = try store.store.beginWriteTxn();
+            defer altered.abort();
+            const proof_key = try before.proofKey(&key);
+            const damaged = try a.dupe(u8, try altered.get(proof_key));
+            damaged[0] ^= 1;
+            try altered.put(proof_key, damaged);
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, permitsRetainedParticipants(a, &altered, group, @splat('a'), stored_job, stored_progress, stored_job.plan.targets[0]));
+        }
         // A well-framed record with a corrupt irreversible checkpoint is
         // still refused. Abort this negative writer; no bad journal persists.
         var corrupt = try store.store.beginWriteTxn();

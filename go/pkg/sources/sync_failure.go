@@ -19,9 +19,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/minio/minio-go/v7"
 	"net"
 	"net/http"
+
+	"github.com/minio/minio-go/v7"
 )
 
 // SyncFailure is safe to persist and expose: no raw provider errors, URLs,
@@ -84,6 +85,11 @@ func describeSyncFailure(err error) *SyncFailure {
 		f.Code = "provider_rate_limited"
 	case errors.As(err, &network):
 		f.Code = "provider_unavailable"
+	}
+	// Keep the public classification, but never suggest replaying a read
+	// whose underlying cause explicitly ruled it out.
+	if f.Retryable && retryForbidden(cause) {
+		f.Retryable = false
 	}
 	return f
 }

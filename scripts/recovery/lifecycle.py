@@ -41,7 +41,7 @@ import stat
 import time
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import operation_control
@@ -1333,7 +1333,9 @@ def _migrate(
         expected = state
         if page_budget is not None:
             operation_id = _member_owner(state)
-            verified_deadline = page_budget.deadline
+            # A member can have less time than the enclosing controller.
+            # Preserve that cutoff for both the native copy and sealed replay.
+            verified_deadline = page_budget.limit("deadline", verified_deadline)
             if stage:
                 receipt, sealed = _migration_page(
                     db,
@@ -1342,7 +1344,7 @@ def _migrate(
                     secret,
                     check,
                     pin_stage,
-                    page_budget,
+                    replace(page_budget, deadline=verified_deadline),
                     resuming=resuming,
                     store_pin=store_pin,
                 )

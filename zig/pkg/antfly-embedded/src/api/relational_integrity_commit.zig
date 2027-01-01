@@ -364,6 +364,7 @@ const Builder = struct {
     source: reads.TableReadSource,
     read_view: ?*reads.JoinReadView = null,
     read_view_attempted: bool = false,
+    owner_read_retries: usize = 0,
     metadata: []const TableRecord,
     unpublished: bool = false,
     ranges: []const RangeRecord = &.{},
@@ -432,6 +433,26 @@ const Builder = struct {
         return self.lookupCaptured(table, key, options, false);
     }
 
+    // The catalog and row preimages can reach a recovering native owner
+    // just before it reopens. Share one small retry allowance across the
+    // entire preparation, including multi-row statements. Never restart
+    // the transaction, drop its join view or advance its deadline.
+    fn waitForOwnerRead(self: *Builder) !bool {
+        const backoff_ms = [_]u64{ 2, 8, 32 };
+        try self.control.ensureActive();
+        if (self.owner_read_retries == backoff_ms.len) return false;
+        const clock: @import("routing_budget.zig").RoutingBudget = .{
+            .io = self.control.deadline_io,
+            .deadline_ns = self.control.deadline_ns,
+        };
+        const delay = backoff_ms[self.owner_read_retries] * std.time.ns_per_ms;
+        if (clock.deadline_ns) |end| if (end -| clock.nowNs() <= delay) return false;
+        self.owner_read_retries += 1;
+        try clock.sleepNs(delay);
+        try self.control.ensureActive();
+        return true;
+    }
+
     fn lookupCaptured(self: *Builder, table: []const u8, key: []const u8, options: types.LookupOptions, observation_preimages: bool) !?reads.LookupResponse {
         try self.control.ensureActive();
         if (self.unpublished) return null;
@@ -452,14 +473,19 @@ const Builder = struct {
         opts.execution_io = self.control.deadline_io;
         opts.cancellation = self.control.cancellation;
         opts = try authorizedLookupOptions(self.control, self.alloc, table, opts);
-        const response = if (opts.include_primary_digest or observation_preimages)
-            self.source.lookupMutationPreimage(self.alloc, table, key, opts)
-        else
-            self.source.lookup(self.alloc, table, key, opts, .read_index);
-        return response catch |err| {
-            if (preparation_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs())) std.log.warn("preparation lookup failed catalog={} jobs={} work={d} class={s}", .{ opts.relational_integrity_catalog, opts.relational_integrity_jobs_json.len != 0, self.work.items.len, @errorName(err) });
-            return err;
-        };
+        while (true) {
+            const response = if (opts.include_primary_digest or observation_preimages)
+                self.source.lookupMutationPreimage(self.alloc, table, key, opts)
+            else
+                self.source.lookup(self.alloc, table, key, opts, .read_index);
+            return response catch |err| {
+                if (err == error.StorageReadTemporarilyUnavailable and
+                    (opts.relational_integrity_catalog or opts.include_primary_digest or observation_preimages) and
+                    try self.waitForOwnerRead()) continue;
+                if (preparation_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs())) std.log.warn("preparation lookup failed catalog={} jobs={} work={d} class={s}", .{ opts.relational_integrity_catalog, opts.relational_integrity_jobs_json.len != 0, self.work.items.len, @errorName(err) });
+                return err;
+            };
+        }
     }
 
     fn charge(self: *Builder, bytes: usize) !void {
@@ -3196,6 +3222,96 @@ test "distributed txn preparation pins one routing view and releases it" {
         try std.testing.expectEqual(@as(usize, 2), fixture.lookups);
     }
     try std.testing.expectEqual(@as(usize, 1), fixture.releases);
+}
+
+test "distributed txn preparation retries a recovering owner only inside the original read budget" {
+    const Fixture = struct {
+        const Io = std.Io;
+        const ms = std.time.ns_per_ms;
+        now_ns: i96 = 0,
+        waits: usize = 0,
+        calls: usize = 0,
+        unavailable: usize = 0,
+        failure: anyerror = error.StorageReadTemporarilyUnavailable,
+        deadline: u64 = 100 * ms,
+        cancel_during_wait: bool = false,
+        canceled: std.atomic.Value(bool) = .init(false),
+
+        fn now(ptr: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            std.debug.assert(clock == .awake);
+            return .fromNanoseconds(self.now_ns);
+        }
+
+        fn sleep(ptr: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.waits += 1;
+            self.now_ns += timeout.duration.raw.toNanoseconds();
+            if (self.cancel_during_wait) self.canceled.store(true, .release);
+        }
+
+        fn lookup(ptr: *anyopaque, _: Allocator, table: []const u8, key: []const u8, opts: types.LookupOptions, consistency: @import("../storage/read_consistency.zig").ReadConsistency) !?reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("parent", table);
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expectEqual(self.deadline, opts.execution_deadline_ns.?);
+            try std.testing.expect(opts.execution_io != null and opts.cancellation != null);
+            try std.testing.expectEqual(key.len == 0, opts.relational_integrity_catalog);
+            if (key.len != 0) try std.testing.expect(opts.include_primary_digest and opts.privacy_original);
+            if (self.calls <= self.unavailable) return self.failure;
+            return null;
+        }
+    };
+    const t = std.testing;
+    var fixture: Fixture = .{ .unavailable = 1 };
+    var vtable = t.io.vtable.*;
+    vtable.now = Fixture.now;
+    vtable.sleep = Fixture.sleep;
+    const clock: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+    var builder: Builder = .{
+        .alloc = t.allocator,
+        .metadata = &.{},
+        .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .scan = undefined, .query = undefined } },
+        .control = .{
+            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&clock),
+            .deadline_ns = fixture.deadline,
+            .cancellation = types.CancellationToken.fromAtomic(&fixture.canceled),
+        },
+    };
+    defer builder.deinit();
+    const catalog_read: types.LookupOptions = .{ .relational_integrity_catalog = true };
+    try t.expect(try builder.lookup("parent", "", catalog_read) == null);
+    try t.expectEqual(2, fixture.calls);
+    fixture.unavailable = 3;
+    try t.expect(try builder.lookup("parent", "row", .{}) == null);
+    try t.expectEqual(4, fixture.calls);
+    fixture.unavailable = 100;
+    try t.expectError(error.StorageReadTemporarilyUnavailable, builder.lookup("parent", "second", .{}));
+    try t.expectError(error.StorageReadTemporarilyUnavailable, builder.lookup("parent", "", catalog_read));
+    try t.expectEqual(7, fixture.calls);
+    try t.expectEqual(3, fixture.waits);
+    try t.expectEqual(42 * Fixture.ms, fixture.now_ns);
+
+    builder.owner_read_retries = 0;
+    for ([_]anyerror{ error.Forbidden, error.SqlRelationOwnerChanged, error.PreparedGenerationChanged, error.ConnectionResetByPeer, error.Timeout, error.CommitDecisionUnknown }) |err| {
+        fixture.failure = err;
+        try t.expectError(err, builder.lookup("parent", "", catalog_read));
+    }
+    try t.expectEqual(3, fixture.waits);
+    fixture.failure = error.StorageReadTemporarilyUnavailable;
+    fixture.now_ns = fixture.deadline - Fixture.ms;
+    try t.expectError(error.StorageReadTemporarilyUnavailable, builder.lookup("parent", "", catalog_read));
+    try t.expectEqual(3, fixture.waits);
+    fixture.now_ns = fixture.deadline;
+    try t.expectError(error.DeadlineExceeded, builder.lookup("parent", "", catalog_read));
+    fixture.deadline += 100 * Fixture.ms;
+    builder.control.deadline_ns = fixture.deadline;
+    fixture.cancel_during_wait = true;
+    const calls = fixture.calls;
+    try t.expectError(error.Canceled, builder.lookup("parent", "", catalog_read));
+    try t.expectEqual(calls + 1, fixture.calls);
+    try t.expectEqual(4, fixture.waits);
 }
 
 test "distributed txn primary prefetch retries transient owner reads once after draining the wave" {

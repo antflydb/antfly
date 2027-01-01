@@ -376,7 +376,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             check_lease_order: bool = true,
             calls: usize = 0,
             fn wait(_: *anyopaque, _: u64, _: []const u8) !void {}
-            fn capture(_: *anyopaque, group: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+            fn capture(_: *anyopaque, group: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
                 try std.testing.expectEqual(@as(u64, 7501), group);
                 return .{ .incarnation = 91, .term = 2, .applied_index = 2 };
             }
@@ -408,7 +408,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
         var bootstrap_barrier: BootstrapBarrier = .{ .source = &source, .expected_users = expected_users };
         const original_barrier = source.read_safety_barrier;
         defer source.read_safety_barrier = original_barrier;
-        source.read_safety_barrier = .{ .ptr = &bootstrap_barrier, .vtable = &.{ .wait_read_safe = BootstrapBarrier.wait, .capture_frozen = BootstrapBarrier.capture, .certify_completed_prefix = BootstrapBarrier.certify } };
+        source.read_safety_barrier = .{ .ptr = &bootstrap_barrier, .vtable = &.{ .wait_read_safe = BootstrapBarrier.wait, .try_capture_frozen = BootstrapBarrier.capture, .certify_completed_prefix = BootstrapBarrier.certify } };
         const certified = try source.attestSchemaBootstrapAtRoot(7501, "items", bootstrap_descriptor, inputs, bootstrap_scope, bootstrap_root, .{});
         try certified.verify(bootstrap_scope);
         try std.testing.expect(certified.preparation.value.position == null);
@@ -657,7 +657,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 certifications: usize = 0,
                 expected_minimum: u64 = 2,
                 fn wait(_: *anyopaque, _: u64, _: []const u8) !void {}
-                fn capture(ptr: *anyopaque, group: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+                fn capture(ptr: *anyopaque, group: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(@as(u64, 7501), group);
                     self.captures += 1;
@@ -684,7 +684,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             var barrier: Barrier = .{};
             const previous = source.read_safety_barrier;
             defer source.read_safety_barrier = previous;
-            source.read_safety_barrier = .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait, .capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate } };
+            source.read_safety_barrier = .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait, .try_capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate } };
             const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
             const root_key: local.storage_db_root_signing_identity.State = .{ .seed = @splat(9), .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
             const scope: attestation.RaftScope = .{
@@ -793,7 +793,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 source.schema_snapshot_retention = .{ .ptr = &retainer, .retain = Retainer.retain };
                 defer source.schema_snapshot_retention = null;
                 try std.testing.expectError(error.ReadSafetyBarrierUnavailable, control.attestSnapshotParent(alloc, request, scope, root_key));
-                source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate, .certify_completed_prefix = Barrier.certify };
+                source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .try_capture_frozen = Barrier.capture, .validate_frozen = Barrier.validate, .certify_completed_prefix = Barrier.certify };
                 // The query freeze must still reject a later quorum boundary;
                 // immutable-image authorization certifies actual completion 3.
                 barrier.reject_frozen = true;
@@ -917,7 +917,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 try std.testing.expectEqual(pins + 1, retainer.calls); // Recovery never repins CURRENT.
             }
             try std.testing.expectError(error.NotLeader, control.attest(scope, root_key));
-            source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .capture_frozen = Barrier.capture };
+            source.read_safety_barrier.vtable = &.{ .wait_read_safe = Barrier.wait, .try_capture_frozen = Barrier.capture };
             try std.testing.expectError(error.ReadSafetyBarrierUnavailable, control.attest(scope, root_key));
         }
         control.releaseForApply();
@@ -2060,7 +2060,7 @@ test "ordered history routed pages retain real images and discard failed final f
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.waits += 1;
         }
-        fn capture(_: *anyopaque, _: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+        fn capture(_: *anyopaque, _: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
             return .{ .incarnation = 1, .term = 1, .applied_index = 2 };
         }
         fn validate(ptr: *anyopaque, _: u64, _: read_gate.ReadSafetyBarrier.FrozenProof, _: ?u64, _: @import("antfly_cancellation").CancellationToken) !void {
@@ -2078,7 +2078,7 @@ test "ordered history routed pages retain real images and discard failed final f
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
-    var owners = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, fixture.catalog(), .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } });
+    var owners = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, fixture.catalog(), .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .try_capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } });
     defer owners.deinit();
     const descriptor: @import("kernel_owner_descriptor.zig").Descriptor = .{ .lsm_root_generation = 0, .identity = .{ .table_id = 1, .shard_id = 7, .range_id = 7 }, .schema_json = "{}", .indexes_json = "{}" };
     const history = @import("antfly_local_sources").api_local_table_writes.table_write_source;

@@ -2045,7 +2045,24 @@ pub fn routedGroupSnapshotUntil(
     key: []const u8,
     deadline_ns: ?u64,
 ) !RoutedGroupSnapshot {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, catalog.budget(deadline_ns));
+    return takeGroupSnapshot(alloc, try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, catalog.budget(deadline_ns)));
+}
+
+/// Initial discovery for a read. Once a route exists, further work has to
+/// validate that fence, including on another voter.
+pub fn routedGroupSnapshotForRead(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    key: []const u8,
+    request: @import("antfly_local_sources").api_operation.RequestContext,
+) !RoutedGroupSnapshot {
+    const budget = catalog.requestBudget(request);
+    return takeGroupSnapshot(alloc, try resolveReadRoute(alloc, catalog, table_name, .{ .key = key }, budget));
+}
+
+fn takeGroupSnapshot(alloc: std.mem.Allocator, owned: RouteResult) !RoutedGroupSnapshot {
+    var result = owned;
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| .{
@@ -2082,21 +2099,7 @@ pub fn routedGroupIdSnapshotWithBudget(
     group_id: u64,
     budget: RoutingBudget,
 ) !RoutedGroupSnapshot {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, budget);
-    defer result.deinit(alloc);
-    return switch (result) {
-        .found => |plan| .{
-            .route = plan.groups[0],
-            .metadata_group_id = plan.metadata_group_id,
-            .requires_statement_timeline = plan.requires_statement_timeline,
-            .statement_timeline = plan.statement_timeline,
-            .metadata_incarnation = plan.metadata_incarnation,
-            .catalog_revision = plan.catalog_revision,
-            .topology_epoch = plan.topology_epoch,
-        },
-        .not_found => .{ .route = null, .metadata_group_id = 0, .metadata_incarnation = null, .catalog_revision = 0, .topology_epoch = 0 },
-        .timed_out => error.CatalogRoutingSnapshotTimeout,
-    };
+    return takeGroupSnapshot(alloc, try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, budget));
 }
 
 /// Capture exact routes for an already-planned fanout. Request-scoped pinned
@@ -2867,20 +2870,23 @@ fn bindDecisionProjection(fence: *metadata_api.CatalogRouteFence, admitted_revis
     return true;
 }
 
-/// Only call at the catalog check before admitting a BEGIN. A stale owner
-/// cannot accept that route. GroupLeaderUnavailable carries the existing local
-/// and RPC proof that no proposal was sent. Never classify an apply failure,
-/// PREPARE or RESOLVE this way, even if it reports the same topology error.
+/// Only a catalog check before dispatch can certify that a fresh BEGIN
+/// created no state. An expired routing snapshot and a stale route both
+/// leave the coordinator free to try another voter within its budget.
+/// A later phase or a failed delivery cannot supply that evidence.
 pub fn catalogAdmissionFailure(is_begin: bool, err: anyerror) anyerror {
-    if (is_begin and err == error.TopologyChanged) return error.GroupLeaderUnavailable;
-    return err;
+    if (!is_begin) return err;
+    return switch (err) {
+        error.TopologyChanged, error.CatalogRoutingSnapshotTimeout => error.GroupLeaderUnavailable,
+        else => err,
+    };
 }
 
 /// The data owner samples the prefix before checking the catalog again.
 /// This is still pre-dispatch. Once proposal starts the same errors cannot
 /// certify that a fresh transaction left no state.
 pub fn validateRaftBegin(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, epoch: u64, budget: RoutingBudget) !void {
-    try budget.checkpoint();
+    budget.checkpoint() catch |err| return catalogAdmissionFailure(true, err);
     if (epoch != fence.topology_epoch) return error.GroupLeaderUnavailable;
     validateRaftDecision(source, table_name, fence, budget) catch |err| return catalogAdmissionFailure(true, err);
 }
@@ -3951,6 +3957,29 @@ fn resolveCatalogRoute(
     );
 }
 
+// A short catalog probe can end while a bounded read is still live.
+// Retry once before choosing a route. Never retry a missing key, a
+// changed generation or an authorization error. Preserve cancellation
+// inside the provider as well as around the attempt.
+fn resolveReadRoute(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    query: RouteQuery,
+    budget: RoutingBudget,
+) !RouteResult {
+    for (0..2) |attempt| {
+        var result: RouteResult = resolveCatalogRoute(alloc, catalog, table_name, query, budget) catch |err| switch (err) {
+            error.CatalogRoutingSnapshotTimeout => .timed_out,
+            else => return err,
+        };
+        errdefer result.deinit(alloc);
+        try budget.checkpoint();
+        if (result != .timed_out or budget.deadline_ns == null or attempt != 0) return result;
+    }
+    unreachable;
+}
+
 fn resolveCatalogRouteForValidation(
     alloc: std.mem.Allocator,
     catalog: CatalogSource,
@@ -4444,10 +4473,25 @@ pub fn routedSpanSnapshotUntil(
     deadline_ns: ?u64,
 ) !RoutedSpanSnapshot {
     const budget = catalog.budget(deadline_ns);
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .span = .{
-        .from_key = from_key,
-        .to_key = to_key,
-    } }, budget);
+    const query: RouteQuery = .{ .span = .{ .from_key = from_key, .to_key = to_key } };
+    return takeSpanSnapshot(alloc, try resolveCatalogRoute(alloc, catalog, table_name, query, budget), budget);
+}
+
+pub fn routedSpanSnapshotForRead(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    from_key: []const u8,
+    to_key: []const u8,
+    request: @import("antfly_local_sources").api_operation.RequestContext,
+) !RoutedSpanSnapshot {
+    const budget = catalog.requestBudget(request);
+    const query: RouteQuery = .{ .span = .{ .from_key = from_key, .to_key = to_key } };
+    return takeSpanSnapshot(alloc, try resolveReadRoute(alloc, catalog, table_name, query, budget), budget);
+}
+
+fn takeSpanSnapshot(alloc: std.mem.Allocator, owned: RouteResult, budget: RoutingBudget) !RoutedSpanSnapshot {
+    var result = owned;
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| try RoutedSpanSnapshot.fromPlanUntil(alloc, plan, budget),
@@ -5727,6 +5771,8 @@ fn consumerTests() type {
             try std.testing.expectError(error.TopologyChanged, validateRaftDecision(source, "rows", fence, source.budget(null)));
             try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch, source.budget(null)));
             try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch +% 1, source.budget(null)));
+            try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch, source.budget(0)));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, validateRaftDecision(source, "rows", fence, source.budget(0)));
             try std.testing.expectError(error.GroupLeaderUnavailable, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .begin));
             try std.testing.expectError(error.TopologyChanged, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .ordinary));
             // The kernel owner validates under its writer lease. The changed

@@ -78,8 +78,8 @@ class EmbeddingProbe:
     text = "provider work spanning a shard ownership change"
     index = "worker_vectors"
     document = "worker-probe"
-    stale_vector = [1.0, 0.0, 0.0]
-    replacement_vector = [0.0, 1.0, 0.0]
+    stale_vector = (1.0, 0.0, 0.0)
+    replacement_vector = (0.0, 1.0, 0.0)
 
     def __init__(self):
         self.first_call = threading.Event()
@@ -173,22 +173,34 @@ class EmbeddingProbe:
             "limit": 10,
         }
         last = None
-        while time.monotonic() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 status, body = json_request(
-                    api + "/db/v1/tables/placed/query", "POST", query
+                    api + "/db/v1/tables/placed/query",
+                    "POST",
+                    query,
+                    timeout=min(8, remaining),
                 )
                 last = status, body
                 if status == 200:
-                    result = json.loads(body)["responses"][0]
-                    keys = [
-                        hit["_id"] for hit in (result.get("hits") or {}).get("hits", [])
-                    ]
-                    if result["status"] == 200 and (self.document in keys) == expected:
-                        return
+                    (result,) = json.loads(body)["responses"]
+                    status = result["status"]
+                    if status == 200:
+                        hits = (result.get("hits") or {}).get("hits")
+                        assert isinstance(hits, list), result
+                        found = any(hit["_id"] == self.document for hit in hits)
+                        # The replacement can take time to index. Observing
+                        # the old owner's result even once violates its fence.
+                        if not expected:
+                            assert not found, f"Observed stale vector on {api}"
+                            return
+                        if found:
+                            return
+                if status not in (200, 503, 504):
+                    raise AssertionError(f"Vector query rejected on {api}: {last}")
             except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
                 last = err
-            time.sleep(0.15)
+            time.sleep(min(0.15, max(0, deadline - time.monotonic())))
         raise AssertionError(
             f"Vector visibility on {api} differed from {expected}: {last}"
         )
@@ -338,9 +350,11 @@ class EmbeddingProbe:
             "The delayed provider response was never delivered"
         )
 
-        for api in apis.values():
-            self.wait_for_vector(api, self.replacement_vector, True)
-            self.wait_for_vector(api, self.stale_vector, False)
+        # Check the resumed voter first. A later successful repair cannot
+        # undo an observable publication by the suspended worker.
+        for node in (owner, *others):
+            self.wait_for_vector(apis[node], self.stale_vector, False)
+            self.wait_for_vector(apis[node], self.replacement_vector, True)
         for key in acknowledged:
             row = read_row(self.successor_node, key)
             assert row["count"] == int(key.rsplit("-", 1)[1]), (key, row)
@@ -355,6 +369,9 @@ class EmbeddingProbe:
                     assert row["count"] == int(key.rsplit("-", 1)[1]), (key, row)
                     found = True
             visible += int(found)
+        # Recheck after the strong row reads to catch a delayed publication.
+        for api in apis.values():
+            self.wait_for_vector(api, self.stale_vector, False)
         print(
             f"Worker moved from voter {owner} to {self.successor_node} in "
             f"{takeover_gap:.2f}s, with {suspended_writes} writes acknowledged "

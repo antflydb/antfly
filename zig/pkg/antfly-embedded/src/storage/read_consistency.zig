@@ -105,7 +105,11 @@ pub const ReadSafetyBarrier = struct {
         /// may replace a preparatory wait only when validate_frozen will
         /// obtain a fresh quorum proof both before and after the owner read.
         try_capture_raft: ?*const fn (*anyopaque, u64) anyerror!?FrozenProof = null,
-        capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
+        /// Storage publication is already frozen. Never wait for a lock that
+        /// an applier can hold while waiting for that fence. Null means busy:
+        /// release the fence and retry. A missing prefix is ReadUnavailable
+        /// and may require fresh admission to repair the replica.
+        try_capture_frozen: ?*const fn (*anyopaque, u64) anyerror!?FrozenProof = null,
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Revalidate a retained immutable image against its original prefix.
         validate_retained: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
@@ -117,6 +121,12 @@ pub const ReadSafetyBarrier = struct {
         /// today's moving commit tip. Returns the ACTUAL completed boundary.
         certify_completed_prefix: ?*const fn (*anyopaque, u64, u64, u64, Position, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!FrozenProof = null,
     };
+
+    /// Callers without a nonblocking capture loop still require a proof.
+    pub fn captureFrozen(self: ReadSafetyBarrier, group: u64) !FrozenProof {
+        const capture = self.vtable.try_capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
+        return (try capture(self.ptr, group)) orelse error.ReadUnavailable;
+    }
 
     pub fn validateRetainedProof(self: ReadSafetyBarrier, group: u64, proof: FrozenProof, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
         return self.validateRetainedPosition(group, proof, deadline, cancellation, .prefix);

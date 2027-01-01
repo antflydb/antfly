@@ -27,8 +27,114 @@ import pytest
 from blake3 import blake3
 
 import encryption_qualification as migration
+from recovery_files import log_positions
 from recovery import operation_control
 from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_protected_voter_fixture_binds_the_complete_backend_policy(backend):
+    import test_backup_restore as backup
+
+    options = backup._protected_voter(
+        backend, auth_enabled=True, owner_volume=True
+    ).values[0]
+    assert options == {
+        "backend": backend,
+        "protect_primary": True,
+        "protect_raft_transfer": backend == "raft",
+        "protect_raft_wal": backend == "raft",
+        "protect_quepaxa_replica": backend == "quepaxa",
+        "auth_enabled": True,
+        "owner_volume": True,
+    }
+    with pytest.raises(TypeError, match="enroll_store_roots"):
+        backup._protected_voter(backend, enroll_store_roots=True)
+    with pytest.raises(TypeError, match="protect_primary"):
+        backup._protected_voter(backend, protect_primary=False)
+    other = "quepaxa" if backend == "raft" else "raft"
+    with pytest.raises(ValueError, match="retain its backend"):
+        backup._protected_voter(backend, data_backend=other)
+
+
+def test_protected_voter_fixture_cannot_substitute_for_standby():
+    with pytest.raises(ValueError, match="voter backend"):
+        migration.VoterAdapter("hot_standby").protected_options()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_voter_restart_rejection_reports_only_changed_control_roles(
+    tmp_path, monkeypatch, backend
+):
+    import voter_qualification as voter
+
+    root = tmp_path.resolve()
+    name = "group-112233/table-db"
+    table = root / name
+    journal = table / "change_journal"
+    journal.mkdir(parents=True)
+    content = b"private-key-control"
+    receipt = {"sha256": hashlib.sha256(content).hexdigest()}
+    stores = {name: receipt, name + "/change_journal": receipt}
+    for member in stores:
+        for file in ("directory.key", "wal.protection"):
+            (root / member / file).write_bytes(content)
+    plan = root / "stopped-plan"
+    plan.write_text(json.dumps({"storage_modes": stores}))
+    target = SimpleNamespace(backend=backend)
+    controller = voter._RollingRewrap(target, 6, {}, None)
+    controller.operation = dict(
+        spec=dict(
+            root=str(root),
+            plan=str(plan),
+            plan_sha256=hashlib.sha256(plan.read_bytes()).hexdigest(),
+        ),
+        limits={"max_bytes": 4096},
+    )
+    assert controller._changed_controls(stores) == {}
+    (table / "directory.key").write_bytes(b"different-key-control")
+    (journal / "wal.protection").unlink()
+    (journal / "wal.protection").symlink_to(table / "wal.protection")
+    changed = {"directory.key": {"table": 1}, "wal.protection": {"journal": 1}}
+    assert controller._changed_controls(stores) == changed
+    calls = []
+
+    def reopen(action):
+        calls.append(action)
+        if action == "advance":
+            controller.failure = [["ValueError", [["operation_voter.py", 1204]]]]
+            return None
+        assert action == "status"
+        return {"error": "rejected"}
+
+    controller.reopen = reopen
+    monkeypatch.setattr(voter, "serve_voter_observer", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(voter.backup, "wait_until", lambda poll, **kw: poll())
+    with pytest.raises(AssertionError) as failure:
+        controller.finish(stores)
+    assert calls == ["advance", "status"]
+    message = str(failure.value)
+    assert "unverified voter restart" in message and "rejected" in message
+    assert "operation_voter.py" in message and "journal" in message
+    for private in (str(root), "112233", receipt["sha256"], "key-control"):
+        assert private not in message
+    plan.write_text("changed")
+    assert controller._changed_controls(stores) == {"plan": "changed"}
+
+
+def test_voter_observer_redacts_unavailable_capture(monkeypatch):
+    import voter_qualification as voter
+
+    def capture(*args, **kwargs):
+        raise ValueError("private capture value")
+
+    monkeypatch.setattr(voter, "capture_voters", capture)
+    monkeypatch.setattr(voter.backup, "wait_until", lambda poll, **kw: poll())
+    controller = voter._RollingRewrap(None, 6, {}, None)
+    with pytest.raises(AssertionError) as failure:
+        controller.observe()
+    assert "ValueError" in str(failure.value)
+    assert "private capture value" not in str(failure.value)
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
@@ -114,6 +220,108 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         current.audit(target, ring)
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "assignment",
+        "plan",
+        "voter",
+        "revision",
+        "projection",
+        "published",
+        "receipt",
+    ],
+)
+def test_cancelled_restore_requires_the_original_plan_and_each_voter_receipt(
+    tmp_path, monkeypatch, backend, fault
+):
+    import voter_qualification as voter
+
+    target = SimpleNamespace(
+        backend=backend,
+        data_node_ids=[4, 5, 6],
+        metadata_admin_urls=["first", "owner"],
+        wait_for_metadata_work_owner=lambda: 1,
+    )
+    case = voter.Migration(
+        migration.Workload("document"),
+        migration.Evidence(backend, "document"),
+        controller=tmp_path,
+    )
+    case.source_topology = (1, {11, 12, 13})
+    groups = {31, 32, 33}
+    plan = dict(id=list(struct.pack("<QQ", 7, 1)), cohort_digest=[4] * 32)
+    projection = hashlib.sha256(
+        json.dumps(plan, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    def assigned(cluster, owner, job_id, node):
+        assert cluster is target and (owner, job_id) == (2, "7")
+        return dict(
+            catalog=(2, "a" * 32),
+            staging=(7, 1),
+            plan_digest="05" * 32 if node == 6 and fault == "plan" else "03" * 32,
+            cohort_digest="04" * 32,
+            projection_sha256=projection,
+            targets={1: (2, groups, "a" * 64, None)},
+            assignments={
+                (3 if node == 6 and fault == "assignment" else 2, group)
+                for group in groups
+            },
+        )
+
+    calls = []
+
+    def observe(url, **kwargs):
+        assert url == "owner/internal/v1/catalog/restore-staging-authority"
+        request = kwargs["json"]
+        node, group = request["node_id"], request["receipt"]["owner_group"]
+        assert request["plan_id"] == plan["id"] and request["include_plan"]
+        calls.append((node, group))
+        change = fault if (node, group) == (6, 33) else None
+        current = dict(plan, altered=True) if change == "projection" else plan
+        response = dict(
+            node_id=5 if change == "voter" else node,
+            plan_id=plan["id"],
+            metadata_group_id=2,
+            metadata_incarnation="a" * 32,
+            progress=dict(
+                state="canceled",
+                revision=8 if change == "revision" else 7,
+                published_owners=int(change == "published"),
+            ),
+            job_json=json.dumps(dict(plan=current, plan_digest=[3] * 32)),
+            receipt=[34 if change == "receipt" else group] * 32,
+        )
+        return SimpleNamespace(status_code=200, json=lambda: response)
+
+    monkeypatch.setattr(voter.backup, "_wait_for_private_restore_plan", assigned)
+    monkeypatch.setattr(voter.backup, "internal_service_headers", dict)
+    monkeypatch.setattr(voter.backup, "wait_until", lambda probe, **_: probe())
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        case._pin_cancelled_groups(target, dict(job_id="7", attempt_id=2))
+        case._cancelled_receipts(target, SimpleNamespace(post=observe))
+    if fault in ("assignment", "plan"):
+        assert not calls
+        return
+    assert calls == [
+        (node, group) for node in target.data_node_ids for group in sorted(groups)
+    ]
+    if fault:
+        assert not hasattr(case, "raft_cancellation") and not case.evidence.observations
+    elif backend == "raft":
+        # A private apply projection cannot become a voting primary.
+        assert not case.cancelled_groups
+        assert case.raft_cancellation == dict(
+            plan_blake3="03" * 32, job_id="7", revision=7, groups=sorted(groups)
+        )
+    else:
+        assert case.cancelled_groups == dict.fromkeys(target.data_node_ids, groups)
+        assert case.evidence.observations["cancelled_owners"]["assignments"] == 9
+
+
 @pytest.mark.parametrize(
     "fault",
     (
@@ -128,6 +336,10 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         "changed-data",
         "changed-wal",
         "extra-archive",
+        "changed-cancelled",
+        "unknown-projection",
+        "unverified-projection",
+        "foreign-owner",
     ),
 )
 def test_raft_departure_reconciles_retained_image_and_drained_disk(
@@ -173,8 +385,39 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
     (session / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
     cut = voter._PrimaryCut(root, (42,), stores)
     destination = tmp_path / "departing-voter"
-    departure = voter._RaftDeparture.retain(6, cut, destination, files)
+    cancelled = data.parent / "group-37"
+    cancelled.mkdir()
+    old = cancelled / "directory.key"
+    old.write_bytes(b"cancelled")
+    files[old] = voter.file_sha256(old)
+    target.process_env = {"ANTFLY_RAFT_DATA_KEYRING": "apply-ring"}
+    authority = dict(
+        node=6,
+        plan_blake3="1" * 64,
+        job_id="101",
+        revision=4,
+        groups=[36, 37],
+    )
+
+    def verify(cli, path, owner, keyring, identifier):
+        assert cli == binary and path == cancelled
+        assert owner == f"antfly/data-raft/apply/v1/{identity[12:28].hex()}/group-37"
+        assert keyring == "apply-ring" and identifier == "test"
+        return dict(sha256="4" * 64 if fault == "foreign-owner" else files[old].hex())
+
+    monkeypatch.setattr(voter.backup, "_verify_directory_key", verify)
+    if fault == "unverified-projection":
+        del files[old]
+    if fault in ("foreign-owner", "unverified-projection"):
+        with pytest.raises(AssertionError):
+            voter._RaftDeparture.retain(target, 6, cut, destination, files, authority)
+        assert not destination.exists()
+        return
+    departure = voter._RaftDeparture.retain(
+        target, 6, cut, destination, files, authority
+    )
     assert departure.archive.digest == cut.digest
+    assert departure.binding["cancelled_apply"] == dict(authority, retained=[37])
     assert not voter._retirement_settled(root)
     trash = root / ".antfly-drop-trash"
     trash.mkdir()
@@ -205,6 +448,10 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
         (destination / wal.relative_to(root) / "directory.key").write_bytes(b"other")
     elif fault == "extra-archive":
         shutil.copytree(session, destination / "extra")
+    elif fault == "changed-cancelled":
+        old.write_bytes(b"changed")
+    elif fault == "unknown-projection":
+        shutil.copytree(cancelled, data.parent / "group-99")
 
     def audit(cluster, successor, copies):
         assert cluster is target and successor == ring
@@ -225,8 +472,14 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
 
     monkeypatch.setattr(voter, "_audit_successor", audit)
     if fault is not None:
-        with pytest.raises((ValueError, AssertionError)):
+        with pytest.raises((ValueError, AssertionError)) as rejected:
             departure.audit(target, ring)
+        if fault == "unknown-projection":
+            assert rejected.value.args == (
+                "unexpected Raft departure copy",
+                "drained",
+                {"missing": {}, "extra": {"group_apply": 1}, "unenrolled": {}},
+            )
         return
     result = departure.audit(target, ring)
     assert departure.binding.items() <= result.items()
@@ -310,8 +563,44 @@ encryption_operation.run = observe
     assert (tmp_path / "published").exists() == (mode in {"submit", "retry"})
 
 
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {},
+        {"error": "partial"},
+        {"status": None},
+        {"status": "200"},
+        {"status": 200.0},
+        {"status": 403},
+        {"status": 503},
+        {"status": 200, "error": "unavailable"},
+        {"status": 200, "resolved_indexes": "prefix-index"},
+        {"status": 200, "hits": {"hits": {}}},
+        {"status": 200, "hits": {"hits": [{}]}},
+    ],
+)
+def test_incomplete_index_response_cannot_prove_presence_or_absence(partial):
+    page = {"resolved_indexes": ["index"], "hits": {"hits": []}}
+    valid = dict(page, status=200)
+    assert migration.document_index_ids({"responses": [valid]}, "index") == []
+    for hits in ([], [{"_id": "new"}]):
+        valid = dict(valid, hits={"hits": hits})
+        incomplete = {"responses": [valid, page | partial]}
+        assert migration.document_index_ids(incomplete, "index") is None
+        if "resolved_indexes" not in partial:
+            assert migration.document_index_ids(incomplete, None) is None
+
+
+def test_index_probe_requires_a_successful_envelope_and_at_least_one_page():
+    empty = {"status": 200, "resolved_indexes": ["index"], "hits": {"hits": []}}
+    for payload in ({}, {"responses": []}, {"responses": [empty], "error": "partial"}):
+        assert migration.document_index_ids(payload, "index") is None
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
-@pytest.mark.parametrize("fault", [None, "missing", "duplicate", "stale", "wrong"])
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "duplicate", "stale", "wrong", "no-content", "partial"]
+)
 def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
     # No database is needed to check how a serving endpoint's exact lookup
     # is interpreted. A stale hit must not count as a successful rejoin.
@@ -341,7 +630,13 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
             found *= 2
         if body == "old" and fault == "stale":
             found = ["a"]
-        response = SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+        status = 200
+        if body == "old":
+            if fault == "no-content":
+                status = 204
+            if fault == "partial":
+                status = 206
+        response = SimpleNamespace(status_code=status, raise_for_status=lambda: None)
         if relational:
             value = "wrong" if fault == "wrong" else body
             response.text = "\n".join(
@@ -351,6 +646,7 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
             response.json = lambda: {
                 "responses": [
                     {
+                        "status": 200,
                         "resolved_indexes": []
                         if fault == "wrong" and body == "old"
                         else [migration.VOTER_TEXT_INDEX],
@@ -454,8 +750,16 @@ def test_preseed_probe_withdrawal_stops_before_next_request(monkeypatch, boundar
     assert len(calls) == stop
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "stale", "unresolved", "redirect"])
-def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
+@pytest.mark.parametrize(
+    "schema_version,fault",
+    [
+        (version, fault)
+        for version in (None, 0)
+        for fault in (None, "missing", "stale", "unresolved", "redirect")
+    ]
+    + [(0, "boolean_epoch"), (17, "wrong_epoch"), (17, None)],
+)
+def test_incoming_index_requires_all_local_groups(monkeypatch, schema_version, fault):
     import voter_qualification as voter
 
     endpoint = "http://incoming/db/v1"
@@ -474,17 +778,44 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
     )
 
     def post(url, **options):
-        body = options["json"]["full_text_search"]["match"]["text"]
+        payload = options["json"]
+        relational = schema_version is not None
+        route = "rows/query" if relational else "query"
+        local = url != f"{endpoint}/tables/reports/{route}"
+        if relational:
+            query = payload["_relational_query"] if local else payload
+            (body,) = query["lower"]["values"]
+            assert query == {
+                "index": "by_body",
+                "schema_version": schema_version,
+                "fields": ["body"],
+                "limit": 2,
+                "lower": {"values": [body]},
+                "upper": {"values": [body]},
+            }
+            if local:
+                assert payload == {
+                    "fields": ["body"],
+                    "limit": 2,
+                    "exclusive_to": True,
+                    "_relational_query": query,
+                }
+        else:
+            body = payload["full_text_search"]["match"]["text"]
         found = [key for key, row in rows.items() if body == row["body"]]
         indexes = [migration.VOTER_TEXT_INDEX]
-        if url != endpoint + "/tables/reports/query":
+        epoch, cursor = schema_version, "index-cursor"
+        if local:
             assert options["allow_redirects"] is False
             assert options["headers"]["service"] == "local"
-            assert options["headers"]["X-Antfly-Resolved-Indexes"] == "1"
+            assert options["headers"]["Authorization"] is None
+            if not relational:
+                assert options["headers"]["X-Antfly-Resolved-Indexes"] == "1"
             group = int(url.split("/groups/")[1].split("/")[0])
+            suffix = "documents" if relational else "query"
             assert (
                 url
-                == f"http://incoming/internal/v1/groups/{group}/tables/physical%3Areports/query"
+                == f"http://incoming/internal/v1/groups/{group}/tables/physical%3Areports/{suffix}"
             )
             calls.append((group, body))
             if group == 2:
@@ -492,12 +823,35 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
                     return SimpleNamespace(status_code=307)
                 if fault == "missing":
                     found = []
+                if fault == "wrong_epoch":
+                    epoch = 0
+                if fault == "boolean_epoch":
+                    epoch = False
+                if fault == "unresolved":
+                    cursor = None
                 if body == "retired":
                     if fault == "stale":
                         found = ["8"]
                     if fault == "unresolved":
                         indexes = []
+        if relational:
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                text="\n".join(
+                    json.dumps(
+                        dict(
+                            _id=key,
+                            row={"body": body},
+                            schema_version=epoch,
+                            cursor=cursor,
+                        )
+                    )
+                    for key in found
+                ),
+            )
         page = {
+            "status": 200,
             "resolved_indexes": indexes,
             "hits": {"hits": [{"_id": key} for key in found]},
         }
@@ -515,7 +869,7 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
             (42, {1, 2, 3}),
             "reports",
             rows,
-            schema_version=None,
+            schema_version=schema_version,
             absent=("retired",),
         )
 
@@ -531,27 +885,6 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
             for group, key in enumerate("08z", 1)
             for term in ("current" + key, "retired")
         ]
-
-
-def test_relational_index_receipt_does_not_claim_voter_local_reads(monkeypatch):
-    import voter_qualification as voter
-
-    def probe(post, url, rows, **options):
-        assert url == "incoming/db/v1/tables/reports"
-        assert options["schema_version"] == 0 and options["absent"] == ("old",)
-        return sorted(rows)
-
-    monkeypatch.setattr(voter, "assert_index_rows", probe)
-    assert voter._probe_voter_indexes(
-        SimpleNamespace(post=None),
-        "incoming/db/v1",
-        None,
-        (42, {1, 2, 3}),
-        "reports",
-        {"a": {"body": "current"}},
-        schema_version=0,
-        absent=("old",),
-    ) == (["a"], 0)
 
 
 @pytest.mark.parametrize(
@@ -844,12 +1177,86 @@ def test_voter_sql_diagnostic_only_discloses_recognized_categories(message, cate
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 55000{detail}"
 
 
+def test_voter_sql_boundary_reports_only_new_complete_error_markers(tmp_path):
+    from retained_statement_qualification import _StatementFailure
+
+    callback = b"runtime callback returned untransportable error method="
+    boundary = b"runtime boundary unclassified error="
+    sql = b"SQL execution internal failure err="
+    log = tmp_path / "owner"
+    log.write_bytes(b"error: " + callback + b"stale err=Previous\n")
+    start = tuple(log_positions([log]))
+    with log.open("ab") as stream:
+        stream.write(b"warning: " + sql + b"RuntimeBoundaryFailure\n")
+        stream.write(b"error: " + callback + b"open_read err=OwnerBusy\r\n")
+        stream.write(
+            b'{"ts":"2027-01-01T12:34:56Z","level":"err","scope":"default","msg":"'
+            + callback
+            + b'admit err=RetryLater"}\n'
+        )
+        stream.write(
+            b"2027-01-01T12:34:56Z debug [default] " + boundary + b"CutExpired\n"
+        )
+        stream.write(
+            b"2027-01-01T12:34:56Z err   [default] "
+            + callback
+            + b"open_read err=OwnerBusy\n"
+        )
+        stream.write(b"error: " + callback + b"scan err=Closed\n")
+    failure = _StatementFailure(
+        "relational",
+        "capture",
+        SimpleNamespace(
+            status_code=500, json=lambda: {"code": "XX000", "message": "private"}
+        ),
+        start,
+    )
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "relational capture HTTP 500 SQLSTATE XX000 (RuntimeBoundaryFailure,"
+        "observed=boundary/CutExpired,observed=callback/admit/RetryLater,"
+        "observed=callback/open_read/OwnerBusy)"
+    )
+
+
+def test_voter_sql_boundary_rejects_embedded_or_malformed_diagnostics(tmp_path):
+    from retained_statement_qualification import _StatementFailure
+
+    log = tmp_path / "owner"
+    log.touch()
+    start = tuple(log_positions([log]))
+    callback = b"runtime callback returned untransportable error method="
+    with log.open("ab") as stream:
+        stream.write(b"query=SQL execution internal failure err=Private\n")
+        stream.write(b"warning: SQL execution internal failure err=Private sql=data\n")
+        stream.write(b"query=" + callback + b"user err=Secret\n")
+        stream.write(b"error: " + callback + b"priv/ate err=Secret\n")
+        stream.write(b"error: " + callback + b"a" * 81 + b" err=Secret\n")
+        stream.write(b"error: " + callback + b"user err=Private key=data\n")
+        stream.write(b"error: " + callback + b"user err=private\n")
+        stream.write(b"debug: runtime boundary unclassified error=" + b"X" * 81 + b"\n")
+        stream.write(
+            b'{"ts":"2027-01-01T12:34:56Z","level":"err","scope":"default","msg":"'
+            + callback
+            + b'user err=Secret","sql":"more"}\n'
+        )
+        stream.write(b"error: " + callback + b"user err=Incomplete")
+    failure = _StatementFailure(
+        "document",
+        "capture",
+        SimpleNamespace(status_code=500, json=lambda: {"code": "XX000"}),
+        start,
+    )
+    assert not failure.retry_capture
+    assert str(failure) == "document capture HTTP 500 SQLSTATE XX000"
+
+
 def test_voter_cancellation_reports_only_new_complete_stage_markers(tmp_path):
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     log = tmp_path / "log"
     log.write_bytes(b"warning: managed_read_failure stage=owner class=Timeout\n")
-    start = tuple(_log_positions([log]))
+    start = tuple(log_positions([log]))
     with log.open("ab") as stream:
         stream.write(b"warning: managed_read_failure stage=endpoint class=Timeout\n")
         stream.write(b"managed_read_failure stage=admission class=DeadlineExceeded\r\n")
@@ -917,7 +1324,7 @@ def test_voter_uncertain_outcome_is_terminal_and_sanitized(message, category):
 def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
     from datetime import timedelta
 
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     response = SimpleNamespace(
         elapsed=timedelta(milliseconds=753),
@@ -932,7 +1339,7 @@ def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
     log = tmp_path / "log"
     marker = b"implicit SQL failure stage="
     log.write_bytes(marker + b"commit phase=active mutation=false err=Stale\n")
-    start = tuple(_log_positions([log]))
+    start = tuple(log_positions([log]))
     with log.open("ab") as file:
         file.write(
             marker + b"commit phase=deciding mutation=false err=DeadlineExceeded\n"
@@ -954,7 +1361,7 @@ def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
 def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
     tmp_path,
 ):
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     response = SimpleNamespace(
         status_code=409,
@@ -963,7 +1370,7 @@ def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
     marker = b"scoped SQL admission failure stage="
     path = tmp_path / "log"
     path.write_bytes(marker + b"admit err=TooOld\n")
-    start = tuple(_log_positions([path]))
+    start = tuple(log_positions([path]))
     with path.open("ab") as stream:
         stream.write(marker + b"session err=DeadlineExceeded\r\n")
         stream.write(marker + b"session err=DeadlineExceeded\n")
@@ -993,7 +1400,7 @@ def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
 
 
 def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     response = SimpleNamespace(
         status_code=409,
@@ -1005,7 +1412,7 @@ def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
     paths = (file, rotated)
     for path in paths:
         path.write_bytes(marker + b"Stale cleanup=Private\n")
-    start = tuple(_log_positions(paths))
+    start = tuple(log_positions(paths))
     rotated.rename(tmp_path / "old")
     rotated.write_bytes(marker + b"Rotated cleanup=Private\n" * 10)
     with file.open("ab") as stream:
@@ -1426,6 +1833,316 @@ def _reader_reply(status=200, **body):
     )
 
 
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+@pytest.mark.parametrize(
+    "reply", ("accepted", "unknown", "timeout", "rejected", "existing", "unresolved")
+)
+def test_replacement_requires_clear_matching_metadata_in_one_poll(
+    backend, reply, monkeypatch
+):
+    from contextlib import ExitStack
+
+    import test_backup_restore as backup
+    import test_scaling
+
+    pending, unsafe, removed, unavailable = set(), set(), set(), set()
+    mismatch = {}
+    puts = []
+    admins = ["first", "second", "third"]
+    groups = {31, 32}
+
+    def snapshot(peer, **_):
+        return {
+            "stores": [{"node_id": 7}],
+            "reallocation_request": {"request_id": 9} if peer in pending else None,
+            "placement_intents": [
+                {
+                    "record": {"group_id": group, "local_node_id": node},
+                    "serving_state": "serving",
+                }
+                for group in groups
+                for node in (4, 5, 7)
+                if not (peer in removed and group == 32 and node == 7)
+            ],
+        }
+
+    def progress(url, **_):
+        peer = admins.index(url.split("/", 1)[0])
+        if peer in unavailable:
+            raise backup.requests.Timeout()
+        status = {
+            "node_id": 6,
+            "type": "remove",
+            "phase": "complete"
+            if (puts and reply not in ("rejected", "unresolved")) or reply == "existing"
+            else "active",
+            "safe_to_terminate": peer not in unsafe,
+            "pending_groups": [],
+        }
+        if peer == 1:
+            status.update(mismatch)
+        return SimpleNamespace(ok=True, json=lambda: status)
+
+    def submit(urls, method, path, **kwargs):
+        puts.append((method, path))
+        assert puts == [("PUT", "/internal/v1/nodes/6/shutdown")]
+        if reply == "timeout":
+            raise backup.requests.Timeout()
+        response = backup.requests.Response()
+        response.status_code = {"unknown": 503, "unresolved": 503, "rejected": 409}.get(
+            reply, 202
+        )
+        response._content = b""
+        test_scaling._raise_for_metadata_mutation(response, operation="replace")
+
+    frontend = ("replacement", None, object())
+    cluster = SimpleNamespace(
+        backend=backend,
+        data_node_ids=range(4, 7),
+        metadata_admin_urls=admins,
+        metadata_snapshot=snapshot,
+        additional_data_frontend=lambda **_: nullcontext(frontend),
+        _enroll_store_roots=lambda nodes: None,
+        debug_logs=lambda: "",
+    )
+    drain = backup._VoterDrain(cluster, groups)
+    drain.diagnostics = lambda: ""
+
+    def poll(predicate, *, timeout_s, **_):
+        if timeout_s == 30:
+            return predicate()
+        assert timeout_s == 120
+        assert puts and reply != "rejected"
+        for change in (
+            {"node_id": 5},
+            {"type": "restart"},
+            {"phase": "not_found"},
+            {"pending_groups": [32]},
+        ):
+            mismatch.update(change)
+            assert not predicate()
+            assert not drain.placements
+            mismatch.clear()
+        # Serving replacement and zero shutdown debt can precede the
+        # replicated clear. Rotating the lagging peer must not combine
+        # receipts from different polls into one successful handoff.
+        for delayed, peer in (
+            (pending, 0),
+            (pending, 1),
+            (unavailable, 2),
+            (removed, 1),
+            (unsafe, 0),
+        ):
+            delayed.add(peer)
+            assert not predicate()
+            assert not drain.placements
+            delayed.clear()
+        return predicate()
+
+    monkeypatch.setattr(backup, "wait_until", poll)
+    monkeypatch.setattr(backup.requests, "get", progress)
+    monkeypatch.setattr(backup, "internal_service_headers", lambda: {})
+    monkeypatch.setattr(test_scaling, "_metadata_mutation_once", submit)
+    with ExitStack() as stack:
+        if reply in ("rejected", "unresolved"):
+            expected = (
+                pytest.raises(test_scaling.MetadataMutationRejected)
+                if reply == "rejected"
+                else pytest.raises(
+                    pytest.fail.Exception, match="submission error: HTTPError"
+                )
+            )
+            with expected:
+                drain.replace_voter(stack, 0, 6)
+            assert len(puts) == 1
+            assert not drain.placements
+            return
+        assert drain.replace_voter(stack, 0, 6) == frontend
+    assert len(puts) == (0 if reply == "existing" else 1)
+    assert drain.placements == [
+        [[group, node] for group in sorted(groups) for node in (4, 5, 7)]
+    ]
+
+
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+@pytest.mark.parametrize(
+    "fault, reason",
+    [
+        ("cleartext", "cleartext found"),
+        ("drain", "voter drain failed"),
+        ("quorum", "lost surviving quorum"),
+        ("drained-cleartext", "cleartext found"),
+        (None, "reached stopped plan"),
+    ],
+)
+def test_relational_rewrap_recovers_and_drains_before_planning(
+    tmp_path, monkeypatch, backend, fault, reason
+):
+    import signal
+    from unittest.mock import Mock
+
+    import voter_qualification as voter
+
+    workload = migration.Workload("relational")
+    case = voter.Migration(
+        workload, migration.Evidence(backend, "relational"), tmp_path
+    )
+    case.cancelled_groups = {}
+    root = tmp_path / "cluster"
+    replica = root / "data-4-replicas"
+    staged = replica / "group-42/table-db/indexes/by_body/wal/index.tmp-7"
+    staged.parent.mkdir(parents=True)
+    marker = b"private relational value"
+    staged.write_bytes(marker if fault == "cleartext" else b"staged")
+    published = staged.with_name("index")
+    published.write_bytes(b"published")
+    original, writer = Mock(), Mock()
+    original.poll.return_value = writer.poll.return_value = None
+    controller = Mock()
+    target = SimpleNamespace(
+        backend=backend,
+        root=root,
+        _data_volume=lambda node: root,
+        process_env={f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING": root / "before"},
+        data_node_ids=(4, 5, 6),
+        data_procs=[original, Mock(), Mock()],
+        data_api_urls=("owner", "survivor", "other"),
+        data_log_paths=(),
+    )
+    calls = []
+    fresh = object()
+
+    def observe():
+        owner = target.data_procs[0]
+        calls.append("original" if owner is original else "recovered")
+        return fresh if owner is writer else object()
+
+    def restart(*, metadata, index):
+        assert not metadata and index == 0
+        original.kill.assert_called_once()
+        original.wait.assert_called_once()
+        calls.append("restart")
+        # Only the native owner may reconcile unpublished state.
+        assert staged.read_bytes() == b"staged"
+        staged.unlink()
+        target.data_procs[index] = writer
+
+    def drain(*, timeout):
+        assert timeout > 0 and controller.before is fresh
+        writer.send_signal.assert_called_once_with(signal.SIGTERM)
+        writer.kill.assert_not_called()
+        calls.append("drain")
+        if fault == "drained-cleartext":
+            published.write_bytes(marker)
+        return 1 if fault == "drain" else 0
+
+    def read(cluster, topology, rows, *, voters=None, consistency):
+        assert cluster is target and topology == (1, {42}) and rows == workload.rows
+        assert consistency == "read_index"
+        if voters is None:
+            assert target.data_procs[0] is writer
+            calls.append("all")
+        else:
+            assert voters == (1, 2)
+            calls.append("quorum")
+            if fault == "quorum" and writer.wait.called:
+                raise AssertionError("lost surviving quorum")
+
+    def plan(cluster, stopped, *args, **kwargs):
+        assert cluster is target and stopped == replica and controller.before is fresh
+        calls.append("plan")
+        raise AssertionError("reached stopped plan")
+
+    target.restart_crashed_node = restart
+    writer.wait.side_effect = drain
+    controller.observe.side_effect = observe
+    monkeypatch.setattr(voter, "_RollingRewrap", lambda *args: controller)
+    monkeypatch.setattr(voter, "keyring", lambda path, key_id: path)
+    monkeypatch.setattr(voter, "voter_statement", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(voter.backup, "_assert_group_local_rows", read)
+    monkeypatch.setattr(voter.backup, "_rewrap_stopped_groups", plan)
+    with pytest.raises(AssertionError, match=reason):
+        case._roll(target, None, (1, {42}), workload.rows, [marker], None, set(), {})
+    expected = ["original", "quorum"]
+    if fault != "cleartext":
+        expected.extend(["restart", "all", "recovered", "drain"])
+        if fault != "drain":
+            expected.append("quorum")
+    if fault is None:
+        expected.append("plan")
+    assert calls == expected
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+@pytest.mark.parametrize("fault", ("capture", "rewrap"))
+def test_surviving_reader_precedes_peer_rewrap_and_unwinds_on_failure(
+    tmp_path, monkeypatch, mode, backend, fault
+):
+    import voter_qualification as voter
+
+    workload = migration.Workload(mode)
+    rows = workload.rows | {"new": workload.later}
+    evidence = migration.Evidence(backend, mode)
+    case = voter.Migration(workload, evidence, controller=tmp_path)
+    case.cancelled_groups = {}
+    root = tmp_path / "cluster"
+    (root / "data-4-replicas").mkdir(parents=True)
+    target = SimpleNamespace(
+        backend=backend,
+        root=root,
+        _data_volume=lambda node: root,
+        process_env={f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING": root / "before"},
+        data_node_ids=range(4, 7),
+        data_api_urls=["stopped", "survivor", "other"],
+        data_log_paths=(),
+    )
+    calls = []
+
+    def post(url, *, json, **_):
+        if url == "survivor/sql/connections":
+            calls.append("open")
+            return _reader_reply(connection_id="held")
+        assert url == "survivor/sql" and json["connection_id"] == "held"
+        phase = json["statement"].split()[0]
+        calls.append(phase)
+        if phase == "SELECT" and fault == "capture":
+            return _reader_reply(403, code="42501")
+        if phase == "ROLLBACK":
+            return _reader_reply(command_tag=phase, transaction_status="idle")
+        return _reader_reply(
+            transaction_status="in_transaction",
+            session_id="pinned",
+            rows=[[key, rows[key]["body"]] for key in sorted(rows)],
+        )
+
+    def close(url, **_):
+        assert url == "survivor/sql/connections/held"
+        calls.append("close")
+        return _reader_reply(204)
+
+    def rewrap(cluster, replica, *args, **kwargs):
+        assert cluster is target and replica == root / "data-4-replicas"
+        calls.append("rewrap")
+        raise RuntimeError("interrupted peer rewrap")
+
+    monkeypatch.setattr(case, "_stop_for_rewrap", lambda *a: calls.append("stop"))
+    monkeypatch.setattr(voter, "keyring", lambda path, key_id: path)
+    monkeypatch.setattr(voter.backup, "assert_voter_no_cleartext", lambda *a: None)
+    monkeypatch.setattr(voter.backup, "_rewrap_stopped_groups", rewrap)
+    session = SimpleNamespace(post=post, delete=close)
+    expected = ["stop", "open", "BEGIN", "SET", "SELECT"]
+    if fault == "capture":
+        failure = pytest.raises(AssertionError, match="capture HTTP 403")
+    else:
+        expected.append("rewrap")
+        failure = pytest.raises(RuntimeError, match="interrupted peer rewrap")
+    with failure:
+        case._roll(target, session, (1, {42}), rows, [], None, set(), {})
+    assert calls == [*expected, "ROLLBACK", "close"]
+    assert not evidence.observations
+
+
 def test_remote_raft_readers_require_consistent_leadership_before_dispatch():
     from retained_statement_qualification import raft_reader_authority
 
@@ -1687,10 +2404,61 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     assert calls == [*expected, "rollback", "close"]
 
 
+@pytest.mark.parametrize("stop", ["capture", "resume", "deadline"])
+def test_standby_control_does_not_accept_a_late_or_withdrawn_page(monkeypatch, stop):
+    from retained_statement_qualification import StandbyPage
+
+    case = migration.Workload("document")
+    held = StandbyPage("primary", case, {"remote_snapshot": "native2:old"})
+    rows = case.rows | {"later": case.later}
+    requests = []
+    monkeypatch.setattr(migration.time, "monotonic", lambda: 100 + len(requests))
+
+    def post(url, *, json, timeout, **options):
+        requests.append(timeout)
+        keys = sorted(rows)[1:] if "remote_snapshot" in json else [min(rows)]
+        hits = [{"_id": k, "_source": rows[k], "_sort": [k]} for k in keys]
+        return _reader_reply(
+            responses=[{"remote_snapshot": "native2:fresh", "hits": {"hits": hits}}]
+        )
+
+    reader = SimpleNamespace(session=SimpleNamespace(post=post), api_url="promoted")
+    limits = dict(max_rows=2, max_bytes=2048, memory_bytes=4 << 20, concurrency=1)
+    boundary = {"capture": 1, "resume": 2, "deadline": None}[stop]
+    with (
+        pytest.raises(
+            RecoveryDeadlineExceeded if boundary is None else InterruptedError
+        ),
+        operation_control.admitted(
+            102 if boundary is None else 103,
+            limits,
+            cancelled=lambda: len(requests) == boundary,
+        ),
+    ):
+        held.assert_current(reader, case)
+        pytest.fail("accepted a late or withdrawn control page")
+    assert requests == {"capture": [3], "resume": [3, 2], "deadline": [2, 1]}[stop]
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize("endpoint", ["primary", "promoted"])
 @pytest.mark.parametrize(
-    "fault", [None, "missing_cut", "token", "source", "reused_cut", "stale"]
+    "fault",
+    [
+        None,
+        "missing_cut",
+        "token",
+        "source",
+        "reused_cut",
+        "stale",
+        "warmed_account",
+        "current_wrong_denial",
+        "current_header",
+        "current_version",
+        "current_profile",
+        "fresh_allowed",
+        "fresh_disclosed",
+    ],
 )
 def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
     monkeypatch, mode, endpoint, fault
@@ -1702,6 +2470,8 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
     cut = {"remote_snapshot": "native2:old", "search_after": [first]}
     page = readers.StandbyPage("primary", case, cut)
     calls = []
+    authorized = []
+    first_requests = []
 
     def session():
         def post(url, *, json, allow_redirects, **options):
@@ -1720,13 +2490,38 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
                 if fault == "source":
                     return _reader_reply(401, debug=case.later["body"])
                 return _reader_reply(401, error="unauthorized")
+            if len(calls) == 4:
+                assert [json] == authorized
+                if fault == "warmed_account":
+                    return _reader_reply(200, responses=[])
+                if fault == "current_wrong_denial":
+                    return _reader_reply(
+                        409, error="retained_query_snapshot_unavailable"
+                    )
+                if fault == "current_profile":
+                    return _reader_reply(401, profile={"count": len(case.rows)})
+                denied = _reader_reply(401, error="unauthorized")
+                if fault == "current_header":
+                    denied.headers["X-Detail"] = json["remote_snapshot"]
+                if fault == "current_version":
+                    denied.headers["x-antfly-version"] = "v1"
+                return denied
+            if len(calls) == 5:
+                assert [json] == first_requests
+                if fault == "fresh_allowed":
+                    return _reader_reply(200, responses=[])
+                if fault == "fresh_disclosed":
+                    return _reader_reply(401, debug=case.later["body"])
+                return _reader_reply(401, error="unauthorized")
             token = "native2:old" if fault == "reused_cut" else "native2:fresh"
             rows = case.rows | {"later": case.later}
             if len(calls) == 2:
                 assert "remote_snapshot" not in json
+                first_requests.append(json)
                 keys = [first]
             else:
                 assert json["remote_snapshot"] == token
+                authorized.append(json)
                 keys = sorted(case.rows if fault == "stale" else rows)[1:]
             hits = [{"_id": k, "_sort": [k], "_source": rows[k]} for k in keys]
             return _reader_reply(
@@ -1738,13 +2533,169 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
 
     monkeypatch.setattr(readers, "requests", SimpleNamespace(Session=session))
     with pytest.raises(AssertionError) if fault else nullcontext():
-        page.assert_withdrawn(
+        responses, fresh = page.assert_withdrawn(
             SimpleNamespace(url=endpoint),
             dict(key_id=1, encoded="old"),
             dict(key_id=2, encoded="sibling"),
         )
-    controls = 2 if fault in (None, "stale") else int(fault == "reused_cut")
-    assert calls == ["Bearer old", *(["Bearer sibling"] * controls)]
+        assert [r.status_code for r in responses] == [401, 200, 200, 401, 401]
+        assert fresh.origin == endpoint and [fresh.continuation] == authorized
+    expected = ["Bearer old"]
+    if fault not in ("missing_cut", "token", "source"):
+        expected.append("Bearer sibling")
+        if fault != "reused_cut":
+            expected.append("Bearer sibling")
+            if fault != "stale":
+                expected.append("Bearer old")
+                if fault in (None, "fresh_allowed", "fresh_disclosed"):
+                    expected.append("Bearer old")
+    assert calls == expected
+
+
+def test_promoted_verifier_does_not_warm_the_retained_reader(monkeypatch):
+    import test_standby as ha
+
+    users = []
+    replies = iter(
+        [
+            _reader_reply(403),
+            _reader_reply(503, code="ha_mutation_not_replicated"),
+            _reader_reply(409, error="StoreRootEnrollmentChanged"),
+        ]
+    )
+    listener = SimpleNamespace(
+        auth_url="auth",
+        request_raw=lambda *args, **kwargs: next(replies),
+        post=lambda path, body: body,
+    )
+    monkeypatch.setattr(ha, "AuthApi", lambda url, node: listener)
+    monkeypatch.setattr(ha, "_wait_for_admin_auth", lambda url: True)
+    monkeypatch.setattr(ha, "_as", lambda client, user, password: users.append(user))
+    cluster = SimpleNamespace(standby=SimpleNamespace(url="promoted"))
+    assert (
+        ha._authenticated_promoted_writer(cluster, {"pq_key_id": "a" * 64}) is listener
+    )
+    assert users == ["revoked", "admin"]
+    assert not list(replies)
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "origin",
+        "mode",
+        "membership",
+        "changed_request",
+        "reader",
+        "retired",
+        "reader_token",
+        "retired_token",
+        "changed_image",
+        "cold_disclosure",
+        "lost_cut",
+        "reissued_cut",
+        "missing_row",
+        "extra_row",
+        "warmed_disclosure",
+    ],
+)
+def test_promoted_reader_resumes_the_same_warm_page_after_restart(
+    monkeypatch, mode, fault
+):
+    import retained_statement_qualification as readers
+
+    case = next(c for c in readers.cases() if c.mode == mode)
+    rows = case.rows | {"later": case.later}
+    old = readers.StandbyPage("former", case, {"remote_snapshot": "native2:former"})
+    warm = SimpleNamespace(url="promoted")
+    cold = SimpleNamespace(url="other" if fault == "origin" else warm.url)
+    retired = {"key_id": 1, "encoded": "withdrawn"}
+    control = {"key_id": 2, "encoded": "sibling"}
+    calls = []
+    saved = []
+
+    def listener(client, credential):
+        def post(url, *, json, headers, allow_redirects, timeout):
+            assert url == f"{warm.url}/tables/{case.table}/query"
+            assert headers == {"Prefer": "retained-snapshot"} and not allow_redirects
+            if client is cold:
+                calls.append((credential["encoded"], json))
+            if credential is retired:
+                denied = _reader_reply(401, error="unauthorized")
+                if client is cold and fault == "cold_disclosure":
+                    denied.headers["X-Detail"] = json["remote_snapshot"]
+                if client is cold and fault == "warmed_disclosure" and len(calls) == 3:
+                    denied = _reader_reply(200, responses=[])
+                return denied
+            token = "native2:promoted"
+            if client is cold and fault == "lost_cut":
+                return _reader_reply(409, error="retained_query_snapshot_unavailable")
+            if "remote_snapshot" in json:
+                keys = sorted(rows)[1:]
+                if client is warm:
+                    saved.append(json)
+                elif fault == "reissued_cut":
+                    token = "native2:new"
+                elif fault == "missing_row":
+                    keys.pop()
+                elif fault == "extra_row":
+                    keys.append(keys[-1])
+            else:
+                keys = [min(rows)]
+            hits = [{"_id": key, "_source": rows[key], "_sort": [key]} for key in keys]
+            return _reader_reply(
+                responses=[{"remote_snapshot": token, "hits": {"hits": hits}}]
+            )
+
+        return nullcontext(
+            SimpleNamespace(session=SimpleNamespace(post=post), api_url=client.url)
+        )
+
+    monkeypatch.setattr(readers, "bearer_reader", listener)
+    _, promoted = old.assert_withdrawn(warm, retired, control)
+    (expected,) = saved
+    if fault == "mode":
+        case = next(c for c in readers.cases() if c.mode != mode)
+    elif fault == "membership":
+        promoted.case.rows.pop("later")
+    elif fault == "changed_request":
+        promoted.continuation["search_after"] = ["changed"]
+    elif fault == "reader":
+        control = {"key_id": 3, "encoded": "another-reader"}
+    elif fault == "retired":
+        retired = {"key_id": 4, "encoded": "another-withdrawn"}
+    elif fault == "reader_token":
+        control["encoded"] = "substituted-sibling"
+    elif fault == "retired_token":
+        retired["encoded"] = "substituted-withdrawn"
+    elif fault == "changed_image":
+        # The first row is outside the continuation. Changing both copies
+        # must still fail before serving a page from a different image.
+        first = min(case.rows)
+        for expected_rows in (case.rows, promoted.case.rows):
+            expected_rows[first]["body"] = "changed"
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        replies = promoted.assert_reopened(cold, case, retired, control)
+        assert [reply.status_code for reply in replies] == [401, 200, 401]
+    count = {
+        "cold_disclosure": 1,
+        "lost_cut": 2,
+        "reissued_cut": 2,
+        "missing_row": 2,
+        "extra_row": 2,
+        "warmed_disclosure": 3,
+        None: 3,
+    }.get(fault, 0)
+    assert (
+        calls
+        == [
+            ("withdrawn", expected),
+            ("sibling", expected),
+            ("withdrawn", expected),
+        ][:count]
+    )
 
 
 @pytest.mark.parametrize("mode", migration.MODES)
@@ -1763,14 +2714,23 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
         "mutated_expected",
         "lost_resume",
         "empty_token",
+        "replay_fresh_stale",
+        "rewrap_fresh_stale",
         "fenced_owner_served",
         "fenced_token_disclosed",
         "fenced_source_disclosed",
+        "fenced_rewrite_disclosed",
+        "fenced_header_disclosed",
+        "fenced_partial",
         "promoted_reused_token",
+        "promoted_unavailable",
+        "promoted_fresh_stale",
         "cold_reused_token",
         "cold_wrong_conflict",
         "cold_wrong_status",
         "cold_token_disclosed",
+        "cold_unavailable",
+        "cold_fresh_stale",
     ],
 )
 def test_standby_rewrite_requires_replay_and_cold_index_removal(
@@ -1791,6 +2751,7 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
     response = SimpleNamespace(status_code=201, json=lambda: receipt)
     stages = []
     pages = []
+    controls = []
     cut = "native2:before"
     first = min(workload.rows)
 
@@ -1802,6 +2763,35 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         assert json["order_by"] == [{"field": "_id"}]
         assert json["fields"] == ["body"]
         rows = workload.rows
+        if pages and json.get("remote_snapshot") != cut:
+            if stages:
+                assert endpoint == "standby"
+                phase = "cold" if "restart" in stages else "promoted"
+            else:
+                assert endpoint == "primary"
+                phase = "replay" if len(controls) < 2 else "rewrap"
+            token = "native2:" + phase
+            current = {k: row for k, (row, _) in records.items()}
+            if "remote_snapshot" not in json:
+                controls.append((phase, "capture"))
+                assert json["limit"] == 1
+                keys = [first]
+            else:
+                controls.append((phase, "resume"))
+                assert json["remote_snapshot"] == token
+                assert json["search_after"] == [first]
+                assert json["limit"] > len(current)
+                if fault == f"{phase}_unavailable":
+                    return _reader_reply(
+                        409, error="retained_query_snapshot_unavailable"
+                    )
+                if fault == f"{phase}_fresh_stale":
+                    current[key] = {"body": old}
+                keys = sorted(current)[1:]
+            hits = [{"_id": k, "_source": current[k], "_sort": [k]} for k in keys]
+            return _reader_reply(
+                responses=[{"remote_snapshot": token, "hits": {"hits": hits}}]
+            )
         if "remote_snapshot" not in json:
             assert not stages and not pages
             assert endpoint == "primary" and json["limit"] == 1
@@ -1824,6 +2814,10 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
                         message["opaque"] = cut
                     if fault == "fenced_source_disclosed":
                         message["debug"] = key
+                    if fault == "fenced_rewrite_disclosed":
+                        message["debug"] = records[key][0]["body"]
+                    if fault == "fenced_partial":
+                        message["aggregations"] = {"count": len(records)}
                 elif endpoint == "standby" and fault != "promoted_reused_token":
                     status = 409
                     message = {"error": "retained_query_snapshot_unavailable"}
@@ -1838,9 +2832,10 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
                             message["opaque"] = cut
                 else:
                     status, message = 200, {"hits": [{"body": old}]}
-                return SimpleNamespace(
-                    status_code=status, json=lambda: message, text=str(message)
-                )
+                reply = _reader_reply(status, **message)
+                if endpoint == "primary" and fault == "fenced_header_disclosed":
+                    reply.headers["X-Detail"] = cut
+                return reply
             assert endpoint == "primary" and records[key][0]["body"] != old
             pages.append("resume")
             if fault == "lost_resume" and pages.count("resume") == 1:
@@ -1948,6 +2943,7 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             )
         else:
             page = {
+                "status": 200,
                 "resolved_indexes": [name],
                 "hits": {"hits": [{"_id": k} for k in found]},
             }
@@ -1981,16 +2977,18 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         ):
             assert "reader_replay" not in evidence.observations
             assert pages.count("resume") == (0 if fault == "empty_token" else 1)
-        if fault in ("refresh_after_rewrap", "reissued_token"):
+        if fault == "replay_fresh_stale":
+            assert "reader_replay" not in evidence.observations
+            assert controls[-1] == ("replay", "resume")
+        if fault in ("refresh_after_rewrap", "reissued_token", "rewrap_fresh_stale"):
             assert "reader_replay" in evidence.observations
             assert "reader_rewrap" not in evidence.observations
-        if fault in (
-            "fenced_owner_served",
-            "fenced_token_disclosed",
-            "fenced_source_disclosed",
-            "promoted_reused_token",
-        ):
+            assert controls[-1] == ("rewrap", "resume")
+        if fault.startswith(("fenced_", "promoted_")):
             assert "reader_fencing" not in evidence.observations
+        if fault in ("promoted_unavailable", "promoted_fresh_stale"):
+            assert controls[-1] == ("promoted", "resume")
+            assert stages == ["promotion"]
         if fault.startswith("cold_"):
             assert stages == ["promotion", "restart"]
             assert pages[-3:] == ["primary", "standby", "cold-standby"]
@@ -2015,18 +3013,46 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             "standby",
             "cold-standby",
         ]
-        for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
+        assert controls == [
+            (phase, step)
+            for phase in ("replay", "rewrap", "promoted", "cold")
+            for step in ("capture", "resume")
+        ]
+        fresh_tail = [[k, records[k][0]] for k in sorted(records)[1:]]
+        for step, phase in (
+            ("reader_replay", "replay"),
+            ("reader_rewrap", "rewrap"),
+            ("reader_fencing", "promoted"),
+        ):
             report = evidence.observations[step]
             assert report["page_sha256"] == canonical_json_sha256(cut)
             assert report["scope"] == f"hot_standby-{mode}/{step}"
+            assert report["fresh_page_sha256"] == canonical_json_sha256(
+                "native2:" + phase
+            )
+            assert report["fresh_tail_rows"] == len(fresh_tail) == 3
+            assert report["fresh_tail_sha256"] == canonical_json_sha256(fresh_tail)
             if step != "reader_fencing":
                 assert report["resumed_rows"] == 2
                 assert report["expected_sha256"] == report["resumed_sha256"]
+                assert report["resumed_sha256"] != report["fresh_tail_sha256"]
             else:
                 assert report["former_status"] == 503
                 assert report["promoted_status"] == 409
+                assert report["cold_promoted_status"] == 409
+                assert report["cold_fresh_page_sha256"] == canonical_json_sha256(
+                    "native2:cold"
+                )
+                assert report["cold_fresh_tail_rows"] == len(fresh_tail)
+                assert report["cold_fresh_tail_sha256"] == canonical_json_sha256(
+                    fresh_tail
+                )
             encoded = json.dumps(report)
-            assert cut not in encoded and old not in encoded and key not in encoded
+            assert "native2:" not in encoded and old not in encoded
+            assert all(
+                k not in encoded and row["body"] not in encoded
+                for k, (row, _) in records.items()
+            )
 
 
 @pytest.mark.parametrize(

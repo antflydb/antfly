@@ -1,0 +1,5 @@
+{
+  "provider": "antfly",
+  "model": "lightonai/LightOnOCR-3-0.8B:safetensors",
+  "max_tokens": 8192
+}

@@ -38,6 +38,7 @@ type ViewerAuthorizer func(context.Context, []ViewerItem) ([]bool, error)
 // DriveViewer binds delegated credentials to the configured drive. The host
 // selects the authenticated user's connector, never the ingestion credential.
 func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuthorizer {
+	refresh := make(chan struct{}, 1)
 	return func(ctx context.Context, items []ViewerItem) ([]bool, error) {
 		if len(items) > maxWindow || c == nil || cfg.Resource != "drive" {
 			return nil, ErrInvalidInput
@@ -64,6 +65,12 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 		// provider calls without canceling other sources in the federation.
 		work, stop := context.WithCancelCause(ctx)
 		defer stop(nil)
+		// Pin one Google grant on the first eligible file in this pass.
+		// Share refresh failures too. A later recheck must resolve a new grant.
+		var googleOnce sync.Once
+		var googleClient *http.Client
+		var googleGrant driveContentGrant
+		var googleErr error
 		allowed := make([]bool, len(items))
 		var wg sync.WaitGroup
 		workers := min(4, len(items))
@@ -83,7 +90,16 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 						if !googleFileID(v.FileID) || v.DriveID != cfg.SharedDriveID {
 							continue
 						}
-						err = c.checkDriveContentAccess(work, v.FileID, v.Revision)
+						googleOnce.Do(func() {
+							googleClient, googleGrant, googleErr = viewerDriveContentClient(work, c.HTTPClient, refresh)
+						})
+						if work.Err() != nil {
+							return
+						}
+						err = googleErr
+						if err == nil {
+							err = c.drive().checkPinnedDriveContentAccess(work, googleClient, googleGrant, v.FileID, v.Revision)
+						}
 					case ProviderMicrosoft365:
 						if !microsoftID(v.FileID) || v.DriveID != cfg.DriveID || v.ETag == "" || v.ContentRevision == "" {
 							continue

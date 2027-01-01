@@ -174,22 +174,22 @@ def parse_json(output: str) -> dict | list:
 
 
 def test_released_store_root_proof_status_only(tmp_path):
-    # Public artifact from v0.3.10 internal store-root proof on the RFC 8032
-    # section 7.1 test identity, with root incarnation (456 << 64) + 123.
-    # Darwin arm64 writer SHA-256
-    # 158465942293243ffb8e78b093313173a743cef13df03c75cc919c3be7ae3276
+    # Public output of v0.3.12 internal store-root proof with the synthetic
+    # bytes(range(32)) test identity from test_cli_agent_contract.py and
+    # root incarnation (456 << 64) + 123. Darwin arm64 CLI SHA-256
+    # d9c0ce1e605d2bfba322c27814d4d42c56e60ce7894f3a070f77a74caa22dfb6
     identity = {
         "metadata_incarnation": "0123456789abcdef0123456789abcdef",
         "node_id": 7,
         "store_id": 8,
         "root_incarnation": "8411715297611555537019",
-        "public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
     }
     proof = {
         "identity": identity,
         "signature": (
-            "d29161dbfc9a1934b93f9cf937342de81e7d52055b2dd922701e20bd85c1e81d"
-            "a0266a2530942af414b1b5f2aaa41ed26827fa040900a3ce16bf94c418e6ea05"
+            "f4a334a46195feb06d122c889628ff0ffe26de4d348e957dffe270abd77f5d68"
+            "95db24eaa0bde9dacced279cc32b1059f2289d1bfb1dcc154f340c502ae75d0e"
         ),
     }
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))

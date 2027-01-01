@@ -870,9 +870,13 @@ Use `--first-archive afe` to start the first pair with encrypted restore.
 
 For QuePaxa, the benchmark can reselect the metadata owner up to twice
 when the CLI reports the specific pre-admission owner rejection and
-emits no receipt. It reuses the published backup and restore idempotency
-key. Lost replies, generic HTTP 503 errors and failures after a receipt
-stop the sample. When a retry occurs, `restore.admission_retries` records
+emits no receipt. It reuses the backup, restore idempotency key and
+SHA-256 digest of the exact table manifest staged by the first request.
+A lost reply, generic HTTP 503 error or even a partial receipt stops
+submission. Each successful sample records the job ID, creation time and
+manifest digest under `restore_job`. A later status response can supply
+diagnostics only for the same admission.
+When a retry occurs, `restore.admission_retries` records
 the count. Elapsed time includes owner discovery between attempts, CPU
 time sums all CLI attempts and peak RSS is the largest CLI peak.
 
@@ -890,15 +894,28 @@ standard error. A timed-out sample still fails qualification.
 When a wait fails, the diagnostic server RSS includes follow-up status
 requests. These samples are excluded from the paired performance report.
 
-With `--backend quepaxa`, pass `--protect-quepaxa-replicas` to also enroll
-engine-level storage encryption on the source and destination voters. The
-benchmark authenticates primary, change-journal, projection and consensus
-WAL envelopes and checks the stopped data roots for a plaintext value
-canary per shard. Each WAL owner binds the catalog incarnation, application,
-group, original membership epoch and voter. The benchmark verifies every
-restored row after cold reopen. It then stops the data voters and repeats
-the envelope and canary checks. For each authenticated owner, the store
-ID must match the one observed before restart. Every portable restore must
+For Raft and QuePaxa, use `--protect-replicas` to enroll storage encryption
+on the source voters and every fresh restore cluster. To exercise a
+volume-only source and protected restore voters, use
+`--protect-restore-replicas` instead. Each run stays on its selected
+backend. The QuePaxa-specific flag names still require `--backend quepaxa`.
+
+Pass the encrypted volume's mount point as `--work-dir` for protected Raft.
+The runner puts each cluster in a new private directory, isolates scratch
+and keyrings from caller settings, and checks the owners' device.
+The mount check cannot establish the volume's encryption policy.
+Provision and verify the encrypted volume before running the benchmark.
+
+The benchmark authenticates primary, change-journal, projection and consensus
+WAL envelopes and checks stopped data roots for a plaintext canary per shard.
+Raft binds each WAL to the voter root, group and node. QuePaxa binds
+it to the catalog incarnation, application, group, original membership
+epoch and voter. After removing the archive, recovery key and restore
+repository, the benchmark reopens the data voters and verifies every row.
+It then stops the voters and repeats the envelope and canary checks.
+Every injected crash requires live processes and the expected termination
+status for each voter. For each authenticated owner, the store ID must
+match the one observed before restart. Every portable restore must
 use distinct store IDs from the protected source and earlier restores.
 The JSON report counts verified directories without collecting key
 material. The totals include WALs. The `source_verified_store_counts`
@@ -925,13 +942,14 @@ python3 tools/run_bounded_zig_build.py -- build antfly libantfly \
 Each trial restores one AFB and one AFE archive and alternates the order.
 Source seeding and snapshot capture run once per invocation. For a
 volume-only comparison, run the same command with a separate output
-report and omit `--protect-quepaxa-replicas`.
+report and omit `--protect-replicas`. For a protected Raft comparison on
+the same workload, change only `--backend` to `raft` and use a new report.
 
 ```sh
 zig/e2e/antfly/.venv/bin/python scripts/bench/cluster_portable_backup.py \
-  --binary zig/zig-out/bin/antfly --work-dir /mnt/encrypted/bench \
+  --binary zig/zig-out/bin/antfly --work-dir /mnt/encrypted \
   --backend quepaxa --rows 768 --value-bytes 65536 --trials 2 \
-  --protect-quepaxa-replicas --backup-deadline-seconds 300 \
+  --protect-replicas --backup-deadline-seconds 300 \
   --restore-wait-seconds 600
 ```
 
@@ -1061,9 +1079,11 @@ restore reached the same five-minute wait limit. The run recorded
 
 The stripped macOS arm64 Debug package `280dec1fd41f` uses one
 authoritative read per restore status poll. It passed CLI timeout and
-resume, encrypted portable document recovery in both directions between
-Raft and QuePaxa, and mixed-table QuePaxa recovery through coordinator
-and data-voter crashes. The 768-document QuePaxa rerun verified the source
+resume and mixed-table QuePaxa recovery through coordinator and
+data-voter crashes. Two earlier experiments changed consensus backends
+and are excluded from recovery qualification. The [current fixture](e2e/antfly/test_backup_restore.py)
+keeps the original replication mode through restore and restart.
+The 768-document QuePaxa rerun verified the source
 and exported the 67,309,290-byte plaintext archive. Its restore again
 reached the five-minute wait limit. Logs recorded temporary metadata
 quorum loss and `GroupLeaderUnavailable` while starting a restore owner.
@@ -1088,15 +1108,15 @@ restore-owner tests rejected a mismatched scope and an unpublished
 receipt and verified that receipt observation proposed no write.
 [Cold recovery cases](e2e/antfly/test_backup_restore.py)
 
-The merged QuePaxa package `68bd71465c4c` passed five packaged restore
-cases on encrypted APFS. In the protected five-voter case, a cluster
+The merged QuePaxa package `68bd71465c4c` passed three same-backend
+restore cases on encrypted APFS. In the protected five-voter case, a cluster
 backup replaced a public table across three shards. With all five data
 voters stopped, the test authenticated the protected primary and
 projection stores, checked for plaintext sentinels, and verified the
 restored rows locally on every voter after reopening. The package also
-passed the five-voter control, cold recovery after adding an index, and
-encrypted portable recovery in both directions between Raft and
-QuePaxa. The native QuePaxa metadata HTTP suite covered placement on
+passed the five-voter control and cold recovery after adding an index.
+Two additional experiments changed backends and are excluded.
+The native QuePaxa metadata HTTP suite covered placement on
 Raft data voters. The combined branch assigns distinct decoder versions
 to the new QuePaxa capabilities and the encryption capabilities.
 Rolling upgrades from the separate draft builds remain unqualified.

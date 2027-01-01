@@ -22,14 +22,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sources/internal/httpresponse"
 )
 
 // Publisher writes the ordinary Antfly table API. It installs no new database
@@ -70,9 +70,9 @@ func (p *Publisher) call(ctx context.Context, method, path string, body any) ([]
 	if method == http.MethodGet {
 		return p.callRead(ctx, method, path, body)
 	}
-	return p.callContentType(ctx, method, path, body, "application/json")
+	return p.callContentType(ctx, nil, method, path, body, "application/json")
 }
-func (p *Publisher) callContentType(ctx context.Context, method, path string, body any, contentType string) ([]byte, error) {
+func (p *Publisher) callContentType(ctx context.Context, cancelRead context.CancelFunc, method, path string, body any, contentType string) ([]byte, error) {
 	if err := ValidateEndpoint(p.Endpoint); err != nil {
 		return nil, err
 	}
@@ -86,6 +86,15 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 			return nil, err
 		}
 		reader = bytes.NewReader(encoded)
+	}
+	operation := tableOperation(path)
+	query := method == http.MethodPost && operation == "query"
+	searchRead := query || method == http.MethodGet && strings.HasPrefix(operation, "indexes/")
+	// Direct calls bypass the read retry loop. Keep them single-attempt
+	// while still allowing the diagnostic timer to interrupt the body.
+	if searchRead && cancelRead == nil {
+		ctx, cancelRead = context.WithCancel(ctx)
+		defer cancelRead()
 	}
 	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.Endpoint, "/")+path, reader)
 	if err != nil {
@@ -104,27 +113,20 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		client = *p.Client
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	operation := tableOperation(path)
 	response, err := sendPublication(&client, request, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
 	// Only a complete response can supply results or prove index readiness.
-	query := method == http.MethodPost && operation == "query"
-	searchRead := query || method == http.MethodGet && strings.HasPrefix(operation, "indexes/")
 	if response.StatusCode < 200 || response.StatusCode >= 300 || (searchRead && response.StatusCode != http.StatusOK) {
 		failure := &PublishHTTPError{Status: response.StatusCode}
 		if searchRead && transientReadStatus(failure.Status) {
-			failure.RetryAt = httpRetryDeadline(response.Header.Values("Retry-After"), time.Now())
+			failure.RetryAt = httpresponse.RetryDeadline(response.Header.Values("Retry-After"), time.Now())
 			// A negative retry decision takes precedence over a generic
 			// proxy cooldown. Do not retain the error body or its message.
-			var fields struct {
-				Retryable *bool `json:"retryable"`
-			}
-			const limit = 64 << 10
-			raw, readErr := io.ReadAll(io.LimitReader(response.Body, limit+1))
-			if readErr == nil && len(raw) <= limit && json.Unmarshal(raw, &fields) == nil && fields.Retryable != nil && !*fields.Retryable {
+			raw, complete := httpresponse.ReadErrorBody(ctx, cancelRead, response, 64<<10)
+			if !allowsQueryRetry(raw, complete) {
 				failure.RetryAt = time.Time{}
 				return nil, &permanentQueryError{failure}
 			}
@@ -136,9 +138,8 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 				Error string `json:"error"`
 				Code  string `json:"code"`
 			}
-			const maxErrorBytes = 64 << 10
-			raw, err := io.ReadAll(io.LimitReader(response.Body, maxErrorBytes+1))
-			if err == nil && len(raw) <= maxErrorBytes && json.Unmarshal(raw, &payload) == nil {
+			raw, complete := httpresponse.ReadErrorBody(ctx, cancelRead, response, 64<<10)
+			if complete && json.Unmarshal(raw, &payload) == nil {
 				if payload.Error == "" {
 					payload.Error = payload.Code
 				}
@@ -171,79 +172,6 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		}
 	}
 	return data, nil
-}
-
-// User-facing hints and provider scheduling are limited to one day.
-func httpRetryAt(values []string, now time.Time) time.Time {
-	at := httpRetryDeadline(values, now)
-	if at.Sub(now) > 24*time.Hour {
-		return time.Time{}
-	}
-	return at
-}
-
-// Admission needs the full embargo. Discarding a large delay here would
-// allow a compatibility read to replay immediately.
-func httpRetryDeadline(values []string, now time.Time) time.Time {
-	if len(values) != 1 {
-		return time.Time{}
-	}
-	value := strings.Trim(values[0], " \t")
-	if value == "" {
-		return time.Time{}
-	}
-	if value[0] >= '0' && value[0] <= '9' {
-		for i := range len(value) {
-			if value[i] < '0' || value[i] > '9' {
-				return time.Time{}
-			}
-		}
-		// ParseUint saturates on overflow. Avoid wrapping the duration.
-		seconds, _ := strconv.ParseUint(value, 10, 64)
-		if seconds == 0 {
-			return time.Time{}
-		}
-		const maxSeconds = uint64(math.MaxInt64 / time.Second)
-		return now.Add(time.Duration(min(seconds, maxSeconds)) * time.Second)
-	}
-	return httpRetryDate(value, now)
-}
-
-// Parse only HTTP wire formats. http.ParseTime also accepts fractional
-// seconds and local time zones in obsolete dates.
-func httpRetryDate(value string, now time.Time) time.Time {
-	var buf [len("Wednesday, 02-Jan-06 15:04:05 GMT")]byte
-	if len(value) > len(buf) {
-		return time.Time{}
-	}
-	const rfc850 = "Monday, 02-Jan-06 15:04:05 GMT"
-	layout := rfc850
-	switch strings.IndexByte(value, ',') {
-	case 3:
-		layout = http.TimeFormat
-	case -1:
-		layout = time.ANSIC
-		if len(value) == len(time.ANSIC) && value[8] == '0' {
-			layout = "Mon Jan 02 15:04:05 2006"
-		}
-	}
-	at, err := time.Parse(layout, value)
-	if err != nil {
-		return time.Time{}
-	}
-	if layout == rfc850 {
-		// HTTP resolves two-digit years against a sliding 50-year window.
-		latest := now.UTC().AddDate(50, 0, 0)
-		year := latest.Year() - (latest.Year()-at.Year()%100)%100
-		at = at.AddDate(year-at.Year(), 0, 0)
-		if at.After(latest) {
-			return time.Time{}
-		}
-	}
-	if !at.After(now) || string(at.AppendFormat(buf[:0], layout)) != value {
-		return time.Time{}
-	}
-	return at
 }
 
 type permanentQueryError struct{ *PublishHTTPError }
@@ -521,5 +449,5 @@ func WaitForAbsent(ctx context.Context, query func(context.Context, string, []by
 }
 
 func (p *Publisher) Merge(ctx context.Context, table string, body []byte) ([]byte, error) {
-	return p.callContentType(ctx, "POST", tablePath(table)+"/merge", json.RawMessage(body), ScopedMergeContentType)
+	return p.callContentType(ctx, nil, "POST", tablePath(table)+"/merge", json.RawMessage(body), ScopedMergeContentType)
 }

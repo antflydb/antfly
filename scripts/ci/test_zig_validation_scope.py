@@ -49,6 +49,57 @@ def lake_fixture_command(fixture, options=(), *, report_dir=None):
 
 
 class ZigValidationScopeTests(unittest.TestCase):
+    def test_native_sources_release_requires_retained_checkpoint_pages(self):
+        checkpoint = "TestLocalAntflyCheckpointRead"
+        driver = (ROOT / "scripts/ci/check_source_native.py").read_text()
+        self.assertIn('"ANTFLY_SOURCE_SMOKE_ENGINE": "local"', driver)
+        selectors = [
+            ast.literal_eval(node.elts[i + 1])
+            for node in ast.walk(ast.parse(driver))
+            if isinstance(node, ast.List)
+            for i, arg in enumerate(node.elts)
+            if isinstance(arg, ast.Constant) and arg.value == "-run"
+        ]
+        # Execute just the ladder's evidence check against synthetic Go output.
+        ladder = (ROOT / "scripts/ci/zig-statement-ladder.sh").read_text()
+        source = ladder.split('tee "$reports/sources.log"', 1)[1]
+        loop = source.split("for observed in", 1)[1].split("\n    done", 1)[0]
+        names = shlex.split(loop.split("; do", 1)[0].replace("\\\n", " "))
+        self.assertIn(checkpoint, names)
+        for name in names:
+            case = name.split("/", 1)[0]
+            selected = [s for s in selectors if re.fullmatch(s, case)]
+            self.assertEqual(len(selected), 1, case)
+
+        successes = "".join(
+            ("    " if "/" in name else "") + f"--- PASS: {name} (1.00s)\n"
+            for name in names
+            if name != checkpoint
+        )
+        passed = f"--- PASS: {checkpoint} (0.25s)"
+        script = "for observed in" + loop + "\n    done\n"
+        with tempfile.TemporaryDirectory() as reports:
+            for line in (
+                passed,
+                f"--- SKIP: {checkpoint} (0.00s)",
+                f"--- PASS: {checkpoint}Other (0.25s)",
+                f"log: {passed}",
+                "testing: warning: no tests to run",
+            ):
+                with self.subTest(line=line):
+                    (Path(reports) / "sources.log").write_text(successes + line + "\n")
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", script],
+                        env={**os.environ, "reports": reports},
+                        capture_output=True,
+                        text=True,
+                    )
+                    if line == passed:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(checkpoint, result.stderr)
+
     def test_recovery_builds_do_not_require_local_inference(self):
         fixture = ROOT / "zig/e2e/antfly/test_managed_raft_upgrade.py"
         driver = next(

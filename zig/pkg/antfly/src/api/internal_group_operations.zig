@@ -407,6 +407,49 @@ test "participant resolution separates admission from ambiguous delivery across 
     try std.testing.expectEqual(5, fixture.calls);
 }
 
+test "participant resolution separates admission from ambiguous delivery across transaction status clocks" {
+    const Fixture = struct {
+        observed: ?u64 = null,
+        calls: usize = 0,
+
+        fn read(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, deadline: u64) anyerror!?db_mod.types.TxnStatus {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.observed = deadline;
+            self.calls += 1;
+            return .pending;
+        }
+    };
+    var fixture: Fixture = .{};
+    const local = Operations{
+        .reads = null,
+        .shard_db_adapter = null,
+        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.read } },
+    };
+    const a = std.testing.allocator;
+    const budget = 5 * std.time.ns_per_s;
+    const now = platform_time.monotonicNs();
+    const offset = 300 * std.time.ns_per_s;
+    const epoch = if (now >= offset) now - offset else now + offset;
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = @intCast(epoch) });
+    defer clock.deinit();
+    const io = clock.io();
+    const request: operation.RequestContext = .{
+        .deadline_ns = epoch + budget,
+        .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+    };
+    const start = platform_time.monotonicNs();
+    try std.testing.expectEqual(.pending, try local.txnStatus(a, request, 7, "docs", @splat(1)));
+    try std.testing.expect(fixture.observed.? >= start + budget);
+    try std.testing.expect(fixture.observed.? <= platform_time.monotonicNs() + budget);
+
+    clock.monotonic_ns += budget;
+    try std.testing.expectError(error.DeadlineExceeded, local.txnStatus(a, request, 7, "docs", @splat(1)));
+    try std.testing.expectEqual(1, fixture.calls);
+    const native = platform_time.monotonicNs() + budget;
+    try std.testing.expectEqual(.pending, try local.txnStatus(a, .{ .deadline_ns = native }, 7, "docs", @splat(1)));
+    try std.testing.expectEqual(native, fixture.observed.?);
+}
+
 test "participant resolution separates admission from ambiguous delivery on status denial" {
     const Fixture = struct {
         calls: usize = 0,
@@ -1085,13 +1128,13 @@ pub const Operations = struct {
             .deadline_ns = request.deadline_ns,
             .deadline_io = request.deadline_io,
             .cancellation = request.cancellation,
-        }) catch |err| switch (err) {
+        }) catch |err| switch (distributed_txn.preDecisionCallbackError(err, supports_pre_decision_context)) {
             error.RetainedEffectsFull, error.HistoryFull => return error.RetainedEffectsFull,
             error.OnlineSourcePinPending => return error.TransactionPreDecisionOutcomeUnknown,
             error.InvalidBatchRequest => return error.InvalidArgument,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.Canceled, error.Cancelled => return error.Canceled,
-            error.Timeout, error.DeadlineExceeded => return error.TransactionPreDecisionOutcomeUnknown,
+            error.Timeout, error.DeadlineExceeded, error.RaftBatchWriteOutcomeUnknown => return error.TransactionPreDecisionOutcomeUnknown,
             error.PreDecisionDeadlineExceeded => {
                 if (!supports_pre_decision_context or request.deadline_ns == null)
                     return error.TransactionPreDecisionOutcomeUnknown;
@@ -1102,19 +1145,8 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            // All four are raised before any Raft proposal for this txn: a
-            // leader/term/incarnation check (NotLeader) or a stale/unavailable
-            // local catalog snapshot (CatalogRoutingSnapshotTimeout), same as
-            // the two below. Nothing was proposed, so GroupLeaderUnavailable's
-            // "definitely not proposed, safe to retry another candidate or
-            // wait" contract holds. Omitting NotLeader/CatalogRoutingSnapshotTimeout
-            // here previously fell through to the generic `error.Internal` ->
-            // HTTP 500 below, which a client cannot safely retry (a 500 does
-            // not prove nothing was applied) -- turning an ordinary transient
-            // "not currently the leader" or "catalog view not yet caught up"
-            // condition (e.g. right after a Raft leader election following a
-            // network partition) into a permanent failure for the whole
-            // cross-group transaction.
+            // Only pre-dispatch refusals can carry the HTTP not-proposed
+            // marker. A lost outcome above must remain ambiguous.
             error.LeaderUnavailable,
             error.GroupLeaderUnavailable,
             error.MetadataSnapshotUnavailable,
@@ -1172,7 +1204,7 @@ pub const Operations = struct {
             .deadline_ns = request.deadline_ns,
             .deadline_io = request.deadline_io,
             .cancellation = request.cancellation,
-        }) catch |err| switch (err) {
+        }) catch |err| switch (distributed_txn.preDecisionCallbackError(err, supports_pre_decision_context)) {
             error.RetainedEffectsFull, error.HistoryFull => return error.RetainedEffectsFull,
             error.OnlineSourcePinPending => return error.TransactionPreDecisionOutcomeUnknown,
             error.TransactionTooLarge => return error.TransactionTooLarge,
@@ -1180,7 +1212,7 @@ pub const Operations = struct {
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
             error.Canceled, error.Cancelled => return error.Canceled,
-            error.Timeout, error.DeadlineExceeded => return error.TransactionPreDecisionOutcomeUnknown,
+            error.Timeout, error.DeadlineExceeded, error.RaftBatchWriteOutcomeUnknown => return error.TransactionPreDecisionOutcomeUnknown,
             error.PreDecisionDeadlineExceeded => {
                 if (!supports_pre_decision_context or request.deadline_ns == null)
                     return error.TransactionPreDecisionOutcomeUnknown;
@@ -1191,10 +1223,7 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            // See the matching comment in txnBegin: NotLeader and
-            // CatalogRoutingSnapshotTimeout are both raised before this
-            // prepare is proposed and belong in the same "definitely not
-            // proposed" bucket as the three below.
+            // Same pre-dispatch contract as BEGIN.
             error.LeaderUnavailable,
             error.GroupLeaderUnavailable,
             error.MetadataSnapshotUnavailable,
@@ -1279,11 +1308,13 @@ pub const Operations = struct {
     }
 
     pub fn txnStatusWithRequest(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnStatusRequest) Error!db_mod.types.TxnStatus {
-        try request.ensureActive();
+        // HTTP deadlines use the ingress Io awake clock. The authoritative
+        // status port accepts only platform monotonic timestamps.
+        const ctx = try request.platformDeadline();
         const writes = self.writes orelse return error.NotFound;
         const status = if (input.restore_staging_scope != null or input.restore_staging_plan_id != null or input.route_fence != null)
-            writes.txnStatusGroupLocalWithRequest(alloc, group_id, table_name, input, request)
-        else if (request.deadline_ns) |deadline_ns|
+            writes.txnStatusGroupLocalWithRequest(alloc, group_id, table_name, input, ctx)
+        else if (ctx.deadline_ns) |deadline_ns|
             writes.txnStatusGroupAuthoritativeLocalUntil(alloc, group_id, table_name, input.txn_id, deadline_ns)
         else
             writes.txnStatusGroupAuthoritativeLocal(alloc, group_id, table_name, input.txn_id);
@@ -2319,21 +2350,23 @@ fn consumerTests() type {
                 .txn_validator = .{ .ptr = undefined, .validate_fn = Validator.validate },
             };
             const active_deadline = operation.RequestContext{ .deadline_ns = std.math.maxInt(u64) };
-            try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnBegin(
-                std.testing.allocator,
-                active_deadline,
-                7,
-                "docs",
-                .{ .txn_id = txn_id, .begin_timestamp = 1, .participants = &.{"table2:docs:group:7"} },
-            ));
-            context_deadline_source.failure = error.DeadlineExceeded;
-            try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnPrepare(
-                std.testing.allocator,
-                active_deadline,
-                7,
-                "docs",
-                .{ .txn_id = txn_id, .req = .{} },
-            ));
+            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+                context_deadline_source.failure = failure;
+                try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnBegin(
+                    std.testing.allocator,
+                    active_deadline,
+                    7,
+                    "docs",
+                    .{ .txn_id = txn_id, .begin_timestamp = 1, .participants = &.{"table2:docs:group:7"} },
+                ));
+                try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnPrepare(
+                    std.testing.allocator,
+                    active_deadline,
+                    7,
+                    "docs",
+                    .{ .txn_id = txn_id, .req = .{} },
+                ));
+            }
             context_deadline_source.failure = error.PreDecisionDeadlineExceeded;
             try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnBegin(
                 std.testing.allocator,
@@ -2364,22 +2397,9 @@ fn consumerTests() type {
                 .{ .txn_id = txn_id, .begin_timestamp = 1, .participants = &.{"table2:docs:group:7"} },
             ));
 
-            // NotLeader (a leader/term/incarnation check failing before any
-            // proposal) and CatalogRoutingSnapshotTimeout (a stale/unavailable
-            // local catalog snapshot, also checked before proposing) are both
-            // raised pre-decision, the same as LeaderUnavailable and
-            // MetadataSnapshotUnavailable above. A network partition that
-            // forces a Raft leader election, or otherwise disrupts catalog
-            // sync, routinely produces these on the node a client happens to
-            // have cached as "the leader." Regression for a prior gap where
-            // both fell through to the generic error.Internal (-> HTTP 500),
-            // which a client cannot safely retry against another candidate
-            // (a 500 does not prove nothing was applied) -- turning an
-            // ordinary transient condition into a permanent failure for the
-            // whole cross-group transaction instead of the "definitely not
-            // proposed, try the next candidate or wait" GroupLeaderUnavailable
-            // contract.
-            for ([_]anyerror{ error.NotLeader, error.CatalogRoutingSnapshotTimeout }) |failure| {
+            // Election, stale catalog and mounted-owner refusals all happen
+            // before submission and permit another participant candidate.
+            for ([_]anyerror{ error.NotLeader, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable }) |failure| {
                 context_deadline_source.failure = failure;
                 try std.testing.expectError(error.GroupLeaderUnavailable, context_deadline_operations.txnBegin(
                     std.testing.allocator,

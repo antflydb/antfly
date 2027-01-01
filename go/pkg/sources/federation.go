@@ -367,10 +367,20 @@ func (f Federation) verifyPages(ctx context.Context, pages []RankedPage, check f
 	if len(pending) == 0 {
 		return nil, nil
 	}
+	// A stalled provider must not consume the deadline for checking the
+	// grants of every other source. Share one budget across all workers,
+	// leaving up to a second for the mandatory final check on the parent.
+	budget := 12 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		budget = min(budget, remaining-min(time.Second, remaining/4))
+	}
+	viewers, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	failures := make([]*SearchFailure, len(pages))
 	rankedWorkers(len(pending), func(j int) {
 		i := pending[j]
-		failures[i] = pages[i].verifyViewers(ctx)
+		failures[i] = pages[i].verifyViewers(viewers)
 	})
 	return failures, checkGrants()
 }

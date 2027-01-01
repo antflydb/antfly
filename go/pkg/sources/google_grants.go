@@ -29,8 +29,12 @@ import (
 // come from the actual refreshed token, never requested or persisted consent.
 func GoogleHTTPClient(ctx context.Context, credentials *google.Credentials) *http.Client {
 	client := oauth2.NewClient(ctx, credentials.TokenSource)
-	if source, ok := credentials.TokenSource.(googleCredentialTokens); ok && len(source.serviceAccountScopes) > 0 {
-		client.Transport = &googleCredentialTransport{Transport: client.Transport.(*oauth2.Transport), serviceAccountScopes: strings.Join(source.serviceAccountScopes, " ")}
+	if transport, ok := client.Transport.(*oauth2.Transport); ok {
+		wrapped := &googleCredentialTransport{Transport: transport, viewerRefresh: make(chan struct{}, 1)}
+		if source, ok := credentials.TokenSource.(googleCredentialTokens); ok {
+			wrapped.serviceAccountScopes = strings.Join(source.serviceAccountScopes, " ")
+		}
+		client.Transport = wrapped
 	}
 	return client
 }
@@ -38,9 +42,43 @@ func GoogleHTTPClient(ctx context.Context, credentials *google.Credentials) *htt
 type googleCredentialTransport struct {
 	*oauth2.Transport
 	serviceAccountScopes string
+	viewerRefresh        chan struct{}
 }
 
 type driveContentGrant struct{ allFiles bool }
+
+// A pooled OAuth token source refreshes on its credential context and has
+// no Token(ctx) method. Let the viewer stop waiting without cancelling the
+// credential for other searches. Keep at most one outstanding refresh per
+// pooled client (per viewer for an injected transport). No pass reuses the
+// previous pass's authorization decision.
+func viewerDriveContentClient(ctx context.Context, client *http.Client, slot chan struct{}) (*http.Client, driveContentGrant, error) {
+	if transport, ok := client.Transport.(*googleCredentialTransport); ok {
+		slot = transport.viewerRefresh
+	}
+	select {
+	case slot <- struct{}{}:
+	case <-ctx.Done():
+		return nil, driveContentGrant{}, ctx.Err()
+	}
+	var pinned *http.Client
+	var grant driveContentGrant
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { <-slot }()
+		if err = ctx.Err(); err == nil {
+			pinned, grant, err = driveContentClient(client)
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, driveContentGrant{}, ctx.Err()
+	case <-done:
+		return pinned, grant, err
+	}
+}
 
 // Bind authorization metadata to exactly the token whose scopes were proven.
 // Unknown/malformed scope proof is transient and cannot renew a lease. No token,

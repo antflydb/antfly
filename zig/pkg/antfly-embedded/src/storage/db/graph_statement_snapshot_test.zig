@@ -38,6 +38,147 @@ fn capture(database: *db_mod.DB, names: []const []const u8) !db_mod.DB.Relationa
     return database.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = names });
 }
 
+test "retained graph statement cut binds protected membership to graph aliases and the live grant" {
+    const dependencies = @import("enrichment/context_dependency_store.zig");
+    const a = std.testing.allocator;
+    var directory = try directory_mod.TestDirectory.init("graph-membership-grants");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 3 },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer database.close();
+    try database.addIndex(.{ .name = "g", .kind = .graph, .coverage_generation = 42, .config_json = "{}" });
+    try database.addIndex(.{ .name = "text", .kind = .full_text, .coverage_generation = 43, .config_json = "{}" });
+    try seed(&database, "topaz", "old", .full_index);
+
+    const prefix = try dependencies.publicationAudiencePrefixAlloc(a, "brief");
+    defer a.free(prefix);
+    const source = try std.mem.concat(a, u8, &.{ prefix, "t:1" });
+    defer a.free(source);
+    try database.core.store.put(source, "");
+    const request: types.SearchRequest = .{
+        .return_mode = .parent,
+        .filter_query_json = "{\"match_none\":{}}",
+        .authorization_filter_query_json = "{\"doc_id\":[\"root\",\"old\"]}",
+        .recorded_context_audience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{"t:1"} },
+        .index_alias_fences = &.{.{ .name = "g", .incarnation = 42 }},
+        .limit = 10,
+    };
+    var statement = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        var invalid = request;
+        invalid.index_alias_fences = &.{.{ .name = "g", .incarnation = 41 }};
+        try std.testing.expectError(error.CatalogGenerationChanged, database.captureRankedStatementAtFence(a, invalid, &fence));
+        invalid.index_alias_fences = &.{ .{ .name = "g", .incarnation = 42 }, .{ .name = "text", .incarnation = 43 } };
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, invalid, &fence));
+        invalid = request;
+        invalid.recorded_context_audience.?.allowed_source_ids = &.{};
+        try std.testing.expectError(error.Forbidden, database.captureRankedStatementAtFence(a, invalid, &fence));
+        break :blk try database.captureRankedStatementAtFence(a, request, &fence);
+    };
+    defer statement.deinit();
+    var anchors = request;
+    anchors.order_by = &.{.{ .field = "_id" }};
+    anchors.filter_query_json = "";
+    anchors.authorization_filter_query_json = "";
+    anchors.include_stored = false;
+    anchors.include_all_fields = false;
+    var match = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        break :blk try database.captureRankedStatementAtFence(a, anchors, &fence);
+    };
+    defer match.deinit();
+    try match.validateDelivery(a);
+    var empty = anchors;
+    empty.order_by = &.{};
+    empty.filter_doc_ids_positive = true;
+    var stamp = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        break :blk try database.captureRankedStatementAtFence(a, empty, &fence);
+    };
+    defer stamp.deinit();
+    {
+        var page = try stamp.searchShard(a, &.{});
+        defer page.result.deinit();
+        try std.testing.expect(page.result.identity_read_generation != null);
+        try std.testing.expectEqual(0, page.result.total_hits);
+        try std.testing.expectEqual(0, page.result.hits.len);
+        try stamp.validateDelivery(a);
+    }
+    // A plain text seed and its subsequent graph lookups must keep both
+    // incarnations. A lone text fence cannot stand in for a graph.
+    var ranked = empty;
+    ranked.filter_doc_ids_positive = false;
+    ranked.index_alias_fences = &.{ .{ .name = "text", .incarnation = 43 }, .{ .name = "g", .incarnation = 42 } };
+    ranked.index_name = "text";
+    ranked.return_mode = .member;
+    // All three documents match "topaz". Only the graph root can be
+    // exposed as a scored seed under this row grant.
+    ranked.authorization_filter_query_json = "{\"doc_id\":[\"root\"]}";
+    ranked.full_text = .{ .match = .{ .field = "phase", .text = "topaz" } };
+    var seed_page = blk: {
+        var fence = (try database.tryRankedStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        var partial = ranked;
+        partial.index_alias_fences = ranked.index_alias_fences[0..1];
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, partial, &fence));
+        partial.index_alias_fences = ranked.index_alias_fences[1..];
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, partial, &fence));
+        break :blk try database.captureRankedStatementAtFence(a, ranked, &fence);
+    };
+    defer seed_page.deinit();
+    {
+        try std.testing.expectError(error.RetainedReadSequenceMismatch, seed_page.searchShard(a, &.{&.{}}));
+        // An empty rewrite still has to bind the original row grant.
+        try seed_page.bindScope(.{});
+        var page = try seed_page.searchShard(a, &.{&.{}});
+        defer page.result.deinit();
+        try std.testing.expectEqual(1, page.result.hits.len);
+        try std.testing.expectEqualStrings("root", page.result.hits[0].id);
+        try seed_page.validateDelivery(a);
+    }
+    var selected = empty;
+    selected.filter_doc_ids = &.{"old"};
+    selected.index_alias_fences = ranked.index_alias_fences;
+    var lookup = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        var partial = selected;
+        partial.index_alias_fences = selected.index_alias_fences[0..1];
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, partial, &fence));
+        break :blk try database.captureRankedStatementAtFence(a, selected, &fence);
+    };
+    defer lookup.deinit();
+    {
+        var page = try lookup.searchShard(a, &.{});
+        defer page.result.deinit();
+        try std.testing.expectEqual(1, page.result.hits.len);
+        try std.testing.expectEqualStrings("old", page.result.hits[0].id);
+        try lookup.validateDelivery(a);
+    }
+    const visible = try statement.authorizeGraphKeys(a, &.{ "root", "old", "new" });
+    defer a.free(visible);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, false }, visible);
+    var resolved = request;
+    resolved.filter_query_json = "{\"doc_id\":[\"old\"]}";
+    resolved.recorded_context_audience = null; // A rewrite cannot replace the owner's authority.
+    try statement.bindScope(resolved);
+    try statement.validateDelivery(a);
+    const added_source = try std.mem.concat(a, u8, &.{ prefix, "t:2" });
+    defer a.free(added_source);
+    try database.core.store.put(added_source, "");
+    try std.testing.expectError(error.Forbidden, statement.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, match.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, stamp.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, seed_page.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, lookup.validateDelivery(a));
+}
+
 test "retained graph statement cut preserves primary row and graph generation across mutation and index drop" {
     const a = std.testing.allocator;
     var directory = try directory_mod.TestDirectory.init("graph-statement-cut");

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -32,6 +33,21 @@ import requests
 
 HTTP_SERVER_POLL_INTERVAL_S = 0.02
 T = TypeVar("T")
+
+
+def local_address_unavailable(error):
+    # requests wraps the socket error inside urllib3 exceptions. Follow
+    # the causal chain. A reset, a refused connection or an HTTP response
+    # is not evidence that the local socket could not bind.
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, requests.RequestException) and error.response is not None:
+            return False
+        if isinstance(error, OSError) and error.errno is not None:
+            return error.errno == errno.EADDRNOTAVAIL
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def independent_batch(api, name, docs, barrier=None):

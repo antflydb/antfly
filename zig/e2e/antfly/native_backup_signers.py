@@ -87,14 +87,28 @@ class StrictEndpoint:
             self.process.kill()
             self.process.communicate(timeout=5)
 
-    def read_post(self, path):
+    def read_post(self, path, publication):
+        """Wait for exactly one request while its publisher is still running."""
+
+        def require_pending():
+            if not publication.done():
+                return
+            # Preserve the original admission error or transport exception.
+            # A successful early return is also invalid. Never treat a
+            # missing signing or wrapping request as a completed exchange.
+            result = publication.result()
+            status = getattr(result, "status_code", None)
+            detail = f" (HTTP {status})" if type(status) is int else ""
+            pytest.fail(f"publication finished before the strict TLS POST{detail}")
+
         data = b""
         fd = self.process.stdout.fileno()
         deadline = time.monotonic() + 30
         while (remaining := deadline - time.monotonic()) > 0:
-            readable, _, _ = select.select([fd], [], [], remaining)
+            require_pending()
+            readable, _, _ = select.select([fd], [], [], min(remaining, 0.25))
             if not readable:
-                break
+                continue
             chunk = os.read(fd, 4096)
             if not chunk:
                 break
@@ -114,11 +128,13 @@ class StrictEndpoint:
             if length <= 0 or len(body) > length:
                 pytest.fail("invalid fixture request length")
             if len(body) == length:
+                require_pending()
                 return headers, body
+        require_pending()
         pytest.fail("strict TLS endpoint did not receive a complete POST")
 
-    def refuse_wrap(self):
-        headers, body = self.read_post(b"/")
+    def refuse_wrap(self, publication):
+        headers, body = self.read_post(b"/", publication)
         target = headers[b"x-amz-target"].decode()
         key_id = json.loads(body)["KeyId"]
         self.process.stdin.write(
@@ -155,8 +171,8 @@ class ManifestSigner(StrictEndpoint):
             "ca_file": str(self.ca),
         }
 
-    def serve(self):
-        payload = self._read_statement()
+    def serve(self, publication):
+        payload = self._read_statement(publication)
         statement = self.root / "statement"
         statement.write_bytes(payload)
         signature = _openssl(
@@ -179,8 +195,8 @@ class ManifestSigner(StrictEndpoint):
         self.process.stdin.flush()
         return payload
 
-    def _read_statement(self):
-        headers, body = self.read_post(b"/sign")
+    def _read_statement(self, publication):
+        headers, body = self.read_post(b"/sign", publication)
         assert headers[b"content-type"] == b"application/octet-stream"
         assert headers[b"x-antfly-signature-context"] == b"antfly-backup-manifest-v1"
         authorized = headers[b"authorization"] == f"Bearer {self.token}".encode()
@@ -242,10 +258,10 @@ class ManifestAuthority:
                 services.callback(signer.close)
             with ThreadPoolExecutor(max_workers=1) as callers:
                 request = callers.submit(submit, backup_id)
-                first = self.mldsa.serve()
+                first = self.mldsa.serve(request)
                 # The ref must stay private until the second signer responds.
                 assert not (repository / "refs" / backup_id).exists()
-                second = self.slhdsa.serve()
+                second = self.slhdsa.serve(request)
                 request.result(timeout=50)
         assert first == second
         ref = json.loads((repository / "refs" / backup_id).read_bytes())

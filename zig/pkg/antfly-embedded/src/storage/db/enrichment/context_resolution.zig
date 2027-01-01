@@ -128,12 +128,13 @@ pub const Reader = struct {
     /// Ranked retrieval (full-text relevance or vector k-NN), rank order.
     search_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, query: SearchQuery) anyerror!Page = null,
 
-    /// A busy publication owner cannot attest this audience. Retry the
-    /// bounded pipeline with a fresh owner check before rendering or commit.
+    /// A busy reader cannot attest the audience yet. Keep the cursor
+    /// pending and recheck the owner before rendering or commit. This
+    /// wait neither revokes a grant nor spends the pipeline failure cap.
     pub fn statementAudienceReady(self: Reader, alloc: Allocator) !bool {
         const ready = self.statement_audience_ready_fn orelse return false;
         return ready(self.ptr, alloc) catch |err| switch (err) {
-            error.ReadUnavailable, error.StorageReadTemporarilyUnavailable => return error.ContextDependencyNotOwner,
+            error.ReadUnavailable, error.StorageReadTemporarilyUnavailable => return error.ArtifactPublicationPending,
             else => return err,
         };
     }
@@ -1536,7 +1537,7 @@ test "statement coverage changes the generation of identical ordinary server inp
     try testing.expect(!original.statement_coverage);
     inline for (.{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable }) |err| {
         reader.statement_audience_ready_fn = Ready.failing(err);
-        try testing.expectError(error.ContextDependencyNotOwner, resolveAlloc(a, reader, &bindings, .{}));
+        try testing.expectError(error.ArtifactPublicationPending, resolveAlloc(a, reader, &bindings, .{}));
     }
     reader.statement_audience_ready_fn = Ready.enabled;
     var covered = try resolveAlloc(a, reader, &bindings, .{});
@@ -1545,7 +1546,7 @@ test "statement coverage changes the generation of identical ordinary server inp
     try testing.expectEqual(@as(usize, 1), covered.inputs.len);
     try testing.expectEqualStrings(original.rendered.json, covered.rendered.json);
     try testing.expect(!std.meta.eql(original.rendered.fingerprint, covered.rendered.fingerprint));
-    inline for (.{ error.RowPolicyDenied, error.StoredDestinationAuthorizationRevoked, error.Canceled, error.DeadlineExceeded }) |err| {
+    inline for (.{ error.RowPolicyDenied, error.StoredDestinationAuthorizationRevoked, error.Canceled, error.DeadlineExceeded, error.ContextDependencyNotOwner }) |err| {
         reader.statement_audience_ready_fn = Ready.failing(err);
         try testing.expectError(err, reader.statementAudienceReady(a));
     }

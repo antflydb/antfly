@@ -15,8 +15,9 @@
 
 //! A private stop condition for grounded document reads. A long periodic
 //! suffix alone is not evidence of a loop. Require a degenerate image
-//! description, a solid run of block glyphs, or a timestamp loop in a
-//! narrow margin. Keep repeating table rows, cells and ordinary numbers.
+//! description, a solid run of block glyphs, a timestamp loop in a
+//! narrow margin, or a runaway zero fill on a tiny image. Keep repeating
+//! table rows, cells and ordinary numbers.
 const std = @import("std");
 
 const window = 256;
@@ -34,14 +35,14 @@ fn periodic(tokens: []const i64) bool {
 
 // Inspect bounded output only. Check once per interval, even if a decode
 // burst straddles it. An unavailable token piece simply disables this probe.
-pub fn exhausted(tokenizer: anytype, ids: []const i64, generated: usize, accepted: usize) bool {
+pub fn exhausted(tokenizer: anytype, ids: []const i64, generated: usize, accepted: usize, tiny: bool) bool {
     if (generated < window or generated > ids.len or generated % stride >= accepted) return false;
     const tail = ids[ids.len - @min(generated, window + lookback) ..];
     if (!periodic(tail)) return false;
-    return inspect(tokenizer, tail);
+    return inspect(tokenizer, tail, tiny);
 }
 
-fn inspect(tokenizer: anytype, tail: []const i64) bool {
+fn inspect(tokenizer: anytype, tail: []const i64, tiny: bool) bool {
     var storage: [8192]u8 = undefined;
     var buffer = std.heap.FixedBufferAllocator.init(&storage);
     const a = buffer.allocator();
@@ -56,7 +57,22 @@ fn inspect(tokenizer: anytype, tail: []const i64) bool {
         @memcpy(data[used..][0..bytes.len], bytes);
         used += bytes.len;
     }
-    return degenerate(data[0..split], data[split..used]);
+    const prefix = data[0..split];
+    const repeated = data[split..used];
+    return (tiny and runawayZeros(prefix, repeated)) or degenerate(prefix, repeated);
+}
+
+// A run longer than either image axis cannot fit as individual digits
+// on one line. Require a complete, single text block and a numeric prefix.
+// In particular, a repeated table cell, a changing ID or a later block
+// without its opening marker in the bounded lookback is insufficient.
+fn runawayZeros(prefix: []const u8, repeated: []const u8) bool {
+    if (repeated.len < window or !std.mem.allEqual(u8, repeated, '0')) return false;
+    const block = std.mem.trimStart(u8, prefix, " \r\n\t");
+    if (!std.mem.startsWith(u8, block, "![text](")) return false;
+    const close = std.mem.indexOfScalar(u8, block, ')') orelse return false;
+    _ = boxDimensions(block[0..close]) orelse return false;
+    return std.mem.findNone(u8, block[close + 1 ..], "0123456789 \t") == null;
 }
 
 fn degenerate(prefix: []const u8, repeated: []const u8) bool {
@@ -83,29 +99,36 @@ fn degenerate(prefix: []const u8, repeated: []const u8) bool {
     return true;
 }
 
+fn boxDimensions(header: []const u8) ?struct { w: u32, h: u32 } {
+    const start = std.mem.indexOfScalar(u8, header, '(') orelse return null;
+    var components = std.mem.splitScalar(u8, header[start + 1 ..], ',');
+    var coords: [4]u32 = undefined;
+    for (&coords) |*value| {
+        const part = components.next() orelse return null;
+        if (part.len == 0 or part.len > 4) return null;
+        var n: u32 = 0;
+        for (part) |b| {
+            if (!std.ascii.isDigit(b)) return null;
+            n = n * 10 + (b - '0');
+        }
+        if (n > 1000) return null;
+        value.* = n;
+    }
+    if (components.next() != null or coords[0] >= coords[2] or coords[1] >= coords[3]) return null;
+    const w = coords[2] - coords[0];
+    const h = coords[3] - coords[1];
+    return .{ .w = w, .h = h };
+}
+
 // In a narrow strip the model can keep copying a single clock reading
 // until the page budget is gone. A repeated suffix in a schedule or a
 // large block is ambiguous. Only stop on >=48 identical HH:MM entries,
 // all on one line, with a single separator, inside a small grounded box.
 // This is still an incomplete read. Never present a partial as completed.
 fn repeatedClock(header: []const u8, prefix: []const u8, repeated: []const u8) bool {
-    const start = std.mem.indexOfScalar(u8, header, '(') orelse return false;
-    var components = std.mem.splitScalar(u8, header[start + 1 ..], ',');
-    var coords: [4]u32 = undefined;
-    for (&coords) |*value| {
-        const part = components.next() orelse return false;
-        if (part.len == 0 or part.len > 4) return false;
-        var n: u32 = 0;
-        for (part) |b| {
-            if (!std.ascii.isDigit(b)) return false;
-            n = n * 10 + (b - '0');
-        }
-        if (n > 1000) return false;
-        value.* = n;
-    }
-    if (components.next() != null or coords[0] >= coords[2] or coords[1] >= coords[3]) return false;
-    const w = coords[2] - coords[0];
-    const h = coords[3] - coords[1];
+    const box = boxDimensions(header) orelse return false;
+    const w = box.w;
+    const h = box.h;
     if (@min(w, h) > 80 or w * h > 35000) return false;
 
     // The token window can start or end halfway through the clock. Find
@@ -148,19 +171,19 @@ test "grounded OCR stops only a repeated visual list or a solid mask" {
     for (1..ids.len) |i| if (i % 2 == 0) {
         ids[i] = 7;
     };
-    try std.testing.expect(exhausted(t, ids[0..320], 320, 1));
-    try std.testing.expect(exhausted(t, &ids, 324, 8));
-    try std.testing.expect(!exhausted(t, &ids, 324, 1));
-    try std.testing.expect(!exhausted(t, ids[0..320], 288, 1)); // marker in prompt
+    try std.testing.expect(exhausted(t, ids[0..320], 320, 1, false));
+    try std.testing.expect(exhausted(t, &ids, 324, 8, false));
+    try std.testing.expect(!exhausted(t, &ids, 324, 1, false));
+    try std.testing.expect(!exhausted(t, ids[0..320], 288, 1, false)); // marker in prompt
     ids[0] = 3;
-    try std.testing.expect(!exhausted(t, ids[0..320], 320, 1));
+    try std.testing.expect(!exhausted(t, ids[0..320], 320, 1, false));
     @memset(ids[1..], 4);
-    try std.testing.expect(exhausted(t, ids[0..320], 320, 1));
+    try std.testing.expect(exhausted(t, ids[0..320], 320, 1, false));
     ids[100] = 6;
-    try std.testing.expect(!exhausted(t, ids[0..320], 320, 1));
+    try std.testing.expect(!exhausted(t, ids[0..320], 320, 1, false));
     ids[0] = 5;
     @memset(ids[1..], 4);
-    try std.testing.expect(!exhausted(t, ids[0..320], 320, 1));
+    try std.testing.expect(!exhausted(t, ids[0..320], 320, 1, false));
     const phrase: [300][3]u8 = @splat("v, ".*);
     const cell: [100][12]u8 = @splat("<td>1, </td>".*);
     const mask: [200][3]u8 = @splat("█".*);
@@ -201,4 +224,50 @@ test "grounded OCR clock loops require a narrow text block and an unbroken times
     try std.testing.expect(!degenerate("![text](5,10,75) ", hours));
     try std.testing.expect(!degenerate("![text](5,10,75,10) ", hours));
     try std.testing.expect(!degenerate("![text](5,10,75,90,20) ", hours));
+}
+
+test "grounded OCR bounds single-line zero fills only on tiny inputs" {
+    const T = struct {
+        pub fn tokenBytes(_: @This(), _: std.mem.Allocator, id: i32) ![]const u8 {
+            return switch (id) {
+                0 => "0",
+                1 => "![text](177,177,824,907) 0177 ",
+                2 => "![table](177,177,824,907) ",
+                3 => "![text](177,177,824,907) <td>",
+                4 => "![text](177,177,824,907) ref ",
+                5 => "![text](177,177,824,907) 0\n",
+                else => "1",
+            };
+        }
+    };
+    // Replay the 1,024 token boundaries of a captured 88 × 149 crop.
+    // The grounded header and the initial digits span 25 pieces, so the
+    // first window includes real content and the second is all zeros.
+    const Replay = struct {
+        const pieces = [_][]const u8{ "![", "text", "](", "1", "7", ",", "8", "2", "4", "9", "0", ")", " " };
+        pub fn tokenBytes(_: @This(), _: std.mem.Allocator, id: i32) ![]const u8 {
+            return pieces[@intCast(id)];
+        }
+    };
+    const captured = [_]i64{ 0, 1, 2, 3, 4, 4, 5, 3, 4, 4, 5, 6, 7, 8, 5, 9, 10, 4, 11, 12, 10, 3, 4, 4, 12 } ++ @as([999]i64, @splat(10));
+    for (1..captured.len + 1) |n| {
+        try std.testing.expect(!exhausted(Replay{}, captured[0..n], n, 1, false));
+        if (n <= 288) try std.testing.expectEqual(n == 288, exhausted(Replay{}, captured[0..n], n, 1, true));
+    }
+
+    const t = T{};
+    var ids: [292]i64 = @splat(0);
+    ids[0] = 1;
+    try std.testing.expect(!exhausted(t, &ids, 292, 8, false));
+    try std.testing.expect(!exhausted(t, ids[0..256], 256, 1, true));
+    try std.testing.expect(exhausted(t, ids[0..288], 288, 1, true));
+    try std.testing.expect(exhausted(t, &ids, 292, 8, true));
+    try std.testing.expect(!exhausted(t, &ids, 288, 1, true));
+    ids[272] = 6;
+    try std.testing.expect(!exhausted(t, &ids, 292, 8, true));
+    ids[272] = 0;
+    for (2..6) |i| {
+        ids[0] = @intCast(i);
+        try std.testing.expect(!exhausted(t, &ids, 292, 8, true));
+    }
 }

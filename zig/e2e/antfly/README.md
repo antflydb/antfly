@@ -287,6 +287,13 @@ QuePaxa starts with a build from its first release series. Each cluster
 keeps its original replication mode. The route inventory excludes tests
 that switch binaries during the workload.
 
+Set `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` to also run
+`test_rolling_restarts_protect_index_backlog` on a disposable encrypted
+owner volume. This case inventories each stopped data voter before its
+first restart. After the rolling writes it stops all data voters together,
+checks the same directory owners and store IDs, scans for cleartext
+markers and verifies every replica's named text index before cold recovery.
+
 ### Live ownership transfer during relational TTL
 
 Run from `zig/` on POSIX with a stripped Debug server. The build option
@@ -531,6 +538,13 @@ The catalog lifecycle scenario requires seven metadata operations and four
 data gateway operations on both engines. Exercising a route only through
 one listener cannot satisfy the other listener's check.
 
+The [protected artifact scenario](test_context_sources_auth.py) runs the same
+row policies on three metadata and three data voters per engine. The report
+must show successful batch writes, enrichment registration, dependency
+lookups and impact queries on both data gateways. The scenario also checks
+that callers cannot learn filtered keys or versions from dependency errors.
+The separate storage checks retain their original deployment layouts.
+
 The [graph and resolution scenarios](test_resolution.py) run ranked graph
 queries through every data gateway on one and three shards. Only one
 document has a vector. The text list in the hybrid query matches only
@@ -691,6 +705,12 @@ commit the second ticket at a later log position. The engine
 label covers metadata and the ordinary data host. Managed file cohorts
 retain their own Raft protocol in both runs. The report counts public HTTP
 requests in the scenario, while the test checks pgwire behavior directly.
+
+For managed enrollment and checkpoint recovery, the transport runner uses
+unsuffixed Raft case IDs. The report pairs each one with the corresponding
+`-quepaxa-host` case, keeping the cipher, transport and recovery settings
+identical. The `-quepaxa` cases run a QuePaxa catalog with a Raft data host
+and appear separately.
 Only public contract paths qualify on either endpoint. From
 `zig/e2e/antfly`, use the dedicated executable variables above with absolute
 paths, or set `ANTFLY_BIN` to a combined server executable.
@@ -1012,9 +1032,14 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 
 Both the full run and the signed native primary run require
 `ANTFLY_PQ_OPENSSL` and the absolute path of its matching OpenSSL 3.5+
-libcrypto. The full run checks 91 server cases and one embedded archive
-restore. It covers issuer and verifier history, managed checkpoints,
-signed backups, peer and proxy connections, standby, S3 and lake storage.
+libcrypto. The combined run covers issuer and verifier history, managed
+checkpoints, signed backups, peer and proxy connections, standby, S3,
+GCS and lake storage. Both configurations include the CLI archive restore.
+
+| Configuration | Server cases | Embedded cases | Total |
+| --- | ---: | ---: | ---: |
+| CLI only | 92 | 1 | 93 |
+| CLI and SDK | 92 | 19 | 111 |
 
 To check just the six native primary cases, run the following from the
 repository root with the candidate and both OpenSSL paths set.
@@ -1034,7 +1059,7 @@ copies exercise reconciliation without contacting a cloud provider.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The full report lists 92 passed cases, UTC timestamps,
+exits successfully. The full report lists the passed cases, UTC timestamps,
 issuer and relay measurements and tool digests. Under `signed_recovery`, the
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
@@ -1051,9 +1076,8 @@ part of the second. Use the third to compare restore times across runs.
 The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
-native library to require seventeen more SDK cases and record its digest.
-Expect 109 passes with the native library. The eighteen embedded
-cases, including the CLI archive restore, exercise loopback KMS policies.
+native library to run the SDK cases and record its digest. The embedded
+cases exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send
 zero KMS requests to that endpoint.
@@ -1078,10 +1102,11 @@ zero KMS requests to that endpoint.
   the source. Failed TLS checks and independently denied file and field keys
   must preserve the pending job and file digest. A separate recovery identity
   finishes publication and verifies nested field grants after cold reopen.
-  Two additional cases use pinned v0.3.10 document and relational exports
+  Two additional cases use pinned v0.3.12 document and relational exports
   and check the extra file key used to encrypt the private import.
-- Managed file tests interrupt rewrap before copying, after staging and
-  after publication, and exercise staged cancellation. A separate writer
+- Managed file tests interrupt rewrap before copying, after staging,
+  during verification of the staged file and after publication. They
+  also exercise staged cancellation. A separate writer
   checks the fence. After rotation the recovery identity can read the
   live table using only the successor file key. It must fail to verify
   or reclaim the retained predecessor without its original key. Its

@@ -3377,8 +3377,8 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |response| return response;
-        const body = (try ctx.body()) orelse "";
         const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        const body = (try ctx.body()) orelse "";
         if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try protocol_adapters.executeA2aRequest(
             self.api_server,
@@ -6321,10 +6321,10 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "statement required");
         if (body.len > transport.max_request_bytes) return textResponse(ctx, 413, "statement too large");
-        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| switch (err) {
-            error.Forbidden, error.StoredDestinationAuthorizationMissing, error.StoredDestinationAuthorizationInvalid, error.StoredDestinationAuthorizationRevoked, error.UserNotFound, error.ApiKeyNotFound, error.ApiKeyExpired => return textResponse(ctx, 403, "forbidden"),
-            error.InvalidContextSourcesConfig => return textResponse(ctx, 400, "invalid statement"),
-            else => return textResponse(ctx, 503, "statement unavailable"),
+        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| {
+            const refusal = transport.rejection(err);
+            if (refusal.status == 500) std.log.debug("context statement issuer failed error={s}", .{@errorName(err)});
+            return textResponse(ctx, refusal.status, refusal.message);
         };
         _ = ctx.response.bodyOwned(ctx.allocator, result);
         try ctx.setHeader("content-type", "application/octet-stream");
@@ -6388,6 +6388,7 @@ pub const AntflyApiHandler = struct {
             const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, control) catch |err| {
                 const outcome = switch (err) {
                     error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired, error.ManagedPrivateValueTooLarge => wire.raft_mutation_outcome_committed,
+                    error.ManagedWriteSuperseded => wire.raft_mutation_outcome_not_applied,
                     error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => wire.raft_mutation_outcome_unknown,
                     else => wire.raft_mutation_outcome_not_proposed,
                 };
@@ -6461,6 +6462,7 @@ pub const AntflyApiHandler = struct {
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
             error.RetainedReadRestartRequired => 409,
             error.NativePrimaryRetired, error.RestoreJobFenced, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
+            error.ManagedWriteSuperseded => 503,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => 504,
             else => return err,
         };
@@ -12369,16 +12371,13 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const body_data = (try ctx.body()) orelse {
             return jsonErrorResponse(ctx, 400, "invalid query builder request");
         };
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try self.api_server.executeQueryBuilderAgentWithContext(body_data, authenticated_identity, self.agentRequestContext(ctx));
-        defer response.deinit(self.api_server.alloc);
-        _ = ctx.status(response.status);
-        try ctx.setHeader("content-type", response.content_type);
-        for (response.headers) |header| try ctx.setHeader(header.name, header.value);
-        _ = ctx.response.body(response.body);
-        return ctx.response.build();
+        return releaseBufferedRead(ctx, admission, &response, self.api_server.alloc, .query);
     }
 
     fn agentRequestContext(self: *AntflyApiHandler, ctx: *httpx.Context) managed_embedder.RequestContext {
@@ -29219,8 +29218,9 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
             var ctx = httpx.Context.init(a, std.testing.io, &request);
             defer ctx.deinit();
             var owned = contextual_operations.jsonWithStatus(status, try a.dupe(u8, private), true);
-            owned.headers = try a.alloc(contextual_operations.Header, 1);
+            owned.headers = try a.alloc(contextual_operations.Header, if (status == 503) 2 else 1);
             owned.headers[0] = .{ .name = try a.dupe(u8, "Location"), .value = try a.dupe(u8, "/jobs/private-id") };
+            if (status == 503) owned.headers[1] = .{ .name = try a.dupe(u8, "Retry-After"), .value = try a.dupe(u8, "1") };
             const job = status == 202 or status == 409;
             var response = if (job)
                 try AntflyApiHandler.releaseBufferedRead(&ctx, admission, &owned, a, .agent_job)
@@ -29231,11 +29231,13 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
                 try std.testing.expectEqual(@as(u16, if (job) 404 else 403), response.status.code);
                 try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
                 try std.testing.expect(response.headers.get("Location") == null);
+                try std.testing.expect(response.headers.get("Retry-After") == null);
                 try std.testing.expect(response.headers.get("Access-Control-Allow-Origin") == null);
             } else {
                 try std.testing.expectEqual(status, response.status.code);
                 try std.testing.expectEqualStrings(private, response.body.?);
                 try std.testing.expectEqualStrings("/jobs/private-id", response.headers.get("Location").?);
+                if (status == 503) try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
             }
         }
         var request = try httpx.Request.init(a, .POST, "/");
@@ -30319,7 +30321,7 @@ test "httpx agent generation never offers replay after a previous model submissi
     try serving.await(io);
     try std.testing.expectEqual(@as(usize, 1), count.load(.acquire));
 
-    var blocker = try pool.acquire(runner.request_context);
+    var blocker = try pool.acquire(runner.request_context, .{});
     defer blocker.release();
     try std.testing.expectError(error.GeneratorTransportFailure, runner.iface().executeChain(a, chain, messages));
     runner.iface().checkpointSaved();
@@ -35370,6 +35372,7 @@ test "managed point read requires a service credential and forwards the scoped g
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             const row = rows[0];
             try std.testing.expectEqualStrings("\xff", row.key);
+            if (std.mem.eql(u8, input.grant, "superseded")) return error.ManagedWriteSuperseded;
             if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
             if (std.mem.eql(u8, input.grant, "boundary")) return error.RuntimeBoundaryFailure;
             if (std.mem.eql(u8, input.grant, "oversized")) return error.ManagedPrivateValueTooLarge;
@@ -35456,6 +35459,7 @@ test "managed point read requires a service credential and forwards the scoped g
     const cases = [_]struct { grant: []const u8, status: u16, outcome: ?[]const u8 }{
         .{ .grant = "writer", .status = 401, .outcome = null },
         .{ .grant = "reader", .status = 403, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .grant = "superseded", .status = 503, .outcome = wire.raft_mutation_outcome_not_applied },
         .{ .grant = "unknown", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
         .{ .grant = "boundary", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
         .{ .grant = "oversized", .status = 413, .outcome = wire.raft_mutation_outcome_committed },

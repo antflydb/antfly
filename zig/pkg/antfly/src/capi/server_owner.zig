@@ -2573,13 +2573,13 @@ pub fn metadataApplyStoreProjection(
         .fk_initial_create_preflight => blk: {
             if (request.key.len == 0 or request.key.len > 2 * 1024 * 1024) break :blk .invalid_argument;
             const result: antfly.capi_dependencies.metadata_storage_raft_apply_contract.InitialFkPreflight = result: {
-                handle.store.preflightFkInitialCreateCommand(request.group_id, request.key.slice()) catch |err| break :result switch (err) {
+                const expected = handle.store.preflightFkInitialCreateCommand(request.group_id, request.key.slice()) catch |err| break :result switch (err) {
                     error.GenerationPublicationChanged => .generation_changed,
                     error.CatalogAlreadyExists => .catalog_exists,
                     error.TableTransitionActive => .table_transition_active,
                     else => break :blk storageOwnerStatusFromError(err),
                 };
-                break :result .ready;
+                break :result .{ .ready = expected.digest };
             };
             break :blk metadataProjectionJson(alloc, out_json, result);
         },
@@ -6799,10 +6799,29 @@ pub fn storageOwnerTargetAdvanced(
     event: db_mod.QueryVisibilityEvent,
 ) void {
     const handle: *Handle = @ptrCast(@alignCast(ptr));
-    const table_name = handle.storage_owner_table_name orelse "";
-    const group_id = handle.storage_owner_group_id;
-    const observer = handle.storage_owner_target_observer;
+    forwardStorageVisibility(
+        handle.alloc,
+        handle.storage_owner_target_observer,
+        handle.storage_owner_table_name orelse "",
+        handle.storage_owner_group_id,
+        event,
+    );
+}
+
+fn forwardStorageVisibility(
+    alloc: std.mem.Allocator,
+    observer: kernel_owner_abi.TargetObserver,
+    table_name: []const u8,
+    group_id: u64,
+    event: db_mod.QueryVisibilityEvent,
+) void {
     if (event.change != .target_advanced) {
+        // Artifact adoption can persist new repair work without a later
+        // structural handoff. Queue it before publishing the status wake.
+        if (observer.repair_debt) |notify| {
+            if (event.repairDebt()) |edge|
+                notify(observer.ctx, .fromSlice(table_name), group_id, @intFromBool(edge == .created));
+        }
         // Activity is telemetry-only. Every durable visibility/publication
         // edge can change readiness and must wake a fresh owner observation.
         if (event.change != .activity) {
@@ -6812,11 +6831,52 @@ pub fn storageOwnerTargetAdvanced(
     }
     const notify = observer.notify orelse return;
     const identities_json = if (event.target_scope_known)
-        std.json.Stringify.valueAlloc(handle.alloc, event.target_indexes, .{}) catch null
+        std.json.Stringify.valueAlloc(alloc, event.target_indexes, .{}) catch null
     else
         null;
-    defer if (identities_json) |json| handle.alloc.free(json);
+    defer if (identities_json) |json| alloc.free(json);
     notify(observer.ctx, .fromSlice(table_name), group_id, event.target_sequence orelse 0, @intFromBool(event.target_sequence != null), .fromSlice(identities_json orelse ""));
+}
+
+test "storage owner forwards durable repair intent before the status wake" {
+    const Observer = struct {
+        const Event = enum { created, observed, status };
+        events: [8]Event = undefined,
+        count: usize = 0,
+
+        fn record(ptr: ?*anyopaque, name: kernel_owner_abi.BorrowedBytes, edge: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            std.debug.assert(std.mem.eql(u8, name.slice(), "docs"));
+            self.events[self.count] = edge;
+            self.count += 1;
+        }
+
+        fn status(ptr: ?*anyopaque, name: kernel_owner_abi.BorrowedBytes) callconv(.c) void {
+            record(ptr, name, .status);
+        }
+
+        fn repair(ptr: ?*anyopaque, name: kernel_owner_abi.BorrowedBytes, group: u64, created: u8) callconv(.c) void {
+            std.debug.assert(group == 7001);
+            record(ptr, name, if (created == 1) .created else .observed);
+        }
+    };
+    var observer: Observer = .{};
+    const target: kernel_owner_abi.TargetObserver = .{
+        .ctx = &observer,
+        .status_changed = Observer.status,
+        .repair_debt = Observer.repair,
+    };
+    var event: db_mod.QueryVisibilityEvent = .{
+        .change = .index_repair_pending,
+        .repair = .{ .index_name = "body", .created = true, .revision = 1 },
+    };
+    forwardStorageVisibility(std.testing.allocator, target, "docs", 7001, event);
+    event.repair.?.created = false;
+    forwardStorageVisibility(std.testing.allocator, target, "docs", 7001, event);
+    forwardStorageVisibility(std.testing.allocator, target, "docs", 7001, .{ .change = .index_repair_progress });
+    forwardStorageVisibility(std.testing.allocator, target, "docs", 7001, .{ .change = .activity });
+    forwardStorageVisibility(std.testing.allocator, target, "docs", 7001, .{ .change = .status });
+    try std.testing.expectEqualSlices(Observer.Event, &.{ .created, .status, .observed, .status, .observed, .status, .status }, observer.events[0..observer.count]);
 }
 
 const OpeningLookupBridge = struct {
@@ -6935,7 +6995,7 @@ fn storageOwnerOpenImpl(
             .native_manifest_sha256 = request.restore.native_manifest_sha256.slice(),
         }) catch |err| return storageOwnerStatusFromError(err);
     }
-    if ((request.target_observer.ctx == null) != (request.target_observer.notify == null and request.target_observer.status_changed == null))
+    if ((request.target_observer.ctx != null) != request.target_observer.active())
         return .invalid_argument;
     const recovery_config = request.transaction_recovery;
     if ((recovery_config.timeline_ctx == null) != (recovery_config.enqueue_timeline_fn == null) or
@@ -7300,7 +7360,7 @@ fn storageOwnerOpenImpl(
             return storageOwnerStatusFromError(err);
         };
     }
-    if (request.target_observer.notify != null or request.target_observer.status_changed != null) handle.db.setQueryVisibilityHook(.{
+    if (request.target_observer.active()) handle.db.setQueryVisibilityHook(.{
         .ptr = handle,
         .on_change = storageOwnerTargetAdvanced,
     });
@@ -8036,6 +8096,10 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out.* = .{};
     if (request.local_replay_sequence) |sequence| sequence.* = 0;
+    if (request.ordinary_begin) |proof| {
+        proof.* = 0;
+        if (request.local_replay_sequence != null or request.external_authority != null) return .invalid_argument;
+    }
     const handle = asHandle(owner) orelse return .invalid_argument;
     if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -8070,6 +8134,10 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
         else => return storageOwnerStatusFromError(err),
     };
     defer state.deinit(handle.alloc);
+    if (request.ordinary_begin) |proof| {
+        if (state.phase == .begun and state.ordinal == 0 and state.members.len >= 2)
+            proof.* = @intFromBool(modules.storage_transactions.ParticipantState.ordinaryCoordinatorBegin(&read, request.id) catch |err| return storageOwnerStatusFromError(err));
+    }
     var result: kernel_owner_abi.StatementParticipantResult = .{
         .phase = switch (state.phase) {
             .begun => .begun,

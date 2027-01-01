@@ -335,6 +335,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .filters = &.{"QuePaxa "},
     }));
     b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);
@@ -358,12 +359,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         const http_tests = b.addTest(.{
             .root_module = module,
             .filters = &.{"QuePaxa HTTP"},
-            // The release inventory checks the named decoder and failover
-            // regressions, not just the number of HTTP tests in this file.
-            .test_runner = if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig"))
-                .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }
-            else
-                null,
+            // Both shard vote repair and metadata failover require a
+            // named outcome in the same component log as the candidate.
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         });
         // The Debug catalog fixtures keep a quorum and hybrid proof
         // payloads on the test thread while replaying retained snapshots.
@@ -704,6 +702,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
             "v25 norm table uses one byte per document and reads legacy packed norms",
             "v22 term dictionary block values compact one-hit terms and delta postings offsets",
             "v23 term dictionary stores front-coded blocks indexed by block ceiling",
+            "v40 term counts agree across packed and rebalanced dictionary tails",
+            "streaming merge dictionary spans blocks and rebuilds exact bloom",
+            "external lake range segment admission defers dictionary diagnostics across replacements",
             "top-k limits results",
             "scorer executes into external top-k collector",
             "WAND pivot bound remains conservative across later high-impact blocks",

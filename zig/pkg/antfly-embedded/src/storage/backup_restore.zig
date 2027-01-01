@@ -853,16 +853,16 @@ fn applyManifestNativeRestore(
         manifest_source_path,
         db_mod.native_backup.max_manifest_bytes,
     );
-    defer alloc.free(raw);
     if (raw.len != shard.native_manifest_size_bytes or
         !sha256Matches(raw, shard.native_manifest_sha256))
     {
+        alloc.free(raw);
         return error.BackupArtifactIntegrityMismatch;
     }
 
-    var generation = try db_mod.native_backup.parseManifestBytes(alloc, raw);
+    var generation = try db_mod.native_backup.parseOwnedManifestBytes(alloc, raw);
     defer generation.deinit();
-    const generation_bytes = try db_mod.native_backup.declaredGenerationBytes(generation.value(), @intCast(raw.len));
+    const generation_bytes = try db_mod.native_backup.declaredGenerationBytes(generation.value(), shard.native_manifest_size_bytes);
     if (generation_bytes != shard.artifact_size_bytes) {
         const seal = @import("db/native_backup_seal.zig");
         const receipt_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ shard.snapshot_path, seal.export_receipt_name });
