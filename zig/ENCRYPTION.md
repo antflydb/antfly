@@ -11,8 +11,11 @@ baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) and
 [PR #2289](https://github.com/antflydb/antfly/pull/2289) extended it.
 [PR #2300](https://github.com/antflydb/antfly/pull/2300) merged the
 encryption and recovery checkpoint.
-[PR #2341](https://github.com/antflydb/antfly/pull/2341) tracks the
-remaining checks. See the [qualification record](../docs/plans/encryption-follow-up.md)
+[PR #2341](https://github.com/antflydb/antfly/pull/2341) merged the first
+qualification pass and the reader recovery changes in
+[PR #2361](https://github.com/antflydb/antfly/pull/2361).
+[PR #2363](https://github.com/antflydb/antfly/pull/2363) tracks the checks
+on the merged code. See the [qualification record](../docs/plans/encryption-follow-up.md)
 for the revision, build and environment behind each result. Local runs cover
 specific fixtures. Hosted recovery and deployed TLS require separate evidence.
 

@@ -1,10 +1,11 @@
 # Encryption qualification after [PR #2300](https://github.com/antflydb/antfly/pull/2300)
 
-[PR #2341](https://github.com/antflydb/antfly/pull/2341) continues the
-work after the admin merge of `df4c6857a3` at `28c6cb863b`. The checkpoint
-includes the QuePaxa recovery work from #2333. Checks were still pending
-at merge time. Keep results from older binaries separate from the merged
-tree's qualification.
+[PR #2363](https://github.com/antflydb/antfly/pull/2363) follows the merge
+of [#2341](https://github.com/antflydb/antfly/pull/2341) at `596ea96be6`.
+That merge includes [#2361](https://github.com/antflydb/antfly/pull/2361),
+which changed reader admission and foreign key preparation after the last
+pre-merge package was built. The earlier admin merge of #2300 at
+`28c6cb863b` included #2333 and still had checks pending.
 
 ## Current review guide
 
@@ -21,7 +22,7 @@ Passing subsets on different binaries cannot qualify a release.
 | [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
 | [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Check all four kind reports against one installed binary and one cluster UID. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
 
-The [latest focused package](#direct-visibility-and-retained-postings-after-2356)
+The [pre-merge package](#direct-visibility-and-retained-postings-after-2356)
 passed 749 native tests and 16,309 architecture and recovery checks.
 The [v0.3.12 upgrades](#receipt-checks-and-voter-recovery-after-2358)
 and [signed backup rerun](#direct-visibility-and-retained-postings-after-2356)
@@ -31,6 +32,38 @@ one candidate passed the entire release contract.
 ## Current follow-up checks
 
 Each result below identifies its scope and the build or inputs used.
+
+### Reader admission after #2341
+
+[The updated contract](https://github.com/antflydb/antfly/commit/b1decef79e)
+requires 369 distinct engine results. The breakdown is three retained
+reader tests, two proof measurements, 226 storage and recovery tests,
+and 138 authorization tests. The 24 replica retry cases are part of the
+storage count. The verifier rejects a missing or skipped result even
+if the component build succeeds.
+
+- A remote reader that spends its remaining internal lease waiting for a
+  cold owner can return the observed readiness refusal. An explicit
+  caller deadline and cancellation keep their own results.
+- Foreign key preparation shares one retry budget across rows. Only a
+  temporary read refusal can trigger another lookup. The routing view
+  and deadline remain fixed. Permission errors and uncertain commits
+  must stop the operation.
+
+The new regression test failed against the old list and passed after both
+names were included. On the merged base the generated runtime error list,
+storage catalog, C header, TLS compatibility, MCP schemas and ten schema
+tests passed (log `95d55f1b246c`). The second arm64 host verified all
+661 live fixture files and eight public v0.3.12 inputs in archive
+`5f8650e8a6a1`. Test collection matched all 358 selected IDs.
+
+The first combined check passed 3,077 cases. One transport assertion
+still expected 367 results (log `6c7023801a1e`).
+[The correction](https://github.com/antflydb/antfly/commit/d7e6cfbba3)
+requires 369 unique test records irrespective of the build step total.
+All 3,078 release, transport, architecture and inventory checks then
+passed in 450.69 s (log `b1e4e922f09d`). These checks exercise the verifier
+and fixture contracts. They cannot certify the new native test results.
 
 ### Direct visibility and retained postings after #2356
 
@@ -1825,7 +1858,7 @@ Historical archive interoperability experiments and native return
 benchmarks below are excluded from release qualification. Retained
 files from those experiments still count toward key retirement.
 
-## Current acceptance criteria for PR #2341
+## Acceptance criteria
 
 The [storage and authorization checks](#december-30-utc-storage-and-authorization-checks),
 [lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
@@ -1835,7 +1868,8 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-331 engine regressions and ten packaged drills. The query builder must
+every named result in the [qualification contract](../../scripts/recovery/encryption_qualification.py)
+and all ten packaged drills. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior
