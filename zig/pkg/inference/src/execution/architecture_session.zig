@@ -7321,7 +7321,7 @@ pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
     defer self.plan_cache_lock.unlock();
     if (self.plan_cache) |cache| return cache;
     const cache = try self.allocator.create(plan_mod.Cache);
-    var limits = plan_mod.Cache.Limits.fromEnv();
+    var limits = plan_mod.Cache.Limits{};
     // A native request's compute backend ends with the request, so its
     // persistent results (the weights) cannot outlive it in the plan.
     limits.keep_persistent = self.backend_type == .cuda;
@@ -9440,7 +9440,7 @@ fn planCache(self: *ArchSession) !*plan_mod.Cache {
     defer self.plan_cache_lock.unlock();
     if (self.plan_cache) |cache| return cache;
     const cache = try self.allocator.create(plan_mod.Cache);
-    cache.* = .init(self.allocator, .fromEnv());
+    cache.* = .init(self.allocator, .{});
     self.plan_cache = cache;
     return cache;
 }

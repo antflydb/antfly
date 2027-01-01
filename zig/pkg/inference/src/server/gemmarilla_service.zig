@@ -53,7 +53,7 @@ pub const Weights = struct {
         const self = try a.create(Weights);
         errdefer a.destroy(self);
         self.cuda = cuda;
-        self.plan_cache = .init(a, .fromEnv());
+        self.plan_cache = .init(a, .{});
         self.store = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
         errdefer self.store.deinitOwned();
         self.reader = blk: {
@@ -173,7 +173,7 @@ const Backend = struct {
         const cb = try factory.getComputeBackend(session, a);
         errdefer cb.deinit();
         if (cuda and cb.kind() != .cuda) return error.ExpectedCudaBackend;
-        return .{ .session = session, .cb = cb, .plan_cache = .init(a, .fromEnv()) };
+        return .{ .session = session, .cb = cb, .plan_cache = .init(a, .{}) };
     }
 
     fn deinit(self: *Backend) void {

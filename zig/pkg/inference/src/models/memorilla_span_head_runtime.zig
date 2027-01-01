@@ -194,7 +194,7 @@ pub const Owner = struct {
             errdefer weights.deinit();
             try upload(backing, &weights, head, control);
             try control.check();
-            return .{ .allocator = backing, .plan_cache = .init(backing, .fromEnv()), .compute = if (build_options.enable_cuda) null else {}, .metal_weights = weights, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
+            return .{ .allocator = backing, .plan_cache = .init(backing, .{}), .compute = if (build_options.enable_cuda) null else {}, .metal_weights = weights, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
         }
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         const compute = try backing.create(cuda.CudaCompute);
@@ -208,7 +208,7 @@ pub const Owner = struct {
         _ = compute.releaseMemorillaRequestResources() catch @panic("Memorilla span head load cleanup failed; worker restart required");
         if (compute.snapshotStats().resident_weight_bytes != geometry.deviceBytes()) return error.UnsupportedMemorillaPrecision;
         try control.check();
-        return .{ .allocator = backing, .plan_cache = .init(backing, .fromEnv()), .compute = compute, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
+        return .{ .allocator = backing, .plan_cache = .init(backing, .{}), .compute = compute, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
     }
 
     pub fn deinit(self: *Owner) void {

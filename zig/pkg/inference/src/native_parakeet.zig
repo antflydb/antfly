@@ -1868,19 +1868,24 @@ fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8
 /// Encoder projection matrices (the bulk of the parameters) take the
 /// requested format. Output heads and the small prediction network stay at
 /// Q8_0 for 4-bit exports, as Whisper keeps its token projection at Q8_0 or
-/// better. Convolution kernels, norms, biases and the embedding table stay
-/// F32: they are small and the conv/embedding kernels read dense values.
+/// better. An F16 export keeps the TDT decoder (`decoder.`, `joint.`,
+/// `encoder_projector.`) F32: F16 decode weights changed one window of the
+/// 60 min speaker mix (plan-execution.md, "Parakeet's TDT decode in F16"),
+/// and they are 20 MB. Convolution kernels, norms, biases and the embedding
+/// table stay F32: they are small and the conv/embedding kernels read dense
+/// values.
 pub fn tensorType(precision: Precision, name: []const u8, shape: []const i64) gguf.tensor_types.KnownTensorType {
     if (precision == .f32 or !std.mem.endsWith(u8, name, ".weight")) return .F32;
     const matrix = shape.len == 2 or (shape.len == 3 and shape[2] == 1);
     if (!matrix) return .F32;
     if (std.mem.indexOf(u8, name, "subsampling.layers.") != null or std.mem.endsWith(u8, name, "decoder.embedding.weight")) return .F32;
     const in_dim = shape[1];
-    const head = std.mem.startsWith(u8, name, "ctc_head.") or std.mem.startsWith(u8, name, "joint.") or
-        std.mem.startsWith(u8, name, "decoder.") or std.mem.startsWith(u8, name, "encoder_projector.");
+    const transducer = std.mem.startsWith(u8, name, "joint.") or std.mem.startsWith(u8, name, "decoder.") or
+        std.mem.startsWith(u8, name, "encoder_projector.");
+    const head = transducer or std.mem.startsWith(u8, name, "ctc_head.");
     return switch (precision) {
         .f32 => .F32,
-        .f16 => .F16,
+        .f16 => if (transducer) .F32 else .F16,
         .q8_0 => if (@mod(in_dim, 32) == 0) .Q8_0 else .F16,
         .q4_0, .q4_k => if (head)
             (if (@mod(in_dim, 32) == 0) .Q8_0 else .F16)
@@ -2027,6 +2032,10 @@ test "parakeet export keeps heads at q8_0 and kernels dense for 4-bit variants" 
     try std.testing.expectEqual(T.F32, tensorType(.q4_0, "decoder.embedding.weight", &.{ 8193, 640 }));
     try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder.subsampling.layers.0.weight", &.{ 256, 1, 3, 3 }));
     try std.testing.expectEqual(T.F16, tensorType(.f16, "encoder.subsampling.linear.weight", &.{ 1024, 4096 }));
+    try std.testing.expectEqual(T.F16, tensorType(.f16, "ctc_head.weight", &.{ 1025, 1024, 1 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "joint.head.weight", &.{ 8198, 640 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "decoder.decoder_projector.weight", &.{ 640, 640 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder_projector.weight", &.{ 640, 1024 }));
     try std.testing.expectEqual(T.Q4_K, tensorType(.q4_k, "encoder.layers.0.self_attn.q_proj.weight", &.{ 1024, 1024 }));
     try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder.layers.0.self_attn.bias_u", &.{ 8, 128 }));
     try std.testing.expectEqual(Precision.q4_0, Precision.parse("q4").?);
