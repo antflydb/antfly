@@ -39747,6 +39747,9 @@ static size_t antfly_metal_decode_wide_threads(
 // keep every key's score in threadgroup memory, which bounds them at 4096
 // keys; the wide family walks a longer cache in chunks. A contiguous short
 // prefix can use more simdgroups for the QK dots.
+// Keys the one-threadgroup-a-row decode kernels serve for a query row.
+#define ANTFLY_METAL_SHORT_DECODE_MAX_KEYS 4096u
+
 static size_t antfly_metal_short_decode_threads(
     antfly_metal_decode_runtime *runtime, antfly_metal_paged_attention_params *params,
     bool decode_1x, antfly_metal_page_extent extent, uint32_t first_token,
@@ -39764,7 +39767,7 @@ static size_t antfly_metal_short_decode_threads(
         if (*scratch_tokens > ANTFLY_METAL_DECODE_WIDE_CHUNK_KEYS) *scratch_tokens = ANTFLY_METAL_DECODE_WIDE_CHUNK_KEYS;
         return wide_threads;
     }
-    if (params->kv_tokens > 4096u) return 0u;
+    if (params->kv_tokens > ANTFLY_METAL_SHORT_DECODE_MAX_KEYS) return 0u;
     const bool short_prefix = runtime->apple_simdgroup_device && extent.contiguous &&
         params->q_len == 1u && params->num_heads == 8u && params->num_kv_heads == 1u &&
         params->kv_tokens <= 192u && ((params->head_dim == 256u && params->sliding_window == 512u) ||
@@ -40050,8 +40053,12 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
         params.contiguous_blocks = 1u;
     }
     // The prefill-attention description serves every head width it covers,
-    // ahead of the generated flash kernels and the compat kernel.
-    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_spans || use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
+    // ahead of the generated flash kernels and the compat kernel. A few rows
+    // over a long history (a prompt's short last chunk) take it too: the
+    // decode kernels serve one row, or up to 4,096 keys, and the compat
+    // kernel took 7.9 s for A4B's 3-row chunk at 8,064 keys.
+    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_spans || use_prefill_sg || use_prefill_hd512 || q_len >= 8u ||
+            (q_len > 1u && kv_tokens > ANTFLY_METAL_SHORT_DECODE_MAX_KEYS)) &&
         !use_decode_gqa_split && !use_ordered_query_pair && !use_lightonocr3_prefill
         ? (use_spans ? spans_pipeline : antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks)) : nil;
     if (use_spans && prefill_sg8_pipeline == nil) return failure_code;
@@ -80370,8 +80377,12 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
         params.contiguous_blocks = 1u;
     }
     // The prefill-attention description serves every head width it covers,
-    // ahead of the generated flash kernels and the compat kernel.
-    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_spans || use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
+    // ahead of the generated flash kernels and the compat kernel. A few rows
+    // over a long history (a prompt's short last chunk) take it too: the
+    // decode kernels serve one row, or up to 4,096 keys, and the compat
+    // kernel took 7.9 s for A4B's 3-row chunk at 8,064 keys.
+    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_spans || use_prefill_sg || use_prefill_hd512 || q_len >= 8u ||
+            (q_len > 1u && kv_tokens > ANTFLY_METAL_SHORT_DECODE_MAX_KEYS)) &&
         !use_decode_gqa_split && !use_ordered_query_pair && !use_lightonocr3_prefill
         ? (use_spans ? spans_pipeline : antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks)) : nil;
     if (use_spans && prefill_sg8_pipeline == nil) return -16;
