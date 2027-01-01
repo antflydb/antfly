@@ -2177,7 +2177,6 @@ typedef struct antfly_metal_decode_runtime {
     BOOL apple_simdgroup_device;
     antfly_metal_q6_screen q6_screen;
     BOOL tiled_projection_initialized;
-    BOOL tiled_projection_trial_reported;
     id<MTLComputePipelineState> tiled_input_pack, tiled_projection;
     id<MTLBuffer> tiled_input;
     // Head-width-512 prefill reads K/V rows at the contiguous base when a
@@ -35452,21 +35451,21 @@ static bool antfly_metal_encode_tiled_q4_projection(antfly_metal_decode_runtime 
     id<MTLComputeCommandEncoder> encoder, const antfly_metal_quant_matmul_descriptor *p) {
     const size_t k = p->in_dim, n = p->out_dim, rows = p->rows;
     if (!runtime->apple_simdgroup_device) return false;
-    const bool trial = runtime->grouped_flash_prefill &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4"));
     if (rows < 128 || rows > 2048 ||
         k % 64 != 0 || n % 64 != 0 || p->slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY ||
         p->format != ANTFLY_METAL_QUANT_FORMAT_Q4_0 || p->epilogue != ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_NONE ||
         p->input_dtype != ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 ||
         p->output_dtype != ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 || p->sumsq_buffer != nil ||
         runtime->active_frame_cb == nil || antfly_metal_concurrent_planned_dispatch_enabled(runtime)) return false;
-    const bool residual = (n == 1536 || n == 2560) && (k == 2048 || k == 4096 || k == 6144 || k == 10240 || k == 12288);
-    const bool attention = (k == 1536 || k == 2560) && (n == 256 || n == 512 || n == 1024 || n == 2048 || n == 4096);
-    const bool expansion = k == 2560 && n == 10240;
-    const bool trial_shape = trial &&
-        ((k == 2816 && (n == 512 || n == 1024 || n == 2048 || n == 2112 || n == 4096 || n == 8192)) ||
-         (n == 2816 && (k == 1024 || k == 2048 || k == 2112 || k == 4096 || k == 8192)));
-    if (!residual && !attention && !expansion && !trial_shape) return false;
+    // Only the attention projections from 1,536 inputs (Q, K and V) are
+    // faster here than on the general Q4 matrix route.
+    // Served, M4 Max, 2026-12-31, the same tokens either way: E2B's 190- and
+    // 3,473-token first tokens gain 1.0 and 3.2 ms from these; its residual
+    // projections (into 1,536) lose 1.1 and 2.4 ms, and E4B's 2,560-wide
+    // attention, residual and expansion shapes lose 2.6, 1.2 and 0 ms at 190
+    // tokens (113.5 ms with all of them, 109.3 without).
+    const bool attention = k == 1536 && (n == 256 || n == 512 || n == 1024 || n == 2048 || n == 4096);
+    if (!attention) return false;
     // The generic dispatcher also accepts raw weights and views into expert banks.
     // Take only the immutable matrix named by this prepared slot.
     if (!antfly_metal_quant_linear_slot_prepared(runtime, p->slot) ||
@@ -35509,10 +35508,6 @@ static bool antfly_metal_encode_tiled_q4_projection(antfly_metal_decode_runtime 
         p->output_buffer, p->output_offset, dims, sizeof(dims));
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(n / 32, padded / 32, 1), MTLSizeMake(32, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    if (trial_shape && !runtime->tiled_projection_trial_reported) {
-        fprintf(stderr, "metal_prefill_packed_dense_q4: rows=%zu in=%zu out=%zu\n", rows, k, n);
-        runtime->tiled_projection_trial_reported = YES;
-    }
     return true;
 }
 
