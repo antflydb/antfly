@@ -622,7 +622,16 @@ test "a count with a scalar predicate needs no interpreter work per row" {
         // Mixed numeric types, string order and other operators stay interpreted.
         .{ .text = "MATCH (n:Node) WHERE n.ratio<1 RETURN count(n)", .expected = true, .native = false },
         .{ .text = "MATCH (n:Node) WHERE n.name > 'Z' RETURN count(n)", .expected = true, .native = false },
-        .{ .text = "MATCH (n:Node) WHERE n.name='a' OR n.line=1 RETURN count(n)", .expected = true, .native = false },
+        .{ .text = "MATCH (n:Node) WHERE n.name='a' OR n.line=1 RETURN count(n)", .expected = true, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.name STARTS WITH 'a' AND NOT n.name ENDS WITH 'b' RETURN count(n)", .expected = true, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.name CONTAINS 'z' OR n.missing IS NOT NULL RETURN count(n)", .expected = false, .native = true },
+        // NOT of a comparison with a missing value is NULL, not TRUE.
+        .{ .text = "MATCH (n:Node) WHERE NOT n.missing = 1 RETURN count(n)", .expected = false, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.missing IS NULL AND (n.line < 0 OR n.line = 7) RETURN count(n)", .expected = true, .native = true },
+        // A false side decides AND even when the other side is interpreted.
+        .{ .text = "MATCH (n:Node) WHERE n.line = 8 AND n.ratio < 1 RETURN count(n)", .expected = false, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.line = 7 AND n.ratio < 1 RETURN count(n)", .expected = true, .native = false },
+        .{ .text = "MATCH (n:Node) WHERE toUpper(n.name) = 'A' RETURN count(n)", .expected = true, .native = false },
     }) |case| {
         var diagnostic: root.compiler.Diagnostic = .{};
         var compiled = try root.compiler.compile(a, case.text, .{}, &diagnostic);

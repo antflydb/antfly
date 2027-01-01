@@ -396,6 +396,18 @@ def test_overlay_search_ranks_layers_with_shared_statistics_and_counts_filters(
             )
             == 5
         )
+        assert (
+            counted(
+                "MATCH (n:Document) WHERE n.id STARTS WITH 'n0000' OR n.body = 'zeta' RETURN count(n)"
+            )
+            == 11
+        )
+        assert (
+            counted(
+                "MATCH (n:Document) WHERE NOT n.kind = 'type' AND n.missing IS NULL RETURN count(*)"
+            )
+            == count // 2 + 1
+        )
     finally:
         if graph in created:
             backup_api.delete(f"/graphs/{graph}")

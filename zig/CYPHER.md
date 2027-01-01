@@ -94,7 +94,8 @@ document there, lifting a tombstone if one hides the key. `SET` and `REMOVE`
 on a document held below copy it up first with its stored relationships, and
 a relationship write does the same for its source, because relationships are
 stored on their source document. `DELETE` removes a document that exists only
-in the top overlay and otherwise leaves a tombstone, so the label needs a
+in the top overlay and otherwise leaves a tombstone that keeps the hidden
+version's values (so it passes the overlay table's column rules), so the label needs a
 `tombstone` property to delete a document held below
 (`CypherMutationsUnavailable` without one). `DETACH DELETE` also copies up the
 sources of incoming relationships without those relationships. The rewritten
@@ -128,13 +129,17 @@ What overlay graphs do not do:
 - Vector and hybrid ranking across layers with one scale. Each layer ranks
   alone and the result is marked approximate.
 
-An owner count (`RETURN count(...)` over one node pattern) tests a conjunction
-of comparisons between stored scalars and constants (`=`, `<>` on strings,
-booleans and integers; `<`, `<=`, `>`, `>=` on integers) without the
-interpreter. The scan already pays one unit for each row it examines; the
-interpreter's per-row work is what used to exhaust `intermediate_states` at
-about eleven thousand rows. Other predicates, and rows whose stored value has
-another type than the constant, are still interpreted and charged.
+An owner count (`RETURN count(...)` over one node pattern) decides a condition
+made only of comparisons between stored properties and constants without the
+interpreter: `=` and `<>` on strings, booleans and integers, `<`, `<=`, `>`,
+`>=` on integers, `STARTS WITH`, `ENDS WITH` and `CONTAINS` on strings,
+`IS NULL` and `IS NOT NULL`, combined with `AND`, `OR` and `NOT` under
+three-valued logic, up to 16 nodes. The scan already pays one unit for each
+row it examines; the interpreter's per-row work is what used to exhaust
+`intermediate_states` at about eleven thousand rows. Conditions with function
+calls, lists, arithmetic or chained comparisons, and rows whose stored value
+has another type than the constant (a float against an integer), are still
+interpreted and charged, so those counts keep the old ceiling.
 
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees

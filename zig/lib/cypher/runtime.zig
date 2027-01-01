@@ -1952,10 +1952,21 @@ pub fn ownerCountFilters(a: A, backend: backend_mod.Backend, graph: catalog.Grap
 pub const OwnerCountEvaluator = struct {
     engine: Engine,
     input: backend_mod.CountInput,
-    /// The whole match condition as scalar tests, when it is nothing else.
-    tests: ?[]const ScalarTest = null,
-    /// One comparison of a node property with a statement constant.
-    const ScalarTest = struct { property: []const u8, op: ast.Binary, constant: v.Value };
+    /// The whole match condition as a tree of scalar tests, when it is
+    /// nothing else.
+    tests: ?*const Test = null,
+    /// A comparison of a stored property with a statement constant, or a
+    /// Boolean combination of such comparisons.
+    const Test = union(enum) {
+        compare: struct { property: []const u8, op: ast.Binary, constant: v.Value },
+        is_null: struct { property: []const u8, negated: bool },
+        both: [2]*const Test,
+        either: [2]*const Test,
+        not: *const Test,
+    };
+    /// Three-valued truth; `unknown` leaves the row to the interpreter.
+    const Truth = enum { true, false, null, unknown };
+    const max_tests = 16;
     fn constant(self: *OwnerCountEvaluator, expression: *const ast.Expr) ?v.Value {
         const value: v.Value = switch (expression.value) {
             .literal => |literal| switch (literal) {
@@ -1973,65 +1984,134 @@ pub const OwnerCountEvaluator = struct {
             else => null,
         };
     }
-    fn conjuncts(self: *OwnerCountEvaluator, a: A, expression: *const ast.Expr, out: *std.ArrayList(ScalarTest)) !bool {
-        // A chained comparison is its own node and stays interpreted.
-        if (expression.value != .binary) return false;
-        const node = expression.value.binary;
-        if (node.op == .@"and") return try self.conjuncts(a, node.left, out) and try self.conjuncts(a, node.right, out);
-        const alias = self.input.node.alias orelse return false;
-        for ([_]bool{ false, true }) |mirrored| {
-            const side = if (mirrored) node.right else node.left;
-            const value = self.constant(if (mirrored) node.left else node.right) orelse continue;
-            if (side.value != .property or side.value.property.base.value != .variable or !std.mem.eql(u8, side.value.property.base.value.variable, alias)) continue;
-            // Reserved names carry owner metadata, not stored scalars.
-            if (std.mem.startsWith(u8, side.value.property.name, "_")) return false;
-            const op: ast.Binary = switch (node.op) {
-                .eq, .neq => |same| same,
-                .lt => if (mirrored) .gt else .lt,
-                .lte => if (mirrored) .gte else .lte,
-                .gt => if (mirrored) .lt else .gt,
-                .gte => if (mirrored) .lte else .gte,
-                else => return false,
-            };
-            try out.append(a, .{ .property = side.value.property.name, .op = op, .constant = value });
-            return true;
-        }
-        return false;
+    /// The stored property an expression names, unless it is reserved:
+    /// reserved names carry owner metadata, not stored scalars.
+    fn stored(self: *OwnerCountEvaluator, expression: *const ast.Expr) ?[]const u8 {
+        const alias = self.input.node.alias orelse return null;
+        if (expression.value != .property) return null;
+        const property = expression.value.property;
+        if (property.base.value != .variable or !std.mem.eql(u8, property.base.value.variable, alias)) return null;
+        return if (std.mem.startsWith(u8, property.name, "_")) null else property.name;
     }
-    /// A conjunction of comparisons between stored scalars and constants
-    /// needs no interpreter: a folded scan pays one unit for each row it
-    /// examines, and a bounded comparison of a value already decoded for
+    fn leaf(a: A, budget: *usize, value: Test) !?*const Test {
+        if (budget.* == 0) return null;
+        budget.* -= 1;
+        const node = try a.create(Test);
+        node.* = value;
+        return node;
+    }
+    fn lower(self: *OwnerCountEvaluator, a: A, expression: *const ast.Expr, budget: *usize) !?*const Test {
+        switch (expression.value) {
+            .unary => |node| switch (node.op) {
+                .not => return leaf(a, budget, .{ .not = try self.lower(a, node.operand, budget) orelse return null }),
+                .is_null, .is_not_null => return leaf(a, budget, .{ .is_null = .{ .property = self.stored(node.operand) orelse return null, .negated = node.op == .is_not_null } }),
+                else => return null,
+            },
+            // A chained comparison is its own node and stays interpreted.
+            .binary => |node| switch (node.op) {
+                .@"and", .@"or" => {
+                    const pair: [2]*const Test = .{ try self.lower(a, node.left, budget) orelse return null, try self.lower(a, node.right, budget) orelse return null };
+                    return leaf(a, budget, if (node.op == .@"and") .{ .both = pair } else .{ .either = pair });
+                },
+                .eq, .neq, .lt, .lte, .gt, .gte => {
+                    for ([_]bool{ false, true }) |mirrored| {
+                        const property = self.stored(if (mirrored) node.right else node.left) orelse continue;
+                        const value = self.constant(if (mirrored) node.left else node.right) orelse continue;
+                        const op: ast.Binary = switch (node.op) {
+                            .lt => if (mirrored) .gt else .lt,
+                            .lte => if (mirrored) .gte else .lte,
+                            .gt => if (mirrored) .lt else .gt,
+                            .gte => if (mirrored) .lte else .gte,
+                            else => node.op,
+                        };
+                        return leaf(a, budget, .{ .compare = .{ .property = property, .op = op, .constant = value } });
+                    }
+                    return null;
+                },
+                .starts_with, .ends_with, .contains => {
+                    const value = self.constant(node.right) orelse return null;
+                    if (value != .string) return null;
+                    return leaf(a, budget, .{ .compare = .{ .property = self.stored(node.left) orelse return null, .op = node.op, .constant = value } });
+                },
+                else => return null,
+            },
+            else => return null,
+        }
+    }
+    /// Comparisons between stored scalars and constants, combined with AND,
+    /// OR and NOT, need no interpreter: a folded scan pays one unit for each
+    /// row it examines, and a bounded test of a value already decoded for
     /// that row is part of examining it. Anything else stays interpreted.
     fn specialize(self: *OwnerCountEvaluator, a: A) !void {
-        var tests: std.ArrayList(ScalarTest) = .empty;
+        var budget: usize = max_tests;
+        var root: ?*const Test = null;
         for (self.input.node.properties) |property| {
             if (std.mem.startsWith(u8, property.name, "_")) return;
-            try tests.append(a, .{ .property = property.name, .op = .eq, .constant = self.constant(property.value) orelse return });
+            const next = try leaf(a, &budget, .{ .compare = .{ .property = property.name, .op = .eq, .constant = self.constant(property.value) orelse return } }) orelse return;
+            root = if (root) |left| try leaf(a, &budget, .{ .both = .{ left, next } }) orelse return else next;
         }
-        if (self.input.predicate) |predicate| if (!try self.conjuncts(a, predicate, &tests)) return;
-        if (tests.items.len == 0 or tests.items.len > 8) return;
-        self.tests = tests.items;
+        if (self.input.predicate) |predicate| {
+            const next = try self.lower(a, predicate, &budget) orelse return;
+            root = if (root) |left| try leaf(a, &budget, .{ .both = .{ left, next } }) orelse return else next;
+        }
+        self.tests = root;
     }
-    /// True or false when the stored value and the constant have the same
-    /// scalar type; null leaves the row to the interpreter.
-    fn decide(actual: v.Value, check: ScalarTest) ?bool {
-        // A comparison with NULL is NULL, and only TRUE admits a row.
-        if (actual == .null) return false;
-        const order: std.math.Order = switch (check.constant) {
-            .integer => |right| if (actual == .integer) std.math.order(actual.integer, right) else return null,
-            .string => |right| if (actual == .string and (check.op == .eq or check.op == .neq)) (if (std.mem.eql(u8, actual.string, right)) .eq else .lt) else return null,
-            .boolean => |right| if (actual == .boolean and (check.op == .eq or check.op == .neq)) (if (actual.boolean == right) .eq else .lt) else return null,
-            else => return null,
-        };
-        return switch (check.op) {
-            .eq => order == .eq,
-            .neq => order != .eq,
-            .lt => order == .lt,
-            .lte => order != .gt,
-            .gt => order == .gt,
-            .gte => order != .lt,
-            else => null,
-        };
+    fn truth(flag: bool) Truth {
+        return if (flag) .true else .false;
+    }
+    fn decide(check: *const Test, node: *const v.Node) Truth {
+        switch (check.*) {
+            .is_null => |item| return truth(((v.Value{ .node = node }).property(item.property) == .null) != item.negated),
+            .not => |inner| return switch (decide(inner, node)) {
+                .true => .false,
+                .false => .true,
+                else => |same| same,
+            },
+            .both => |pair| {
+                const left = decide(pair[0], node);
+                if (left == .false) return .false;
+                const right = decide(pair[1], node);
+                if (right == .false) return .false;
+                if (left == .unknown or right == .unknown) return .unknown;
+                return if (left == .null or right == .null) .null else .true;
+            },
+            .either => |pair| {
+                const left = decide(pair[0], node);
+                if (left == .true) return .true;
+                const right = decide(pair[1], node);
+                if (right == .true) return .true;
+                if (left == .unknown or right == .unknown) return .unknown;
+                return if (left == .null or right == .null) .null else .false;
+            },
+            .compare => |item| {
+                const actual = (v.Value{ .node = node }).property(item.property);
+                // A comparison with NULL is NULL.
+                if (actual == .null) return .null;
+                switch (item.op) {
+                    .starts_with => return if (actual == .string) truth(std.mem.startsWith(u8, actual.string, item.constant.string)) else .unknown,
+                    .ends_with => return if (actual == .string) truth(std.mem.endsWith(u8, actual.string, item.constant.string)) else .unknown,
+                    .contains => return if (actual == .string) truth(std.mem.indexOf(u8, actual.string, item.constant.string) != null) else .unknown,
+                    else => {},
+                }
+                // Only values of the constant's own type are decided here;
+                // mixed numeric types and ordered strings are interpreted.
+                const order: std.math.Order = switch (item.constant) {
+                    .integer => |right| if (actual == .integer) std.math.order(actual.integer, right) else return .unknown,
+                    .string => |right| if (actual == .string and (item.op == .eq or item.op == .neq)) (if (std.mem.eql(u8, actual.string, right)) .eq else .lt) else return .unknown,
+                    .boolean => |right| if (actual == .boolean and (item.op == .eq or item.op == .neq)) (if (actual.boolean == right) .eq else .lt) else return .unknown,
+                    else => return .unknown,
+                };
+                return truth(switch (item.op) {
+                    .eq => order == .eq,
+                    .neq => order != .eq,
+                    .lt => order == .lt,
+                    .lte => order != .gt,
+                    .gt => order == .gt,
+                    .gte => order != .lt,
+                    else => return .unknown,
+                });
+            },
+        }
     }
     pub fn create(a: A, backing: A, backend: backend_mod.Backend, graph: catalog.Graph, input: backend_mod.CountInput, work: ?backend_mod.Work) !*OwnerCountEvaluator {
         const scope = try reduction_plan.specializeInvocation(a, .{ .node = input.node, .predicate = input.predicate }, input.parameters);
@@ -2055,12 +2135,12 @@ pub const OwnerCountEvaluator = struct {
     }
     pub fn matches(self: *OwnerCountEvaluator, a: A, node: *const v.Node) !bool {
         if (self.input.node.properties.len == 0 and self.input.predicate == null) return true;
-        if (self.tests) |tests| decided: {
-            for (tests) |check| {
-                if (!(decide((v.Value{ .node = node }).property(check.property), check) orelse break :decided)) return false;
-            }
-            return true;
-        }
+        // Only TRUE admits a row.
+        if (self.tests) |tests| switch (decide(tests, node)) {
+            .true => return true,
+            .false, .null => return false,
+            .unknown => {},
+        };
         const engine = &self.engine;
         const frame = Engine.EvalScope.enter(engine, a);
         defer frame.leave(engine);

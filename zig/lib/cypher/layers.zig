@@ -921,7 +921,7 @@ pub const Layers = struct {
                 const stack = try self.overlays(a, deletion.identity.table);
                 if (stack.len == 0) return forward(self.base.ptr, a, mutation);
                 const layer = stack[0];
-                if (try get(ptr, a, deletion.identity) == null) return error.CypherDeletedEntity;
+                const visible = try get(ptr, a, deletion.identity) orelse return error.CypherDeletedEntity;
                 const logical = try view(a, self.graph);
                 // Outgoing relationships go with this version. Incoming ones
                 // belong to other documents, which are copied up to lose them.
@@ -951,8 +951,13 @@ pub const Layers = struct {
                 if (layer.tombstone.len == 0) return error.CypherMutationsUnavailable;
                 const mark = try a.dupe(v.Entry, &.{.{ .name = layer.tombstone, .value = .{ .boolean = true } }});
                 if (own == null) {
+                    // The tombstone keeps the hidden version's values, so it
+                    // passes the overlay table's own column rules.
+                    var kept: std.ArrayList(v.Entry) = .empty;
+                    for (visible.properties) |entry| if (!std.mem.eql(u8, entry.name, layer.tombstone)) try kept.append(a, entry);
+                    try kept.appendSlice(a, mark);
                     const copy = try a.create(v.Node);
-                    copy.* = .{ .identity = held, .labels = try a.dupe([]const u8, &.{layer.name}), .properties = mark };
+                    copy.* = .{ .identity = held, .labels = try a.dupe([]const u8, &.{layer.name}), .properties = kept.items };
                     return forward(self.base.ptr, a, .{ .create_node = copy });
                 }
                 var owned: std.ArrayList(v.RelationshipIdentity) = .empty;
@@ -967,7 +972,7 @@ pub const Layers = struct {
                     }
                 }
                 for (owned.items) |identity| try forward(self.base.ptr, a, .{ .delete_relationship = identity });
-                return forward(self.base.ptr, a, .{ .set_properties = .{ .target = .{ .node = held }, .properties = mark, .replace = true } });
+                return forward(self.base.ptr, a, .{ .set_properties = .{ .target = .{ .node = held }, .properties = mark, .replace = false } });
             },
         }
     }
