@@ -18402,7 +18402,7 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comp
         for ([_][]const u8{ "docs", destination.storage_name }, [_][]const u8{ "after", "before" }) |table, expected| {
             const row = (try data.read_source.source().lookup(alloc, table, "row", .{}, .read_index)).?;
             defer alloc.free(row.json);
-            try std.testing.expect(std.mem.indexOf(u8, row.json, expected) != null);
+            if (std.mem.indexOf(u8, row.json, expected) == null) return error.RestoredCopyRowMismatch;
         }
         return;
     }
@@ -18492,7 +18492,7 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         const record = (try server.restore_job_store.load(a, id)) orelse return error.RestoreJobNotFound;
         const current = try record_reader.parseFromSliceLeaky(jobs.JobState, a, record, .{});
         try std.testing.expectEqual(jobs.SourceKind.table_snapshot, current.source_kind);
-        try std.testing.expect(current.staging_attempt_id != 0);
+        if (current.staging_attempt_id == 0) return error.MissingRestoreStageAttempt;
         const plan_id = try staging.idForAttempt(id, current.staging_attempt_id);
         const source_status = metadata.statusSource();
         const encoded = (try source_status.getRestoreStaging(a, plan_id, .{})) orelse return error.MissingRestoreReservation;
@@ -18500,15 +18500,15 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         try std.testing.expectEqual(@as(usize, 1), reservation.plan.targets.len);
         const target = reservation.plan.targets[0];
         try std.testing.expectEqual(original, target.source_table_id);
-        try std.testing.expect(target.table.table_id != original);
+        if (target.table.table_id == original) return error.RestoredCopyReusedSourceId;
         const binding = target.catalog_binding orelse return error.MissingRestoreCatalogBinding;
         try std.testing.expectEqualStrings("docs_copy", binding.name);
         try std.testing.expectEqual(system_catalog.default_namespace_id, binding.parent_id);
         try std.testing.expectEqualStrings(target.table.name, binding.storage_name);
-        try std.testing.expect(!std.mem.eql(u8, binding.storage_name, "docs"));
-        try std.testing.expect((try resolvePortableCopy(a, metadata)) == null);
+        if (std.mem.eql(u8, binding.storage_name, "docs")) return error.RestoredCopyReusedSourceName;
+        if (try resolvePortableCopy(a, metadata) != null) return error.UnpublishedCopyVisible;
         try std.testing.expectEqual(target.table.table_id, binding.id);
-        try std.testing.expect(target.table.desired_replica_count == 1);
+        try std.testing.expectEqual(1, target.table.desired_replica_count);
         try std.testing.expectEqual(@as(usize, 1), target.source_generation_admissions.len);
         try std.testing.expectEqualDeep(generation, target.source_generation_admissions[0].digest);
         var snapshot = (try source_status.adminSnapshot()).?;
@@ -18529,11 +18529,12 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         if (cancel) {
             try std.testing.expectEqual(jobs.Phase.cancelled, finished.phase);
             try std.testing.expectEqual(jobs.StagingResolution.canceled, finished.staging_resolution);
-            try std.testing.expect((try resolvePortableCopy(a, metadata)) == null);
+            if (try resolvePortableCopy(a, metadata) != null) return error.CanceledCopyVisible;
         } else {
             try std.testing.expectEqual(jobs.Phase.succeeded, finished.phase);
             try std.testing.expectEqual(jobs.StagingResolution.published, finished.staging_resolution);
-            try std.testing.expect(finished.attempt_id > current.staging_attempt_id);
+            if (finished.attempt_id <= current.staging_attempt_id)
+                return error.ImportWaitDidNotAdvanceExecutionAttempt;
             const published = (try resolvePortableCopy(a, metadata)) orelse return error.MissingPublishedCopy;
             try std.testing.expectEqual(target.table.table_id, published.table_id);
             try std.testing.expectEqualStrings(binding.storage_name, published.storage_name);
