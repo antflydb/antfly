@@ -1030,6 +1030,19 @@ fn ReplicaFiles(comptime n: usize) type {
             }
         }
 
+        fn repairFrom(self: *Self, source: usize) !void {
+            const log = &self.logs[source].?;
+            for (&self.logs) |*maybe| {
+                const dest = if (maybe.*) |*live| live else continue;
+                var after: u64 = 0;
+                while (try log.next(a, after)) |entry| {
+                    defer entry.content.deinit(a);
+                    try dest.catchUp(self.members[source], entry.slot, entry.value, entry.content.request, entry.content.bytes());
+                    after = entry.slot.index;
+                }
+            }
+        }
+
         fn copyPayload(self: *Self, to: usize, value: u256) !void {
             for (&self.logs) |*maybe| {
                 const log = if (maybe.*) |*l| l else continue;
@@ -1110,15 +1123,7 @@ test "QuePaxa ordered command bytes survive lost announcements and minority loss
         // Rejoin all previously unavailable nodes and repair their missing
         // decisions using only the recovered backup's contiguous prefix.
         for (0..n / 2) |i| try cluster.open(i, false);
-        for (&cluster.logs) |*maybe| {
-            const dest = &maybe.*.?;
-            var after: u64 = 0;
-            while (try cluster.logs[backup].?.next(std.testing.allocator, after)) |entry| {
-                defer entry.content.deinit(std.testing.allocator);
-                try dest.catchUp(cluster.members[backup], entry.slot, entry.value, entry.content.request, entry.content.bytes());
-                after = entry.slot.index;
-            }
-        }
+        try cluster.repairFrom(backup);
         for (0..n) |i| {
             cluster.crash(i);
             try cluster.open(i, false);
@@ -1145,13 +1150,18 @@ test "QuePaxa every cold majority preserves the acknowledged prefix and an uncon
         for ([_]bool{ false, true }) |no_sync| {
             for (1..1 << n) |mask| {
                 if (@popCount(mask) != n / 2 + 1) continue;
-                try checkColdMajority(n, @intCast(mask), no_sync);
+                // The highest voter proposes after recovery. Rotate every
+                // other member through the sole intersection of two quorums.
+                var followers = mask;
+                while (@popCount(followers) > 1) : (followers &= followers - 1) {
+                    try checkColdMajority(n, @intCast(mask), @ctz(followers), no_sync);
+                }
             }
         }
     }
 }
 
-fn checkColdMajority(comptime n: usize, survivors: u8, no_sync: bool) !void {
+fn checkColdMajority(comptime n: usize, survivors: u8, witness: usize, no_sync: bool) !void {
     const t = std.testing;
     const Device = @import("wal").storage_sim.ModeledDevice;
     const Cluster = ReplicaFiles(n);
@@ -1228,6 +1238,56 @@ fn checkColdMajority(comptime n: usize, survivors: u8, no_sync: bool) !void {
             try t.expectEqual(.execute, entry.disposition);
             try t.expectEqualStrings(cmd.bytes, entry.content.bytes());
         }
+    }
+
+    // Accept another client write on just the recovered majority. Lose
+    // every decision announcement and the proposer itself. Only one
+    // follower with a vote and the payload rejoins the returning voters.
+    const third = voteContent(Log, false, 8, "after recovery");
+    const writer = &cluster.logs[backup].?;
+    try writer.retain(third.value, third.request, third.bytes);
+    try t.expectEqual(third.value, try cluster.decide(backup, 3, third.value, rng.random()));
+    try t.expectEqual(@as(?u64, 3), try writer.receipt(third.request, third.value));
+    const acknowledged = try writer.prefixHash(3);
+    const outsiders = @as(u8, (1 << n) - 1) ^ survivors;
+    const returning = outsiders | (@as(u8, 1) << @intCast(witness));
+    try cluster.powerCycle(returning);
+    try t.expect(cluster.logs[backup] == null);
+    try t.expectEqual(2, cluster.logs[witness].?.committed);
+    try cluster.repairFrom(witness);
+    for (&cluster.logs, 0..) |*maybe, i| {
+        const log = if (maybe.*) |*live| live else continue;
+        try t.expectEqual(prefix, try log.prefixHash(2));
+        try t.expectEqual(null, try log.receipt(third.request, third.value));
+        if (i == witness) {
+            const payload = try log.fetch(t.allocator, third.value);
+            defer payload.deinit(t.allocator);
+            try t.expectEqual(third.request, payload.request);
+            try t.expectEqualStrings(third.bytes, payload.bytes());
+        } else {
+            try t.expectError(error.MissingPayload, log.fetch(t.allocator, third.value));
+        }
+    }
+
+    // The new proposer never saw slot three. It has to recover the
+    // chosen bytes through a recorder, even when it prefers another value.
+    const next: usize = @ctz(outsiders);
+    const alternate = voteContent(Log, false, 9, "competing after recovery");
+    try cluster.logs[next].?.retain(alternate.value, alternate.request, alternate.bytes);
+    try t.expectEqual(third.value, try cluster.decide(next, 3, alternate.value, rng.random()));
+    try cluster.repairFrom(next);
+    try cluster.powerCycle(returning);
+    for (&cluster.logs) |*maybe| {
+        const log = if (maybe.*) |*live| live else continue;
+        try t.expectEqual(acknowledged, try log.prefixHash(3));
+        try t.expectEqual(@as(?u64, 1), try log.receipt(first.request, first.value));
+        try t.expectEqual(@as(u64, 2), (try log.proposeWindowedAfter(3, key, second.bytes)).committed);
+        try t.expectEqual(@as(?u64, 3), try log.receipt(third.request, third.value));
+        try t.expectEqual(null, try log.receipt(alternate.request, alternate.value));
+        const entry = (try log.next(t.allocator, 2)).?;
+        defer entry.content.deinit(t.allocator);
+        try t.expectEqual(.execute, entry.disposition);
+        try t.expectEqualStrings(third.bytes, entry.content.bytes());
     }
 }
 

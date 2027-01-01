@@ -3423,9 +3423,18 @@ writes. Every possible cold majority in three- and five-voter groups has
 to recover the original commands in the face of competing proposals.
 After a second power loss, the ordinary and windowed receipts must still
 identify separate writes even though they share the same numeric ID.
-Reusing the windowed key with different bytes must fail. All 26 combinations
-of majority and sync mode passed. This models a device losing volatile
-state. Physical power interruption remains a deployment check.
+Reusing the windowed key with different bytes must fail.
+
+The recovered majority then acknowledges a third write. Its proposer
+goes offline before announcing the decision. After another loss of
+volatile state, exactly one follower in the next majority has the vote
+and command bytes. No member has a receipt for this write. A returning
+voter proposes a different command and must recover the acknowledged
+one. A final cold restart checks the prefix, the three receipts and the
+absence of a receipt for the competing proposal. All 46 combinations
+passed across the 13 initial recovery majorities, both sync modes and
+each possible surviving follower. These are modeled device failures.
+Physical power interruption remains a deployment check.
 
 Other cases inject a failed sync, a full device, exhausted quota
 and a torn write separately during a grouped predecessor decision, payload
