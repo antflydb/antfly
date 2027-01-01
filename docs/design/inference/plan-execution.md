@@ -28967,3 +28967,150 @@ in lanes. Ids were identical, but the one-row pair form decoded slower
 - Preparation at first use: every prepared layout is built inside the first
   request after a load (the dev CLI reloads per pass). A load-time
   preparation pass would take it out of the first request.
+
+## Native CPU kernels, round 11, 2027-01-01
+
+stinkbug M4 Max CPU (`-Dmetal=false`), ReleaseFast pruned dev CLI
+(`-Ddev-architectures=gpt`). Base is plan-2106 413dac10a1. Base and head ran
+in two interleaved rounds, each model and prompt in one hold of the host's GPU
+lock and the timing slot, the arm order swapped in the second round; numbers
+are the second of two passes (`gpt generate --repeat 2`, which loads the model
+again for each pass). llama.cpp 1.2.0 is `llama-server -ngl 0 --device none
+-t 10` in the same session (raw prompts: 17 tokens for E2B, 15 for Qwen3;
+~1k is 1,485 and 1,407). Every number of ours is a planned route. Peak RSS is
+`/usr/bin/time -l`'s maximum resident set size; "footprint" is its peak memory
+footprint, which leaves out clean file-backed pages.
+
+### Q4_0 and Q8_0 layer matrices: one repacked copy, built at load
+
+The held repack (`plan-2106-native10-repack`) had three problems: every load
+paid it in the first prefill, its one-row form decoded 2-4% slower than
+`Q4_0Raw`, and on macOS the mapped pages stayed resident (+1 GiB):
+`adviseBytesDontNeed` is a no-op there (`supports_posix_file_advice` is
+Linux-only), so the advice never ran.
+
+- **At load.** `prepareReplacingLayoutsAtLoad` runs when a native session opens
+  (`prepareLoadedHostSession`) and repacks every resident layer matrix
+  `pairRepackServes` accepts (ARM i8mm, GGUF `blk.*`, Q4_0 or Q8_0, even
+  column count, whole-block rows). Embedding tables, including a tied head,
+  keep their GGUF blocks.
+- **One copy.** The repack never reads the mapping. `QuantizedStorage` carries
+  the store's descriptor (`raw_file_fd`); each pool worker reads its columns'
+  blocks with `pread` into a 256 KiB buffer and writes the pair layout. The
+  mapped pages are never faulted in, so peak RSS is the base's (below), and the
+  file pages sit in the page cache rather than in the process.
+- **One-row form.** A micro-benchmark of the 35 layers' seven E2B projections
+  (weights 0.7 GB, ten threads, medians of 11) put the held one-row form at
+  4.57 ms a token against `Q4_0Raw`'s 4.32. Three changes make it 3.59-3.65 ms:
+  the activation row is duplicated into the pair operand order once per call
+  rather than per block (`duplicateRow`), two pairs fold with one `ADDP`
+  (`foldPairs`), and a pass takes two pairs over 64-column tasks (four pairs
+  streamed 20% slower; 32- and 128-column tasks were slower too). All matrices
+  of one call (pair, triple) now enter the pool once.
+- **Q8_0 on the same program.** `PairInterleaved(.q8_0)` is the Q4_0 program
+  with its operand decode replaced by four loads (68-byte pair blocks); Q8_0's
+  one-row form takes one pair a pass (5.40 against 5.47 ms for two, at
+  Qwen3 0.6B's shapes equal to a raw-block kernel). Q8_0 layer matrices build
+  no other prepared copy.
+
+Q4_0 keeps `Q4_0Raw`'s expression at every row count: ids are identical. Q8_0
+ids change. Teacher-forced next-token TVD against an F32 transformers oracle of
+Qwen/Qwen3-0.6B (8 prompts x 8 positions, `qtvd.py`): base mean 0.0350 /
+median 0.0247 / p95 0.135, head 0.0346 / 0.0248 / 0.114, top-1 61/64 on both.
+llama.cpp (Q8_0, fed token ids where ours reads re-tokenized text) is 0.0259 /
+0.0253 / 0.049, 62/64.
+
+| Model / prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head / llama-server | Footprint GiB base / head |
+|---|---|---|---|---|
+| Gemma 4 E2B Q4_0 short | 60 / 38 / 20.6 | 97.1-98.0 / 106.7-107.9 / 123.8 | 1.62 / 1.61-1.62 / 4.86 | 0.29 / 1.25-1.26 |
+| Gemma 4 E2B Q4_0 ~1k | 975-979 / 786-797 / 885 | 86.1-86.4 / 90.4-92.9 / 103.1 | 2.10 / 2.10-2.14 | 0.76 / 1.73-1.77 |
+| Qwen3 0.6B Q8_0 short | 170-177 / 75-78 / 9.9 | 272-290 / 271-272 / 282.5 | 2.48 / 1.58-1.59 / 2.26 | 1.72 / 1.25 |
+| Qwen3 0.6B Q8_0 ~1k | 1,288-1,317 / 925-944 / 847 | 152.4-156.1 / 151.3-152.7 / 109.4 | 2.94-2.96 / 2.10 | 2.18 / 1.71 |
+| Qwen3 0.6B Q4_K_M short | 27 / 27 / 12.9 | 278-281 / 270-274 / 327.3 | 0.51-0.52 / 0.52 / 1.81 | 0.13 / 0.13 |
+| Qwen3 0.6B Q4_K_M ~1k | 1,172-1,183 / 1,188-1,214 / 1,075 | 153.8-154.6 / 151-152.4 / 110.5 | 1.26 / 1.26 | 0.60 / 0.60 |
+
+Load time (the model read, once a pass) rises by the repack: E2B 125-130 to
+182-188 ms, Qwen3 Q8_0 65-67 to 103-106 ms. The first request no longer pays
+it.
+
+Memory: peak RSS is the base's for E2B and 0.9 GiB lower for Q8_0 (the raw
+and prepared Q8_0 copies no longer coexist). The footprint rises for E2B: the
+base's resident layer bytes were clean mapped pages, the head's are one heap
+copy of the same size.
+
+Not met:
+
+- **Qwen3 Q8_0 short decode** is 271-272 against the base's 272-290 (the base
+  arm's spread spans it; round 1's separate-dispatch build gave 269-273
+  against 290). The kernels match at Qwen3's shapes in isolation; the base's
+  one-row form read the prepared 4-column panels, which no longer exist.
+  Not attributed further.
+- **Qwen3 Q4_K_M decode** is 2-3% lower in both rounds with the arm order
+  swapped, and in a third control session (base 278-284 against 266-276 tok/s
+  short; Q8_0 there 290-292 against 269-275). The file holds only Q4_K and
+  Q6_K tensors, none of which reach changed code, and its ids are identical.
+  Not attributed; part of the Q8_0 short-decode loss may be the same effect.
+- **Short prompts against llama.cpp.** E2B 38 against 20.6 ms and Qwen3 Q8_0
+  75 against 9.9 ms. A micro-benchmark of E2B's 35 layers at 16 rows gives
+  16-17 ms for the row-pair form whatever the tile (operands decoded once per
+  panel or per block, one to four column pairs, two or four row pairs): about
+  2.4 int8 TOPS, with a float convert, multiply and FMA per four SMMLA. Plan
+  statistics of the 15-row E2B prefill: `linearNoBias` 18.7 ms,
+  `linearNoBiasPair` 7.4 ms. The K-quant repack was not extended (round 10's
+  K-quant one-row pair form decoded slower).
+
+### E2B decode at ~1k
+
+90.4-92.9 against the base's 86.1-86.4 and llama.cpp's 103.1 tok/s in the same
+session (round 10 reported llama.cpp at 93). Plan statistics over 16 decode
+steps at ~1k give, a step: `linearNoBias` 5.3 ms (177 calls, including the
+tied Q6_K head, 330 MB), `linearNoBiasPair` 3.2 ms (50 calls),
+`cacheAttention` 1.74 ms, everything else under 0.8 ms. The layer GEMVs alone
+take 3.6 ms in the micro-benchmark, so about 3 ms a step is per-call cost
+around 227 projections and the head. Not closed.
+
+### Eager native decoder
+
+Not deleted; the three routes that reach it (contiguous states, steps
+`plainKvStepServes` declines, the scheduler's mixed prefill batches) were not
+moved this round.
+
+### Test failures
+
+- "Native BF16 decoder prefill uses stored weights and respects strict
+  activation precision" (Linux `-Dcpu=native`): under a denied budget the
+  packed BF16 GEMM declines, and without vendor BLAS the next route is the
+  on-chip BF16 widening, which needs no scratch and succeeds. The test
+  expected `MemoryBudgetExceeded`, which only the BLAS route (the F32
+  conversion slab) gives. It now expects each.
+- "Native quantized BF16 prefill agrees with independently rounded GGUF rows":
+  its Q6_K fallback case compared against an F32-activation dot with a 1e-5
+  tolerance; ARM reads the GGUF blocks against Q8_K activation rows
+  (`KRawQ8K`), so on ARM it now checks `expectQ8KActivationProductMatches`.
+- "shared packed projection schedules cover arities raw prepared bias and
+  column tails" panicked on ARM (null prepared Q4_K panel): it now takes
+  `preparedQ4KCopiesForTest()`, as round 10's prepared K tests do.
+- `metal_runtime`: "A4B exact-shape expert kernels have an exact geometry gate"
+  was already updated on the branch (137987d363) and passes. "metal Q4_0 pair
+  activation portfolios are exact gated and observable" was a stale text
+  check: the `"shared_ffn_nr4_nsg2"` schedule switch was deleted in
+  1cefc15dfa and the pair MMV variant now follows
+  `antfly_metal_routed_experts_shared_ffn(runtime)`; the check looks for that.
+- Not ours: "CUDA forward replay pins a packed-only Q8_0 projection, and a
+  moved packed copy costs one miss" fails on glowworm with
+  `CUDA_ERROR_INVALID_IMAGE` at module load (CUDA image, not native code).
+
+### Validation
+
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true`, on glowworm;
+  `zig build check -Dstrip=true` on macOS.
+- `scripts/check_pruned_builds.sh --jobs 2` on glowworm: 68 builds, 0 failed.
+- Filtered Debug tests, glowworm (`-Dtest-architectures=gpt -Dcpu=native`,
+  i8mm, from `zig/pkg/inference`): "Q4_0", "Q8_0", "pair", "K-quant", "Q4_K",
+  "Q6_K", "BF16", "GPT plain KV", "PlannedBatch", "native model cache",
+  "prepared" (310, 236 passed, 74 skipped), "quantized", "paged prefill",
+  "Native chunked paged decode", "LightOnOCR", "Qwen3", "prompt lookup",
+  "speculative", "Gemma 4", "gemma4", "metal Q4_0", "A4B exact-shape",
+  "tensor store", "mmap", "native origin", "packed quantized groups",
+  "shared packed projection". All passed except the CUDA image failure above
+  and "weight source" (`ArchitectureNotBuilt` in the pruned binary).
