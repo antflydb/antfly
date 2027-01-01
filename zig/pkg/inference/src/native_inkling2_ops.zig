@@ -149,9 +149,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 2;
             continue;
         }
-        if (std.mem.eql(u8, args[i], "--attention-format")) {
+        if (std.mem.eql(u8, args[i], "--attention-format") or std.mem.eql(u8, args[i], "--head-format")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
-            attention_format = std.meta.stringToEnum(ops.DenseWeightFormat, args[i + 1]) orelse return error.InvalidArguments;
+            const format = std.meta.stringToEnum(ops.DenseWeightFormat, args[i + 1]) orelse return error.InvalidArguments;
+            if (std.mem.eql(u8, args[i], "--head-format")) head_format = format else attention_format = format;
             i += 2;
             continue;
         }
@@ -550,9 +551,12 @@ const Generated = struct {
 /// choose from them even where the backend has a greedy head (the off arm).
 var logits_head = false;
 
-/// `--attention-format <bf16_packed|bf16|q8_0>`: how the attention projections are
-/// stored (`inkling2.Model.LoadOptions.attention_format`).
-var attention_format: ops.DenseWeightFormat = .bf16_packed;
+/// `--attention-format <bf16_packed|bf16|q8_0>` and `--head-format
+/// <bf16|q8_0>`: how the attention projections and the vocabulary head are
+/// stored (`inkling2.Model.LoadOptions`); unset, the serving session's
+/// choice for the backend (`inkling2.Model.servingOptions`).
+var attention_format: ?ops.DenseWeightFormat = null;
+var head_format: ?ops.DenseWeightFormat = null;
 
 /// `--gguf <dir>`: the decoder's weights come from the GGUF in `<dir>`
 /// (`inkling2.Model.loadGguf`); `--model` still supplies the tokenizer and
@@ -560,7 +564,12 @@ var attention_format: ops.DenseWeightFormat = .bf16_packed;
 var gguf_dir: ?[]const u8 = null;
 
 fn loadModel(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint) !inkling2.Model {
-    const dir = gguf_dir orelse return inkling2.Model.loadWith(cb, allocator, source, .{ .attention_format = attention_format });
+    const dir = gguf_dir orelse {
+        var options = inkling2.Model.servingOptions(cb);
+        if (attention_format) |format| options.attention_format = format;
+        if (head_format) |format| options.head_format = format;
+        return inkling2.Model.loadWith(cb, allocator, source, options);
+    };
     var manifest = try @import("models/manifest.zig").loadListingFromDir(allocator, dir);
     defer manifest.deinit();
     var gguf = try @import("architectures/inkling2_gguf.zig").Model.open(allocator, manifest.gguf_path orelse return error.NoModelFileFound);

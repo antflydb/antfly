@@ -156,7 +156,9 @@ pub const Runtime = struct {
         else
             null;
         defer if (adapter) |*a| a.deinit();
-        self.model = try inkling2.Model.loadWithAdapter(&self.opened.cb, allocator, &source, if (adapter) |*a| a else null);
+        var options = inkling2.Model.servingOptions(&self.opened.cb);
+        options.adapter = if (adapter) |*a| a else null;
+        self.model = try inkling2.Model.loadWith(&self.opened.cb, allocator, &source, options);
         errdefer self.model.deinit(&self.opened.cb);
         self.resident_bytes = source.reader.file_bytes.len -| vision_ops.weightBytes();
         if (source.config.value.mtp_config) |draft_config| if (manifest.inkling2_draft_path) |draft_path| {

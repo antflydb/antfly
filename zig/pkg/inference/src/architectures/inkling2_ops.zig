@@ -231,7 +231,25 @@ pub const Model = struct {
         /// keeps the BF16 values losslessly packed where the backend packs
         /// them (`ComputeBackend.denseBf16Pack`), else plain BF16.
         attention_format: ops.DenseWeightFormat = .bf16_packed,
+        /// `.q8_0` quantizes the vocabulary head (after any adapter merge)
+        /// to the same GGUF Q8_0 blocks, as the GGUF ships it: no greedy
+        /// head then. `.bf16` keeps the checkpoint's values.
+        head_format: ops.DenseWeightFormat = .bf16,
     };
+
+    /// How serving stores the checkpoint's BF16 attention projections and
+    /// vocabulary head on `cb`. CUDA keeps them BF16 (losslessly packed):
+    /// Q8_0 attention moved image first tokens past vLLM's bound there.
+    /// Metal has neither the packed BF16 projection nor the greedy head, so
+    /// a BF16 step reads about 1.75 GB more than Q8_0 storage; it stores both
+    /// as Q8_0 blocks, the resident Metal session's storage (KL 0.0031
+    /// against BF16 on wikitext-2, the size of llama.cpp's Q8_0 GGUF).
+    pub fn servingOptions(cb: *const ComputeBackend) LoadOptions {
+        return switch (cb.kind()) {
+            .metal => .{ .attention_format = .q8_0, .head_format = .q8_0 },
+            else => .{},
+        };
+    }
 
     pub fn loadWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, options: LoadOptions) !Model {
         // This walks almost the entire shard in file order; the reader's
@@ -286,8 +304,11 @@ pub const Model = struct {
                 if (head_copy) |bytes| {
                     if (try adapter.?.mergeHead(text, bytes)) merged.count += 1;
                 }
-                self.unembed = try uploadBf16(cb, head_copy orelse head_bytes, text.vocab_size, hidden);
-                self.unembed_format = .bf16;
+                self.unembed_format = switch (options.head_format) {
+                    .q8_0 => .q8_0,
+                    .bf16, .bf16_packed => .bf16,
+                };
+                self.unembed = try uploadDense(cb, allocator, head_copy orelse head_bytes, text.vocab_size, hidden, self.unembed_format);
             },
             .q8_blocks => |blocks| {
                 self.unembed = try uploadQ8Blocks(cb, blocks, text.vocab_size, hidden);
