@@ -6553,6 +6553,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_source_file = b.path("lib/vopr/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     const vopr_contract_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = vopr_contract_test_mod });
     const run_vopr_contract_tests = b.addRunArtifact(vopr_contract_tests);

@@ -68,7 +68,21 @@ pub fn run(
     choice_source: choice.Source,
     config: Config,
 ) !trace.Trace {
+    return runCapturingFailure(Scenario, allocator, choice_source, config, null);
+}
+
+/// When execution returns an error the caller may request ownership of the
+/// incomplete trace. Only the in-memory failure replay path consumes it.
+/// Initialization can fail before any trace has been allocated.
+pub fn runCapturingFailure(
+    comptime Scenario: type,
+    allocator: std.mem.Allocator,
+    choice_source: choice.Source,
+    config: Config,
+    interrupted: ?*?trace.Trace,
+) !trace.Trace {
     comptime scenario_contract.assertContract(Scenario);
+    if (interrupted) |out| out.* = null;
     if (config.transition_budget == 0) return error.InvalidTransitionBudget;
 
     var world = try initWorld(Scenario, allocator, config.scenario_context);
@@ -76,7 +90,9 @@ pub fn run(
     var tracker = try property.Tracker.init(allocator, Scenario.properties);
     defer tracker.deinit();
     var result = try initTrace(Scenario, allocator, config);
-    errdefer result.deinit();
+    errdefer if (interrupted) |out| {
+        out.* = result;
+    } else result.deinit();
 
     const last_digest = try recordObservation(Scenario, allocator, &world, &result, 0);
     var health_recorder = health.Recorder{};

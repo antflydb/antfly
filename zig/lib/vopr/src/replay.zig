@@ -19,6 +19,45 @@ const runner = @import("runner.zig");
 const scenario_contract = @import("scenario.zig");
 const trace = @import("trace.zig");
 
+/// Run a seed in two clean worlds, including seeds that violate a property
+/// or return a scenario error. Always replay before interpreting the result.
+/// An execution error must recur with the same recorded prefix. A successful
+/// retry or different failure makes the original failure non-reproducible.
+pub fn checkedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config: runner.Config) !trace.Trace {
+    const seed = config.seed orelse return error.MissingReplaySeed;
+    var seeded = choice.Seeded.init(seed);
+    var interrupted: ?trace.Trace = null;
+    defer if (interrupted) |*partial| partial.deinit();
+    var recorded = runner.runCapturingFailure(Scenario, allocator, seeded.source(), config, &interrupted) catch |err| {
+        const prefix = if (interrupted) |*p| p else null;
+        var source: choice.Replay = .{
+            .records = if (prefix) |p| p.choices.items else &.{},
+            .expected_transitions = if (prefix) |p| p.transitions.items else &.{},
+        };
+        var second: ?trace.Trace = null;
+        defer if (second) |*partial| partial.deinit();
+        var retry = config;
+        retry.flight_recorder = null;
+        retry.event_observer = null;
+        var unexpected = runner.runCapturingFailure(Scenario, allocator, source.source(), retry, &second) catch |again| {
+            if (err != again or (prefix == null) != (second == null)) return error.ReplayFailureDiverged;
+            if (prefix) |p| {
+                if (source.cursor != p.choices.items.len or !try p.interruptedEqual(&second.?, allocator))
+                    return error.ReplayFailureDiverged;
+            }
+            return err;
+        };
+        unexpected.deinit();
+        return error.ReplayFailureDiverged;
+    };
+    errdefer recorded.deinit();
+    var repeated = try exactWithContext(Scenario, allocator, &recorded, config.scenario_context);
+    defer repeated.deinit();
+    if (recorded.failures.items.len != 0 or recorded.summary.?.property_failures != 0)
+        return error.ReplayedScenarioFailure;
+    return recorded;
+}
+
 /// Rebuild a clean world, consume the authoritative decision stream, and then
 /// require the complete canonical artifact (events, observations, properties,
 /// failures, and summary included) to match byte for byte.

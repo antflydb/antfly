@@ -442,7 +442,17 @@ pub const Trace = struct {
     ) !bool {
         try self.validate();
         try other.validate();
+        return self.sameRecords(other, allocator);
+    }
 
+    /// Compare the captured prefixes of two interrupted executions. This
+    /// never validates a partial artifact for ingestion or normal replay.
+    pub fn interruptedEqual(self: *const Trace, other: *const Trace, allocator: std.mem.Allocator) !bool {
+        if (self.summary != null or other.summary != null) return false;
+        return self.sameRecords(other, allocator);
+    }
+
+    fn sameRecords(self: *const Trace, other: *const Trace, allocator: std.mem.Allocator) !bool {
         var expected_line: std.ArrayListUnmanaged(u8) = .empty;
         defer expected_line.deinit(allocator);
         var actual_line: std.ArrayListUnmanaged(u8) = .empty;
@@ -525,6 +535,7 @@ pub const Trace = struct {
         for (self.failures.items, other.failures.items, 0..) |expected, actual, index|
             if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "failure", index, FailureWire.from(expected), FailureWire.from(actual))) return false;
 
+        if (self.summary == null or other.summary == null) return self.summary == null and other.summary == null;
         return try canonicalLineEqual(
             allocator,
             &expected_line,

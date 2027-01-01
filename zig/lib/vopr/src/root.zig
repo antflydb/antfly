@@ -224,6 +224,65 @@ test "logical checkpoint resumes a mutated suffix with exact property history" {
     replayed.deinit();
 }
 
+test "checked seed replays property violations and interrupted executions before reporting them" {
+    const Probe = struct {
+        starts: u8 = 0,
+        mode: enum { violation, interrupted, changed_prefix, changed_error, unexpected_success },
+    };
+    const Case = struct {
+        pub const name: []const u8 = "checked-seed-failure";
+        pub const version: u32 = 1;
+        pub const properties = FailingScenario.properties;
+        pub const World = struct { probe: *Probe, step: u8 = 0 };
+
+        pub fn init(_: std.mem.Allocator) !World {
+            return error.MissingProbe;
+        }
+        pub fn initWithContext(_: std.mem.Allocator, ctx: ?*anyopaque) !World {
+            const probe: *Probe = @ptrCast(@alignCast(ctx orelse return error.MissingProbe));
+            probe.starts += 1;
+            return .{ .probe = probe };
+        }
+        pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+        pub fn enumerate(_: *World, list: *transition.List, a: std.mem.Allocator) !void {
+            try list.append(a, .{ .id = FailingScenario.fault_id, .name = "toy.injected_fault", .kind = .fault });
+        }
+        pub fn execute(w: *World, _: transition.Transition, _: *event.Sink, _: std.mem.Allocator) !outcome.TransitionOutcome {
+            w.step += 1;
+            if (w.step == 2 and w.probe.mode != .violation) {
+                if (w.probe.starts == 2 and w.probe.mode == .unexpected_success) return .applied();
+                if (w.probe.starts == 2 and w.probe.mode == .changed_error) return error.DifferentFailure;
+                return error.InjectedExecutionFailure;
+            }
+            return .applied();
+        }
+        pub fn observe(w: *World, builder: *observation.Builder, a: std.mem.Allocator) !void {
+            const drift = w.step == 1 and w.probe.mode == .changed_prefix and w.probe.starts == 2;
+            try builder.addNamed(a, "toy.step", if (drift) 99 else w.step);
+        }
+        pub fn evaluate(w: *World, sink: *property.Sink, a: std.mem.Allocator) !void {
+            try sink.check(a, FailingScenario.failure_id, w.probe.mode != .violation);
+        }
+        pub fn done(w: *World) bool {
+            return w.step == 2;
+        }
+    };
+    for (std.meta.tags(@FieldType(Probe, "mode"))) |mode| {
+        var probe: Probe = .{ .mode = mode };
+        const expected = switch (mode) {
+            .violation => error.ReplayedScenarioFailure,
+            .interrupted => error.InjectedExecutionFailure,
+            else => error.ReplayFailureDiverged,
+        };
+        try std.testing.expectError(expected, replay.checkedSeed(Case, std.testing.allocator, .{
+            .seed = 5,
+            .transition_budget = 4,
+            .scenario_context = &probe,
+        }));
+        try std.testing.expectEqual(@as(u8, 2), probe.starts);
+    }
+}
+
 test "property violations are recorded with stable failure fingerprints" {
     var seeded = choice.Seeded.init(3);
     var recorded = try runner.run(FailingScenario, std.testing.allocator, seeded.source(), .{ .seed = 3, .transition_budget = 1 });

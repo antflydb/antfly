@@ -305,13 +305,13 @@ test "ordered prefixes and request deduplication replay across minority loss in 
 fn exercise(comptime Scenario: type) !void {
     const a = std.testing.allocator;
     var crashed_quorum = false;
-    for (0..32) |seed| {
-        var source = vopr.choice.Seeded.init(seed);
-        var trace = try vopr.runner.run(Scenario, a, source.source(), .{ .seed = seed, .transition_budget = 1024 });
+    const single = @import("consensus_vopr_options").seed;
+    for (0..if (single != null) @as(usize, 1) else 32) |offset| {
+        const seed = single orelse @as(u64, offset);
+        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d}\n", .{ Scenario.name, seed });
+        var trace = try vopr.replay.checkedSeed(Scenario, a, .{ .seed = seed, .transition_budget = 1024 });
         defer trace.deinit();
         try std.testing.expect(trace.summary.?.transitions < 1024);
-        try std.testing.expectEqual(@as(usize, 0), trace.failures.items.len);
-        try std.testing.expectEqual(@as(u64, 0), trace.summary.?.property_failures);
         // A pre-heal crash is offered at most once per surviving voter.
         // Require a history that reopens every one of those WALs while the
         // original proposer and the rest of its minority are still offline.
@@ -322,8 +322,6 @@ fn exercise(comptime Scenario: type) !void {
             if (step.kind == .crash_before_reply) crashes += 1;
         }
         crashed_quorum = crashed_quorum or crashes == Scenario.quorum;
-        var replay = try vopr.replay.exact(Scenario, a, &trace);
-        defer replay.deinit();
     }
-    try std.testing.expect(crashed_quorum);
+    if (single == null) try std.testing.expect(crashed_quorum);
 }

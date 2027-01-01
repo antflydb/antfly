@@ -1128,6 +1128,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         .conformance_fixtures = conformance_fixtures,
     });
     const recall_ci_test_step = benchmarks.recall_ci_test_step;
+    vopr_test_step.dependOn(benchmarks.quepaxa_vopr_test_step);
 
     const runtime = antfly_runtime_build.addRuntime(b, .{
         .target = target,

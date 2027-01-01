@@ -439,15 +439,13 @@ const Agreement = struct {
 
 test "competing proposals replay exactly under arbitrary VOPR packet order" {
     const a = std.testing.allocator;
-    for (0..16) |seed| {
-        var choices = vopr.choice.Seeded.init(seed);
-        var trace = try vopr.runner.run(Agreement, a, choices.source(), .{ .seed = seed, .transition_budget = 1024 });
+    const single = @import("consensus_vopr_options").seed;
+    for (0..if (single != null) @as(usize, 1) else 16) |offset| {
+        const seed = single orelse @as(u64, offset);
+        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d}\n", .{ Agreement.name, seed });
+        var trace = try vopr.replay.checkedSeed(Agreement, a, .{ .seed = seed, .transition_budget = 1024 });
         defer trace.deinit();
         try std.testing.expect(trace.summary.?.transitions < 1024);
-        try std.testing.expectEqual(@as(u64, 0), trace.summary.?.property_failures);
-        try std.testing.expectEqual(@as(usize, 0), trace.failures.items.len);
-        var replay = try vopr.replay.exact(Agreement, a, &trace);
-        defer replay.deinit();
     }
 }
 
