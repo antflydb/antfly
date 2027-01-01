@@ -42,6 +42,8 @@ const Source = struct {
     prepares: usize = 0,
     observations: usize = 0,
     unavailable_reads: usize = 0,
+    missing_reads: usize = 0,
+    malformed_read: bool = false,
     lost_reply_pending: bool = false,
     journal_reads_after_loss: usize = 0,
     locked: bool = false,
@@ -70,7 +72,7 @@ const Source = struct {
         try std.testing.expect(!self.locked);
         self.lost_reply_pending = false;
         self.journal_reads_after_loss += 1;
-        if (self.hide or self.unavailable_reads != 0) return error.ReadUnavailable;
+        if (self.hide or self.unavailable_reads != 0 or self.missing_reads != 0 or self.malformed_read) return error.ReadUnavailable;
     }
     pub fn lockCatalogMutation(self: *@This()) void {
         std.debug.assert(!self.locked);
@@ -159,6 +161,11 @@ const Source = struct {
                     self.unavailable_reads -= 1;
                     return error.ReadUnavailable;
                 }
+                if (self.missing_reads != 0) {
+                    self.missing_reads -= 1;
+                    break :blk alloc.dupe(u8, "null");
+                }
+                if (self.malformed_read) break :blk alloc.dupe(u8, "null!");
                 if (self.hide) return error.MetadataMutationOutcomeUnknown;
                 break :blk self.store.sqlCatalogOutcome(alloc, group, request);
             },
@@ -426,6 +433,53 @@ test "SQL catalog ordinary constrained create preserves activation receipts with
             try std.testing.expectEqual(catalog.MutationOutcome.committed_pending, outcome.mutation_outcome.?);
         }
     }
+}
+
+test "SQL catalog ordinary interrupted submission polls only a missing exact receipt within the read budget" {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try storage.RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/receipt-race", .{tmp.sub_path}) });
+    defer store.deinit();
+    var source: Source = .{ .store = &store, .replicated = true };
+    const fence = try source.setup(alloc);
+    var server = source.server();
+    defer server.deinit();
+    const context: Context = .{ .sql_command_fence = &fence };
+
+    source.lose = .after;
+    source.unavailable_reads = 1;
+    source.missing_reads = 1;
+    const created = (try executeSql(&server, alloc, context, "CREATE SCHEMA racing_receipt")).catalog_receipt.?;
+    try std.testing.expectEqual(.committed, created.state);
+    try std.testing.expectEqual(@as(usize, 3), source.observations);
+    try std.testing.expectEqual(@as(usize, 1), source.attempts);
+
+    source.lose = .after;
+    source.missing_reads = 5;
+    const changed = (try executeSql(&server, alloc, context, "COMMENT ON SCHEMA racing_receipt IS 'retained'")).catalog_receipt.?;
+    try std.testing.expectEqual(.unknown, changed.state);
+    try std.testing.expectEqual(@as(usize, 2), source.missing_reads);
+    const recovery = @import("../recovery/catalog_recovery.zig");
+    const absent = try recovery.recover(&server, null, .{}, alloc, changed.recovery_token);
+    try std.testing.expectEqual(.unknown, absent.state);
+    try std.testing.expectEqual(@as(usize, 1), source.missing_reads);
+    source.missing_reads = 0;
+    const resolved = try recovery.recover(&server, null, .{}, alloc, changed.recovery_token);
+    try std.testing.expectEqual(.committed, resolved.state);
+    try std.testing.expectEqual(created.object_id, resolved.object_id);
+    try std.testing.expectEqualStrings(changed.recovery_token, resolved.recovery_token);
+
+    source.lose = .after;
+    source.malformed_read = true;
+    const before = source.observations;
+    const invalid = (try executeSql(&server, alloc, context, "ALTER SCHEMA racing_receipt RENAME TO renamed_receipt")).catalog_receipt.?;
+    try std.testing.expectEqual(.unknown, invalid.state);
+    try std.testing.expectEqual(before + 1, source.observations);
+    try std.testing.expectEqual(@as(usize, 3), source.attempts);
+    try std.testing.expectEqual(source.attempts, source.applied);
 }
 
 test "SQL catalog ordinary uncertain nonsend becomes definite rejection only after native executor fencing" {

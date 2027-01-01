@@ -1413,6 +1413,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL catalog ordinary typed table unknown admission recovers after cold reopen and executor fencing",
         "SQL catalog ordinary recovery rejects label substitution and current authorization revocation",
         "SQL catalog ordinary constrained create preserves activation receipts without result allocation after admission",
+        "SQL catalog ordinary interrupted submission polls only a missing exact receipt within the read budget",
         "SQL catalog ordinary uncertain nonsend becomes definite rejection only after native executor fencing",
         "SQL catalog ordinary view lifecycle retains exact lost replies dependency closure and cold recovery",
         "SQL catalog ordinary view post effect failures abort publication and journal together",
