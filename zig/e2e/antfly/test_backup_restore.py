@@ -75,6 +75,7 @@ from e2e_scheduler import e2e_resource
 from encryption_qualification import (
     VOTER_TEXT_INDEX,
     VoterAdapter,
+    document_index_ids,
     indexed_body_schema as _indexed_body_schema,
 )
 from store_root_fixture import (
@@ -28719,12 +28720,10 @@ def _same_backend_table_recovery(
                     return False
                 if response.status_code in (404, 409, 503):
                     return False
-                return any(
-                    hit["_id"] == key
-                    for result in _check_response(response)["responses"]
-                    if index is None or index in result.get("resolved_indexes", ())
-                    for hit in result.get("hits", {}).get("hits", [])
-                )
+                response.raise_for_status()
+                return response.status_code == 200 and document_index_ids(
+                    response.json(), index
+                ) == [key]
 
             if post_restore_index is not None:
                 assert wait_until(

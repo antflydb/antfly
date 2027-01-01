@@ -68,6 +68,36 @@ def range_rows(phase):
     return {f"{prefix}:{secrets.token_hex(24)}": _row(phase) for prefix in "08z"}
 
 
+def document_index_ids(payload, index):
+    """Only a complete, successful query can prove that a posting is absent."""
+    if not isinstance(payload, dict) or payload.get("error") is not None:
+        return None
+    pages = payload.get("responses")
+    if not isinstance(pages, list) or not pages:
+        return None
+    ids = []
+    for page in pages:
+        if (
+            not isinstance(page, dict)
+            or type(page.get("status")) is not int
+            or page["status"] != 200
+            or page.get("error") is not None
+        ):
+            return None
+        if index is not None:
+            resolved = page.get("resolved_indexes")
+            if not isinstance(resolved, list) or index not in resolved:
+                return None
+        hits = page.get("hits")
+        if not isinstance(hits, dict) or not isinstance(hits.get("hits"), list):
+            return None
+        for hit in hits["hits"]:
+            if not isinstance(hit, dict) or not isinstance(hit.get("_id"), str):
+                return None
+            ids.append(hit["_id"])
+    return ids
+
+
 def assert_index_rows(
     post, url, rows, *, schema_version, text_index, absent=(), deadline=None
 ):
@@ -123,20 +153,17 @@ def assert_index_rows(
                         last["error"] = code
                 return None
             response.raise_for_status()
+            if response.status_code != 200:
+                return None
             if relational:
                 items = [json.loads(line) for line in response.text.splitlines()]
                 if any(item["row"] != {"body": body} for item in items):
                     return None
                 found = [item["_id"] for item in items]
             else:
-                pages = response.json()["responses"]
-                # An unresolved index or an empty response is not evidence
-                # that the stale posting disappeared.
-                if not pages or not all(
-                    text_index in page.get("resolved_indexes", ()) for page in pages
-                ):
+                found = document_index_ids(response.json(), text_index)
+                if found is None:
                     return None
-                found = [hit["_id"] for page in pages for hit in page["hits"]["hits"]]
             if found != ([] if key is None else [key]):
                 last.update(count=len(found), retired=key is None)
                 return None

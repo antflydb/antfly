@@ -122,7 +122,18 @@ STORAGE_TESTS = (
     *CATALOG_RECOVERY_TESTS,
     "QuePaxa data voter resumes selected snapshot after interrupted native install",
     "QuePaxa data voter resumes selected snapshot after interrupted protected staging",
+    "detached proof families preserve wire domains and reject substitution",
+    "initial FK retirement ACK signature verifies frozen v0.3.12 receipt only for retained work",
+    "initial child physical attestation verifies frozen v0.3.12 receipt only under historical policy",
+    "initial child ML-DSA policy survives Raft snapshots and refuses rollback",
+    "store root PQ migration pins authority across a released cancellation and its committed ACK",
+    "store root PQ migration pins authority across released FK archive repair and fresh hybrid admission",
     "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen",
+    "store root PQ migration pins authority across snapshot restore and refuses downgrade",
+    "managed checkpoint proof floor survives standby replay and seed recovery",
+    "managed cohort membership barriers bind the exact owner cut and both enrolled peers on a fresh private route",
+    "managed checkpoint activation requires fresh approvals from every voter",
+    "managed checkpoint proof rejects malformed and downgraded suites",
     "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn",
     "relational index publication claim delivery splits actual target bytes and proves exact coverage",
     "relational index publication snapshot key registry requires the QuePaxa delivery decoder",
@@ -160,6 +171,9 @@ STORAGE_TESTS = (
     "catalog maintenance bounds reconciliation to committed initial placements under one assignment and deadline",
     "db dense index can reference existing whole-doc embedding enrichment",
     "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges",
+    "metadata raft apply store statement frontier resumes a paged hybrid activation after a cold checkpoint",
+    "metadata raft apply store statement frontier resumes a QuePaxa prefix cover after a cold checkpoint",
+    "statement recovery fences every staged hybrid page on term, request and decoder",
     "file snapshot admission preserves unowned staging files and their quota on failed opens",
     "file snapshot store rejects replaced protected artifacts through chunk commit and retry",
     "active chunked fetch lease fences committed artifact expiry",
@@ -385,7 +399,7 @@ class Evidence:
             raise ValueError(f"missing encryption observations {missing}")
         _validate(self.backend, self.mode, self.observations)
         return {
-            "version": 5,
+            "version": 6,
             "backend": self.backend,
             "mode": self.mode,
             "observations": self.observations,
@@ -405,6 +419,13 @@ def validate(node, report):
     return report
 
 
+def _standby_reader_tokens(row):
+    yield row["reader_replay"]["page_sha256"]
+    for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
+        yield row[step]["fresh_page_sha256"]
+    yield row["reader_fencing"]["cold_fresh_page_sha256"]
+
+
 def _migration_pins(row):
     """Emit each independently produced identity once, after checking continuity."""
     # The workload draws fresh keys and bodies, directory enrollment creates
@@ -419,8 +440,10 @@ def _migration_pins(row):
         # resumes also have to match the original token and its expected rows.
         yield "standby envelope", row["independent_keys"]["primary_scope_id"]
         yield "standby envelope", row["independent_keys"]["standby_scope_id"]
-        yield "reader token", row["reader_replay"]["page_sha256"]
+        for token in _standby_reader_tokens(row):
+            yield "reader token", token
         yield "reader image", row["reader_replay"]["expected_sha256"]
+        yield "reader image", row["reader_replay"]["fresh_tail_sha256"]
         yield "standby recovery inventory", row["post_recovery"]["inventory_sha256"]
         return
 
@@ -648,6 +671,11 @@ def _validate_readers(expect, row, backend, mode):
 
     if CAPABILITIES[backend] == STANDBY:
         first = row["reader_replay"]
+        control = dict(
+            fresh_page_sha256=valid_nonempty_pin,
+            fresh_tail_rows=row["replay"]["rows"] - 1,
+            fresh_tail_sha256=valid_nonempty_pin,
+        )
         for step in ("reader_replay", "reader_rewrap"):
             reader(
                 step,
@@ -656,6 +684,7 @@ def _validate_readers(expect, row, backend, mode):
                 page_sha256=valid_nonempty_pin,
                 expected_sha256=valid_nonempty_pin,
                 resumed_sha256=valid_nonempty_pin,
+                **control,
             )
             if (
                 row[step]["page_sha256"] != first["page_sha256"]
@@ -664,14 +693,24 @@ def _validate_readers(expect, row, backend, mode):
                 or row[step]["resumed_sha256"] != first["expected_sha256"]
             ):
                 raise ValueError("standby reader resumed a different page")
+            # The post-replay rows never change. Each fresh query must still
+            # issue its own continuation, including on the cold promoted host.
+            control["fresh_tail_sha256"] = first["fresh_tail_sha256"]
         reader(
             "reader_fencing",
             page_sha256=first["page_sha256"],
             former_status=503,
             promoted_status=409,
+            cold_promoted_status=409,
             switch_lsn=row["promotion"]["switch_lsn"],
             fence_sha256=row["fencing"]["fence_sha256"],
+            **control,
+            **{f"cold_{name}": value for name, value in control.items()},
         )
+        tokens = set(_standby_reader_tokens(row))
+        images = {first["expected_sha256"], first["fresh_tail_sha256"]}
+        if len(tokens) != 5 or len(images) != 2 or not images.isdisjoint(tokens):
+            raise ValueError("standby reader reused a control page or image")
         return
 
     original = row["restart"]["rows"]

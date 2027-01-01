@@ -371,6 +371,11 @@ def test_migration_receipt_rejects_learner_reuse_across_workloads(copied):
         (STANDBY, "independent_keys", "standby_scope_id", "standby envelope"),
         (STANDBY, "reader_replay", "page_sha256", "reader token"),
         (STANDBY, "reader_replay", "expected_sha256", "reader image"),
+        (STANDBY, "reader_replay", "fresh_tail_sha256", "reader image"),
+        (STANDBY, "reader_replay", "fresh_page_sha256", "reader token"),
+        (STANDBY, "reader_rewrap", "fresh_page_sha256", "reader token"),
+        (STANDBY, "reader_fencing", "fresh_page_sha256", "reader token"),
+        (STANDBY, "reader_fencing", "cold_fresh_page_sha256", "reader token"),
         (STANDBY, "post_recovery", "inventory_sha256", "standby recovery inventory"),
     ],
 )
@@ -774,6 +779,45 @@ def test_standby_page_token_does_not_prove_the_resumed_rows(node):
         page = facts[step]
         page["expected_sha256"] = page["resumed_sha256"] = page["page_sha256"]
     with pytest.raises(ValueError, match="standby reader"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "rewrap_replay",
+        "cold_replay",
+        "stale_control",
+        "cold_divergence",
+        "cold_omitted",
+        "cold_unavailable",
+        "raw_token",
+    ],
+)
+def test_standby_requires_distinct_fresh_controls_through_cold_promotion(node, fault):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    replay = facts["reader_replay"]
+    rewrap = facts["reader_rewrap"]
+    fenced = facts["reader_fencing"]
+    if fault == "rewrap_replay":
+        rewrap["fresh_page_sha256"] = replay["fresh_page_sha256"]
+    elif fault == "cold_replay":
+        fenced["cold_fresh_page_sha256"] = fenced["fresh_page_sha256"]
+    elif fault == "stale_control":
+        for receipt in (replay, rewrap, fenced):
+            receipt["fresh_tail_sha256"] = replay["resumed_sha256"]
+        fenced["cold_fresh_tail_sha256"] = replay["resumed_sha256"]
+    elif fault == "cold_divergence":
+        fenced["cold_fresh_tail_sha256"] = "f" * 64
+    elif fault == "cold_omitted":
+        del fenced["cold_promoted_status"]
+    elif fault == "cold_unavailable":
+        fenced["cold_promoted_status"] = 503
+    else:
+        fenced["cold_fresh_page_sha256"] = "native2:private"
+    with pytest.raises(ValueError, match="standby reader|reader_fencing"):
         migration.validate(node, report)
 
 

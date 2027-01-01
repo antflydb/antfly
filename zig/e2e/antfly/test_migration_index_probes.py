@@ -487,8 +487,44 @@ encryption_operation.run = observe
     assert (tmp_path / "published").exists() == (mode in {"submit", "retry"})
 
 
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {},
+        {"error": "partial"},
+        {"status": None},
+        {"status": "200"},
+        {"status": 200.0},
+        {"status": 403},
+        {"status": 503},
+        {"status": 200, "error": "unavailable"},
+        {"status": 200, "resolved_indexes": "prefix-index"},
+        {"status": 200, "hits": {"hits": {}}},
+        {"status": 200, "hits": {"hits": [{}]}},
+    ],
+)
+def test_incomplete_index_response_cannot_prove_presence_or_absence(partial):
+    page = {"resolved_indexes": ["index"], "hits": {"hits": []}}
+    valid = dict(page, status=200)
+    assert migration.document_index_ids({"responses": [valid]}, "index") == []
+    for hits in ([], [{"_id": "new"}]):
+        valid = dict(valid, hits={"hits": hits})
+        incomplete = {"responses": [valid, page | partial]}
+        assert migration.document_index_ids(incomplete, "index") is None
+        if "resolved_indexes" not in partial:
+            assert migration.document_index_ids(incomplete, None) is None
+
+
+def test_index_probe_requires_a_successful_envelope_and_at_least_one_page():
+    empty = {"status": 200, "resolved_indexes": ["index"], "hits": {"hits": []}}
+    for payload in ({}, {"responses": []}, {"responses": [empty], "error": "partial"}):
+        assert migration.document_index_ids(payload, "index") is None
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
-@pytest.mark.parametrize("fault", [None, "missing", "duplicate", "stale", "wrong"])
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "duplicate", "stale", "wrong", "no-content", "partial"]
+)
 def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
     # No database is needed to check how a serving endpoint's exact lookup
     # is interpreted. A stale hit must not count as a successful rejoin.
@@ -518,7 +554,13 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
             found *= 2
         if body == "old" and fault == "stale":
             found = ["a"]
-        response = SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+        status = 200
+        if body == "old":
+            if fault == "no-content":
+                status = 204
+            if fault == "partial":
+                status = 206
+        response = SimpleNamespace(status_code=status, raise_for_status=lambda: None)
         if relational:
             value = "wrong" if fault == "wrong" else body
             response.text = "\n".join(
@@ -528,6 +570,7 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
             response.json = lambda: {
                 "responses": [
                     {
+                        "status": 200,
                         "resolved_indexes": []
                         if fault == "wrong" and body == "old"
                         else [migration.VOTER_TEXT_INDEX],
@@ -675,6 +718,7 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
                     if fault == "unresolved":
                         indexes = []
         page = {
+            "status": 200,
             "resolved_indexes": indexes,
             "hits": {"hits": [{"_id": key} for key in found]},
         }
@@ -2550,6 +2594,7 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             )
         else:
             page = {
+                "status": 200,
                 "resolved_indexes": [name],
                 "hits": {"hits": [{"_id": k} for k in found]},
             }
@@ -2624,18 +2669,41 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             for phase in ("replay", "rewrap", "promoted", "cold")
             for step in ("capture", "resume")
         ]
-        for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
+        fresh_tail = [[k, records[k][0]] for k in sorted(records)[1:]]
+        for step, phase in (
+            ("reader_replay", "replay"),
+            ("reader_rewrap", "rewrap"),
+            ("reader_fencing", "promoted"),
+        ):
             report = evidence.observations[step]
             assert report["page_sha256"] == canonical_json_sha256(cut)
             assert report["scope"] == f"hot_standby-{mode}/{step}"
+            assert report["fresh_page_sha256"] == canonical_json_sha256(
+                "native2:" + phase
+            )
+            assert report["fresh_tail_rows"] == len(fresh_tail) == 3
+            assert report["fresh_tail_sha256"] == canonical_json_sha256(fresh_tail)
             if step != "reader_fencing":
                 assert report["resumed_rows"] == 2
                 assert report["expected_sha256"] == report["resumed_sha256"]
+                assert report["resumed_sha256"] != report["fresh_tail_sha256"]
             else:
                 assert report["former_status"] == 503
                 assert report["promoted_status"] == 409
+                assert report["cold_promoted_status"] == 409
+                assert report["cold_fresh_page_sha256"] == canonical_json_sha256(
+                    "native2:cold"
+                )
+                assert report["cold_fresh_tail_rows"] == len(fresh_tail)
+                assert report["cold_fresh_tail_sha256"] == canonical_json_sha256(
+                    fresh_tail
+                )
             encoded = json.dumps(report)
-            assert cut not in encoded and old not in encoded and key not in encoded
+            assert "native2:" not in encoded and old not in encoded
+            assert all(
+                k not in encoded and row["body"] not in encoded
+                for k, (row, _) in records.items()
+            )
 
 
 @pytest.mark.parametrize(

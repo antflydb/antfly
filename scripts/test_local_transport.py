@@ -639,12 +639,22 @@ def migration_evidence(name):
                 resumed_rows=2,
                 expected_sha256=pin("tail"),
                 resumed_sha256=pin("tail"),
+                fresh_page_sha256=pin(step),
+                fresh_tail_rows=3,
+                fresh_tail_sha256=pin("fresh-tail"),
             )
         reader(
             "reader_fencing",
             page_sha256=pin("token"),
             former_status=503,
             promoted_status=409,
+            cold_promoted_status=409,
+            fresh_page_sha256=pin("promoted"),
+            fresh_tail_rows=3,
+            fresh_tail_sha256=pin("fresh-tail"),
+            cold_fresh_page_sha256=pin("cold-promoted"),
+            cold_fresh_tail_rows=3,
+            cold_fresh_tail_sha256=pin("fresh-tail"),
             switch_lsn=6,
             fence_sha256="b" * 64,
         )
@@ -674,7 +684,7 @@ def migration_evidence(name):
             released_sha256=pin("rejoined"),
             baseline_sha256=pin("rewrapped"),
         )
-    return dict(version=5, backend=backend, mode=mode, observations=steps)
+    return dict(version=6, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):
@@ -5612,8 +5622,9 @@ def test_encryption_contract_binds_every_public_reader_transition(node):
     observations = report["observations"]
     assert steps == {key for key in observations if key.startswith("reader_")}
     assert local.migration.validate(node, report) == report
-    with pytest.raises(ValueError):
-        local.migration.validate(node, report | {"version": 2})
+    for version in (2, 5):
+        with pytest.raises(ValueError):
+            local.migration.validate(node, report | {"version": version})
 
     def reject(step, fields):
         altered = report | {"observations": observations | {step: fields}}
@@ -5634,7 +5645,12 @@ def test_encryption_contract_binds_every_public_reader_transition(node):
                 reject(step, valid | {name: value + 1})
             elif name.endswith("_sha256"):
                 reject(step, valid | {name: "0" * 64})
-                reject(step, valid | {name: "e" * 64})
+                if name.endswith("fresh_page_sha256"):
+                    # Fresh controls have independent nonces. None can be
+                    # the old page, even if its rows would otherwise match.
+                    reject(step, valid | {name: valid["page_sha256"]})
+                else:
+                    reject(step, valid | {name: "e" * 64})
         for other in local.migration.NODES:
             if other != node:
                 source = migration_evidence(other)["observations"]
@@ -7003,7 +7019,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 238
+    assert len(_engine_results()) == 252
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
@@ -7019,12 +7035,27 @@ def test_encryption_release_requires_replication_evidence_from_both_ladder_stage
     component = ladder.replace("\\\n", " ").split(command, 1)[1].splitlines()[0]
     checks = _engine_results()
     summary = "Build Summary: 367/367 steps succeeded\n"
+    # The scale counters alone cannot attest historical verification,
+    # enrolled voter approvals or resumed activation after a cold open.
+    proof_families = (
+        "detached proof families ",
+        "initial FK retirement ACK signature verifies frozen ",
+        "initial child physical attestation verifies frozen ",
+        "initial child ML-DSA policy ",
+        "store root PQ migration ",
+        "managed checkpoint proof ",
+        "managed cohort membership barriers ",
+        "managed checkpoint activation requires fresh approvals ",
+        "metadata raft apply store statement frontier resumes a ",
+        "statement recovery fences every staged hybrid page ",
+    )
     for stage in (release, component):
         required = {
             name
             for name in shlex.split(stage)
             if "storage.hot_standby " in name
             or name.startswith("opaque protected ")
+            or name.startswith(proof_families)
             or (
                 name.startswith("retained read client search cohort ")
                 and "standby" in name

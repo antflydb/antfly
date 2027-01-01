@@ -728,8 +728,14 @@ class StandbyPage:
             == self.continuation["remote_snapshot"]
         ):
             raise AssertionError("new reader reused the pre-write cut")
-        fresh.resume(reader, responses=responses)
-        return fresh
+        observed = fresh.resume(reader, responses=responses)
+        # The continuation stays with the caller. Only the digest of its
+        # token and the verified tail returned by this listener are public.
+        return fresh, dict(
+            fresh_page_sha256=observed["page_sha256"],
+            fresh_tail_rows=observed["resumed_rows"],
+            fresh_tail_sha256=observed["resumed_sha256"],
+        )
 
     def _assert_withheld(self, response, status, current):
         _assert_query_withheld(
@@ -762,8 +768,8 @@ class StandbyPage:
         # A listener rejecting every continuation cannot prove fencing.
         if responses is not None:
             responses.append(promoted)
-        self.assert_current(backend, current, responses=responses)
-        return promoted.status_code
+        _, control = self.assert_current(backend, current, responses=responses)
+        return dict(promoted_status=promoted.status_code, **control)
 
     def _binding(self, credential, control):
         # Private to the fixture. Bind the exact request, expected image and
@@ -797,7 +803,7 @@ class StandbyPage:
 
             deny(self.continuation, self.case)
             with bearer_reader(client, control) as reader:
-                fresh = self.assert_current(reader, self.case, responses=responses)
+                fresh, _ = self.assert_current(reader, self.case, responses=responses)
             # The sibling key just resumed this valid cut on this listener.
             # Its warmed account must not restore authority to the retired key.
             deny(fresh.continuation, fresh.case)
@@ -843,9 +849,7 @@ class StandbyPage:
         return dict(
             page_sha256=canonical_json_sha256(self.continuation["remote_snapshot"]),
             former_status=former.status_code,
-            promoted_status=self.assert_promoted_unavailable(
-                backend, current, responses=responses
-            ),
+            **self.assert_promoted_unavailable(backend, current, responses=responses),
         )
 
 
