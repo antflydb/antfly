@@ -409,6 +409,30 @@ fixture checks passed with process launch and network access disabled
 release files and 349 collected cases on the second host
 (`a45e1aad759f`). Running the rebuilt package is a separate check.
 
+### Replica checks on CLI `e96cfb2468e1`
+
+| APFS workload | Cases passed | Seconds | Report SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| [Remote document revocation](../../zig/e2e/antfly/test_remote_document_revocation.py) on Raft and QuePaxa | 2 | 103.46 | `098f21176ba6` |
+| [Live rotation with a missing quorum](../../zig/e2e/antfly/test_managed_enrollment.py) on Raft and QuePaxa | 2 | 339.60 | `722567f4f1f6` |
+| [Superseded statement receipts](../../zig/e2e/antfly/test_replication_conformance.py) on all three backends and an outstanding hot-standby acknowledgement | 4 | 105.75 | `41b15bda741a` |
+
+[Local posting checks](https://github.com/antflydb/antfly/commit/d37b2e3c20)
+send the remaining probe budget to each voter. Split diagnostics count
+observed progress in the current interval. In a three-case QuePaxa run
+the merge and row-grant cases passed. The mixed split stopped before
+splitting. The setup write returned HTTP 409 with an unknown outcome.
+Two voters reported the same interrupted slot. All 462 readback passes
+returned 404 and the fixture did not resubmit the mutation (log
+`0b169b980ece`). This CLI predates the scheduled close change.
+
+All 451 isolated fixture tests passed (log `9ba13b65ad48`). The transport
+suite first rejected its obsolete count of 331. After [updating that
+check](https://github.com/antflydb/antfly/commit/78f960ff51), the transport,
+release and index probe suites passed 3,097 tests (log `c6fb1cfdfa36`).
+The second host checked the 660 fixture inputs and eight v0.3.12 files
+in bundle `ab4a8eda90c5`. Discovery matched 349 of 349 selected cases.
+
 ### Component checks for CLI `39347131ab42`
 
 The stripped Debug [build](https://github.com/antflydb/antfly/commit/ed50866479)
