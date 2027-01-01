@@ -38,6 +38,21 @@ const Width = struct {
     packs_heads: bool,
 };
 
+/// Width 512 with 64 rows (row, query head pairs) a CTA over sixteen warps:
+/// the same per-row arithmetic, so outputs are bit-identical, and each staged
+/// key and value tile serves twice the rows. Taken where the 64-row CTAs still
+/// fill `wide_rows_waves` waves of the device's multiprocessors.
+pub const wide_rows: Width = .{ .dim = 512, .entry = "antfly_unmasked_gqa_flash_hd512_r64_f16kv_f32", .tile = 64, .threads = 512, .shared_bytes = 2 * 2 * 16 * (512 + 8) * @sizeOf(u16) + 4 * 4 * 256 * @sizeOf(f32), .packs_heads = true };
+pub const wide_rows_waves: usize = 3;
+
+/// Whether a width-512 launch of `pairs` rows a KV head over `kv_heads` KV
+/// heads takes the 64-row entry on a device of `multiprocessors`.
+pub fn takesWideRows(pairs: usize, kv_heads: usize, multiprocessors: i32) bool {
+    if (multiprocessors <= 0) return false;
+    const ctas = (std.math.divCeil(usize, pairs, wide_rows.tile) catch unreachable) * kv_heads;
+    return ctas >= wide_rows_waves * @as(usize, @intCast(multiprocessors));
+}
+
 pub const widths = [_]Width{
     // Two stages of 32 key rows and 32 value rows, 264 halves a row.
     .{ .dim = 256, .entry = "antfly_unmasked_gqa_flash_hd256_f16kv_f32", .tile = 128, .threads = 256, .shared_bytes = 2 * 2 * 32 * (256 + 8) * @sizeOf(u16), .packs_heads = false },
@@ -62,7 +77,11 @@ pub const Module = struct {
     /// The ranged F16-query, BF16-output entries, by width.
     compact_functions: [widths.len]driver.CUfunction = @splat(null),
     convert: driver.CUfunction = null,
+    wide_rows_function: driver.CUfunction = null,
+    /// Tests only: force (true) or refuse (false) the 64-row entry.
+    wide_rows_override: ?bool = null,
     calls: usize = 0,
+    wide_rows_calls: usize = 0,
 
     pub fn deinit(self: *Module, ctx: *context.CudaContext) void {
         if (self.module != null) {
@@ -114,6 +133,18 @@ pub const Module = struct {
             self.functions[index] = found;
         }
         return self.functions[index];
+    }
+
+    fn wideRowsFunction(self: *Module, ctx: *context.CudaContext) !driver.CUfunction {
+        try self.ensureModule(ctx);
+        if (self.wide_rows_function == null) {
+            var found: driver.CUfunction = null;
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&found, self.module, wide_rows.entry.ptr));
+            const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return error.CudaKernelUnavailable;
+            try ctx.driver.check(set_attribute(found, 8, @intCast(wide_rows.shared_bytes)));
+            self.wide_rows_function = found;
+        }
+        return self.wide_rows_function;
     }
 
     pub const CompactRequest = struct {
@@ -246,7 +277,9 @@ pub const Module = struct {
         if (r.out.len < query_bytes or r.q.len < query_bytes or (capacity == 0 and later != 0) or
             (r.q.ptr | r.k.ptr | r.v.ptr | r.out.ptr) % 16 != 0) return error.InvalidShape;
         try ctx.makeCurrent();
-        const entry = try self.function(ctx, index);
+        const wide = width.dim == wide_rows.dim and (self.wide_rows_override orelse takesWideRows(pairs, r.kv_heads, ctx.info.multiprocessor_count));
+        const schedule = if (wide) wide_rows else width;
+        const entry = if (wide) try self.wideRowsFunction(ctx) else try self.function(ctx, index);
         var output = r.out.ptr;
         var query = r.q.ptr;
         var key = r.k.ptr;
@@ -267,11 +300,12 @@ pub const Module = struct {
         var ranges: driver.CUdeviceptr = if (r.ranges) |b| b.ptr else 0;
         var prefix_rows: u32 = @intCast(r.prefix);
         var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans, &prefix_k, &prefix_v, &prefix_rows, &ranges };
-        const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
-        const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
-        try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(entry, grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));
+        const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (schedule.packs_heads) pairs else r.rows, schedule.tile) catch unreachable);
+        const grid_y: c_uint = @intCast(if (schedule.packs_heads) r.kv_heads else r.heads);
+        try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(entry, grid_x, grid_y, 1, schedule.threads, 1, 1, @intCast(schedule.shared_bytes), ctx.stream, &args, null));
         ctx.noteKernelLaunch();
         self.calls += 1;
+        if (wide) self.wide_rows_calls += 1;
         return true;
     }
 };
@@ -280,6 +314,12 @@ test "unmasked GQA flash attention takes widths 256 and 512 on compute 8.0 with 
     try std.testing.expect(supported(12, 13020, 16, 4, 256));
     try std.testing.expect(supported(12, 13020, 16, 2, 512));
     try std.testing.expect(widths[1].shared_bytes <= 99 * 1024);
+    try std.testing.expect(wide_rows.shared_bytes <= 99 * 1024);
+    // 48 multiprocessors: 256 canvas rows over 2 KV heads keep 32-row CTAs;
+    // an 8,192-row prefill chunk takes 64.
+    try std.testing.expect(!takesWideRows(256 * 8, 2, 48));
+    try std.testing.expect(takesWideRows(8192 * 8, 2, 48));
+    try std.testing.expect(!takesWideRows(8192 * 8, 2, 0));
     try std.testing.expect(supported(8, 13000, 8, 8, 256));
     try std.testing.expect(!supported(7, 13020, 16, 4, 256));
     try std.testing.expect(!supported(12, 12900, 16, 4, 256));

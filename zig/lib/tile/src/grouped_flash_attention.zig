@@ -338,12 +338,14 @@ pub const cuda_source =
     \\// Rows are (row, query head) pairs of one KV head, query heads fastest, so a
     \\// CTA's rows share every key and value tile it stages. Shared memory: two
     \\// stages of 16 key and 16 value rows of 520 halves, and the partial scores.
+    \\// `Rows` (32, or 64 with sixteen warps) is the CTA's row count: a row's
+    \\// arithmetic does not depend on it, only how many rows share a tile.
     \\namespace {
     \\constexpr unsigned kWideDim = 512, kWidePitch = kWideDim + 8, kWideRows = 32, kWideKeys = 16, kWideThreads = 256;
     \\constexpr unsigned kWideQuarter = kWideDim / 4;
     \\}  // namespace
     \\
-    \\template <bool Causal, bool Prefixed, bool Ranged, typename QueryT = float, typename OutT = float>
+    \\template <bool Causal, bool Prefixed, bool Ranged, typename QueryT = float, typename OutT = float, unsigned Rows = kWideRows>
     \\__device__ __forceinline__ void flash_hd512(
     \\    OutT* out, const QueryT* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     \\    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix,
@@ -359,7 +361,7 @@ pub const cuda_source =
     \\    const unsigned group = heads / kv_heads, kv_head = blockIdx.y, pairs = rows * group;
     \\    // Causal tiles run longest first.
     \\    const unsigned row_tile = causal ? gridDim.x - 1u - blockIdx.x : blockIdx.x;
-    \\    const unsigned pair0 = row_tile * kWideRows + group_rows * 16u;
+    \\    const unsigned pair0 = row_tile * Rows + group_rows * 16u;
     \\    const unsigned pair_upper = min(pair0 + g, pairs - 1), pair_lower = min(pair0 + g + 8, pairs - 1);
     \\    const size_t q_upper = ((size_t)(pair_upper / group) * heads + kv_head * group + pair_upper % group) * kWideDim;
     \\    const size_t q_lower = ((size_t)(pair_lower / group) * heads + kv_head * group + pair_lower % group) * kWideDim;
@@ -381,7 +383,7 @@ pub const cuda_source =
     \\    float max_upper = -INFINITY, max_lower = -INFINITY, sum_upper = 0.0f, sum_lower = 0.0f;
     \\    // Causal rows of this CTA see keys from the first row's window start to
     \\    // the last row's own position.
-    \\    const unsigned cta_first = row_tile * kWideRows / group, cta_last = (min(row_tile * kWideRows + kWideRows, pairs) - 1) / group;
+    \\    const unsigned cta_first = row_tile * Rows / group, cta_last = (min(row_tile * Rows + Rows, pairs) - 1) / group;
     \\    const unsigned key_begin = ranged ? ranges[cta_first * 6u] : causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
     \\    const unsigned key_end = ranged ? min(keys, ranges[cta_last * 6u + 1u]) : causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     \\    const unsigned first_tile = key_begin / kWideKeys;
@@ -399,7 +401,7 @@ pub const cuda_source =
     \\        if (tile < key_tiles_count) {
     \\            const unsigned stage = tile & 1u;
     \\#pragma unroll
-    \\            for (unsigned piece = threadIdx.x; piece < kWideKeys * kWideDim / 8; piece += kWideThreads) {
+    \\            for (unsigned piece = threadIdx.x; piece < kWideKeys * kWideDim / 8; piece += Rows * 8u) {
     \\                const unsigned r = piece / (kWideDim / 8), column = piece % (kWideDim / 8), key = tile * kWideKeys + r;
     \\                const bool in_prefix = prefixed && key < prefix;
     \\                const unsigned row = in_prefix ? key : prefixed ? physical_row(key - prefix, keys - prefix, table, capacity) : physical_row(key, keys, table, capacity);
@@ -596,17 +598,37 @@ pub const cuda_source =
     \\    flash_hd512<false, false, true, half, __nv_bfloat16>(out, q, k, v, nullptr, keys, rows, keys, heads, kv_heads, scale, 0u, 0u, nullptr, nullptr, nullptr, 0u, ranges);
     \\}
     \\
+    \\// native-program:entry antfly_unmasked_gqa_flash_hd512_r64_f16kv_f32
+    \\// `antfly_unmasked_gqa_flash_hd512_f16kv_f32` with 64 rows a CTA (sixteen
+    \\// warps, four groups of 16 rows): each staged key and value tile serves
+    \\// twice the rows. Every row's result is bit-identical to the 32-row entry.
+    \\extern "C" __global__ void __launch_bounds__(512, 1) antfly_unmasked_gqa_flash_hd512_r64_f16kv_f32(
+    \\    float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
+    \\    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
+    \\    const half* k_prefix, const half* v_prefix, unsigned prefix, const unsigned* ranges) {
+    \\    if (causal) {
+    \\        if (prefix != 0) flash_hd512<true, true, false, float, float, 64>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\        else flash_hd512<true, false, false, float, float, 64>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\    } else if (ranges != nullptr) {
+    \\        if (prefix != 0) flash_hd512<false, true, true, float, float, 64>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\        else flash_hd512<false, false, true, float, float, 64>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\    } else {
+    \\        if (prefix != 0) flash_hd512<false, true, false, float, float, 64>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\        else flash_hd512<false, false, false, float, float, 64>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\    }
+    \\}
+    \\
 ;
 
 const std = @import("std");
 
-test "grouped flash attention source carries its five exports in order" {
-    const names = [_][]const u8{ "antfly_unmasked_gqa_flash_hd256_f16kv_f32", "antfly_unmasked_gqa_flash_hd512_f16kv_f32", "antfly_head_major_f32_to_token_f16", "antfly_unmasked_gqa_flash_hd256_f16qkv_bf16", "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16" };
+test "grouped flash attention source carries its six exports in order" {
+    const names = [_][]const u8{ "antfly_unmasked_gqa_flash_hd256_f16kv_f32", "antfly_unmasked_gqa_flash_hd512_f16kv_f32", "antfly_head_major_f32_to_token_f16", "antfly_unmasked_gqa_flash_hd256_f16qkv_bf16", "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16", "antfly_unmasked_gqa_flash_hd512_r64_f16kv_f32" };
     var cursor: usize = 0;
     for (names) |name| {
         cursor = (std.mem.indexOfPos(u8, cuda_source, cursor, "// native-program:entry ") orelse return error.MissingEntry) + "// native-program:entry ".len;
         try std.testing.expect(std.mem.startsWith(u8, cuda_source[cursor..], name));
-        try std.testing.expect(std.mem.indexOfPos(u8, cuda_source, cursor, "extern \"C\" __global__ void __launch_bounds__(256") != null);
+        try std.testing.expect(std.mem.indexOfPos(u8, cuda_source, cursor, "extern \"C\" __global__ void __launch_bounds__(") != null);
     }
     try std.testing.expectEqual(names.len, std.mem.count(u8, cuda_source, "// native-program:entry "));
 }

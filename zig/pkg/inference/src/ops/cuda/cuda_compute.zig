@@ -42763,6 +42763,78 @@ test "CUDA grouped attention reads an F16 prefix segment in place with output bi
     }
 }
 
+test "CUDA width-512 grouped flash gives the same bits with 64 rows a CTA as with 32" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    defer compute.kernels.grouped_flash.wide_rows_override = null;
+    // A canvas over a prefix (unmasked), a causal chunk with a visible span
+    // after an F16 prefix, and rows that end inside a CTA.
+    const Case = struct { rows: usize, prefix: usize, causal: bool };
+    for ([_]Case{
+        .{ .rows = 256, .prefix = 3001, .causal = false },
+        .{ .rows = 1100, .prefix = 517, .causal = true },
+        .{ .rows = 37, .prefix = 100, .causal = false },
+    }) |case| {
+        const heads: usize = 16;
+        const kv_heads: usize = 2;
+        const dim: usize = 512;
+        const width = kv_heads * dim;
+        var prng = std.Random.DefaultPrng.init(case.prefix * 13 + case.rows);
+        const random = prng.random();
+        const q = try a.alloc(f32, case.rows * heads * dim);
+        defer a.free(q);
+        const kv = try a.alloc(f32, 2 * (case.prefix + case.rows) * width);
+        defer a.free(kv);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (kv) |*x| x.* = random.floatNorm(f32);
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(case.rows), @intCast(heads * dim) }));
+        defer cb.free(query);
+        var tensors: [4]CT = undefined;
+        const lens = [_]usize{ case.prefix, case.rows, case.prefix, case.rows };
+        var at: usize = 0;
+        for (&tensors, lens) |*t, n| {
+            t.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(kv[at * width ..][0 .. n * width], &.{ @intCast(n), @intCast(width) }));
+            at += n;
+        }
+        defer for (tensors) |t| cb.free(t);
+        const key_f16 = (try cb.groupedAttentionKeysF16(tensors[0])) orelse return error.SkipZigTest;
+        defer cb.free(key_f16);
+        const value_f16 = (try cb.groupedAttentionKeysF16(tensors[2])) orelse return error.SkipZigTest;
+        defer cb.free(value_f16);
+        const spans = [_][2]u32{.{ @intCast(case.prefix + 10), @intCast(case.prefix + 90) }};
+        var results: [2][]f32 = undefined;
+        for (0..2) |arm| {
+            compute.kernels.grouped_flash.wide_rows_override = arm == 1;
+            const before = compute.kernels.grouped_flash.wide_rows_calls;
+            const keys = [_]CT{ key_f16, tensors[1] };
+            const values = [_]CT{ value_f16, tensors[3] };
+            const out = (try cb.groupedAttention(&.{
+                .query = query,
+                .keys = &keys,
+                .values = &values,
+                .rows = case.rows,
+                .heads = heads,
+                .kv_heads = kv_heads,
+                .dim = dim,
+                .score_scale = 1.0 / @sqrt(@as(f32, dim)),
+                .causal = case.causal,
+                .spans = if (case.causal) &spans else &.{},
+            })) orelse return error.SkipZigTest;
+            defer cb.free(out);
+            try std.testing.expectEqual(before + @intFromBool(arm == 1), compute.kernels.grouped_flash.wide_rows_calls);
+            results[arm] = try cb.toFloat32(out, a);
+        }
+        defer for (results) |r| a.free(r);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[0])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[1])));
+    }
+}
+
 test "CUDA retained F16 key rows equal the F16 rows of the F32 cache they replace" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
