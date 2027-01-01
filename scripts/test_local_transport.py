@@ -2578,19 +2578,34 @@ def test_released_embedded_fixture_writer_imports_only_pinned_sources(
         assert not (staged / "_ffi.so").exists()
 
 
-def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
+def collected_embedded_ids(monkeypatch, *selectors):
     for key in (
         "ANTFLY_TEST_WHEEL_SITE",
         "ANTFLY_SDK_NATIVE_REPORT_DIR",
         "ANTFLY_SDK_PYTHON_SHARD",
     ):
         monkeypatch.delenv(key, raising=False)
+    return collected_ids("--rootdir=.", *selectors, directory=local.EMBEDDED)
+
+
+def test_sdk_kms_inventory_matches_pytest_collection(monkeypatch):
+    # Collect the transport family independently of the runner's function
+    # list so a new strict KMS operation or failure phase requires evidence.
+    cases = collected_embedded_ids(
+        monkeypatch,
+        "test_kms_encryption.py",
+        "-k",
+        "strict_pq or test_sdk_default_kms_hybrid_transport "
+        "or test_kms_requires_hybrid_before_sending_keys",
+    )
+    assert cases == sorted(local.expected_cases(local.SDK_RECOVERY))
+
+
+def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
     fixture, sources, _ = local.embedded_upgrade_inputs()
     assert fixture[1] == local.EMBEDDED_FIXTURE_SHA256
     assert "__init__.py" in sources
-    cases = collected_ids(
-        "--rootdir=.", "test_released_plaintext_upgrade.py", directory=local.EMBEDDED
-    )
+    cases = collected_embedded_ids(monkeypatch, "test_released_plaintext_upgrade.py")
     assert len(cases) == 28
     assert cases == sorted(
         local.expected_cases(local.FOCUSED[local.EMBEDDED_UPGRADE_FOCUS])
@@ -2666,13 +2681,35 @@ def test_managed_checkpoint_inventory_pairs_both_catalogs():
     assert cases <= local.expected_cases(local.SERVER)
 
 
+def test_combined_transport_inventory_matches_runbook():
+    guide = (local.E2E / "README.md").read_text()
+    section = guide.split("### Packaged transport and recovery qualification\n", 1)[1]
+    rows = re.findall(
+        r"^\| (CLI only|CLI and SDK) \| (\d+) \| (\d+) \| (\d+) \|$",
+        section.split("\n### ", 1)[0],
+        re.MULTILINE,
+    )
+    server = local.expected_cases(local.SERVER)
+    expected = []
+    for name, matrix in (
+        ("CLI only", local.ARCHIVE),
+        ("CLI and SDK", local.SDK_RECOVERY),
+    ):
+        embedded = local.expected_cases(matrix)
+        assert server.isdisjoint(embedded)
+        expected.append(
+            (name, str(len(server)), str(len(embedded)), str(len(server | embedded)))
+        )
+    assert rows == expected
+
+
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
         (local.SERVER, 92),
         (local.SIGNED_NATIVE, 6),
         (local.ARCHIVE, 1),
-        (local.SDK_RECOVERY, 18),
+        (local.SDK_RECOVERY, 19),
     ):
         names = sorted(local.expected_cases(matrix))
         assert len(names) == size

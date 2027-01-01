@@ -1230,6 +1230,7 @@ SDK_RECOVERY = {
             "before-copy-strict_pq",
             "staged-strict_pq",
             "cancel-staged-strict_pq",
+            "verify-staged-strict_pq",
             "published-strict_pq",
         ),
     },
