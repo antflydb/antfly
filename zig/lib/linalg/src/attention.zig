@@ -4716,6 +4716,8 @@ test "attention disabled worker contexts retain original sizes alignments and ca
         scale: f32,
         b: usize,
         head_off: usize,
+        // The offset map of compact tables (`debertaDisentangledAttentionHostMapped`).
+        rel_map: ?[]align(1) const i32 = null,
         err: ?anyerror = null,
     };
     try std.testing.expectEqual(@sizeOf(OriginalRelative), @sizeOf(DebertaJobCtx));
