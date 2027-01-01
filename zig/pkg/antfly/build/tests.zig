@@ -4010,6 +4010,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "statement SQL corpus",
         "Cypher context footprint",
         "agent graph description",
+        "rule preview describes",
         "agent rejections cover",
         "ranked generated source",
         "api http mandatory row filters admit vector query text producers before dispatch",
