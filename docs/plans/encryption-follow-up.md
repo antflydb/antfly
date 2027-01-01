@@ -375,6 +375,52 @@ four encrypted statement recovery cases in 77.36 seconds
 (report `df56c514fc0d`). This includes the original standby scenario
 where the writer must still be at the switch position.
 
+### January 1 UTC package and evidence checks
+
+The [standby suite](../../zig/e2e/antfly/test_standby.py) passed all
+six recovery cases in 320.07 seconds on CLI `c932d6e8ad55`
+(report `5a5043482a72`). The offline model now checks the exact order
+of fence reads, bounded status reads and restart. It exercises a transient
+unavailable response between two successful status reads.
+
+The following checks used stripped Debug CLI `3d4f57dccaca` and, where
+needed, library `244a99e515cc` from `521b759b22`. The digest column
+identifies the local report or test log.
+
+| Check | Passed | Seconds | SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| Architecture, promotion and offline recovery | 9,263 | 378.68 | `ceac20422d1f` |
+| v0.3.12 embedded upgrade | 28 | 15.82 | `f6dc028b49dd` |
+| Raft and QuePaxa retirement quorum | 2 | 21.55 | `39daa5b1fd1b` |
+| PostgreSQL 18 pgcrypto comparisons on encrypted APFS | 16 | 100.71 | `f16a4cc93119` |
+| Required Go source checks across restart | 9 | 12.57 | `d3f4652199ca` |
+
+The Go time covers both package runs. The retained checkpoint test
+read 130 IDs across three requests. The ladder rejects a missing,
+skipped or similarly named test. The CLI also accepted the frozen
+v0.3.12 root proof for status and refused it for enrollment.
+
+The [WebAssembly run](../../zig/build_support/embedded/wasm.zig) on
+`a55d95af93` passed all 66 build steps, including the host entropy
+and wide counter checks and the shared embedded smoke test under
+Node 24 (log `4c1235218f78`). The stripped ReleaseSafe compiler
+reported 10 GiB peak memory. The package keeps browser search and
+Cypher enabled. Cardinality estimates stay 64-bit on wasm32.
+
+The text-only graph walk reached scoring. A filtered named dense
+embedding returned HTTP 422 before scoring on the next walk.
+`38aa51c0e6` binds its predicate to the retained text primary.
+The dense and sparse tests also check exclusion, deletion after
+capture and revocation before delivery. Live qualification is open.
+
+The second 16-case transfer run on `722529ef08c2` passed the workloads
+but failed report validation. A two-case rerun identified the document
+row count. Each restored shard keeps ten control rows and one untouched
+v0.3.12 document. With one new write, the three-shard destination must
+serve 34 rows on **each** voter. The relational destination has 31.
+All 40 focused verifier checks passed. Acceptance still requires a
+complete matching report.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
