@@ -52903,6 +52903,7 @@ test "metal resident experts take the concurrent planned encoder and no undeclar
     try cancelFrame(runtime);
 
     antfly_metal_decode_runtime_set_resident_experts(runtime, true);
+    antfly_metal_decode_runtime_set_routed_experts_shared_ffn(runtime, true);
     try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_concurrent_planned_dispatch_active(runtime));
     try beginFrame(runtime);
     try beginPlannedComputeScope(runtime, 4, .ffn);
