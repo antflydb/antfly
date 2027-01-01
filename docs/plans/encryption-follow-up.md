@@ -600,6 +600,21 @@ release contract and transport tests passed 2,368 offline checks
 Raft and QuePaxa recovery at 4,096 ranges. The three failed build
 steps described above disqualify it as a release log.
 
+The focused rebuild on `4abc9d7242` passed 1,212 tests along with
+the generated OpenAPI and Snowball checks (log `4f839f3afe55`).
+The offline storage executable still failed to link four operation
+trace symbols. The standalone CLI fixture and LEANN benchmark now
+supply their own operation state through the storage module. Their
+stripped Debug build on `3724e37bd1` completed 41 of 41 steps
+(log `0c38ee4b2f04`) without the database or inference archives.
+The new contract executable `0e3acca15a57` passed all 861 offline
+cases in 12.17 seconds (log `71bbe8bc25cd`), including managed
+checkpoint rollout. With 128 rows, 16 dimensions and eight queries,
+all four local and replicated, plaintext and encrypted LEANN runs
+returned the same ranking digest (report `cbe1abc05225`).
+These numbers describe correctness runs. The throughput gate uses
+stripped ReleaseFast builds.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
