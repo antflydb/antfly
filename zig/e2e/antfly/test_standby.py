@@ -3521,7 +3521,65 @@ def _promoted_writer_lsn(standby, receipt):
     return current
 
 
-def _restart_promoted_statement_writer(cluster, receipt, identity):
+def _rewrap_promoted_auth(cluster):
+    """Change only the stopped writer's auth envelope. The former primary still needs its key."""
+    previous = Path(os.environ["ANTFLY_AUTH_DIRECTORY_KEYRING"])
+    successor = _auth_ring(cluster.root, "directory-promoted")
+    former, writer = (
+        (node.node_root / "metadata" / "auth").resolve(strict=True)
+        for node in (cluster.primary, cluster.standby)
+    )
+    assert not writer.samefile(former)
+    command = [cluster.standby.binary, "storage"]
+
+    def verify(root, ring, *, unavailable=False):
+        result = subprocess.run(
+            [*command, "verify-auth-store", root, ring],
+            capture_output=True,
+            timeout=60,
+        )
+        if unavailable:
+            assert result.returncode > 0 and not result.stdout
+            assert b"Unavailable" in result.stderr
+            return
+        result.check_returncode()
+        report = json.loads(result.stdout)
+        directory = report["directory"]
+        assert directory["key_dependency"]["member"] == report["owner"]
+        assert directory["sha256"] == file_sha256(root / "directory.key").hex()
+        return report
+
+    before = verify(writer, previous)
+    assert before["directory"]["wrapping_key_id"] == "directory"
+    assert before["user_records"] > 0 and before["policy_records"] > 0
+    subprocess.run(
+        [
+            *command,
+            "rewrap-directory-primary",
+            writer,
+            before["owner"],
+            previous,
+            successor,
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    verify(writer, previous, unavailable=True)
+    after = verify(writer, successor)
+    for field in ("owner", "user_records", "policy_records"):
+        assert after[field] == before[field]
+    assert after["directory"]["store_id"] == before["directory"]["store_id"]
+    assert after["directory"]["sha256"] != before["directory"]["sha256"]
+    assert after["directory"]["wrapping_key_id"] == "directory-promoted"
+    retained = verify(former, previous)
+    assert retained["directory"]["wrapping_key_id"] == "directory"
+    assert retained["directory"]["store_id"] != after["directory"]["store_id"]
+    verify(former, successor, unavailable=True)
+    return successor
+
+
+def _restart_promoted_statement_writer(cluster, receipt, identity, monkeypatch):
     """Reopen the persisted promotion with no upstream or warm auth cache."""
     from test_replication_conformance import _assert_recovered_writer
 
@@ -3539,7 +3597,10 @@ def _restart_promoted_statement_writer(cluster, receipt, identity):
     before_restart = _promoted_writer_lsn(standby, receipt)
 
     primary.stop()
-    standby.restart()
+    standby.stop()
+    successor = _rewrap_promoted_auth(cluster)
+    monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(successor))
+    standby.start()
     _assert_recovered_writer(cluster, receipt["identity"], tail)
     check_fence(standby)
     assert _promoted_writer_lsn(standby, receipt) == before_restart
@@ -4752,8 +4813,11 @@ def _check_standby_statement_grants(
     )
     publish("streamed", replicated=True)
     pages = {}
+    authorized_pages = {}
     for case in cases:
         responses = []
+        with statements.bearer_reader(api, reader) as listener:
+            authorized_pages[case.mode] = statements.StandbyPage.capture(listener, case)
         with statements.bearer_reader(api, retired) as listener:
             page = statements.StandbyPage.capture(listener, case, responses=responses)
             write(case.table, "later", case.later, replicated=True)
@@ -4781,6 +4845,17 @@ def _check_standby_statement_grants(
     def verify(client, *, role="promoted"):
         for case in cases:
             observed, fresh = pages[case.mode].assert_withdrawn(client, retired, reader)
+            # A 401 for the withdrawn bearer alone cannot prove whether
+            # replay preserved the original cut or promotion fenced it.
+            original = authorized_pages[case.mode]
+            with statements.bearer_reader(client, reader) as listener:
+                if role == "primary":
+                    original.resume(listener)
+                elif role == "promoted":
+                    original.assert_fenced(listener, case)
+                else:
+                    assert role == "cold-promoted"
+                    original.assert_promoted_unavailable(listener, case)
             if role == "promoted":
                 assert case.mode not in promoted_pages
                 promoted_pages[case.mode] = fresh
@@ -4828,7 +4903,9 @@ def _check_standby_statement_grants(
     _check_promoted_source_revocation(promoted, verify, no_access, check_revoked)
     if cases:
         assert promoted_pages.keys() == set(statements.MODES)
-        recovered = _restart_promoted_statement_writer(cluster, receipt, identity)
+        recovered = _restart_promoted_statement_writer(
+            cluster, receipt, identity, monkeypatch
+        )
         for case in cases:
             observed = promoted_pages[case.mode].assert_reopened(
                 recovered, case, retired, reader

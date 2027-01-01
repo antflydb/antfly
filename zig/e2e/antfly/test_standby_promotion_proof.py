@@ -16,6 +16,8 @@
 """Offline promotion proofs with a delayed write racing primary fencing."""
 
 import json
+import os
+import subprocess
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -279,26 +281,37 @@ def test_authenticated_promotion_recovers_the_exact_frozen_writer(
     }
     recovered = Mock(return_value={"decision": decision})
     monkeypatch.setattr(ha, "_wait_for_promoted_write_check", recovered)
-    cluster.standby.restart.reset_mock()
+    rewrap = Mock(return_value="successor.json")
+    monkeypatch.setattr(ha, "_rewrap_promoted_auth", rewrap)
     order = Mock()
     order.attach_mock(cluster.primary.stop, "stop")
-    order.attach_mock(cluster.standby.restart, "restart")
+    order.attach_mock(cluster.standby.stop, "stop_writer")
+    order.attach_mock(rewrap, "rewrap")
+    order.attach_mock(cluster.standby.start, "start_writer")
     order.attach_mock(cluster.standby.admin_get, "fence")
     order.attach_mock(cluster.standby.admin_get_response, "status")
     if fault:
         with pytest.raises(AssertionError):
-            ha._restart_promoted_statement_writer(cluster, receipt, identity)
+            ha._restart_promoted_statement_writer(
+                cluster, receipt, identity, monkeypatch
+            )
         if fault in ("cold_tail_rollback", "cold_tail_advanced", "cold_wrong_snapshot"):
             assert cluster.standby.admin_get_response.call_count == 3
         writer.assert_called_once_with(cluster, identity)
         return
-    assert ha._restart_promoted_statement_writer(cluster, receipt, identity) == "cold"
+    assert (
+        ha._restart_promoted_statement_writer(cluster, receipt, identity, monkeypatch)
+        == "cold"
+    )
+    assert os.environ["ANTFLY_AUTH_DIRECTORY_KEYRING"] == "successor.json"
     status = call.status("/primary/status", request_timeout_s=10.0)
     assert order.mock_calls == [
         call.fence("/fence/current"),
         status,
         call.stop(),
-        call.restart(),
+        call.stop_writer(),
+        call.rewrap(cluster),
+        call.start_writer(),
         call.fence("/fence/current"),
         status,
         status,
@@ -307,6 +320,93 @@ def test_authenticated_promotion_recovers_the_exact_frozen_writer(
         cluster, {"role": "standby", "expected_identity": receipt["identity"]}
     )
     assert writer.call_args_list == [call(cluster, identity)] * 2
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "writer_accepts_previous",
+        "former_accepts_successor",
+        "unrelated_error",
+        "swapped_store",
+        "stale_digest",
+        "lost_policies",
+    ],
+)
+def test_auth_rewrap_distinguishes_retained_primary(monkeypatch, tmp_path, fault):
+    cluster, _ = _scenario(monkeypatch)
+    cluster.root = tmp_path
+    previous = ha._auth_ring(tmp_path, "directory")
+    monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(previous))
+
+    def auth_root(node):
+        node.node_root = tmp_path / node.node_id
+        root = node.node_root / "metadata" / "auth"
+        root.mkdir(parents=True)
+        (root / "directory.key").write_bytes(b"directory")
+        return root.resolve()
+
+    former = auth_root(cluster.primary)
+    writer = auth_root(cluster.standby)
+    checked = []
+
+    def storage(command, **options):
+        binary, kind, action, root, *args = command
+        assert (binary, kind) == (cluster.standby.binary, "storage")
+        envelope = root / "directory.key"
+        if action == "rewrap-directory-primary":
+            assert root == writer and args[:2] == ["writer", previous]
+            envelope.write_text(json.loads(args[2].read_text())["active"])
+            return subprocess.CompletedProcess(command, 0)
+        assert action == "verify-auth-store"
+        (keyring,) = args
+        key = envelope.read_text()
+        presented = json.loads(keyring.read_text())["active"]
+        checked.append((root, presented))
+        if key != presented:
+            if fault == "unrelated_error":
+                return subprocess.CompletedProcess(command, 1, b"", b"corrupt")
+            if (root, fault) not in (
+                (writer, "writer_accepts_previous"),
+                (former, "former_accepts_successor"),
+            ):
+                return subprocess.CompletedProcess(
+                    command, 1, b"", b"error.Unavailable"
+                )
+        changed = key == "directory-promoted"
+        owner = "writer" if root == writer else "former"
+        report = {
+            "owner": owner,
+            "user_records": 4,
+            "policy_records": 2 if changed and fault == "lost_policies" else 3,
+            "directory": {
+                "key_dependency": {"member": owner},
+                "wrapping_key_id": key,
+                "sha256": ha.file_sha256(envelope).hex(),
+                "store_id": owner,
+            },
+        }
+        if changed and fault == "swapped_store":
+            report["directory"]["store_id"] = "unexpected"
+        if changed and fault == "stale_digest":
+            report["directory"]["sha256"] = "0" * 64
+        return subprocess.CompletedProcess(command, 0, json.dumps(report).encode())
+
+    monkeypatch.setattr(ha.subprocess, "run", storage)
+    if fault:
+        with pytest.raises(AssertionError):
+            ha._rewrap_promoted_auth(cluster)
+        return
+    successor = ha._rewrap_promoted_auth(cluster)
+    assert successor != previous
+    assert checked == [
+        (writer, "directory"),
+        (writer, "directory"),
+        (writer, "directory-promoted"),
+        (former, "directory"),
+        (former, "directory-promoted"),
+    ]
 
 
 def _status_node(*responses):
