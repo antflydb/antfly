@@ -39,7 +39,7 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
     const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
     // The server's resident preparation (the decoder's model slots on Metal).
-    try model.session.prepareResident(null);
+    try model.session.prepareResident(.{ .io = io, .native_call_policy = .in_process });
     const config = session_factory.getWhisperConfig(model.session) orelse return error.InvalidModelForTranscription;
     var prompt = try whisper_prompt.PromptCache.init(allocator, args.model, model.tokenizer());
     defer prompt.deinit();
