@@ -5396,6 +5396,14 @@ pub fn decoderRuntimeApplyRmsNormTripleWeightDevice(
     return .{ .first = first, .second = second, .third = third };
 }
 
+/// The layer output scale the parallel FFN post-norm multiplies its sum by:
+/// none, a host value, or one F32 on the device.
+pub const ParallelFfnOutputScale = union(enum) {
+    none,
+    host: f32,
+    device: MetalTensor,
+};
+
 pub fn decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
     self: anytype,
     shared: MetalTensor,
@@ -5407,11 +5415,31 @@ pub fn decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
     hidden_size: usize,
     eps: f32,
 ) !?MetalTensor {
+    return decoderRuntimeApplyParallelFfnPostResidualScaledDevice(self, shared, shared_weight, routed, routed_weight, combined_weight, residual, hidden_size, eps, .none);
+}
+
+pub fn decoderRuntimeApplyParallelFfnPostResidualScaledDevice(
+    self: anytype,
+    shared: MetalTensor,
+    shared_weight: MetalTensor,
+    routed: MetalTensor,
+    routed_weight: MetalTensor,
+    combined_weight: MetalTensor,
+    residual: MetalTensor,
+    hidden_size: usize,
+    eps: f32,
+    output_scale: ParallelFfnOutputScale,
+) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!shared.isDevice() or !shared_weight.isDevice() or
         !routed.isDevice() or !routed_weight.isDevice() or
         !combined_weight.isDevice() or !residual.isDevice()) return null;
+    switch (output_scale) {
+        .device => |scale| if (!scale.isDevice() or scale.dtype != .f32 or scale.elemCount() != 1) return null,
+        .host => |value| if (!std.math.isFinite(value)) return null,
+        .none => {},
+    }
     if (hidden_size == 0 or shared.ndim() != 2 or routed.ndim() != 2 or
         residual.ndim() != 2 or shared_weight.ndim() != 1 or
         routed_weight.ndim() != 1 or combined_weight.ndim() != 1) return null;
@@ -5448,6 +5476,18 @@ pub fn decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
         rows,
         hidden_size,
         eps,
+        switch (output_scale) {
+            .device => |scale| scale.deviceHandle(),
+            else => null,
+        },
+        switch (output_scale) {
+            .device => |scale| scale.deviceByteOffset(),
+            else => 0,
+        },
+        switch (output_scale) {
+            .host => |value| value,
+            else => 1.0,
+        },
         output.deviceHandle(),
         output.deviceByteOffset(),
     );
@@ -21839,6 +21879,9 @@ pub extern fn antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weigh
     rows: usize,
     hidden_size: usize,
     eps: f32,
+    scale_handle: ?*anyopaque,
+    scale_offset: usize,
+    host_scale: f32,
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;

@@ -647,6 +647,10 @@ pub const ParallelFfnPostResidualRequest = struct {
     residual: CT,
     dim: usize,
     eps: f32,
+    /// The layer's output scale, one F32 multiplying the result (the
+    /// `parallel-ffn-post-residual-scale` rewrite sets it). A backend that
+    /// does not apply it declines the request.
+    output_scale: ?CT = null,
 };
 
 /// The multi-stream hyper-connection read: normalize each of `streams`

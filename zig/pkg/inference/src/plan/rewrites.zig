@@ -35,6 +35,8 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     const greedy = backend.vtable.linearNoBiasArgmaxLastRowSuppressTensor != null and backend.kind() == .metal;
     const gated = backend.vtable.linearNoBiasActivationRhsProjection != null and backend.kind() == .metal;
     const norm_add_norm = norm_add and backend.vtable.rmsNormAddRmsNormTensor != null;
+    const post_scale = backend.vtable.parallelFfnPostResidual != null and backend.kind() == .metal;
+    if (post_scale and gated and greedy and heads and norm_add_scale and norm_add_norm) return &(parallel_ffn_post_scale_rules ++ gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (gated and greedy and heads and norm_add_scale and norm_add_norm) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (gated and greedy and heads and norm_add_scale) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (greedy and heads and norm_add_scale) return &(greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
@@ -46,6 +48,28 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     if (heads) return &head_norm_rope_rules;
     return &.{};
 }
+
+/// The parallel FFN epilogue followed by the layer's output scale:
+/// `parallelFfnPostResidual(...) * s`. A backend that applies the scale in
+/// the epilogue's last pass runs both as one kernel; it declines where the
+/// scale is not one F32.
+const parallel_ffn_post_scale_rules = [_]Rewrite{.{
+    .name = "parallel-ffn-post-residual-scale",
+    .pattern = &.{
+        .{ .op = .parallelFfnPostResidual },
+        .{ .op = .multiply, .inputs = &.{.{ .from = 0, .operand = 0 }} },
+    },
+    .apply = struct {
+        fn apply(match: *const Match) anyerror!?ops.CT {
+            const post = try match.args(.parallelFfnPostResidual, 0);
+            const scale = try match.args(.multiply, 1);
+            if (post[1].output_scale != null) return null;
+            var request = post[1].*;
+            request.output_scale = scale[2];
+            return match.backend().parallelFfnPostResidual(&request);
+        }
+    }.apply,
+}};
 
 /// A greedy step's head: the vocabulary projection read only by an argmax.
 /// A backend that can choose the token without scoring every row exactly

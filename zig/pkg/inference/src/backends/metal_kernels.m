@@ -13288,7 +13288,7 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end rms_norm.3 family
            // tile-codegen:begin elementwise.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void antfly_apply_parallel_ffn_post_residual_simd4(device const float *shared [[buffer(0)]], device const float *shared_weight [[buffer(1)]], device const float *routed [[buffer(2)]], device const float *routed_weight [[buffer(3)]], device const float *combined_weight [[buffer(4)]], device const float *residual [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_apply_row_norm_params &p [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "kernel void antfly_apply_parallel_ffn_post_residual_simd4(device const float *shared [[buffer(0)]], device const float *shared_weight [[buffer(1)]], device const float *routed [[buffer(2)]], device const float *routed_weight [[buffer(3)]], device const float *combined_weight [[buffer(4)]], device const float *residual [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_apply_row_norm_params &p [[buffer(7)]], constant float *output_scale [[buffer(8)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    if (row >= p.rows || p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;\n"
            "    if (simd_group == 0u) { shmem[simd_lane] = 0.0f; shmem[32u + simd_lane] = 0.0f; }\n"
            "    uint base = row * p.hidden_size; uint vectors = p.hidden_size >> 2u;\n"
@@ -13344,7 +13344,11 @@ static NSString *antfly_metal_shader_source(void) {
            "        float4 normalized = float4(rounded[i], rounded[i + 1u], rounded[i + 2u], rounded[i + 3u]);\n"
            "        float4 res = float4(residual[i], residual[i + 1u], residual[i + 2u], residual[i + 3u]);\n"
            "        float4 y = normalized + res;\n"
-           "        output[i] = y.x; output[i + 1u] = y.y; output[i + 2u] = y.z; output[i + 3u] = y.w;\n"
+           "        // The layer's output scale (1 where the model has none) multiplies\n"
+           "        // the rounded sum, as a separate scale pass reading it would.\n"
+           "        rounded[i] = y.x; rounded[i + 1u] = y.y; rounded[i + 2u] = y.z; rounded[i + 3u] = y.w;\n"
+           "        float4 scaled = float4(rounded[i], rounded[i + 1u], rounded[i + 2u], rounded[i + 3u]) * output_scale[0];\n"
+           "        output[i] = scaled.x; output[i + 1u] = scaled.y; output[i + 2u] = scaled.z; output[i + 3u] = scaled.w;\n"
            "    }\n"
            "}\n"
            // tile-codegen:end elementwise.direct.1 family
@@ -52353,6 +52357,9 @@ int antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
     size_t rows,
     size_t hidden_size,
     float eps,
+    void *scale_handle,
+    size_t scale_offset,
+    float host_scale,
     void *output_handle,
     size_t output_offset
 ) {
@@ -52379,8 +52386,12 @@ int antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
             combined_weight_offset > combined_weight_buffer.length || weight_bytes > combined_weight_buffer.length - combined_weight_offset ||
             residual_offset > residual_buffer.length || activation_bytes > residual_buffer.length - residual_offset ||
             output_offset > output_buffer.length || activation_bytes > output_buffer.length - output_offset) return -4;
+        // The layer output scale: one F32 on the device, or the host value
+        // (1 where the model has none).
+        id<MTLBuffer> scale_buffer = scale_handle == NULL ? nil : (__bridge id<MTLBuffer>)scale_handle;
+        if (scale_buffer != nil && (scale_offset > scale_buffer.length || sizeof(float) > scale_buffer.length - scale_offset)) return -4;
 
-        antfly_metal_planned_encoder_range accesses[7];
+        antfly_metal_planned_encoder_range accesses[8];
         if (antfly_metal_planned_range_make(shared_buffer, shared_offset, activation_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -5) != 0 ||
             antfly_metal_planned_range_make(shared_weight_buffer, shared_weight_offset, weight_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -5) != 0 ||
             antfly_metal_planned_range_make(routed_buffer, routed_offset, activation_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -5) != 0 ||
@@ -52388,7 +52399,8 @@ int antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
             antfly_metal_planned_range_make(combined_weight_buffer, combined_weight_offset, weight_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[4], -5) != 0 ||
             antfly_metal_planned_range_make(residual_buffer, residual_offset, activation_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[5], -5) != 0 ||
             antfly_metal_planned_range_make(output_buffer, output_offset, activation_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[6], -5) != 0 ||
-            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 7, -5) != 0) return -5;
+            antfly_metal_planned_range_make(scale_buffer, scale_offset, sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[7], -5) != 0 ||
+            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 8, -5) != 0) return -5;
 
         antfly_metal_apply_row_norm_params params = {
             .rows = (uint32_t)rows,
@@ -52409,6 +52421,11 @@ int antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
         antfly_metal_set_compute_pipeline(encoder, (runtime->parallel_ffn_post_residual_simd4_pipeline));
         antfly_metal_bind_seven_buffers_only(encoder, shared_buffer, shared_offset, shared_weight_buffer, shared_weight_offset, routed_buffer, routed_offset, routed_weight_buffer, routed_weight_offset, combined_weight_buffer, combined_weight_offset, residual_buffer, residual_offset, output_buffer, output_offset);
         [encoder setBytes:&params length:sizeof(params) atIndex:7];
+        if (scale_buffer != nil) {
+            [encoder setBuffer:scale_buffer offset:scale_offset atIndex:8];
+        } else {
+            [encoder setBytes:&host_scale length:sizeof(host_scale) atIndex:8];
+        }
         [encoder setThreadgroupMemoryLength:64u * sizeof(float) atIndex:0];
         const NSUInteger threads = hidden_size <= 512u ? 128u : 256u;
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
@@ -67383,7 +67400,25 @@ static int antfly_metal_decode_runtime_select_moe_routes_device_impl(
         const BOOL planned_encoder = encoder != nil;
         if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder(command_buffer);
         if (encoder == nil) return -9;
-        if (planned_encoder) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (planned_encoder) {
+            // On the concurrent planned encoder the selector declares what it
+            // reads and writes, so the tracker orders it after the router's
+            // logits and before the experts' reads without draining every
+            // other dispatch in flight (the shared FFN beside the router).
+            // The slot-map pass reads the ids it writes, so it keeps the
+            // whole-encoder barrier.
+            antfly_metal_planned_encoder_range accesses[3];
+            const bool declared = !slot_map_available &&
+                antfly_metal_concurrent_planned_dispatch_enabled(runtime) &&
+                antfly_metal_planned_range_make(logits_buffer, logits_offset, logits_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -9) == 0 &&
+                antfly_metal_planned_range_make(runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, route_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[1], -9) == 0 &&
+                antfly_metal_planned_range_make(runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT], 0, route_count * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -9) == 0;
+            if (declared) {
+                if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -9) != 0) return -9;
+            } else {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        }
         if (use_a4b_route_select_tg && runtime->a4b_route_select_tg_reported == 0u) {
             fprintf(
                 stderr,
