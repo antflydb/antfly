@@ -629,6 +629,7 @@ def execute_distributed_sql(
     restart_read_snapshot=False,
     retry_precommit_read=False,
     reprepare_sequence=False,
+    allow_unknown_catalog=False,
     diagnostic_label=None,
     allowed_error_code=None,
     timeout_s=30,
@@ -645,6 +646,18 @@ def execute_distributed_sql(
         response = session.post(
             origin + "/sql", json={"statement": statement}, timeout=20
         )
+        if allow_unknown_catalog and response.status_code == 409:
+            # Return a token for read-only reconciliation. Never let an
+            # ambiguous mutation fall through to a resubmission branch.
+            result = response.json()
+            receipt = result.get("catalog_receipt") or {}
+            assert result.get("command_tag") == "DDL PENDING"
+            assert result.get("transaction_status") == "idle"
+            assert receipt.get("state") == "unknown"
+            assert receipt["diagnostic"]["code"] == "40003"
+            assert receipt["diagnostic"]["retryable"] is False
+            assert receipt["recovery_token"]
+            return result
         if reprepare_sequence and response.status_code == 409:
             # Only setup DDL opts in. The lost-reply mutation and receipt
             # lookup must remain single operations with their original nonce.

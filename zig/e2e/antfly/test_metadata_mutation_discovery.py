@@ -40,6 +40,7 @@ DDL_REPLY_TARGETS = {
     "sequence_reply": "sequence",
     "role_reply": "authorization",
     "type_reply": "type",
+    "label_reply": "catalog",
     "routine_reply": "routine",
     "cast_reply": "cast",
 }
@@ -58,6 +59,19 @@ class CatalogReply:
     def matches_outcome(self, operation, request):
         # Sequences echo the mutation. Other DDL uses an observation
         # bound to the same admission nonce, caller and target.
+        if operation == "sql_catalog_outcome":
+            # SECURITY LABEL uses the ordinary journal. A metadata read
+            # for a concurrent DDL in this schema must pass through.
+            target = request["target"]
+            mutation = self.mutation["mutation"]
+            return (
+                request["admission"] == self.mutation["sql_catalog_admission"]
+                and request["expected_revision"] == self.mutation["expected_revision"]
+                and all(
+                    target[key] == mutation[key]
+                    for key in ("kind", "action", "database", "namespace", "name")
+                )
+            )
         if operation == "sql_authorization_outcome":
             scope = ("actor", "label")
         elif operation == "sql_type_outcome":
@@ -248,13 +262,15 @@ def metadata_transport_fault(monkeypatch, request):
             advance = operation.get("advance", {})
             # Only one statement is sent while the fault is armed. Count
             # even a replay that regenerates its admission nonce.
-            target_create = enabled.is_set() and bool(ddl)
+            target_ddl = enabled.is_set() and bool(ddl)
+            if mode == "label_reply" and not ddl.get("sql_security_label"):
+                target_ddl = False
             with fault_lock:
                 if committed_reply and (
                     create_request
                     or schema_request
                     or drop_request
-                    or target_create
+                    or target_ddl
                     or (ddl and ddl == committed_reply[0].mutation)
                     or mutation == committed_reply[0].mutation
                 ):
@@ -338,7 +354,7 @@ def metadata_transport_fault(monkeypatch, request):
                             and "success" in (response.json() or {})
                         ):
                             handoff_operation = admitted["operation_id"]
-                        if drop_ddl and target_create and not committed_reply:
+                        if drop_ddl and target_ddl and not committed_reply:
                             success = (response.json() or {}).get("success")
                             if success is not None:
                                 committed_reply.append(
@@ -1137,6 +1153,19 @@ def test_journaled_ddl_recovers_lost_reply_on_cold_metadata_quorum(
     )
 
 
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("metadata_transport_fault", ["label_reply"], indirect=True)
+def test_schema_label_recovers_lost_reply_on_cold_metadata_quorum(
+    metadata_transport_fault, three_by_three_backup_cluster
+):
+    _recover_cold_catalog_reply(
+        three_by_three_backup_cluster,
+        metadata_transport_fault,
+        "namespace",
+        "SECURITY LABEL FOR antfly ON SCHEMA {} IS 'internal'",
+    )
+
+
 @_cold_routine_backends
 @pytest.mark.parametrize(
     "metadata_transport_fault,kind,template",
@@ -1174,7 +1203,14 @@ def _recover_cold_catalog_reply(cluster, fault, kind, template):
         if kind == "cast"
         else template.format("warmup")
     )
+    next_name = "after_lost_reply"
     with requests.Session() as session:
+        if kind == "namespace":
+            session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            for schema in ("warmup", name, next_name):
+                execute_distributed_sql(
+                    cluster, session, writer, f"CREATE SCHEMA {schema}"
+                )
         execute_distributed_sql(
             cluster,
             session,
@@ -1194,7 +1230,14 @@ def _recover_cold_catalog_reply(cluster, fault, kind, template):
             cluster.debug_logs(),
         )
         assert response.status_code == 409, response.text
-        unknown = response.json()["catalog_receipt"]
+        result = response.json()
+        unknown = result["catalog_receipt"]
+        if kind == "namespace":
+            assert result["command_tag"] == "DDL PENDING"
+            assert result["transaction_status"] == "idle"
+            assert unknown["operation"] == "alter"
+            assert unknown["diagnostic"]["code"] == "40003"
+            assert unknown["diagnostic"]["retryable"] is False
         assert unknown["kind"] == kind
         assert unknown["name"] == name and unknown["state"] == "unknown"
         (original,) = committed_reply
@@ -1220,7 +1263,6 @@ def _recover_cold_catalog_reply(cluster, fault, kind, template):
         assert int(recovered["catalog_revision"]) == original.success["revision"]
         assert not original.replayed
         enabled.clear()
-        next_name = "after_lost_reply"
         if kind == "cast":
             # Cast names identify a type pair. Reuse it with a new identity.
             execute_distributed_sql(cluster, session, observer, f"DROP CAST {name}")

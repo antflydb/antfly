@@ -240,6 +240,7 @@ RECOVERY_ROLES = {
             "connected_subscription_recovers_with_credential_issuer",
             "connected_subscription_resumes_after_cold_majorities",
             "disabled_subscription_survives_cold_majorities",
+            "sql_security_labels_survive_cold_majority",
         )
     },
     **{
@@ -384,6 +385,10 @@ RECOVERY_ROLES = {
     },
     _CREATE_REPLY + "[create_unconfirmed-{engine}]": {"data": (f"GET {_TABLE}",)},
     _SCHEMA_REPLY: {"data": (f"GET {_TABLE}",)},
+    _DISCOVERY
+    + "test_schema_label_recovers_lost_reply_on_cold_metadata_quorum[label_reply-{engine}]": {
+        "data": ("POST /db/v1/sql", "POST /db/v1/sql/operations/status"),
+    },
     _DROP_REPLY: {"data": (f"POST {_TABLE}", f"GET {_TABLE}")},
     _MANAGED_HANDOFF: {
         "metadata": (
