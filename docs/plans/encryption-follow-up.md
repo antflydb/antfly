@@ -39,7 +39,22 @@ Each result below identifies its scope and the build or inputs used.
 
 The stripped Debug CLI `ba506484c0a4` and embedded library
 `1742b31defb7` used the native sources at [`dc7c60d63c`](https://github.com/antflydb/antfly/commit/dc7c60d63c).
-They predate the integer average and CTE replay corrections.
+They predate the integer average, CTE replay and public handler stack changes.
+
+The four serial build stages passed 1,880, 45, 43 and 66 steps. The
+166 test summaries in component log `5ceb4707f2f4` recorded 10,280
+passes, 12 skips, zero failures and zero leaks. These counts include
+repeated cases. Five Lite benchmarks and seven OCR fixtures skipped.
+The verifier matched all 369 required outcomes to this CLI. Those
+include all three reader ownership cases and both #2361 checks.
+
+Raft and QuePaxa each activated 4,096 ranges with 64 proof pages
+from three issuers and reopened past checkpoint 66 at index 75.
+The largest wire page was 462,083 bytes on each backend. Final
+activation took 1,278,074 bytes on the wire. The partial snapshots
+occupied 32,014,531 bytes for Raft and 37,908,579 bytes for QuePaxa.
+This measures bounded messages in the metadata state machines.
+It does not measure a 4,096-range network deployment.
 
 | Run | Evidence |
 | --- | --- |
@@ -47,6 +62,7 @@ They predate the integer average and CTE replay corrections.
 | Encrypted secondary indexes | 32 passed on APFS in 1,480.49 s. Report `be0b897e8942` covers Raft and QuePaxa splits, merges, three- and five-voter cold recovery and six vector profiles per backend, including LEANN. |
 | Managed SQL | Three cases passed in 1,186.40 s, report `4c82d153b01f`. They cover the wide grouped query, prepared set operations, separate source revocations and failover. The release verifier accepted these and the two voter receipts for the same CLI. |
 | PostgreSQL compatibility | All 16 pgcrypto comparisons passed on encrypted APFS in 246.11 s with PostgreSQL 18.7, log `0f657eb13d17`. These tests cover the documented functions. |
+| Symmetric pgcrypto options | A separate rerun passed in 53.44 s, report `03648b665ab5`. It exchanged empty binary values and wrapped sessions using the AES alias in both directions and checked salt generation at 1,000,000 rounds. |
 | Loopback ingress | Four Go client cases and one clustered relay case passed separately, reports `0a4735b825d5` and `8615e996e7d4`. |
 
 The [Python 3.14 worker failures](https://github.com/antflydb/antfly/actions/runs/53182109830/job/164726030951)
@@ -58,6 +74,13 @@ the worker. All 217 detached, voter recovery and standby tests passed
 on isolated Ubuntu with Python 3.14.11 (`4b4378731536`), on macOS with
 Python 3.14.11 (`936ca7e92f4c`) and on macOS with Python 3.12.11
 (`d9c6c6a6db7c`).
+
+The release inventory includes the nested QuePaxa catalog fixture.
+The release ladder records the fixture digest before dispatch, saves
+the enrollment driver with the report and checks its digest against
+both receipt entries before recording the report digest. The release
+tests, catalog inventory and CI policy checks passed 610 cases,
+log `346397e9acec`.
 
 Direct upgrade fixtures now recheck the resolved paths, generations
 and hashes of both binaries after a case. All 11 focused tests passed,
