@@ -61,6 +61,7 @@ class OperationProfiles(unittest.TestCase):
         for step, expected in [
             ("api_kernel", ["cold", "edit-restore", "edit-backup", "edit-query"]),
             ("storage-adapter", ["cold", "edit-query"]),
+            ("distributed", ["cold", "edit-query"]),
             ("serverless", ["cold"]),
         ]:
             with self.subTest(step=step):

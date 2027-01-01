@@ -47,6 +47,11 @@ PROFILES = {
         "pkg/antfly/src/api/table_reads.zig",
         ("antfly-query-coordinator",),
     ),
+    "runtime-unit-distributed": (
+        "antfly-runtime-distributed",
+        "pkg/antfly/src/api/table_reads.zig",
+        ("antfly-query-coordinator",),
+    ),
     "runtime-unit-serverless": (
         SERVERLESS,
         "pkg/antfly/src/serverless/query/indexed_reader.zig",

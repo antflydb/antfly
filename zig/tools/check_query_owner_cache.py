@@ -57,6 +57,7 @@ OPERATION_UNITS = {
     "query": QUERY_UNITS["query"],
     "storage": QUERY_UNITS["storage"],
     "api": ("lib", "antfly-runtime-api_kernel"),
+    "distributed": ("lib", "antfly-runtime-distributed"),
     "restore": ("lib", "antfly-restore-coordinator"),
     "backup": ("lib", "antfly-backup-coordinator"),
     "query_page": ("lib", "antfly-query-coordinator"),
@@ -70,7 +71,7 @@ OPERATION_UNITS = {
 }
 OPERATION_EDITS = {
     "http": ("pkg/antfly/src/api/http_server.zig", {"api"}),
-    "raft": ("lib/raft/src/core/raft.zig", {"raft"}),
+    "raft": ("lib/raft/src/core/raft.zig", {"raft", "distributed"}),
     "backup_coordinator": (
         "pkg/antfly-embedded/src/backup/coordinator.zig",
         {"backup"},
@@ -120,6 +121,7 @@ def main():
     if args.operations:
         steps = [
             "runtime-unit-api_kernel",
+            "runtime-unit-distributed",
             "runtime-unit-serverless",
             "capi",
             "lib-raft-test",

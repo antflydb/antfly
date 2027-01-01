@@ -79,7 +79,7 @@ const OpaqueApiHttpServer = struct {
     alloc: std.mem.Allocator,
     cfg: server_mod.ApiHttpServerConfig,
 
-    pub const RequestStats = server_mod.ApiHttpServer.RequestStats;
+    pub const RequestStats = @import("server_contract.zig").RequestStats;
     pub const AdmissionStats = server_mod.RequestAdmission.Stats;
 
     pub fn initWithConfig(
@@ -127,9 +127,9 @@ const OpaqueApiHttpServer = struct {
         return out;
     }
 
-    pub fn pgwireStats(self: *const OpaqueApiHttpServer) ?server_mod.ApiHttpServer.PgwireStats {
+    pub fn pgwireStats(self: *const OpaqueApiHttpServer) ?@import("server_contract.zig").PgwireStats {
         if (!abi.validFunctionTable(self.functions, abi.Capability.pgwire_stats)) return null;
-        var out: ?server_mod.ApiHttpServer.PgwireStats = null;
+        var out: ?@import("server_contract.zig").PgwireStats = null;
         callInfallible(void, @TypeOf(out), self.functions.pgwire_stats, self.opaque_handle, null, &out);
         return out;
     }

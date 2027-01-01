@@ -20,7 +20,7 @@ on:
         description: Limit operation-costs to a single changed consumer
         type: choice
         default: all
-        options: [all, runtime-unit-api_kernel, runtime-unit-storage-adapter, runtime-unit-serverless]
+        options: [all, runtime-unit-api_kernel, runtime-unit-storage-adapter, runtime-unit-distributed, runtime-unit-serverless]
       candidate_only:
         description: Skip the control compile when reusing a recorded operation baseline
         type: boolean
@@ -92,7 +92,8 @@ jobs:
         unit: >-
           ${{ fromJSON(
             inputs.step == 'operation-costs' && inputs.operation_unit != 'all' && format('["{0}"]', inputs.operation_unit) ||
-            (inputs.step == 'operation-costs' || (inputs.step == 'remote-units' && inputs.optimize == 'fast')) && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel"]' ||
+            inputs.step == 'operation-costs' && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel","runtime-unit-distributed"]' ||
+            inputs.step == 'remote-units' && inputs.optimize == 'fast' && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel"]' ||
             '[""]'
           ) }}
     env:
