@@ -14803,11 +14803,11 @@ fn sandwichTowerPlans() *plan_mod.Cache {
 /// (consumed), projected tokens `[batch * tokens, text_hidden]` out.
 fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     defer cb.free(positioned);
-    // Native too: planned it took the eager tower's time for a 280-token
-    // E2B image on an M4 Max CPU with the same tokens (plan-execution.md,
-    // "Gemma 4 E2B and E4B on native plans", and round 8 of the native CPU
-    // kernels).
-    const planned = plan_mod.requested();
+    // Native runs the ops eagerly, one layer's converted weights at a time:
+    // planned it was 2.0 against 1.9 s for a 280-token E2B image on an M4 Max
+    // CPU, the same tokens (plan-execution.md, "Gemma 4 E2B and E4B on
+    // native plans").
+    const planned = plan_mod.requested() and cb.kind() != .native;
     var weights = try SandwichTowerWeights.load(store, allocator, cfg, planned);
     defer weights.deinit(cb, allocator);
     var pool: ?TowerPool = if (planned) try TowerPool.load(store, allocator, cfg, geometry, batch) else null;

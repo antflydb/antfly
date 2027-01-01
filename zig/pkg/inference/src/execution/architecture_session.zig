@@ -9393,15 +9393,13 @@ fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
     return if (planSafe(self) or qwen3RerankerPlanned(self)) .hidden else .fallback;
 }
 
-/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal,
-/// CUDA and native by default, with regions hidden: the yes/no forward takes
-/// its fast paths through backend rewrites, not the decoder region frame
-/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans";
-/// native scores identically at the eager forward's time, "Qwen3-Reranker on
-/// native plans").
+/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
+/// and CUDA by default, with regions hidden: the yes/no forward takes its
+/// fast paths through backend rewrites, not the decoder region frame
+/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans").
 fn qwen3RerankerPlanned(self: *const ArchSession) bool {
     if (self.task != .classifier) return false;
-    if (self.backend_type != .metal and self.backend_type != .cuda and self.backend_type != .native) return false;
+    if (self.backend_type != .metal and self.backend_type != .cuda) return false;
     return switch (self.arch_config) {
         .gpt => |cfg| isQwen3GenerativeRerankerFamily(cfg.family),
         else => false,
