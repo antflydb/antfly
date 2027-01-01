@@ -240,7 +240,7 @@ pub const Instruction = struct {
                 if (n != 1 or attrs.target != self.output.dtype or !self.inputs[0].eq(self.output))
                     return error.UnsupportedResidentProgramDType;
             },
-            .neg, .sqrt, .rsqrt, .exp, .abs, .fused_gelu_exact, .fused_silu, .fused_sigmoid => {
+            .neg, .sqrt, .rsqrt, .exp, .tanh, .abs, .fused_gelu_exact, .fused_silu, .fused_sigmoid => {
                 if (n != 1 or self.output.dtype != .f32 or !self.inputs[0].eq(self.output)) return error.InvalidResidentProgramShape;
             },
             .fused_gelu_exact_backward, .fused_silu_backward, .fused_sigmoid_backward => {

@@ -82,13 +82,18 @@ fn exercisePublished(backbone: model.Backbone, variable: [:0]const u8) !void {
 }
 
 test "boundary training source published small original FP32 all five pins and complete inventory" {
+    try built_architectures.skipUnless(.gliner);
     try exercisePublished(.small, "ANTFLY_GLINER25_SMALL_MODEL_DIR");
 }
 
 test "boundary training source published base original FP32 all five pins and complete inventory" {
+    try built_architectures.skipUnless(.gliner);
     try exercisePublished(.base, "ANTFLY_GLINER25_BASE_MODEL_DIR");
 }
 
 test "boundary training source published multi original FP32 all five pins and complete inventory" {
+    try built_architectures.skipUnless(.gliner);
     try exercisePublished(.multi, "ANTFLY_GLINER25_MULTI_MODEL_DIR");
 }
+
+const built_architectures = @import("../../architectures/built.zig");

@@ -276,9 +276,6 @@ fn embedSingleton(a: std.mem.Allocator, items: *const [1]micro.ExecuteItem, grou
 fn executeChecked(items: []const micro.ExecuteItem) !void {
     if (items.len == 0 or items.len > 4) return error.InvalidImageBatch;
     const first = items[0].payloadAs(Ticket);
-    if (first.group == null and first.part != .audio and @import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_IMAGE_BROKER_TRACE")) {
-        std.debug.print("gemma4-image-cohort items={d} geometry={d}\n", .{ items.len, first.geometry_key });
-    }
     var cohort = micro.ExecutionControl{ .items = items };
     var control = first.control;
     // Keep the Node's hard-interruption boundary, but use the cohort's live
@@ -334,7 +331,6 @@ fn executeChecked(items: []const micro.ExecuteItem) !void {
             errors[index] = null;
             execution = .fallback;
         }
-        if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-cohort items={d} execution={s}\n", .{ items.len, @tagName(execution) });
         @memcpy(counts[0..items.len], result.input_tokens);
         break :blk .{ .vectors = result.vectors, .execution = execution };
     } else if (first.part == .audio) blk: {
@@ -377,6 +373,7 @@ fn executeChecked(items: []const micro.ExecuteItem) !void {
 }
 
 test "embeddinggemma2 image broker stops singleton fallback with a live peer" {
+    try built_architectures.skipUnless(.gpt);
     var ticket: Ticket = undefined;
     ticket.control = .{};
     var stopped = std.atomic.Value(bool).init(true);
@@ -388,6 +385,7 @@ test "embeddinggemma2 image broker stops singleton fallback with a live peer" {
 }
 
 test "gemma4 image broker rejects mixed prompts and distinguishes rotated grids" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(try shape(.{ .content = &.{.{ .text = "query" }} }) == null);
     try std.testing.expect(try shape(.{ .content = &.{ .{ .text = "query" }, .{ .image = "" } } }) == null);
     try std.testing.expect(try shape(.{ .title = "title", .content = &.{.{ .image = "" }} }) == null);
@@ -398,6 +396,7 @@ test "gemma4 image broker rejects mixed prompts and distinguishes rotated grids"
 }
 
 test "embeddinggemma2 image broker shares bounded plan without source staging inflation" {
+    try built_architectures.skipUnless(.gpt);
     const tensor = @import("../backends/tensor.zig");
     const memory = @import("../runtime/tier/memory.zig");
     const Mock = struct {
@@ -434,6 +433,7 @@ test "embeddinggemma2 image broker shares bounded plan without source staging in
 }
 
 test "gemma4 audio broker bounds unknown lengths and rejects mixed modalities" {
+    try built_architectures.skipUnless(.gpt);
     const value = (try shape(.{ .content = &.{.{ .audio = .{ .bytes = "encoded" } }} })).?;
     try std.testing.expectEqual(@as(usize, 1024), value.tokens);
     try std.testing.expectEqual(@as(usize, 7), value.bytes);
@@ -456,6 +456,7 @@ fn audioDecodeLimitKey(groups: []const grouped.Group, options: grouped.Options) 
 }
 
 test "embeddinggemma2 broker decoder limits distinguish encoded audio cohorts" {
+    try built_architectures.skipUnless(.gpt);
     const encoded = [_]grouped.Group{.{ .content = &.{.{ .audio = .{ .bytes = "encoded" } }} }};
     const text = [_]grouped.Group{.{ .content = &.{.{ .text = "caption" }} }};
     try std.testing.expect(audioDecodeLimitKey(&encoded, .{ .max_audio_decode_working_bytes = 1 }) != audioDecodeLimitKey(&encoded, .{ .max_audio_decode_working_bytes = 2 }));
@@ -468,11 +469,13 @@ fn imageOptionsKey(options: grouped.Options) u64 {
 }
 
 test "gemma4 image broker isolates expanded token limits" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(imageOptionsKey(.{ .max_tokens = 256 }) != imageOptionsKey(.{ .max_tokens = 512 }));
     try std.testing.expect(imageOptionsKey(.{ .dimensions = 128 }) != imageOptionsKey(.{ .dimensions = 768 }));
 }
 
 test "embeddinggemma2 prepared broker accounts mixed and video groups before decoding" {
+    try built_architectures.skipUnless(.gpt);
     const pixels: [16]u8 = @splat(0);
     const pcm: [321]f32 = @splat(0);
     const group = grouped.Group{ .title = "title", .content = &.{
@@ -508,3 +511,5 @@ test "embeddinggemma2 prepared broker accounts mixed and video groups before dec
         for (results) |row| try std.testing.expectEqual(expected_width, row.result.value);
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

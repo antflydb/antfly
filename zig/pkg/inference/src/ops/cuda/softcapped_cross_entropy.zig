@@ -25,7 +25,7 @@ const Program = embedded.EmbeddedModule(struct {
 }, catalog.softcapped_cross_entropy_entries);
 const threads = 256;
 
-pub const LossSchedule = enum { fused, wide_log_softmax };
+pub const LossSchedule = enum { fused, wide_log_softmax, uncapped };
 
 pub const Module = struct {
     program: Program = .{},
@@ -97,6 +97,7 @@ pub const Module = struct {
         var inverse_rows = 1.0 / @as(f32, @floatFromInt(rows));
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &vocab, &softcap, &inverse_rows };
         switch (schedule) {
+            .uncapped => try self.program.launch(ctx, .plain_vjp, rows, 1, threads, &args),
             .fused => try self.program.launch(ctx, .loss_vjp, rows, 1, threads, &args),
             .wide_log_softmax => try self.program.launch(ctx, .wide_log_softmax_vjp, rows, 1, 1024, &args),
         }

@@ -16,8 +16,11 @@
 
 set -euo pipefail
 
+# The build renders the source with `tile-kernel-codegen --emit-cuda-attention`;
+# there is no checked-in copy.
+
 if [ "$#" -ne 2 ]; then
-  printf 'usage: %s GENERATED_SOURCE OUTPUT_CUBIN\n' "$0" >&2
+  printf 'usage: %s RENDERED_SOURCE OUTPUT_CUBIN\n' "$0" >&2
   exit 2
 fi
 
@@ -25,8 +28,8 @@ src="$1"
 out="$2"
 
 case "$src" in
-  *src/ops/cuda/generated/attention_decode_score_prework_hd256.cu|\
-  *src/ops/cuda/generated/attention_decode_score_prework_hd512.cu) ;;
+  */attention_decode_score_prework_hd256.cu|\
+  */attention_decode_score_prework_hd512.cu) ;;
   *)
     printf 'error: unsupported generated CUDA candidate: %s\n' "$src" >&2
     exit 1

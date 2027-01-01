@@ -89,6 +89,7 @@ const loadTensorAsF32 = assets.loadTensorAsF32;
 const stringSliceContains = assets.stringSliceContains;
 
 test "gliner2 checkpoint inspection reads config and tensor summary" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_inspect_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
@@ -140,6 +141,7 @@ test "gliner2 checkpoint inspection reads config and tensor summary" {
 }
 
 test "gliner2 upstream lora target groups expand to concrete modules" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const expanded = try expandLoRATargetModules(allocator, default_lora_target_modules[0..]);
     defer {
@@ -179,6 +181,7 @@ test "gliner2 upstream lora target groups expand to concrete modules" {
 }
 
 test "gliner2 lora dropout validates python-compatible range" {
+    try built_architectures.skipUnless(.gliner);
     try validateLoRADropout(0.0);
     try validateLoRADropout(0.1);
     try std.testing.expectError(error.InvalidLoRADropout, validateLoRADropout(-0.1));
@@ -186,6 +189,7 @@ test "gliner2 lora dropout validates python-compatible range" {
 }
 
 test "gliner2 lora artifact family writes v1 and accepts legacy v1alpha1" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.expectEqualStrings("gliner2_lora/v1", artifact_family_version);
     try std.testing.expect(isSupportedArtifactFamilyVersion(artifact_family_version));
     try std.testing.expect(isSupportedArtifactFamilyVersion(legacy_artifact_family_version));
@@ -193,6 +197,7 @@ test "gliner2 lora artifact family writes v1 and accepts legacy v1alpha1" {
 }
 
 test "gliner2 bootstrap and inspect lora bundle" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_bootstrap_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
@@ -383,6 +388,7 @@ test "gliner2 bootstrap and inspect lora bundle" {
 }
 
 test "gliner2 exports autodiff adapter params as inspectable PEFT bundle" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_autodiff_export_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
@@ -461,6 +467,7 @@ test "gliner2 exports autodiff adapter params as inspectable PEFT bundle" {
 }
 
 test "gliner2 classifier task head reloads and scores golden hidden rows" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_task_head_score_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
@@ -503,3 +510,5 @@ test "gliner2 classifier task head reloads and scores golden hidden rows" {
     defer allocator.free(predictions);
     try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, predictions);
 }
+
+const built_architectures = @import("../architectures/built.zig");

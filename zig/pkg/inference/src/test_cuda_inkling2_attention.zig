@@ -24,6 +24,7 @@ const buffer = @import("ops/cuda/buffer.zig");
 const Staging = @import("ops/cuda/pinned_input_arena.zig").Arena;
 
 test "CUDA Inkling 2 runs resident local and global attention from checkpoint weights" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(allocator, dir);
@@ -116,3 +117,5 @@ test "CUDA Inkling 2 runs resident local and global attention from checkpoint we
     try state.commit();
     try std.testing.expectEqual(@as(usize, rows), state.committedTokens());
 }
+
+const built_architectures = @import("architectures/built.zig");

@@ -16,6 +16,7 @@
 //! Shared-page writes preserve immutable cache/source readers. Logical tables
 //! publish replacements only after exact encoded copies and ref retirement.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const block = @import("block.zig");
 const tables = @import("block_table.zig");
 const storage_mod = @import("storage.zig");
@@ -725,7 +726,7 @@ test "prepared KV append keeps shared tail reservations and window unpublished u
         }
     };
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 test "prepared KV append ordinary unique tail performs no allocation or copy callback" {
@@ -963,7 +964,7 @@ test "prepared KV truncate keeps old encoded rows reservations and shared refs u
         }
     };
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 test "prepared KV in-page truncate changes visibility without allocation or encoded row mutation" {

@@ -236,6 +236,7 @@ fn writeFilePath(path: []const u8, data: []const u8) !void {
 }
 
 test "load instruction examples from prompt response jsonl" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -259,6 +260,7 @@ test "load instruction examples from prompt response jsonl" {
 }
 
 test "load completion examples from text jsonl" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -281,6 +283,7 @@ test "load completion examples from text jsonl" {
 }
 
 test "write instruction csv" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -302,3 +305,5 @@ test "write instruction csv" {
 fn tmpPathAlloc(allocator: std.mem.Allocator, tmp: *const std.testing.TmpDir, sub_path: []const u8) ![]u8 {
     return std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], sub_path });
 }
+
+const built_architectures = @import("../architectures/built.zig");

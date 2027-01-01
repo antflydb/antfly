@@ -51,12 +51,6 @@ def main():
         help="Experimental BF16 FFN intermediates for large LightOn prefills; F32 decode/state remain unchanged.",
     )
     parser.add_argument(
-        "--bf16-recurrent-prefill",
-        type=Path,
-        metavar="LIBRARY",
-        help="Optional SM12.1 native BF16 recurrent prefill library; F32 state and decode remain unchanged.",
-    )
-    parser.add_argument(
         "--decode-graph",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -66,9 +60,7 @@ def main():
     delimiter = argv.index("--") if "--" in argv else len(argv)
     command = argv[delimiter + 1 :]
     args = parser.parse_args(argv[:delimiter])
-    if (
-        args.bf16_prefill_ffn or args.bf16_recurrent_prefill
-    ) and args.profile == "florence":
+    if args.bf16_prefill_ffn and args.profile == "florence":
         parser.error("BF16 prefill options apply only to the LightOn models")
     if args.decode_graph is not None and args.profile == "florence":
         parser.error("Decoder graphs apply only to LightOn models")
@@ -80,10 +72,6 @@ def main():
             )
         defaults["ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PREFILL_FFN"] = (
             "1" if args.bf16_prefill_ffn else "0"
-        )
-    if args.bf16_recurrent_prefill:
-        defaults["ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY"] = str(
-            args.bf16_recurrent_prefill.resolve()
         )
     env = os.environ.copy()
     for key, value in defaults.items():

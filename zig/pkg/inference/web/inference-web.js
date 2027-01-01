@@ -1013,7 +1013,8 @@ export class InferenceWeb {
 
   /** Loading again replaces the current model: requests still waiting on it
    * are cancelled, and if the new load fails no Parakeet model is left loaded. */
-  async loadParakeetBundle(files, onProgress, precision) {
+  /** The encoder runs through plan execution unless `options.plans` is false. */
+  async loadParakeetBundle(files, onProgress, precision, options = {}) {
     if (this._parakeetLoading) throw new Error('Parakeet bundle load in progress');
     if (!this._worker) {
       this._getAbi();
@@ -1029,7 +1030,7 @@ export class InferenceWeb {
     try {
       if (worker) {
         const map = files instanceof Map ? files : new Map(Object.entries(files));
-        model = (await this._workerCall('parakeet-load', { files: map, precision }, [], { onProgress })).model;
+        model = (await this._workerCall('parakeet-load', { files: map, precision, plans: options.plans !== false }, [], { onProgress })).model;
       } else {
         model = await session.load(files, precision, onProgress);
       }
@@ -1180,7 +1181,8 @@ export class InferenceWeb {
    * Load config.json, processor_config.json and either model.safetensors or
    * NVIDIA's GGUF export (*.gguf), as a Map or object of Blobs.
    */
-  loadDiarizationBundle(files, onProgress) {
+  /** Forwards run through plan execution unless `options.plans` is false. */
+  loadDiarizationBundle(files, onProgress, options = {}) {
     this._requireDiarizationWorker();
     const map = files instanceof Map ? files : new Map(Object.entries(files));
     const gguf = [...map.keys()].some((name) => name.endsWith('.gguf'));
@@ -1190,7 +1192,19 @@ export class InferenceWeb {
     // NVIDIA's Sortformer GGUF carries its configuration; anything else needs config.json.
     if (!map.has('config.json') && !gguf) throw new Error('Diarization bundle is missing config.json');
     this._diarizationGeneration = Symbol();
-    return this._workerCall('diarization-load', { files: map }, [], { onProgress }).then(r => r.model);
+    return this._workerCall('diarization-load', { files: map, plans: options.plans !== false }, [], { onProgress }).then(r => r.model);
+  }
+
+  /** Parakeet encoder plan statistics, or null when it runs eagerly. */
+  parakeetPlanStats() {
+    if (!this._worker) return null;
+    return this._workerCall('parakeet-plan-stats').then(r => r.stats);
+  }
+
+  /** Plan statistics of the loaded diarizer, or null when it runs eagerly. */
+  diarizationPlanStats() {
+    this._requireDiarizationWorker();
+    return this._workerCall('diarization-plan-stats').then(r => r.stats);
   }
 
   unloadDiarizationBundle() {
@@ -2757,6 +2771,8 @@ export class InferenceWeb {
    * @param {number} [options.eosTokenId]
    * @param {number} [options.repetitionPenalty=1.0]
    * @param {'f32'|'polar4'|'turbo3'} [options.cacheDtype='f32']
+   * @param {boolean} [options.planned] - run the steps through a plan (default where
+   *   the module has planned steps; WebGPU F32 caches only, others run as before)
    * @param {function} [options.onToken]
    * @returns {Promise<number[]>}
    */
@@ -2770,10 +2786,17 @@ export class InferenceWeb {
       eosTokenId,
       repetitionPenalty = 1.0,
       cacheDtype = 'f32',
+      planned = !!this.wasm.gpt_cache_set_planned,
       onToken,
     } = options;
 
     const cache = this.gptCreateKvCache(modelHandle, maxLen, { cacheDtype });
+    // Planned steps: the cache's F32 layers through a guided plan over the
+    // WebGPU cache attention (`gpt_cache_set_planned`).
+    if (planned) {
+      if (!this.wasm.gpt_cache_set_planned) throw new Error('This WASM module does not support planned GPT steps');
+      this.wasm.gpt_cache_set_planned(cache, 1);
+    }
     try {
       // Prefill: forward entire prompt
       const prefillLogits = this.gptForwardCached(
@@ -3148,110 +3171,7 @@ export class InferenceWeb {
     return decoderIds.slice(1);
   }
 
-  // --- Vision-Language (Gemma3 Multimodal) API ---
-
-  /**
-   * Preprocess an image for Gemma3 vision tower (browser only).
-   * Resizes to imageSize x imageSize, normalizes to [-1, 1] CHW format.
-   * @param {ImageBitmap|HTMLImageElement|HTMLCanvasElement} source
-   * @param {number} imageSize - e.g. 224 or 384
-   * @returns {Float32Array} [3, imageSize, imageSize] CHW
-   */
-  preprocessImageBrowser(source, imageSize) {
-    const canvas = new OffscreenCanvas(imageSize, imageSize);
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(source, 0, 0, imageSize, imageSize);
-    const imageData = ctx.getImageData(0, 0, imageSize, imageSize);
-    const rgba = imageData.data;
-
-    const chw = new Float32Array(3 * imageSize * imageSize);
-    const pixels = imageSize * imageSize;
-    for (let i = 0; i < pixels; i++) {
-      // Normalize to [-1, 1]: (pixel/255 - 0.5) / 0.5
-      chw[i] = (rgba[i * 4] / 255 - 0.5) / 0.5;                    // R
-      chw[pixels + i] = (rgba[i * 4 + 1] / 255 - 0.5) / 0.5;       // G
-      chw[2 * pixels + i] = (rgba[i * 4 + 2] / 255 - 0.5) / 0.5;   // B
-    }
-    return chw;
-  }
-
-  /**
-   * Encode images through the Gemma3 vision tower.
-   * @param {number} modelHandle - GPT model with vision weights
-   * @param {Float32Array} pixelValues - [batch * 3 * imageSize * imageSize]
-   * @param {number} batch
-   * @returns {Float32Array} [batch * mmTokensPerImage * hiddenSize]
-   */
-  gptVisionEncode(modelHandle, pixelValues, batch = 1) {
-    const abi = this._getAbi();
-    const inByteLen = pixelValues.length * 4;
-    const inPtr = abi.alloc(inByteLen);
-    if (!inPtr) throw this._getAbi().error('WASM allocation failed for pixel values');
-    abi.writeArray(Float32Array, inPtr, pixelValues);
-
-    // Max output: batch * 256 tokens * 3072 hidden = ~3MB per image
-    const maxOutputFloats = batch * 256 * 3072;
-    const outByteLen = maxOutputFloats * 4;
-    const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) {
-      abi.free(inPtr, inByteLen);
-      throw this._getAbi().error('WASM allocation failed for output');
-    }
-
-    const resultLen = this.wasm.gpt_vision_encode(
-      modelHandle, inPtr, abi.size(pixelValues.length), batch, outPtr,
-    );
-
-    let output;
-    if (resultLen > 0) {
-      output = abi.readCopy(Float32Array, outPtr, resultLen);
-    }
-
-    abi.free(inPtr, inByteLen);
-    abi.free(outPtr, outByteLen);
-
-    if (!output) throw this._getAbi().error('Vision encode failed');
-    return output;
-  }
-
-  gptProjectorVisionEncode(modelHandle, projectorHandle, pixelValues, batch = 1) {
-    if (this._worker) {
-      return this._workerCall('gpt-projector-vision-encode', {
-        modelHandle,
-        projectorHandle,
-        pixelValues,
-        batch,
-      }).then(resp => resp.output);
-    }
-    const abi = this._getAbi();
-    const inByteLen = pixelValues.length * 4;
-    const inPtr = abi.alloc(inByteLen);
-    if (!inPtr) throw this._getAbi().error('WASM allocation failed for projector pixel values');
-    abi.writeArray(Float32Array, inPtr, pixelValues);
-
-    const maxOutputFloats = batch * 256 * 3072;
-    const outByteLen = maxOutputFloats * 4;
-    const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) {
-      abi.free(inPtr, inByteLen);
-      throw this._getAbi().error('WASM allocation failed for projector output');
-    }
-
-    const resultLen = this.wasm.gpt_projector_vision_encode(
-      modelHandle, projectorHandle, inPtr, abi.size(pixelValues.length), batch, outPtr,
-    );
-
-    let output;
-    if (resultLen > 0) {
-      output = abi.readCopy(Float32Array, outPtr, resultLen);
-    }
-
-    abi.free(inPtr, inByteLen);
-    abi.free(outPtr, outByteLen);
-
-    if (!output) throw this._getAbi().error('Projector vision encode failed');
-    return output;
-  }
+  // --- Multimodal projector API ---
 
   gptProjectorImageEncode(projectorHandle, imageBytes) {
     if (this._worker) {
@@ -3353,110 +3273,6 @@ export class InferenceWeb {
 
     if (!embeddings || !tokensPerAudio) throw this._getAbi().error('Projector audio encode failed');
     return { embeddings, tokensPerAudio };
-  }
-
-  /**
-   * Multimodal forward: embed tokens + inject image embeddings + run GPT.
-   * @param {number} modelHandle
-   * @param {number[]|BigInt64Array} expandedIds - token IDs with image placeholders
-   * @param {Float32Array} imageEmbeddings - from gptVisionEncode
-   * @param {number[]} imageOffsets - positions where image tokens start
-   * @param {number} batchSize
-   * @param {number} seqLen
-   * @returns {Float32Array} logits
-   */
-  gptForwardMultimodal(modelHandle, expandedIds, imageEmbeddings, imageOffsets, batchSize, seqLen) {
-    const abi = this._getAbi();
-    const ids = expandedIds instanceof BigInt64Array
-      ? expandedIds
-      : new BigInt64Array(expandedIds.map(BigInt));
-    const offsets = new Uint32Array(imageOffsets);
-
-    const idsByteLen = ids.length * 8;
-    const embByteLen = imageEmbeddings.length * 4;
-    const offByteLen = offsets.length * 4;
-
-    const idsPtr = abi.alloc(idsByteLen);
-    abi.writeArray(BigInt64Array, idsPtr, ids);
-
-    const embPtr = abi.alloc(embByteLen);
-    abi.writeArray(Float32Array, embPtr, imageEmbeddings);
-
-    const offPtr = abi.alloc(offByteLen);
-    abi.writeArray(Uint32Array, offPtr, offsets);
-
-    const maxOutputFloats = batchSize * seqLen * 262144;
-    const outByteLen = maxOutputFloats * 4;
-    const outPtr = abi.alloc(outByteLen);
-
-    const resultLen = this.wasm.gpt_forward_multimodal(
-      modelHandle, idsPtr, abi.size(ids.length),
-      embPtr, abi.size(imageEmbeddings.length),
-      offPtr, abi.size(offsets.length),
-      batchSize, seqLen, outPtr,
-    );
-
-    let output;
-    if (resultLen > 0) {
-      output = abi.readCopy(Float32Array, outPtr, resultLen);
-    }
-
-    abi.free(idsPtr, idsByteLen);
-    abi.free(embPtr, embByteLen);
-    abi.free(offPtr, offByteLen);
-    abi.free(outPtr, outByteLen);
-
-    if (!output) throw this._getAbi().error('Multimodal forward failed');
-    return output;
-  }
-
-  /**
-   * Multimodal forward with KV cache (prefill with images).
-   * For decode steps, use gptForwardCached (no images needed).
-   */
-  gptForwardCachedMultimodal(modelHandle, cacheHandle, expandedIds, imageEmbeddings, imageOffsets, batchSize, seqLen) {
-    const abi = this._getAbi();
-    const ids = expandedIds instanceof BigInt64Array
-      ? expandedIds
-      : new BigInt64Array(expandedIds.map(BigInt));
-    const offsets = new Uint32Array(imageOffsets);
-
-    const idsByteLen = ids.length * 8;
-    const embByteLen = imageEmbeddings.length * 4;
-    const offByteLen = offsets.length * 4;
-
-    const idsPtr = abi.alloc(idsByteLen);
-    abi.writeArray(BigInt64Array, idsPtr, ids);
-
-    const embPtr = abi.alloc(embByteLen);
-    abi.writeArray(Float32Array, embPtr, imageEmbeddings);
-
-    const offPtr = abi.alloc(offByteLen);
-    abi.writeArray(Uint32Array, offPtr, offsets);
-
-    const maxOutputFloats = batchSize * seqLen * 262144;
-    const outByteLen = maxOutputFloats * 4;
-    const outPtr = abi.alloc(outByteLen);
-
-    const resultLen = this.wasm.gpt_forward_cached_multimodal(
-      modelHandle, cacheHandle, idsPtr, abi.size(ids.length),
-      embPtr, abi.size(imageEmbeddings.length),
-      offPtr, abi.size(offsets.length),
-      batchSize, seqLen, outPtr,
-    );
-
-    let output;
-    if (resultLen > 0) {
-      output = abi.readCopy(Float32Array, outPtr, resultLen);
-    }
-
-    abi.free(idsPtr, idsByteLen);
-    abi.free(embPtr, embByteLen);
-    abi.free(offPtr, offByteLen);
-    abi.free(outPtr, outByteLen);
-
-    if (!output) throw this._getAbi().error('Cached multimodal forward failed');
-    return output;
   }
 
   gptForwardMultimodalGemma4(modelHandle, tokenizerHandle, expandedIds, imageEmbeddings, tokensPerImage, audioEmbeddings = new Float32Array(0), tokensPerAudio = [], batchSize, seqLen) {
@@ -3592,68 +3408,6 @@ export class InferenceWeb {
 
     if (!output) throw this._getAbi().error('Gemma4 cached multimodal forward failed');
     return output;
-  }
-
-  /**
-   * Multimodal generation with KV cache: encode image, prefill with images, decode autoregressively.
-   * @param {number} modelHandle
-   * @param {number} vocabSize
-   * @param {number[]} promptIds - expanded token IDs (with image placeholders)
-   * @param {Float32Array} imageEmbeddings - from gptVisionEncode
-   * @param {number[]} imageOffsets - positions where image tokens start
-   * @param {object} [options]
-   * @returns {Promise<number[]>} generated tokens
-   */
-  async gptGenerateMultimodal(modelHandle, vocabSize, promptIds, imageEmbeddings, imageOffsets, options = {}) {
-    const {
-      maxTokens = 128,
-      maxLen = 2048,
-      temperature = 0,
-      topK = 0,
-      topP = 0,
-      eosTokenId,
-      repetitionPenalty = 1.0,
-      cacheDtype = 'f32',
-      onToken,
-    } = options;
-
-    const cache = this.gptCreateKvCache(modelHandle, maxLen, { cacheDtype });
-    try {
-      // Prefill with images
-      const prefillLogits = this.gptForwardCachedMultimodal(
-        modelHandle, cache, promptIds, imageEmbeddings, imageOffsets, 1, promptIds.length,
-      );
-
-      const tokens = [...promptIds];
-      let lastLogits = new Float32Array(vocabSize);
-      lastLogits.set(prefillLogits.slice(prefillLogits.length - vocabSize));
-
-      for (let step = 0; step < maxTokens; step++) {
-        if (repetitionPenalty !== 1.0) {
-          const seen = new Set(tokens);
-          for (const id of seen) {
-            if (id < vocabSize) {
-              if (lastLogits[id] > 0) lastLogits[id] /= repetitionPenalty;
-              else lastLogits[id] *= repetitionPenalty;
-            }
-          }
-        }
-
-        const nextToken = _sample(lastLogits, temperature, topK, topP);
-        if (eosTokenId !== undefined && nextToken === eosTokenId) break;
-        tokens.push(nextToken);
-        if (onToken) onToken(nextToken, step);
-
-        // Decode: standard forward (no images)
-        const decLogits = this.gptForwardCached(modelHandle, cache, [nextToken], 1, 1);
-        lastLogits = new Float32Array(vocabSize);
-        lastLogits.set(decLogits.slice(decLogits.length - vocabSize));
-      }
-
-      return tokens.slice(promptIds.length);
-    } finally {
-      this.gptFreeKvCache(cache);
-    }
   }
 
   async gptGenerateMultimodalGemma4(modelHandle, tokenizerHandle, vocabSize, promptIds, imageEmbeddings, tokensPerImage, audioEmbeddings = new Float32Array(0), tokensPerAudio = [], options = {}) {
@@ -3807,7 +3561,6 @@ function _sample(logits, temperature, topK, topP) {
 
 function _projectorKindFromRaw(rawKind) {
   switch (rawKind) {
-    case 1: return 'antfly_gemma3';
     case 2: return 'clip_gemma4_image';
     case 3: return 'clip_gemma4_audio';
     case 4: return 'clip_gemma4_image_audio';
@@ -3846,6 +3599,7 @@ function _gpuStubs() {
     gpu_gelu: () => {},
     gpu_attention: () => {},
     gpu_attention_local: () => {},
+    gpu_flash_attention: () => {},
     gpu_matmul_transb_f16: () => {},
     gpu_kernel: () => {},
     gpu_flush: () => {},

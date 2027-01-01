@@ -73,6 +73,7 @@ pub const Controller = struct {
 };
 
 test "Inkling Metal controller checkpoint packs exact BF16 gain and forget rows" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -94,3 +95,5 @@ test "Inkling Metal controller checkpoint packs exact BF16 gain and forget rows"
     try controller.down.downloadBytesInto(std.mem.asBytes(&copied_down));
     try std.testing.expectEqual(down, copied_down);
 }
+
+const built_architectures = @import("built.zig");

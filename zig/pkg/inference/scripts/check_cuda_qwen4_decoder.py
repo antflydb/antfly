@@ -22,7 +22,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
-from benchmark_cuda_gqa_decode_splitk_online_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 from qwen4.run import BUILD, ROOT
 
 
@@ -826,7 +826,7 @@ def main():
     ops = ROOT / "zig/pkg/inference/src/ops/cuda"
     catalog = json.loads((ops / "generated/standalone_programs.json").read_text())
     spec = next(s for s in catalog if s["family"] == "paged_causal_prefill_f16")
-    cuda = Cuda(require_sm89=False)
+    cuda = Cuda()
     try:
         module = cuda.load_module(args.cubin)
         scalar = cuda.load_module(args.scalar_cubin) if args.scalar_cubin else module

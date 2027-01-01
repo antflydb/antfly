@@ -276,3 +276,33 @@ def test_main_dispatches_preparers_and_writes_manifest(tmp_path, monkeypatch):
 def test_main_rejects_unknown_corpus(tmp_path):
     with pytest.raises(SystemExit):
         corpora.main(["--cache-dir", str(tmp_path), "--corpora", "not_a_real_corpus"])
+
+
+def test_first_channel_wav_keeps_channel_zero(tmp_path):
+    soundfile = pytest.importorskip("soundfile")
+    np = pytest.importorskip("numpy")
+    rate = corpora.AISHELL4_SAMPLE_RATE
+    frames = rate // 2 + 17
+    array = np.stack(
+        [np.linspace(-0.5, 0.5, frames), np.full(frames, 0.25), np.zeros(frames)],
+        axis=1,
+    )
+    source = tmp_path / "array.flac"
+    soundfile.write(str(source), array, rate, subtype="PCM_16")
+    target = tmp_path / "mono.wav"
+    # A small block size makes the conversion cross block boundaries.
+    corpora.first_channel_wav(source, target, block_frames=1000)
+    mono, mono_rate = soundfile.read(str(target))
+    assert target.read_bytes()[:4] == b"RIFF"
+    assert mono_rate == rate and mono.ndim == 1 and len(mono) == frames
+    assert np.max(np.abs(mono - array[:, 0])) < 1e-3
+    assert not (tmp_path / "mono.partial.wav").exists()
+
+
+def test_first_channel_wav_rejects_other_rates(tmp_path):
+    soundfile = pytest.importorskip("soundfile")
+    np = pytest.importorskip("numpy")
+    source = tmp_path / "array.flac"
+    soundfile.write(str(source), np.zeros((800, 2)), 8000, subtype="PCM_16")
+    with pytest.raises(ValueError):
+        corpora.first_channel_wav(source, tmp_path / "mono.wav")

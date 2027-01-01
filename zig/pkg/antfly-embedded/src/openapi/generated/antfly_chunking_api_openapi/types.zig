@@ -527,6 +527,8 @@ pub const ChunkOutputResult = struct {
     speaker_spans: ?[]const ChunkSpeakerSpan = null,
     /// Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate.
     speakers_saturated: ?bool = null,
+    /// By the end of this window the diarizer has heard speech of a voice it had no slot left for (more voices than its 8 slots, or than max_speakers); that speech is reported under other labels.
+    speakers_dropped: ?bool = null,
     name: []const u8,
     kind: []const u8,
     required: bool,
@@ -553,6 +555,7 @@ pub const ChunkOutputResult = struct {
         .{ "speaker_model_revision", "speaker_model_revision", true },
         .{ "speaker_spans", "speaker_spans", true },
         .{ "speakers_saturated", "speakers_saturated", true },
+        .{ "speakers_dropped", "speakers_dropped", true },
         .{ "name", "name", false },
         .{ "kind", "kind", false },
         .{ "required", "required", false },
@@ -711,7 +714,7 @@ pub const ChunkTranscriptSpan = struct {
     }
 };
 
-/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
+/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels, speakers_saturated=true and, once a voice without a slot is heard, speakers_dropped=true.
 pub const DiarizationConfig = struct {
     /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer.
     model: ?[]const u8 = null,
@@ -719,12 +722,15 @@ pub const DiarizationConfig = struct {
     model_identity: ?[]const u8 = null,
     /// Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -872,6 +878,8 @@ pub const MediaChunkPolicy = struct {
     tile_overlap: ?i64 = null,
     /// Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
     audio_speaker_turns: ?bool = null,
+    /// Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+    video_shot_cuts: ?bool = null,
     /// Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
     audio_pause_ns: ?i64 = null,
     audio_pause_search_ns: ?i64 = null,
@@ -892,6 +900,7 @@ pub const MediaChunkPolicy = struct {
         .{ "tile_height", "tile_height", true },
         .{ "tile_overlap", "tile_overlap", true },
         .{ "audio_speaker_turns", "audio_speaker_turns", true },
+        .{ "video_shot_cuts", "video_shot_cuts", true },
         .{ "audio_pause_ns", "audio_pause_ns", true },
         .{ "audio_pause_search_ns", "audio_pause_search_ns", true },
         .{ "audio_silence_milli", "audio_silence_milli", true },

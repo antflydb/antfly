@@ -170,6 +170,16 @@ fn populateBertWeights(allocator: std.mem.Allocator, store: *WeightStore, rng: s
 // ── The test ────────────────────────────────────────────────────────────
 
 test "BERT integration: loss decreases over training steps" {
+    try built_architectures.skipUnless(.bert);
+    try trainFixture(false);
+}
+
+test "QAT BERT native graph LoRA updates" {
+    try built_architectures.skipUnless(.bert);
+    try trainFixture(true);
+}
+
+fn trainFixture(simulate: bool) !void {
     const allocator = std.testing.allocator;
 
     // 1. Populate weight store with random BERT parameters.
@@ -207,6 +217,7 @@ test "BERT integration: loss decreases over training steps" {
         allocator,
         &cb,
         .{
+            .qat = if (simulate) .{ .schedule = .{ .format = .q8_0, .start_step = 1 } } else null,
             .lora = .{
                 .rank = 4,
                 .alpha = 1.0,
@@ -257,8 +268,11 @@ test "BERT integration: loss decreases over training steps" {
         );
 
         const result = try trainer.step(trainer_input);
+        try std.testing.expect(std.math.isFinite(result.loss));
+        try std.testing.expectEqual(if (simulate) step_i * (trainer.lora_params.items.len / 2) else 0, trainer.qat_bindings);
         losses[step_i] = result.loss;
     }
+    if (simulate) try real_autodiff.checkQatExport(&trainer);
 
     // 6. Assert loss decreased: final < initial.
     const initial_loss = losses[0];
@@ -276,3 +290,5 @@ test "BERT integration: loss decreases over training steps" {
     // Verify every step actually ran the optimizer (grad_accum_steps = 1).
     // (If we got here without error, all 5 steps executed successfully.)
 }
+
+const built_architectures = @import("../../architectures/built.zig");

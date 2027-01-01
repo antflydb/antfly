@@ -601,6 +601,7 @@ pub const TestBatch = struct {
 };
 
 test "gliner boundary engine mixed structural routing preserves masks roles and prefixes" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.deinit();
@@ -633,6 +634,7 @@ test "gliner boundary engine mixed structural routing preserves masks roles and 
 }
 
 test "gliner boundary engine admission rejects malformed routes and distinct body token budgets" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var fixture = TestBatch{};
     var prepared = fixture.prepared();
@@ -678,6 +680,7 @@ test "gliner boundary engine admission rejects malformed routes and distinct bod
 }
 
 test "gliner boundary engine routed states clean up every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.deinit();
@@ -693,6 +696,7 @@ test "gliner boundary engine routed states clean up every allocation failure" {
 }
 
 test "gliner boundary engine eager encoder host allocation cleanup on padded batch" {
+    try built_architectures.skipUnless(.gliner);
     const native = @import("../../ops/native_compute.zig");
     const Tensor = @import("../../backends/tensor.zig").Tensor;
     const a = std.testing.allocator;
@@ -754,6 +758,7 @@ test "gliner boundary engine eager encoder host allocation cleanup on padded bat
 }
 
 test "gliner boundary engine Python parity pinned small checkpoint CPU encoder and routing" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const fixtures = @import("boundary_parity_test.zig");
     const safetensors = @import("../../models/safetensors.zig");
@@ -852,3 +857,5 @@ test "gliner boundary engine Python parity pinned small checkpoint CPU encoder a
         try std.testing.expectEqualSlices(bool, expected_query_mask, result.query_mask);
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

@@ -60,7 +60,16 @@ pub fn main(init: std.process.Init) !void {
             prepare_ahead = std.mem.eql(u8, v, "on");
         } else if (std.mem.eql(u8, k, "--batch")) batch = try std.fmt.parseInt(usize, v, 10) else if (std.mem.eql(u8, k, "--warmups")) warmups = try std.fmt.parseInt(usize, v, 10) else if (std.mem.eql(u8, k, "--scratch-mib")) scratch_mib = try std.fmt.parseInt(usize, v, 10) else if (std.mem.eql(u8, k, "--iterations")) iterations = try std.fmt.parseInt(usize, v, 10) else if (std.mem.eql(u8, k, "--image")) try paths.append(out, v) else return error.UnknownArgument;
     }
-    if (scratch_mib == 0 or scratch_mib > 8192 or paths.items.len == 0 or batch == 0 or batch > 8 or warmups > 100 or iterations == 0 or iterations > 10000) return error.InvalidBenchmark;
+    // "projector"/"image" issue one Metal/CUDA vision-tower call per batch
+    // (architecture hard cap: 8, `gemma4_projector.encodePreparedImageBatchResident`).
+    // "embedding"/"encoded-embedding" go through the full pipeline, which
+    // cohorts a request wider than the per-call cap into multiple calls
+    // (`pipelines/embedding_gemma2.zig`'s `raster_max_batch`), so they accept
+    // up to 16 to measure whole-request throughput at the sizes requested
+    // for #2106 item A (1, 4, 16).
+    const embedding_scope_requested = std.mem.eql(u8, scope, "embedding") or std.mem.eql(u8, scope, "encoded-embedding");
+    const max_batch: usize = if (embedding_scope_requested) 16 else 8;
+    if (scratch_mib == 0 or scratch_mib > 8192 or paths.items.len == 0 or batch == 0 or batch > max_batch or warmups > 100 or iterations == 0 or iterations > 10000) return error.InvalidBenchmark;
     if (!std.mem.eql(u8, scope, "projector") and !std.mem.eql(u8, scope, "image") and !std.mem.eql(u8, scope, "embedding") and !std.mem.eql(u8, scope, "encoded-embedding")) return error.InvalidScope;
     const embedding_scope = std.mem.eql(u8, scope, "embedding") or std.mem.eql(u8, scope, "encoded-embedding");
     const metal = std.mem.eql(u8, backend, "metal");
@@ -118,7 +127,7 @@ pub fn main(init: std.process.Init) !void {
                 } else if (std.mem.eql(u8, scope, "encoded-embedding")) {
                     // Every row decodes independently through the production
                     // encoded-image path, including bounded lookahead work.
-                    var images: [8][]const u8 = undefined;
+                    var images: [16][]const u8 = undefined;
                     @memset(images[0..batch], bytes);
                     if (batching) {
                         const result = try pipeline.embedImages(workspace, session, tokenizer, images[0..batch], .{ .prepare_ahead = prepare_ahead, .timings = &media }, null, .{ .native_call_policy = .in_process }, null);
@@ -143,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
                         rgba[pixel * 4 + 3] = 255;
                     }
                     const Raster = internal.antfly_image.BorrowedRasterAttachment;
-                    var rasters: [8]Raster = undefined;
+                    var rasters: [16]Raster = undefined;
                     for (rasters[0..batch]) |*raster| raster.* = .{ .bytes = rgba, .width = decoded.width, .height = decoded.height, .stride_bytes = @as(usize, decoded.width) * 4 };
                     if (batching) {
                         const result = try pipeline.embedRasters(workspace, session, tokenizer, rasters[0..batch], .{ .prepare_ahead = prepare_ahead, .timings = &media }, null, .{ .native_call_policy = .in_process });

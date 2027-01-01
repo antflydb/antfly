@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Explicit CUDA 12.8 activation arithmetic for resident training. The small
+//! Explicit activation arithmetic for resident training, built with NVRTC 13.0. The small
 //! checked-in PTX module needs only the existing CUDA driver at runtime.
 const std = @import("std");
 const driver = @import("driver.zig");
@@ -37,8 +37,8 @@ pub fn artifactHash() [32]u8 {
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = ptx;
 }, .{
-    .gelu = "termite_gliner25_gelu_f32_cuda128",
-    .silu = "termite_gliner25_silu_f32_cuda128",
+    .gelu = "termite_gliner25_gelu_f32_v2",
+    .silu = "termite_gliner25_silu_f32_v2",
     .norm_chunks = "termite_gliner25_norm_chunks_v1",
     .norm_finish = "termite_gliner25_norm_finish_v1",
     .norm_total = "termite_gliner25_norm_total_v1",
@@ -51,7 +51,7 @@ const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     .record_prepare = "termite_gliner25_record_target_exp_v1",
     .record_vjp = "termite_gliner25_record_logp_vjp_v1",
     .record_mask = "termite_gliner25_record_mask_vjp_v1",
-    .sigmoid = "termite_gliner25_sigmoid_f32_cuda128",
+    .sigmoid = "termite_gliner25_sigmoid_f32_v2",
     .scan_outer = "termite_gliner25_scan_outer_v1",
     .scan_inner = "termite_gliner25_scan_inner_v1",
     .scan_vector = "termite_gliner25_scan_vector_v1",
@@ -455,5 +455,72 @@ pub const Module = struct {
         try ctx.makeCurrent();
         try ctx.launchKernel(f, @intCast((@as(u64, n) + 255) / 256), 1, 1, 256, 1, 1, 0, ctx.stream, &parameters, null);
         ctx.noteKernelLaunch();
+    }
+};
+
+/// One stream-local norm schedule per trainer. Revalidate every binding on
+/// entry, including the optional third gradient. Only kernel launches enter
+/// capture. Callers synchronize after reading the results and before teardown.
+pub const NormPlan = struct {
+    const Key = struct {
+        inputs: [3]u64 = @splat(0),
+        lengths: [3]usize = @splat(0),
+        workspace: u64,
+        workspace_len: usize,
+    };
+    enabled: bool = false,
+    exec: driver.CUgraphExec = null,
+    key: ?Key = null,
+    replays: usize = 0,
+
+    pub fn deinit(self: *NormPlan, ctx: *Context) void {
+        ctx.destroyGraphExecChecked(&self.exec) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        self.* = .{};
+    }
+
+    fn enqueue(math: *const Module, ctx: *Context, gradients: []const Buffer, results: Buffer, partial: Buffer) !void {
+        for (gradients, 0..) |g, i| {
+            const count = g.len / 4;
+            try math.launchNorm(ctx, .chunks, partial, g, count);
+            try math.launchNorm(ctx, .finish, try results.borrowRange(i * 4, 4), partial, (count - 1) / 65536 + 1);
+        }
+    }
+
+    fn capture(math: *const Module, ctx: *Context, gradients: []const Buffer, results: Buffer, partial: Buffer) !driver.CUgraph {
+        try ctx.beginStreamCapture(driver.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+        enqueue(math, ctx, gradients, results, partial) catch |err| {
+            if (ctx.endStreamCapture()) |aborted| ctx.destroyGraph(aborted) else |_| {}
+            return err;
+        };
+        return ctx.endStreamCapture();
+    }
+
+    pub fn run(self: *NormPlan, math: *const Module, ctx: *Context, gradients: []const Buffer, workspace: Buffer) !Buffer {
+        if (gradients.len == 0 or gradients.len > 3 or workspace.len <= 256) return error.InvalidShape;
+        const results = try workspace.borrowRange(0, gradients.len * 4);
+        const partial = try workspace.borrowRange(256, workspace.len - 256);
+        var key = Key{ .workspace = workspace.ptr, .workspace_len = workspace.len };
+        for (gradients, 0..) |g, i| {
+            const count = g.len / 4;
+            if (count == 0 or g.len % 4 != 0 or count > std.math.maxInt(i32) or (count - 1) / 65536 + 1 > partial.len / 4) return error.InvalidShape;
+            try @import("buffer.zig").validateRegions(2, .{ g, workspace }, .{ g.len, workspace.len }, .{ 4, 4 }, 1);
+            key.inputs[i] = g.ptr;
+            key.lengths[i] = g.len;
+        }
+        if (!self.enabled) {
+            try enqueue(math, ctx, gradients, results, partial);
+        } else if (self.exec != null and std.meta.eql(self.key.?, key)) {
+            try ctx.launchGraph(self.exec);
+            self.replays += 1;
+        } else {
+            try ctx.destroyGraphExecChecked(&self.exec);
+            self.key = null;
+            const graph = try capture(math, ctx, gradients, results, partial);
+            defer ctx.destroyGraph(graph);
+            self.exec = try ctx.instantiateGraph(graph);
+            self.key = key;
+            try ctx.launchGraph(self.exec);
+        }
+        return results;
     }
 };

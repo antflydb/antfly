@@ -122,28 +122,27 @@ process arguments and executable/model hashes.
 The three serving features below default on for Apple M4-family Metal devices.
 Short-row projection and normalization defaults require the admitted embedding
 workspace; batching still requires eligible dense Qwen3 text embeddings and a
-dynamic, unpadded tokenizer. Other devices retain explicit opt-in. Current
+dynamic, unpadded tokenizer. Other devices retain explicit opt-in for the
+short-row projections. Current
 qualification and its scope are recorded in the
 [default qualification receipt](../../../../../docs/design/inference/history/metal/serving-defaults-m4-2026-10.md).
-Explicit empty, `0`, `false`, `no`, or `off` values disable each feature.
+Explicit empty, `0`, `false`, `no`, or `off` values disable the short-row
+projections.
 
 `ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS=1` enables SG-v2 projections and fused
 gate/up for 9–64 rows, selecting M32 for short rows and retaining the established
 larger-row selection. It also enables parallel RMS reduction for those rows.
-`ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64=1` selects the M64 short-row candidate
-for comparison; `ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE=1` isolates the
-normalization change. With bounded batching enabled, short frames also reuse
+With bounded batching enabled, short frames also reuse
 the serial planned encoder through attention and FFN; set
-`ANTFLY_METAL_DISABLE_QWEN3_SMALL_ENCODER=1` to isolate that change. These
-disable flags take precedence; the M64 short-row comparison remains opt-in.
+`ANTFLY_METAL_DISABLE_QWEN3_SMALL_ENCODER=1` to isolate that change. This
+disable flag takes precedence.
 
-`ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG=1` additionally selects a SIMD
-reduction and paired rotary stores for bounded 9–64-row frames with full
-128-dimensional rotary heads and 8 or 16 heads per row. Four independent
+Head normalization uses a SIMD reduction and paired rotary stores for bounded
+9–64-row frames with full 128-dimensional rotary heads and 8 or 16 heads per
+row. Four independent
 32-lane SIMD groups normalize four heads, without a threadgroup reduction.
 Other shapes, partial or consecutive rotary layouts, and incompatible SIMD
-widths use the existing head-normalization kernel. Set this flag to `0` to
-isolate the change.
+widths use the existing head-normalization kernel.
 
 Bounded last-token embeddings also encode the resident L2 normalization tail
 before submitting the decoder frame. Set
@@ -151,8 +150,7 @@ before submitting the decoder frame. Set
 submission for comparison. Reduced dimensions still truncate and renormalize
 the normalized full-width vector through the existing API route.
 
-`ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING=1` enables bounded, unpadded
-tokenization and length buckets for dynamic resident Metal Qwen3 embeddings.
+Bounded batching uses unpadded tokenization and length buckets for dynamic resident Metal Qwen3 embeddings.
 The planner starts with at most 2048 padded tokens, then halves a chunk only
 after an identified admission constraint. It preserves API row order, permits
 long singletons when the operator budget admits them, and checks cancellation
@@ -171,8 +169,8 @@ resident dense route. Other models and backend paths retain their existing route
 workspace, requested/current bytes and applicable limits. Pass-only GPU counters
 that would require splitting a bounded Qwen encoder report an incomplete sample
 instead of changing frame topology. CPU timing and dispatch census remain usable.
-Set all three enable flags to `0` and restart the server to roll back these
-serving features. Removing them restores the device-qualified defaults.
+Set `ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS=0` and restart the server to roll
+back the short-row projections.
 
 For the gap qualification lane, create a fixture and run the owned-server
 driver from this directory (install the pinned oracle tokenizer dependency

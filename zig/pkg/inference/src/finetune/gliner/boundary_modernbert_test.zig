@@ -122,6 +122,7 @@ fn expectProcessorPin(pin: *const Pin, prepared: *const processor.PreparedBatch)
 }
 
 test "GLiNER2.5 ModernBERT processor tokenizes each word alone as upstream does" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     const pin_bytes = try fixtures.fixtureBytes(a, "modernbert_tokenizer/processor.json");
     defer a.free(pin_bytes);
@@ -302,6 +303,7 @@ fn parityProfile(a: Allocator, cb: *const ops.ComputeBackend, profile: encoder_g
 }
 
 test "GLiNER2.5 ModernBERT encoder states and every encoder gradient match PyTorch" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     const backend = platform.env.getenv("ANTFLY_GLINER25_MODERNBERT_BACKEND") orelse "native";
     if (std.mem.eql(u8, backend, "metal")) {
@@ -321,6 +323,7 @@ test "GLiNER2.5 ModernBERT encoder states and every encoder gradient match PyTor
 }
 
 test "GLiNER2.5 ModernBERT checkpoint trains full and heads jobs on resident Metal with exact durable resume" {
+    try built_architectures.skipUnless(.modern_bert);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -375,6 +378,7 @@ test "GLiNER2.5 ModernBERT checkpoint trains full and heads jobs on resident Met
 // source accepts it, and the native processor reproduces upstream's ids and
 // routes with the pretrained tokenizer (NFC, full byte-level BPE vocabulary).
 test "GLiNER2.5 ModernBERT student checkpoint loads and tokenizes as upstream" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     const directory = platform.env.getenv("ANTFLY_GLINER25_MODERNBERT_STUDENT") orelse return error.SkipZigTest;
     const source = try sources.Source.open(a, compat.io(), directory, .{}, null);
@@ -478,6 +482,7 @@ fn distillationToReference(a: Allocator, reference: *Reference, execution: @impo
 }
 
 test "GLiNER2.5 ModernBERT training program reproduces the reference encoder states" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var reference = try Reference.open(a);
     defer reference.deinit();
@@ -490,3 +495,5 @@ test "GLiNER2.5 ModernBERT training program reproduces the reference encoder sta
     std.debug.print("ModernBERT trainer encoder vs PyTorch (z-space MSE): resident Metal={d}\n", .{metal});
     try std.testing.expect(metal < 1e-3);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

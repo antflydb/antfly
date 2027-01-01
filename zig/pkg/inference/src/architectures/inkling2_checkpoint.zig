@@ -98,13 +98,33 @@ pub const TextConfig = struct {
     }
 };
 
+const training = @import("ml").graph.training;
+pub const residual_slots = 5;
+pub const TrainingPlan = training.ResidualPlan(visit_count, residual_slots);
+
+pub fn trainingPlan(schedule: *const [visit_count]Visit, text: TextConfig) !TrainingPlan {
+    if (text.n_layers_per_attn_res_block == 0) return error.InvalidInkling2Config;
+    var visits: [visit_count]training.ResidualVisit = undefined;
+    for (schedule, &visits) |op, *entry| entry.* = .{
+        .action = op.preludeAction(text.loop_config.core_start),
+        .publish = op.weight_layer % text.n_layers_per_attn_res_block == 0,
+    };
+    return TrainingPlan.compile(&visits);
+}
+
 pub const Visit = struct {
     weight_layer: u8,
     pass: u8,
     group: Group,
     slot: u16,
 
-    pub const PreludeAction = enum { none, save, restore };
+    pub const Adjoint = @import("ml").graph.training.TiedVjp(Visit, layer_count, parameterSlot);
+
+    fn parameterSlot(self: Visit) usize {
+        return self.weight_layer;
+    }
+
+    pub const PreludeAction = training.ResidualAction;
 
     pub fn preludeAction(self: Visit, core_start: usize) PreludeAction {
         if (self.weight_layer != core_start) return .none;
@@ -381,6 +401,7 @@ fn mappedStagingPeak(header: *const safetensors.Header, live_metadata: usize, pe
 pub const metal_load_metadata_bytes = 64 * 1024 * 1024;
 
 test "Metal mapped checkpoint staging counts one live transfer and the parser high water" {
+    try built_architectures.skipUnless(.inkling2);
     const a = std.testing.allocator;
     var header: safetensors.Header = .{ .allocator = a, .tensors = .empty, .metadata = .empty };
     defer header.tensors.deinit(a);
@@ -483,3 +504,5 @@ pub const Checkpoint = struct {
         return self.reader.rawTensorBytes(try layerName(&buf, layer, suffix));
     }
 };
+
+const built_architectures = @import("built.zig");

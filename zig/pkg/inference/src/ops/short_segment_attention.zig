@@ -16,6 +16,7 @@
 //! Bounded dense attention for one short, contiguous segment on Accelerate.
 //! Other topologies retain the general tiled implementation.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const native = @import("../backends/native.zig");
 const linalg = @import("inference_linalg");
 
@@ -121,5 +122,5 @@ test "short segment attention releases scratch on every allocation failure" {
             defer a.free(output);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

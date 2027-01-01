@@ -68,7 +68,7 @@ class TrainingMathArtifactsTest(unittest.TestCase):
                 row_source,
                 row_ptx,
                 "reduce_contiguous_rows_f32",
-                "vec4_descending_cuda128_v1",
+                "vec4_descending_v2",
             ),
             False,
         )
@@ -77,9 +77,9 @@ class TrainingMathArtifactsTest(unittest.TestCase):
             row_ptx,
         )
         self.assertNotIn(b"antfly_reduce_contiguous_rows_vec4_descending_f32", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_gelu_f32_cuda128(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_silu_f32_cuda128(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_sigmoid_f32_cuda128(", ptx)
+        self.assertIn(b".visible .entry termite_gliner25_gelu_f32_v2(", ptx)
+        self.assertIn(b".visible .entry termite_gliner25_silu_f32_v2(", ptx)
+        self.assertIn(b".visible .entry termite_gliner25_sigmoid_f32_v2(", ptx)
         self.assertIn(b".visible .entry termite_gliner25_frozen_span_features_v1(", ptx)
         self.assertIn(b".visible .entry termite_gliner25_scatter_gather_v1(", ptx)
         self.assertIn(b".visible .entry termite_gliner25_scatter_embedding_v1(", ptx)
@@ -151,7 +151,7 @@ class TrainingMathArtifactsTest(unittest.TestCase):
 
         library.nvrtcVersion.side_effect = version
         with patch.object(regen.c, "CDLL", return_value=library):
-            with self.assertRaisesRegex(RuntimeError, "requires NVRTC 12.8"):
+            with self.assertRaisesRegex(RuntimeError, "requires NVRTC 13.0"):
                 regen.compile_ptx("unused", b"source")
         library.nvrtcCreateProgram.assert_not_called()
 

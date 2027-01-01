@@ -542,6 +542,7 @@ fn testEdge(h: MentionScore, t: MentionScore, logit: f64) ScoredEdge {
 const test_schema = "{\"joint_ie\":{\"entities\":{\"person\":{},\"company\":{}},\"relations\":{\"works_for\":{\"head\":[\"person\"],\"tail\":[\"company\"]}}}}";
 
 test "gliner joint adapter retains edge endpoints beyond entity caps with centered utilities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"joint_ie\":{\"entities\":{\"person\":{\"threshold\":0.75,\"candidate_threshold\":0.5,\"max_candidates\":1},\"company\":{\"candidate_threshold\":0.5}},\"relations\":{\"works_for\":{\"head\":[\"person\"],\"tail\":[\"company\"],\"threshold\":0.8}}}}", .{});
     defer compiled.deinit();
@@ -572,6 +573,7 @@ test "gliner joint adapter retains edge endpoints beyond entity caps with center
 }
 
 test "gliner joint adapter matches tuple repr ties and admission overrides" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, test_schema, .{});
     defer compiled.deinit();
@@ -591,6 +593,7 @@ test "gliner joint adapter matches tuple repr ties and admission overrides" {
 }
 
 test "gliner joint adapter source mapping excludes enum prefix and synthetic suffix" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, test_schema, .{});
     defer compiled.deinit();
@@ -612,6 +615,7 @@ test "gliner joint adapter source mapping excludes enum prefix and synthetic suf
 }
 
 test "gliner joint adapter rejects malformed nonfinite and overbudget score sets" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, test_schema, .{});
     defer compiled.deinit();
@@ -642,6 +646,7 @@ test "gliner joint adapter rejects malformed nonfinite and overbudget score sets
 }
 
 test "gliner joint adapter releases every allocation on finalization failures" {
+    try built_architectures.skipUnless(.gliner);
     var compiled = try schema_mod.compile(std.testing.allocator, test_schema, .{});
     defer compiled.deinit();
     const Check = struct {
@@ -659,6 +664,7 @@ test "gliner joint adapter releases every allocation on finalization failures" {
 }
 
 test "gliner joint adapter uses pinned Unicode 15 Python repr for stable edge ties" {
+    try built_architectures.skipUnless(.gliner);
     const cases = [_][2][]const u8{
         .{ "O'Neil", "\"O'Neil\"" },
         .{ "a\"b", "'a\"b'" },
@@ -675,3 +681,5 @@ test "gliner joint adapter uses pinned Unicode 15 Python repr for stable edge ti
 }
 
 const pythonRepr = @import("extraction_python_repr.zig").format;
+
+const built_architectures = @import("../architectures/built.zig");

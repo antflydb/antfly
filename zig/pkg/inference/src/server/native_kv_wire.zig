@@ -17,6 +17,7 @@
 //! The caller parses metadata and admits decoded state before reading the file.
 //! It must call finish after the checkpoint decoder and before publishing state.
 const std = @import("std");
+const platform = @import("antfly_platform");
 pub const content_type = "application/vnd.antfly.attachments.v1";
 pub const checkpoint_mime = "application/vnd.antfly.kv-checkpoint";
 const magic = "AFATT001";
@@ -203,7 +204,7 @@ fn exercise(allocator: std.mem.Allocator) !void {
 }
 test "streaming native checkpoint framing leaves payload unbuffered and balances admission" {
     try exercise(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exercise, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exercise, .{});
 }
 test "streaming native checkpoint framing rejects every truncated prefix and malformed descriptor" {
     var sink: Sink = .{};

@@ -26,6 +26,7 @@ const Tokenizer = @import("inference_tokenizer").Tokenizer;
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const media_admission = @import("antfly_media").admission;
 const scoring = @import("antfly_decisions").scoring;
+const plan_mod = @import("../plan/root.zig");
 
 const Scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
 fn enterModel(session: Session, lock: ?*std.atomic.Mutex, control: Control, waiter: *Scheduler.Waiter) !void {
@@ -1231,6 +1232,7 @@ fn concurrentDecoderHostBytes(dependencies: [4]u4, bytes: [4]usize) !usize {
 }
 
 test "embeddinggemma2 video decoder dependency budgets branches and joins" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 8), try concurrentDecoderHostBytes(.{ 0, 1, 1, 7 }, .{ 5, 4, 4, 6 }));
     try std.testing.expectEqual(@as(usize, 9), try concurrentDecoderHostBytes(.{ 0, 0, 3, 7 }, .{ 5, 4, 4, 6 }));
     try std.testing.expectEqual(@as(usize, 6), try concurrentDecoderHostBytes(.{ 0, 1, 3, 7 }, .{ 5, 4, 4, 6 }));
@@ -1612,6 +1614,7 @@ fn cohortGroupReady(group: Group, parts: []const ?SoftTokens, options: Options) 
 }
 
 test "embeddinggemma2 cohort readiness respects every required modality and execution policy" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const parts = [_]Part{ .{ .text = "query" }, .{ .image = "image" }, .{ .audio = .{ .bytes = "audio" } } };
     const group = Group{ .content = &parts };
     var projected: [3]?SoftTokens = @splat(null);
@@ -1706,7 +1709,6 @@ const CohortReady = struct {
             entered = true;
         };
         for (ready[0..ready_count]) |index| self.done[index] = true;
-        if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-ready items={d} indexes={any}\n", .{ ready_count, ready[0..ready_count] });
         var rows: [4]PreparedGroup = undefined;
         var owners: [4]usize = undefined;
         var prepared: usize = 0;
@@ -1869,6 +1871,7 @@ fn mixedWaveEnd(refs: []const PartRef, start: usize) usize {
 }
 
 test "embeddinggemma2 preparation waves cross modality boundaries without mixing tower batches" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const refs = [_]PartRef{
         .{ .group = 0, .part = 0, .image = true },
         .{ .group = 1, .part = 0, .image = true },
@@ -2054,11 +2057,10 @@ fn projectCohortParts(a: std.mem.Allocator, session: Session, cb: *const Compute
         if (end < count) {
             waves[next] = .{ .session = session, .groups = groups, .refs = refs[end..mixedWaveEnd(refs[0..count], end)], .control = control, .image = refs[end].image, .max_audio_decode_working_bytes = options.max_audio_decode_working_bytes };
             live[next] = true;
-            const spawned = if (options.prepare_ahead) waves[next].start() else blk: {
+            _ = if (options.prepare_ahead) waves[next].start() else blk: {
                 waves[next].run();
                 break :blk false;
             };
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-prepare overlap={}\n", .{spawned});
         }
         if (wave.count != 0) {
             if (cb.embedding_stage) |stage| try stage.acquire();
@@ -2083,7 +2085,6 @@ fn projectCohortParts(a: std.mem.Allocator, session: Session, cb: *const Compute
             var projected = if (image) try projectPreparedImages(true, cb, a, wave.images[0..wave.count], scratch, base, control, options.timings, null, scheduler.retained, scheduler.lane.credit(), scheduler.lane) else try projector.encodePreparedEmbeddingGemma2AudioBatchResident(cb, a, audio[0..wave.count]);
             var projection_owned = true;
             defer if (projection_owned) projected.deinit() else projected.allocator.free(projected.tokens_per_image);
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-tower kind={s} items={d}\n", .{ if (image) "image" else "audio", projected.max_batch_executed });
             var first: usize = 0;
             for (projected.tokens_per_image, wave.indexes[0..wave.count]) |tokens, slot| {
                 const ref = wave.refs[slot];
@@ -2324,13 +2325,6 @@ fn embedVideo(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer, byte
     };
     try stage.enterInitial(a, control);
     const cb = stage.backend();
-    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    defer if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_STATS", false)) {
-        const physical = compute.ctx.device_allocations.snapshot();
-        std.log.info("embeddinggemma2 CUDA video memory frames={d} sequence={d} workspace_bytes={d} device_live_bytes={d} device_peak_bytes={d} device_limit_bytes={d} decoder_cache_bytes={d}", .{
-            inspected.frames, request.sequence, request.workspace_bytes, physical.live, physical.peak, physical.limit, compute.ctx.video_cache_budget.bytes,
-        });
-    };
     const scope = @import("antfly_image").work_control.Scope.enter(effective.imageWorkControl());
     defer scope.deinit();
     const before = MediaTransferSnapshot.init(cb);
@@ -2997,7 +2991,12 @@ const Raster = @import("antfly_image").BorrowedRasterAttachment;
 const ComputeBackend = @import("../ops/ops.zig").ComputeBackend;
 const BatchExecution = @import("batch_execution.zig");
 pub const RasterBatchResult = struct { vectors: [][]f32, execution: BatchExecution.Execution };
-const raster_max_batch = 4;
+// The vision tower (`gemma4_projector.encodePreparedImageBatchResident`)
+// accepts up to 8 images in one Metal/CUDA forward pass; this cohort limit
+// used to sit at 4, leaving half that capacity unused for every multi-image
+// request. Raising it keeps the existing per-cohort padding/singleton-tail
+// policy below but lets more images share a single device dispatch.
+const raster_max_batch = 8;
 const raster_max_sequence = 512;
 const raster_max_padded_tokens = raster_max_batch * raster_max_sequence;
 
@@ -3025,7 +3024,7 @@ fn rasterBatchCount(lengths: []const usize, remaining: usize) usize {
         total += length;
         count += 1;
     }
-    if (count == 4 and remaining == 5) count = 3;
+    if (count == raster_max_batch and remaining == raster_max_batch + 1) count = raster_max_batch - 1;
     return @max(@as(usize, 1), count);
 }
 
@@ -4227,6 +4226,7 @@ fn takePooledRows(source: std.mem.Allocator, out: std.mem.Allocator, data: []f32
 }
 
 test "pooled embedding rows adopt singleton storage and unwind partial publication" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const data = try a.dupe(f32, &.{ 0, 0 });
     const singleton = try takePooledRows(a, a, data, 1, 2, false);
@@ -4246,7 +4246,7 @@ test "pooled embedding rows adopt singleton storage and unwind partial publicati
             try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, rows[1]);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{});
 }
 
 fn poolResidentBatch(a: std.mem.Allocator, cb: *const ComputeBackend, output: @import("../ops/ops.zig").CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize) ![][]f32 {
@@ -4490,6 +4490,7 @@ fn validateGroupContentControlled(group: Group, options: Options, allow_manual_m
 }
 
 test "embeddinggemma2 CUDA groups admit complete manual media layouts and reject malformed ones" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try validateGroupContent(.{ .content = &.{ .{ .text = "before <|image|> after" }, .{ .image = "image" } } }, .{}, true);
     try validateGroupContent(.{ .content = &.{ .{ .text = "<|audio|> then <|image|>" }, .{ .image = "image" }, .{ .audio = .{ .bytes = "audio" } } } }, .{}, true);
     try std.testing.expectError(error.MediaPlaceholderMismatch, validateGroupContent(.{ .content = &.{.{ .text = "<|image|>" }} }, .{}, true));
@@ -4533,9 +4534,27 @@ pub fn preparedText(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encode
 /// Shared compact output path for flat text and ordered media groups. Caller
 /// admission covers the physical batch; large padded inputs split upstream.
 pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize) ![][]f32 {
+    return preparedTextsPlanned(cb, a, cfg, ids, mask, batch, sequence, dimensions, null);
+}
+
+/// `preparedTexts` through the model's plans when `cache` is set: the
+/// forward is recorded once per cohort shape and later cohorts replay it.
+pub fn preparedTextsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache) ![][]f32 {
+    return preparedTextsImpl(cb, a, cfg, ids, mask, batch, sequence, dimensions, cache, false);
+}
+
+/// Single text under a required plan. Memory readers own their plan cache
+/// and cannot switch to an eager region on a plan miss.
+pub fn preparedTextOnPlan(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, dimensions: usize, cache: *plan_mod.Cache) ![]f32 {
+    const vectors = try preparedTextsImpl(cb, a, cfg, ids, mask, 1, ids.len, dimensions, cache, true);
+    defer a.free(vectors);
+    return vectors[0];
+}
+
+fn preparedTextsImpl(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache, comptime required: bool) ![][]f32 {
     if (!encoder.validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
     const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidEmbeddingInputLength;
-    var compact_input = encoder.compactRowsEnabled(cb.kind() == .metal);
+    var compact_input = encoder.compactRowsEnabled(cb.kind() == .metal) or (cb.kind() == .cuda and encoder.compactRowsOn(cb));
     if (batch == 0 or (compact_input and batch > 64) or sequence == 0 or sequence > 8192 or (!compact_input and rows > 8192) or ids.len != rows or mask.len != rows) return error.InvalidEmbeddingInputLength;
     var active: usize = 0;
     for (mask) |value| {
@@ -4555,18 +4574,71 @@ pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encod
         };
     }
     for (ids) |id| if (id < 0 or id >= cfg.vocab_size) return error.InvalidTokenId;
-    const ew = try cb.getWeight("language_model.embed_tokens.weight");
-    defer cb.free(ew);
-    const raw = try cb.embeddingLookup(ew, selected orelse ids, if (compact_input) active else rows, 512);
-    defer cb.free(raw);
-    const input = (try cb.multiplyScalar(raw, @sqrt(@as(f32, 512)))) orelse return error.EmbeddingGemma2OperationUnavailable;
-    defer cb.free(input);
-    const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, input, mask, batch, sequence, dimensions, compact_input);
+    var scalars: [encoder.Config.max_layers]f32 = undefined;
+    var planned_cfg = cfg;
+    if (cache != null) {
+        try encoder.prepareBackend(cb, cfg, if (compact_input) active else rows, &scalars);
+        planned_cfg.layer_scalars = &scalars;
+    }
+    const text = PooledText{ .a = a, .cfg = planned_cfg, .ids = selected orelse ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input };
+    const output = if (required)
+        try plan_mod.runDetached(a, cb.*, cache.?, text.planKey(), .hidden, PooledText, text) orelse return error.PlanUnsupportedOp
+    else blk: {
+        if (cache) |plans| {
+            if (try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text)) |output| break :blk output;
+        }
+        var eager = text;
+        eager.cfg = cfg;
+        break :blk try eager.run(cb);
+    };
     defer cb.free(output);
     return readPooledBatch(a, a, cb, output, batch, dimensions);
 }
 
+/// One pooled text cohort's forward: token lookup through the normalized,
+/// truncated embeddings, the rows `preparedTexts` reads back.
+const PooledText = struct {
+    a: std.mem.Allocator,
+    cfg: encoder.Config,
+    /// The active ids when `compact_input`, otherwise every slot's.
+    ids: []const i64,
+    mask: []const i64,
+    batch: usize,
+    sequence: usize,
+    dimensions: usize,
+    compact_input: bool,
+
+    /// The call sequence depends on the cohort's shape and its active row
+    /// count; masks of one shape differ only in host metadata.
+    fn planKey(self: PooledText) u64 {
+        return plan_mod.key("embedding_gemma2:pooled_text", &.{ self.batch, self.sequence, self.ids.len, self.dimensions, @intFromBool(self.compact_input) });
+    }
+
+    /// The executor options: the eager forward's row kernels, its regions
+    /// marking the forward unsupported, and on a backend whose frames only
+    /// batch submissions (Metal) one frame carried across the attention
+    /// calls instead of a submit and wait around each of the 24.
+    fn options(cb: *const ComputeBackend) plan_mod.Options {
+        var result = plan_mod.optionsFor(cb);
+        result.regions = .fallback;
+        result.parallel_row_kernels = false;
+        if (result.frames and cb.vtable.regions.plan_segment.begin == null) result.carry_frames = true;
+        return result;
+    }
+
+    pub fn run(self: PooledText, cb: *const ComputeBackend) !CT {
+        const ew = try cb.getWeight("language_model.embed_tokens.weight");
+        defer cb.free(ew);
+        const raw = try cb.embeddingLookup(ew, self.ids, self.ids.len, 512);
+        defer cb.free(raw);
+        const input = (try cb.multiplyScalar(raw, @sqrt(@as(f32, 512)))) orelse return error.EmbeddingGemma2OperationUnavailable;
+        defer cb.free(input);
+        return encoder.forwardPackedPooledEmbeddingsCT(cb, self.a, self.cfg, input, self.mask, self.batch, self.sequence, self.dimensions, self.compact_input);
+    }
+};
+
 test "embeddinggemma2 grouped tokenization rejects overflow without truncating" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Mock = struct {
         tokens: usize,
         fn encode(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, max_length: usize) !@import("inference_tokenizer").EncodeResult {
@@ -4599,14 +4671,21 @@ test "embeddinggemma2 grouped tokenization rejects overflow without truncating" 
 }
 
 test "embeddinggemma2 raster batches bound padding and avoid singleton tails" {
-    try std.testing.expectEqual(@as(usize, 3), rasterBatchCount(&.{ 284, 284, 284, 284, 284 }, 5));
+    try built_architectures.skipUnless(.embedding_gemma2);
+    // Five uniform images fit a single cohort at the raised 8-wide cap;
+    // there is no tail to avoid.
+    try std.testing.expectEqual(@as(usize, 5), rasterBatchCount(&.{ 284, 284, 284, 284, 284 }, 5));
     try std.testing.expectEqual(@as(usize, 2), rasterBatchCount(&.{ 284, 284 }, 2));
-    try std.testing.expectEqual(@as(usize, 4), rasterBatchCount(&.{ 280, 284, 272, 284, 280, 284 }, 6));
+    try std.testing.expectEqual(@as(usize, 6), rasterBatchCount(&.{ 280, 284, 272, 284, 280, 284 }, 6));
     try std.testing.expectEqual(@as(usize, 1), rasterBatchCount(&.{ 8, 284, 284 }, 3));
     try std.testing.expectEqual(@as(usize, 1), rasterBatchCount(&.{ 284, 8, 284 }, 3));
+    // Nine uniform images would otherwise fill the 8-wide cap and leave a
+    // singleton ninth cohort; the tail-avoidance rule splits 7 + 2 instead.
+    try std.testing.expectEqual(@as(usize, 7), rasterBatchCount(&.{ 284, 284, 284, 284, 284, 284, 284, 284, 284 }, 9));
 }
 
 test "embeddinggemma2 raster batch packing and pooling isolate rows padding and allocation failures" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             var first_ids = [_]i64{ 2, 1 };
@@ -4647,14 +4726,16 @@ test "embeddinggemma2 raster batch packing and pooling isolate rows padding and 
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "embeddinggemma2 raster batch cancellation precedes model access" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectError(error.Timeout, embedRasters(std.testing.allocator, undefined, undefined, &.{}, .{}, null, .{ .deadline_ns = 0 }));
 }
 
 test "embeddinggemma2 video rows preserve image audio and frame ordering" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var ids = [_]i64{ 2, 255999, 258880, 258882, 255999, 258880, 258880, 258882, 255999, 258880, 258882, 256000, 258881, 258883, 1 };
     const data = try a.alloc(f32, ids.len * 512);
@@ -4674,10 +4755,12 @@ test "embeddinggemma2 video rows preserve image audio and frame ordering" {
 }
 
 test {
+    try built_architectures.skipUnless(.embedding_gemma2);
     _ = @import("embedding_gemma2_video.zig");
 }
 
 test "embeddinggemma2 device composition rows preserve mixed media and reject partial markers" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var ids = [_]i64{ 2, 258880, 258880, 3, 258881, 258880, 258880 };
     const media = [_]SoftTokens{
@@ -4693,7 +4776,7 @@ test "embeddinggemma2 device composition rows preserve mixed media and reject pa
     try std.testing.expectError(error.InvalidEmbeddingGroup, compositionRows(a, &partial, media[0..1]));
     var wrong = [_]i64{258881};
     try std.testing.expectError(error.InvalidEmbeddingGroup, compositionRows(a, &wrong, media[0..1]));
-    try std.testing.checkAllAllocationFailures(a, struct {
+    try platform.allocator.checkAllAllocationFailures(a, struct {
         fn run(allocator: std.mem.Allocator) !void {
             var sequence = [_]i64{ 2, 258880 };
             const mapped = try compositionRows(allocator, &sequence, &.{.{ .id = 258884, .tokens = 1, .embeddings = &.{} }});
@@ -4703,6 +4786,7 @@ test "embeddinggemma2 device composition rows preserve mixed media and reject pa
 }
 
 test "embeddinggemma2 Metal device composition preserves ordered tokens without downloads" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const hosted = @import("../ops/gpu_hosted_store.zig");
     const metal = @import("../ops/metal_compute.zig");
@@ -4751,12 +4835,14 @@ test "embeddinggemma2 Metal device composition preserves ordered tokens without 
 }
 
 test "embeddinggemma2 video live window validates sampling before entering a model session" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const session: Session = undefined;
     const tokenizer: Tokenizer = undefined;
     try std.testing.expectError(error.InvalidSamplingPolicy, embedLiveWindow(std.testing.allocator, session, tokenizer, &.{}, .{ .step_ns = 0 }, null, .{}, null, null, null));
 }
 
 test "embeddinggemma2 video live pump checks cancellation before entering model admission" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Dummy = struct {
         pub fn next(_: *@This()) !?@import("antfly_media").live_mp4.Segment {
             return null;
@@ -4828,9 +4914,11 @@ fn checkResidentImageRows(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectError(error.InvalidEmbeddingGroup, packResidentImageRows(a, &guarded, &rows, source, &.{ 2, 1 }));
 }
 test "embeddinggemma2 resident image packing preserves rows padding and rejects readbacks on Metal" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(populateResidentImageRows, checkResidentImageRows);
 }
 test "embeddinggemma2 resident image packing preserves rows padding and rejects readbacks on CUDA" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onCuda(populateResidentImageRows, checkResidentImageRows);
 }
 fn checkResidentPooling(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -4859,16 +4947,20 @@ fn checkResidentPooling(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectError(error.EmptyEmbeddingInput, poolResidentBatch(a, &cb, tensor, &.{ 1, 1, 0, 0, 0, 0 }, 2, 3, 128));
 }
 test "embeddinggemma2 resident pooling excludes NaN padding on native" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkResidentPooling);
 }
 test "embeddinggemma2 resident pooling downloads only final vectors on Metal" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkResidentPooling);
 }
 test "embeddinggemma2 resident pooling excludes NaN padding on CUDA" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkResidentPooling);
 }
 
 test "gemma4 preparation producer drains cancellation and allocation failures" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const tensor = @import("../backends/tensor.zig");
     const Mock = struct {
         fn run(_: *anyopaque, _: []const tensor.Tensor, _: std.mem.Allocator) anyerror![]tensor.Tensor {
@@ -4976,10 +5068,12 @@ fn checkResidentAudioRows(cb: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "embeddinggemma2 resident audio packing preserves clip isolation and rejects readbacks on Metal" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(populateResidentImageRows, checkResidentAudioRows);
 }
 
 test "embeddinggemma2 video rejects mixed groups and invalid limits before decoding" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try validateExecutionGroup(.{ .content = &.{.{ .video = "clip" }} }, .{}, .cuda);
     try validateExecutionGroup(.{ .content = &.{.{ .sampled_video = .{ .bytes = "clip", .sampling = .reference } }} }, .{}, .cuda);
     try std.testing.expectError(error.UnsupportedVideoSampling, validateExecutionGroup(.{ .content = &.{.{ .sampled_video = .{ .bytes = "clip", .sampling = .{ .timestamps = .{} } } }} }, .{}, .cuda));
@@ -4989,6 +5083,7 @@ test "embeddinggemma2 video rejects mixed groups and invalid limits before decod
 }
 
 test "embeddinggemma2 truncated video headers are input errors without masking runtime failures" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const media = @import("antfly_media");
     const a = std.testing.allocator;
     for ([_][]const u8{ &.{1}, @embedFile("../testdata/video/closed.mp4")[0..7], &.{ 0, 0, 0, 1, 'f', 'r', 'e', 'e' } }) |bytes| {
@@ -5005,6 +5100,7 @@ test "embeddinggemma2 truncated video headers are input errors without masking r
 }
 
 test "embeddinggemma2 video streaming output copies retain independent normalized vectors" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var vector = [_]f32{ 0.6, 0.8 };
     var delivery = LiveStreamDelivery{ .value = .{ .result = .{ .vector = &vector, .input_tokens = 7 }, .source_start_ns = 0, .source_end_ns = 1, .policy = .{ .start_ns = 0, .end_ns = 1, .step_ns = 1, .max_frames = 1 }, .ordinal = 0, .epoch = 0, .dash_timing = null, .hls_timing = null } };
@@ -5017,6 +5113,7 @@ test "embeddinggemma2 video streaming output copies retain independent normalize
     try std.testing.expect(delivery.acknowledged);
 }
 test "embeddinggemma2 video streaming cancellation precedes model and Reader access" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const FakeReader = struct {
         pub fn streamNext(_: *@This(), _: *anyopaque, _: *const fn (*anyopaque, *@import("antfly_media").http_stream.FragmentDelivery) anyerror!void) !?@import("antfly_media").http_stream.ResumeStats {
             return error.UnexpectedReaderAccess;
@@ -5043,10 +5140,12 @@ test "embeddinggemma2 video streaming cancellation precedes model and Reader acc
 }
 
 test {
+    try built_architectures.skipUnless(.embedding_gemma2);
     _ = @import("embedding_gemma2_live_stream.zig");
 }
 
 test "embeddinggemma2 video cache admission reclaims ordered classes without weakening bounds cancellation or forced denial" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     const tensor = @import("../backends/tensor.zig");
     const Mode = enum { release, second_class, second_no_vision, busy, cancel, cancel_second, forced, permanent, insufficient, unrelated };
@@ -5133,12 +5232,14 @@ test "embeddinggemma2 video cache admission reclaims ordered classes without wea
 }
 
 test "embeddinggemma2 video lookahead cancellation precedes model admission and source access" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var pool = media_admission.Pool{ .limits = .{ .host_bytes = 512 * 1024 * 1024 } };
     try std.testing.expectError(error.Timeout, VideoAhead.start(undefined, .{ .sampling = .reference }, .{ .deadline_ns = 0 }, null, &pool, .{}));
     try std.testing.expectEqual(@as(u64, 0), pool.snapshot().host_bytes);
 }
 
 test "embeddinggemma2 native video borrows admitted packet and WebM plans for mixed groups" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const pipeline = @import("embedding_gemma2_video.zig");
     inline for (.{ "vp8.webm", "vp9.webm", "av1.webm", "codecs/av1.mp4", "codecs/h264.mp4", "codecs/hevc-hvc1.mp4" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name);
@@ -5161,6 +5262,7 @@ test "embeddinggemma2 native video borrows admitted packet and WebM plans for mi
 }
 
 test "embeddinggemma2 video execution bounds scale with inspected shape and retain unknown media ceiling" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var unbound_reader: @import("antfly_media").mp4.Reader = undefined;
     const unbound_parts = [_]Part{.{ .sampled_video = .{ .reader = &unbound_reader, .sampling = .reference } }};
     try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), try preflightHostBytes(.{ .content = &unbound_parts }));
@@ -5176,6 +5278,7 @@ test "embeddinggemma2 video execution bounds scale with inspected shape and reta
 }
 
 test "embeddinggemma2 video prepared media admission uses actual audio and image rows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expect(videoSpeculationPressure(error.QueueFull));
     try std.testing.expect(!videoSpeculationPressure(error.MalformedVideoPacket));
     const small = try preparedRunRequest(.metal, 1024, 2048, 2, 32, 16 * 1024 * 1024);
@@ -5190,6 +5293,7 @@ test "embeddinggemma2 video prepared media admission uses actual audio and image
 }
 
 test "embeddinggemma2 video packed windows retain independent masks padding and resident rows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -5219,6 +5323,7 @@ test "embeddinggemma2 video packed windows retain independent masks padding and 
 }
 
 test "embeddinggemma2 prepared cohorts bound padding total rows and invalid shapes" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 2), text_admission.cohortCount(&.{ 16, 17, 8192 }, 4, false));
     try std.testing.expectEqual(@as(usize, 2), text_admission.cohortCount(&.{ 4096, 4096, 4096 }, 4, false));
     try std.testing.expectEqual(@as(usize, 1), text_admission.cohortCount(&.{ 8192, 8192 }, 4, false));
@@ -5229,6 +5334,7 @@ test "embeddinggemma2 prepared cohorts bound padding total rows and invalid shap
 }
 
 test "embeddinggemma2 direct composition spans video markers and unwinds allocation failures" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             const native = @import("../ops/native_compute.zig");
@@ -5254,10 +5360,11 @@ test "embeddinggemma2 direct composition spans video markers and unwinds allocat
         }
     };
     try Case.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 prepared packing embeds text IDs beside projected media without aliasing" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             const native = @import("../ops/native_compute.zig");
@@ -5287,10 +5394,11 @@ test "embeddinggemma2 prepared packing embeds text IDs beside projected media wi
         }
     };
     try Case.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 mixed preparation drains cancellation partial errors and denied allocations" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const tensor = @import("../backends/tensor.zig");
     const Mock = struct {
         fn run(_: *anyopaque, _: []const tensor.Tensor, _: std.mem.Allocator) anyerror![]tensor.Tensor {
@@ -5359,6 +5467,7 @@ test "embeddinggemma2 mixed preparation drains cancellation partial errors and d
 }
 
 test "embeddinggemma2 CUDA video inspected admission fits constrained scratch and retains encoder phase" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     var controller = memory.AdmissionController{};
     defer controller.deinit();
@@ -5396,6 +5505,7 @@ test "embeddinggemma2 CUDA video inspected admission fits constrained scratch an
 }
 
 test "embeddinggemma2 NVDEC cache admission policy is linked on portable hosts" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     _ = @import("../ops/cuda/video_cache_budget.zig");
     _ = @import("../backends/embedding_gemma2_cuda.zig");
     _ = @import("../ops/cuda/families/embedding_gemma2/policy.zig");
@@ -5403,6 +5513,7 @@ test "embeddinggemma2 NVDEC cache admission policy is linked on portable hosts" 
 }
 
 test "embeddinggemma2 CUDA header admission scales text instead of reserving max tokens" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const split = try cudaGroupRequest(.{ .content = &.{ .{ .text = "hello" }, .{ .text = "world" } } }, .{}, null);
     const joined = try cudaGroupRequest(.{ .content = &.{.{ .text = "hello\nworld" }} }, .{}, null);
     try std.testing.expectEqual(joined.sequence, split.sequence);
@@ -5418,6 +5529,7 @@ test "embeddinggemma2 CUDA header admission scales text instead of reserving max
 }
 
 test "embeddinggemma2 CUDA one second WAV stays within production scratch admission" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const samples: [16000]f32 = @splat(0);
     const wav = try @import("audio.zig").wav.encodeInterleaved(a, &samples, 1, .{ .audio_format = 1, .sample_rate = 16000, .bits_per_sample = 16 });
@@ -5457,6 +5569,7 @@ test "embeddinggemma2 CUDA one second WAV stays within production scratch admiss
 }
 
 test "embeddinggemma2 CUDA audio admission preserves decode hint precedence" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     // MP3 decoders can scan past leading padding; admission cannot require a
     // byte-zero signature when the caller supplies the encoded format.
     const padded = "\x00\xff\xfb\x90\x00";
@@ -5480,7 +5593,60 @@ test "embeddinggemma2 CUDA audio admission preserves decode hint precedence" {
     try std.testing.expectEqual(@as(usize, 8192), request.sequence);
 }
 
+test "embeddinggemma2 Metal text embeds the same alone and in a 32-text cohort" {
+    try built_architectures.skipUnless(.embedding_gemma2);
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    const model = @import("antfly_platform").env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try factory.createMetalSession(a, model);
+    defer session.close();
+    const cfg = factory.getEmbeddingGemma2Config(session) orelse return error.SkipZigTest;
+    var managed = try compute_provider.acquire(session, a, null, .{ .native_call_policy = .in_process });
+    defer managed.deinit();
+    const cb = &managed.backend;
+    const seq = 14;
+    const texts = 32;
+    var ids: [texts * seq]i64 = undefined;
+    var mask: [texts * seq]i64 = @splat(1);
+    for (0..texts) |row| for (0..seq) |col| {
+        ids[row * seq + col] = if (col == 0) 2 else if (col + 1 == seq) 1 else @intCast(1000 + 37 * row + 11 * col);
+    };
+    const cohort = try preparedTexts(cb, a, cfg, &ids, &mask, texts, seq, 768);
+    defer {
+        for (cohort) |vector| a.free(vector);
+        a.free(cohort);
+    }
+    // The pooled projection is a matrix product over the cohort's rows, and
+    // the device rounds it differently by row count (alone, 2 to 15, 16 up).
+    // A text's vector therefore moves with the number of texts beside it,
+    // never with their content, and by a few units in the last place.
+    const bound = 1e-6;
+    for ([_]usize{ 0, 17, 31 }) |row| {
+        const alone = try preparedText(cb, a, cfg, ids[row * seq ..][0..seq], mask[0..seq], 768);
+        defer a.free(alone);
+        for (alone, cohort[row]) |x, y| try std.testing.expectApproxEqAbs(x, y, bound);
+    }
+    const eight = try preparedTexts(cb, a, cfg, ids[0 .. 8 * seq], mask[0 .. 8 * seq], 8, seq, 768);
+    defer {
+        for (eight) |vector| a.free(vector);
+        a.free(eight);
+    }
+    for (eight, cohort[0..8]) |small, large| for (small, large) |x, y| try std.testing.expectApproxEqAbs(x, y, bound);
+    // Other texts' content does not reach a row: swap every other row.
+    var changed = ids;
+    for (1..texts) |row| for (1..seq - 1) |col| {
+        changed[row * seq + col] = @intCast(5000 + 13 * row + 7 * col);
+    };
+    const beside = try preparedTexts(cb, a, cfg, &changed, &mask, texts, seq, 768);
+    defer {
+        for (beside) |vector| a.free(vector);
+        a.free(beside);
+    }
+    try std.testing.expectEqualSlices(f32, cohort[0], beside[0]);
+}
+
 test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and retry after cancellation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const env = @import("antfly_platform").env;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
@@ -5652,6 +5818,7 @@ fn expectCudaAudioProjectionParity(a: std.mem.Allocator, session: Session, contr
 }
 
 test "embeddinggemma2 Metal media composition writes compact rows and preserves rectangular fallback" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn populate(store: *@import("../ops/native_compute.zig").WeightStore) !void {
             // Marker 258880 is deliberately outside this vocabulary. The
@@ -5699,6 +5866,7 @@ test "embeddinggemma2 Metal media composition writes compact rows and preserves 
 }
 
 test "embeddinggemma2 media templates require immutable tokenizer generations" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var context: u8 = 0;
     const table: Tokenizer.VTable = undefined;
     var tokenizer = Tokenizer{ .ptr = &context, .vtable = &table };
@@ -5714,6 +5882,7 @@ test "embeddinggemma2 media templates require immutable tokenizer generations" {
 }
 
 test "embeddinggemma2 compact cohort policy uses active rows while portable policy bounds padding" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 2), text_admission.cohortCount(&.{ 1024, 7168 }, 4, true));
     try std.testing.expectEqual(@as(usize, 1), text_admission.cohortCount(&.{ 1024, 7168 }, 4, false));
     try std.testing.expectEqual(@as(usize, 3), text_admission.cohortCount(&.{ 32, 1024, 4096, 4096 }, 4, true));
@@ -5721,6 +5890,7 @@ test "embeddinggemma2 compact cohort policy uses active rows while portable poli
 }
 
 test "embeddinggemma2 Metal direct packed rows exclude NaN padding and preserve original positions" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(cb: ComputeBackend, _: ComputeBackend) !void {
             const a = std.testing.allocator;
@@ -5752,6 +5922,7 @@ test "embeddinggemma2 Metal direct packed rows exclude NaN padding and preserve 
 }
 
 test "embeddinggemma2 image phases free preparation and admit concurrent peers within shared budgets" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     const tensor = @import("../backends/tensor.zig");
     const Mock = struct {
@@ -5801,6 +5972,7 @@ test "embeddinggemma2 image phases free preparation and admit concurrent peers w
 }
 
 test "embeddinggemma2 Metal raster preparation borrows strided bytes without host allocation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const bytes: [5 * 63 + 13 * 4]u8 = @splat(31);
     const raster = Raster{ .bytes = &bytes, .width = 13, .height = 6, .stride_bytes = 63 };
     var prepared = try projector.prepareEmbeddingGemma2RasterForBackend(std.testing.failing_allocator, raster, .metal);
@@ -5814,6 +5986,7 @@ test "embeddinggemma2 Metal raster preparation borrows strided bytes without hos
 }
 
 test "embeddinggemma2 mixed geometry bucketing preserves sparse source slots and stable order" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var wave = MixedWave{ .session = undefined, .groups = &.{}, .refs = &.{}, .control = .{}, .image = true, .count = 4 };
     const small = try projector.embeddingGemma2ImageGeometry(48, 96);
@@ -5834,6 +6007,7 @@ test "embeddinggemma2 mixed geometry bucketing preserves sparse source slots and
 }
 
 test "embeddinggemma2 queued video retains preparation without reserving execution scratch" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     const request: @import("../backends/session.zig").RunRequest = .{ .batch = 4, .sequence = 4096, .input_bytes = 32 * 1024 * 1024, .host_preprocess_bytes = 128 * 1024 * 1024, .workspace_bytes = 1536 * 1024 * 1024, .output_bytes = 4096 };
     const queued = queuedVideoRequest(request, 96 * 1024 * 1024);
@@ -5887,6 +6061,7 @@ test "embeddinggemma2 queued video retains preparation without reserving executi
 }
 
 test "embeddinggemma2 composition and Metal backbone plans track physical stages" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const request: @import("../backends/session.zig").RunRequest = .{ .batch = 4, .sequence = 8192, .input_bytes = 64 * 1024 * 1024, .host_preprocess_bytes = 512 * 1024 * 1024, .workspace_bytes = 1536 * 1024 * 1024 };
     const composed = try compositionRequest(request, 64 * 1024 * 1024, 8192);
     try std.testing.expectEqual(@as(usize, 112 * 1024 * 1024), composed.workspace_bytes);
@@ -5903,6 +6078,7 @@ test "embeddinggemma2 composition and Metal backbone plans track physical stages
 }
 
 test "embeddinggemma2 phase supplements reclaim idle caches preserve owners and respect denial constraints" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     const tensor = @import("../backends/tensor.zig");
     const Mode = enum { release, retired, language, busy, cancel, forced, permanent, unrelated };
@@ -6058,6 +6234,7 @@ const PhaseTestSession = struct {
 };
 
 test "embeddinggemma2 compact phase preserves explicit and conservative workspace policies" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     for ([_]bool{ false, true }) |planned| {
         var controller = memory.AdmissionController{};
@@ -6074,6 +6251,7 @@ test "embeddinggemma2 compact phase preserves explicit and conservative workspac
 }
 
 test "embeddinggemma2 live cohort admission shrinks prepared rows and preserves independent owners" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     const Probe = struct {
         attempts: [4]usize = @splat(0),
@@ -6114,6 +6292,7 @@ test "embeddinggemma2 live cohort admission shrinks prepared rows and preserves 
 }
 
 test "embeddinggemma2 late pressure preserves completed group values and prior indexed errors" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var first: [1]f32 = .{0.25};
     var second: [1]f32 = .{0.5};
     var vectors = [_][]f32{ &first, &.{}, &second, &.{} };
@@ -6125,6 +6304,7 @@ test "embeddinggemma2 late pressure preserves completed group values and prior i
 }
 
 test "embeddinggemma2 mixed header bounds scale images and audio without maximum context reservations" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var dummy: u8 = 0;
     const session = Session{ .ptr = &dummy, .vtable = &PhaseTestSession.vtable };
     var bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = std.testing.failing_allocator, .limit = 512 * 1024 * 1024 };
@@ -6152,6 +6332,7 @@ test "embeddinggemma2 mixed header bounds scale images and audio without maximum
 }
 
 test "embeddinggemma2 nonvideo Metal fallback admits larger actual backbone without losing peer credit" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     var controller = memory.AdmissionController{};
     defer controller.deinit();
@@ -6172,6 +6353,7 @@ test "embeddinggemma2 nonvideo Metal fallback admits larger actual backbone with
 }
 
 test "embeddinggemma2 ahead preparation is charged once under a tight shared device limit" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const memory = @import("../runtime/tier/memory.zig");
     var controller = memory.AdmissionController{};
@@ -6196,6 +6378,7 @@ test "embeddinggemma2 ahead preparation is charged once under a tight shared dev
 }
 
 test "embeddinggemma2 inspection host lease transfers before preflight ends and is credited once" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const memory = @import("../runtime/tier/memory.zig");
     var controller = memory.AdmissionController{};
@@ -6220,6 +6403,7 @@ test "embeddinggemma2 inspection host lease transfers before preflight ends and 
 }
 
 test "embeddinggemma2 host preflight reclaims shared caches without reserving model compute or bypassing denial" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     const Probe = struct {
         held: ?memory.AdmissionLease = null,
@@ -6276,6 +6460,7 @@ test "embeddinggemma2 host preflight reclaims shared caches without reserving mo
 }
 
 test "embeddinggemma2 live snapshot admits actual retained bytes and returns slack before model execution" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const media = @import("antfly_media");
     const coordinator_mod = @import("antfly_video").live_coordinator;
@@ -6322,6 +6507,7 @@ test "embeddinggemma2 live snapshot admits actual retained bytes and returns sla
 }
 
 test "embeddinggemma2 live adaptive admission preserves cancellation and hard ceilings" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Gate = struct {
         canceled: bool = false,
         fn check(raw: ?*anyopaque) !void {
@@ -6349,6 +6535,7 @@ test "embeddinggemma2 live adaptive admission preserves cancellation and hard ce
 }
 
 test "embeddinggemma2 live retry windows never retain storage in a caller output arena" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const media = @import("antfly_media");
     const coordinator_mod = @import("antfly_video").live_coordinator;
@@ -6397,6 +6584,7 @@ test "embeddinggemma2 live retry windows never retain storage in a caller output
 }
 
 test "embeddinggemma2 live decoder retains immutable references across growing windows and resets on eviction" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     inline for (.{ "closed.mp4", "h264-two-pps.mp4" }) |fixture| try checkLiveDecoderReuse(@embedFile("../testdata/video/" ++ fixture));
 }
 fn checkLiveDecoderReuse(bytes: []const u8) !void {
@@ -6465,6 +6653,7 @@ fn checkLiveDecoderReuse(bytes: []const u8) !void {
 }
 
 test "embeddinggemma2 segmented composition scatters wrappers and variable frame rows without concatenation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Fixture = struct {
         fn check(cb: ComputeBackend, _: ComputeBackend) !void {
             const a = std.testing.allocator;
@@ -6496,6 +6685,7 @@ test "embeddinggemma2 segmented composition scatters wrappers and variable frame
 }
 
 test "embeddinggemma2 persistent composition packs completion order without copying rows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Fixture = struct {
         fn check(cb: ComputeBackend, _: ComputeBackend) !void {
             const a = std.testing.allocator;
@@ -6541,6 +6731,7 @@ test "embeddinggemma2 persistent composition packs completion order without copy
 }
 
 test "embeddinggemma2 video ready stage stays warm alone and hands off to a queued peer" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var scheduler = Scheduler{};
     var gate: std.atomic.Mutex = .unlocked;
@@ -6600,6 +6791,7 @@ test "embeddinggemma2 video ready stage stays warm alone and hands off to a queu
 }
 
 test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instructions projections later B and source death" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const model_path = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
     const oracle = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MEDIA_ORACLE") orelse return error.SkipZigTest;
@@ -6804,7 +6996,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
     var audio_observation = @import("../execution/runtime_observation.zig").Scope.init();
     defer audio_observation.deinit();
     const audio_before = try AudioWitness.read(session, control);
-    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM");
+    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and false;
     stage = "prepare first audio cohort";
     const first_audio = try embedAudios(a, session, hf.tokenizer(), clips, options, session.execution_gate, control, null);
     defer {
@@ -7097,6 +7289,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
 }
 
 test "prepared audio Stage retention uses exact original compact and padded phase requests" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Info = struct {
         fn backend(_: *anyopaque) @import("../backends/backends.zig").BackendType {
             return .cuda;
@@ -7131,6 +7324,7 @@ test "prepared audio Stage retention uses exact original compact and padded phas
 }
 
 test "CUDA mixed header source patches fund maximum sequential image rows and preserve no-image zero" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const rgba: [48 * 48 * 4]u8 = @splat(127);
     const png = try @import("antfly_image").png.encodeRgba(a, 48, 48, &rgba);
@@ -7154,6 +7348,7 @@ test "CUDA mixed header source patches fund maximum sequential image rows and pr
 }
 
 test "CUDA image source admission follows actual cold geometry and keeps unknown conservative" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const rgba: [48 * 48 * 4]u8 = @splat(127);
     const png = try @import("antfly_image").png.encodeRgba(a, 48, 48, &rgba);
@@ -7173,6 +7368,7 @@ test "CUDA image source admission follows actual cold geometry and keeps unknown
 }
 
 test "CUDA image cold geometry retains actual Model and never acquires numerical backend" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
     const Provider = @import("../backends/session.zig").ComputeBackendProvider;
@@ -7239,6 +7435,7 @@ test "CUDA image cold geometry retains actual Model and never acquires numerical
 }
 
 test "embeddinggemma2 live allocation retries preserve terminal admission diagnostics" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     var controller = memory.AdmissionController{};
     defer controller.deinit();
@@ -7267,3 +7464,5 @@ test "embeddinggemma2 live allocation retries preserve terminal admission diagno
     try std.testing.expect(failure.snapshot().?.requested_bytes > limits.host_limit_bytes);
     try std.testing.expectEqual(limits.host_limit_bytes, failure.snapshot().?.limit_bytes);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -1688,7 +1688,7 @@ test "GLiNER2 CUDA device training primitives: accumulation clipping norm and Ad
     try cb.trainingAccumulateF32(accum, grad_a, 4, 0.25, true);
     try cb.trainingAccumulateF32(accum, grad_b, 4, 0.5, false);
     const expected_accum = [_]f32{ 1.125, 1.75, -2.625, 3.5 };
-    const sum_squares = try cb.trainingSumSquaresManyF32(&.{.{ .tensor = accum, .elem_count = 4 }});
+    const sum_squares = try cb.trainingSumSquaresManyF32(&.{ .tensors = &.{accum}, .elem_counts = &.{4} });
     try std.testing.expectApproxEqAbs(@as(f32, 23.46875), sum_squares, 2.0e-5);
     const actual_accum = try cb.toFloat32(accum, allocator);
     defer allocator.free(actual_accum);
@@ -1701,21 +1701,22 @@ test "GLiNER2 CUDA device training primitives: accumulation clipping norm and Ad
     const learning_rate: f32 = 0.01;
     const weight_decay: f32 = 0.1;
     const grad_scale: f32 = 0.5;
-    try cb.trainingAdamWManyF32(&.{.{
-        .weight = weight,
-        .grad = accum,
-        .m = m,
-        .v = v,
-        .elem_count = 4,
-        .bias_correction1 = 1.0 - beta1,
-        .bias_correction2 = 1.0 - beta2,
-    }}, .{
-        .lr = learning_rate,
-        .beta1 = beta1,
-        .beta2 = beta2,
-        .eps = 1.0e-8,
-        .weight_decay = weight_decay,
-        .grad_scale = grad_scale,
+    try cb.trainingAdamWManyF32(&.{
+        .weights = &.{weight},
+        .grads = &.{accum},
+        .m = &.{m},
+        .v = &.{v},
+        .elem_counts = &.{4},
+        .bias_correction1 = &.{1.0 - beta1},
+        .bias_correction2 = &.{1.0 - beta2},
+        .options = .{
+            .lr = learning_rate,
+            .beta1 = beta1,
+            .beta2 = beta2,
+            .eps = 1.0e-8,
+            .weight_decay = weight_decay,
+            .grad_scale = grad_scale,
+        },
     });
     try cb.synchronize();
 

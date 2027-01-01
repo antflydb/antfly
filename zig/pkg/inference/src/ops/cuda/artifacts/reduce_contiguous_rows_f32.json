@@ -1,5 +1,5 @@
 {
-  "compiler": "Cuda compilation tools, release 12.8, V12.8.93",
+  "compiler": "Cuda compilation tools, release 13.0, V13.0.88",
   "options": [
     "--gpu-architecture=compute_75",
     "--std=c++17",
@@ -8,7 +8,7 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "profile": "vec4_descending_cuda128_v1",
-  "ptx_sha256": "d67ea5279d3219028f85b72b800839713782125440c7091f59eb209e69ede154",
-  "source_sha256": "719a75324a9300df08d2ea2ac99e514b3a1cd33b745aa4cce1b4abe0b6b76cff"
+  "profile": "vec4_descending_v2",
+  "ptx_sha256": "01440e9c7c71e7a8e268a682834fbc4c139b6c7d67a46ed1b98a7f76d849d82c",
+  "source_sha256": "68bd733daa9cafe9237ad0cfed7dd3e6546ce4d7cbee43b9799f77d00314a074"
 }

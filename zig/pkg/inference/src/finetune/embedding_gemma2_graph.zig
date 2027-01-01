@@ -548,6 +548,7 @@ fn broadcast(bld: *Builder, input: NodeId, target: Shape, axes: []const u8) !Nod
 }
 
 test "EmbeddingGemma2 graph builds bidirectional local-global forward and real gradients" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -591,6 +592,7 @@ test "EmbeddingGemma2 graph builds bidirectional local-global forward and real g
 }
 
 test "EmbeddingGemma2 InfoNCE exposes gradients to both towers" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -606,6 +608,7 @@ test "EmbeddingGemma2 InfoNCE exposes gradients to both towers" {
 }
 
 test "EmbeddingGemma2 local attention mask is symmetric and inclusive" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -616,6 +619,7 @@ test "EmbeddingGemma2 local attention mask is symmetric and inclusive" {
 }
 
 test "EmbeddingGemma2 RMS MLP PLE pool parameter gradients match finite differences" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -682,3 +686,5 @@ test "EmbeddingGemma2 RMS MLP PLE pool parameter gradients match finite differen
     );
     try std.testing.expect(max_error < 0.06);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -16,6 +16,7 @@
 //! Canonical extraction context for structured readings. Logical table views
 //! share the corroboration index; raw cell bytes retain component-local proof.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const c = @import("contract.zig");
 const content = @import("content.zig");
 const unsignedValue = @import("representation.zig").unsignedValue;
@@ -285,7 +286,7 @@ test "document extraction table view releases every partial allocation" {
             try std.testing.expect((try view.extract(a, "12.50", false)).supported);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "document table evidence preserves unsigned source identities without narrowing" {

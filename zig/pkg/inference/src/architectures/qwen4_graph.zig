@@ -69,11 +69,39 @@ pub const Matrix = struct {
     experts: u32 = 1,
 };
 pub const header_bytes = 32 << 20;
-pub fn matchesRelease(size: u64, header: []const u8) bool {
-    if (size != 36007915136 or header.len != header_bytes) return false;
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(header, &digest, .{});
-    return std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), "47d5c24027da8159f9be9bd17a4a41078e056a14c26bbe926004fd42a4602f61");
+
+/// The tensor count of the two known Qwen4-35B-A3B `qwen4exp` Q4_K_M
+/// releases this graph has run (the single-file checkpoint it was first
+/// qualified on, and the multi-shard release merged into one file by
+/// `gguf/merge.zig`): both publish the same 882 tensors, just requantized
+/// differently tensor-by-tensor.
+pub const expected_tensor_count: usize = 882;
+
+/// Content-based qualification for the Qwen4-35B-A3B `qwen4exp` release
+/// this graph's kernels are written against: the architecture name, decoder
+/// geometry, DSA indexer configuration, and PLE head counts every kernel
+/// below assumes, plus this release's tensor count.
+///
+/// Earlier qualification pinned one release by its exact file length and a
+/// SHA256 hash of its header. That broke the moment the upstream repo
+/// republished the same architecture as a differently-quantized, differently
+/// split release: same tensors, different bytes. Per-tensor quantization is
+/// instead resolved tensor-by-tensor as each weight loads (see
+/// `pleTableFormatFromTensorType` in `qwen4_ops.zig` for one example), so
+/// qualification only needs to confirm this is the geometry those loaders
+/// and kernels were written for.
+pub fn qualifiesRelease(parsed: *const fmt.File) bool {
+    const v = meta.View.init(parsed);
+    if (!std.mem.eql(u8, v.getString("general.architecture") orelse "", "qwen4exp")) return false;
+    if (v.getU64("qwen4exp.block_count") != 40 or v.getU64("qwen4exp.embedding_length") != 2048) return false;
+    if (v.getU64("qwen4exp.attention.indexer.top_k") != max_ctx or
+        v.getU64("qwen4exp.attention.indexer.head_count") != 4 or
+        v.getU64("qwen4exp.attention.indexer.key_length") != 128) return false;
+    for ([_][]const u8{ "qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes" }, [_]usize{ 3, 16, 16 }) |key, count| {
+        const field = v.find(key) orelse return false;
+        if (field.value != .array or field.value.array.values.len != count) return false;
+    }
+    return parsed.tensors.len == expected_tensor_count;
 }
 
 fn flatPacked(t: fmt.TensorInfo) bool {
@@ -96,9 +124,9 @@ const Packing = struct {
 pub const Storage = struct { peak: usize, resident: usize };
 pub fn storage(a: std.mem.Allocator, file: []const u8, workspace: usize) !Storage {
     const prefix = file[0..@min(file.len, header_bytes)];
-    if (!matchesRelease(file.len, prefix)) return error.UnsupportedRelease;
     var parsed = try fmt.parseWithExternalTokenizer(a, prefix);
     defer parsed.deinit(a);
+    if (!qualifiesRelease(&parsed)) return error.UnsupportedRelease;
     var resident: usize = workspace + @sizeOf([35]u64);
     var peak = resident;
     for (parsed.tensors) |t| {
@@ -150,16 +178,12 @@ const GgufModel = struct {
         const header = try scratch.alloc(u8, header_bytes);
         defer scratch.free(header);
         const header_len = try f.readPositionalAll(io, header, 0);
-        // All graph dimensions and GGUF encodings below are pinned to this release.
-        if (!matchesRelease(size, header[0..header_len])) return error.UnsupportedRelease;
         const parsed = try fmt.parseWithExternalTokenizer(arena, header[0..header_len]);
 
+        // All graph dimensions and GGUF encodings below are pinned to this release.
+        if (!qualifiesRelease(&parsed)) return error.UnsupportedRelease;
         try fmt.validateTensorDataRanges(&parsed, @intCast(size));
         const v = meta.View.init(&parsed);
-        if (!std.mem.eql(u8, v.getString("general.architecture") orelse "", "qwen4exp") or v.getU64("qwen4exp.block_count") != 40 or v.getU64("qwen4exp.embedding_length") != 2048) return error.UnsupportedRelease;
-        if (v.getU64("qwen4exp.attention.indexer.top_k") != max_ctx or
-            v.getU64("qwen4exp.attention.indexer.head_count") != 4 or
-            v.getU64("qwen4exp.attention.indexer.key_length") != 128) return error.UnsupportedRelease;
         var cfg: [35]u64 = undefined;
         var index: usize = 0;
         for ([_][]const u8{ "qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes" }, [_]usize{ 3, 16, 16 }) |s, c| {
@@ -536,7 +560,13 @@ pub fn Graph(comptime Gpu: type) type {
             const r = d.r;
             if (d.model.* == .modelopt) {
                 try d.kernel(.ple_lookup_e4m3, 16, r, 128, &.{ d.model.modelopt.ple_table, d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple), d.model.modelopt.ple_scale });
-            } else try d.kernel(.ple_lookup, 16, r, 128, &.{ try d.weight(null, "per_layer_token_embd.weight"), d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple) });
+            } else {
+                // The lookup kernel reads 22-byte Q5_0 blocks. A release that
+                // stores the table in another format takes the ops path.
+                const table = try d.mat(null, "per_layer_token_embd.weight");
+                if (table.kind != .Q5_0) return error.UnsupportedMatrix;
+                try d.kernel(.ple_lookup, 16, r, 128, &.{ table.p, d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple) });
+            }
             try d.projectGroup(l, d.buf(.ple), 2048, &.{ .{ "ple_key.weight", .key }, .{ "ple_value.weight", .value } });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.key), try d.weight(l, "ple_norm_key.weight"), d.buf(.key), 2048, 4, 0 });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.res), try d.weight(l, "ple_norm_query.weight"), d.buf(.query), 2048, 4, 0 });
@@ -564,9 +594,10 @@ pub fn Graph(comptime Gpu: type) type {
         }
         fn recurrentState(d: *Decode, l: usize) !void {
             const r = d.r;
-            if (r > 1 and !d.fp8) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(.conv, 32, if (r >= 4) r - 2 else 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
+            if (r > 1 and !d.fp8 and !d.independent_rows) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(.conv, 32, if (r >= 4) r - 2 else 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
             try d.kernel(.l2, 32, r, 128, &.{d.buf(.conv)});
-            try d.gpu.call(if (r > 1) .recur_prefill else .recur, if (r > 1) 4 else 16, 32, 1, 256, if (r > 1) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
+            const prefill = r > 1 and !d.independent_rows;
+            try d.gpu.call(if (prefill) .recur_prefill else .recur, if (prefill) 4 else 16, 32, 1, 256, if (prefill) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
             try d.kernel(.gdngate, 32, r, 128, &.{ d.buf(.core), d.buf(.qkv), try d.weight(l, "ssm_norm.weight") });
         }
         fn recurrentBatch(d: *Decode, l: usize, lanes: []const Decode) !void {
@@ -738,6 +769,11 @@ pub fn Graph(comptime Gpu: type) type {
             try d.batchProj(try d.mat(l, "ffn_down_shexp.weight"), d.buf(.sd), r);
             try d.kernel(.combine, 8, r, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.sd) });
         }
+        /// The final F32 vocabulary projection input survives token selection.
+        pub fn headInput(d: *Decode) DevicePtr {
+            return d.buf(.mixed);
+        }
+
         fn selectLogits(d: *Decode, gpu: *Gpu, logits: DevicePtr, rows: u32) !void {
             try gpu.run(.argmax_parts, 970, 1, 256, &.{ logits, d.buf(.parts), d.buf(.part_ids), vocab_size });
             try gpu.run(.finish, 1, 1, 32, &.{ d.buf(.parts), d.buf(.part_ids), d.pos, d.tokens, rows, d.predictions, d.reference, @intFromBool(d.teacher) });
@@ -806,11 +842,34 @@ pub fn Graph(comptime Gpu: type) type {
                 try batch.add(batch.buf(.res), batch.moeOutput(), batch.buf(.low), count);
             }
             try batch.mix(null, "output_hc", batch.buf(.res), count);
-            try batch.proj(try batch.mat(null, "output.weight"), batch.buf(.mixed), batch.buf(.logits), 2048, count);
+            try batch.proj(try batch.mat(null, "output.weight"), batch.headInput(), batch.buf(.logits), 2048, count);
             for (members, 0..) |member, i| try member.selectLogits(batch.gpu, batch.buf(.logits) + i * vocab_size * 4, 1);
             capturing = false;
             return batch.gpu.endCapture();
         }
+        /// Share the decode projections across consecutive positions while
+        /// retaining one causal attention history and one recurrent state.
+        /// The ordinary prefill kernels assume empty convolution history and
+        /// skip the last FFN on all but the final row.
+        pub fn captureVerification(d: *const Decode, rows: u32) !Handle {
+            if (rows < 2 or rows > execution_streams or d.fp8 or d.shared_kv or d.history_hooks != null or d.teacher)
+                return error.InvalidSpeculativeState;
+            var block = d.*;
+            block.independent_rows = true;
+            try block.gpu.beginCapture();
+            var capturing = true;
+            errdefer if (capturing) block.gpu.abortCapture();
+            try block.embedStage(rows);
+            for (0..40) |l| if (!try block.layerStage(@intCast(l), rows)) return error.InvalidStage;
+            try block.mix(null, "output_hc", block.buf(.res), rows);
+            try block.proj(try block.mat(null, "output.weight"), block.headInput(), block.buf(.logits), 2048, rows);
+            // All proposed inputs have been consumed. Advance the shared
+            // cursor once per choice and leave the final prediction pending.
+            for (0..rows) |i| try block.selectLogits(block.gpu, block.buf(.logits) + i * vocab_size * 4, 1);
+            capturing = false;
+            return block.gpu.endCapture();
+        }
+
         pub fn capture(d: *Decode, rows: u32) !Handle {
             try d.gpu.beginCapture();
             var capturing = true;
@@ -821,40 +880,95 @@ pub fn Graph(comptime Gpu: type) type {
         }
 
         pub fn forward(d: *Decode, rows: u32) !void {
+            try d.embedStage(rows);
+            for (0..40) |l| if (!try d.layerStage(@intCast(l), rows)) return;
+            try d.headStage(rows);
+        }
+
+        /// The stages of one forward, in order: the embedding (0), each
+        /// layer (1 to 40), then the head and token selection (41). A
+        /// single-row step through `stage` launches what `forward(1)` does.
+        pub const stages: u32 = 42;
+
+        pub fn stage(d: *Decode, index: u32) !void {
+            if (index == 0) return d.embedStage(1);
+            if (index <= 40) {
+                if (!try d.layerStage(index - 1, 1)) return error.InvalidStage;
+                return;
+            }
+            if (index == stages - 1) return d.headStage(1);
+            return error.InvalidStage;
+        }
+
+        fn embedStage(d: *Decode, rows: u32) !void {
             d.r = rows;
             try d.kernel(if (d.model.* == .modelopt) .embed_bf16 else .embed, 8, rows, 256, &.{ try d.weight(null, "token_embd.weight"), d.tokens, d.pos, d.buf(.res) });
-            for (0..40) |l| {
-                if (l == 1) try d.ple(l);
-                try d.mix(l, "hc_attn", d.buf(.res), rows);
-                if (l == 39 and d.prefill_continues) {
-                    // Only retained FP8 prompts span multiple graphs. Later chunks
-                    // read this layer's KV and pooled index, never its activations.
-                    std.debug.assert(d.fp8);
-                    try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
-                    try d.retainedAttention(l, true);
-                    try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
-                    return;
-                }
-                try d.projectAttentionInputs(l);
-                if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
-                try d.projectAttentionOutput(l);
-                const last_only = l == 39 and rows > 1;
-                const skip: DevicePtr = if (last_only) rows - 1 else 0;
-                const res = d.buf(.res) + skip * 8192 * 4;
-                d.r = if (last_only) 1 else rows;
-                try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
-                try d.mix(l, "hc_ffn", res, d.r);
-                try d.moe(l);
-                try d.add(res, d.moeOutput(), d.buf(.low), d.r);
+        }
+
+        /// `ANTFLY_QWEN4_DUMP=1` on an uncaptured forward: row 0's stage
+        /// statistics, in the format of `qwen4_ops`'s trace.
+        fn dump(d: *Decode, layer: u32, label: []const u8, ptr: DevicePtr, width: usize) !void {
+            if (comptime !@hasDecl(Gpu, "debugRead")) return;
+            if (!@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_DUMP")) return;
+            // Debug readback synchronizes the stream. Only trace uncaptured
+            // forwards, even when a request also records verification graphs.
+            if (try d.gpu.ctx.streamCaptureActive()) return;
+            var values: [8192]f32 = undefined;
+            const row = @import("antfly_platform").env.getenvUsize("ANTFLY_QWEN4_DUMP_ROW") orelse 0;
+            if (row >= d.r) return;
+            try d.gpu.debugRead(ptr + row * width * @sizeOf(f32), values[0..width]);
+            var sum: f64 = 0;
+            var squares: f64 = 0;
+            for (values[0..width]) |v| {
+                sum += v;
+                squares += @as(f64, v) * v;
             }
+            std.debug.print("qwen4 trace: layer={d} {s} n={d} sum={e:.6} l2={e:.6} nonfinite=0 first={any}\n", .{ layer, label, width, sum, @sqrt(squares), values[0..4] });
+        }
+
+        /// False where a prefill chunk that continues stops early.
+        fn layerStage(d: *Decode, l: u32, rows: u32) !bool {
+            d.r = rows;
+            if (l == 1) try d.ple(l);
+            try d.dump(l, "res", d.buf(.res), 8192);
+            try d.mix(l, "hc_attn", d.buf(.res), rows);
+            try d.dump(l, "attn_mixed", d.buf(.mixed), 2048);
+            if (l == 39 and d.prefill_continues) {
+                // Only retained FP8 prompts span multiple graphs. Later chunks
+                // read this layer's KV and pooled index, never its activations.
+                std.debug.assert(d.fp8);
+                try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
+                try d.retainedAttention(l, true);
+                try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
+                return false;
+            }
+            try d.projectAttentionInputs(l);
+            if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
+            try d.projectAttentionOutput(l);
+            try d.dump(l, "mixer_out", d.buf(.update), 2048);
+            const last_only = l == 39 and rows > 1 and !d.independent_rows;
+            const skip: DevicePtr = if (last_only) rows - 1 else 0;
+            const res = d.buf(.res) + skip * 8192 * 4;
+            d.r = if (last_only) 1 else rows;
+            try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
+            try d.mix(l, "hc_ffn", res, d.r);
+            if (!last_only) try d.dump(l, "ffn_mixed", d.buf(.mixed), 2048);
+            try d.moe(l);
+            if (!last_only) try d.dump(l, "moe_out", d.moeOutput(), 2048);
+            try d.add(res, d.moeOutput(), d.buf(.low), d.r);
+            return true;
+        }
+
+        fn headStage(d: *Decode, rows: u32) !void {
             try d.mix(null, "output_hc", d.buf(.res) + @as(DevicePtr, rows - 1) * 8192 * 4, 1);
-            try d.proj(try d.mat(null, "output.weight"), d.buf(.mixed), d.buf(.logits), 2048, 1);
+            try d.proj(try d.mat(null, "output.weight"), d.headInput(), d.buf(.logits), 2048, 1);
             try d.selectLogits(d.gpu, d.buf(.logits), rows);
         }
     };
 }
 
 test "Qwen4 decode score workspace spans every head for a short prefill" {
+    try built_architectures.skipUnless(.qwen4);
     const Decode = Graph(void);
     const layout = try Decode.Layout.init(1, max_ctx);
     const bytes = layout.offsets.get(.ple) - layout.offsets.get(.tmp);
@@ -862,6 +976,7 @@ test "Qwen4 decode score workspace spans every head for a short prefill" {
 }
 
 test "Qwen4 independent decode rows fit all nine experts per request" {
+    try built_architectures.skipUnless(.qwen4);
     const Decode = Graph(void);
     const small = try Decode.Layout.init(4, max_ctx);
     const layout = try Decode.Layout.init(5, max_ctx);
@@ -874,6 +989,7 @@ test "Qwen4 independent decode rows fit all nine experts per request" {
 }
 
 test "Qwen4 retain-all admission includes the pooled index and bounds prefill scratch" {
+    try built_architectures.skipUnless(.qwen4);
     const Decode = Graph(void);
     const dense = try Decode.Layout.initCache(2048, 2048, true);
     try std.testing.expectEqual(@as(usize, 2048 * 1056 * 10), dense.state - Decode.stateBytes(0));
@@ -885,3 +1001,5 @@ test "Qwen4 retain-all admission includes the pooled index and bounds prefill sc
     try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(1, 32769, true));
     try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(257, 256, true));
 }
+
+const built_architectures = @import("built.zig");

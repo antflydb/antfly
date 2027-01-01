@@ -84,9 +84,7 @@
      "attrs": {},
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": [
       "embedding_lookup",
@@ -276,9 +274,7 @@
       "antfly_disentangled_relative_attention_f32",
       "antfly_disentangled_relative_attention_f32_flash4"
      ],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_DEBERTA_FLASH_ATTENTION"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": [
       "c2c",
@@ -592,9 +588,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": []
     },

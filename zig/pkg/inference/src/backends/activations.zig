@@ -86,6 +86,9 @@ noinline fn geluValue(data: []f32, values: *ActivationValues) void {
 /// own disjoint output ranges and retain the exact existing SIMD arithmetic.
 /// Internal nested callers already selected their outer diagnostics mode.
 /// Preserve the old ordinary numerical body without another per-row TLS check.
+/// Lanes each pool worker of an unobserved GELU multiply takes at least.
+const gelu_multiply_pool_min_lanes = 1024;
+
 pub fn geluMultiplyIoUnobserved(io: ?std.Io, gate: []const f32, up: []const f32, out: []f32) !void {
     return geluMultiplyBody(false, io, gate, up, out, {});
 }
@@ -153,6 +156,36 @@ inline fn geluMultiplyBody(comptime observing: bool, io: ?std.Io, gate: []const 
         const legacy_execute: *const fn (*Job) anyerror!void = Job.execute;
         _ = legacy_run;
         _ = legacy_execute;
+    }
+    // Without observation the lanes split over the spinning kernel pool:
+    // a decode step's gated feed-forward rows (6,144 or 12,288 values) took
+    // about 10 us each on one core. Every slice starts on a SIMD group, so
+    // each lane keeps its expression and the scalar tail stays the last
+    // lanes'.
+    if (comptime !observing) {
+        const pool = @import("inference_linalg").pool;
+        const pool_workers = @min(@min(pool.cachedCpuCount(), pool.max_workers), gate.len / gelu_multiply_pool_min_lanes);
+        if (pool.supports_spin_pool and pool_workers > 1) {
+            var pool_jobs: [pool.max_workers]Job = undefined;
+            var entries: [pool.max_workers]pool.Job = undefined;
+            const Entry = struct {
+                fn run(raw: *anyopaque) void {
+                    const job: *Job = @ptrCast(@alignCast(raw));
+                    job.run();
+                }
+            };
+            for (pool_jobs[0..pool_workers], entries[0..pool_workers], 0..) |*job, *entry, index| {
+                const first = (gate.len / VEC_LEN * index / pool_workers) * VEC_LEN;
+                const last = if (index + 1 == pool_workers) gate.len else (gate.len / VEC_LEN * (index + 1) / pool_workers) * VEC_LEN;
+                // Pool threads are not the caller's Io threads: cancellation
+                // is checked once on the caller.
+                job.* = .{ .io = null, .gate = gate[first..last], .up = up[first..last], .out = out[first..last] };
+                entry.* = .{ .fn_ptr = Entry.run, .ctx = job };
+            }
+            try pool.dispatchKernelJobs(io, entries[0..pool_workers]);
+            for (pool_jobs[0..pool_workers]) |job| if (job.failure) |err| return err;
+            return;
+        }
     }
     const workers: usize = if (io != null and gate.len >= 262144) 4 else 1;
     var jobs: [4]Job = undefined;
@@ -1777,4 +1810,27 @@ test "prefill suppressed argmax preserves tie order and ignores invalid duplicat
     try std.testing.expectEqual(-std.math.inf(f32), logits[1]);
     var masked = [_]f32{ 1, 2 };
     try std.testing.expectEqual(argmax(&.{ -std.math.inf(f32), -std.math.inf(f32) }), argmaxSuppressedInPlace(&masked, &.{ 0, 1 }));
+}
+
+test "unobserved GELU multiply split over the kernel pool gives the one-thread bits" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 6144, 12288 + 3, 1000, 2047 }) |n| {
+        const gate = try a.alloc(f32, n);
+        defer a.free(gate);
+        const up = try a.alloc(f32, n);
+        defer a.free(up);
+        const got = try a.alloc(f32, n);
+        defer a.free(got);
+        const want = try a.alloc(f32, n);
+        defer a.free(want);
+        for (gate, up, 0..) |*g, *u, i| {
+            g.* = @sin(@as(f32, @floatFromInt(i)) * 0.013) * 6;
+            u.* = @cos(@as(f32, @floatFromInt(i)) * 0.007) * 2;
+        }
+        @memcpy(want, gate);
+        gelu(want);
+        for (want, up) |*w, u| w.* *= u;
+        try geluMultiplyIoUnobserved(null, gate, up, got);
+        try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(want)), @as([]const u32, @ptrCast(got)));
+    }
 }

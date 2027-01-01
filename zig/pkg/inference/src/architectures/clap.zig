@@ -1058,6 +1058,7 @@ fn buildRobertaPositionIds(
 }
 
 test "build roberta position ids preserves padding" {
+    try built_architectures.skipUnless(.clap);
     const input = [_]i64{ 0, 314, 88, 1, 1, 5, 1, 7 };
     var out: [input.len]i64 = undefined;
     buildRobertaPositionIds(&out, &input, 4, 1);
@@ -1244,6 +1245,7 @@ fn reshapeMelToImage(
 }
 
 test "reshape mel to image matches clap chunked time layout" {
+    try built_architectures.skipUnless(.clap);
     const allocator = std.testing.allocator;
     const input = [_]f32{
         0,  1,
@@ -1267,6 +1269,7 @@ test "reshape mel to image matches clap chunked time layout" {
 }
 
 test "window attention reuses shifted mask across batch windows" {
+    try built_architectures.skipUnless(.clap);
     const allocator = std.testing.allocator;
     const num_windows: usize = 2;
     const window_size: usize = 2;
@@ -2131,14 +2134,17 @@ fn checkClapAudioResidency(cb: ComputeBackend, reference: ComputeBackend) !void 
 }
 
 test "media residency CLAP audio native parity" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onNative(populateResidentClapWeights, checkClapAudioResidency);
 }
 
 test "media residency CLAP audio Metal parity" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onMetal(populateResidentClapWeights, checkClapAudioResidency);
 }
 
 test "media residency CLAP audio CUDA parity" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onCuda(populateResidentClapWeights, checkClapAudioResidency);
 }
 
@@ -2202,12 +2208,15 @@ fn checkClapTextResident(cb: ComputeBackend, reference: ComputeBackend) !void {
     try std.testing.expectError(error.UnsupportedResidentClapText, textEncoderForwardTensor(&decline, a, clap_text_resident_test_config, &ids, &mask, null, 2, 4));
 }
 test "CLAP text two-stage resident head actual Native preserves F32 boundaries" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onNative(populateClapTextResidentWeights, checkClapTextResident);
 }
 test "CLAP text two-stage resident head actual Metal avoids intermediate downloads" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onMetal(populateClapTextResidentWeights, checkClapTextResident);
 }
 test "CLAP text two-stage resident head actual CUDA avoids intermediate downloads" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onCuda(populateClapTextResidentWeights, checkClapTextResident);
 }
 
@@ -2248,16 +2257,20 @@ fn checkClapFullResident(cb: ComputeBackend, reference: ComputeBackend) !void {
     for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0002);
 }
 test "CLAP full audio resident seam Native honest decline" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onNative(populateClapFullResidentWeights, checkClapFullResident);
 }
 test "CLAP full audio resident seam Metal matches independent full host frontend and head" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onMetal(populateClapFullResidentWeights, checkClapFullResident);
 }
 test "CLAP full audio resident seam CUDA matches independent full host frontend and head" {
+    try built_architectures.skipUnless(.clap);
     try @import("../ops/media_residency_test.zig").onCuda(populateClapFullResidentWeights, checkClapFullResident);
 }
 
 test "CLAP text resident entry allocation faults retire partial actual Native outputs" {
+    try built_architectures.skipUnless(.clap);
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -2277,6 +2290,7 @@ test "CLAP text resident entry allocation faults retire partial actual Native ou
 }
 
 test "CLAP text resident cancellation checkpoints preserve actual Native recovery" {
+    try built_architectures.skipUnless(.clap);
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
@@ -2307,6 +2321,7 @@ test "CLAP text resident cancellation checkpoints preserve actual Native recover
 }
 
 test "CLAP text post-producer row refusal propagates without replay or host fallback" {
+    try built_architectures.skipUnless(.clap);
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
@@ -2337,3 +2352,5 @@ test "CLAP text post-producer row refusal propagates without replay or host fall
     try std.testing.expectError(error.UnsupportedResidentClapText, textEncoderForwardTensor(&cb, a, clap_text_resident_test_config, &.{ 0, 3, 1, 1 }, &.{ 1, 1, 0, 0 }, null, 1, 4));
     try std.testing.expectEqual(@as(usize, 0), Probe.embedding_calls);
 }
+
+const built_architectures = @import("built.zig");

@@ -56,6 +56,7 @@ fn tinyConfig(a: std.mem.Allocator) !model.Config {
 }
 
 test "gliner boundary device admission separates transfer and query chunk budgets" {
+    try built_architectures.skipUnless(.gliner);
     const config = try tinyConfig(std.testing.allocator);
     const input = device.Input{ .batch = 2, .text_length = 7, .queries = 3, .text_states = @ptrFromInt(8), .query_states = @ptrFromInt(16), .text_lengths = &.{ 7, 3 }, .query_mask = &.{ true, true, true, true, false, true } };
     const plan = try device.plan(&config, input, .{ .query_chunk = 2 });
@@ -69,10 +70,6 @@ test "gliner boundary device admission separates transfer and query chunk budget
     invalid = input;
     invalid.query_mask = &.{true};
     try std.testing.expectError(error.InvalidInputShape, device.plan(&config, invalid, .{}));
-}
-
-fn unavailableDevice(_: *anyopaque, _: *const ops.gliner_boundary_device.Request) anyerror!ops.CT {
-    return error.UnsupportedGlinerBoundaryDevice;
 }
 
 fn metalKind(_: *anyopaque) ops.BackendKind {
@@ -89,6 +86,7 @@ fn failedPrepare(a: std.mem.Allocator, cb: *const ops.ComputeBackend, config: *c
 }
 
 test "gliner boundary device rejects fallback and cleans failed preparation allocations" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const config = try tinyConfig(a);
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -101,13 +99,17 @@ test "gliner boundary device rejects fallback and cleans failed preparation allo
     const queries = try cb.fromFloat32Shape(&(@as([2 * 3 * 32]f32, @splat(0))), &.{ 2, 3, 32 });
     defer cb.free(queries);
     const input = device.Input{ .batch = 2, .text_length = 7, .queries = 3, .text_states = text, .query_states = queries, .text_lengths = &.{ 7, 3 }, .query_mask = &.{ true, true, true, true, false, true } };
+    // Native has the boundary entries; a backend without them is refused.
+    var bare = cb.vtable.*;
+    inline for (.{ "boundaryUpload", "boundaryWeight", "boundaryActivation", "boundaryLinear", "boundaryKernel", "relativeBoundaryAttention" }) |field| @field(bare, field) = null;
+    cb.vtable = &bare;
     try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, device.prepare(&cb, a, &config, input, .{}));
-    try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, cb.glinerBoundaryDevice(&.{ .resident_f32 = .{ .input = text } }));
+    try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, cb.boundaryActivation(&.{ .input = text }));
     // Backend-independent rejection after owner construction proves that
     // absence of a device primitive cannot enter CPU math as a fallback.
     var vt = cb.vtable.*;
     vt.backendKind = metalKind;
-    vt.regions.relative_boundary.device = unavailableDevice;
+    ops.ComputeBackend.installUnavailableBoundaryEntries(&vt);
     cb.vtable = &vt;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, failedPrepare, .{ &cb, &config, input });
     cb.execution_control = .{ .check_fn = struct {
@@ -133,3 +135,5 @@ pub fn loadMetalWeights(a: std.mem.Allocator, fixture: *const parity.TensorFixtu
     }
     return store;
 }
+
+const built_architectures = @import("../../architectures/built.zig");

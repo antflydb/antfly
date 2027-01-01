@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ..models.eval_result import EvalResult
     from ..models.filter_spec import FilterSpec
     from ..models.incomplete_details import IncompleteDetails
+    from ..models.memory_module_citation import MemoryModuleCitation
     from ..models.query_hit import QueryHit
     from ..models.retrieval_agent_usage import RetrievalAgentUsage
 
@@ -41,6 +42,8 @@ class RetrievalAgentResult:
         incomplete_details (IncompleteDetails | Unset): Explains why the agent stopped before completion. Present when
             status is "incomplete".
         usage (RetrievalAgentUsage | Unset): Token usage and resource statistics from the retrieval agent execution
+        memory_citations (list[MemoryModuleCitation] | Unset): Supporting UTF-8 spans in the returned source fields,
+            with exclusive end offsets.
         steps (list[AgentStep] | Unset): Shared bounded-agent execution trace for this retrieval run.
         strategy_used (RetrievalStrategy | Unset): Strategy for document retrieval:
             - semantic: Vector similarity search using embeddings
@@ -77,6 +80,7 @@ class RetrievalAgentResult:
     created_at: int | Unset = UNSET
     incomplete_details: IncompleteDetails | Unset = UNSET
     usage: RetrievalAgentUsage | Unset = UNSET
+    memory_citations: list[MemoryModuleCitation] | Unset = _attrs_field(default=UNSET, kw_only=True)
     steps: list[AgentStep] | Unset = UNSET
     strategy_used: RetrievalStrategy | Unset = UNSET
     session_id: str | Unset = UNSET
@@ -124,6 +128,13 @@ class RetrievalAgentResult:
         usage: dict[str, Any] | Unset = UNSET
         if not isinstance(self.usage, Unset):
             usage = self.usage.to_dict()
+
+        memory_citations: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.memory_citations, Unset):
+            memory_citations = []
+            for memory_citations_item_data in self.memory_citations:
+                memory_citations_item = memory_citations_item_data.to_dict()
+                memory_citations.append(memory_citations_item)
 
         steps: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.steps, Unset):
@@ -207,6 +218,8 @@ class RetrievalAgentResult:
             field_dict["incomplete_details"] = incomplete_details
         if usage is not UNSET:
             field_dict["usage"] = usage
+        if memory_citations is not UNSET:
+            field_dict["memory_citations"] = memory_citations
         if steps is not UNSET:
             field_dict["steps"] = steps
         if strategy_used is not UNSET:
@@ -254,6 +267,7 @@ class RetrievalAgentResult:
         from ..models.eval_result import EvalResult
         from ..models.filter_spec import FilterSpec
         from ..models.incomplete_details import IncompleteDetails
+        from ..models.memory_module_citation import MemoryModuleCitation
         from ..models.query_hit import QueryHit
         from ..models.retrieval_agent_usage import RetrievalAgentUsage
 
@@ -295,6 +309,15 @@ class RetrievalAgentResult:
             usage = UNSET
         else:
             usage = RetrievalAgentUsage.from_dict(_usage)
+
+        _memory_citations = d.pop("memory_citations", UNSET)
+        memory_citations: list[MemoryModuleCitation] | Unset = UNSET
+        if _memory_citations is not UNSET:
+            memory_citations = []
+            for memory_citations_item_data in _memory_citations:
+                memory_citations_item = MemoryModuleCitation.from_dict(memory_citations_item_data)
+
+                memory_citations.append(memory_citations_item)
 
         _steps = d.pop("steps", UNSET)
         steps: list[AgentStep] | Unset = UNSET
@@ -382,6 +405,7 @@ class RetrievalAgentResult:
             created_at=created_at,
             incomplete_details=incomplete_details,
             usage=usage,
+            memory_citations=memory_citations,
             steps=steps,
             strategy_used=strategy_used,
             session_id=session_id,

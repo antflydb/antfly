@@ -33,10 +33,6 @@ pub fn getenvBool(comptime name: [*:0]const u8) bool {
         std.ascii.eqlIgnoreCase(slice, "on");
 }
 
-pub fn shouldSkipSharedDecoderPrewarm(config: gpt_mod.Config) bool {
-    return config.gemma4_mtp_assistant;
-}
-
 pub fn isQualifiedA4bArchitecture(config: gpt_mod.Config) bool {
     return !config.isMultimodal() and hasQualifiedA4bDecoder(config);
 }
@@ -70,19 +66,6 @@ pub fn supportsPreparedDenseRuntimeConfig(config: gpt_mod.Config) bool {
     return config.family == .gemma and !config.usesMoe();
 }
 
-/// The prepared A4B decoder intentionally sits behind the resident/high-memory
-/// lane. This keeps the compact 2 GiB contract unchanged while allowing larger
-/// Apple Silicon systems to retain all packed experts and backend descriptors.
-pub fn supportsPreparedA4bRuntimeConfig(config: gpt_mod.Config) bool {
-    if (!isQualifiedA4bArchitecture(config)) return false;
-    if (getenvBool("ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE")) return false;
-    // Keep the backend-owned A4B frame independent from the qualified
-    // high-memory bundle until its token-level parity gate passes.  This also
-    // gives us a stable, same-binary rollback/control lane while iterating on
-    // the frame implementation.
-    return @import("../util/a4b_feature_flags.zig").resident_decode_request or getenvBool("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE");
-}
-
 pub fn wholeFramePrefillExplicitlyDisabled() bool {
     return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK");
 }
@@ -96,6 +79,7 @@ pub fn supportsWholeFramePrefill(config: gpt_mod.Config, configured_layer_count:
 }
 
 test "Gemma4 runtime admits only the qualified A4B architecture" {
+    try built_architectures.skipUnless(.gpt);
     var config = gpt_mod.Config{
         .family = .gemma,
         .hidden_size = 2816,
@@ -392,6 +376,7 @@ pub fn fillLayerSpecsCached(
 }
 
 test "gemma4 layer spec fingerprint cache remains reusable after failed growth" {
+    try built_architectures.skipUnless(.gpt);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
     const allocator = failing.allocator();
     var cache: gpt_arch.Gemma4LayerSpecCache = .{};
@@ -411,6 +396,7 @@ test "gemma4 layer spec fingerprint cache remains reusable after failed growth" 
 }
 
 test "gemma4 layer spec fingerprint changes with spec shaping fields" {
+    try built_architectures.skipUnless(.gpt);
     var config = gpt_mod.Config{
         .family = .gemma,
         .hidden_size = 2304,
@@ -433,6 +419,7 @@ test "gemma4 layer spec fingerprint changes with spec shaping fields" {
 }
 
 test "gemma4 runtime slot layout is stable" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(usize, 7), linearSlot(1, .attn_q));
     try std.testing.expectEqual(@as(usize, 10), linearSlot(1, .attn_out_proj));
     try std.testing.expectEqual(@as(usize, 4), normSlot(1, .attn_pre));
@@ -443,6 +430,7 @@ test "gemma4 runtime slot layout is stable" {
 }
 
 test "gemma4 whole-frame prefill supports shared kv" {
+    try built_architectures.skipUnless(.gpt);
     const config = gpt_mod.Config{
         .family = .gemma,
         .hidden_size = 1536,
@@ -457,6 +445,7 @@ test "gemma4 whole-frame prefill supports shared kv" {
 }
 
 test "gemma4 shared kv layer spec omits k head norm slot" {
+    try built_architectures.skipUnless(.gpt);
     const config = gpt_mod.Config{
         .family = .gemma,
         .hidden_size = 1536,
@@ -477,6 +466,7 @@ test "gemma4 shared kv layer spec omits k head norm slot" {
 }
 
 test "gemma4 layer spec resolves rope factors before the backend boundary" {
+    try built_architectures.skipUnless(.gpt);
     const config = gpt_mod.Config{
         .family = .gemma,
         .hidden_size = 1536,
@@ -502,3 +492,5 @@ test "gemma4 layer spec resolves rope factors before the backend boundary" {
         1e-6,
     );
 }
+
+const built_architectures = @import("built.zig");

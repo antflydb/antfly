@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { CodeLink } from "@/components/code/code-link";
-import { EnvFlagChip } from "@/components/primitives/chips";
 import { Scene, ScrollyChapter } from "@/components/scrollytelling/scrolly";
 import { L } from "@/lib/links";
 import type { ChaptersProps } from "../registry";
@@ -173,8 +172,7 @@ export function Gliner2Chapters({ spec }: ChaptersProps) {
             <CodeLink link={L("gliner-fused-attn-kernel")} />
           </p>
           <p>
-            <CodeLink link={L("gliner-fused-attn-bwd-kernel")} />{" "}
-            <EnvFlagChip name="ANTFLY_METAL_DISABLE_DEBERTA_FLASH_ATTENTION" defaultOn={false} />
+            <CodeLink link={L("gliner-fused-attn-bwd-kernel")} />
           </p>
           <p className="text-xs">
             How these gradients drive a real finetune:{" "}

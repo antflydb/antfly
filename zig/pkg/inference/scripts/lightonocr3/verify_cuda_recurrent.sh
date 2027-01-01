@@ -31,51 +31,51 @@ mkdir -p "$output_dir"
 "${PYTHON:-python3}" "$pkg_root/scripts/regen_cuda_standalone.py" \
   --root "$repo_root" --nvcc "$nvcc" --family gated_delta \
   --report "$output_dir/native-image-identity.json"
-cp "$pkg_root/src/ops/cuda/lighton_recurrent.ptx" "$output_dir/lighton_recurrent.ptx"
+cp "$pkg_root/src/ops/cuda/gated_delta_recurrent.ptx" "$output_dir/gated_delta_recurrent.ptx"
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent.py" \
-  --artifact "$output_dir/lighton_recurrent.ptx" \
+  --artifact "$output_dir/gated_delta_recurrent.ptx" \
   --output "$output_dir/qualification.json"
 
 # The wide check is additional and requires PyTorch; the CPU oracle above is
 # always dependency-free. Both use the exact reproduced PTX image.
 if [[ "${ANTFLY_LIGHTON_CUDA_CHECK_BATCH:-0}" == 1 ]]; then
   "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent_batch.py" \
-    --artifact "$output_dir/lighton_recurrent.ptx" \
+    --artifact "$output_dir/gated_delta_recurrent.ptx" \
     --output "$output_dir/batch-qualification.json"
   "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent_batch.py" \
-    --artifact "$output_dir/lighton_recurrent.ptx" --fused \
+    --artifact "$output_dir/gated_delta_recurrent.ptx" --fused \
     --output "$output_dir/fused-batch-qualification.json"
 fi
 
 if [[ "${ANTFLY_LIGHTON_CUDA_CHECK_CACHED_GATES:-0}" == 1 ]]; then
   "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent.py" \
-    --artifact "$output_dir/lighton_recurrent.ptx" --cached-gates \
+    --artifact "$output_dir/gated_delta_recurrent.ptx" --cached-gates \
     --output "$output_dir/cached-gates-qualification.json"
   "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent_batch.py" \
-    --artifact "$output_dir/lighton_recurrent.ptx" --fused --cached-gates \
+    --artifact "$output_dir/gated_delta_recurrent.ptx" --fused --cached-gates \
     --output "$output_dir/cached-gates-batch-qualification.json"
 fi
 
 if [[ "${ANTFLY_LIGHTON_CUDA_CHECK_PARALLEL_PREFIX:-0}" == 1 ]]; then
   "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent.py" \
-    --artifact "$output_dir/lighton_recurrent.ptx" --cached-gates --parallel-prefix \
+    --artifact "$output_dir/gated_delta_recurrent.ptx" --cached-gates --parallel-prefix \
     --output "$output_dir/parallel-prefix-qualification.json"
 fi
 
 if [[ "${ANTFLY_LIGHTON_CUDA_CHECK_SHARED_QK:-0}" == 1 ]]; then
   "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_prefill_batch.py" \
-    --artifact "$output_dir/lighton_recurrent.ptx" --shared-qk \
+    --artifact "$output_dir/gated_delta_recurrent.ptx" --shared-qk \
     --output "$output_dir/shared-qk-bitwise-qualification.json"
 fi
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent_ragged.py" \
-  --artifact "$output_dir/lighton_recurrent.ptx" --output "$output_dir/ragged_qualification.json"
+  --artifact "$output_dir/gated_delta_recurrent.ptx" --output "$output_dir/ragged_qualification.json"
 
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent_ragged.py" \
-  --artifact "$output_dir/lighton_recurrent.ptx" --fused-decode \
+  --artifact "$output_dir/gated_delta_recurrent.ptx" --fused-decode \
   --output "$output_dir/fused_decode_bitwise_qualification.json"
 
 # Partition invariance is independent of the CPU indexing oracle: compare
 # complete execution with initial lengths 1–3, continuation and reset.
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_recurrent_history.py" \
-  --artifact "$output_dir/lighton_recurrent.ptx" \
+  --artifact "$output_dir/gated_delta_recurrent.ptx" \
   --output "$output_dir/short-prefix-partition-qualification.json"

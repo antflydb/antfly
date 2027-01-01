@@ -323,14 +323,24 @@ fn fewRowsColumns(comptime R: usize, i: usize, n_start: usize, n_end: usize, n: 
 
 inline fn loadBVecAsF32(comptime BT: type, comptime V: usize, b: []const BT, offset: usize) @Vector(V, f32) {
     if (BT == f32) return b[offset..][0..V].*;
+    if (BT == Bf16) {
+        // BF16 is the upper half of an F32: widen each word by 16 bits.
+        const words: @Vector(V, u16) = b[offset..][0..V].*;
+        const wide: @Vector(V, u32) = words;
+        return @bitCast(wide << @splat(16));
+    }
     const bh: @Vector(V, BT) = b[offset..][0..V].*;
     return @floatCast(bh);
 }
 
 inline fn loadBScalarAsF32(comptime BT: type, b: []const BT, offset: usize) f32 {
     if (BT == f32) return b[offset];
+    if (BT == Bf16) return @bitCast(@as(u32, b[offset]) << 16);
     return @floatCast(b[offset]);
 }
+
+/// The storage type of BF16 weights: each word is the upper half of an F32.
+pub const Bf16 = u16;
 
 fn sgemmTransBAddSliceGeneric(comptime BT: type, m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const BT, c_out: []f32) void {
     sgemmTransBAddSliceTiled(BT, transb_vector_width, transb_tile.MR, transb_tile.NR, m_start, m_end, n, k, alpha, a, b, c_out);
@@ -520,6 +530,21 @@ pub fn sgemmTransBAddSlice(
     c_out: []f32,
 ) void {
     sgemmTransBAddSliceGeneric(f32, m_start, m_end, n, k, alpha, a, b, c_out);
+}
+
+/// Per-worker compute slice for sgemmTransBBf16Weights: BF16 B vectors
+/// widen to F32 on chip, accumulation in F32.
+pub fn sgemmTransBBf16AddSlice(
+    m_start: usize,
+    m_end: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: []const f32,
+    b: []const Bf16,
+    c_out: []f32,
+) void {
+    sgemmTransBAddSliceGeneric(Bf16, m_start, m_end, n, k, alpha, a, b, c_out);
 }
 
 /// Per-worker compute slice for sgemmTransBF16Weights.  Loads f16 B vectors

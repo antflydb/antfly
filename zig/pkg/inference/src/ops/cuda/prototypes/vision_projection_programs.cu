@@ -17,11 +17,11 @@
 #include <math.h>
 #include "../kernels/row_program.cuh"
 
-__device__ __forceinline__ unsigned short lighton_bf16_rne(float value) {
+__device__ __forceinline__ unsigned short antfly_projection_bf16_rne(float value) {
     const unsigned bits = __float_as_uint(value);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
-extern "C" __global__ void lighton_vision_norm_bf16(
+extern "C" __global__ void antfly_layer_norm_tree256_f32_bf16(
     unsigned short* out, const float* input, const float* gamma, const float* beta,
     unsigned rows, unsigned dim, float eps) {
     const unsigned row = blockIdx.x;
@@ -31,10 +31,10 @@ extern "C" __global__ void lighton_vision_norm_bf16(
     antfly_row_layer_norm<256>(dim, eps, sums, squares,
         [&](unsigned i) { return input[base + i]; },
         [&](unsigned i, float x, float mean, float inverse) {
-            out[base + i] = lighton_bf16_rne((x - mean) * inverse * gamma[i] + beta[i]);
+            out[base + i] = antfly_projection_bf16_rne((x - mean) * inverse * gamma[i] + beta[i]);
         });
 }
-extern "C" __global__ void lighton_vision_bias_gelu_bf16(
+extern "C" __global__ void antfly_bias_gelu_tanh_f32_bf16(
     unsigned short* out, const float* input, const float* bias,
     unsigned count, unsigned dim) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -42,9 +42,9 @@ extern "C" __global__ void lighton_vision_bias_gelu_bf16(
     // The original bias kernel publishes this rounded F32 sum before GELU.
     const float x = __fadd_rn(input[i], bias[i % dim]);
     const float value = 0.5f * x * (1.f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-    out[i] = lighton_bf16_rne(value);
+    out[i] = antfly_projection_bf16_rne(value);
 }
-extern "C" __global__ void lighton_vision_bias_residual_f32(
+extern "C" __global__ void antfly_bias_residual_f32(
     float* out, const float* input, const float* bias, const float* residual,
     unsigned count, unsigned dim) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -76,17 +76,17 @@ extern "C" __global__ void antfly_qkv_rope_two_axis_bf16(
     const unsigned dst = chunk * dim + pair;
     const float ql = packed[src], qr = packed[src + half];
     const float kl = packed[src + width], kr = packed[src + width + half];
-    q[dst] = lighton_bf16_rne(antfly_rotary_component(ql,qr,c,s,false));
-    q[dst + half] = lighton_bf16_rne(antfly_rotary_component(ql,qr,c,s,true));
-    k[dst] = lighton_bf16_rne(antfly_rotary_component(kl,kr,c,s,false));
-    k[dst + half] = lighton_bf16_rne(antfly_rotary_component(kl,kr,c,s,true));
-    v[dst] = lighton_bf16_rne(packed[src + 2 * width]);
-    v[dst + half] = lighton_bf16_rne(packed[src + 2 * width + half]);
+    q[dst] = antfly_projection_bf16_rne(antfly_rotary_component(ql,qr,c,s,false));
+    q[dst + half] = antfly_projection_bf16_rne(antfly_rotary_component(ql,qr,c,s,true));
+    k[dst] = antfly_projection_bf16_rne(antfly_rotary_component(kl,kr,c,s,false));
+    k[dst + half] = antfly_projection_bf16_rne(antfly_rotary_component(kl,kr,c,s,true));
+    v[dst] = antfly_projection_bf16_rne(packed[src + 2 * width]);
+    v[dst + half] = antfly_projection_bf16_rne(packed[src + 2 * width + half]);
 }
 
 // Learned positions use align-corners interpolation in merge-major order.
 // Explicit operations preserve the host reference's F32 rounding boundaries.
-extern "C" __global__ void lighton_vision_learned_positions_f32(
+extern "C" __global__ void antfly_learned_positions_bilinear_merge_f32(
     float* out, const float* input, const void* table,
     unsigned grid_x, unsigned grid_y, unsigned merge, unsigned side,
     unsigned dim, unsigned table_bf16) {

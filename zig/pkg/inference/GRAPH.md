@@ -357,11 +357,12 @@ Whole-model compiled execution has two lifetime layers in the same cache:
 
 Compiled graph backends can now be materialized as offline artifacts rather than only through inline compilation.
 
-CLI surface:
+CLI surface (`compile-artifact` and `run-artifact` are development commands in
+an all-architecture `antfly-inference-dev` build, not the shipped `antfly` CLI):
 
-- `antfly inference compile-artifact <model-dir> <prompt> ...`
-- `antfly inference run-artifact <artifact> <prompt> ...`
-- `antfly inference run-artifact <artifact> --validate`
+- `antfly-inference-dev compile-artifact <model-dir> <prompt> ...`
+- `antfly-inference-dev run-artifact <artifact> <prompt> ...`
+- `antfly-inference-dev run-artifact <artifact> --validate`
 - `antfly inference generate ... --artifact-dir <path>`
 
 Core files:

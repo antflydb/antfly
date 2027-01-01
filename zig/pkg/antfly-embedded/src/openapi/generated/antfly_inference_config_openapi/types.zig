@@ -51,12 +51,15 @@ pub const AudioDiarizationOptions = struct {
     model_identity: ?[]const u8 = null,
     /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -118,6 +121,8 @@ pub const AudioReadMetadata = struct {
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
     /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
+    /// Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels.
+    speakers_dropped: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -127,6 +132,7 @@ pub const AudioReadMetadata = struct {
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
         .{ "speakers_saturated", "speakers_saturated", false },
+        .{ "speakers_dropped", "speakers_dropped", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -186,6 +192,17 @@ pub const AudioReadMetadata = struct {
             },
             .value => |value| {
                 try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers_dropped) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_dropped");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_dropped");
                 try jw.write(value);
             },
         }

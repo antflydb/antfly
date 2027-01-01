@@ -28,6 +28,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c_file = @import("../../../../util/c_file.zig");
+const Sha256 = @import("../../../../util/sha256.zig").Sha256;
 
 pub const schema = "antfly_gemma4_a4b_cuda_prepared_pack/v2";
 pub const default_directory_name = "a4b-cuda-pack-v2";
@@ -162,8 +163,8 @@ fn shardName(buffer: *[32]u8, index: usize) ![]const u8 {
 }
 
 fn digestHex(bytes: []const u8) [64]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);
 }
 
@@ -262,7 +263,7 @@ pub fn write(
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .truncate = false });
         var open = true;
         defer if (open) file.close(io);
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var hasher = Sha256.init(.{});
         for (sources, assignments) |source, assigned| {
             if (assigned != shard_index) continue;
             try file.writeStreamingAll(io, source.bytes);
@@ -271,7 +272,7 @@ pub fn write(
         try file.sync(io);
         file.close(io);
         open = false;
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        var digest: [Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
         shard_digests[shard_index] = std.fmt.bytesToHex(digest, .lower);
         shard_manifest[shard_index] = .{
@@ -387,8 +388,30 @@ pub fn preflightInstalled(
 }
 
 fn checkShardDigest(bytes: []const u8, expected: []const u8, valid: *bool) void {
-    const actual = digestHex(bytes);
+    const release = @import("compute.zig").releaseUploadedPages();
+    const actual = mappedShardDigestHex(bytes, mapped_digest_window, release);
     valid.* = std.ascii.eqlIgnoreCase(&actual, expected);
+}
+
+const mapped_digest_window = 64 * 1024 * 1024;
+
+/// Hash a mapped shard window by window. With `release`, each hashed window
+/// drops its page-table entries: hashing the whole mapping otherwise left
+/// every shard (12 GB for A4B) in the process's resident set until the load
+/// finished. The clean pages stay in the page cache for the upload that
+/// reads them next.
+fn mappedShardDigestHex(bytes: []const u8, window: usize, release: bool) [64]u8 {
+    var hasher = Sha256.init(.{});
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const chunk = bytes[offset..@min(bytes.len, offset + window)];
+        hasher.update(chunk);
+        if (release) c_file.MmapRegion.adviseBytesDontNeed(chunk);
+        offset += chunk.len;
+    }
+    var digest: [Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 // Each digest covers the exact mapping published to CUDA. The caller hashes
@@ -586,6 +609,7 @@ pub fn prefetchInstalled(
 }
 
 test "prepared pack validates source identity geometry bounds and shards" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -646,13 +670,27 @@ test "prepared pack validates source identity geometry bounds and shards" {
 }
 
 test "prepared pack digest helper is stable" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqualStrings(
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         &digestHex("abc"),
     );
 }
 
+test "prepared pack mapped digest matches the whole-buffer digest across windows" {
+    try built_architectures.skipUnless(.gpt);
+    const payload = try std.testing.allocator.alloc(u8, 3 * 4096 + 17);
+    defer std.testing.allocator.free(payload);
+    for (payload, 0..) |*byte, index| byte.* = @truncate(index *% 31 +% (index >> 7));
+    const whole = digestHex(payload);
+    for ([_]usize{ 1, 4096, 5000, payload.len, payload.len + 1 }) |window| {
+        try std.testing.expectEqualStrings(&whole, &mappedShardDigestHex(payload, window, false));
+    }
+    try std.testing.expectEqualStrings(&digestHex(""), &mappedShardDigestHex("", 4096, false));
+}
+
 test "prepared pack hot load rejects corruption outside sampled identity windows" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -697,3 +735,5 @@ test "prepared pack hot load rejects corruption outside sampled identity windows
         load(allocator, root, source_path, geometry),
     );
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

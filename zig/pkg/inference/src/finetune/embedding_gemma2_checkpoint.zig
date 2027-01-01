@@ -24,7 +24,7 @@ const compat = @import("../io/compat.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const safetensors = @import("../models/safetensors.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
-const fs_support = @import("embedding_gemma2_fs.zig");
+const fs_support = @import("checkpoint_publication.zig");
 
 pub const format = "antfly.embeddinggemma2.checkpoint/v1";
 pub const tensor_file_name = "training.safetensors";
@@ -141,10 +141,7 @@ pub fn saveAtomic(allocator: std.mem.Allocator, output_dir: []const u8, state: S
     const state_path = try std.fs.path.join(allocator, &.{ staging.path, state_file_name });
     defer allocator.free(state_path);
     try writeSynced(state_path, json.written());
-    try syncDir(staging.path);
-    if (control) |active| try active.check();
-    try staging.publish(output_dir);
-    try syncDir(std.fs.path.dirname(output_dir) orelse ".");
+    try staging.publishSynced(output_dir, control);
 }
 
 pub fn loadValidated(allocator: std.mem.Allocator, dir: []const u8, expected: Expected, max_host_bytes: u64, control: ?Control) !Loaded {
@@ -279,12 +276,6 @@ fn writeSynced(path: []const u8, data: []const u8) !void {
     defer file.close(io);
     try file.sync(io);
 }
-fn syncDir(path: []const u8) !void {
-    var dir = try compat.cwd().openDir(compat.io(), path, .{ .iterate = true });
-    defer dir.close(compat.io());
-    const file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-    try file.sync(compat.io());
-}
 fn sha256FileHex(allocator: std.mem.Allocator, path: []const u8, control: ?Control) ![]u8 {
     var file = try compat.cwd().openFile(compat.io(), path, .{});
     defer file.close(compat.io());
@@ -313,6 +304,7 @@ fn expectedFor(state: State, specs: []const TensorSpec) Expected {
 }
 
 test "EG2 checkpoint round trips and refuses overwrite" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -333,6 +325,7 @@ test "EG2 checkpoint round trips and refuses overwrite" {
 }
 
 test "EG2 checkpoint rejects checksum corruption and partial directory" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -360,6 +353,7 @@ test "EG2 checkpoint rejects checksum corruption and partial directory" {
 }
 
 test "EG2 checkpoint validates snapshot before publication" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const shape = [_]usize{1};
     const nan = [_]f32{std.math.nan(f32)};
     const tensors = [_]Tensor{.{ .name = "language_model.x.lora_A.weight", .data = &nan, .shape = &shape }};
@@ -370,6 +364,7 @@ test "EG2 checkpoint validates snapshot before publication" {
 }
 
 test "EG2 checkpoint cancellation publishes nothing" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Cancel = struct {
         fn check(_: ?*anyopaque) !void {
             return error.Cancelled;
@@ -388,3 +383,5 @@ test "EG2 checkpoint cancellation publishes nothing" {
     try std.testing.expectError(error.Cancelled, saveAtomic(allocator, path, testState(), &tensors, 1024, .{ .check_fn = Cancel.check }));
     try std.testing.expectError(error.FileNotFound, compat.cwd().access(compat.io(), path, .{}));
 }
+
+const built_architectures = @import("../architectures/built.zig");

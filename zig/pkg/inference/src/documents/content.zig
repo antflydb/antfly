@@ -17,6 +17,7 @@
 //! excluded; exact comparison retains geometry and identity, while corroboration
 //! compares content and table topology independently of generated IDs/boxes.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const c = @import("contract.zig");
 const executor = @import("executor.zig");
 const ir = @import("representation.zig");
@@ -509,7 +510,7 @@ test "document owner indexing releases scratch after every allocation failure an
             try std.testing.expect(try sameEvidence(backing, value, value));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
     const regions = [_]c.Region{.{ .id = 42, .text = "caption" }};
     const value = executor.Candidate{ .text = "caption", .regions = &regions };
     try std.testing.expect(try sameEvidence(std.testing.failing_allocator, value, value));
@@ -621,5 +622,5 @@ test "document logical table indexing cleans up every allocation failure" {
             try std.testing.expect(try sameEvidence(backing, .{ .text = "caption", .regions = &regions }, .{ .text = "caption", .regions = &regions, .tables = &projected }));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }

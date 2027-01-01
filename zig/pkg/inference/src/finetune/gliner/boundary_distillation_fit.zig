@@ -338,6 +338,7 @@ pub fn fit(a: Allocator, source: Source, teacher: distillation.Teacher, options:
 }
 
 test "neck fit recovers an exact affine map and reports its explained variance" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const hidden = 3;
     var accumulator = try Accumulator.init(a, hidden);
@@ -374,7 +375,10 @@ test "neck fit recovers an exact affine map and reports its explained variance" 
 }
 
 test "neck fit requires an identity starting neck" {
+    try built_architectures.skipUnless(.gliner);
     try requireIdentity(&.{ 1, 0, 0, 1 }, &.{ 0, 0 }, 2);
     try std.testing.expectError(error.BoundaryNeckFitNeedsIdentity, requireIdentity(&.{ 1, 0.5, 0, 1 }, &.{ 0, 0 }, 2));
     try std.testing.expectError(error.BoundaryNeckFitNeedsIdentity, requireIdentity(&.{ 1, 0, 0, 1 }, &.{ 0, 1 }, 2));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

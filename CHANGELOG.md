@@ -172,14 +172,31 @@ with the series overview above and are not a complete version-by-version record
 of 0.3. Changes must be assigned to their release tags before publishing final
 versioned notes.
 
+- **CUDA route environment switches removed** — CUDA kernels and routes no
+  longer have environment overrides; each case has one route.
+  `ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION` and
+  `ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE` (documented since 0.3.0) are gone
+  along with the undocumented route, tuning and trace switches.
+  `ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY` still selects the cuDNN library.
+
+- **CUDA toolkit refresh** — native CUDA kernels are built with CUDA 13.5 and
+  every shipped PTX with CUDA 13.0, so CUDA builds need an R580 or newer driver
+  (Driver API 13.0). The GLiNER2.5 resident-CUDA training kernels are part of
+  that rebuild: an in-progress resident-CUDA GLiNER2.5 fine-tune started on an
+  earlier release cannot resume from its saved training state on this release
+  and has to restart. Finished and exported models are unaffected.
+
+- **GLiDE removed** — Fastino GLiDE support is removed: typed decisions, the
+  CUDA, Metal and browser runtimes, the mail demo's local classification and
+  GLiDE fine-tuning. Perplexity Decider v1.2 keeps the decision readout.
+
 - **GLiDE typed decisions** — Fastino `GLiDE-0.4B`, `GLiDE-0.8B` and
   `GLiDE-2B` checkpoints serve through `/ai/v1/decisions` and appear under
   deciders, loaded from their Hugging Face download unchanged. All run natively
   on Metal and the 0.4B also runs on CPU; prompts and token ids match the Python
   reference byte for byte. On an M4, requests run 1.3–2× (0.4B), 2.1–4.8× (0.8B)
   and 1.4–2.4× (2B) faster than Python transformers. Decoder prompt length is
-  bounded by the scratch budget (`--scratch-budget-mb`). See the
-  [GLiDE guide](docs/guides/models/glide.mdx).
+  bounded by the scratch budget (`--scratch-budget-mb`).
 
 - **Cascade agreement guards** — later decider stages can require matching votes
   before acceptance. Disagreed or unverified checks abstain, preserve raw evidence

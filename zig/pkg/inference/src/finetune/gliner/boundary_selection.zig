@@ -429,6 +429,7 @@ const test_input = QueryInput{ .batch = 1, .queries = 1, .proposals = 4, .spans 
 const test_gold = Gold{ .batch = 1, .queries = 1, .capacity = 2, .spans = &.{ .{ .start = 2, .end = 3 }, .{ .start = 0, .end = 1 } }, .valid = &.{ true, true } };
 
 test "boundary training selection retains injected gold and deterministic predicted identities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var result = try assembleQueryCandidates(a, test_input, test_gold, .{ .phase = .training, .capacity = 3 });
     defer result.deinit();
@@ -447,6 +448,7 @@ test "boundary training selection retains injected gold and deterministic predic
 }
 
 test "boundary training selection evaluation cannot consume gold injection or draws" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var baseline = try assembleQueryCandidates(a, test_input, null, .{ .phase = .evaluation, .capacity = 2 });
     defer baseline.deinit();
@@ -463,6 +465,7 @@ test "boundary training selection evaluation cannot consume gold injection or dr
 const test_document = DocumentInput{ .batch = 1, .queries = 2, .proposals = 4, .spans = &test_spans, .global_scores = &.{ 1, 2, 3, 0 }, .valid = &.{ true, true, true, false }, .query_scores = &.{ 9, 1, 9, 0, 1, 9, 1, 0 }, .query_mask = &.{ true, true }, .word_counts = &.{3}, .min_pool_per_query = 1 };
 const test_document_gold = Gold{ .batch = 1, .queries = 2, .capacity = 1, .spans = &.{ .{ .start = 2, .end = 3 }, .{ .start = 0, .end = 1 } }, .valid = &.{ true, true } };
 test "boundary training selection document quotas share candidates and preserve cross-query gold" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var result = try assembleDocumentPool(a, test_document, test_document_gold, .{ .phase = .training, .capacity = 3 });
     defer result.deinit();
@@ -486,10 +489,12 @@ fn allocationLifecycle(a: Allocator) !void {
     defer document_.deinit();
 }
 test "boundary training selection releases allocations on all failure points" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, allocationLifecycle, .{});
 }
 
 test "boundary training selection validates limits masks cancellation and empty shapes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const Cancel = struct {
         fn check(_: ?*anyopaque) !void {
@@ -514,3 +519,5 @@ test "boundary training selection validates limits masks cancellation and empty 
     defer empty.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.spans.len);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

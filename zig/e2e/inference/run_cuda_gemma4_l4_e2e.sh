@@ -207,9 +207,7 @@ nvcc --version
 
 (
   cd "$inference_dir"
-  "$zig_bin" build quant-kernel-codegen \
-    -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 \
-    -Doptimize=fast -- --check
+  "$zig_bin" build tile-kernel-codegen -- --check
   bash scripts/regen-cuda-artifacts.sh --check --all
   "$zig_bin" build -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 \
     -Doptimize=fast -j4
@@ -219,9 +217,6 @@ require_file "ANTFLY_BIN" "$antfly_bin"
 (
   cd "$inference_dir"
   "$antfly_bin" cuda-info --smoke
-  "$zig_bin" build quant-kernel-cuda-ffn-diff \
-    -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 \
-    -Doptimize=fast -- --json
   python3 scripts/gemma4/validate_gemma4_cuda_candidate.py \
     --kernel-id cuda.attention.gqa.decode.score_prework \
     --qualification-profile screening \
@@ -351,8 +346,6 @@ if [[ "$mode" == "nightly" ]]; then
     export ANTFLY_GEMMA4_MTP_UNSAFE_TARGET_REPLAY=0
     export ANTFLY_GEMMA4_MTP_VERIFY_DEVICE_RESULT=1
     export ANTFLY_GEMMA4_MTP_PREPROJECT_FUSION=1
-    export ANTFLY_GEMMA4_MTP_MASKED_SELECT_FUSION=0
-    export ANTFLY_GEMMA4_MTP_MASKED_SELECT_HIDDEN_FUSION=0
     export ANTFLY_GEMMA4_MTP_ADAPTIVE_K=1
     export ANTFLY_GEMMA4_MTP_AUTO_MAX_K=1
     export ANTFLY_GEMMA4_MTP_AUTO_COST_PROBE_ROUNDS=16

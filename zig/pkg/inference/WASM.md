@@ -386,15 +386,13 @@ For browser worker-mode WebGPU, serve `pkg/inference/web` with COOP/COEP headers
 
 **Projector support status:** the web runtime now has in-memory GGUF projector plumbing too: `tensor_store.GgufStore` can own GGUF bytes directly, the web runtime has projector handle slots, `projector_format` can classify projector bytes without a filesystem path, and `InferenceWeb` exposes direct-mode projector helpers:
 - `loadProjectorGguf(...)` / `unloadProjector(...)`
-- `gptProjectorVisionEncode(...)` for external Gemma 3 projector image tokens
 - `gptProjectorImageEncode(...)` for external Gemma 4 image projectors
 - `gptProjectorAudioEncode(...)` for external Gemma 4 audio projectors
 - `gptGenerateMultimodalGemma4(...)` for projector-backed Gemma 4 image/audio multimodal prefill + decode
 
-Those projector helpers are now wired through the web worker path too, so `InferenceWeb({ worker: true })` can load projector GGUFs and run projector-backed Gemma 3 / Gemma 4 multimodal encode + generation RPCs instead of being limited to direct mode.
+Those projector helpers are now wired through the web worker path too, so `InferenceWeb({ worker: true })` can load projector GGUFs and run projector-backed Gemma 4 multimodal encode + generation RPCs instead of being limited to direct mode.
 
 `web/index.html` now uses that surface for local discovered GGUF bundles with external `mmproj` sidecars:
-- external Gemma 3 projector + image generation
 - external Gemma 4 image-projector + image generation
 - external Gemma 4 audio-projector + audio generation
 - external Gemma 4 image+audio projector + combined multimodal generation
@@ -783,23 +781,6 @@ No decoder KV cache — full recompute per step. Correctness first.
 
 **E2E test:** `web/test-t5-wasm.mjs` — load T5-small, encoder forward, decoder forward (single step), greedy generation (5 tokens).
 
-### Vision-Language Models (Gemma3 Multimodal)
-Image understanding + text generation in the browser.
-
-**Three JS-orchestrated stages:**
-1. **Image preprocess** (JS): `preprocessImageBrowser()` — canvas resize + normalize → CHW f32
-2. **Vision encode** (WASM): `gpt_vision_encode()` — SigLIP tower → projected image embeddings
-3. **Multimodal decode** (WASM): Embed tokens, inject image features at placeholder positions, build bidirectional attention mask for image segments, run GPT forward
-
-**WASM exports:**
-- `gpt_vision_encode(model, pixel_values, len, batch, out)` — runs `gemma3_vision.encodeProjectedImageTokens()`
-- `gpt_forward_multimodal(model, ids, img_emb, offsets, batch, seq, out)` — embed + scale + inject images + attention mask + `forwardFromEmbeddings()`
-- `gpt_forward_cached_multimodal(model, cache, ids, img_emb, offsets, batch, seq, out)` — same with KV cache for generation
-
-**JS API:** `gptVisionEncode()`, `gptForwardMultimodal()`, `gptForwardCachedMultimodal()`, `gptGenerateMultimodal()` (prefill with images, then standard decode loop)
-
-**E2E test:** `web/test-gemma3-vision-wasm.mjs` — export checks, image preprocessing, vision encode, multimodal forward, cached generation (gracefully handles models too large for 4GB WASM).
-
 ### T5 Decoder KV Cache
 O(1) per-token T5 decoding instead of O(n²) full recompute.
 
@@ -870,11 +851,6 @@ GPU-accelerated RMSNorm and LayerNorm for large hidden dimensions.
 
 **New externs:** `gpu_rms_norm`, `gpu_layer_norm`
 
-### Gemma3 Q4_0 Validation
-End-to-end test for Gemma3-2B with Q4_0 GGUF weights.
-
-**E2E test:** `web/test-gemma3-q4-wasm.mjs` — load Gemma3-2B Q4_0 GGUF via `load_model_gpt_gguf`, cached forward pass, 32-token greedy generation, token validity checks.
-
 ### Bug Fix: f16 Weight Support in Conv/Attention Ops
 
 Fixed out-of-bounds crashes when running models stored as float16 (e.g., Florence-2). Multiple ops in `wasm_compute.zig` accessed weight data via `toBuf(ct).data` which returns an empty slice for f16 weights. Changed all affected ops to use `toBuf(ct).viewF32(allocator)` which properly handles f16→f32 conversion.
@@ -932,9 +908,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/test-florence-wasm.mjs` | E2E test: Florence-2 encoder + decoder + greedy decode loop |
 | `web/test-gpt-wasm.mjs` | E2E test: GPT-2 model load + forward pass + multi-step greedy generation |
 | `web/test-t5-wasm.mjs` | E2E test: T5-small encoder + decoder + greedy generation |
-| `web/test-gemma3-vision-wasm.mjs` | E2E test: Gemma3 vision encode + multimodal forward + cached generation |
 | `web/test-mt5-wasm.mjs` | E2E test: mT5-small encoder + decoder + greedy generation |
-| `web/test-gemma3-q4-wasm.mjs` | E2E test: Gemma3-2B Q4_0 GGUF load + cached forward + greedy generation |
 | `web/shaders/generated/tile_rms_norm.wgsl` | Generated RMSNorm: tree reduction, 256-thread workgroups, 4-binding layout |
 | `web/shaders/generated/tile_layer_norm.wgsl` | Generated two-pass LayerNorm, 256-thread workgroups, 5-binding layout |
 
@@ -1008,9 +982,6 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `t5_reset_kv_cache` | Reset T5 KV cache for new sequence |
 | `t5_free_kv_cache` | Free T5 KV cache memory |
 | `gpt_truncate_kv_cache` | Truncate GPT KV cache to given length (for speculative decoding rollback) |
-| `gpt_vision_encode` | Gemma3 vision tower → projected image embeddings |
-| `gpt_forward_multimodal` | GPT forward with injected image embeddings + bidirectional attention mask |
-| `gpt_forward_cached_multimodal` | Same with KV cache (prefill with images) |
 | `unload_model` / `unload_tokenizer` | Free resources |
 
 ## Ops Implemented in wasm_compute.zig
@@ -1048,7 +1019,6 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | Safari WebGPU gaps | WASM SIMD works everywhere — WebGPU is optional acceleration. |
 | Worker mode requires COOP/COEP | `SharedArrayBuffer` needs cross-origin isolation headers. Without them, fall back to direct mode (SIMD only). |
 | Attention shader max seq_len 512 | Shared memory limit in WGSL. Falls back to WASM SIMD for longer sequences. GQA cached attention supports up to 2048 KV tokens. |
-| Gemma3-4B too large for WASM | BF16 weights (~8 GB) exceed 4 GB WASM address space. Requires quantized (Q4_0/Q8_0) weights or a smaller vision-language model. |
 | I64 tensors in SafeTensors | Some models (CLAP) contain I64 index tables. Skipped during weight loading with `catch continue`. |
 
 ## Dual wasm32/wasm64 Architecture
@@ -1227,14 +1197,12 @@ That keeps the current `wasm32` path stable while creating a real seam for futur
 18. ~~**WebGPU GQA attention**~~ ✅ Done — GPU-accelerated grouped-query attention
 19. ~~**GPU-resident KV cache**~~ ✅ Done — persistent GPU buffers, incremental K/V upload
 20. ~~**T5 encoder-decoder**~~ ✅ Done — relative position bias, cross-attention, encode/decode exports
-21. ~~**Vision-language (Gemma3)**~~ ✅ Done — vision encode, multimodal forward, image injection
 22. ~~**T5 decoder KV cache**~~ ✅ Done — O(1) decode with self-attention + cross-attention caching
 23. ~~**Q5_K / Q6_K GPU shaders**~~ ✅ Done — tiled dequant+matmul for k-quant models
 24. ~~**mT5 validation**~~ ✅ Done — multilingual T5 works with existing T5 architecture
 25. ~~**Speculative decoding**~~ ✅ Done — KV cache truncation + draft/verify JS loop
 26. ~~**Batched generation**~~ ✅ Done — independent KV caches per sequence, JS-managed
 27. ~~**WebGPU norms/activations**~~ ✅ Done — RMSNorm + LayerNorm shaders with threshold dispatch
-28. ~~**Gemma3 Q4_0 validation**~~ ✅ Done — end-to-end generation with quantized GGUF
 
 ### What's Next
 
@@ -1244,7 +1212,7 @@ That keeps the current `wasm32` path stable while creating a real seam for futur
 | **Streaming tokenizer** | Progressive token output for long documents | Low — expose partial decode from `lib/tokenizer/` |
 | **mBART architecture** | Multilingual translation with BART-style model (learned pos embeddings, LayerNorm, bias) | Medium — needs separate `bart.zig` architecture |
 | **WebTransport model streaming** | Server-push model weights over WebTransport for faster load | Medium — replaces fetch-based streaming, needs server support |
-| **WASM 64-bit memory** | Break 4GB limit for large models (Gemma3-4B BF16) | Target-selection + profile plumbing landed; JS host ABI plus SafeTensors/GGUF streaming, GGUF config inference, non-streamed GGUF tokenizer loading, and streamed GGUF metadata extraction/installation are in, but large-model browser bring-up is still required |
+| **WASM 64-bit memory** | Break 4GB limit for large models (multi-GB BF16 checkpoints) | Target-selection + profile plumbing landed; JS host ABI plus SafeTensors/GGUF streaming, GGUF config inference, non-streamed GGUF tokenizer loading, and streamed GGUF metadata extraction/installation are in, but large-model browser bring-up is still required |
 | **Fused GPU norm+matmul** | Chain norm → matmul in a single GPU pass without intermediate download | Medium — custom shader, only worthwhile for dim >= 4096 |
 
 ### GPU-Resident Weight Direction
@@ -1311,8 +1279,6 @@ The current Electron shell is intentionally thin. It exists to give the existing
    - `node --max-old-space-size=4096 web/test-gpt-wasm.mjs` — GPT-2 model load + forward pass + greedy generation + KV cache + weight streaming
    - `node --max-old-space-size=4096 web/test-t5-wasm.mjs` — T5-small encoder + decoder + greedy generation + cached generation
    - `node --max-old-space-size=4096 web/test-mt5-wasm.mjs` — mT5-small encoder + decoder + greedy generation
-   - `node --max-old-space-size=8192 web/test-gemma3-vision-wasm.mjs` — Gemma3 vision encode + multimodal forward + cached generation
-   - `node --max-old-space-size=4096 web/test-gemma3-q4-wasm.mjs` — Gemma3-2B Q4_0 GGUF load + cached forward + generation
    - `node web/test-model-discovery.mjs` — local `~/.antfly/inference/models` bundle discovery/classification coverage for GGUF + `mmproj`, HF GPT/T5/Whisper/GLiNER/REBEL/encoder/CLIP, and unsupported HF bundles
    - `node web/test-page-behavior.mjs` — page-level multimodal action-label, media-availability, prompt-expansion, and integrated image-offset logic coverage
    - `node web/test-page-controller.mjs` — page-level source-mode and load-button/controller-state coverage for local bundles vs remote GGUF URL mode
@@ -1320,7 +1286,7 @@ The current Electron shell is intentionally thin. It exists to give the existing
    - `node web/test-page-summary.mjs` — page-level load-summary coverage for metrics, large-model warnings, projector readiness, chat-template/raw-prompt notices, and task-mode warnings including extraction/relation/transcription
    - `node web/test-extraction-support.mjs` — GLiNER page-helper coverage for tokenizer special-token parsing, label normalization, and runtime option derivation
    - `node web/test-relation-support.mjs` — REBEL page-helper coverage for relation-config defaults, generated-triplet parsing, and structured relation output conversion
-   - `node web/test-projector-wasm.mjs` — projector export coverage plus worker-mode RPC dispatch and Gemma4 cached multimodal generation-wrapper checks for the external Gemma3/Gemma4 browser multimodal path
+   - `node web/test-projector-wasm.mjs` — projector export coverage plus worker-mode RPC dispatch and Gemma4 cached multimodal generation-wrapper checks for the external Gemma 4 browser multimodal path
 5. **Focused backend unit tests**:
    - `zig build test-wasm-compute -Dskip-openapi=true` — targeted `wasm_compute` tests for backend ops, integer-token handoff, sampling, prepared decoder-runtime slots, and dense FFN residual coverage
    - `zig build test-web-projector` — focused projector store/runtime-handle tests in normal package context

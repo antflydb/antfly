@@ -34,6 +34,8 @@ pub const Adapter = struct {
     a: Buffer,
     b: Buffer,
     gradients: lora.ParameterGradients,
+    /// Effective BF16 weight already includes both adapter factors.
+    merged: ?Buffer = null,
 
     fn factors(self: Adapter) lora.Factors {
         return .{ .a = self.a, .b = self.b };
@@ -178,7 +180,7 @@ pub const Workspace = struct {
         self.storage.free(self.ctx);
     }
 
-    fn get(self: *const Workspace, temp: Temp) Buffer {
+    pub fn get(self: *const Workspace, temp: Temp) Buffer {
         return self.temps.get(temp);
     }
 
@@ -255,7 +257,7 @@ pub const Workspace = struct {
             .rank_gradient = self.get(.dz),
             .workspace = self.get(.blas),
             .weights = p.adapter.gradients,
-            .input = self.get(.adapter_input),
+            .input = if (p.adapter.merged == null) self.get(.adapter_input) else .{},
         });
         if (comptime @import("builtin").is_test) {
             if (self.projection_trace) |trace| {
@@ -268,8 +270,8 @@ pub const Workspace = struct {
                 });
             }
         }
-        try self.frozenLinear(blas, p.output, upstream, p.weight, self.rows, p.in_dim, p.out_dim);
-        try self.math.accumulateF32(self.ctx, p.output, self.get(.adapter_input), n);
+        try self.frozenLinear(blas, p.output, upstream, p.adapter.merged orelse p.weight, self.rows, p.in_dim, p.out_dim);
+        if (p.adapter.merged == null) try self.math.accumulateF32(self.ctx, p.output, self.get(.adapter_input), n);
     }
 
     fn normalizedVjp(self: *Workspace, layer: *const attention.Layer, raw: Buffer, upstream: Buffer, comptime key: weights.Weight) !void {

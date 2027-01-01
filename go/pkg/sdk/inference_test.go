@@ -1183,6 +1183,34 @@ func TestInferenceRequests_PreserveDeveloperInstructions(t *testing.T) {
 	}
 }
 
+func TestGenerateWithMemoryModule(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/ai/v1/generate", r.URL.Path)
+		var req oapi.InferenceGenerateRequest
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.NotNil(t, req.MemoryModule) {
+			return
+		}
+		assert.Equal(t, "lab/g", req.Model)
+		assert.Equal(t, "lab/m", req.MemoryModule.Model)
+		assert.Equal(t, "lab/e", req.MemoryModule.Embedder)
+		assert.Equal(t, []oapi.InferenceMemoryModulePassage{{Id: "p1", Text: "Jo holds the key."}}, req.MemoryModule.Passages)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"id","object":"chat.completion","model":"lab/g","created":0,"choices":[{"message":{"role":"assistant","content":"Jo"},"index":0,"finish_reason":"stop"}],"usage":{"completion_tokens":1,"prompt_tokens":7,"total_tokens":8},"citations":[{"passage_id":"p1","start_byte":0,"end_byte":2,"text":"Jo"}],"memory_diagnostics":{"model":"lab/m","embedder":"lab/e","abstained":false,"context_source":"supplied_documents"}}`)
+	}))
+	defer server.Close()
+	client, err := NewInferenceClient(server.URL, nil)
+	require.NoError(t, err)
+	defer client.Close()
+	result, err := client.Generate(context.Background(), "lab/g", []oapi.InferenceChatMessage{NewUserMessage("Who holds the key?")}, &GenerateConfig{
+		MemoryModule: &oapi.InferenceMemoryModuleOptions{Model: "lab/m", Embedder: "lab/e", Passages: []oapi.InferenceMemoryModulePassage{{Id: "p1", Text: "Jo holds the key."}}},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Citations, 1)
+	assert.Equal(t, "p1", result.Citations[0].PassageId)
+	require.NotNil(t, result.MemoryDiagnostics)
+	assert.Equal(t, "lab/m", result.MemoryDiagnostics.Model)
+}
+
 func TestInferenceGenerateRequest_OmitsSamplingAndSpeculationDefaults(t *testing.T) {
 	encoded, err := json.Marshal(oapi.InferenceGenerateRequest{
 		Model:    "target",

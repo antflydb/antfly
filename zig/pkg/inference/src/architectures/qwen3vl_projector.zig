@@ -36,103 +36,22 @@ const projector_format = @import("projector_format.zig");
 const projector_common = @import("gemma4_projector.zig");
 const qwen2vl_types = @import("qwen2vl_types.zig");
 const qwen3vl_plan = @import("qwen3vl_plan.zig");
+const vision_encoder = @import("vision_encoder_ops.zig");
+const plan_mod = @import("../plan/root.zig");
 const gpt_arch = @import("gpt.zig");
 const gpt_config = @import("../models/gpt.zig");
 
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
-/// Own the frame before releasing tensors retained across vision blocks.
-/// The caller keeps the current output; this group owns only predecessors.
-const VisionFrameGroup = struct {
-    cb: *const ComputeBackend,
-    blocks: usize,
-    streamed: bool = false,
-    frame: submission.Scope,
-    completion: submission.Pending,
-    held: [4]?CT = @splat(null),
-    count: usize = 0,
-    pending: [4]?CT = @splat(null),
-    pending_count: usize = 0,
-    submits: usize = 0,
-    waits: usize = 0,
-    overlaps: usize = 0,
-
-    const submission = @import("../execution/submission.zig");
-
-    fn init(cb: *const ComputeBackend, blocks: usize, streamed: bool) VisionFrameGroup {
-        return .{ .cb = cb, .blocks = blocks, .streamed = streamed, .frame = .{ .backend = cb }, .completion = .{ .backend = cb } };
-    }
-
-    fn begin(self: *@This(), enabled: bool) !void {
-        if (self.frame.owns) return;
-        if (self.streamed and !self.completion.active and self.cb.decoderRuntimeHasSubmittedFrame())
-            return error.PreparedVisionUnavailable;
-        self.frame = if (enabled and self.streamed)
-            try submission.Scope.beginPipelined(self.cb)
-        else
-            try submission.Scope.beginIfNeeded(self.cb, enabled);
-        if (self.streamed and !self.frame.owns) return error.PreparedVisionUnavailable;
-        if (self.frame.owns and self.completion.active) self.overlaps += 1;
-    }
-
-    fn release(self: *@This()) void {
-        for (self.held[0..self.count]) |tensor| self.cb.free(tensor.?);
-        self.count = 0;
-    }
-
-    fn releasePending(self: *@This()) void {
-        for (self.pending[0..self.pending_count]) |tensor| self.cb.free(tensor.?);
-        self.pending_count = 0;
-    }
-
-    fn wait(self: *@This()) !void {
-        if (!self.completion.active) return;
-        try self.completion.wait();
-        self.waits += 1;
-        self.releasePending();
-    }
-
-    fn finishBlock(self: *@This(), previous: CT, last: bool) !void {
-        if (!self.frame.owns) {
-            self.cb.free(previous);
-            return;
-        }
-        self.held[self.count] = previous;
-        self.count += 1;
-        if (self.count == self.blocks or last) {
-            if (self.streamed) {
-                // The active group's commands are encoded while its producer
-                // executes. Drain that producer before rotating either bank.
-                try self.wait();
-                try self.frame.submitInto(&self.completion);
-                @memcpy(self.pending[0..self.count], self.held[0..self.count]);
-                self.pending_count = self.count;
-                self.count = 0;
-                self.submits += 1;
-                if (last) try self.wait();
-            } else {
-                try self.frame.finish();
-                self.submits += 1;
-                self.release();
-            }
-        }
-    }
-
-    fn deinit(self: *@This()) void {
-        self.frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
-        // The active group's input can be an output of the submitted group.
-        // Neither set may retire before that producer completes, even on error.
-        self.completion.wait() catch {
-            if (self.completion.active) platform.inference_process_supervisor.restartWorker();
-        };
-        self.releasePending();
-        self.release();
-    }
-};
-
 fn qwen3VlProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE");
+}
+
+/// Stage wall times for one image without the profile mode's execution
+/// restrictions: `ANTFLY_QWEN3VL_HOST_TIMING=1` prints one line per image.
+fn qwen3VlHostTimingEnabled() bool {
+    return platform.env.getenvBool("ANTFLY_QWEN3VL_HOST_TIMING");
 }
 
 fn monotonicNowNs() u64 {
@@ -155,7 +74,22 @@ fn profileLap(enabled: bool, started_at: *u64) u64 {
 /// One source of truth for multimodal scheduler and process-wide admission.
 /// Qwen3-VL probes encoded image headers and applies the exact smart-resize
 /// geometry used by its projector; no image is decoded or projected here.
-pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_config.Config) !Limits {
+/// Merged vision tokens one page may encode. Metal and CUDA run the
+/// checkpoint's own maximum (16,384 merged tokens, 65,536 patches): Metal's
+/// packed attention and CUDA's tensor-core attention both stream over keys,
+/// and the projections and MLP run in row chunks above 16,384 patches. The
+/// generic backend keeps the 4,096 cap its attention is qualified for.
+pub const max_page_merged_tokens: usize = 16_384;
+pub const backend_page_merged_tokens_default: usize = 4096;
+
+pub fn pageMergedTokenCap(backend: AdmissionBackend) usize {
+    return switch (backend) {
+        .metal, .cuda => max_page_merged_tokens,
+        .generic => backend_page_merged_tokens_default,
+    };
+}
+
+pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_config.Config, backend: AdmissionBackend) !Limits {
     if (config.family != .qwen3_5) return .{};
     const prep = try qwen2vl_types.loadPreprocessorConfig(allocator, model_dir);
     if (prep.patch_size != config.vision_patch_size or prep.merge_size != config.vision_spatial_merge_size or
@@ -165,14 +99,18 @@ pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u
         !std.math.approxEqAbs(f32, prep.rescale_factor, 1.0 / 255.0, 1e-9) or
         !std.mem.eql(f32, &prep.image_mean, &.{ 0.5, 0.5, 0.5 }) or
         !std.mem.eql(f32, &prep.image_std, &.{ 0.5, 0.5, 0.5 })) return error.UnsupportedQwen2VlPreprocessorConfig;
-    // Preserve the shared projector safety cap for high-resolution pages.
-    const max_tokens = @min(try qwen2vl_types.maxImageTokenCount(prep), 4096);
+    var cap = pageMergedTokenCap(backend);
+    if (config.qwen35_vision_page_token_cap != 0) cap = @min(cap, config.qwen35_vision_page_token_cap);
+    const max_tokens = @min(try qwen2vl_types.maxImageTokenCount(prep), cap);
     const factor = @as(usize, prep.patch_size) * prep.merge_size;
     const min_tokens = @max(@as(usize, 4), @as(usize, prep.min_pixels) / (factor * factor));
     return .{ .min_merged_tokens = min_tokens, .max_merged_tokens = max_tokens, .hard_max_merged_tokens = max_tokens };
 }
 
 pub const Limits = struct {
+    /// Qwen rejects undersized/extreme-aspect inputs. Decider smart-resizes any
+    /// positive dimensions within the encoded, pixel and visual token caps.
+    resize_policy: enum { qwen, decider } = .qwen,
     max_encoded_image_bytes: usize = 64 * 1024 * 1024,
     max_decoded_pixels: usize = 100_000_000,
     max_images: usize = 8,
@@ -207,7 +145,7 @@ pub const Limits = struct {
             self.min_merged_tokens < 4 or self.max_merged_tokens < self.min_merged_tokens or
             self.hard_max_merged_tokens < self.min_merged_tokens or
             self.max_merged_tokens > self.hard_max_merged_tokens or
-            self.max_images > 64 or self.hard_max_merged_tokens > 4096 or
+            self.max_images > 64 or self.hard_max_merged_tokens > max_page_merged_tokens or
             self.metal_frame_blocks == 0 or self.metal_frame_blocks > 4 or
             (self.metal_frame_pipeline and self.metal_frame_blocks > 2))
         {
@@ -270,6 +208,14 @@ pub const AdmissionBackend = enum {
 
     pub fn forBackend(backend: @import("../backends/backends.zig").BackendType) AdmissionBackend {
         return switch (backend) {
+            .cuda => .cuda,
+            .metal => .metal,
+            else => .generic,
+        };
+    }
+
+    pub fn forCompute(cb: *const ComputeBackend) AdmissionBackend {
+        return switch (cb.kind()) {
             .cuda => .cuda,
             .metal => .metal,
             else => .generic,
@@ -439,21 +385,16 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
         const patch_projection = try admissionAdd(try admissionMul(spatial_patch_bytes, 4), hidden_rows);
         backend_scratch = @max(backend_scratch, patch_projection);
     }
-    // Resident blocks reject every host fallback for norm, copies, linear,
-    // activation, residual and SDPA. No S-by-S score tensor can be allocated.
-    // Keep a deliberately loose linear bound even without pool reuse: all
-    // block intermediates <=24H, BF16 projection packs <=3.5H, initial upload
-    // <=H. Existing 7H + this 20H + merge (>=3H) covers >=30H before the
-    // separately charged two SDPA packing banks. Each retained block keeps
-    // the complete intermediate and output allowance.
     const attention_working = if (backend == .cuda and vision_hidden / head_count == 64 and vision_hidden % head_count == 0 and intermediate <= vision_hidden * 4)
         try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(max_patch_tokens, vision_hidden)
-    else if (resident_metal)
-        try admissionMul(hidden_rows, 20)
     else
         try admissionF32Bytes(try admissionMul(try admissionMul(max_patch_tokens, max_patch_tokens), head_count), 1);
     backend_scratch = try admissionAdd(backend_scratch, @max(attention_working, ffn_intermediates));
     backend_scratch = try admissionAdd(backend_scratch, merge_intermediates);
+    // A resident Metal tower is the ops forward, which frees every
+    // intermediate after its last use and has no host fallback (no score
+    // matrix): charge its live set rather than the sums above.
+    if (resident_metal) backend_scratch = try residentOpsForwardBytes(max_patch_tokens, max_visual_tokens, vision_hidden, intermediate, text_hidden, merged_hidden);
     // The Metal producer can retain one packed bank for each of two command
     // buffers through the FFN. Larger fallback pages can follow a supported
     // page in the same epoch; cap their retained prior bank at the true maximum.
@@ -637,12 +578,19 @@ pub const SharedGgufWeights = struct {
     const MetalValue = if (build_options.enable_metal) union(enum) {
         dense: @import("../backends/metal_tensor.zig").MetalTensor,
         quantized: QuantizedStorage,
+        /// `[out][in]` BF16 words of a matrix whose F16 values are all
+        /// exactly BF16 (an F16 export of a BF16 checkpoint), read by the
+        /// BF16 projections as the checkpoint's own tower reads its weights.
+        bf16: []u16,
     } else void;
     const Entry = struct {
         allocator: std.mem.Allocator,
         storage: Native.RetainedHostF32 = undefined,
         metal: ?MetalValue = null,
         values: []f32 = &.{},
+        /// Uploaded into the session's CUDA weights under the tensor's
+        /// name (`loadForCuda`); a request binds it with `getWeight`.
+        cuda: bool = false,
         identity: u64,
         shape: [2]i64,
         rank: usize,
@@ -654,11 +602,17 @@ pub const SharedGgufWeights = struct {
         }
 
         fn deinit(self: *Entry, current: Cleanup) void {
+            if (self.cuda) {
+                self.allocator.free(self.values);
+                self.allocator.destroy(self);
+                return;
+            }
             if (comptime build_options.enable_metal) {
                 if (self.metal) |*metal| {
                     switch (metal.*) {
                         .dense => |*tensor| tensor.deinitWithCleanup(current),
                         .quantized => |*quant| quant.deinit(),
+                        .bf16 => |words| self.allocator.free(words),
                     }
                     self.allocator.destroy(self);
                     return;
@@ -667,7 +621,7 @@ pub const SharedGgufWeights = struct {
             self.storage.release(current);
         }
 
-        fn load(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, metal: ?*const ComputeBackend) !*Entry {
+        fn load(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, metal: ?*const ComputeBackend, bf16_linears: bool) !*Entry {
             const entry = try allocator.create(Entry);
             errdefer allocator.destroy(entry);
             entry.* = .{
@@ -704,6 +658,11 @@ pub const SharedGgufWeights = struct {
             }
             const source = prepared orelse loaded.data;
             if (comptime build_options.enable_metal) if (metal) |cb| {
+                if (bf16_linears and shape.linear) if (try exactBf16(allocator, source)) |words| {
+                    entry.metal = .{ .bf16 = words };
+                    if (prepared) |values| allocator.free(values);
+                    return entry;
+                };
                 if (usesDeviceMatrix(tensor.name, shape)) {
                     entry.metal = .{ .dense = try Metal.uploadSessionProjectorMatrix(cb, source, entry.shape) };
                     if (prepared) |values| allocator.free(values);
@@ -716,13 +675,67 @@ pub const SharedGgufWeights = struct {
             return entry;
         }
 
-        fn bind(self: *Entry, cb: *const ComputeBackend) !CT {
+        fn loadCuda(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, compute: anytype) !*Entry {
+            const entry = try allocator.create(Entry);
+            errdefer allocator.destroy(entry);
+            entry.* = .{
+                .allocator = allocator,
+                .cuda = true,
+                .identity = @import("../execution/source_identity.zig").next(),
+                .shape = .{ shape.rows, shape.columns },
+                .rank = if (shape.columns == 0) 1 else 2,
+            };
+            var loaded = try projector_common.loadTensorF32(store, tensor.name);
+            defer loaded.deinit();
+            const values = try allocator.alloc(f32, loaded.data.len);
+            errdefer allocator.free(values);
+            if (shape.linear and loaded.shape[0] != shape.rows) {
+                const rows: usize = @intCast(shape.rows);
+                const columns: usize = @intCast(shape.columns);
+                if (values.len != rows * columns) return error.InvalidGgufProjector;
+                for (0..rows) |row| for (0..columns) |column| {
+                    values[row * columns + column] = loaded.data[column * rows + row];
+                };
+            } else @memcpy(values, loaded.data);
+            const logical = entry.shape[0..entry.rank];
+            var elements: usize = 1;
+            for (logical) |dim| elements *= @intCast(dim);
+            if (elements != values.len) return error.InvalidGgufProjector;
+            const host = @import("../backends/tensor.zig").Tensor{
+                .name = tensor.name,
+                .data = std.mem.sliceAsBytes(values),
+                .dtype = .f32,
+                .shape = logical,
+                .allocator = allocator,
+                .owns_data = false,
+                .owns_shape = false,
+            };
+            // The tower's matrices are held as BF16 (one copy, read by the
+            // vendor BF16 GEMM, as vLLM keeps the whole model): the Q8_0
+            // copy on the F16 tensor-core kernel ran its 2,204-row
+            // projections at about 5 TFLOP/s.
+            if (shape.linear)
+                try compute.insertBf16WeightFromF32Tensor(try compute.allocator.dupe(u8, tensor.name), &host)
+            else
+                try compute.insertWeightFromTensor(try compute.allocator.dupe(u8, tensor.name), &host);
+            if (std.mem.eql(u8, tensor.name, "v.position_embd.weight")) {
+                entry.values = values;
+            } else allocator.free(values);
+            return entry;
+        }
+
+        fn bind(self: *Entry, cb: *const ComputeBackend, name: []const u8) !CT {
+            if (self.cuda) {
+                if (cb.kind() != .cuda) return error.UnsupportedBackend;
+                return cb.getWeight(name);
+            }
             const shape = self.shape[0..self.rank];
             if (comptime build_options.enable_metal) {
                 if (cb.kind() == .metal) {
                     if (self.metal) |*metal| return switch (metal.*) {
                         .dense => |*tensor| Metal.bindSessionProjectorDense(cb, tensor, self.identity),
                         .quantized => |*quant| Metal.bindSessionProjectorHost(cb, &.{}, shape, quant, self.identity),
+                        .bf16 => |words| Metal.bindSourceBf16Matrix(cb, std.mem.sliceAsBytes(words), @intCast(self.shape[0]), @intCast(self.shape[1]), self.identity, .other),
                     };
                     return Metal.bindSessionProjectorHost(cb, self.values, shape, null, self.identity);
                 }
@@ -758,11 +771,54 @@ pub const SharedGgufWeights = struct {
             if (result.weights.contains(tensor.name)) return error.InvalidProjectorContract;
             const key = try allocator.dupe(u8, tensor.name);
             errdefer allocator.free(key);
-            const entry = try Entry.load(allocator, store, tensor, shape, metal);
+            const entry = try Entry.load(allocator, store, tensor, shape, metal, config.is_qwen35);
             errdefer entry.deinit(.{ .outside_execution = true });
             try result.weights.putNoClobber(allocator, key, entry);
         }
         return result;
+    }
+
+    /// The projector's weights uploaded once into a CUDA session's weights
+    /// (`compute`, its `CudaCompute`), under their GGUF names: matrices as
+    /// BF16 (one device copy, the vendor BF16 GEMM), everything else as F32
+    /// in the logical shape a request binds. Without it every request reopened the GGUF, widened
+    /// each matrix to F32 on the host and uploaded it again (the Qwen3-VL
+    /// reranker's tower took 20 s an image on the GB10, almost all host).
+    /// The position table also stays on the host: requests interpolate it.
+    pub fn loadForCuda(allocator: std.mem.Allocator, path: []const u8, decoder: *const gpt_config.Config, compute: anytype) !SharedGgufWeights {
+        // One sequential read instead of page faults over a cold file: the
+        // tensors were each faulted in at 4 KiB (27 s for 445 MB on the GB10).
+        _ = @import("../util/c_file.zig").readAheadFile(allocator, path) catch 0;
+        const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
+        defer store.tensorStore().deinit();
+        const config = try parseClipConfig(&store.parsed, if (decoder.isQwen35()) decoder else null);
+        if (config.text_hidden != decoder.hidden_size) return error.InvalidGgufProjector;
+        var result = SharedGgufWeights{ .allocator = allocator, .config = config };
+        errdefer result.deinit(.{ .outside_execution = true });
+        const started = monotonicNowNs();
+        var quantized_ns: u64 = 0;
+        for (store.parsed.tensors) |tensor| {
+            const shape = result.shapeFor(tensor.name) orelse continue;
+            if (result.weights.contains(tensor.name)) return error.InvalidProjectorContract;
+            const key = try allocator.dupe(u8, tensor.name);
+            errdefer allocator.free(key);
+            const entry_started = monotonicNowNs();
+            const entry = try Entry.loadCuda(allocator, store, tensor, shape, compute);
+            errdefer entry.deinit(.{ .outside_execution = true });
+            if (tensor.tensor_type.isQuantized()) quantized_ns +|= monotonicNowNs() -| entry_started;
+            try result.weights.putNoClobber(allocator, key, entry);
+        }
+        std.log.info("inference_model_load backend=cuda phase=projector_upload weights={d} elapsed_ms={d} quantized_ms={d}", .{ result.weights.count(), (monotonicNowNs() -| started) / std.time.ns_per_ms, quantized_ns / std.time.ns_per_ms });
+        return result;
+    }
+
+    /// The BF16 words of `values` when every value is exactly a BF16 (its
+    /// low 16 bits are zero), else null.
+    fn exactBf16(allocator: std.mem.Allocator, values: []const f32) !?[]u16 {
+        for (values) |value| if (@as(u32, @bitCast(value)) & 0xffff != 0) return null;
+        const words = try allocator.alloc(u16, values.len);
+        for (values, words) |value, *word| word.* = @intCast(@as(u32, @bitCast(value)) >> 16);
+        return words;
     }
 
     fn useMetalQuantized(tensor: gguf_format.TensorInfo, shape: Shape) bool {
@@ -888,7 +944,7 @@ pub const SharedGgufWeights = struct {
 
     fn bind(self: *const SharedGgufWeights, cb: *const ComputeBackend, name: []const u8) !CT {
         const entry = self.weights.get(name) orelse return error.MissingWeight;
-        return entry.bind(cb);
+        return entry.bind(cb, name);
     }
 
     pub fn encode(self: *const SharedGgufWeights, cb: *const ComputeBackend, allocator: std.mem.Allocator, images: []const []const u8, limits: Limits, collect_preprocess_evidence: bool) !ProjectedImages {
@@ -898,7 +954,27 @@ pub const SharedGgufWeights = struct {
     }
 };
 
+test "LightOnOCR-3 resident tower reads the session's GGUF projector when the session has one" {
+    try built_architectures.skipUnless(.gpt);
+    const a = std.testing.allocator;
+    const config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    const cfg = try configFromResidentModel(config);
+    var shared = SharedGgufWeights{ .allocator = a, .config = cfg };
+    defer shared.weights.deinit(a);
+    var cb: ComputeBackend = undefined;
+    cb.session_projector = null;
+    var resident = WeightCache.initResident(a, &cb, cfg);
+    defer resident.deinit();
+    try std.testing.expect(resident.source == .resident);
+    cb.session_projector = &shared;
+    var gguf = WeightCache.initResident(a, &cb, cfg);
+    defer gguf.deinit();
+    try std.testing.expect(gguf.source == .shared_gguf);
+    try std.testing.expectEqual(&shared, gguf.source.shared_gguf);
+}
+
 test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves vision output" {
+    try built_architectures.skipUnless(.gpt);
     const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const Native = @import("../ops/native_compute.zig");
@@ -932,7 +1008,45 @@ test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves v
     try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
 }
 
+test "LightOnOCR3 GPU tower rows print a hash per page size" {
+    try built_architectures.skipUnless(.gpt);
+    // `ANTFLY_TEST_LIGHTONOCR3_MMPROJ`: the checkpoint's mmproj GGUF. The
+    // hashes compare two trees' towers bit for bit (greedy text can hide
+    // small differences). The invoice fixture yields 418 tokens at most,
+    // so the row-chunked path above 16,384 patches is not reached here.
+    const path = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_MMPROJ") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const factory = @import("../backends/compute_factory.zig");
+    const config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    const Native = @import("../ops/native_compute.zig");
+    var native_store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer native_store.deinitOwned();
+    var metal_store: if (build_options.enable_metal) @import("../ops/gpu_hosted_store.zig").WeightStore else void = if (build_options.enable_metal) .{ .allocator = a, .prefix = "", .lazy_weights = .empty } else {};
+    defer if (comptime build_options.enable_metal) factory.closeMetalWeights(a, &metal_store);
+    _ = &metal_store;
+    var cuda_compute: ?*if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute else void = null;
+    defer if (comptime build_options.enable_cuda) if (cuda_compute) |compute| factory.closeCuda(a, compute);
+    const cb: ComputeBackend = if (comptime build_options.enable_cuda) cuda: {
+        const compute = factory.createCuda(a, .{}, .causal_transformer, .{}, .dynamic) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
+        cuda_compute = compute;
+        try compute.attachLazyHostStore(&native_store);
+        break :cuda try factory.acquireCuda(compute, null);
+    } else if (comptime build_options.enable_metal) metal: {
+        if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+        break :metal try factory.createMetal(a, &metal_store, null, std.testing.io, .{}, .{});
+    } else return error.SkipZigTest;
+    defer if (comptime !build_options.enable_cuda) cb.deinitWithCleanup(.{ .outside_execution = true });
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    for ([_]usize{ 16, 1024 }) |max_tokens| {
+        var projected = try encodeProjectedImagesQualified(&cb, a, path, images, .{ .min_merged_tokens = 4, .max_merged_tokens = max_tokens }, false, &config);
+        defer projected.deinit();
+        const digest = sha256F32LeHex(projected.embeddings);
+        std.debug.print("LightOnOCR3 {s} tower, at most {d} tokens: {d} tokens, embeddings sha256 {s}\n", .{ @tagName(cb.kind()), max_tokens, projected.tokens_per_image[0], &digest });
+    }
+}
+
 test "Qwen3-VL external CPU projector publishes DeepStack without reopening the artifact" {
+    try built_architectures.skipUnless(.gpt);
     const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const Native = @import("../ops/native_compute.zig");
@@ -956,6 +1070,7 @@ test "Qwen3-VL external CPU projector publishes DeepStack without reopening the 
 }
 
 test "Qwen3-VL external Metal projector reuses packed weights and dense device buffers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
@@ -985,7 +1100,7 @@ test "Qwen3-VL external Metal projector reuses packed weights and dense device b
     while (entries.next()) |entry| {
         if (entry.*.metal) |storage| switch (storage) {
             .quantized => quantized += 1,
-            .dense => device += 1,
+            .dense, .bf16 => device += 1,
         };
     }
     try std.testing.expect(quantized > 0 and device > 0);
@@ -1026,6 +1141,9 @@ const WeightCache = struct {
         cb: *const ComputeBackend,
         config: Config,
     ) WeightCache {
+        // A GGUF bundle's tower reads the session's external projector
+        // (`SharedGgufWeights`) under the same logical names.
+        if (cb.session_projector) |shared| return .{ .allocator = allocator, .cb = cb, .source = .{ .shared_gguf = shared } };
         return .{ .allocator = allocator, .cb = cb, .source = .{ .resident = config } };
     }
 
@@ -1048,7 +1166,7 @@ const WeightCache = struct {
         return tensor;
     }
 
-    fn weight(self: *WeightCache, name: []const u8) !CT {
+    pub fn weight(self: *WeightCache, name: []const u8) !CT {
         try self.cb.checkExecutionControl();
         const key = try std.fmt.allocPrint(self.allocator, "weight:{s}", .{name});
         defer self.allocator.free(key);
@@ -1066,7 +1184,7 @@ const WeightCache = struct {
         return self.insert(key, tensor);
     }
 
-    fn linear(self: *WeightCache, name: []const u8, in_dim: usize, out_dim: usize) !CT {
+    pub fn linear(self: *WeightCache, name: []const u8, in_dim: usize, out_dim: usize) !CT {
         if (self.source == .shared_gguf) return self.weight(name);
         try self.cb.checkExecutionControl();
         const key = try std.fmt.allocPrint(self.allocator, "linear:{d}:{d}:{s}", .{ in_dim, out_dim, name });
@@ -1376,6 +1494,43 @@ fn encodeProjectedImagesFromStoreQualified(
 /// reside on the model compute backend. This is the BF16 counterpart of the
 /// split GGUF projector path and deliberately shares the exact preprocessing,
 /// M-RoPE, DeepStack, and decoder-injection graph.
+/// The still-image patch embedding as two device products over the patch
+/// rows, the first with the bias, then their sum: the host projection's
+/// operations in the same order, so only the products' summation order
+/// differs (the last bits of each value). The host pair of SGEMMs takes
+/// about 14 ms for 8,320 patches of 768; this takes the upload and about
+/// 2 ms of device time. `ANTFLY_QWEN35_VISION_DISABLE_DEVICE_PATCH_EMBED=1`
+/// keeps the host projection and its rounding.
+pub fn deviceTemporalPatchEnabled() bool {
+    return !platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_DEVICE_PATCH_EMBED") and !qwen3VlProfileEnabled() and
+        platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
+}
+
+fn embedTemporalPatchOnDevice(cb: *const ComputeBackend, metal: *metal_compute_mod.MetalCompute, weight: temporal_patch.Weights, patches: []const f32, rows: usize, allocator: std.mem.Allocator) !?CT {
+    if (comptime !build_options.enable_metal) return null;
+    const k = weight.input_dim;
+    const n = weight.output_dim;
+    if (rows < 8 or k < 128 or n < 128 or patches.len != try admissionMul(rows, k)) return null;
+    const input = (try metal_compute_mod.MetalCompute.importProjectedPatchRows(cb, patches, rows, k)) orelse return null;
+    defer cb.free(input);
+    const plane_shape = [_]i32{ @intCast(n), @intCast(k) };
+    const first_plane = try metal.importResidentF32(weight.first, &plane_shape);
+    defer cb.free(first_plane);
+    const second_plane = try metal.importResidentF32(weight.second, &plane_shape);
+    defer cb.free(second_plane);
+    const bias_values = try allocator.alloc(f32, n);
+    defer allocator.free(bias_values);
+    for (bias_values, weight.bias) |*value, bits| value.* = @bitCast(@as(u32, bits) << 16);
+    const bias = try metal.importResidentF32(bias_values, &.{@intCast(n)});
+    defer cb.free(bias);
+    const products = (try cb.dotGeneral2DMany(&.{ .allocator = allocator, .lhs = &.{ input, input }, .rhs = &.{ first_plane, second_plane }, .m = rows, .n = n, .k = k, .rhs_contract_axis = 1 })) orelse return null;
+    defer allocator.free(products.outputs);
+    defer for (products.outputs) |product| cb.free(product);
+    const biased = try cb.add(products.outputs[0], bias);
+    defer cb.free(biased);
+    return try cb.add(biased, products.outputs[1]);
+}
+
 fn embedSpatialPatchRows(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, prepared: *const PreparedImage) !CT {
     const geometry = prepared.geometry;
     if (comptime build_options.enable_metal) if (weights.source == .resident and metal_compute_mod.MetalCompute.isCanonicalVTable(cb.vtable)) {
@@ -1384,6 +1539,9 @@ fn embedSpatialPatchRows(cb: *const ComputeBackend, weights: *WeightCache, cfg: 
             const weight = owner.weights;
             const rows = geometry.patchCount();
             if (weight.output_dim != cfg.vision_hidden or weight.input_dim != cfg.patch_size * cfg.patch_size * 3) return error.InvalidPreparedImage;
+            if (prepared.projected == null and deviceTemporalPatchEnabled()) {
+                if (try embedTemporalPatchOnDevice(cb, metal, weight, prepared.patch_rows, rows, prepared.allocator)) |embedded| return embedded;
+            }
             var on_gate: ?[]f32 = null;
             defer if (on_gate) |values| prepared.allocator.free(values);
             const projected: []const f32 = if (prepared.projected) |result| prepared_rows: {
@@ -1649,41 +1807,16 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     for (0..2) |axis| for (0..prepared_images.len) |index| {
         @memcpy(positions[axis * rows + index * per_image ..][0..per_image], positions_one[axis * per_image ..][0..per_image]);
     };
-    const stream_frames = limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
-    var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
-    defer frame_group.deinit();
-    for (0..cfg.block_count) |layer| {
-        try cb.checkExecutionControl();
-        try frame_group.begin(true);
-        const previous = hidden.?;
-        hidden = try encoderBlock(cb, allocator, &weights, cfg, previous, positions, rows, layer, prepared_images.len);
-        try frame_group.finishBlock(previous, layer + 1 == cfg.block_count);
-    }
-    if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images={d}\n", .{ limits.metal_frame_blocks, frame_group.submits, prepared_images.len });
-    if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
-    const normalized = try layerNormNamed(cb, allocator, &weights, hidden.?, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
-    defer cb.free(normalized);
     const visual_rows = geometry.tokenCount();
-    // Metal's qualified merger projects one page at a time. CUDA's device
-    // schedule merges the packed rows once; both can publish to mixed owners.
-    const grouped: ?CT = if (device_features and cb.kind() == .cuda)
-        try mergeProjectedRows(cb, allocator, &weights, cfg, normalized, rows, try admissionMul(visual_rows, prepared_images.len), "mm.0", "mm.2")
-    else
-        null;
-    defer if (grouped) |tensor| cb.free(tensor);
+    // The tower merges every page's rows at once; each page publishes its
+    // own rows of the result.
+    const grouped = try runTower(cb, allocator, &weights, cfg, .{ .hidden = hidden.?, .positions = positions, .rows = rows, .images = prepared_images.len, .merged_rows = try admissionMul(visual_rows, prepared_images.len) }, null);
+    defer cb.free(grouped);
     var device_count: usize = 0;
     for (output, 0..) |*value, index| {
         try cb.checkExecutionControl();
-        const local: ?CT = if (grouped == null) merged: {
-            const slice = try cb.sliceRows2D(allocator, normalized, index * per_image, per_image, cfg.vision_hidden);
-            defer cb.free(slice);
-            break :merged try mergeProjectedNamed(cb, allocator, &weights, cfg, slice, geometry, "mm.0", "mm.2");
-        } else null;
-        defer if (local) |tensor| cb.free(tensor);
-        const source = grouped orelse local.?;
-        const start_row = if (grouped != null) index * visual_rows else 0;
+        const source = grouped;
+        const start_row = index * visual_rows;
         const page = if (admissions) |funded| funded[index] else null;
         const device: ?CT = if (page) |admitted|
             try cb.snapshotRows2DWithAdmission(allocator, source, start_row, visual_rows, cfg.text_hidden, admitted.capability, admitted.cleanup)
@@ -1695,7 +1828,7 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
             break :owned tensor;
         } else null;
         errdefer if (device) |tensor| cb.freeWithCleanup(tensor, if (page) |admitted| admitted.cleanup else .{});
-        const embeddings: []f32 = if (device != null) &.{} else if (local != null) try cb.toFloat32(source, allocator) else host: {
+        const embeddings: []f32 = if (device != null) &.{} else host: {
             const slice = try cb.sliceRows2D(allocator, source, start_row, visual_rows, cfg.text_hidden);
             defer cb.free(slice);
             break :host try cb.toFloat32(slice, allocator);
@@ -2148,6 +2281,7 @@ pub const PreparedImage = struct {
 };
 
 test "LightOnOCR3 CPU temporal patch releases spatial input only after exact funded projection" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var config = std.mem.zeroes(Config);
     config.vision_hidden = 1;
@@ -2259,7 +2393,8 @@ fn prepareImageCpu(
     try control.check();
     var zig017_return_error: ?anyerror = null;
     const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
+    const timing = profile or qwen3VlHostTimingEnabled();
+    var stage_started_at = if (timing) monotonicNowNs() else 0;
     var failed_stage: []const u8 = "admission";
     const failed_layer: ?usize = null;
     errdefer if (zig017_return_error) |err| if (profile) {
@@ -2282,7 +2417,7 @@ fn prepareImageCpu(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const decode_ns = profileLap(profile, &stage_started_at);
+    const decode_ns = profileLap(timing, &stage_started_at);
     const decoded_pixels = std.math.mul(usize, decoded.width, decoded.height) catch return zig017_failure: {
         zig017_return_error = error.VisionAdmissionExceeded;
         break :zig017_failure error.VisionAdmissionExceeded;
@@ -2304,13 +2439,17 @@ fn prepareImageCpu(
         .geometry = geometry,
         .patch = cfg.patch_size,
         .merge = cfg.spatial_merge,
-        .profile = profile,
+        .profile = timing,
     };
-    image.resizePillowRgb8Rows(allocator, decoded, geometry.width, geometry.height, &writer) catch |zig017_err| {
+    // The resize and the patch layout write disjoint rows, so bands of them
+    // run on threads with the serial bytes. ANTFLY_QWEN3VL_PREPROCESS_THREADS
+    // sets the band count (4; 1 keeps the request's own thread only).
+    const preprocess_bands = platform.env.getenvUsize("ANTFLY_QWEN3VL_PREPROCESS_THREADS") orelse 4;
+    image.resizePillowRgb8RowsBanded(allocator, decoded, geometry.width, geometry.height, &writer, preprocess_bands) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     };
-    const preprocess_ns = profileLap(profile, &stage_started_at) -| writer.elapsed_ns;
+    const preprocess_ns = profileLap(timing, &stage_started_at) -| writer.elapsed_ns;
     try control.check();
     return .{
         .allocator = allocator,
@@ -2376,6 +2515,10 @@ fn encodeSingleImage(
 
 /// Validate the already selected spatial grid without resizing it again.
 pub fn patchTensorGeometry(config: gpt_config.Config, grid: []const i64) !Geometry {
+    return patchTensorGeometryWithLimit(config, grid, 576);
+}
+
+pub fn patchTensorGeometryWithLimit(config: gpt_config.Config, grid: []const i64, max_tokens: usize) !Geometry {
     const cfg = try configFromResidentModel(config);
     if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
     if (grid.len != 2 or grid[0] <= 0 or grid[1] <= 0) return error.InvalidInputShape;
@@ -2383,7 +2526,7 @@ pub fn patchTensorGeometry(config: gpt_config.Config, grid: []const i64) !Geomet
     const x = std.math.cast(usize, grid[1]) orelse return error.InvalidInputShape;
     if (y % cfg.spatial_merge != 0 or x % cfg.spatial_merge != 0) return error.InvalidInputShape;
     const count = std.math.mul(usize, x, y) catch return error.VisionAdmissionExceeded;
-    if (count / (cfg.spatial_merge * cfg.spatial_merge) > 576) return error.VisionAdmissionExceeded;
+    if (count / (cfg.spatial_merge * cfg.spatial_merge) > max_tokens) return error.VisionAdmissionExceeded;
     return .{ .width = try std.math.mul(usize, x, cfg.patch_size), .height = try std.math.mul(usize, y, cfg.patch_size), .grid_x = x, .grid_y = y, .merged_x = x / cfg.spatial_merge, .merged_y = y / cfg.spatial_merge };
 }
 
@@ -2393,8 +2536,24 @@ pub fn patchTensorGeometry(config: gpt_config.Config, grid: []const i64) !Geomet
 pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
     const cfg = try configFromResidentModel(config);
     if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
-    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    var weights = WeightCache.initResident(a, cb, cfg);
     defer weights.deinit();
+    const hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry);
+    defer cb.free(hidden);
+    const positions = try visionPositions(a, geometry, cfg.spatial_merge);
+    defer a.free(positions);
+    return towerForward(cb, a, &weights, cfg, .{ .hidden = hidden, .positions = positions, .rows = geometry.patchCount(), .images = 1, .merged_rows = geometry.tokenCount() }, null);
+}
+
+/// Share the frozen patch stem and interpolated offsets with vision training.
+pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
+    const cfg = try configFromResidentModel(config);
+    var weights = WeightCache.initResident(a, cb, cfg);
+    defer weights.deinit();
+    return embedPatches(cb, a, &weights, cfg, patches, geometry);
+}
+
+fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, patches: CT, geometry: Geometry) !CT {
     const count = geometry.patchCount();
     const area = cfg.patch_size * cfg.patch_size;
     const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
@@ -2407,20 +2566,9 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     const bias = try weights.weight("v.patch_embd.bias");
     const embedded = try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden);
     defer cb.free(embedded);
-    const offsets = try interpolatedPositionTensor(cb, a, &weights, cfg, geometry);
+    const offsets = try interpolatedPositionTensor(cb, a, weights, cfg, geometry);
     defer cb.free(offsets);
-    var hidden = try cb.add(embedded, offsets);
-    defer cb.free(hidden);
-    const positions = try visionPositions(a, geometry, cfg.spatial_merge);
-    defer a.free(positions);
-    for (0..cfg.block_count) |layer| {
-        const next = try encoderBlock(cb, a, &weights, cfg, hidden, positions, count, layer, 1);
-        cb.free(hidden);
-        hidden = next;
-    }
-    const normalized = try layerNormNamed(cb, a, &weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
-    defer cb.free(normalized);
-    return mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2");
+    return cb.add(embedded, offsets);
 }
 
 fn interpolatedPositionTensor(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, geometry: Geometry) !CT {
@@ -2454,9 +2602,9 @@ fn interpolatedPositionTensor(cb: *const ComputeBackend, a: std.mem.Allocator, w
         defer cb.free(factors);
         const weighted = try cb.multiply(gathered, factors);
         if (output) |previous| {
-            defer cb.free(previous);
             defer cb.free(weighted);
             output = try cb.add(previous, weighted);
+            cb.free(previous);
         } else output = weighted;
     }
     return output orelse error.InvalidPositionEmbeddingShape;
@@ -2473,21 +2621,17 @@ fn encodePreparedSingleImage(
     publication: FeaturePublication,
 ) !EncodedImage {
     // This is a publication policy, not a different numerical program.
-    if (publication == .device and (collect_preprocess_evidence or cfg.deepstack_len != 0 or weights.source != .resident or (cb.kind() != .cuda and cb.kind() != .metal)))
+    if (publication == .device and (collect_preprocess_evidence or cfg.deepstack_len != 0 or weights.source == .gguf or (cb.kind() != .cuda and cb.kind() != .metal)))
         return error.UnsupportedResidentQwenVision;
     const phase_timer = @import("antfly_platform").document_pipeline_metrics.start(.vision);
     defer phase_timer.finish();
     var zig017_return_error: ?anyerror = null;
     const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
+    const timing = profile or qwen3VlHostTimingEnabled();
+    var stage_started_at = if (timing) monotonicNowNs() else 0;
     var failed_stage: []const u8 = "admission";
-    var failed_layer: ?usize = null;
-    errdefer if (zig017_return_error) |err| if (profile) {
-        if (failed_layer) |layer|
-            std.debug.print("qwen3vl-projector-error: stage={s} layer={d} error={s}\n", .{ failed_stage, layer, @errorName(err) })
-        else
-            std.debug.print("qwen3vl-projector-error: stage={s} error={s}\n", .{ failed_stage, @errorName(err) });
-    };
+    errdefer if (zig017_return_error) |err| if (profile)
+        std.debug.print("qwen3vl-projector-error: stage={s} error={s}\n", .{ failed_stage, @errorName(err) });
     try prepared.validateFor(cfg, limits);
     const geometry = prepared.geometry;
     const patch_rows = prepared.patch_rows;
@@ -2547,7 +2691,7 @@ fn encodePreparedSingleImage(
             hidden = resident;
         }
     }
-    const patch_embed_ns = profileLap(profile, &stage_started_at);
+    const patch_embed_ns = profileLap(timing, &stage_started_at);
 
     failed_stage = "rope_positions";
     const positions = (visionPositions(allocator, geometry, cfg.spatial_merge) catch |zig017_err| {
@@ -2555,7 +2699,7 @@ fn encodePreparedSingleImage(
         return zig017_err;
     });
     defer allocator.free(positions);
-    const positions_ns = profileLap(profile, &stage_started_at);
+    const positions_ns = profileLap(timing, &stage_started_at);
     var deepstack = std.ArrayListUnmanaged(f32).empty;
     errdefer deepstack.deinit(allocator);
     const vision_trace_layer = if (collect_preprocess_evidence)
@@ -2568,95 +2712,35 @@ fn encodePreparedSingleImage(
             break :zig017_failure error.InvalidQwen3VlQualificationTraceLayer;
         };
     }
-    var vision_trace_digest: ?[64]u8 = null;
-    var next_tap: usize = 0;
-    var blocks_ns: u64 = 0;
-    var deepstack_ns: u64 = 0;
-    const stream_frames = !collect_preprocess_evidence and limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
-    var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
-    defer frame_group.deinit();
-    for (0..cfg.block_count) |layer| {
-        // GGUF-backed projector weights bypass ComputeBackend.getWeight, so
-        // retain explicit bounded checkpoints even when those weights cache.
-        (cb.checkExecutionControl() catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
-        failed_stage = "vision_block";
-        failed_layer = layer;
-        // Bound retained blocks by the larger admitted frame envelope.
-        try frame_group.begin(cfg.is_qwen35 and cb.kind() == .metal and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_VISION_FRAME"));
-        const block_started_at = if (profile) monotonicNowNs() else 0;
-        const next = (encoderBlock(cb, allocator, weights, cfg, hidden, positions, geometry.patchCount(), layer, 1) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
-        const previous = hidden;
-        hidden = next;
-        try frame_group.finishBlock(previous, layer + 1 == cfg.block_count);
-        if (profile) blocks_ns +|= monotonicNowNs() -| block_started_at;
-        if (vision_trace_layer != null and vision_trace_layer.? == layer) {
-            const trace_host = (cb.toFloat32(hidden, allocator) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
-            defer allocator.free(trace_host);
-            vision_trace_digest = sha256F32LeHex(trace_host);
-        }
-        if (next_tap < cfg.deepstack_len and cfg.deepstack_layers[next_tap] == layer) {
-            const tap_started_at = if (profile) monotonicNowNs() else 0;
-            const feature = (mergeProjected(cb, allocator, weights, cfg, hidden, geometry, layer) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
-            defer cb.free(feature);
-            const host = (cb.toFloat32(feature, allocator) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
-            defer allocator.free(host);
-            (deepstack.appendSlice(allocator, host) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
-            if (profile) deepstack_ns +|= monotonicNowNs() -| tap_started_at;
-            next_tap += 1;
-        }
-    }
-    stage_started_at = if (profile) monotonicNowNs() else 0;
-    failed_layer = null;
-    if (next_tap != cfg.deepstack_len) return zig017_failure: {
+    var taps = Taps{
+        .allocator = allocator,
+        .weights = weights,
+        .cfg = cfg,
+        .rows = geometry.patchCount(),
+        .merged_rows = geometry.tokenCount(),
+        .trace_layer = vision_trace_layer,
+        .deepstack = &deepstack,
+        .timing = timing,
+    };
+    failed_stage = "vision_tower";
+    const blocks_started_at = if (timing) monotonicNowNs() else 0;
+    const projected = runTower(cb, allocator, weights, cfg, .{ .hidden = hidden, .positions = positions, .rows = geometry.patchCount(), .images = 1, .merged_rows = geometry.tokenCount() }, &taps) catch |err| {
+        zig017_return_error = err;
+        return err;
+    };
+    cb.free(hidden);
+    hidden = projected;
+    const deepstack_ns = taps.deepstack_ns;
+    const blocks_ns: u64 = if (timing) (monotonicNowNs() -| blocks_started_at) -| deepstack_ns else 0;
+    stage_started_at = if (timing) monotonicNowNs() else 0;
+    if (taps.next_deepstack != cfg.deepstack_len) return zig017_failure: {
         zig017_return_error = error.InvalidGgufProjector;
         break :zig017_failure error.InvalidGgufProjector;
     };
     if (completed_preprocess_evidence) |*evidence| {
         evidence.vision_trace_layer = vision_trace_layer;
-        evidence.vision_trace_f32le_sha256 = vision_trace_digest;
+        evidence.vision_trace_f32le_sha256 = taps.trace_digest;
     }
-
-    failed_stage = "post_norm";
-    (cb.checkExecutionControl() catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images=1\n", .{ limits.metal_frame_blocks, frame_group.submits });
-    if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
-    const post_norm = (layerNormNamed(cb, allocator, weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    cb.free(hidden);
-    hidden = post_norm;
-    failed_stage = "final_merge";
-    const projected = (mergeProjectedNamed(cb, allocator, weights, cfg, post_norm, geometry, "mm.0", "mm.2") catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    cb.free(hidden);
-    hidden = projected;
     failed_stage = if (publication == .device) "feature_publication" else "final_download";
     // A producer may be executing in an ordinal or borrowed arena. Publish
     // through the existing independent storage policy, never that raw view.
@@ -2672,7 +2756,7 @@ fn encodePreparedSingleImage(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const final_merge_ns = profileLap(profile, &stage_started_at);
+    const final_merge_ns = profileLap(timing, &stage_started_at);
     errdefer allocator.free(embeddings);
     const owned_deepstack = (deepstack.toOwnedSlice(allocator) catch |zig017_err| {
         zig017_return_error = zig017_err;
@@ -2681,6 +2765,16 @@ fn encodePreparedSingleImage(
     errdefer allocator.free(owned_deepstack);
     if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
         std.debug.print("LIGHTONOCR3 feature_publication={s} batch=1 rows={d}\n", .{ if (device_output != null) "device_admitted" else "host", geometry.tokenCount() });
+    if (timing and !profile) std.debug.print("qwen3vl-host-timing: patches={d} decode_ms={d:.3} preprocess_ms={d:.3} patchify_ms={d:.3} patch_embed_ms={d:.3} positions_ms={d:.3} blocks_ms={d:.3} final_merge_ms={d:.3}\n", .{
+        geometry.patchCount(),
+        @as(f64, @floatFromInt(decode_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(preprocess_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(patchify_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(patch_embed_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(positions_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(blocks_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(final_merge_ns)) / std.time.ns_per_ms,
+    });
     if (profile) {
         std.debug.print(
             "qwen3vl-projector-profile: patches={d} merged_tokens={d} decode_ms={d:.3} preprocess_ms={d:.3} patchify_ms={d:.3} patch_embed_ms={d:.3} positions_ms={d:.3} blocks_ms={d:.3} deepstack_ms={d:.3} final_merge_ms={d:.3} feature_publication={s} grid_t=1 grid_h={d} grid_w={d} patch_size={d} spatial_merge={d} host_patch_rows={d} host_patch_columns={d} host_source_f32_values={d} host_source_f32le_sha256={s} source_temporal_slices=1 resident_model_temporal_patch={d} pixel_source_storage=f32 resize_policy=pillow_bicubic_rgb8 source_rescale_f32_bits={x} source_mean={any} source_std={any} weight_compute_dtype=unavailable\n",
@@ -2723,6 +2817,285 @@ fn encodePreparedSingleImage(
     };
 }
 
+pub const TowerInput = struct {
+    /// Positioned patch embeddings, `[rows, vision_hidden]`; the caller
+    /// keeps them.
+    hidden: CT,
+    /// Two-axis vision rotary positions, `[2][rows]`.
+    positions: []const u32,
+    /// Patches of all images.
+    rows: usize,
+    /// Images of equal geometry packed in `rows`.
+    images: usize,
+    /// Merged tokens of all images (`rows / merge²`).
+    merged_rows: usize,
+};
+
+/// The tower on the shared vision encoder block's F32 rows, on every
+/// backend and weight source: its blocks, the post-norm and the patch
+/// merger, from positioned embeddings to the projected tokens
+/// `[merged_rows, text_hidden]`. `taps` reads layers as they finish
+/// (DeepStack features, a qualification trace).
+fn towerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, taps: ?*Taps) !CT {
+    if (taps) |t| t.cb = cb;
+    return towerForwardCapturing(cb, allocator, weights, cfg, input, if (taps) |t| .{ .context = t, .call = Taps.call } else null);
+}
+
+fn towerForwardCapturing(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, capture: ?vision_encoder.Capture) !CT {
+    if (cfg.block_count == 0) return error.InvalidShape;
+    const layers = try allocator.alloc(vision_encoder.Layer, cfg.block_count);
+    defer allocator.free(layers);
+    const hidden_size: usize = cfg.vision_hidden;
+    var name: [96]u8 = undefined;
+    for (layers, 0..) |*l, layer| {
+        const named = struct {
+            fn of(buffer: []u8, index: usize, part: []const u8) ![]const u8 {
+                return std.fmt.bufPrint(buffer, "v.blk.{d}.{s}", .{ index, part });
+            }
+        }.of;
+        l.* = .{
+            .attention_norm = .{ .gamma = try weights.weight(try named(&name, layer, "ln1.weight")), .beta = try weights.weight(try named(&name, layer, "ln1.bias")) },
+            .qkv = .{ .weight = try weights.linear(try named(&name, layer, "attn_qkv.weight"), hidden_size, 3 * hidden_size), .bias = try weights.weight(try named(&name, layer, "attn_qkv.bias")) },
+            .out = .{ .weight = try weights.linear(try named(&name, layer, "attn_out.weight"), hidden_size, hidden_size), .bias = try weights.weight(try named(&name, layer, "attn_out.bias")) },
+            .mlp_norm = .{ .gamma = try weights.weight(try named(&name, layer, "ln2.weight")), .beta = try weights.weight(try named(&name, layer, "ln2.bias")) },
+            .up = .{ .weight = try weights.linear(try named(&name, layer, "ffn_up.weight"), hidden_size, cfg.intermediate), .bias = try weights.weight(try named(&name, layer, "ffn_up.bias")) },
+            .down = .{ .weight = try weights.linear(try named(&name, layer, "ffn_down.weight"), cfg.intermediate, hidden_size), .bias = try weights.weight(try named(&name, layer, "ffn_down.bias")) },
+        };
+    }
+    const e: vision_encoder.Encoder = .{
+        .cb = cb,
+        .capture = capture,
+        .allocator = allocator,
+        .config = .{
+            .width = @intCast(hidden_size),
+            .heads = @intCast(cfg.head_count),
+            .head_dim = @intCast(hidden_size / cfg.head_count),
+            .inner = @intCast(cfg.intermediate),
+            .epsilon = cfg.layer_norm_eps,
+            .precision = .f32,
+            // The checkpoint's blocks use tanh GELU (`hidden_act`).
+            .gelu = if (cfg.block_gelu_tanh) .tanh else .exact,
+            .rope_theta = cfg.rope_theta,
+        },
+        .shape = .{ .rows = @intCast(input.rows), .images = @intCast(input.images), .positions = input.positions },
+    };
+    // The merger's weights come first: a lookup checks for cancellation,
+    // and the encoded rows would have no owner then.
+    const merger: vision_encoder.SpatialMerger = .{
+        .norm = .{ .gamma = try weights.weight("v.post_ln.weight"), .beta = try weights.weight("v.post_ln.bias") },
+        .in = .{ .weight = try weights.linear("mm.0.weight", cfg.mergedHidden(), cfg.mergedHidden()), .bias = try weights.weight("mm.0.bias") },
+        .out = .{ .weight = try weights.linear("mm.2.weight", cfg.mergedHidden(), cfg.text_hidden), .bias = try weights.weight("mm.2.bias") },
+        .merge = @intCast(cfg.spatial_merge),
+        .out_width = @intCast(cfg.text_hidden),
+    };
+    const encoded = try e.layers(input.hidden, layers, false);
+    return merger.project(e, encoded, input.merged_rows);
+}
+
+/// What a tower forward reads between its layers: a qualification trace of
+/// one layer's rows and the DeepStack features (Qwen3-VL), each merged and
+/// projected from its layer's output. The rows stay the encoder's.
+pub const Taps = struct {
+    allocator: std.mem.Allocator,
+    weights: *WeightCache,
+    cfg: Config,
+    rows: usize,
+    merged_rows: usize,
+    trace_layer: ?usize = null,
+    trace_digest: ?[64]u8 = null,
+    deepstack: *std.ArrayListUnmanaged(f32),
+    next_deepstack: usize = 0,
+    timing: bool = false,
+    deepstack_ns: u64 = 0,
+    /// The backend the forward runs on; `towerForward` sets it.
+    cb: *const ComputeBackend = undefined,
+
+    fn wanted(self: *const Taps) bool {
+        return self.trace_layer != null or self.cfg.deepstack_len != 0;
+    }
+
+    fn call(context: *anyopaque, layer: usize, hidden: CT) anyerror!void {
+        const self: *Taps = @ptrCast(@alignCast(context));
+        if (self.trace_layer) |trace| if (trace == layer) {
+            const host = try self.cb.toFloat32(hidden, self.allocator);
+            defer self.allocator.free(host);
+            self.trace_digest = sha256F32LeHex(host);
+        };
+        if (self.next_deepstack < self.cfg.deepstack_len and self.cfg.deepstack_layers[self.next_deepstack] == layer) {
+            const started = if (self.timing) monotonicNowNs() else 0;
+            const feature = try mergeProjected(self.cb, self.allocator, self.weights, self.cfg, hidden, self.rows, self.merged_rows, layer);
+            defer self.cb.free(feature);
+            const host = try self.cb.toFloat32(feature, self.allocator);
+            defer self.allocator.free(host);
+            try self.deepstack.appendSlice(self.allocator, host);
+            if (self.timing) self.deepstack_ns +|= monotonicNowNs() -| started;
+            self.next_deepstack += 1;
+        }
+    }
+};
+
+/// DeepStack taps that keep each tap's merged features on the forward's
+/// backend (`plannedTower` with `deepstack`), in tap order.
+const DeviceDeepstackTaps = struct {
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    weights: *WeightCache,
+    cfg: Config,
+    rows: usize,
+    merged_rows: usize,
+    features: [64]?CT = @splat(null),
+    len: usize = 0,
+
+    fn call(context: *anyopaque, layer: usize, hidden: CT) anyerror!void {
+        const self: *DeviceDeepstackTaps = @ptrCast(@alignCast(context));
+        if (self.len >= self.cfg.deepstack_len or self.cfg.deepstack_layers[self.len] != layer) return;
+        self.features[self.len] = try mergeProjected(self.cb, self.allocator, self.weights, self.cfg, hidden, self.rows, self.merged_rows, layer);
+        self.len += 1;
+    }
+
+    fn deinit(self: *DeviceDeepstackTaps) void {
+        for (self.features[0..self.len]) |feature| if (feature) |tensor| self.cb.free(tensor);
+    }
+};
+
+/// The tower through a plan, unless plans are off
+/// (`ANTFLY_INFERENCE_PLAN=0` or `ANTFLY_QWEN35_VISION_PLAN=0`), the forward
+/// reads layers between blocks (`taps`), or it needed an entry plans cannot
+/// represent: then the same ops forward runs on the backend directly.
+fn runTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, taps: ?*Taps) !CT {
+    const reads_layers = if (taps) |t| t.wanted() else false;
+    if (!reads_layers and plan_mod.requested() and platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", true)) {
+        if (try plannedTower(cb, allocator, weights, cfg, input, false)) |projected| return projected;
+    }
+    // DeepStack taps alone (no qualification trace) run on the plan too:
+    // the forward keeps each tap's merged features on the device and
+    // returns them below the projected tokens, and they come to the host
+    // once, after the tower, instead of one readback per tap that ended
+    // the plan's segment.
+    if (taps) |t| deepstack: {
+        if (!reads_layers or t.trace_layer != null or t.next_deepstack != 0 or cfg.deepstack_len == 0 or
+            !plan_mod.requested() or !platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", true)) break :deepstack;
+        if (try plannedTower(cb, allocator, weights, cfg, input, true)) |stacked| {
+            defer cb.free(stacked);
+            const merged = input.merged_rows;
+            const projected = try cb.sliceRows2D(allocator, stacked, 0, merged, cfg.text_hidden);
+            errdefer cb.free(projected);
+            const features = try cb.sliceRows2D(allocator, stacked, merged, merged * cfg.deepstack_len, cfg.text_hidden);
+            defer cb.free(features);
+            const host = try cb.toFloat32(features, allocator);
+            defer allocator.free(host);
+            try t.deepstack.appendSlice(allocator, host);
+            t.next_deepstack = cfg.deepstack_len;
+            return projected;
+        }
+    }
+    const previous_resident = if (comptime build_options.enable_metal)
+        (if (cfg.require_metal_resident_vision) metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, true) else null)
+    else
+        null;
+    defer if (comptime build_options.enable_metal) if (previous_resident) |value| {
+        _ = metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, value);
+    };
+    const tower_scopes = VisionTowerScopes.begin(cb);
+    defer tower_scopes.end();
+    return towerForward(cb, allocator, weights, cfg, input, if (reads_layers) taps else null);
+}
+
+/// Plans of the tower, kept between requests (one per page geometry). A
+/// plan keeps only its recorded schedules between forwards, never a
+/// request's tensors, so one cache serves every loaded checkpoint.
+var tower_plans: ?plan_mod.Cache = null;
+var tower_plans_lock: std.atomic.Mutex = .unlocked;
+
+fn towerPlans() *plan_mod.Cache {
+    platform.sync.lockYielding(&tower_plans_lock);
+    defer tower_plans_lock.unlock();
+    // A general-purpose heap: a plan allocates a handle and a node record per
+    // entry, which the page allocator made a system call each.
+    const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+    if (tower_plans == null) tower_plans = .init(allocator, .{});
+    return &tower_plans.?;
+}
+
+/// The tower from positioned embeddings to projected tokens through a plan
+/// over `cb`. Null when a forward needed an entry plans cannot represent.
+fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, deepstack: bool) !?CT {
+    var options = plan_mod.optionsFor(cb);
+    options.adopt_foreign = true;
+    // The positioned embeddings (and the rows the tower makes from them on
+    // the wrapped backend) are new tensors every request: named by the order
+    // the forward reads them, a later page of the same geometry follows the
+    // recorded schedule instead of diverging at its first entry.
+    options.foreign_by_order = true;
+    options.regions = .hidden;
+    // CUDA's fused encoder-block entries, as the block loop called them.
+    // Their segments run unrecorded: a tower segment is a few dozen long
+    // kernels, so a graph saves no launch time, and the entries' library
+    // workspace and the row-chunked page's buffers cannot be recorded (each
+    // failed recording reran the whole forward).
+    if (comptime build_options.enable_cuda) {
+        if (cb.kind() == .cuda) {
+            options.rewrites = &@import("../ops/cuda/families/qwen35/lightonocr/plan_rewrites.zig").rules;
+            options.frames = false;
+            // Unframed, the planned device arena only holds a page's peak
+            // activations for the rest of the process (1.3 GB more device
+            // peak on a 16,384-row page).
+            options.device_arena = false;
+        }
+    }
+    // The checkpoint's BF16 operands on the native backend, as its
+    // qualified block projections and attention take them.
+    if (comptime build_options.enable_native) {
+        if (cb.kind() == .native and cfg.is_qwen35) options.rewrites = &@import("../ops/native/families/qwen35_vision_rewrites.zig").rules;
+    }
+    var hasher = std.hash.Wyhash.init(0x71776e76);
+    // The weight source and backend change the recorded entries (packed or
+    // quantized projections, the native rewrites), so they key the plan too.
+    hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate, cfg.block_count, cfg.head_count, cfg.text_hidden, input.rows, input.images, input.merged_rows, @backingInt(std.meta.activeTag(weights.source)), @backingInt(cb.kind()), @intFromBool(cfg.is_qwen35), @intFromBool(deepstack) }));
+    const Forward = struct {
+        weights: *WeightCache,
+        allocator: std.mem.Allocator,
+        cfg: Config,
+        input: TowerInput,
+        deepstack: bool,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
+            if (!f.deepstack) return towerForward(backend, f.allocator, f.weights, f.cfg, f.input, null);
+            var taps = DeviceDeepstackTaps{ .cb = backend, .allocator = f.allocator, .weights = f.weights, .cfg = f.cfg, .rows = f.input.rows, .merged_rows = f.input.merged_rows };
+            defer taps.deinit();
+            var stacked = try towerForwardCapturing(backend, f.allocator, f.weights, f.cfg, f.input, .{ .context = &taps, .call = DeviceDeepstackTaps.call });
+            if (taps.len != f.cfg.deepstack_len) {
+                backend.free(stacked);
+                return error.InvalidGgufProjector;
+            }
+            var rows = f.input.merged_rows;
+            for (taps.features[0..taps.len]) |*feature| {
+                const joined = backend.concatRows2D(f.allocator, stacked, feature.*.?, rows, f.input.merged_rows, f.cfg.text_hidden) catch |err| {
+                    backend.free(stacked);
+                    return err;
+                };
+                backend.free(stacked);
+                stacked = joined;
+                rows += f.input.merged_rows;
+            }
+            return stacked;
+        }
+    };
+    // The Metal tower's resident projections refuse a host fallback, and
+    // its norms and frame scratch are backend policies of the pass.
+    const previous_resident = if (comptime build_options.enable_metal)
+        (if (cfg.require_metal_resident_vision) metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, true) else null)
+    else
+        null;
+    defer if (comptime build_options.enable_metal) if (previous_resident) |value| {
+        _ = metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, value);
+    };
+    const tower_scopes = VisionTowerScopes.begin(cb);
+    defer tower_scopes.end();
+    const forward = Forward{ .weights = weights, .allocator = allocator, .cfg = cfg, .input = input, .deepstack = deepstack };
+    return plan_mod.runDetachedWith(cb.*, towerPlans(), hasher.final(), options, Forward, forward);
+}
+
 /// Stable qualification digest over the canonical little-endian f32 payload.
 /// This is public so the generation acceptance lane can attest the exact
 /// projector and DeepStack tensors handed to the decoder without serializing
@@ -2739,356 +3112,44 @@ pub fn sha256F32LeHex(values: []const f32) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-const ResidentVisionScope = struct {
-    cb: *const ComputeBackend,
-    input: CT,
-    owned: bool = false,
-    enabled: bool = false,
-    previous: bool = false,
+/// Pages above this many patches run each block's projections and MLP in row
+/// chunks of this size (Metal's `projection_row_limit`), so the up-projection and its
+/// activation hold one chunk's rows rather than the page's (a 65,536-patch
+/// page would otherwise hold two 768 MiB intermediates on the 0.8B tower).
+pub const vision_mlp_chunk_rows: usize = 16_384;
 
-    fn begin(cb: *const ComputeBackend, cfg: Config, input: CT) !ResidentVisionScope {
-        var scope = ResidentVisionScope{ .cb = cb, .input = input };
-        if (!cfg.require_metal_resident_vision) return scope;
-        if (cb.kind() != .metal) return error.PreparedVisionUnavailable;
-        if (comptime @import("build_options").enable_metal) {
-            const M = metal_compute_mod.MetalCompute;
-            if (!M.debugHasDeviceTensor(cb, input)) {
-                scope.input = (try M.makeDeviceResident(cb, input)) orelse return error.PreparedVisionUnavailable;
-                scope.owned = true;
-            }
-            scope.previous = M.requireQwenVisionResident(cb, true);
-            scope.enabled = true;
-            return scope;
-        }
-        return error.PreparedVisionUnavailable;
-    }
-
-    fn deinit(scope: *ResidentVisionScope) void {
-        if (scope.enabled) _ = metal_compute_mod.MetalCompute.requireQwenVisionResident(scope.cb, scope.previous);
-        if (scope.owned) scope.cb.free(scope.input);
-    }
-};
-
-// Hugging Face uses config.hidden_act in vision blocks. Patch mergers
-// deliberately retain their separate nn.GELU() (exact-erf) operation.
-fn tryLightOnVisionNormQkv(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, input: CT, rows: usize, layer: usize) !?CT {
-    if (comptime !build_options.enable_cuda) return null;
-    if (cb.kind() != .cuda or !cfg.is_qwen35) return null;
-    const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!compute.lightOnVisionQkvEnabled()) return null;
-    var name: [128]u8 = undefined;
-    const norm_w = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln1.weight", .{layer}));
-    const norm_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln1.bias", .{layer}));
-    const qkv_w = try weights.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_qkv.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden * 3);
-    const qkv_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_qkv.bias", .{layer}));
-    return @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionNormQkv(cb, input, .{ norm_w, norm_b, qkv_w, qkv_b }, rows, cfg.vision_hidden, cfg.layer_norm_eps);
-}
-
-fn tryLightOnVisionMlp(
-    cb: *const ComputeBackend,
-    weights: *WeightCache,
-    cfg: Config,
-    input: CT,
-    rows: usize,
-    layer: usize,
-) !?CT {
-    if (comptime !@import("build_options").enable_cuda) return null;
-    if (cb.kind() != .cuda or !cfg.is_qwen35 or !cfg.block_gelu_tanh) return null;
-    const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!compute.lightOnVisionMlpEnabled()) return null;
-    var name: [128]u8 = undefined;
-    const norm_w = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln2.weight", .{layer}));
-    const norm_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln2.bias", .{layer}));
-    const up_w = try weights.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_up.weight", .{layer}), cfg.vision_hidden, cfg.intermediate);
-    const up_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_up.bias", .{layer}));
-    const down_w = try weights.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_down.weight", .{layer}), cfg.intermediate, cfg.vision_hidden);
-    const down_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_down.bias", .{layer}));
-    return @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionMlp(cb, input, .{ norm_w, norm_b, up_w, up_b, down_w, down_b }, rows, cfg.vision_hidden, cfg.intermediate, cfg.layer_norm_eps);
+/// The largest live set of `towerForward` on Metal, whose
+/// `projection_row_limit` is `vision_mlp_chunk_rows`, excluding the two packed
+/// attention banks charged beside it. `H` is one f32 tensor of `rows` hidden
+/// rows and `C` the same for `min(rows, chunk)` rows. Each phase holds:
+/// - rotary split: the block input, the QKV projection and its three rotated
+///   planes (7H);
+/// - QKV projection: the block input, its norm and the projection (5H), and
+///   where it runs in chunks one input slice and one projected chunk (4C);
+/// - MLP: the block input and residual (2H), the assembled output where it
+///   runs in chunks (H) with one chunk's input slice, and the up-projection
+///   and its activation;
+/// - merger: the post-norm, its merged reshape, the first projection and its
+///   activation (4H), and the projected tokens.
+fn residentOpsForwardBytes(rows: usize, merged_rows: usize, hidden: usize, intermediate: usize, text_hidden: usize, merged_hidden: usize) !usize {
+    const h = try admissionF32Bytes(rows, hidden);
+    const chunked = rows > vision_mlp_chunk_rows;
+    const pass_rows = if (chunked) vision_mlp_chunk_rows else rows;
+    const c = try admissionF32Bytes(pass_rows, hidden);
+    const split = try admissionMul(h, 7);
+    const qkv = try admissionAdd(try admissionMul(h, 5), if (chunked) try admissionMul(c, 4) else 0);
+    const pass = try admissionF32Bytes(pass_rows, try admissionAdd(if (chunked) hidden else 0, try admissionMul(intermediate, 2)));
+    const mlp = try admissionAdd(try admissionMul(h, if (chunked) 3 else 2), pass);
+    const merge = try admissionAdd(
+        try admissionAdd(h, try admissionMul(try admissionF32Bytes(merged_rows, merged_hidden), 3)),
+        try admissionF32Bytes(merged_rows, text_hidden),
+    );
+    return @max(@max(split, qkv), @max(mlp, merge));
 }
 
 fn visionBlockActivation(cb: *const ComputeBackend, cfg: Config, input: CT) !CT {
     if (cfg.block_gelu_tanh) return cb.gelu(input);
     return (try cb.geluExact(input)) orelse try cb.gelu(input);
-}
-
-fn tryLightOnBf16VisionBlock(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, input: CT, positions: []const u32, rows: usize, layer: usize, image_batch: usize) !?CT {
-    if (comptime !build_options.enable_cuda) return null;
-    const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-    if (!cfg.is_qwen35 or cfg.deepstack_len != 0 or !cfg.block_gelu_tanh or !Cuda.lightOnBf16VisionEnabled(cb)) return null;
-    const keys = [_][]const u8{ "ln1.weight", "ln1.bias", "attn_qkv.weight", "attn_qkv.bias", "attn_out.weight", "attn_out.bias", "ln2.weight", "ln2.bias", "ffn_up.weight", "ffn_up.bias", "ffn_down.weight", "ffn_down.bias" };
-    var tensors: [12]CT = undefined;
-    var name: [128]u8 = undefined;
-    for (keys, 0..) |key, index| {
-        const full = try std.fmt.bufPrint(&name, "v.blk.{d}.{s}", .{ layer, key });
-        tensors[index] = switch (index) {
-            2 => try weights.linear(full, cfg.vision_hidden, 3 * cfg.vision_hidden),
-            4 => try weights.linear(full, cfg.vision_hidden, cfg.vision_hidden),
-            8 => try weights.linear(full, cfg.vision_hidden, cfg.intermediate),
-            10 => try weights.linear(full, cfg.intermediate, cfg.vision_hidden),
-            else => try weights.weight(full),
-        };
-    }
-    return Cuda.lightOnBf16VisionBlock(cb, input, tensors, positions, rows, cfg.vision_hidden, cfg.intermediate, image_batch, cfg.layer_norm_eps, cfg.rope_theta);
-}
-
-fn encoderBlock(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    weights: *WeightCache,
-    cfg: Config,
-    input_ct: CT,
-    positions: []const u32,
-    token_count: usize,
-    layer: usize,
-    image_batch: usize,
-) !CT {
-    if (try tryLightOnBf16VisionBlock(cb, weights, cfg, input_ct, positions, token_count, layer, image_batch)) |compact| return compact;
-    // A rejected vendor plan must remain on the bounded portable path even
-    // when an earlier compact block returned BF16. Widen once for both norm
-    // and residual consumers rather than letting them see mixed dtypes.
-    const expanded_input: ?CT = if (comptime build_options.enable_cuda)
-        try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionBf16ToF32(cb, input_ct)
-    else
-        null;
-    defer if (expanded_input) |expanded| cb.free(expanded);
-    var resident_scope = try ResidentVisionScope.begin(cb, cfg, expanded_input orelse input_ct);
-    defer resident_scope.deinit();
-    const input = resident_scope.input;
-    const owns_encoder_scope = if (cfg.is_qwen35)
-        try metal_compute_mod.MetalCompute.beginOcrEncoderScope(cb, .vision)
-    else
-        false;
-    defer if (owns_encoder_scope) cb.decoderRuntimeEndPlannedComputeScope();
-    var zig017_return_error: ?anyerror = null;
-    const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
-    var failed_stage: []const u8 = "ln1";
-    errdefer if (zig017_return_error) |err| if (profile) std.debug.print(
-        "qwen3vl-vision-block-error: layer={d} stage={s} error={s}\n",
-        .{ layer, failed_stage, @errorName(err) },
-    );
-    var prefix_buf: [96]u8 = undefined;
-    const ln1_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln1", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    var projected_qkv = try tryLightOnVisionNormQkv(cb, weights, cfg, input, token_count, layer);
-    defer if (projected_qkv) |projected| cb.free(projected);
-    const normed1: ?CT = if (projected_qkv == null) (layerNormNamed(cb, allocator, weights, input, ln1_prefix, cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    }) else null;
-    defer if (normed1) |normalized| cb.free(normalized);
-    const ln1_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "attention";
-    var attention_has_residual = false;
-    const attn = (visionAttention(cb, allocator, weights, cfg, normed1 orelse input, positions, token_count, layer, image_batch, projected_qkv, input, &attention_has_residual) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer if (!attention_has_residual) cb.free(attn);
-    // Attention has submitted every QKV consumer. Release its borrowed input
-    // before the MLP starts so fusion does not extend the large QKV lifetime.
-    if (projected_qkv) |projected| {
-        cb.free(projected);
-        projected_qkv = null;
-    }
-    const attention_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "attention_residual";
-    const residual1 = if (attention_has_residual) attn else (cb.add(input, attn) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    errdefer cb.free(residual1);
-    const attention_residual_ns = profileLap(profile, &stage_started_at);
-
-    const ln2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln2", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    if (try tryLightOnVisionMlp(cb, weights, cfg, residual1, token_count, layer)) |fused| {
-        cb.free(residual1);
-        return fused;
-    }
-    failed_stage = "ln2";
-    const normed2 = (layerNormNamed(cb, allocator, weights, residual1, ln2_prefix, cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(normed2);
-    const ln2_ns = profileLap(profile, &stage_started_at);
-    const fc1_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_up", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    failed_stage = "fc1";
-    var fc1: ?CT = (linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer if (fc1) |source| cb.free(source);
-    const fc1_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "gelu";
-    const consumed = if (cfg.block_gelu_tanh and cb.kind() == .native) try cb.unaryConsume(.gelu, fc1.?) else null;
-    const activated = consumed orelse (visionBlockActivation(cb, cfg, fc1.?) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    if (consumed == fc1 and consumed != null) fc1 = null;
-    defer cb.free(activated);
-    const activation_ns = profileLap(profile, &stage_started_at);
-    const fc2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_down", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    failed_stage = "fc2";
-    const fc2 = (linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(fc2);
-    const fc2_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "ffn_residual";
-    const output = (cb.add(residual1, fc2) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    cb.free(residual1);
-    const ffn_residual_ns = profileLap(profile, &stage_started_at);
-    if (profile) {
-        std.debug.print(
-            "qwen3vl-vision-block-profile: layer={d} ln1_ms={d:.3} attention_ms={d:.3} attn_add_ms={d:.3} ln2_ms={d:.3} fc1_ms={d:.3} activation_ms={d:.3} fc2_ms={d:.3} ffn_add_ms={d:.3}\n",
-            .{
-                layer,
-                @as(f64, @floatFromInt(ln1_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(attention_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(attention_residual_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(ln2_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(fc1_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(activation_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(fc2_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(ffn_residual_ns)) / std.time.ns_per_ms,
-            },
-        );
-    }
-    return output;
-}
-
-const VisionOutputWeights = struct {
-    weight: CT,
-    bias: CT,
-
-    fn load(cache: *WeightCache, cfg: Config, layer: usize) !VisionOutputWeights {
-        var name: [96]u8 = undefined;
-        return .{
-            .weight = try cache.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden),
-            .bias = try cache.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.bias", .{layer})),
-        };
-    }
-};
-
-fn visionAttention(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    weights: *WeightCache,
-    cfg: Config,
-    input: CT,
-    positions: []const u32,
-    token_count: usize,
-    layer: usize,
-    image_batch: usize,
-    projected_qkv: ?CT,
-    residual: CT,
-    residual_fused: *bool,
-) !CT {
-    var zig017_return_error: ?anyerror = null;
-    const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
-    var failed_stage: []const u8 = "qkv";
-    errdefer if (zig017_return_error) |err| if (profile) std.debug.print(
-        "qwen3vl-vision-attention-error: layer={d} stage={s} error={s}\n",
-        .{ layer, failed_stage, @errorName(err) },
-    );
-    var buf: [96]u8 = undefined;
-    const qkv_prefix = (std.fmt.bufPrint(&buf, "v.blk.{d}.attn_qkv", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, cfg.is_qwen35, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer if (projected_qkv == null) cb.free(qkv);
-    const qkv_ns = profileLap(profile, &stage_started_at);
-    var split_rope_ns: u64 = 0;
-    failed_stage = "attention";
-    const fused_weights = if (build_options.enable_cuda and cfg.is_qwen35 and cb.kind() == .cuda) try VisionOutputWeights.load(weights, cfg, layer) else null;
-    const attended = attended: {
-        if (comptime build_options.enable_cuda) {
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta, if (fused_weights) |w| .{ .weight = w.weight, .bias = w.bias, .residual = residual } else null, residual_fused)) |fused| {
-                if (residual_fused.*) return fused;
-                break :attended fused;
-            }
-        }
-        const planes = prepare: {
-            if (try cb.splitRotaryQkv(qkv, token_count, cfg.vision_hidden, cfg.headDim(), cfg.rope_theta, positions)) |rotated| {
-                if (profile or (layer == 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))) std.debug.print("qwen3vl-vision-packed-rotary: layer={d} rows={d} heads={d}\n", .{ layer, token_count, cfg.head_count });
-                break :prepare rotated;
-            }
-            const split = if (cb.kind() == .cuda and cb.vtable.splitLastDim3 != null)
-                try cb.splitLastDim3(allocator, qkv, token_count, cfg.vision_hidden)
-            else sliced: {
-                // Preserve resident slices on providers whose generic split can
-                // use host storage. CUDA's three-plane dispatch writes them once.
-                const first = try cb.sliceLastDim(qkv, 0, cfg.vision_hidden);
-                errdefer cb.free(first);
-                const second = try cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2);
-                errdefer cb.free(second);
-                const third = try cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3);
-                break :sliced ops.SplitLastDim3Result{ .first = first, .second = second, .third = third };
-            };
-            defer cb.free(split.first);
-            defer cb.free(split.second);
-            errdefer cb.free(split.third);
-            const q = (try cb.visionRope(split.first, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
-            errdefer cb.free(q);
-            const k = (try cb.visionRope(split.second, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
-            break :prepare ops.SplitLastDim3Result{ .first = q, .second = k, .third = split.third };
-        };
-        defer cb.free(planes.first);
-        defer cb.free(planes.second);
-        defer cb.free(planes.third);
-        split_rope_ns = profileLap(profile, &stage_started_at);
-        if (cfg.is_qwen35 and cb.kind() == .native) {
-            const native = @import("../ops/native_compute.zig");
-            if (try cb.observeBackendEntry(.encoder_attention, &native.tryBf16UnmaskedAttention, .{ cb, planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim() })) |result| break :attended result;
-        }
-        break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
-    };
-    defer cb.free(attended);
-    const sdpa_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "output_projection";
-    try cb.checkExecutionControl();
-    const projection = fused_weights orelse try VisionOutputWeights.load(weights, cfg, layer);
-    const output = output: {
-        if (comptime build_options.enable_cuda) {
-            if (cfg.is_qwen35) {
-                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, projection.weight, projection.bias, residual, token_count, cfg.vision_hidden)) |fused| {
-                    residual_fused.* = true;
-                    break :output fused;
-                }
-            }
-        }
-        break :output try visionLinear(cb, cfg.is_qwen35, attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
-    };
-    if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
-        layer,
-        @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms,
-        @as(f64, @floatFromInt(split_rope_ns)) / std.time.ns_per_ms,
-        @as(f64, @floatFromInt(sdpa_ns)) / std.time.ns_per_ms,
-        @as(f64, @floatFromInt(profileLap(profile, &stage_started_at))) / std.time.ns_per_ms,
-    });
-    return output;
 }
 
 fn mergeProjected(
@@ -3097,7 +3158,8 @@ fn mergeProjected(
     weights: *WeightCache,
     cfg: Config,
     hidden: CT,
-    geometry: Geometry,
+    rows: usize,
+    merged_rows: usize,
     layer: usize,
 ) !CT {
     var norm_buf: [96]u8 = undefined;
@@ -3109,63 +3171,53 @@ fn mergeProjected(
     const merged = try cb.reshape2D(
         allocator,
         hidden,
-        geometry.patchCount(),
+        rows,
         cfg.vision_hidden,
-        geometry.tokenCount(),
+        merged_rows,
         cfg.mergedHidden(),
     );
     defer cb.free(merged);
     const normed = try layerNormNamed(cb, allocator, weights, merged, norm, cfg.mergedHidden(), cfg.layer_norm_eps);
     defer cb.free(normed);
-    const first = try linearNamed(cb, allocator, weights, false, normed, fc1, geometry.tokenCount(), cfg.mergedHidden(), cfg.mergedHidden());
+    const first = try linearNamed(cb, allocator, weights, normed, fc1, merged_rows, cfg.mergedHidden(), cfg.mergedHidden());
     defer cb.free(first);
     const activated = try cb.geluExact(first) orelse try cb.gelu(first);
     defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, false, activated, fc2, geometry.tokenCount(), cfg.mergedHidden(), cfg.text_hidden);
+    return linearNamed(cb, allocator, weights, activated, fc2, merged_rows, cfg.mergedHidden(), cfg.text_hidden);
 }
 
-fn mergeProjectedNamed(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    weights: *WeightCache,
-    cfg: Config,
-    hidden_ct: CT,
-    geometry: Geometry,
-    fc1_prefix: []const u8,
-    fc2_prefix: []const u8,
-) !CT {
-    return mergeProjectedRows(cb, allocator, weights, cfg, hidden_ct, geometry.patchCount(), geometry.tokenCount(), fc1_prefix, fc2_prefix);
-}
+/// What every block frame of one tower pass shares on Metal.
+///
+/// A block's two norms each took two blits the host waited for; their scale
+/// and shift now sit in host-visible storage
+/// (`ANTFLY_QWEN35_VISION_DISABLE_HOST_NORM_SLOTS=1` restores the blits).
+///
+/// Each block is one awaited frame, and every buffer a frame allocated was
+/// new memory the system zero-filled before the device could start: about
+/// 12 ms a block at 8,320 patches with the device idle. The pass keeps the
+/// scratch a block releases, up to `ANTFLY_QWEN35_VISION_FRAME_SCRATCH_MB`
+/// (1024, 0 turns it off), for the next block and returns it when the
+/// pass ends.
+const VisionTowerScopes = struct {
+    const MetalCompute = if (build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute else void;
+    norms: if (build_options.enable_metal) ?MetalCompute.HostVisibleLayerNormScope else void,
+    scratch: if (build_options.enable_metal) ?MetalCompute.FrameScratchScope else void,
 
-fn mergeProjectedRows(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    weights: *WeightCache,
-    cfg: Config,
-    hidden_ct: CT,
-    patch_rows: usize,
-    visual_rows: usize,
-    fc1_prefix: []const u8,
-    fc2_prefix: []const u8,
-) !CT {
-    var resident_scope = try ResidentVisionScope.begin(cb, cfg, hidden_ct);
-    defer resident_scope.deinit();
-    const hidden = resident_scope.input;
-    const merged = try cb.reshape2D(
-        allocator,
-        hidden,
-        patch_rows,
-        cfg.vision_hidden,
-        visual_rows,
-        cfg.mergedHidden(),
-    );
-    defer cb.free(merged);
-    const fc1 = try linearNamed(cb, allocator, weights, false, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
-    defer cb.free(fc1);
-    const activated = try cb.geluExact(fc1) orelse try cb.gelu(fc1);
-    defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, false, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
-}
+    fn begin(cb: *const ComputeBackend) VisionTowerScopes {
+        if (comptime !build_options.enable_metal) return .{ .norms = {}, .scratch = {} };
+        if (cb.kind() != .metal) return .{ .norms = null, .scratch = null };
+        return .{
+            .norms = if (platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_HOST_NORM_SLOTS")) null else MetalCompute.beginHostVisibleLayerNormScope(cb),
+            .scratch = MetalCompute.beginFrameScratchScope(cb, platform.env.getenvUsize("ANTFLY_QWEN35_VISION_FRAME_SCRATCH_MB") orelse 1024),
+        };
+    }
+
+    fn end(self: VisionTowerScopes) void {
+        if (comptime !build_options.enable_metal) return;
+        if (self.scratch) |scope| scope.deinit();
+        if (self.norms) |scope| scope.deinit();
+    }
+};
 
 fn layerNormNamed(
     cb: *const ComputeBackend,
@@ -3182,25 +3234,13 @@ fn layerNormNamed(
     defer allocator.free(bias_name);
     const weight = try weights.weight(weight_name);
     const bias = try weights.weight(bias_name);
-    if (comptime build_options.enable_cuda) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionBf16ToF32(cb, input)) |expanded| {
-        defer cb.free(expanded);
-        return cb.layerNorm(expanded, weight, bias, dim, eps);
-    };
     return cb.layerNorm(input, weight, bias, dim, eps);
-}
-
-fn visionLinear(cb: *const ComputeBackend, allow_reduced: bool, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !CT {
-    if (allow_reduced and cb.kind() == .native) {
-        if (try @import("../ops/native_compute.zig").tryBf16DenseProjection(cb, input, weight, bias, rows, depth, columns)) |result| return result;
-    }
-    return cb.linear(input, weight, bias, rows, depth, columns);
 }
 
 fn linearNamed(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     weights: *WeightCache,
-    allow_reduced: bool,
     input: CT,
     prefix: []const u8,
     rows: usize,
@@ -3234,7 +3274,7 @@ fn linearNamed(
         return zig017_err;
     });
     failed_stage = "linear";
-    return visionLinear(cb, allow_reduced, input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
+    return cb.linear(input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     };
@@ -3275,7 +3315,8 @@ const PatchRowWriter = struct {
             4 => self.writeRgb(y, pixels, 4),
             else => unreachable,
         }
-        if (self.profile) self.elapsed_ns += monotonicNowNs() -| started;
+        // Bands of rows are written from several threads at once.
+        if (self.profile) _ = @atomicRmw(u64, &self.elapsed_ns, .Add, monotonicNowNs() -| started, .monotonic);
     }
 
     fn writeRgb(self: *@This(), y: usize, pixels: []const u8, comptime channels: usize) void {
@@ -3307,7 +3348,7 @@ fn expandStillImageTemporalPatches(cb: *const ComputeBackend, spatial: CT, count
     return cb.primReshape(duplicate, &.{ @intCast(count), @intCast(6 * area) });
 }
 
-fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
+pub fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
     const count = geometry.patchCount();
     const position_count = std.math.mul(usize, count, 2) catch return error.InvalidPositionEmbeddingShape;
     const positions = try allocator.alloc(u32, position_count);
@@ -3452,7 +3493,7 @@ pub fn targetGeometry(cfg: Config, width: usize, height: usize, limits: Limits) 
     return targetGeometryForLayout(cfg.patch_size, cfg.spatial_merge, width, height, limits);
 }
 
-fn targetGeometryForLayout(
+pub fn targetGeometryForLayout(
     patch_size: usize,
     spatial_merge: usize,
     width: usize,
@@ -3461,12 +3502,12 @@ fn targetGeometryForLayout(
 ) !Geometry {
     try limits.validate();
     if (width == 0 or height == 0) return error.InvalidImageDimensions;
-    const smaller = @min(width, height);
-    const larger = @max(width, height);
     const factor = std.math.mul(usize, patch_size, spatial_merge) catch return error.InvalidImageDimensions;
-    const max_aspect_extent = std.math.mul(usize, smaller, 200) catch return error.ImageAspectRatioExceeded;
-    if (larger > max_aspect_extent) return error.ImageAspectRatioExceeded;
-    if (width < factor or height < factor) return error.InvalidImageDimensions;
+    if (limits.resize_policy == .qwen) {
+        const max_aspect_extent = std.math.mul(usize, @min(width, height), 200) catch return error.ImageAspectRatioExceeded;
+        if (@max(width, height) > max_aspect_extent) return error.ImageAspectRatioExceeded;
+        if (width < factor or height < factor) return error.InvalidImageDimensions;
+    }
     const original_pixels = std.math.mul(usize, width, height) catch return error.InvalidImageDimensions;
     const max_tokens = @min(limits.max_merged_tokens, limits.hard_max_merged_tokens);
     const factor_area = std.math.mul(usize, factor, factor) catch return error.InvalidVisionLimits;
@@ -3647,6 +3688,7 @@ fn exactSquareRoot(value: usize) ?usize {
 }
 
 test "Qwen3-VL resident projector maps integrated safetensors weights" {
+    try built_architectures.skipUnless(.gpt);
     var cfg = Config{
         .text_hidden = 2048,
         .vision_hidden = 1024,
@@ -3686,6 +3728,7 @@ test "Qwen3-VL resident projector maps integrated safetensors weights" {
 }
 
 test "Qwen3-VL resident projector derives the official BF16 vision contract" {
+    try built_architectures.skipUnless(.gpt);
     var model = gpt_config.Config{
         .family = .qwen3_vl,
         .hidden_size = 2048,
@@ -3720,6 +3763,7 @@ test "Qwen3-VL resident projector derives the official BF16 vision contract" {
 }
 
 test "Qwen3-VL image geometry is merge aligned and admission bounded" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = Config{
         .text_hidden = 2048,
         .vision_hidden = 1024,
@@ -3749,6 +3793,7 @@ test "Qwen3-VL image geometry is merge aligned and admission bounded" {
 }
 
 test "Qwen3-VL admission uses exact projector geometry and reserves transient peaks" {
+    try built_architectures.skipUnless(.gpt);
     const config = gpt_config.Config{
         .family = .qwen3_vl,
         .hidden_size = 2048,
@@ -3789,6 +3834,7 @@ test "Qwen3-VL admission uses exact projector geometry and reserves transient pe
 }
 
 test "LightOnOCR3 admission charges packed vision storage beyond FFN and score peaks" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]usize{ 768, 1024 }) |vision_hidden| {
         const text_hidden: usize = if (vision_hidden == 768) 1024 else 2560;
         const config = gpt_config.Config{
@@ -3838,6 +3884,7 @@ test "LightOnOCR3 admission charges packed vision storage beyond FFN and score p
 }
 
 test "Qwen3-VL admission rejects oversized decoded images before projector execution" {
+    try built_architectures.skipUnless(.gpt);
     const config = gpt_config.Config{
         .family = .qwen3_vl,
         .hidden_size = 2048,
@@ -3858,6 +3905,7 @@ test "Qwen3-VL admission rejects oversized decoded images before projector execu
 }
 
 test "Qwen3-VL qualification digest is canonical little-endian f32" {
+    try built_architectures.skipUnless(.gpt);
     const digest = sha256F32LeHex(&.{ 0.0, 1.0, -2.5 });
     try std.testing.expectEqualStrings(
         "4356516ed57de986ba8080c557e8856871336d6a17b170fb946df125605466c9",
@@ -3866,6 +3914,7 @@ test "Qwen3-VL qualification digest is canonical little-endian f32" {
 }
 
 test "Qwen3-VL vision positions preserve 2x2 merge-major order" {
+    try built_architectures.skipUnless(.gpt);
     const positions = try visionPositions(std.testing.allocator, .{
         .width = 64,
         .height = 32,
@@ -3880,6 +3929,7 @@ test "Qwen3-VL vision positions preserve 2x2 merge-major order" {
 }
 
 test "Qwen3-VL streamed patches exactly match normalized Pillow CHW in merge-major order" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const geometry = Geometry{ .width = 8, .height = 8, .grid_x = 4, .grid_y = 4, .merged_x = 2, .merged_y = 2 };
     const mean = [3]f32{ 0.1, 0.5, 0.9 };
@@ -3914,6 +3964,7 @@ test "Qwen3-VL streamed patches exactly match normalized Pillow CHW in merge-maj
 }
 
 test "Qwen3-VL still-image temporal patch expansion matches Conv3D CTHW order" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -3930,6 +3981,7 @@ test "Qwen3-VL still-image temporal patch expansion matches Conv3D CTHW order" {
 }
 
 test "Qwen3-VL projector cancellation unwinds live vision intermediates with cached weights" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const allocator = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
@@ -3937,29 +3989,11 @@ test "Qwen3-VL projector cancellation unwinds live vision intermediates with cac
     var compute = native_compute.NativeCompute.init(allocator, &store, null);
     defer compute.deinit();
     var cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute.vtable_impl };
-    // The first layer norm really executes. Cancellation at its following
-    // projection must release that intermediate even when weights are cached.
-    var weights = WeightCache.initGguf(allocator, &cb, undefined);
-    defer weights.deinit();
-    _ = try weights.insert("weight:v.blk.0.ln1.weight", try cb.fromFloat32(&.{ 1, 1, 1, 1 }));
-    _ = try weights.insert("weight:v.blk.0.ln1.bias", try cb.fromFloat32(&.{ 0, 0, 0, 0 }));
-    const input = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 1, 4 });
-    defer cb.free(input);
-    const Probe = struct {
-        checks: usize = 0,
-        fn check(raw: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.checks += 1;
-            if (self.checks >= 3) return error.Cancelled;
-        }
-    };
-    var probe = Probe{};
-    cb.execution_control = .{ .ptr = &probe, .check_fn = Probe.check };
-    try std.testing.expectError(error.Cancelled, encoderBlock(&cb, allocator, &weights, .{
+    const cfg: Config = .{
         .text_hidden = 4,
         .vision_hidden = 4,
         .intermediate = 8,
-        .block_count = 1,
+        .block_count = 2,
         .head_count = 1,
         .image_size = 2,
         .patch_size = 1,
@@ -3967,11 +4001,61 @@ test "Qwen3-VL projector cancellation unwinds live vision intermediates with cac
         .layer_norm_eps = 1e-5,
         .image_mean = .{ 0, 0, 0 },
         .image_std = .{ 1, 1, 1 },
-    }, input, &.{ 0, 0 }, 1, 0, 1));
-    try std.testing.expectEqual(@as(usize, 3), probe.checks);
+    };
+    var weights = WeightCache.initGguf(allocator, &cb, undefined);
+    defer weights.deinit();
+    const Fill = struct {
+        fn tensor(c: *const ComputeBackend, values: []f32, shape: []const i32) !CT {
+            for (values, 0..) |*v, index| v.* = @as(f32, @floatFromInt(index % 7)) * 0.05 - 0.1;
+            return c.fromFloat32Shape(values, shape);
+        }
+    };
+    var buffer: [256]f32 = undefined;
+    var name: [96]u8 = undefined;
+    for (0..cfg.block_count) |layer| {
+        for ([_][]const u8{ "ln1", "ln2" }) |norm| {
+            _ = try weights.insert(try std.fmt.bufPrint(&name, "weight:v.blk.{d}.{s}.weight", .{ layer, norm }), try cb.fromFloat32(&.{ 1, 1, 1, 1 }));
+            _ = try weights.insert(try std.fmt.bufPrint(&name, "weight:v.blk.{d}.{s}.bias", .{ layer, norm }), try cb.fromFloat32(&.{ 0, 0, 0, 0 }));
+        }
+        for ([_]struct { []const u8, usize, usize }{ .{ "attn_qkv", 4, 12 }, .{ "attn_out", 4, 4 }, .{ "ffn_up", 4, 8 }, .{ "ffn_down", 8, 4 } }) |linear| {
+            _ = try weights.insert(try std.fmt.bufPrint(&name, "linear:{d}:{d}:v.blk.{d}.{s}.weight", .{ linear[1], linear[2], layer, linear[0] }), try Fill.tensor(&cb, buffer[0 .. linear[1] * linear[2]], &.{ @intCast(linear[2]), @intCast(linear[1]) }));
+            _ = try weights.insert(try std.fmt.bufPrint(&name, "weight:v.blk.{d}.{s}.bias", .{ layer, linear[0] }), try Fill.tensor(&cb, buffer[0..linear[2]], &.{@intCast(linear[2])}));
+        }
+    }
+    _ = try weights.insert("weight:v.post_ln.weight", try cb.fromFloat32(&.{ 1, 1, 1, 1 }));
+    _ = try weights.insert("weight:v.post_ln.bias", try cb.fromFloat32(&.{ 0, 0, 0, 0 }));
+    for ([_]struct { []const u8, usize, usize }{ .{ "mm.0", 16, 16 }, .{ "mm.2", 16, 4 } }) |linear| {
+        _ = try weights.insert(try std.fmt.bufPrint(&name, "linear:{d}:{d}:{s}.weight", .{ linear[1], linear[2], linear[0] }), try Fill.tensor(&cb, buffer[0 .. linear[1] * linear[2]], &.{ @intCast(linear[2]), @intCast(linear[1]) }));
+        _ = try weights.insert(try std.fmt.bufPrint(&name, "weight:{s}.bias", .{linear[0]}), try Fill.tensor(&cb, buffer[0..linear[2]], &.{@intCast(linear[2])}));
+    }
+    const input = try Fill.tensor(&cb, buffer[0..16], &.{ 4, 4 });
+    defer cb.free(input);
+    const positions = [_]u32{ 0, 0, 1, 1, 0, 1, 0, 1 };
+    const Probe = struct {
+        checks: usize = 0,
+        cancel_at: ?usize = null,
+        fn check(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.checks += 1;
+            if (self.cancel_at) |at| if (self.checks >= at) return error.Cancelled;
+        }
+    };
+    // Count the checkpoints of a whole forward, then cancel at each one:
+    // every intermediate live at that point must be released.
+    var probe = Probe{};
+    cb.execution_control = .{ .ptr = &probe, .check_fn = Probe.check };
+    const complete = try towerForward(&cb, allocator, &weights, cfg, .{ .hidden = input, .positions = &positions, .rows = 4, .images = 1, .merged_rows = 1 }, null);
+    cb.free(complete);
+    const total = probe.checks;
+    try std.testing.expect(total > 2 * cfg.block_count);
+    for (1..total + 1) |at| {
+        probe = .{ .cancel_at = at };
+        try std.testing.expectError(error.Cancelled, towerForward(&cb, allocator, &weights, cfg, .{ .hidden = input, .positions = &positions, .rows = 4, .images = 1, .merged_rows = 1 }, null));
+    }
 }
 
 test "Qwen3-VL prompt preparation keeps M-RoPE mask and DeepStack aligned" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const tensor_mod = @import("../backends/tensor.zig");
     const weight_source = @import("../models/weight_source.zig");
@@ -4026,6 +4110,7 @@ test "Qwen3-VL prompt preparation keeps M-RoPE mask and DeepStack aligned" {
 }
 
 test "LightOnOCR3 resident vision uses learned positions without DeepStack" {
+    try built_architectures.skipUnless(.gpt);
     const model = try gpt_config.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
     const cfg = try configFromResidentModel(model);
     try std.testing.expectEqual(@as(usize, 768), cfg.vision_hidden);
@@ -4075,11 +4160,13 @@ fn checkQwen3Residency(cb: ComputeBackend, reference: ComputeBackend) !void {
 }
 
 test "media residency Qwen3 VL positions and prompt native parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onNative(fixture.noWeights, checkQwen3Residency);
 }
 
 test "LightOnOCR3 Metal resident grid positions match the projector reference bitwise" {
+    try built_architectures.skipUnless(.gpt);
     const Fixture = @import("../ops/media_residency_test.zig");
     const Case = struct {
         fn run(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -4132,16 +4219,19 @@ test "LightOnOCR3 Metal resident grid positions match the projector reference bi
 }
 
 test "media residency Qwen3 VL positions and prompt Metal parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkQwen3Residency);
 }
 
 test "media residency Qwen3 VL positions and prompt CUDA parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkQwen3Residency);
 }
 
 test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const model = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     const bytes = @embedFile("../models/testdata/lightonocr3/invoice.png");
@@ -4192,6 +4282,7 @@ test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
 }
 
 test "LightOnOCR3 CPU image preparation cancels in kernels and restores its caller scope" {
+    try built_architectures.skipUnless(.gpt);
     const Counter = struct {
         calls: usize = 0,
         cancel_at: usize,
@@ -4214,6 +4305,7 @@ test "LightOnOCR3 CPU image preparation cancels in kernels and restores its call
 }
 
 test "full-page HD64 packed vision charges both Metal producers at padded and maximum rows" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime @bitSizeOf(usize) < 64) return error.SkipZigTest;
     const cfg = try gpt_config.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
     try std.testing.expect(defaultResidentVisionBudget(cfg));
@@ -4249,8 +4341,9 @@ test "full-page HD64 packed vision charges both Metal producers at padded and ma
         try std.testing.expectEqual(4 * per_bank, @import("../backends/metal_workspace_geometry.zig").visionQkvBankBytes(4, rows, 16, 64));
         try std.testing.expectEqual(rows / 4, plan.visual_tokens);
         const hidden = rows * 1024 * @sizeOf(f32);
-        const merge = (rows / 4) * (12 * 1024 + 2560) * @sizeOf(f32);
-        try std.testing.expectEqual(27 * hidden + merge + 2 * per_bank, plan.backend_scratch_bytes);
+        // An unchunked page peaks in its MLP: the block input and residual,
+        // the up-projection and its activation (2H + 2 x 4H).
+        try std.testing.expectEqual(10 * hidden + 2 * per_bank, plan.backend_scratch_bytes);
         const host_preprocessing = dimensions.width * dimensions.height * @as(usize, 4 + 2 * 3 * @sizeOf(f32));
         const host_per_block = plan.host_scratch_bytes - host_preprocessing;
         for ([_]struct { blocks: u8, pipeline: bool, retained: usize }{
@@ -4261,16 +4354,17 @@ test "full-page HD64 packed vision charges both Metal producers at padded and ma
             grouped_limits.metal_frame_blocks = case.blocks;
             grouped_limits.metal_frame_pipeline = case.pipeline;
             const grouped = try estimateAdmissionForImageDimensionsWithBackend(&.{dimensions}, large, grouped_limits, .metal);
-            try std.testing.expectEqual(case.retained * (27 * hidden + merge) + 2 * per_bank, grouped.backend_scratch_bytes);
+            try std.testing.expectEqual(case.retained * 10 * hidden + 2 * per_bank, grouped.backend_scratch_bytes);
             try std.testing.expectEqual(case.retained * host_per_block + host_preprocessing, grouped.host_scratch_bytes);
-            if (rows == 16_060 and case.blocks == 3) try std.testing.expectEqual(@as(usize, 6_241_880_064), grouped.backend_scratch_bytes);
+            if (rows == 16_060 and case.blocks == 3) try std.testing.expectEqual(@as(usize, 2_171_633_664), grouped.backend_scratch_bytes);
         }
     }
-    try std.testing.expect(PackedVisionQkv.bankBytes(1, 16_385, 16, 64) == null);
+    try std.testing.expect(PackedVisionQkv.bankBytes(1, 65_537, 16, 64) == null);
     try std.testing.expect(PackedVisionQkv.bankBytes(5, 16_384, 16, 64) == null);
 }
 
 test "LightOnOCR3 resident vision budget preserves host banks and complete grouped working bounds" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]usize{ 768, 1024 }) |h| {
         var cfg = gpt_config.Config{ .family = .qwen3_5, .hidden_size = if (h == 768) 1024 else 2560, .vision_hidden_size = @intCast(h), .vision_intermediate_size = @intCast(h * 4), .vision_num_attention_heads = @intCast(h / 64), .vision_patch_size = 16, .vision_spatial_merge_size = 2 };
         const dims = image.EncodedImageInfo{ .width = 2048, .height = 2048 };
@@ -4280,10 +4374,8 @@ test "LightOnOCR3 resident vision budget preserves host banks and complete group
         const current = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal);
         const geometry = try targetGeometryForLayout(16, 2, dims.width, dims.height, limits);
         const hidden = geometry.patchCount() * h * @sizeOf(f32);
-        const merge = geometry.tokenCount() * (12 * h + cfg.hidden_size) * @sizeOf(f32);
         const packed_pair = std.mem.alignForward(usize, geometry.patchCount(), 128) * h * 3 * @sizeOf(f32);
-        try std.testing.expectEqual(27 * hidden + merge + packed_pair, current.backend_scratch_bytes);
-        try std.testing.expect(current.backend_scratch_bytes >= 30 * hidden + packed_pair);
+        try std.testing.expectEqual(10 * hidden + packed_pair, current.backend_scratch_bytes);
         try std.testing.expect(current.backend_scratch_bytes < old.backend_scratch_bytes);
         try std.testing.expectEqual(old.host_scratch_bytes, current.host_scratch_bytes);
         try std.testing.expectEqual(old.visual_tokens, current.visual_tokens);
@@ -4297,147 +4389,75 @@ test "LightOnOCR3 resident vision budget preserves host banks and complete group
     }
 }
 
-test "Qwen3-VL vision pipeline drains both tensor banks on completion cancellation and failures" {
-    const native_compute = @import("../ops/native_compute.zig");
-    const Fake = struct {
-        mode: usize,
-        active: bool = false,
-        submitted: bool = false,
-        active_mask: u16 = 0,
-        submitted_mask: u16 = 0,
-        freed_mask: u16 = 0,
-        premature_frees: u16 = 0,
-        duplicate_frees: usize = 0,
-        invalid_frames: usize = 0,
-        submit_calls: usize = 0,
-        wait_calls: usize = 0,
-        failed_wait: bool = false,
-        fn get(raw: *anyopaque) *@This() {
-            return @ptrCast(@alignCast(raw));
-        }
-        fn begin(raw: *anyopaque) !bool {
-            const f = get(raw);
-            if (f.mode == 4) return false;
-            if (f.active) f.invalid_frames += 1;
-            f.active = true;
-            return true;
-        }
-        fn hasActive(raw: *anyopaque) bool {
-            return get(raw).active;
-        }
-        fn hasSubmitted(raw: *anyopaque) bool {
-            return get(raw).submitted;
-        }
-        fn submit(raw: *anyopaque) !void {
-            const f = get(raw);
-            f.submit_calls += 1;
-            if (f.mode == 2 and f.submit_calls == 2) return error.InjectedSubmitFailure;
-            if (!f.active or f.submitted) f.invalid_frames += 1;
-            f.submitted = true;
-            f.active = false;
-            f.submitted_mask = f.active_mask;
-            f.active_mask = 0;
-            if (f.mode == 6 and f.submit_calls == 2) return error.InjectedSubmitFailure;
-        }
-        fn wait(raw: *anyopaque) !void {
-            const f = get(raw);
-            if (!f.submitted) return;
-            f.wait_calls += 1;
-            if (f.mode == 3 and !f.failed_wait) {
-                f.failed_wait = true;
-                return error.InjectedWaitFailure;
-            }
-            f.submitted = false;
-            f.submitted_mask = 0;
-        }
-        fn submitWait(raw: *anyopaque) !void {
-            try submit(raw);
-            try wait(raw);
-        }
-        fn cancel(raw: *anyopaque) !void {
-            const f = get(raw);
-            f.active = false;
-            f.active_mask = 0;
-        }
-        fn free(raw: *anyopaque, tensor: CT) void {
-            const f = get(raw);
-            const bit = @as(u16, 1) << @as(u4, @intCast(@intFromPtr(tensor)));
-            // The previous group's output is also the active group's input.
-            // Cancel alone cannot make that tensor safe to free.
-            if ((f.active_mask | f.submitted_mask) & bit != 0) f.premature_frees |= bit;
-            if (f.freed_mask & bit != 0) f.duplicate_frees += 1;
-            f.freed_mask |= bit;
-        }
-    };
-    for (0..7) |mode| {
-        var fake = Fake{ .mode = mode };
-        var table = native_compute.vtable_impl;
-        table.freeTensor = Fake.free;
-        table.regions.commands.beginFrame = Fake.begin;
-        table.regions.commands.hasActiveFrame = Fake.hasActive;
-        table.regions.commands.hasSubmittedFrame = Fake.hasSubmitted;
-        table.regions.commands.submitFrame = Fake.submit;
-        table.regions.commands.waitSubmittedFrame = Fake.wait;
-        table.regions.commands.submitAndWaitFrame = Fake.submitWait;
-        table.regions.commands.cancelFrame = Fake.cancel;
-        const cb = ComputeBackend{ .ptr = &fake, .vtable = &table };
-        var group = VisionFrameGroup.init(&cb, 2, mode != 5);
-        var encoded: usize = 0;
-        var failure: ?anyerror = null;
-        for (0..6) |index| {
-            group.begin(true) catch |err| {
-                failure = err;
-                break;
-            };
-            // Track the producer output as well as the input; the next group
-            // borrows that output while the first producer is still in flight.
-            fake.active_mask |= (@as(u16, 1) << @as(u4, @intCast(index + 1))) |
-                (@as(u16, 1) << @as(u4, @intCast(index + 2)));
-            encoded += 1;
-            group.finishBlock(@ptrFromInt(index + 1), index == 5) catch |err| {
-                failure = err;
-                break;
-            };
-            if (mode == 1 and encoded == 3) break;
-        }
-        group.deinit();
-        try std.testing.expect(!fake.active and !fake.submitted);
-        try std.testing.expectEqual(@as(u16, 0), fake.active_mask | fake.submitted_mask);
-        const expected = (@as(u16, 1) << @as(u4, @intCast(encoded + 1))) - 2;
-        try std.testing.expectEqual(expected, fake.freed_mask);
-        // The final/current output remains the caller's property.
-        Fake.free(&fake, @ptrFromInt(encoded + 1));
-        try std.testing.expectEqual(@as(u16, 0), fake.premature_frees);
-        try std.testing.expectEqual(@as(usize, 0), fake.duplicate_frees);
-        try std.testing.expectEqual(@as(usize, 0), fake.invalid_frames);
-        switch (mode) {
-            0 => {
-                try std.testing.expect(failure == null);
-                try std.testing.expectEqual(@as(usize, 3), group.submits);
-                try std.testing.expectEqual(group.submits, group.waits);
-                try std.testing.expectEqual(@as(usize, 2), group.overlaps);
-            },
-            1 => try std.testing.expect(failure == null),
-            2, 6 => try std.testing.expectEqual(error.InjectedSubmitFailure, failure.?),
-            3 => try std.testing.expectEqual(error.InjectedWaitFailure, failure.?),
-            4 => try std.testing.expectEqual(error.PreparedVisionUnavailable, failure.?),
-            5 => {
-                try std.testing.expect(failure == null);
-                try std.testing.expectEqual(@as(usize, 3), group.submits);
-                try std.testing.expectEqual(@as(usize, 0), group.overlaps);
-            },
-            else => unreachable,
-        }
-    }
+test "LightOnOCR3 Metal and CUDA pages encode up to the checkpoint's 16,384 merged tokens with a row-chunked MLP budget" {
+    try built_architectures.skipUnless(.gpt);
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "preprocessor_config.json", .data = @embedFile("../models/testdata/lightonocr3/preprocessor_config.json") });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var cfg = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    // The checkpoint's longest_edge (16,777,216 pixels) is 16,384 merged
+    // tokens. Metal and CUDA encode all of them; the generic backend keeps 4,096.
+    const metal = try loadPreprocessorLimits(a, path, cfg, .metal);
+    try std.testing.expectEqual(@as(usize, 16_384), metal.max_merged_tokens);
+    try std.testing.expectEqual(@as(usize, 16_384), metal.hard_max_merged_tokens);
+    try metal.validate();
+    try std.testing.expectEqual(@as(usize, 16_384), (try loadPreprocessorLimits(a, path, cfg, .cuda)).max_merged_tokens);
+    try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, cfg, .generic)).max_merged_tokens);
+    // A page larger than its budget admits falls back to the earlier cap.
+    var capped_cfg = cfg;
+    capped_cfg.qwen35_vision_page_token_cap = @intCast(backend_page_merged_tokens_default);
+    try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, capped_cfg, .metal)).max_merged_tokens);
+    var over = metal;
+    over.hard_max_merged_tokens = 16_385;
+    over.max_merged_tokens = 16_385;
+    try std.testing.expectError(error.InvalidVisionLimits, over.validate());
+
+    // A 4,096 x 4,096 page is 256 x 256 patches, encoded at full size.
+    const dims = image.EncodedImageInfo{ .width = 4096, .height = 4096 };
+    const geometry = try targetGeometryForLayout(16, 2, dims.width, dims.height, metal);
+    try std.testing.expectEqual(@as(usize, 65_536), geometry.patchCount());
+    try std.testing.expectEqual(@as(usize, 16_384), geometry.tokenCount());
+    // The packed attention bank covers the whole page.
+    try std.testing.expect(PackedVisionQkv.bankBytes(1, 65_536, 12, 64) != null);
+    try std.testing.expect(PackedVisionQkv.bankBytes(1, 65_537, 12, 64) == null);
+
+    cfg.qwen35_metal_resident_vision = true;
+    const plan = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, metal, .metal);
+    try std.testing.expectEqual(@as(usize, 16_384), plan.visual_tokens);
+    const h: usize = cfg.vision_hidden_size;
+    const hidden = 65_536 * h * @sizeOf(f32);
+    const banks = 2 * 65_536 * h * 3 * @sizeOf(u16);
+    // A chunked page peaks at the rotary split: the block input, the QKV
+    // projection and its three planes. The MLP holds 3H and one chunk.
+    try std.testing.expectEqual(7 * hidden + banks, plan.backend_scratch_bytes);
+
+    // The 4B's 16 Mpx page: 2.5 GiB, where the old block loop's bound was
+    // 5.4 GiB.
+    var large = cfg;
+    large.hidden_size = 2560;
+    large.vision_out_hidden_size = 2560;
+    large.vision_hidden_size = 1024;
+    large.vision_embed_dim = 1024;
+    large.vision_num_attention_heads = 16;
+    large.vision_intermediate_size = 4096;
+    large.vision_num_hidden_layers = 24;
+    const large_plan = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, large, metal, .metal);
+    try std.testing.expectEqual(@as(usize, 2_684_354_560), large_plan.backend_scratch_bytes);
 }
 
 test "LightOnOCR3 CUDA resident vision batch width preserves other backend ceilings" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(usize, if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES")) 16 else 8), maxResidentVisionBatchItems(.cuda));
     try std.testing.expectEqual(@as(usize, 4), maxResidentVisionBatchItems(.metal));
     try std.testing.expectEqual(@as(usize, 4), maxResidentVisionBatchItems(.native));
 }
 
 test "LightOnOCR3 full page vision batching fits the CUDA kernel contract and preserves Metal bounds" {
+    try built_architectures.skipUnless(.gpt);
     const cuda_geometry = @import("../ops/cuda/encoder_block_bf16.zig");
     for ([_]usize{ 1, 4096, 7600, 8192, 16_384 }) |patches| {
         const count = residentVisionBatchItemLimit(.cuda, patches);
@@ -4462,6 +4482,7 @@ test "LightOnOCR3 full page vision batching fits the CUDA kernel contract and pr
 }
 
 test "LightOnOCR3 CUDA vision block activation follows checkpoint tanh GELU independently of exact merger GELU" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const model_config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     var cfg = try configFromResidentModel(model_config);
@@ -4525,6 +4546,7 @@ test "LightOnOCR3 CUDA vision block activation follows checkpoint tanh GELU inde
 }
 
 test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order and resident transfers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
     const tensor_mod = @import("../backends/tensor.zig");
@@ -4595,6 +4617,7 @@ test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order
 }
 
 test "LightOnOCR3 device feature prompt assembly preserves host bytes source tensors and backend preflight" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const native_compute = @import("../ops/native_compute.zig");
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -4656,6 +4679,7 @@ test "LightOnOCR3 device feature prompt assembly preserves host bytes source ten
 }
 
 test "CUDA Qwen vision admission preserves tokens and host bytes without quadratic score scratch" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = gpt_config.Config{ .family = .qwen3_5, .hidden_size = 2560, .vision_hidden_size = 1024, .vision_intermediate_size = 4096, .vision_num_attention_heads = 16, .vision_patch_size = 16, .vision_spatial_merge_size = 2 };
     const dims = [_]image.EncodedImageInfo{.{ .width = 2048, .height = 2048 }};
     const limits = Limits{ .max_merged_tokens = 4096, .hard_max_merged_tokens = 4096 };
@@ -4668,6 +4692,7 @@ test "CUDA Qwen vision admission preserves tokens and host bytes without quadrat
 }
 
 test "batched publication rejects mismatched page funding before backend or image access" {
+    try built_architectures.skipUnless(.gpt);
     // Neither a provider callback nor the borrowed preparation is valid until
     // every page has a matching independently funded publication owner.
     const cb: ComputeBackend = undefined;
@@ -4676,6 +4701,7 @@ test "batched publication rejects mismatched page funding before backend or imag
 }
 
 test "projected singleton publication transfers its actual feature owner only after metadata admission" {
+    try built_architectures.skipUnless(.gpt);
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             const native_compute = @import("../ops/native_compute.zig");
@@ -4743,5 +4769,7 @@ test "projected singleton publication transfers its actual feature owner only af
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
+
+const built_architectures = @import("built.zig");

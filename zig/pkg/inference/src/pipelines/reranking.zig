@@ -44,6 +44,10 @@ pub const SingleTextEncoding = enum {
 pub const RerankingConfig = struct {
     max_length: usize = 512,
     batch_size: usize = 32,
+    /// Cross-encoder forwards hold at most this many padded tokens (rows
+    /// times the chunk's sequence width), with at most `batch_size` rows.
+    /// 0 bounds rows by `batch_size` alone.
+    max_batch_tokens: usize = 0,
     mode: ScoringMode = .cross_encoder,
     single_text_encoding: SingleTextEncoding = .encoder,
     add_bos_token: bool = false,
@@ -77,6 +81,7 @@ pub const PreparedRerankInputs = struct {
     owner_tokenizer_vtable: *const Tokenizer.VTable,
     max_length: usize,
     batch_size: usize,
+    max_batch_tokens: usize = 0,
     single_text_encoding: SingleTextEncoding,
     add_bos_token: bool,
     trim_padding_to_batch_max: bool,
@@ -244,6 +249,7 @@ pub const RerankingPipeline = struct {
             .owner_tokenizer_vtable = self.tok.vtable,
             .max_length = self.config.max_length,
             .batch_size = self.config.batch_size,
+            .max_batch_tokens = self.config.max_batch_tokens,
             .single_text_encoding = self.config.single_text_encoding,
             .add_bos_token = self.config.add_bos_token,
             .trim_padding_to_batch_max = self.config.trim_padding_to_batch_max,
@@ -310,7 +316,7 @@ pub const RerankingPipeline = struct {
                 else
                     self.config.max_length;
                 prepared.cross_permit = try self.admitTextRun(
-                    @min(documents.len, @max(@as(usize, 1), self.config.batch_size)),
+                    @min(documents.len, self.crossEncoderChunkRows(prepared.max_input_tokens_per_item)),
                     effective_len,
                 );
             },
@@ -353,6 +359,7 @@ pub const RerankingPipeline = struct {
             prepared.mode != self.config.mode or
             prepared.max_length != self.config.max_length or
             prepared.batch_size != self.config.batch_size or
+            prepared.max_batch_tokens != self.config.max_batch_tokens or
             prepared.single_text_encoding != self.config.single_text_encoding or
             prepared.add_bos_token != self.config.add_bos_token or
             prepared.trim_padding_to_batch_max != self.config.trim_padding_to_batch_max or
@@ -491,20 +498,46 @@ pub const RerankingPipeline = struct {
         const alloc = self.allocator;
         const scores = try alloc.alloc(f32, encoded.len);
         errdefer alloc.free(scores);
+        const raw = if (self.generative_qualification_trace != null) try alloc.alloc(f32, encoded.len) else null;
+        defer if (raw) |values| alloc.free(values);
         const chunk_limit = self.config.batch_size;
+
+        // Batches take the pairs in order of length, so a batch pads its
+        // rows to a width close to each of theirs; scores go back to the
+        // caller's order. Each pair's rows are the same at any batch row
+        // count, so the order does not change a score.
+        const order = try alloc.alloc(usize, encoded.len);
+        defer alloc.free(order);
+        for (order, 0..) |*slot, index| slot.* = index;
+        const ByLength = struct {
+            fn lessThan(items: []const tokenizer_mod.EncodeResult, a: usize, b: usize) bool {
+                return activeTokenLength(items[a].attention_mask) < activeTokenLength(items[b].attention_mask);
+            }
+        };
+        std.sort.pdq(usize, order, encoded, ByLength.lessThan);
+        const chunk = try alloc.alloc(tokenizer_mod.EncodeResult, @min(chunk_limit, encoded.len));
+        defer alloc.free(chunk);
 
         var offset: usize = 0;
         while (offset < encoded.len) {
             try self.checkExecution();
             const chunk_len = @min(chunk_limit, encoded.len - offset);
+            const indices = order[offset .. offset + chunk_len];
+            for (indices, chunk[0..chunk_len]) |index, *item| item.* = encoded[index];
+            var chunk_raw: [64]f32 = undefined;
             const chunk_scores = try self.rerankGenerativeYesNoPreparedBatch(
-                encoded[offset .. offset + chunk_len],
+                chunk[0..chunk_len],
                 run_permit,
+                if (raw != null and chunk_len <= chunk_raw.len) chunk_raw[0..chunk_len] else null,
             );
             defer alloc.free(chunk_scores);
-            @memcpy(scores[offset..][0..chunk_len], chunk_scores);
+            for (indices, chunk_scores, 0..) |index, score, at| {
+                scores[index] = score;
+                if (raw) |values| values[index] = chunk_raw[at];
+            }
             offset += chunk_len;
         }
+        if (self.generative_qualification_trace) |trace| try trace.raw_logits.appendSlice(trace.allocator, raw.?);
         return scores;
     }
 
@@ -512,6 +545,7 @@ pub const RerankingPipeline = struct {
         self: *RerankingPipeline,
         encoded: []const tokenizer_mod.EncodeResult,
         run_permit: *session_mod.RunPermit,
+        raw_out: ?[]f32,
     ) ![]f32 {
         const alloc = self.allocator;
         var effective_len: usize = 1;
@@ -550,16 +584,17 @@ pub const RerankingPipeline = struct {
         );
         defer run.deinit();
         const output = try run.output();
-        if (self.generative_qualification_trace) |trace| {
+        if (self.generative_qualification_trace != null) {
             const raw = output.asFloat32();
+            const out = raw_out orelse return error.ResourceLimitExceeded;
             if (output.shape.len != 2 or
                 output.shape[0] != @as(i64, @intCast(encoded.len)) or
                 output.shape[1] != 1 or
-                raw.len != encoded.len)
+                raw.len != encoded.len or out.len != encoded.len)
             {
                 return error.UnexpectedOutputShape;
             }
-            try trace.raw_logits.appendSlice(trace.allocator, raw);
+            @memcpy(out, raw);
         }
         return try self.extractScores(output, encoded.len);
     }
@@ -571,7 +606,9 @@ pub const RerankingPipeline = struct {
     ) ![]f32 {
         const scores = try self.allocator.alloc(f32, encoded.len);
         errdefer self.allocator.free(scores);
-        const chunk_size = @max(@as(usize, 1), self.config.batch_size);
+        var max_active: usize = 0;
+        for (encoded) |item| max_active = @max(max_active, activeTokenLength(item.attention_mask));
+        const chunk_size = self.crossEncoderChunkRows(max_active);
         var offset: usize = 0;
         while (offset < encoded.len) {
             try self.checkExecution();
@@ -925,6 +962,21 @@ pub const RerankingPipeline = struct {
         return permit;
     }
 
+    /// Rows per cross-encoder forward for pairs of at most `max_active`
+    /// tokens: `batch_size`, or fewer when `max_batch_tokens` bounds rows
+    /// times the padded width every chunk is admitted at.
+    fn crossEncoderChunkRows(self: *const RerankingPipeline, max_active: usize) usize {
+        var rows = @max(@as(usize, 1), self.config.batch_size);
+        if (self.config.max_batch_tokens == 0) return rows;
+        const fixed_len = hasFixedTextSequenceLength(self.session.inputInfo());
+        const width = if (self.config.trim_padding_to_batch_max and !fixed_len)
+            self.batchSequenceWidth(@max(@as(usize, 1), max_active))
+        else
+            self.config.max_length;
+        rows = @min(rows, @max(@as(usize, 1), self.config.max_batch_tokens / @max(@as(usize, 1), width)));
+        return rows;
+    }
+
     fn batchSequenceWidth(self: *const RerankingPipeline, width: usize) usize {
         if (self.batch_dispatch == null) return width;
         return @import("batch_execution.zig").maskedSequenceBucket(self.session, width, self.config.max_length);
@@ -1080,6 +1132,31 @@ test "cross encoder stops a 30-document pass after its first bounded batch" {
     try std.testing.expectEqual(@as(usize, 1), session_state.run_count.load(.acquire));
 }
 
+test "cross encoder batches are bounded by padded tokens, not pairs" {
+    const allocator = std.testing.allocator;
+    const documents = @as([30][]const u8, @splat("document"));
+    // Short pairs under a budget of eight full-length pairs run as one forward.
+    {
+        var tokenizer_state = FakeRerankingTokenizer{};
+        var session_state = FakeRerankingSession{ .fixed_sequence = false };
+        var pipeline = RerankingPipeline.init(allocator, session_state.session(), tokenizer_state.tokenizer(), .{ .max_length = 64, .batch_size = 32, .max_batch_tokens = 8 * 64 });
+        const scores = try pipeline.rerank("query", &documents);
+        allocator.free(scores);
+        try std.testing.expectEqual(@as(usize, 1), session_state.run_count.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 30), session_state.max_batch);
+    }
+    // Full-length pairs keep eight rows a forward.
+    {
+        var tokenizer_state = FakeRerankingTokenizer{};
+        var session_state = FakeRerankingSession{ .fixed_sequence = true };
+        var pipeline = RerankingPipeline.init(allocator, session_state.session(), tokenizer_state.tokenizer(), .{ .max_length = 8, .batch_size = 32, .max_batch_tokens = 8 * 8 });
+        const scores = try pipeline.rerank("query", &documents);
+        allocator.free(scores);
+        try std.testing.expectEqual(@as(usize, 4), session_state.run_count.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 8), session_state.max_batch);
+    }
+}
+
 test "cross encoder admission rejects before tokenization" {
     const memory = @import("../runtime/tier/memory.zig");
     var controller = memory.AdmissionController{};
@@ -1222,6 +1299,35 @@ test "generative yes-no reranking batches exact prompt paths without CLS extract
     try std.testing.expectEqual(@as(f32, 0), trace.raw_logits.items[0]);
 }
 
+test "generative yes-no reranking batches pairs by length and returns scores in the caller's order" {
+    const allocator = std.testing.allocator;
+    var tokenizer_state = FakeRerankingTokenizer{ .byte_tokens = true };
+    var session_state = FakeRerankingSession{ .fixed_sequence = false, .logit_active_length = true };
+    var pipeline = RerankingPipeline.init(allocator, session_state.session(), tokenizer_state.tokenizer(), .{
+        .max_length = 512,
+        .batch_size = 2,
+        .mode = .generative_yes_no,
+    });
+    var trace = GenerativeQualificationTrace.init(allocator);
+    defer trace.deinit();
+    pipeline.generative_qualification_trace = &trace;
+    // Lengths long, short, long, short: in length order the two short
+    // pairs share the first forward and the two long ones the second.
+    const documents = [_][]const u8{ "a much longer document about Mars", "Mars", "a much longer document about Venus", "Venus" };
+    const scores = try pipeline.rerank("red planet", &documents);
+    defer allocator.free(scores);
+    try std.testing.expectEqual(@as(usize, 2), session_state.run_count.load(.acquire));
+    for (trace.pairs.items, trace.raw_logits.items, scores) |pair, raw, score| {
+        // The raw logit is the pair's own token count, in input order.
+        try std.testing.expectEqual(@as(f32, @floatFromInt(pair.token_ids.len)), raw);
+        try std.testing.expectApproxEqAbs(1.0 / (1.0 + @exp(-raw)), score, 1e-6);
+    }
+    // The last forward held the two long pairs: its width is the longest.
+    var longest: usize = 0;
+    for (trace.pairs.items) |pair| longest = @max(longest, pair.token_ids.len);
+    try std.testing.expectEqual(longest, session_state.last_sequence.load(.acquire));
+}
+
 test "Qwen3 text reranking selects its distinct prompt profile" {
     const allocator = std.testing.allocator;
     var tokenizer_state = FakeRerankingTokenizer{};
@@ -1330,6 +1436,9 @@ const FakeRerankingSession = struct {
     fail_document: bool = false,
     run_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     last_sequence: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    max_batch: usize = 0,
+    /// Each row's logit is its active token count, so a score names its row.
+    logit_active_length: bool = false,
 
     fn session(self: *FakeRerankingSession) backends.Session {
         return .{
@@ -1351,6 +1460,7 @@ const FakeRerankingSession = struct {
         const sequence: usize = @intCast(inputs[0].shape[1]);
         _ = self.run_count.fetchAdd(1, .acq_rel);
         self.last_sequence.store(sequence, .release);
+        self.max_batch = @max(self.max_batch, batch);
 
         if (self.fail_document and self.run_count.load(.acquire) > 1) return error.TestForwardFailure;
         if (self.token_embeddings) {
@@ -1366,6 +1476,14 @@ const FakeRerankingSession = struct {
         const logits = try allocator.alloc(f32, batch);
         defer allocator.free(logits);
         @memset(logits, 0.0);
+        if (self.logit_active_length) {
+            const mask = inputs[1].asInt64();
+            for (logits, 0..) |*logit, row| {
+                var active: f32 = 0;
+                for (mask[row * sequence ..][0..sequence]) |value| active += @floatFromInt(value);
+                logit.* = active;
+            }
+        }
         const out = try allocator.alloc(Tensor, 1);
         out[0] = try Tensor.initFloat32(allocator, "logits", &.{ @intCast(batch), 1 }, logits);
         return out;
@@ -1416,6 +1534,8 @@ const FakeRerankingSession = struct {
 
 const FakeRerankingTokenizer = struct {
     encode_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// One token per byte, so prompts differ in length.
+    byte_tokens: bool = false,
 
     fn tokenizer(self: *FakeRerankingTokenizer) Tokenizer {
         return .{ .ptr = self, .vtable = vtable() };
@@ -1437,6 +1557,11 @@ const FakeRerankingTokenizer = struct {
     fn encode(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8) anyerror![]i32 {
         const self: *FakeRerankingTokenizer = @ptrCast(@alignCast(ptr));
         _ = self.encode_count.fetchAdd(1, .acq_rel);
+        if (self.byte_tokens) {
+            const bytes = try allocator.alloc(i32, @max(@as(usize, 1), text.len));
+            for (bytes, 0..) |*id, at| id.* = if (at < text.len) @max(@as(i32, 1), @as(i32, text[at]) & 0x7f) else 1;
+            return bytes;
+        }
         const ids = try allocator.alloc(i32, 1);
         ids[0] = if (text.len == 0) 1 else @intCast(text[0]);
         return ids;

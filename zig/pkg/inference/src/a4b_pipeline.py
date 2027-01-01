@@ -537,14 +537,8 @@ async def benchmark(args):
                 "--ignore-eos",
                 "--temperature",
                 "0",
-                "--a4b-residency-mode",
-                residency[idx][0],
-                "--a4b-memory-budget-mb",
-                str(residency[idx][1]),
                 "--max-tokens",
                 str(args.tokens),
-                "--a4b-pipeline-stage",
-                f"{begin}:{end}",
             ]
             if text_mode and getattr(args, "disable_thinking", False) and not media:
                 command.append("--disable-thinking")
@@ -560,8 +554,15 @@ async def benchmark(args):
                 command.extend(["--prefill-chunk-size", str(args.prefill_chunk_size)])
             log = (args.out_dir / f"stage-{idx}.log").open("xb")
             logs.append(log)
+            # The stage's envelope and layer range are environment settings.
+            stage_env = [
+                f"ANTFLY_A4B_RESIDENCY={residency[idx][0]}",
+                f"ANTFLY_A4B_MEMORY_BUDGET_MB={residency[idx][1]}",
+                f"ANTFLY_A4B_PIPELINE_STAGE={begin}:{end}",
+            ]
             if getattr(args, "trace_shard_boundaries", False):
-                command = ["env", "ANTFLY_A4B_TRACE_BOUNDARIES=1", *command]
+                stage_env.append("ANTFLY_A4B_TRACE_BOUNDARIES=1")
+            command = ["env", *stage_env, *command]
             proc = await asyncio.create_subprocess_exec(
                 *on_host(host, command, known_hosts),
                 stdin=asyncio.subprocess.PIPE,

@@ -229,6 +229,7 @@ pub fn executionBatchPolicy(identity: Identity, backend: Backend) ?ExecutionBatc
 }
 
 test "Decide CUDA execution batches bind both pinned artifacts without changing Metal" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]Identity{ legacyIdentity(), pinned_legacy_q8_identity }) |identity| {
         const cuda = executionBatchPolicy(identity, .cuda).?;
         try std.testing.expectEqual(@as(usize, 8), cuda.batch_items);
@@ -259,6 +260,7 @@ pub fn metalPolicySidecarHint(config: ?Digest, encoder: ?Digest) bool {
 }
 
 test "GLiNER Decide Metal policy binds the dense artifact and keeps admission conservative" {
+    try built_architectures.skipUnless(.gliner);
     var identity = legacyIdentity();
     const policy = metalExecutionPolicy(identity).?;
     try std.testing.expectEqual(@as(usize, 8), policy.batch_items);
@@ -351,6 +353,7 @@ pub const pinned_legacy_q8_identity = blk: {
 };
 
 test "GLiNER Decide qualification binds exact loaded legacy identity" {
+    try built_architectures.skipUnless(.gliner);
     var identity = legacyIdentity();
     try std.testing.expectEqual(QualifiedVariant.decide_deberta, try require(identity));
     identity.weight.sha256[0] = if (identity.weight.sha256[0] == '0') '1' else '0';
@@ -387,6 +390,7 @@ pub const pinned_fp32_identity: Identity = blk: {
 };
 
 test "GLiNER Decide 1B qualification binds exact loaded identity" {
+    try built_architectures.skipUnless(.gliner);
     var identity = pinned_fp32_identity;
     try std.testing.expect(isDecide1B(identity));
     try std.testing.expectEqual(QualifiedVariant.decide_1b, try require(identity));
@@ -436,6 +440,7 @@ test "GLiNER Decide 1B qualification binds exact loaded identity" {
 }
 
 test "GLiNER Decide Q8 CUDA qualification binds both exact files and bounded requests" {
+    try built_architectures.skipUnless(.gliner);
     var identity = legacyIdentity();
     identity.inventory.all_f32 = false;
     identity.weight = digestFromPin(legacy_q8_encoder);
@@ -466,6 +471,7 @@ test "GLiNER Decide Q8 CUDA qualification binds both exact files and bounded req
 }
 
 test "GLiNER Decide CUDA legacy geometry stays bounded without changing native policy" {
+    try built_architectures.skipUnless(.gliner);
     const identity = legacyIdentity();
     for ([_]usize{ 1, 2, 4, 8, 9, 16, 32 }) |n| try requireRequestIdentity(identity, .cuda, n, n, 512);
     try std.testing.expectError(error.UnsupportedGlinerDecisionGeometry, requireRequestIdentity(identity, .cuda, 33, 33, 64));
@@ -476,6 +482,7 @@ test "GLiNER Decide CUDA legacy geometry stays bounded without changing native p
 }
 
 test "GLiNER Decide Metal FP32 and Q8 batching preserve split tasks" {
+    try built_architectures.skipUnless(.gliner);
     const identity = legacyIdentity();
     // Eight is a physical forward limit, not a replacement for the established
     // public request cardinality and serial split-task envelope.
@@ -493,6 +500,7 @@ test "GLiNER Decide Metal FP32 and Q8 batching preserve split tasks" {
 }
 
 test "Decide marker context and PJRT profiles do not broaden span or quantized qualification" {
+    try built_architectures.skipUnless(.gliner);
     const identity = pinned_fp32_identity;
     try std.testing.expectEqual(@as(?u32, 7999), decisionSequenceLimit(identity, .cuda));
     try std.testing.expectEqual(@as(usize, 1024), (try requestLimits(identity)).?.sequence_tokens);
@@ -516,3 +524,5 @@ test "Decide marker context and PJRT profiles do not broaden span or quantized q
     try std.testing.expect(decisionSequenceLimit(changed, .cuda) == null);
     try std.testing.expectError(error.UnsupportedGlinerDecisionArtifact, requireRequestIdentity(changed, .pjrt_cpu_f32, 1, 1, 64));
 }
+
+const built_architectures = @import("../architectures/built.zig");
