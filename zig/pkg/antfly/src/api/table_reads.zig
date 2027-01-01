@@ -663,27 +663,6 @@ const ReadDelivery = struct {
     }
 };
 
-test "provisioned routed searches check cancellation and lookup timeout even without a standby gate" {
-    const Cancelled = struct {
-        fn cancelled(_: *const anyopaque) bool {
-            return true;
-        }
-    };
-    var marker: u8 = 0;
-    const cancel: db_mod.types.CancellationToken = .{ .ptr = &marker, .is_cancelled_fn = Cancelled.cancelled };
-    const alloc = std.testing.allocator;
-    const delivery = ReadDelivery{};
-    const found: ?LookupResponse = .{ .json = try alloc.dupe(u8, "{}"), .version = 1 };
-    try std.testing.expectError(error.Cancelled, delivery.finish(alloc, db_mod.types.LookupOptions{ .cancellation = cancel }, found));
-    try std.testing.expectError(error.Timeout, delivery.finish(alloc, db_mod.types.LookupOptions{ .execution_deadline_ns = 0 }, @as(?LookupResponse, null)));
-    const opts: db_mod.types.ScanOptions = .{ .cancellation = cancel };
-    var stream = ScanStartOnce{ .downstream = undefined, .options = &opts };
-    try std.testing.expectError(error.Canceled, stream.sink().start());
-    try std.testing.expect(!stream.started);
-    stream.started = true;
-    try std.testing.expectError(error.Canceled, stream.sink().write("hidden"));
-}
-
 const ScanStartOnce = struct {
     downstream: ScanStreamSink,
     delivery: ReadDelivery = .{},
@@ -26977,6 +26956,27 @@ fn consumerTests() type {
             try preferProjectionOwner(router, alloc, 7, .read_index, &route);
             try preferProjectionOwner(router, alloc, 8, .read_index, &route);
             try std.testing.expectEqual(@as(u64, 2), route.remote.node_id);
+        }
+
+        test "provisioned routed searches check cancellation and lookup timeout even without a standby gate" {
+            const Cancelled = struct {
+                fn cancelled(_: *const anyopaque) bool {
+                    return true;
+                }
+            };
+            var marker: u8 = 0;
+            const cancel: db_mod.types.CancellationToken = .{ .ptr = &marker, .is_cancelled_fn = Cancelled.cancelled };
+            const alloc = std.testing.allocator;
+            const delivery = ReadDelivery{};
+            const found: ?LookupResponse = .{ .json = try alloc.dupe(u8, "{}"), .version = 1 };
+            try std.testing.expectError(error.Cancelled, delivery.finish(alloc, db_mod.types.LookupOptions{ .cancellation = cancel }, found));
+            try std.testing.expectError(error.Timeout, delivery.finish(alloc, db_mod.types.LookupOptions{ .execution_deadline_ns = 0 }, @as(?LookupResponse, null)));
+            const opts: db_mod.types.ScanOptions = .{ .cancellation = cancel };
+            var stream = ScanStartOnce{ .downstream = undefined, .options = &opts };
+            try std.testing.expectError(error.Canceled, stream.sink().start());
+            try std.testing.expect(!stream.started);
+            stream.started = true;
+            try std.testing.expectError(error.Canceled, stream.sink().write("hidden"));
         }
 
         test "provisioned routed searches propagate cancellation into native catalog acquisition" {
