@@ -899,6 +899,7 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 /// its own) when the lengths differ or the backend fuses the whole core.
 fn attentionGroupLimit(cb: *const ComputeBackend, config: Config, lengths: []const usize) usize {
     if (cb.vtable.relativeShiftAttention != null or !cb.traits().batched_relative_attention) return 1;
+    if (@import("antfly_platform").env.getenv("ANTFLY_AB_CONFORMER_GROUP") != null) return 1;
     for (lengths[1..]) |length| if (length != lengths[0]) return 1;
     const t = lengths[0];
     var count = lengths.len;
@@ -1356,6 +1357,7 @@ fn depthwiseCore(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 /// lacks the time-major conv or fuses the whole core.
 fn depthwiseCoreGroup(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, expanded: CT, lengths: []const usize, cache: ?*ConvolutionCache) !?CT {
     if (cb.vtable.gatedDepthwiseSilu != null) return null;
+    if (@import("antfly_platform").env.getenv("ANTFLY_AB_CONFORMER_GROUP") != null) return null;
     for (lengths[1..]) |length| if (length != lengths[0]) return null;
     const owner = cache orelse return null;
     const folded = try owner.get(cb, allocator, config, w, layer);
