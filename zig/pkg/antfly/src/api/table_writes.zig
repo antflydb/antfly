@@ -14070,7 +14070,7 @@ pub const ProvisionedTableWriteSource = struct {
                 // a subsequent structural handoff. A previous audit must not
                 // consume this new intent. Keep progress and observer replay
                 // level-triggered, including replay of revision one.
-                const action: LocalIndexRepairDebtAction = if (event.repair != null and event.repair.?.created)
+                const action: LocalIndexRepairDebtAction = if (event.repairDebt() == .created)
                     .enqueue_intent
                 else
                     .observe_debt;

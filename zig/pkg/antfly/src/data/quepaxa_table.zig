@@ -557,14 +557,12 @@ pub const TableHost = struct {
             if (self.shared_effects) |flag| flag.* = true;
         }
 
-        // The apply task has joined, but another local driver may have
-        // checkpointed the choice while this waiter was blocked. Probe
+        // The proposal or apply task has joined. Another local driver
+        // may have checkpointed the choice in the meantime. Probe
         // once without waiting for the replica lock or advancing the log.
-        fn completedResult(self: RowAttempt, peer: anytype, sink: anytype, index: u64, proposal: StatementProposal, bytes: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
-            if (self.dispatch != .submitted or proposal != .fresh) return null;
-            const result = peer.tryCommandResult(index, proposal.fresh, bytes, sink) catch return null;
-            if (result.applied_index != index) return null;
-            return result;
+        fn completedResult(self: RowAttempt, peer: anytype, sink: anytype, index: u64, proposal: TableProposal, bytes: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
+            if (self.dispatch != .submitted or proposal != .anonymous) return null;
+            return completedSlot(peer, sink, index, proposal.anonymous, bytes);
         }
 
         // Results.outcome verified the slot, command digest and prefix.
@@ -1036,7 +1034,7 @@ pub const TableHost = struct {
         // Published-prefix validation permits a later suffix and cannot
         // establish this. Keep full quorum and catalog validation otherwise.
         if (evidence) |cert| if (cert.matches(group, root, proof)) {
-            if (barrier.vtable.capture_frozen) |capture| {
+            if (barrier.vtable.try_capture_frozen) |capture| {
                 const current: ?ReadSafetyBarrier.FrozenProof = capture(barrier.ptr, group) catch null;
                 if (current) |now| if (std.meta.eql(proof, now)) {
                     try cancellation.check();
@@ -1695,7 +1693,7 @@ pub const TableHost = struct {
             .wait_read_safe = wait,
             .wait_read_safe_controlled = waitControlled,
             .published_prefix = publishedPrefix,
-            .capture_frozen = captureFrozen,
+            .try_capture_frozen = tryCaptureFrozen,
             .validate_frozen = validateFrozen,
             .validate_retained = validateRetained,
         } };
@@ -1716,12 +1714,12 @@ pub const TableHost = struct {
         return proof;
     }
 
-    fn captureFrozen(ptr: *anyopaque, group: u64) !ReadSafetyBarrier.FrozenProof {
+    fn tryCaptureFrozen(ptr: *anyopaque, group: u64) !?ReadSafetyBarrier.FrozenProof {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
         const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
         defer self.release(entry);
-        const capture = entry.reads.vtable.capture_frozen orelse return error.ReadUnavailable;
-        var proof = try capture(entry.reads.ptr, group);
+        const capture = entry.reads.vtable.try_capture_frozen orelse return error.ReadUnavailable;
+        var proof = (try capture(entry.reads.ptr, group)) orelse return null;
         if (proof.quepaxa) |*cut| {
             cut.mount_generation = entry.generation;
             return proof;
@@ -2459,8 +2457,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const quorum = try self.statementWait(read);
-            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
-                self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries,
+            const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{
+                self.peer, prefix, random.int(u64), barrier, random, self.max_rounds, self.sink, self.max_entries,
             });
             const after = try self.captureBaseline(read, null, if (drain) |sealed| sealed.logical else null);
             if (after.index != applied.cut.index or !std.meta.eql(after.hash, applied.cut.hash) or
@@ -2602,7 +2600,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
                 const random = entropy.interface();
                 if (before.point.index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
-                const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, before.admitted, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries });
+                const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, before.admitted, random.int(u64), barrier, random, self.max_rounds, self.sink, self.max_entries });
                 chosen = try self.checkedSplitPrefix(group, applied);
                 if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
                     !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
@@ -2733,7 +2731,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try request.ensureActive();
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
                 const random = entropy.interface();
-                const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, before.admitted, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
+                const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, before.admitted, random.int(u64), bytes, random, self.max_rounds, self.sink, self.max_entries });
                 chosen = try self.checkedSplitPrefix(group, applied);
                 if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
                     !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
@@ -2834,7 +2832,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!protocol.isMountedStatementFloor(active)) return error.UnsupportedRaftBatchProtocolVersion;
                 try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
                 const bytes = try install.preflight(a, store, verifier, target, mounted, config.epoch, capture.prefix.cut.index);
-                _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, capture.prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
+                _ = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, capture.prefix, random.int(u64), bytes, random, self.max_rounds, self.sink, self.max_entries });
             }
             const record = try store.installedStatementRoute(a, group);
             defer record.deinit();
@@ -2912,8 +2910,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer alloc.free(bytes);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
-                self.peer, prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries,
+            const applied = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{
+                self.peer, prefix, random.int(u64), bytes, random, self.max_rounds, self.sink, self.max_entries,
             });
             const after = try observeMountedStatement(ptr, read);
             const proof = after.proof.quepaxa orelse return error.InvalidTimelineOwner;
@@ -3170,7 +3168,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             target: @import("statement_entry.zig").Target,
             quorum: ConsensusWait,
             prefix: Peer.AppliedPrefix,
-            id: StatementProposal,
+            id: TableProposal,
             random: std.Random,
             packet: @import("batch_requirements.zig").PreparedRows = .{},
             replay: ?writes.ProvisionedTableWriteSource.RoutedWriteAdmission = null,
@@ -3281,7 +3279,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
                 var closing = quorum;
                 closing.write_kind = if (submission == .scheduled) .scheduled_close else .requested_close;
-                return try self.chooseStatement(alloc, read, null, target, closing, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random);
+                return try self.chooseStatement(alloc, read, null, target, closing, prefix, .{ .slot = random.int(u64) }, bytes, random);
             }
             const write = &action.mutation;
             const identity = write.client;
@@ -3359,10 +3357,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .quorum = quorum,
                 .prefix = prefix,
                 .random = random,
-                .id = if (identity) |key| switch (key) {
-                    .command => |durable| .{ .identified = durable.submission },
-                    .windowed => |window| .{ .windowed = window.key },
-                } else .{ .fresh = random.int(u128) | 1 },
+                .id = if (identity) |key| key.proposal() else .{ .anonymous = random.int(u64) },
             };
             defer port.deinit();
             const execution_key: commands.MutationAttempt.Key = if (identity) |original| switch (original) {
@@ -3402,13 +3397,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
         }
 
-        fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
+        fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: TableProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
             const group = read.fence.route.group_id;
             var proposal_wait = quorum;
             if (mutation != null) proposal_wait.write_kind = .statement_mutation;
             proposal_wait.write_position = .{ .group = group, .slot = prefix.cut.index +| 1 };
-            const index = chosen: {
+            var dispatched = false;
+            const answer = chosen: {
                 const client = proposal.clientIntent();
                 var gate = self.admitStatement(alloc, read, mutation, target, if (client) |intent| .{ .client = intent } else .proposal) catch |err| {
                     const cause = @import("statement_recovery.zig").beforeMountedMutation(mutation, err);
@@ -3425,64 +3421,53 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 _ = try quorum.nextWait();
                 if (mutation) |rows| if (rows.sql_lock) |command|
                     try command.requireLiveExecution(@intCast(@max(1, @divFloor(std.Io.Clock.real.now(self.peer.io).nanoseconds, std.time.ns_per_ms))));
-                var dispatched = false;
-                const result = switch (proposal) {
-                    inline else => |id, kind| proposal_wait.runTracked(StatementProposal.phase(kind), switch (kind) {
-                        .slot => Peer.chooseSlotBoundAtPrefixUntil,
+                break :chosen switch (proposal) {
+                    inline else => |id, kind| proposal_wait.runTracked(TableProposal.phase(kind), switch (kind) {
+                        .slot, .anonymous => Peer.chooseSlotBoundAtPrefixUntil,
                         .windowed => Peer.chooseWindowedAtPrefixUntil,
-                        .identified, .fresh => Peer.chooseAtPrefixUntil,
+                        .identified => Peer.chooseAtPrefixUntil,
                     }, .{
                         self.peer, prefix, if (kind == .identified) id.id else id, bytes, random, self.max_rounds, quorum.clock.deadline_ns,
                     }, &dispatched),
                 };
-                break :chosen result catch |err| switch (err) {
-                    error.PrefixChanged, error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope => return err,
-                    else => {
-                        // An ordinary request or a different reservation won
-                        // this identity. Resolve it at a fresh applied prefix.
-                        if (err == error.RequestConflict and client != null) return error.PrefixChanged;
-                        if (!dispatched) return replicaStorageAvailabilityError(err);
-                        if (read.row_attempt) |attempt| attempt.noteSubmission();
-                        // The caller must be able to find the attempted slot
-                        // even if delivery or the response was interrupted.
-                        // Work may probe the attempted slot. An owner-control
-                        // receipt, however, certifies a winning choice only.
-                        if (read.work) |work| if (work.receipt) |out| {
-                            out.* = .{ .term = work.token.configuration, .index = prefix.cut.index +| 1 };
-                        };
-                        return unknownWriteOutcome(group, prefix.cut.index +| 1, .submit, err);
-                    },
-                };
             };
-            // Apply may re-enter the write source. A chosen slot is never
-            // reproposed to resolve local writer contention.
-            if (read.row_attempt) |attempt| attempt.noteSubmission();
+            // The proposal task has joined and its admission gate is released.
+            // A late local receipt must never cause a second submission.
+            const choice = try proposal.afterSubmission(self.peer, self.sink, read.row_attempt, prefix.cut.index, bytes, dispatched, answer);
+            const index = switch (choice) {
+                .decided => |slot| slot,
+                .applied => |result| result.applied_index,
+                .interrupted => |err| {
+                    // Work may probe the attempted slot. An owner-control
+                    // receipt certifies a winning choice only.
+                    if (read.work) |work| if (work.receipt) |out| {
+                        out.* = .{ .term = work.token.configuration, .index = prefix.cut.index +| 1 };
+                    };
+                    return unknownWriteOutcome(group, prefix.cut.index +| 1, .submit, err);
+                },
+            };
             read.recordChoice(prefix.config.epoch, index);
             proposal_wait.write_position = .{ .group = group, .slot = index };
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer apply_timer.end(.consensus_apply_wait_ns);
-            const outcome = while (true) {
-                proposal_wait.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
-                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                        _ = proposal_wait.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                        self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                        continue;
-                    },
-                    else => {
-                        if (err == error.RaftBatchWriteOutcomeUnknown) {
-                            if (read.row_attempt) |attempt| {
-                                if (attempt.completedResult(self.peer, self.sink, index, proposal, bytes)) |completed| break completed;
-                            }
-                        }
-                        return unknownWriteOutcome(group, index, .apply, err);
-                    },
+            var writer_backoff: WriterBackoff = .{};
+            const outcome = if (choice == .applied) choice.applied else while (true) {
+                proposal_wait.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| {
+                    const interrupted = switch (err) {
+                        error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => wait: {
+                            proposal_wait.yieldWriter(&writer_backoff) catch |failure| break :wait failure;
+                            continue;
+                        },
+                        error.RaftBatchWriteOutcomeUnknown => err,
+                        else => return unknownWriteOutcome(group, index, .apply, err),
+                    };
+                    // A follower may have finished the exact entry while we
+                    // yielded the writer. The same nonblocking receipt check
+                    // covers cancellation during apply and during backoff.
+                    if (proposal.completedRows(self.peer, self.sink, read.row_attempt, index, bytes)) |completed| break completed;
+                    return unknownWriteOutcome(group, index, .apply, interrupted);
                 };
-                break (switch (proposal) {
-                    .slot => |id| self.peer.slotBoundCommandResult(index, id, bytes, self.sink),
-                    .fresh => |id| self.peer.commandResult(index, id, bytes, self.sink),
-                    .identified => |key| self.peer.commandResult(index, key.id, bytes, self.sink),
-                    .windowed => |key| self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), self.sink),
-                }) catch |err| switch (err) {
+                break proposal.commandResult(self.peer, self.sink, index, bytes) catch |err| switch (err) {
                     error.RequestExpired => return err,
                     else => return unknownWriteOutcome(group, index, .result, err),
                 };
@@ -3877,7 +3862,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .wait_read_safe = waitReadSafe,
                 .wait_read_safe_controlled = waitReadSafeControlled,
                 .published_prefix = publishedPrefix,
-                .capture_frozen = captureFrozen,
+                .try_capture_frozen = tryCaptureFrozen,
                 .validate_frozen = validateFrozen,
                 .validate_retained = validateRetained,
             } };
@@ -3911,13 +3896,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } };
         }
 
-        fn captureFrozen(ptr: *anyopaque, group: u64) !ReadSafetyBarrier.FrozenProof {
+        fn tryCaptureFrozen(ptr: *anyopaque, group: u64) !?ReadSafetyBarrier.FrozenProof {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (!self.publicServing()) return error.ReadUnavailable;
             const config = self.peer.log.config;
             if (group != config.group) return error.UnknownGroup;
             const replica_incarnation = config.incarnation orelse return error.ReadUnavailable;
-            const prefix = self.peer.captureFrozenPrefix(self.sink) catch |err| return replicaStorageAvailabilityError(err);
+            const prefix = (self.peer.tryCaptureFrozenPrefix(self.sink) catch |err| return replicaStorageAvailabilityError(err)) orelse return null;
             return .{ .applied_index = prefix.index, .quepaxa = .{
                 .incarnation = replica_incarnation,
                 .configuration = config.epoch,
@@ -4041,6 +4026,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn proveRead(self: *@This(), group: u64, catalog_deadline: ?u64, done: ?*std.Io.Event) anyerror!void {
             defer if (done) |event| event.set(self.peer.io);
+            var trace = @import("../replication/read_admission.zig").AdmissionTrace.start("quepaxa_barrier");
+            defer trace.finish();
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             _ = self.peer.readBarrier(self.sink, entropy.interface(), self.max_entries, self.max_rounds) catch |err| switch (err) {
                 error.NotLeader, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.ReadUnavailable,
@@ -4053,6 +4040,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 error.ConfigurationSealed => return error.ReadUnavailable,
                 else => return replicaStorageAvailabilityError(err),
             };
+            trace.enter("quepaxa_route");
             var routing = (catalog.authoritativeTableRoutingSnapshot(self.peer.alloc, self.apply.write_source.catalog, self.binding.table, catalog_deadline) catch |err| switch (err) {
                 // A metadata leadership change cannot authorize stale shard reads.
                 error.NotLeader => return error.CatalogRoutingUnavailable,
@@ -4060,6 +4048,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 else => return err,
             }) orelse return error.TopologyChanged;
             defer routing.deinit(self.peer.alloc);
+            trace.enter("quepaxa_projection");
             const snapshot = routing.snapshot.value;
             if (routing.table_id != self.binding.table_id or snapshot.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(snapshot.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation))) return error.TopologyChanged;
@@ -4511,7 +4500,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
                 defer a.free(barrier);
-                predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, predecessor, random.int(u128) | 1, barrier, random, self.max_rounds }) catch |err| switch (err) {
+                predecessor = quorum.run(.admission, Peer.submitSlotBoundAfter, .{ self.peer, predecessor, random.int(u64), barrier, random, self.max_rounds }) catch |err| switch (err) {
                     error.PrefixChanged => return error.RestoreStagingProgressChanged,
                     else => return err,
                 };
@@ -4595,7 +4584,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, context_protocol });
                     const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, context_protocol);
                     defer self.peer.alloc.free(barrier);
-                    _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, observation.prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries });
+                    _ = try quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{ self.peer, observation.prefix, random.int(u64), barrier, random, self.max_rounds, self.sink, self.max_entries });
                     _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
                     if (!token.equals(try self.requireLocalWork(observation))) return error.ShardWorkChanged;
                     if (try projection.raftBatchProtocolVersionForRequest(token.group) < context_protocol) return error.UnsupportedRaftBatchProtocolVersion;
@@ -4725,13 +4714,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                 };
                 const command = claim.encode();
-                const applied = quorum.run(.admission, Peer.submitSlotBoundResultAtPrefix, .{
+                const applied = quorum.run(.admission, Peer.submitSlotBoundAtPrefix, .{
                     self.peer, prefix, nonce, &command, random, self.max_rounds, self.sink, self.max_entries,
                 }) catch |err| switch (err) {
                     error.PrefixChanged => return error.ShardWorkChanged,
                     else => return err,
                 };
-                break :chosen applied;
+                break :chosen applied.cut.index;
             };
             var observation: WorkObservation = .{ .mount = self };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
@@ -4851,7 +4840,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!try needsProtectedCompactionBarrier(active)) return prefix;
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, protected_snapshot_decoder_version);
                 defer self.peer.alloc.free(barrier);
-                _ = self.peer.submitAfter(prefix, random.int(u128) | 1, barrier, random, self.max_rounds) catch |err| switch (err) {
+                _ = self.peer.submitSlotBoundAfter(prefix, random.int(u64), barrier, random, self.max_rounds) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
@@ -4934,7 +4923,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .timeout_ms = @intCast(@min(5000, (remaining - 1) / std.time.ns_per_ms + 1)),
                 .cancellation = bounded.cancellation,
             });
-            const proof = try captureFrozen(ptr, config.group);
+            const proof = try self.readSafetyBarrier().captureFrozen(config.group);
             try bounded.ensureActive();
             var nonce: u64 = 0;
             while (nonce == 0) try self.peer.io.randomSecure(std.mem.asBytes(&nonce));
@@ -5069,7 +5058,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .physical = physical,
                 }, request, null, null);
                 defer a.free(bytes);
-                _ = self.chooseStatement(a, &read, &req, proposal, quorum, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random) catch |err| switch (err) {
+                _ = self.chooseStatement(a, &read, &req, proposal, quorum, prefix, .{ .slot = random.int(u64) }, bytes, random) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
@@ -5442,25 +5431,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const cancellation = quorum.cancellation;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const id = if (work.identity) |identity| identity.id() else blk: {
-                var random_id: u128 = 0;
-                while (random_id == 0) try self.peer.io.randomSecure(std.mem.asBytes(&random_id));
-                break :blk random_id;
-            };
-            const windowed: ?WindowedKey = if (work.identity) |identity| switch (identity) {
-                .windowed => |key| key.key,
-                .command => null,
-            } else null;
-            const slot_bound = scoped: {
-                if (work.identity != null) break :scoped false;
-                // History controls recover their typed result by the
-                // executing position. The generated ID is not a retry key.
-                if (work.ordered_control != null) break :scoped true;
-                if (work.work_token != null or work.control != null or work.proposal_receipt != null) break :scoped false;
-                merge_write.validateFields(work.req, &.{
-                    "writes", "deletes", "transforms", "sync_level", "timestamp_ns", "source_producer", "document_version_scheme",
-                }) catch break :scoped false;
-                break :scoped true;
+            const proposal: TableProposal = if (work.identity) |key| key.proposal() else invocation: {
+                // Workers, transaction controls and plain document batches
+                // have no external retry key. Keep one nonce for this call.
+                var nonce: u64 = undefined;
+                try self.peer.io.randomSecure(std.mem.asBytes(&nonce));
+                break :invocation work.unkeyedProposal(nonce);
             };
             const barrier = try self.binding.activation(a);
             defer a.free(barrier);
@@ -5528,7 +5504,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Hold the local structural admission only through the chosen
                 // position. Local application may itself acquire storage gates.
                 var encoded: []u8 = undefined;
-                const index = blk: {
+                var dispatched = false;
+                const proposed: anyerror!u64 = blk: {
                     const decision = fence.protocol == metadata.CatalogRouteFence.decision_protocol;
                     var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
                     var admission = source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, if (decision) .decision else .ordinary, &routing) catch |err|
@@ -5800,68 +5777,75 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                     proposal_wait.write_kind = .batch;
                     proposal_wait.write_position = .{ .group = group, .slot = prefix +| 1 };
-                    var dispatched = false;
-                    const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
-                    const proposed = if (slot_bound)
-                        proposal_wait.runTracked(.single_attempt_row, Peer.submitSlotBoundAfterUntil, .{ self.peer, prefix, @as(u64, @truncate(id)), encoded, random, self.max_rounds, proposal_wait.clock.deadline_ns }, dispatch_flag)
-                    else if (windowed) |key|
-                        proposal_wait.runTracked(.row, Peer.submitWindowedAfter, .{ self.peer, prefix, key, encoded, random, self.max_rounds }, dispatch_flag)
-                    else
-                        proposal_wait.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatch_flag);
-                    break :blk proposed catch |err| {
-                        a.free(encoded);
-                        switch (err) {
-                            error.PrefixChanged => {
-                                if (may_have_effects) |flag| flag.* = false;
-                                repair_prefix = true;
-                                continue;
-                            },
-                            error.RequestConflict => {
-                                if (work.identity == null) return err;
-                                repair_prefix = true;
-                                continue;
-                            },
-                            error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
-                            error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope => return err,
-                            else => {
-                                if (dispatched) {
-                                    work.proposal_receipt.?.* = .{ .term = work.work_token.?.configuration, .index = prefix +| 1 };
-                                }
-                                return unknownWriteOutcome(group, prefix +| 1, .submit, err);
-                            },
-                        }
+                    break :blk switch (proposal) {
+                        .slot, .anonymous => |nonce| proposal_wait.runTracked(.single_attempt_row, Peer.submitSlotBoundAfterUntil, .{
+                            self.peer, prefix, nonce, encoded, random, self.max_rounds, proposal_wait.clock.deadline_ns,
+                        }, &dispatched),
+                        .windowed => |key| proposal_wait.runTracked(.row, Peer.submitWindowedAfter, .{
+                            self.peer, prefix, key, encoded, random, self.max_rounds,
+                        }, &dispatched),
+                        .identified => |key| proposal_wait.runTracked(.row, Peer.submitAfter, .{
+                            self.peer, prefix, key.id, encoded, random, self.max_rounds,
+                        }, &dispatched),
                     };
                 };
                 defer a.free(encoded);
+                if (may_have_effects) |flag| flag.* = dispatched;
+
+                // Join the proposal and release structural admission before
+                // checking the durable cursor. A late result never authorizes
+                // choosing another position for this batch.
+                var completed: ?@import("../common/replicated_write.zig").CommandResult = null;
+                const index = proposed catch |err| switch (err) {
+                    error.PrefixChanged => {
+                        if (may_have_effects) |flag| flag.* = false;
+                        repair_prefix = true;
+                        continue;
+                    },
+                    error.RequestConflict => {
+                        if (work.identity == null) return err;
+                        repair_prefix = true;
+                        continue;
+                    },
+                    error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
+                    error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope => return err,
+                    else => interrupted: {
+                        const attempted = prefix +| 1;
+                        if (dispatched) {
+                            if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = attempted };
+                            if (attempted > prefix) completed = work.completedRows(self.peer, self.sink, attempted, proposal, encoded);
+                        }
+                        if (completed == null) return unknownWriteOutcome(group, attempted, .submit, err);
+                        break :interrupted attempted;
+                    },
+                };
                 if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = index };
                 if (work.ordered_control) |control| control.receipt.* = .{ .term = self.peer.log.config.epoch, .index = index };
                 if (req.sync_level == .propose) return;
-                while (true) {
-                    self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
-                        error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                            if (shared) {
-                                _ = proposal_wait.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                            } else {
-                                checkActive(source, fence, cancellation, deadline) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                            }
-                            self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                            continue;
-                        },
-                        else => return unknownWriteOutcome(group, index, .apply, err),
+                var writer_backoff: WriterBackoff = .{};
+                const result = completed orelse receipt: {
+                    while (true) {
+                        self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| {
+                            const failure = switch (err) {
+                                error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => wait: {
+                                    if (!shared) checkActive(source, fence, cancellation, deadline) catch |cause| break :wait cause;
+                                    proposal_wait.yieldWriter(&writer_backoff) catch |cause| break :wait cause;
+                                    continue;
+                                },
+                                else => err,
+                            };
+                            break :receipt work.completedRows(self.peer, self.sink, index, proposal, encoded) orelse
+                                return unknownWriteOutcome(group, index, .apply, failure);
+                        };
+                        break;
+                    }
+                    // The owner retains the typed control outcome, including a
+                    // durable rejection, under this exact command and position.
+                    if (work.ordered_control != null) return;
+                    break :receipt proposal.commandResult(self.peer, self.sink, index, encoded) catch |err| switch (err) {
+                        error.RequestExpired => return err,
+                        else => return unknownWriteOutcome(group, index, .result, err),
                     };
-                    break;
-                }
-                // The owner retains the typed control outcome, including a
-                // durable rejection, under this exact command and position.
-                if (work.ordered_control != null) return;
-                const result = (if (slot_bound)
-                    self.peer.slotBoundCommandResult(index, @truncate(id), encoded, self.sink)
-                else if (windowed != null)
-                    self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(id, encoded), self.sink)
-                else
-                    self.peer.commandResult(index, id, encoded, self.sink)) catch |err| switch (err) {
-                    error.RequestExpired => return err,
-                    else => return unknownWriteOutcome(group, index, .result, err),
                 };
                 if (result.rejection) |rejection| {
                     if (result.primary_effect_absent and (self.binding.native_first or
@@ -6988,10 +6972,12 @@ pub const RequestIdentity = union(enum) {
         return if (self == .command) self.command else null;
     }
 
-    fn id(self: RequestIdentity) u128 {
-        return if (self == .command) self.command.submission.id else self.windowed.key.request;
+    fn proposal(self: RequestIdentity) TableProposal {
+        return switch (self) {
+            .command => |client| .{ .identified = client.submission },
+            .windowed => |window| .{ .windowed = window.key },
+        };
     }
-
     fn digest(self: RequestIdentity) request_identity.Digest {
         return if (self == .command) self.command.receipt.digest else self.windowed.digest;
     }
@@ -7023,6 +7009,36 @@ const QueuedRows = struct {
     control: ?*const merge_write.OrderedAdmission = null,
     index_root_generation: ?u64 = null,
     ordered_control: ?MountedControl = null,
+
+    fn hasPrivateAuthority(self: *const QueuedRows) bool {
+        return self.work_token != null or self.proposal_receipt != null or self.control != null or
+            self.ordered_control != null or self.index_root_generation != null;
+    }
+
+    fn unkeyedProposal(self: *const QueuedRows, nonce: u64) TableProposal {
+        std.debug.assert(self.identity == null);
+        if (self.hasPrivateAuthority() or !self.req.hasOnlyOrdinaryDocumentEffects()) return .{ .slot = nonce };
+        return .{ .anonymous = nonce };
+    }
+
+    // Called after dispatch only. Work and ordered controls have
+    // separate publication and receipt contracts. An anonymous caller
+    // can confirm only the slot-bound document batch it actually sent.
+    fn completedRows(
+        self: *const QueuedRows,
+        peer: anytype,
+        sink: anytype,
+        index: u64,
+        proposal: TableProposal,
+        encoded: []const u8,
+    ) ?@import("../common/replicated_write.zig").CommandResult {
+        if (self.req.sync_level == .propose or self.hasPrivateAuthority()) return null;
+        return switch (proposal) {
+            .slot => null,
+            .anonymous => |nonce| if (self.identity == null) completedSlot(peer, sink, index, nonce, encoded) else null,
+            .identified, .windowed => proposal.completedRows(peer, sink, null, index, encoded),
+        };
+    }
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
@@ -7409,7 +7425,7 @@ test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quo
         fn waitUnused(_: *anyopaque, _: u64, _: []const u8) !void {
             return error.UnexpectedRead;
         }
-        fn recapture(ptr: *anyopaque, _: u64) !Proof {
+        fn recapture(ptr: *anyopaque, _: u64) !?Proof {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.local_checks += 1;
             return self.current;
@@ -7423,7 +7439,7 @@ test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quo
     var fixture: Fixture = .{};
     const barrier: ReadSafetyBarrier = .{ .ptr = &fixture, .vtable = &.{
         .wait_read_safe = Fixture.waitUnused,
-        .capture_frozen = Fixture.recapture,
+        .try_capture_frozen = Fixture.recapture,
         .validate_frozen = Fixture.full,
     } };
     const a = std.testing.allocator;
@@ -7512,7 +7528,7 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
         failure: ?anyerror = null,
         receipt: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 298 },
 
-        fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.receipt) {
+        fn trySlotBoundCommandResult(self: *@This(), index: u64, id: u64, bytes: []const u8, _: void) !@TypeOf(self.receipt) {
             self.calls += 1;
             if (self.failure) |err| return err;
             if (index != 298 or id != 73 or !std.mem.eql(u8, bytes, "increments")) return error.WrongApplicationResult;
@@ -7522,7 +7538,7 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
     var peer: Fixture = .{};
     var effects = false;
     var row: TableHost.RowAttempt = .{ .shared_effects = &effects };
-    const proposal: StatementProposal = .{ .fresh = 73 };
+    const proposal: TableProposal = .{ .anonymous = 73 };
     try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
     row.noteSubmission();
     try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .slot = 73 }, "increments") == null);
@@ -7531,7 +7547,7 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
     try std.testing.expectEqual(298, try confirmed.requireSuccess());
     try std.testing.expectEqual(1, peer.calls);
     try std.testing.expect(row.completedResult(&peer, {}, 299, proposal, "increments") == null);
-    try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .fresh = 74 }, "increments") == null);
+    try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .anonymous = 74 }, "increments") == null);
     try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "changed") == null);
     peer.receipt.applied_index = 299;
     try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
@@ -7546,6 +7562,186 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
     try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
     row.noteResult(rejected);
     try std.testing.expect(!effects);
+}
+
+const LateRowPeer = struct {
+    released: std.Io.Event = .unset,
+    proposals: usize = 0,
+    calls: usize = 0,
+    slot_probes: usize = 0,
+    failure: ?anyerror = null,
+    result: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 19 },
+
+    fn propose(self: *@This()) anyerror!u64 {
+        self.released.waitUncancelable(std.testing.io);
+        self.proposals += 1;
+        return error.Canceled;
+    }
+
+    fn interrupt(ptr: *const anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+        self.released.set(std.testing.io);
+        return error.DeadlineExceeded;
+    }
+
+    fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.result) {
+        self.calls += 1;
+        if (self.failure) |err| return err;
+        if (index != 19 or id != 27 or !std.mem.eql(u8, bytes, "increment")) return error.WrongApplicationResult;
+        return self.result;
+    }
+
+    fn trySlotBoundCommandResult(self: *@This(), index: u64, nonce: u64, bytes: []const u8, sink: void) !@TypeOf(self.result) {
+        self.slot_probes += 1;
+        return self.tryCommandResult(index, nonce, bytes, sink);
+    }
+
+    fn tryWindowedCommandResult(self: *@This(), index: u64, key: WindowedKey, bytes: []const u8, sink: void) !@TypeOf(self.result) {
+        try key.requireScope(8, @as([32]u8, @splat(1)));
+        return self.tryCommandResult(index, key.request, bytes, sink);
+    }
+};
+
+test "QuePaxa statement queue confirms a lost proposal reply only after the exact row result" {
+    const t = std.testing;
+    var peer: LateRowPeer = .{};
+    const lost = error.RaftBatchWriteOutcomeUnknown;
+    const anonymous: TableProposal = .{ .anonymous = 27 };
+    var effects = false;
+    var row: TableHost.RowAttempt = .{ .shared_effects = &effects };
+    try t.expectError(error.PreDispatchDecisionAdmissionUnavailable, anonymous.afterSubmission(&peer, {}, &row, 18, "increment", false, error.PreDispatchDecisionAdmissionUnavailable));
+    try t.expectError(error.PrefixChanged, anonymous.afterSubmission(&peer, {}, &row, 18, "increment", true, error.PrefixChanged));
+    try t.expect(!effects);
+    try t.expectEqual(.preparing, row.dispatch);
+    try t.expectEqual(0, peer.calls);
+    // Force cancellation after dispatch and join the actual proposal task.
+    const wait: ConsensusWait = .{
+        .io = std.testing.io,
+        .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
+        .cancellation = .{ .ptr = &peer, .check_fn = LateRowPeer.interrupt },
+    };
+    var dispatched = false;
+    const joined = wait.runTracked(.single_attempt_row, LateRowPeer.propose, .{&peer}, &dispatched);
+    try t.expect(dispatched);
+    try t.expectError(lost, joined);
+    const recovered = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", dispatched, joined);
+    try t.expectEqual(1, peer.proposals);
+    try t.expect(recovered == .applied);
+    try t.expectEqual(19, try recovered.applied.requireSuccess());
+    try t.expect(effects);
+    try t.expectEqual(.submitted, row.dispatch);
+    try t.expectEqual(1, peer.calls);
+    try t.expectEqual(1, peer.slot_probes);
+
+    const receipt: types.mutation_admission.Submission = .{ .id = 27, .intent = .rows };
+    const keyed: TableProposal = .{ .identified = &receipt };
+    const window: TableProposal = .{ .windowed = .{ .group = 8, .incarnation = @splat(1), .request = 27 } };
+    for ([_]TableProposal{ keyed, window }) |proposal| {
+        peer.calls = 0;
+        try t.expectEqual(19, (try proposal.afterSubmission(&peer, {}, null, 18, "increment", true, 19)).decided);
+        try t.expectError(error.PrefixChanged, proposal.afterSubmission(&peer, {}, null, 18, "increment", true, error.RequestConflict));
+        try t.expectError(error.RequestExpired, proposal.afterSubmission(&peer, {}, null, 18, "increment", true, error.RequestExpired));
+        try t.expectEqual(0, peer.calls);
+        const result = try proposal.afterSubmission(&peer, {}, null, 18, "increment", true, lost);
+        try t.expect(result == .applied);
+        try t.expectEqual(19, try result.applied.requireSuccess());
+        try t.expectEqual(1, peer.calls);
+        try t.expect((try proposal.afterSubmission(&peer, {}, null, 18, "changed", true, lost)) == .interrupted);
+        try t.expect((try proposal.afterSubmission(&peer, {}, null, 19, "increment", true, lost)) == .interrupted);
+        peer.result.applied_index = 20;
+        try t.expect((try proposal.afterSubmission(&peer, {}, null, 18, "increment", true, lost)) == .interrupted);
+        peer.result.applied_index = 19;
+        for ([_]anyerror{ error.ReadUnavailable, error.ApplicationResultPending, error.RequestExpired, error.WrongApplicationHistory, error.ApplicationRecoveryRequired }) |err| {
+            peer.failure = err;
+            const unknown = try proposal.afterSubmission(&peer, {}, null, 18, "increment", true, lost);
+            try t.expect(unknown == .interrupted);
+            try t.expectEqual(lost, unknown.interrupted);
+        }
+        peer.failure = null;
+    }
+    try t.expectEqual(1, peer.slot_probes);
+    // The mutation caller owns completion of the public receipt.
+    try t.expect(receipt.result == null);
+    const complete: types.mutation_admission.Submission = .{ .id = 27, .intent = .rows, .result = .ordinary_applied };
+    const reserve: types.mutation_admission.Submission = .{ .id = 27, .intent = .reserve_graph };
+    peer.calls = 0;
+    for ([_]TableProposal{ anonymous, .{ .slot = 27 }, .{ .identified = &reserve }, .{ .identified = &complete } }) |other| {
+        try t.expect((try other.afterSubmission(&peer, {}, null, 18, "increment", true, lost)) == .interrupted);
+    }
+    try t.expectEqual(0, peer.calls);
+
+    peer.result.rejection = error.IntentConflict;
+    const denied = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", true, lost);
+    row.noteResult(denied.applied);
+    try t.expectError(error.IntentConflict, denied.applied.requireSuccess());
+    try t.expect(effects);
+    peer.result.primary_effect_absent = true;
+    const safe = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", true, lost);
+    row.noteResult(safe.applied);
+    try t.expectError(error.IntentConflict, safe.applied.requireSuccess());
+    try t.expect(!effects);
+    try t.expectEqual(1, peer.proposals);
+}
+
+test "QuePaxa statement queue checks exact receipts outside the statement timeline" {
+    const t = std.testing;
+    var peer: LateRowPeer = .{};
+    var work: QueuedRows = .{
+        .table = "docs",
+        .required_protocol = protocol.statement_version,
+        .req = .{ .deletes = &.{"a"}, .sync_level = .write },
+        .fence = .{
+            .metadata_group_id = 1,
+            .catalog_revision = 2,
+            .table_id = 3,
+            .topology_epoch = 4,
+            .route = .{ .group_id = 8, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 8, .range_id = 6 } },
+        },
+        .deadline = 100,
+        .quorum = .{ .io = t.io, .clock = catalog.RoutingBudget.initIo(100, t.io), .cancellation = .none },
+    };
+    const attempt = work.unkeyedProposal(27);
+    try t.expect(attempt == .anonymous);
+    var owner_receipt: types.OrderedApplyReceipt = undefined;
+    work.proposal_receipt = &owner_receipt;
+    try t.expect(work.unkeyedProposal(27) == .slot);
+    try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+    work.proposal_receipt = null;
+    work.index_root_generation = 1;
+    try t.expect(work.unkeyedProposal(27) == .slot);
+    try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+    work.index_root_generation = null;
+    work.req.sync_level = .propose;
+    try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+    work.req.sync_level = .write;
+    try t.expect(work.completedRows(&peer, {}, 19, .{ .slot = 27 }, "increment") == null);
+    try t.expectEqual(0, peer.calls);
+
+    const anonymous = work.completedRows(&peer, {}, 19, attempt, "increment") orelse return error.MissingRow;
+    try t.expectEqual(19, try anonymous.requireSuccess());
+    try t.expect(work.completedRows(&peer, {}, 19, work.unkeyedProposal(28), "increment") == null);
+    try t.expectEqual(2, peer.slot_probes);
+
+    var order: types.mutation_admission.Submission = .{ .intent = .rows, .id = 27 };
+    const command: RequestKey = .{ .command = &order };
+    const window: RequestKey = .{ .windowed = .{ .group = 8, .incarnation = @splat(1), .request = 27 } };
+    for ([_]RequestKey{ command, window }) |key| {
+        work.identity = try key.bind(t.allocator, 8, "docs", work.req);
+        try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+        const proposal = work.identity.?.proposal();
+        const exact = work.completedRows(&peer, {}, 19, proposal, "increment") orelse return error.MissingRow;
+        try t.expectEqual(19, try exact.requireSuccess());
+        try t.expect(work.completedRows(&peer, {}, 18, proposal, "increment") == null);
+        try t.expect(work.completedRows(&peer, {}, 19, proposal, "different") == null);
+        peer.failure = error.ReadUnavailable;
+        try t.expect(work.completedRows(&peer, {}, 19, proposal, "increment") == null);
+        peer.failure = null;
+    }
+    work.identity.?.windowed.key.incarnation[0] ^= 1;
+    try t.expect(work.completedRows(&peer, {}, 19, work.identity.?.proposal(), "increment") == null);
+    try t.expectEqual(2, peer.slot_probes);
+    try t.expect(order.result == null);
+    try t.expectEqual(0, peer.proposals);
 }
 
 test "QuePaxa statement queue splits only on a witnessed no-effect intent rejection" {
@@ -7727,13 +7923,18 @@ test "QuePaxa orders scoped restore controls after retryable read barrier failur
     try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, restoreReadError(error.RaftBatchWriteOutcomeUnknown));
 }
 
+fn completedSlot(peer: anytype, sink: anytype, index: u64, nonce: u64, encoded: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
+    const result = peer.trySlotBoundCommandResult(index, nonce, encoded, sink) catch return null;
+    if (result.applied_index != index) return null;
+    return result;
+}
+
 // ConsensusWait joins the peer task before returning. If the wait raced
 // durable application, accept only the exact command's checkpointed result.
 // An absent, busy, mismatched or unreadable receipt leaves the outcome unknown.
 fn reconcileRestoreResult(peer: anytype, sink: anytype, index: u64, nonce: u64, encoded: []const u8, context: operation.RequestContext) anyerror!u64 {
     context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
-    const result = peer.trySlotBoundCommandResult(index, nonce, encoded, sink) catch return error.RaftBatchWriteOutcomeUnknown;
-    if (result.applied_index != index) return error.RaftBatchWriteOutcomeUnknown;
+    const result = completedSlot(peer, sink, index, nonce, encoded) orelse return error.RaftBatchWriteOutcomeUnknown;
     return result.requireSuccess();
 }
 
@@ -7941,6 +8142,41 @@ test "QuePaxa slot admission distinguishes an empty suffix from a lagging statem
     }
 }
 
+test "QuePaxa slot admission distinguishes writer contention from cancellation and deadline expiry" {
+    const t = std.testing;
+    var backoff: WriterBackoff = .{};
+    var total: u64 = 0;
+    for (0..32) |attempt| {
+        const ns = backoff.nextNs(std.math.maxInt(u64));
+        const expected_ms: u64 = switch (attempt) {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            else => 8,
+        };
+        try t.expectEqual(expected_ms * std.time.ns_per_ms, ns);
+        total += ns;
+    }
+    try t.expectEqual(239 * std.time.ns_per_ms, total);
+    try t.expectEqual(123, backoff.nextNs(123));
+
+    var stopped = std.atomic.Value(bool).init(true);
+    var wait: ConsensusWait = .{
+        .io = t.io,
+        .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), t.io),
+        .cancellation = .fromAtomic(&stopped),
+    };
+    backoff = .{};
+    try t.expectError(error.Canceled, wait.yieldWriter(&backoff));
+    wait.cancellation = .none;
+    wait.clock.cancellation = .fromAtomic(&stopped);
+    try t.expectError(error.Canceled, wait.yieldWriter(&backoff));
+    stopped.store(false, .release);
+    wait.clock.deadline_ns = wait.clock.nowNs();
+    try t.expectError(error.CatalogRoutingSnapshotTimeout, wait.yieldWriter(&backoff));
+    try t.expectEqual(0, backoff.delay_ms);
+}
+
 test "QuePaxa slot admission distinguishes canceled discovery from a completed mutation" {
     const Probe = struct {
         stopped: std.atomic.Value(bool) = .init(true),
@@ -8008,7 +8244,7 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
     try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, locked.submit(.single_attempt_row, &dispatched));
     try std.testing.expect(!dispatched);
     var fresh: Fixture = .{ .reply = error.ProposalNotStarted };
-    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, fresh.submit(StatementProposal.phase(.fresh), &dispatched));
+    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, fresh.submit(TableProposal.phase(.anonymous), &dispatched));
     try std.testing.expect(!dispatched);
     var uncertain: Fixture = .{ .reply = error.Canceled };
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, uncertain.submit(.single_attempt_row, &dispatched));
@@ -8026,7 +8262,7 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
     try std.testing.expect(dispatched);
     dispatched = false;
     var unproven: Fixture = .{ .reply = error.ProposalNotStarted };
-    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, unproven.submit(StatementProposal.phase(.identified), &dispatched));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, unproven.submit(TableProposal.phase(.identified), &dispatched));
     try std.testing.expect(dispatched);
     var admission: Fixture = .{ .reply = 264 };
     try std.testing.expectError(error.ProposalNotStarted, admission.submit(.admission, &dispatched));
@@ -8054,24 +8290,98 @@ fn unknownWriteOutcome(group: u64, slot: u64, phase: UnknownWritePhase, err: any
 
 // The digest family and the scope of a negative dispatch proof are separate.
 // Only a supplied request ID may have been chosen on a previous invocation.
-const StatementProposal = union(enum) {
+const TableProposal = union(enum) {
     slot: u64,
-    fresh: u128,
+    // Anonymous mutations and controls both execute at a single slot.
+    // Only the former may resolve an interrupted queued row submission.
+    anonymous: u64,
     windowed: WindowedKey,
     identified: *const types.mutation_admission.Submission,
 
-    fn clientIntent(self: StatementProposal) ?types.mutation_admission.Intent {
+    fn commandResult(self: TableProposal, peer: anytype, sink: anytype, index: u64, bytes: []const u8) !@import("../common/replicated_write.zig").CommandResult {
         return switch (self) {
-            .identified => |key| key.intent,
-            .windowed => .rows,
-            .slot, .fresh => null,
+            .slot, .anonymous => |nonce| peer.slotBoundCommandResult(index, nonce, bytes, sink),
+            .identified => |key| peer.commandResult(index, key.id, bytes, sink),
+            .windowed => |key| peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), sink),
         };
     }
 
-    fn phase(comptime kind: std.meta.Tag(StatementProposal)) ConsensusWait.Phase {
+    fn clientIntent(self: TableProposal) ?types.mutation_admission.Intent {
+        return switch (self) {
+            .identified => |key| key.intent,
+            .windowed => .rows,
+            .slot, .anonymous => null,
+        };
+    }
+
+    const Choice = union(enum) {
+        decided: u64,
+        applied: @import("../common/replicated_write.zig").CommandResult,
+        interrupted: anyerror,
+    };
+
+    fn afterSubmission(
+        self: TableProposal,
+        peer: anytype,
+        sink: anytype,
+        row: ?*TableHost.RowAttempt,
+        prefix: u64,
+        bytes: []const u8,
+        dispatched: bool,
+        answer: anyerror!u64,
+    ) !Choice {
+        const index = answer catch |err| switch (err) {
+            error.PrefixChanged, error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope => return err,
+            else => {
+                // A different reservation may own this identity. Resolve it
+                // at a fresh applied prefix under the original authority.
+                if (err == error.RequestConflict and self.clientIntent() != null) return error.PrefixChanged;
+                if (!dispatched) return replicaStorageAvailabilityError(err);
+                if (row) |attempt| attempt.noteSubmission();
+                // A competing local driver can finish the one position this
+                // prefix could have proposed. A chosen value alone cannot
+                // settle a write. Require the matching durable apply result.
+                if (prefix != std.math.maxInt(u64)) {
+                    if (self.completedRows(peer, sink, row, prefix + 1, bytes)) |result| {
+                        return .{ .applied = result };
+                    }
+                }
+                return .{ .interrupted = err };
+            },
+        };
+        if (row) |attempt| attempt.noteSubmission();
+        return .{ .decided = index };
+    }
+
+    /// Probe an already dispatched row command once. Do not drive local
+    /// application, wait for a busy replica or search other positions.
+    fn completedRows(
+        self: TableProposal,
+        peer: anytype,
+        sink: anytype,
+        row: ?*const TableHost.RowAttempt,
+        index: u64,
+        bytes: []const u8,
+    ) ?@import("../common/replicated_write.zig").CommandResult {
+        if (row) |attempt| return attempt.completedResult(peer, sink, index, self, bytes);
+        const result = switch (self) {
+            .identified => |request| blk: {
+                if (request.intent != .rows or request.result != null) return null;
+                break :blk peer.tryCommandResult(index, request.id, bytes, sink) catch return null;
+            },
+            .windowed => |key| peer.tryWindowedCommandResult(index, key, bytes, sink) catch return null,
+            .anonymous, .slot => return null,
+        };
+        if (result.applied_index != index) return null;
+        return result;
+    }
+
+    fn phase(comptime kind: std.meta.Tag(TableProposal)) ConsensusWait.Phase {
         return if (kind == .identified or kind == .windowed) .row else .single_attempt_row;
     }
 };
+
+const WriterBackoff = @import("../quepaxa/peer.zig").WriterBackoff;
 
 const ConsensusWait = struct {
     io: std.Io,
@@ -8190,6 +8500,15 @@ const ConsensusWait = struct {
                 error.Canceled => return err,
             };
         }
+    }
+
+    fn yieldWriter(self: ConsensusWait, backoff: *WriterBackoff) !void {
+        // A shared batch carries the earliest admitted deadline. A caller
+        // that lost interest after submission cannot restart the command.
+        const remaining = (try self.nextWait()).duration.raw.nanoseconds;
+        const delay = backoff.nextNs(@intCast(@min(remaining, std.math.maxInt(u64))));
+        try self.io.sleep(.fromNanoseconds(delay), .awake);
+        _ = try self.nextWait();
     }
 
     fn nextWait(self: ConsensusWait) !std.Io.Timeout {

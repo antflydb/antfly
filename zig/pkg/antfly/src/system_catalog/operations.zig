@@ -2733,13 +2733,7 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
     try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
     const observed = store.fkGenerationPublicationStatusJson(alloc, svc.metadata_group_id, command.child_table_id) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
-    var parsed = record_reader.parseFromSlice(fk_publication.Publication, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
-    defer parsed.deinit();
-    if (!parsed.value.commandObserved(command)) return error.MetadataMutationOutcomeUnknown;
-    if (command.plan) |plan| {
-        const expected_digest = plan.digest(alloc) catch return error.MetadataMutationOutcomeUnknown;
-        if (!std.mem.eql(u8, &parsed.value.plan_digest, &expected_digest)) return error.MetadataMutationOutcomeUnknown;
-    }
+    try command.requireObserved(alloc, observed);
     return observed;
 }
 
@@ -2840,7 +2834,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     // the mutation lock across this exact aborting-txn preflight and proposal;
     // a competing metadata leader may still win, in which case committed
     // stale begin entries are deterministic no-ops at apply.
-    try store.preflightFkInitialCreateCommand(svc.metadata_group_id, bytes);
+    const expected = try store.preflightFkInitialCreateCommand(svc.metadata_group_id, bytes);
     try context.ensureActive();
     const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_fk_initial_create = bytes });
     svc.unlockCatalogMutation();
@@ -2848,10 +2842,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
     const observed = store.fkInitialCreateStatusJson(alloc, svc.metadata_group_id, command.child_table_id) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
-    var parsed = record_reader.parseFromSlice(fk_publication.InitialPublication, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
-    defer parsed.deinit();
-    if (!std.mem.eql(u8, &parsed.value.plan.id, &command.plan_id) or parsed.value.revision != command.expected_revision + 1)
-        return error.MetadataMutationOutcomeUnknown;
+    try expected.requireObserved(observed);
     return observed;
 }
 

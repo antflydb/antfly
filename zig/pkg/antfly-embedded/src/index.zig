@@ -7893,7 +7893,10 @@ test "external lake range segment admission defers dictionary diagnostics across
     try std.testing.expect(state.reads - opened_reads < 32);
     const admitted_reads = state.reads;
     try std.testing.expectEqualDeep(expected, entry.layoutStats(false));
+    // Count all 16,384 terms without visiting 342 dictionary blocks.
+    // A range-backed reader still touches the final pair on each call.
     try std.testing.expect(state.reads > admitted_reads);
+    try std.testing.expect(state.reads - admitted_reads < 32);
     state.reads = 0;
     var replacements = [_]ReplacementSegmentData{.{ .id = 2, .data = state.data() }};
     try writer.replaceSegmentsManyData(&.{1}, &replacements);

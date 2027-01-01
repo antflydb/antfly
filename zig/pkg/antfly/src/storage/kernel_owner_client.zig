@@ -878,6 +878,15 @@ pub const Owner = struct {
         }
 
         pub fn participantWithReplay(self: Timeline, lineage: [16]u8, id: [16]u8, local_replay_sequence: ?*u64) !abi.StatementParticipantResult {
+            return self.readParticipant(lineage, id, local_replay_sequence, false);
+        }
+
+        pub fn ordinaryBegin(self: Timeline, lineage: [16]u8, id: [16]u8) !abi.StatementParticipantResult {
+            return self.readParticipant(lineage, id, null, true);
+        }
+
+        fn readParticipant(self: Timeline, lineage: [16]u8, id: [16]u8, local_replay_sequence: ?*u64, verify_begin: bool) !abi.StatementParticipantResult {
+            var ordinary_begin: u8 = 0;
             var result: abi.StatementParticipantResult = .{};
             try statusToError(abi.antfly_storage_owner_statement_participant(self.owner.handle, &.{
                 .table_name = .fromSlice(self.table),
@@ -886,8 +895,10 @@ pub const Owner = struct {
                 .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
                 .id = id,
                 .local_replay_sequence = local_replay_sequence,
+                .ordinary_begin = if (verify_begin) &ordinary_begin else null,
             }, &result));
             try result.validate(self.group);
+            if (verify_begin and ordinary_begin != 1) return error.DecisionConflict;
             return result;
         }
 
