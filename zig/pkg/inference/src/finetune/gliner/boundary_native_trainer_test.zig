@@ -217,6 +217,23 @@ fn exerciseConfig(a: std.mem.Allocator, execution: controller.Execution, attenti
         try std.testing.expectEqual(@as(usize, 8), reports.items.len);
         try std.testing.expectEqual(@as(u64, 4), expected.optimizer.identity().optimizer_step);
         try std.testing.expectEqual(@as(u64, 6), expected.optimizer.identity().microbatch_step);
+        if (execution == .resident_cuda or execution == .resident_metal) {
+            // The same job recorded by a plan over the backend: every loss
+            // and the final weights, accumulators and moments bit for bit.
+            var planned_options = options;
+            planned_options.execution = if (execution == .resident_cuda) .planned_cuda else .planned_metal;
+            var planned = try trainer.Trainer.init(a, &store, tokenizer.tokenizer(), source, config, &samples, parameters.items, planned_options, null);
+            defer planned.deinit();
+            var index: usize = 0;
+            while (try nextObserved(planned)) |report| : (index += 1) {
+                const want = reports.items[index];
+                try std.testing.expectEqual(want.terms != null, report.terms != null);
+                if (want.terms) |terms| try std.testing.expectEqual(@as(u32, @bitCast(terms.total)), @as(u32, @bitCast(report.terms.?.total)));
+            }
+            try std.testing.expectEqual(reports.items.len, index);
+            try expectSameState(expected, planned);
+            try std.testing.expect(planned.backend.plan.?.usedUnsupported() == null);
+        }
         var actual = try trainer.Trainer.init(a, &store, tokenizer.tokenizer(), source, config, &samples, parameters.items, options, null);
         defer actual.deinit();
         {

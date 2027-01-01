@@ -60,6 +60,7 @@ pub const Admission = struct {
     binding_metadata_upper_bound_bytes: usize,
 };
 pub const Receipt = struct { upload_bytes: usize = 0, upload_tensors: usize = 0 };
+const plan_mod = @import("../../plan/root.zig");
 const Frozen = struct { parameter: run.Parameter, tensor: ?ops.CT = null };
 const Selected = struct { name: []u8, dimensions: []i32 };
 const Name = union(enum) { frozen: usize, selected: usize };
@@ -155,6 +156,9 @@ pub const Owner = struct {
     native_backend: ?*native.NativeCompute = null,
     metal_backend: ?*MetalOwner = null,
     cuda_backend: ?*cuda.CudaCompute = null,
+    /// A planned execution's plan over the device backend; `cb` is its
+    /// backend. The trainer runs each step as one forward of it.
+    plan: ?*plan_mod.PlanCompute = null,
     frozen: []Frozen = &.{},
     selected: []Selected = &.{},
     initialized_frozen: usize = 0,
@@ -191,15 +195,12 @@ pub const Owner = struct {
             return self;
         }
         {
-            switch (execution) {
-                .native => unreachable,
-                // The boundary trainer records no plan yet.
-                .planned_metal, .planned_cuda => return error.UnsupportedBoundaryTrainingBackend,
-                .resident_metal => if (comptime build_options.enable_metal) {
+            switch (execution.backendKind()) {
+                .metal => if (comptime build_options.enable_metal) {
                     self.metal_backend = try createMetal(a);
                     self.cb = self.metal_backend.?.backend.computeBackend();
                 } else return error.UnsupportedBoundaryTrainingBackend,
-                .resident_cuda => if (comptime build_options.enable_cuda) {
+                .cuda => if (comptime build_options.enable_cuda) {
                     const backend = try a.create(cuda.CudaCompute);
                     backend.* = cuda.CudaCompute.initWithDeviceMemoryLimit(a, limits.max_device_allocation_bytes) catch |err| {
                         a.destroy(backend);
@@ -214,6 +215,18 @@ pub const Owner = struct {
                     try backend.enableResidentBoundaryAttention();
                     self.cb = backend.computeBackend();
                 } else return error.UnsupportedBoundaryTrainingBackend,
+                else => unreachable,
+            }
+            if (execution.isPlanned()) {
+                // Every resident entry of a step is recorded by the plan;
+                // the host reads losses and norms mid-step, so its segments
+                // run unframed, allocating from the backend.
+                var options = plan_mod.optionsFor(&self.cb);
+                options.adopt_foreign = true;
+                options.frames = false;
+                options.device_arena = false;
+                self.plan = try plan_mod.PlanCompute.create(a, self.cb, options);
+                self.cb = self.plan.?.backend();
             }
             const scratch = self.metadata.allocator();
             self.frozen = try scratch.alloc(Frozen, admission.frozen_parameters);
@@ -261,6 +274,7 @@ pub const Owner = struct {
             if (metal_runtime.hasSubmittedFrame(runtime)) metal_runtime.waitFrame(runtime) catch {};
         };
         for (self.frozen[0..self.initialized_frozen]) |entry| if (entry.tensor) |tensor| self.cb.free(tensor);
+        if (self.plan) |plan| plan.destroy();
         const scratch = self.metadata.allocator();
         self.names.deinit(scratch);
         for (self.selected[0..self.initialized_selected]) |entry| {

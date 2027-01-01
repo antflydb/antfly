@@ -603,7 +603,15 @@ pub const Trainer = struct {
         try self.enter();
         defer self.leave();
         self.memory_failures.begin(.batch_preparation);
-        return self.nextOwned(control) catch |err| return self.memory_failures.report(err);
+        // A planned execution runs the step as one forward of its plan.
+        const plan = self.backend.plan orelse return self.nextOwned(control) catch |err| return self.memory_failures.report(err);
+        plan.begin(0x676c696e65727374);
+        const report = self.nextOwned(control) catch |err| {
+            plan.abandon();
+            return self.memory_failures.report(err);
+        };
+        try plan.end();
+        return report;
     }
 
     fn localPosition(self: *const Trainer, pos: run.Position) run.Position {
