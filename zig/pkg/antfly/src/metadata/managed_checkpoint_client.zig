@@ -330,6 +330,14 @@ pub fn submitPinned(source: anytype, a: A, context: Context, command: *const Com
         binding.dispatched.* = true;
     }
     const raw = source.systemCatalog(a, context, request) catch |err| switch (err) {
+        error.NotLeader => retry: {
+            // A voter status probe reads the current, authenticated roster.
+            // Repeat just the inspection once across a catalog election. Never
+            // reopen an owner action or take over a pinned operator command.
+            if (intent != null or command.* != .inspect) return err;
+            try context.ensureActive();
+            break :retry try source.systemCatalog(a, context, request);
+        },
         error.MetadataMutationNotApplied => retry: {
             // A superseded proposal can lose its slot while voter reports
             // catch up. Repeat only this exact owner control, once, under
@@ -369,6 +377,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         expected: []const u8,
         progress: Progress,
         calls: usize = 0,
+        expected_deadline: ?u64 = null,
         first_error: ?anyerror = null,
         second_error: ?anyerror = null,
         cancel: ?*std.atomic.Value(bool) = null,
@@ -385,6 +394,7 @@ pub const testing = if (@import("builtin").is_test) struct {
 
         pub fn systemCatalog(self: *@This(), a: A, context: Context, input: Call) anyerror![]u8 {
             self.calls += 1;
+            if (self.expected_deadline != null) try t.expectEqual(self.expected_deadline, context.deadline_ns);
             try t.expect(context.setting_admin and input.requiresAdministrativeGrant() and input.isMutation());
             try t.expectEqual(.change_managed_checkpoint, std.meta.activeTag(input));
             const bytes = input.change_managed_checkpoint;
@@ -397,6 +407,51 @@ pub const testing = if (@import("builtin").is_test) struct {
             return std.json.Stringify.valueAlloc(a, self.progress.bindObserved(bytes), .{});
         }
     };
+
+    fn checkInspectionHandoff(comptime Source: type, ref: change.Reference) !void {
+        const a = t.allocator;
+        const inspect: Command = .{ .inspect = .{ .ref = ref } };
+        const bytes = try std.json.Stringify.valueAlloc(a, inspect, .{});
+        defer a.free(bytes);
+        var live: change.Observation = .{ .count = 3, .catalog_revision = 45 };
+        live.reporters[0..3].* = .{ 11, 12, 13 };
+        const context: Context = .{ .setting_admin = true, .deadline_ns = std.math.maxInt(u64) - 1 };
+        var mock: Mock = .{
+            .expected = bytes,
+            .expected_deadline = context.deadline_ns,
+            .progress = .{ .ref = ref, .observed = true, .live = live },
+            .first_error = error.NotLeader,
+        };
+        const source: Source = .{ .ptr = &mock, .vtable = &.{ .status = Mock.status, .system_catalog = Mock.catalog } };
+        try t.expectEqual(mock.progress.bindObserved(bytes), try source.changeManagedCheckpoint(a, context, &inspect));
+        try t.expectEqual(2, mock.calls);
+        for ([_]anyerror{ error.NotLeader, error.Forbidden, error.CheckpointActivationChanged, error.MetadataMutationOutcomeUnknown }) |failure| {
+            mock.calls = 0;
+            mock.second_error = failure;
+            try t.expectError(failure, source.changeManagedCheckpoint(a, context, &inspect));
+            try t.expectEqual(2, mock.calls);
+        }
+        mock.calls = 0;
+        mock.second_error = null;
+        mock.progress.ref.operation[0] ^= 1;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, source.changeManagedCheckpoint(a, context, &inspect));
+        try t.expectEqual(2, mock.calls);
+        mock.progress.ref = ref;
+
+        var dispatched = false;
+        mock.calls = 0;
+        try t.expectError(error.NotLeader, submitOperator(source, a, context, bytes, &dispatched));
+        try t.expect(dispatched);
+        try t.expectEqual(1, mock.calls);
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var bounded = context;
+        bounded.cancellation = .fromAtomic(&cancel);
+        mock.calls = 0;
+        mock.cancel = &cancel;
+        try t.expectError(error.Canceled, source.changeManagedCheckpoint(a, bounded, &inspect));
+        try t.expectEqual(1, mock.calls);
+    }
 
     /// Use the same source vtable and admin checks as a data-server caller.
     pub fn checkControl(comptime Source: type) !void {
@@ -414,6 +469,7 @@ pub const testing = if (@import("builtin").is_test) struct {
             .cut = .{ .metadata_incarnation = "11111111111111111111111111111111".*, .data_group = 37, .catalog_revision = 45, .leader_term = 4, .leader = 8, .cohort = @splat(3), .nonce = @splat(6) },
         };
         const ref: change.Reference = .{ .data_group = 37, .operation = try successor.operationFor(decision.predecessor, 41, decision.sealed, 4, decision.cut.cohort) };
+        try checkInspectionHandoff(Source, ref);
         const publish: Command = .{ .publish = .{ .ref = ref, .decision = decision } };
         const good: Progress = .{
             .ref = ref,
@@ -463,6 +519,10 @@ pub const testing = if (@import("builtin").is_test) struct {
         mock.calls = 0;
         try t.expectError(error.MetadataMutationNotApplied, submit(&mock, a, context, &publish));
         try t.expectEqual(1, mock.calls);
+        mock.calls = 0;
+        mock.first_error = error.NotLeader;
+        try t.expectError(error.NotLeader, source.changeManagedCheckpoint(a, context, &publish));
+        try t.expectEqual(1, mock.calls);
         var lookup = publish;
         lookup.publish.observed_archive = .{ .revision = good.published.?.revision, .checksum = good.checksum.? };
         const pinned = try std.json.Stringify.valueAlloc(a, lookup, .{});
@@ -470,6 +530,11 @@ pub const testing = if (@import("builtin").is_test) struct {
         mock = .{ .expected = pinned, .progress = good, .first_error = error.MetadataMutationNotApplied };
         try t.expectEqual(good.bindObserved(pinned), try submit(&mock, a, context, &lookup));
         try t.expectEqual(2, mock.calls);
+
+        mock.calls = 0;
+        mock.first_error = error.NotLeader;
+        try t.expectError(error.NotLeader, submit(&mock, a, context, &lookup));
+        try t.expectEqual(1, mock.calls);
 
         // Never treat an unpinned publication receipt or a reader that
         // returned only the live status as complete archive inventory.
@@ -560,6 +625,11 @@ pub const testing = if (@import("builtin").is_test) struct {
             try t.expectEqual(progress.bindObserved(expected), try submit(&mock, a, context, command));
             try t.expectEqual(2, mock.calls);
             mock.calls = 0;
+            mock.first_error = error.NotLeader;
+            try t.expectError(error.NotLeader, submit(&mock, a, context, command));
+            try t.expectEqual(1, mock.calls);
+            mock.calls = 0;
+            mock.first_error = error.MetadataMutationOutcomeUnknown;
             var dispatched = false;
             if (command.* == .install or command.* == .approve) {
                 try t.expectError(error.Forbidden, submitOperator(&mock, a, context, expected, &dispatched));
