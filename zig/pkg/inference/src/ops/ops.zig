@@ -4801,6 +4801,8 @@ pub const ComputeBackend = struct {
         /// (`Bf16LinearRequest.restored`) and the space they took
         /// (`releaseRestorations`).
         releaseRestorations: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        /// Free the backend's idle cached temporaries (`trimTemporaries`).
+        trimTemporaries: ?*const fn (ctx: *anyopaque) anyerror!void = null,
         /// Head preparation and greedy choice (`GreedyHeadRequest`).
         prepareGreedyHead: ?*const fn (ctx: *anyopaque, request: *const PrepareGreedyHeadRequest) anyerror!bool = null,
         greedyHead: ?*const fn (ctx: *anyopaque, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
@@ -9484,6 +9486,14 @@ pub const ComputeBackend = struct {
     /// wait for the device. A no-op where the backend keeps nothing.
     pub fn releaseRestorations(self: *const ComputeBackend) !void {
         if (self.vtable.releaseRestorations) |op| try op(self.ptr);
+    }
+
+    /// Free the idle temporaries the backend caches for reuse, such as the
+    /// BF16 rows a load freed after packing them: they would otherwise stay
+    /// resident as cached buffers no later request fits. Outside a plan; may
+    /// wait for the device. A no-op where the backend caches nothing.
+    pub fn trimTemporaries(self: *const ComputeBackend) !void {
+        if (self.vtable.trimTemporaries) |op| try op(self.ptr);
     }
 
     pub fn prepareGreedyHead(self: *const ComputeBackend, request: *const PrepareGreedyHeadRequest) !bool {

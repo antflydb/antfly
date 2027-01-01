@@ -309,6 +309,9 @@ pub const Draft = struct {
         self.zero_state = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, rank));
         self.anchor_row = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, width));
         owned.clearRetainingCapacity();
+        // The folds' temporaries (and their inputs) are freed to the
+        // backend's temporary cache; give them back.
+        try cb.trimTemporaries();
         return self;
     }
 

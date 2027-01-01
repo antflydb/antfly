@@ -29357,6 +29357,13 @@ fn freeRestoredRows(self: *CudaCompute) void {
     self.restored_rows.clearRetainingCapacity();
 }
 
+/// `ComputeBackend.trimTemporaries`: every idle cached temporary.
+fn trimTemporariesOp(ctx: *anyopaque) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.ctx.debug_graph_capture_active or self.execution_scope != null) return;
+    try trimTemporaryCache(self, 0);
+}
+
 /// `ComputeBackend.releaseRestorations`: the kept rows and the kept space.
 /// Their readers are waited for first, so it runs outside a capture only.
 fn releaseRestorationsOp(ctx: *anyopaque) anyerror!void {
@@ -36185,6 +36192,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .denseBf16Pack = &denseBf16PackOp,
     .zerosBf16 = &zerosBf16Op,
     .releaseRestorations = &releaseRestorationsOp,
+    .trimTemporaries = &trimTemporariesOp,
     .prepareGreedyHead = &prepareGreedyHeadOp,
     .greedyHead = &greedyHeadOp,
     .elementView = &elementViewOp,

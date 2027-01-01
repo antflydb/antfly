@@ -339,6 +339,10 @@ pub const Model = struct {
             _ = scratch.reset(.retain_capacity);
         }
         if (adapter) |a| if (merged.count != a.targetCount()) return error.InvalidAdapterConfig;
+        // The BF16 rows freed after packing (the head, the attention
+        // projections) went to the backend's temporary cache, where no
+        // request's temporaries fit them.
+        try cb.trimTemporaries();
         return self;
     }
 
