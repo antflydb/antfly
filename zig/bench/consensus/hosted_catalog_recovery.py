@@ -13883,6 +13883,37 @@ class SqlCatalogFixture:
             ),
         )
 
+    @staticmethod
+    def outcome(headers):
+        values = headers.get_all("X-Antfly-Raft-Mutation-Outcome", ())
+        return values[0] if len(values) == 1 else None
+
+    def created(self, response):
+        # A committed journal entry can record a semantic rejection.
+        status, body, headers = response
+        outcome = self.outcome(headers)
+        assert (status, outcome) == (200, "committed-v1"), (status, outcome, body[:300])
+        receipt = json.loads(body)
+        assert isinstance(receipt, dict) and receipt.keys() == {"success"}, receipt
+        return receipt
+
+    def rejoin_create_decoder(self, command, leader, writer, survivors):
+        # A fresh Raft table reserves a statement timeline. A numeric floor or
+        # even the previous split activation cannot replace live decoder votes.
+        status, body, headers = self.submit(leader, command)
+        assert (
+            status == 426
+            and body == b"TableTopologyProtocolUpgradeRequired"
+            and self.outcome(headers) == "not-proposed-v1"
+        ), (status, body)
+        for voter in survivors:
+            assert self.observe(voter, command) is None
+        start_catalog_voter(
+            self.cluster, writer, "raft", "recover", "raft", initial_placement=False
+        )
+        await_ready(self.cluster, (writer, *survivors))
+        return await_raft_metadata_leader(self.cluster)
+
     def exercise_query_source(self, voter):
         history = []
         for mutation in (
@@ -13968,6 +13999,10 @@ class SqlCatalogFixture:
         # and deadline, and never extend this retry to mutation submission.
         assert query.keys() in ({"sql_catalog_prepare"}, {"sql_catalog_outcome"})
         retry_errors = (*retry_errors, b"MetadataSnapshotUnavailable")
+        if "sql_catalog_prepare" in query:
+            # The decoder activation may have committed. Preparation cannot
+            # submit the user's DDL, so re-read with exactly the same nonce.
+            retry_errors += (b"MetadataMutationOutcomeUnknown",)
         deadline = time.monotonic() + 15
         while True:
             status, body, headers = self.sql_catalog(voter, query)
@@ -13975,10 +14010,7 @@ class SqlCatalogFixture:
                 return json.loads(body)
             assert (
                 status == 503
-                and (
-                    body in retry_errors
-                    or headers.get("X-Antfly-Raft-Mutation-Outcome") == "not-applied-v1"
-                )
+                and (body in retry_errors or self.outcome(headers) == "not-applied-v1")
                 and time.monotonic() < deadline
             ), (voter, status, body[:300])
             time.sleep(0.1)
@@ -13989,9 +14021,9 @@ class SqlCatalogFixture:
             status, body, headers = self.sql_catalog(
                 voter, {"sql_catalog_mutate": command}
             )
-            if (status, headers.get("X-Antfly-Raft-Mutation-Outcome")) != (
-                503,
+            if status != 503 or self.outcome(headers) not in (
                 "not-applied-v1",
+                "not-proposed-v1",
             ):
                 return status, body, headers
             assert time.monotonic() < deadline, (voter, status, body)
@@ -14032,15 +14064,14 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
         release = Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             try:
-                task, (status, body, _) = start_dropped_http_reply(
+                task, upstream = start_dropped_http_reply(
                     pool,
                     resources,
                     release,
                     committed,
                     lambda command: catalog.submit(writer, command),
                 )
-                assert status == 200 and json.loads(body) is not None, (status, body)
-                receipt = json.loads(body)
+                receipt = catalog.created(upstream)
                 pending_description = (
                     "submitted while only one metadata voter was reachable"
                 )
@@ -14071,7 +14102,7 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
             solo, {"sql_catalog_mutate": pending}
         )
         assert status in (503, 504), (status, body[:300])
-        isolated_outcome = headers.get("X-Antfly-Raft-Mutation-Outcome")
+        isolated_outcome = catalog.outcome(headers)
 
         restart_catalog_majority(
             cluster,
@@ -14084,15 +14115,23 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
             await_raft_metadata_leader(cluster) if metadata_backend == "raft" else solo
         )
         assert catalog.observe(current, committed) == receipt
-        status, body, _ = catalog.submit(current, committed)
-        assert status == 200 and json.loads(body) == receipt, (status, body)
+        replay = catalog.submit(current, committed)
+        assert catalog.created(replay) == receipt
         pending_receipt = catalog.observe(current, pending)
         if isolated_outcome in ("not-proposed-v1", "not-applied-v1"):
             assert pending_receipt is None, pending_receipt
-        status, body, _ = catalog.submit(current, pending)
-        assert status == 200 and json.loads(body) is not None, (status, body)
-        retried = json.loads(body)
+        # The original receipt must be available with the writer still down.
+        # Only a *new* Raft reservation needs all the statement decoders online.
+        rejoined = metadata_backend == "raft" and pending_receipt is None
+        if rejoined:
+            current = catalog.rejoin_create_decoder(pending, current, writer, survivors)
+        retried = catalog.created(catalog.submit(current, pending))
         assert pending_receipt is None or pending_receipt == retried
+        if rejoined:
+            # Keep the query-source changes and second cold recovery on the
+            # original survivors, even if the returning process won an election.
+            cluster.stop(writer)
+            current = await_raft_metadata_leader(cluster)
         assert catalog.observe(current, pending) == retried
 
         def verify_tables(voter):
@@ -14104,7 +14143,8 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
                 (pending, pending_description),
             ):
                 target = command["mutation"]
-                row = tables[target["storage_name"]]
+                row = tables.get(target["storage_name"])
+                assert row is not None, (voter, target["storage_name"], sorted(tables))
                 assert (
                     row["table_id"] == target["table_id"]
                     and row["description"] == description
@@ -14131,6 +14171,7 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
                 {
                     "phase": "metadata_catalog_lost_reply",
                     "query_source_receipts": len(source_history),
+                    "create_decoder_rejoined": rejoined,
                     "backend": metadata_backend,
                     "stopped_writer": writer,
                     "cold_voters": survivors,
@@ -14299,8 +14340,12 @@ def exercise_catalog_disk_full(
             for voter in (writer, full):
                 status, body = request(cluster, voter, "POST", snapshot_path, {})
                 assert status == 503, (voter, status, body[:300])
-            status, body, headers = submit(full, pending)
-            rejected = headers.get(outcome_header)
+            # Capture the refusal from the failed voter itself. Retrying a
+            # proven refusal would poll a full disk until the test times out.
+            status, body, headers = catalog.sql_catalog(
+                full, {"sql_catalog_mutate": pending}
+            )
+            rejected = catalog.outcome(headers)
             assert (status, rejected) == (503, "not-proposed-v1"), (
                 status,
                 rejected,

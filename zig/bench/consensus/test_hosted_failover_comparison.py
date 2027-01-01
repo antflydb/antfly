@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
@@ -21,6 +22,7 @@ from hosted_catalog_recovery import (
     ContendedCounter,
     CrashRead,
     PlacedTableReadiness,
+    SqlCatalogFixture,
     UnconfirmedIncrement,
     assert_data_capacity_failure,
     assert_mixed_document,
@@ -93,6 +95,119 @@ class VoterCountTests(unittest.TestCase):
 
 
 class CatalogSurvivorTests(unittest.TestCase):
+    @staticmethod
+    def outcomes(*values):
+        headers = HTTPMessage()
+        for value in values:
+            headers.add_header("X-Antfly-Raft-Mutation-Outcome", value)
+        return headers
+
+    def test_create_requires_a_committed_success_receipt(self):
+        committed = self.outcomes("committed-v1")
+        success = b'{"success":{"revision":1}}'
+        catalog = SqlCatalogFixture(Mock())
+        self.assertEqual(
+            catalog.created((200, success, committed)), {"success": {"revision": 1}}
+        )
+        for response in (
+            (200, b'{"rejected":"CatalogOccupancyNotReady"}', committed),
+            (200, b'{"rejected":"CatalogGenerationChanged"}', committed),
+            (200, b"null", committed),
+            (200, success, self.outcomes("unknown-v1")),
+            (200, success, self.outcomes("committed-v1", "unknown-v1")),
+            (503, success, committed),
+        ):
+            with self.subTest(response=response), self.assertRaises(AssertionError):
+                catalog.created(response)
+
+    def test_create_retry_requires_one_unambiguous_refusal(self):
+        command = {"mutation": {"table_id": 7}}
+        success = (200, b'{"success":{}}', self.outcomes("committed-v1"))
+        for outcomes, retry in (
+            (("not-proposed-v1",), True),
+            (("not-applied-v1",), True),
+            ((), False),
+            (("unknown-v1",), False),
+            (("committed-v1",), False),
+            (("not-applied-v1", "unknown-v1"), False),
+            (("not-proposed-v1", "not-proposed-v1"), False),
+        ):
+            with self.subTest(outcomes=outcomes):
+                refused = (503, b"DeadlineExceeded", self.outcomes(*outcomes))
+                catalog = SqlCatalogFixture(Mock())
+                catalog.sql_catalog = Mock(side_effect=[refused, success])
+                with patch("hosted_catalog_recovery.time.sleep"):
+                    result = catalog.submit(1, command)
+                self.assertEqual(result, success if retry else refused)
+                self.assertEqual(
+                    catalog.sql_catalog.call_args_list,
+                    [expected_call(1, {"sql_catalog_mutate": command})] * (1 + retry),
+                )
+
+    def test_decoder_timeout_repeats_preparation_with_the_original_nonce(self):
+        catalog = SqlCatalogFixture(Mock())
+        ambiguous = (
+            503,
+            b"MetadataMutationOutcomeUnknown",
+            self.outcomes("unknown-v1"),
+        )
+        catalog.sql_catalog = Mock(
+            side_effect=[ambiguous, (200, b'{"prepared":true}', self.outcomes())]
+        )
+        with patch("hosted_catalog_recovery.time.sleep"):
+            self.assertEqual(catalog.prepare(1, "rows", "test"), {"prepared": True})
+        first, second = catalog.sql_catalog.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[1].keys(), {"sql_catalog_prepare"})
+        catalog.sql_catalog = Mock(return_value=ambiguous)
+        self.assertEqual(catalog.submit(1, {"mutation": {}}), ambiguous)
+        catalog.sql_catalog.assert_called_once()
+
+    def test_decoder_rejoin_requires_a_proven_refusal_and_two_empty_receipts(self):
+        command = {"mutation": {"table_id": 7}}
+        reason = b"TableTopologyProtocolUpgradeRequired"
+        rejected = (426, reason, self.outcomes("not-proposed-v1"))
+        for reply, receipts in (
+            ((426, reason, self.outcomes()), []),
+            ((426, reason, self.outcomes("unknown-v1")), []),
+            ((426, b"unexpected error", rejected[2]), []),
+            ((503, reason, rejected[2]), []),
+            (rejected, [{"success": {}}]),
+            (rejected, [None, {"success": {}}]),
+        ):
+            with self.subTest(reply=reply, receipts=receipts):
+                catalog = SqlCatalogFixture(Mock())
+                catalog.submit = Mock(return_value=reply)
+                catalog.observe = Mock(side_effect=receipts)
+                with self.assertRaises(AssertionError):
+                    catalog.rejoin_create_decoder(command, 2, 1, (2, 3))
+                catalog.submit.assert_called_once_with(2, command)
+                catalog.cluster.start.assert_not_called()
+
+    def test_decoder_rejoin_checks_both_survivors_before_electing_a_writer(self):
+        command = {"mutation": {"table_id": 7}}
+        catalog = SqlCatalogFixture(Mock())
+        catalog.submit = Mock(
+            return_value=(
+                426,
+                b"TableTopologyProtocolUpgradeRequired",
+                self.outcomes("not-proposed-v1"),
+            )
+        )
+        catalog.observe = Mock(return_value=None)
+        with (
+            patch("hosted_catalog_recovery.await_ready") as ready,
+            patch("hosted_catalog_recovery.await_raft_metadata_leader", return_value=3),
+        ):
+            result = catalog.rejoin_create_decoder(command, 2, 1, (2, 3))
+        ready.assert_called_once_with(catalog.cluster, (1, 2, 3))
+        self.assertEqual(result, 3)
+        self.assertEqual(
+            catalog.observe.call_args_list,
+            [expected_call(2, command), expected_call(3, command)],
+        )
+        catalog.submit.assert_called_once_with(2, command)
+
     def test_baseline_stops_only_the_writer(self):
         cluster = Mock(processes={i: Mock() for i in (1, 2, 3)})
         with patch("hosted_catalog_recovery.time.sleep") as wait:

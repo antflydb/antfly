@@ -2903,15 +2903,27 @@ python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadat
   --root ".zig-cache/catalog-lost-reply-$engine"
 ```
 
-The fixture sends a signed, prepared table creation and drops the
-response after the server commits it. It kills the writer and leaves
-one voter reachable. In the matched runs, that voter returned HTTP 503
-for the strong catalog snapshot and the exact receipt read. It reported
-`not-proposed-v1` for the next prepared creation. A cold majority returned
-the exact original receipt on replay and committed the second creation.
-After a second cold restart, both survivors returned both original receipts
-and agreed on the table IDs and descriptions. The Raft follower serves the
-signed receipt read using ReadIndex and the same catalog identity checks as
+The fixture withholds a committed table creation reply, kills the writer
+and leaves one voter reachable. That voter must refuse the strong catalog
+snapshot and the exact receipt read. The driver records the outcome of a
+second prepared creation. On the first cold majority it looks up the lost
+reply and replays the original command. Both results must match the exact
+receipt obtained before the crash.
+
+The second table reserves a new statement timeline. Raft requires a live
+decoder vote from every protected member for a new reservation. With the
+writer offline the fixture requires HTTP 426,
+`TableTopologyProtocolUpgradeRequired`, `not-proposed-v1` and an empty
+receipt on both survivors before restoring the writer. It submits the
+same prepared command with all decoders online, then stops the original
+writer again. QuePaxa can use the committed decoder enrollment on its
+cold majority. If the isolated operation had already committed, its receipt
+must match the result of the identified replay.
+
+On each backend the two survivors create, rename and drop a query source.
+After a second cold restart, both survivors must return all five receipts
+and agree on both table IDs and descriptions. The Raft follower serves
+the receipt read using ReadIndex and the same catalog identity checks as
 the leader.
 [Catalog results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
 
