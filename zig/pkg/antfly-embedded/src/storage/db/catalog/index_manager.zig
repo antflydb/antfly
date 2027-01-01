@@ -16117,20 +16117,20 @@ pub const IndexManager = struct {
     /// A settled group certifies only its own units. Retargeting a live
     /// projection to another already-settled group cannot reuse that proof:
     /// no input mutation would enqueue publication under the new mapping.
-    /// Compare the roots of retained inputs, not model/execution settings.
-    fn requireRetainedGroupInputs(self: *const IndexManager, original_len: usize, replaced: []const EnrichmentReplacement) !void {
+    /// Model and execution settings can change without moving these units.
+    fn requireRetainedProducerInputs(self: *const IndexManager, original_len: usize, replaced: []const EnrichmentReplacement) !void {
         if (replaced.len == 0 or self.count() == 0) return;
         const candidate = self.enrichments.items;
         for (replaced) |change| {
             const current = candidate[change.index];
-            if (!std.mem.eql(u8, change.previous.source_artifact_name, current.source_artifact_name) or
+            if (change.previous.kind != current.kind or change.previous.full_text_index != current.full_text_index or
+                !std.mem.eql(u8, change.previous.chunker_json, current.chunker_json) or
+                !std.mem.eql(u8, change.previous.source_artifact_name, current.source_artifact_name) or
                 !std.mem.eql(u8, change.previous.group_source_json, current.group_source_json)) break;
         } else return;
-        if (!self.hasGroupSources()) {
-            for (candidate) |cfg| {
-                if (cfg.group_source_json.len != 0) break;
-            } else return;
-        }
+        const grouped = self.hasGroupSources() or for (candidate) |cfg| {
+            if (cfg.group_source_json.len != 0) break true;
+        } else false;
 
         // A batch may replace one slot several times. Reconstruct the same
         // borrowed catalog rollback would restore, excluding new definitions.
@@ -16147,6 +16147,7 @@ pub const IndexManager = struct {
         for (try self.managedIndexNames(scratch)) |name| {
             const sources = try self.artifactSourceNamesForIndexAlloc(scratch, name);
             for (sources) |source| {
+                if (!grouped) break;
                 for (original) |producer| {
                     if (!std.mem.eql(u8, producer.name, source)) continue;
                     try requireSameGroupInput(scratch, original, candidate, source);
@@ -16156,12 +16157,13 @@ pub const IndexManager = struct {
             if (sources.len != 0) continue;
             const cfg = self.get(name) orelse return error.InvalidIndexConfig;
             if (cfg.kind != .full_text) continue;
-            // Default full-text inputs are implicit. An opt-out or a new
-            // producer is handled by ordinary membership reconciliation.
+            // Removing an implicit route strands the existing postings:
+            // no later mutation would drive their retirement. Match the
+            // default text admission rule at the public catalog boundary.
             for (original, candidate[0..original.len]) |*before, *after| {
-                if (before.kind == .embedding or after.kind == .embedding or
-                    !try before.declaresDefaultText(scratch) or !try after.declaresDefaultText(scratch)) continue;
-                try requireSameGroupInput(scratch, original, candidate, before.name);
+                if (before.kind == .embedding or !try before.declaresDefaultText(scratch)) continue;
+                if (after.kind == .embedding or !try after.declaresDefaultText(scratch)) return error.EnrichmentInUse;
+                if (grouped) try requireSameGroupInput(scratch, original, candidate, before.name);
             }
         }
     }
@@ -16187,7 +16189,7 @@ pub const IndexManager = struct {
         // Validate the complete candidate before checking live consumers.
         // Invalid definitions must fail independently of index ownership.
         try self.validateEnrichmentCatalogGraph();
-        try self.requireRetainedGroupInputs(original_len, replaced);
+        try self.requireRetainedProducerInputs(original_len, replaced);
         for (replaced) |change| {
             const current = self.enrichments.items[change.index];
             // A cardinality change requires rebuilding persisted member
@@ -31121,6 +31123,23 @@ pub const IndexManager = struct {
     }
 
     fn enrichmentInUse(self: *const IndexManager, kind: enrichment_catalog.EnrichmentType, name: []const u8) bool {
+        // Deletion must not detach a grouped ancestor or bypass implicit
+        // full-text routing by deleting the producer and reusing its name.
+        const producer = self.getEnrichment(kind, name) orelse return false;
+        for (self.enrichments.items) |entry| {
+            if (std.mem.eql(u8, entry.source_artifact_name, name)) return true;
+        }
+        if (kind != .embedding and (producer.declaresDefaultText(self.alloc) catch true)) {
+            for (self.text_indexes.items) |*index| {
+                if (!textEntryHasExplicitArtifactSources(index)) return true;
+            }
+            for (self.status_only_index_configs) |cfg| {
+                if (cfg.kind != .full_text) continue;
+                var refs = self.artifactRefsFromConfig(cfg) catch return true;
+                defer refs.deinit(self.alloc);
+                if (refs.chunk_name == null and refs.source_artifact_names.len == 0) return true;
+            }
+        }
         switch (kind) {
             .chunk => {
                 for (self.text_indexes.items) |entry| {
@@ -31146,9 +31165,6 @@ pub const IndexManager = struct {
                     for (entry.artifact_sources) |source| {
                         if (std.mem.eql(u8, source.artifact_name, name)) return true;
                     }
-                }
-                for (self.enrichments.items) |entry| {
-                    if (entry.kind == .embedding and std.mem.eql(u8, entry.source_artifact_name, name)) return true;
                 }
             },
             .embedding => {
@@ -31177,9 +31193,6 @@ pub const IndexManager = struct {
                     for (entry.artifact_sources) |source| {
                         if (std.mem.eql(u8, source.artifact_name, name)) return true;
                     }
-                }
-                for (self.enrichments.items) |entry| {
-                    if (entry.kind == .chunk and std.mem.eql(u8, entry.source_artifact_name, name)) return true;
                 }
             },
         }

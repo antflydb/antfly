@@ -212888,10 +212888,17 @@ test "producer readiness local receipt migration fences implicit text inputs acr
     try std.testing.expectEqual(.updated, try db.upsertEnrichment(revised));
     var detached = projected;
     detached.full_text_index = false;
+    try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichments(&.{ detached, grouped }));
+    try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(detached));
+    try std.testing.expectError(error.EnrichmentInUse, db.deleteEnrichment(.asset, "snippet"));
+    try std.testing.expectError(error.EnrichmentInUse, db.deleteEnrichment(.asset, "message"));
+    try std.testing.expect(try db.retireIndexGeneration("search", .full_text, db.indexGeneration("search").?));
     _ = try db.upsertEnrichments(&.{ detached, grouped });
     try std.testing.expectEqualStrings("turns", db.core.index_manager.getEnrichment(.asset, "message").?.source_artifact_name);
     _ = try db.upsertEnrichment(projected);
+    try db.addIndex(.{ .name = "replacement", .kind = .full_text, .config_json = "{}" });
     try std.testing.expectError(error.EnrichmentInUse, db.upsertEnrichment(ordinary));
+    try std.testing.expectError(error.EnrichmentInUse, db.deleteEnrichment(.group, "turns"));
 }
 
 test "producer readiness local receipt migration mixed graph still repairs its document source" {
