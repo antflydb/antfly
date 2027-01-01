@@ -80,7 +80,10 @@ pub const Request = struct {
         const result = server.executeContextStatement(a, self.owner_table_id, self.source_table_id, self.source_table, self.limit, self.statement) catch |err| {
             const reads = @import("read_operational_errors.zig");
             return switch (reads.normalizeDistributedQueryOperationalError(err)) {
-                error.DistributedQueryUnavailable, error.CatalogRoutingUnavailable => error.StorageReadTemporarilyUnavailable,
+                // A change between capture and release invalidates this
+                // entire read. Let the worker start a fresh authorized
+                // request. Never reuse a page from the abandoned cut.
+                error.DistributedQueryUnavailable, error.CatalogRoutingUnavailable, error.CatalogGenerationChanged => error.StorageReadTemporarilyUnavailable,
                 else => err,
             };
         };
@@ -299,9 +302,11 @@ test "context statement issuer limits replies to current source keys and one req
         } = .{},
         calls: u32 = 0,
         revoked: bool = false,
+        changed: bool = false,
 
         fn executeContextStatement(self: *@This(), alloc: Allocator, owner: u64, source: u64, name: []const u8, limit: u32, _: []const u8) !Page {
             self.calls += 1;
+            if (self.changed) return error.CatalogGenerationChanged;
             if (owner != 7 or source != 9 or !std.mem.eql(u8, name, "people") or limit != 1 or self.revoked)
                 return error.StoredDestinationAuthorizationRevoked;
             const audience = try (StatementAudience{ .source_id = source }).encode(alloc);
@@ -349,9 +354,16 @@ test "context statement issuer limits replies to current source keys and one req
         query.nonce[0] += 1;
         const next = try seal(a, key, null, query, max_request_bytes);
         try t.expect(!authentic(reply, key, next[0..tag_bytes].*));
-        server.revoked = true;
-        try t.expectError(error.StoredDestinationAuthorizationRevoked, serve(a, &server, next));
+        server.changed = true;
+        try t.expectError(error.StorageReadTemporarilyUnavailable, serve(a, &server, next));
         try t.expectEqual(2, server.calls);
+        server.changed = false;
+        server.revoked = true;
+        query.nonce = @splat(19);
+        const retry = try seal(a, key, null, query, max_request_bytes);
+        try t.expect(!authentic(reply, key, retry[0..tag_bytes].*));
+        try t.expectError(error.StoredDestinationAuthorizationRevoked, serve(a, &server, retry));
+        try t.expectEqual(3, server.calls);
         server.revoked = false;
         server.cfg.internal_service_secret = "another-service-signing-key-00001";
         try t.expectError(error.Forbidden, serve(a, &server, next));
@@ -417,6 +429,7 @@ test "context statement issuer releases temporary allocations on success and ref
     inline for (.{
         .{ error.ReadUnavailable, 503, error.StorageReadTemporarilyUnavailable },
         .{ error.CatalogRoutingUnavailable, 503, error.StorageReadTemporarilyUnavailable },
+        .{ error.CatalogGenerationChanged, 503, error.StorageReadTemporarilyUnavailable },
         .{ error.StorageReadTemporarilyUnavailable, 503, error.StorageReadTemporarilyUnavailable },
         .{ error.DeadlineExceeded, 504, error.DeadlineExceeded },
         .{ error.StoredDestinationAuthorizationRevoked, 403, error.StoredDestinationAuthorizationRevoked },
