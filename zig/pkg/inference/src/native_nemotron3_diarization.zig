@@ -475,9 +475,46 @@ pub const Model = struct {
         self.wakeDevice();
     }
 
+    /// A streamed analysis step's log-mel rows through the device front end
+    /// (`log_mel_graph.Frontend.featuresRange`), one planned forward keyed by
+    /// the frame count. Null without a device front end: the analyzer's host
+    /// transform computes them. On GB10 the host transform of a 1,024-frame
+    /// step took about 2 ms of the 600 s request's 185 ms of host gaps.
+    pub fn featureRows(self: *Model, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) !?[]f32 {
+        if (self.frontend == null) return null;
+        const Range = struct {
+            model: *Model,
+            allocator: std.mem.Allocator,
+            pcm: []const f32,
+            pcm_start: u64,
+            total: u64,
+            first: u64,
+            count: usize,
+
+            pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+                // The front end's constants live on the wrapped backend.
+                const local = try f.model.frontend.?.viewed(&f.model.session, plan_mod.Session.view);
+                const rows = try local.featuresRange(cb, f.allocator, f.pcm, f.pcm_start, f.total, f.first, f.count);
+                defer cb.free(rows);
+                return cb.toFloat32(rows, f.allocator);
+            }
+            pub fn discard(f: @This(), result: []f32) void {
+                f.allocator.free(result);
+            }
+        };
+        const start = stageTraceStart();
+        defer stageTraceEnd("features", count, start);
+        return try self.session.run(plan_mod.key("diarization-features", &.{count}), Range, Range{ .model = self, .allocator = allocator, .pcm = pcm, .pcm_start = pcm_start, .total = total, .first = first, .count = count });
+    }
+
+    fn featureRowsHook(context: *anyopaque, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) anyerror!?[]f32 {
+        const self: *Model = @ptrCast(@alignCast(context));
+        return self.featureRows(allocator, pcm, pcm_start, total, first, count);
+    }
+
     /// Model operations for incremental `speaker_analysis.Analyzer`s.
     pub fn analysisBackend(self: *Model) analysis.Backend {
-        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence, .wake = wakeHook };
+        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence, .wake = wakeHook, .features = featureRowsHook };
     }
 
     /// Diarize mono PCM at the model's sampling rate with `profile`'s

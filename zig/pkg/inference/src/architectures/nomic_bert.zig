@@ -23,6 +23,7 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
+const plan_mod = @import("../plan/root.zig");
 
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
@@ -262,6 +263,52 @@ pub fn forwardEmbeddingCT(
     return forwardCTImpl(cb, allocator, config, input_ids, attention_mask, token_type_ids, batch, seq_len, normalize);
 }
 
+/// `forwardEmbeddingCT` with the encoder through a plan over `cb` (regions
+/// hidden, so the layers are plain ops and every call plans), its rows
+/// detached back to `cb`, then the backend's masked mean and L2 norm over
+/// them. Null when the forward reached an entry plans cannot represent or
+/// `cb` has no masked-mean kernel; nothing has run on `cb` then.
+pub fn forwardEmbeddingPlanned(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    cache: *plan_mod.Cache,
+    config: Config,
+    input_ids: []const i64,
+    attention_mask: []const i64,
+    token_type_ids: ?[]const i64,
+    batch: usize,
+    seq_len: usize,
+    normalize: bool,
+) !?CT {
+    if (cb.vtable.maskedMeanNormalize == null) return null;
+    _ = try validateInputs(config, input_ids, attention_mask, token_type_ids, batch, seq_len);
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        config: Config,
+        input_ids: []const i64,
+        attention_mask: []const i64,
+        token_type_ids: ?[]const i64,
+        batch: usize,
+        seq_len: usize,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
+            return forwardCT(backend, f.allocator, f.config, f.input_ids, f.attention_mask, f.token_type_ids, f.batch, f.seq_len);
+        }
+    };
+    const forward = Forward{ .allocator = allocator, .config = config, .input_ids = input_ids, .attention_mask = attention_mask, .token_type_ids = token_type_ids, .batch = batch, .seq_len = seq_len };
+    const key = plan_mod.key("nomic_bert:encoder", &.{ batch, seq_len, @intFromBool(token_type_ids != null), config.hidden_size, config.num_hidden_layers });
+    const hidden = (try plan_mod.runDetached(allocator, cb.*, cache, key, .hidden, Forward, forward)) orelse return null;
+    defer cb.free(hidden);
+    return (try cb.nomicBertPoolNormalize(&.{
+        .hidden = hidden,
+        .attention_mask = attention_mask,
+        .batch = batch,
+        .seq_len = seq_len,
+        .hidden_size = config.hidden_size,
+        .normalize = normalize,
+    })) orelse error.NomicBertPoolNormalizeUnavailable;
+}
+
 fn forwardCTImpl(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -329,6 +376,12 @@ fn preplanMetalEncoder(
 ) !bool {
     if (cb.kind() != .metal) {
         traceMetalEncoderPrepare("decline=backend", .{});
+        return false;
+    }
+    // Resident slots and encoder frames are backend regions. A plan hides
+    // them, so the forward takes the plain ops below and plans end to end.
+    if (cb.vtable.regions.decoder.prepareLinear == null or cb.vtable.regions.commands.beginFrame == null) {
+        traceMetalEncoderPrepare("decline=regions_hidden", .{});
         return false;
     }
     if (!metalEncoderFrameEnabled()) {

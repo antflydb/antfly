@@ -194,28 +194,73 @@ pub const Frontend = struct {
     pub fn features(self: *const Frontend, cb: *const ComputeBackend, allocator: std.mem.Allocator, samples: []const f32) !CT {
         const n_fft: usize = self.config.n_fft;
         const hop: usize = self.config.hop_length;
-        const bins = n_fft / 2 + 1;
-        const mels: usize = self.config.num_mel_bins;
         const count = self.frames(samples.len);
         if (count < 2) return error.AudioTooShort;
         for (samples) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudioSamples;
 
-        // The recording between the zeros a centered frame reads past its
-        // ends. A sample past the end must come out as zero after
-        // pre-emphasis, so the tail continues x[last] * pre^m instead.
-        const lead = n_fft / 2 + 1;
         const length = (count - 1) * hop + n_fft + 1;
         const padded = try allocator.alloc(f32, length);
         defer allocator.free(padded);
-        @memset(padded[0..lead], 0);
-        const body = @min(samples.len, length - lead);
-        @memcpy(padded[lead..][0..body], samples[0..body]);
-        var carry: f32 = if (body == samples.len) samples[samples.len - 1] else 0;
-        for (padded[lead + body ..]) |*value| {
-            carry *= self.config.preemphasis;
-            value.* = carry;
-        }
+        self.padRange(padded, samples, 0, samples.len, 0);
+        return self.fromPadded(cb, allocator, padded, count);
+    }
 
+    /// Rows `[first, first + count)` of `features` over a whole recording of
+    /// `total` samples, from `pcm`, the samples from `pcm_start` on (covering
+    /// what those frames read, as `LogMelPlan.rangeAlloc` needs), without the
+    /// per-feature normalization. The host's streaming front end
+    /// (`LogMelPlan.rangeAlloc`) on the backend. Caller frees.
+    pub fn featuresRange(self: *const Frontend, cb: *const ComputeBackend, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) !CT {
+        if (count == 0 or self.config.normalize) return error.InvalidInputShape;
+        const n_fft: usize = self.config.n_fft;
+        const hop: usize = self.config.hop_length;
+        const lead: u64 = n_fft / 2 + 1;
+        const lo = (first * hop) -| lead;
+        const hi = @min(total, (first + count - 1) * hop + n_fft / 2);
+        if (pcm_start > lo or pcm_start + pcm.len < hi) return error.InvalidInputShape;
+        for (pcm) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudioSamples;
+        const length = (count - 1) * hop + n_fft + 1;
+        const padded = try allocator.alloc(f32, length);
+        defer allocator.free(padded);
+        self.padRange(padded, pcm, pcm_start, total, first);
+        return self.fromPadded(cb, allocator, padded, count);
+    }
+
+    /// The samples frames `first` on read, one before each frame's first
+    /// pre-emphasized sample: zeros before the recording, and past its end
+    /// x[last] * pre^m, which is zero after pre-emphasis as a centered frame
+    /// reads it. `pcm` holds the samples from `pcm_start` on.
+    fn padRange(self: *const Frontend, padded: []f32, pcm: []const f32, pcm_start: u64, total: u64, first: u64) void {
+        const lead: i128 = @as(i128, self.config.n_fft / 2) + 1;
+        const origin: i128 = @as(i128, first) * self.config.hop_length - lead;
+        var carry: f32 = 0;
+        for (padded, 0..) |*value, index| {
+            const position = origin + @as(i128, @intCast(index));
+            if (position < 0) {
+                value.* = 0;
+            } else if (position < total) {
+                const at: usize = @intCast(@as(u64, @intCast(position)) - pcm_start);
+                value.* = if (at < pcm.len) pcm[at] else 0;
+                carry = value.*;
+            } else {
+                if (position == total and total > 0) {
+                    const last = total - 1;
+                    carry = if (last >= pcm_start and last - pcm_start < pcm.len) pcm[@intCast(last - pcm_start)] else carry;
+                }
+                carry *= self.config.preemphasis;
+                value.* = carry;
+            }
+        }
+    }
+
+    /// Log-mel rows `[count, n_mels]` of `padded` (`padRange`), normalized
+    /// when the configuration says so.
+    fn fromPadded(self: *const Frontend, cb: *const ComputeBackend, allocator: std.mem.Allocator, padded: []const f32, count: usize) !CT {
+        const n_fft: usize = self.config.n_fft;
+        const hop: usize = self.config.hop_length;
+        const bins = n_fft / 2 + 1;
+        const mels: usize = self.config.num_mel_bins;
+        const length = padded.len;
         if (self.mel_rows != null) {
             const rows = try self.blockFeatures(cb, allocator, padded, count);
             if (!self.config.normalize) return rows;
@@ -335,6 +380,44 @@ fn testSignal(allocator: std.mem.Allocator, samples: usize) ![]f32 {
         s.* = 0.3 * @sin(t * 0.07) + 0.2 * @sin(t * 0.61) + 0.05 * noise;
     }
     return out;
+}
+
+test "log-mel graph ranges match the host streaming front end" {
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    var native = try plan_mod.TestBackend.init(a);
+    defer native.deinit(a);
+    const samples = try testSignal(a, 16050);
+    defer a.free(samples);
+    const config = host.LogMelConfig{ .num_mel_bins = 80, .normalize = false };
+    var plan = try host.LogMelPlan.init(a, config);
+    defer plan.deinit();
+    inline for (.{ false, true }) |block| {
+        var frontend = try Frontend.initForm(&native.cb, a, config, block);
+        defer frontend.deinit(&native.cb);
+        // The recording's start, its middle, and frames past its end, each
+        // from only the samples `rangeAlloc` needs; then an open-ended
+        // stream (total unknown) in the middle.
+        const total_frames = samples.len / config.hop_length;
+        for ([_][3]u64{ .{ 0, 16, samples.len }, .{ 20, 33, samples.len }, .{ total_frames - 9, 9, samples.len }, .{ 40, 24, std.math.maxInt(u64) } }) |case| {
+            const first = case[0];
+            const count: usize = @intCast(case[1]);
+            const total = case[2];
+            const lo = plan.firstSample(first);
+            const hi = @min(@min(total, samples.len), plan.endSample(first + count - 1));
+            const pcm = samples[@intCast(lo)..@intCast(hi)];
+            const expected = try plan.rangeAlloc(a, pcm, lo, total, first, count);
+            defer a.free(expected);
+            const tensor = try frontend.featuresRange(&native.cb, a, pcm, lo, total, first, count);
+            defer native.cb.free(tensor);
+            const actual = try native.cb.toFloat32(tensor, a);
+            defer a.free(actual);
+            try std.testing.expectEqual(expected.len, actual.len);
+            var worst: f32 = 0;
+            for (expected, actual) |e, v| worst = @max(worst, @abs(e - v));
+            try std.testing.expect(worst < 2e-3);
+        }
+    }
 }
 
 test "log-mel graph matches the host front end" {

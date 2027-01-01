@@ -4776,7 +4776,24 @@ fn archRunResidentTextEmbeddingImpl(
     cb.* = try makeComputeBackend(self, allocator, null);
     errdefer cb.deinit();
 
-    const embedding = (try nomic_bert_arch.forwardEmbeddingCT(
+    // The encoder plans (`planEnabled`), then the masked mean runs on `cb`.
+    const planned = if (planEnabled(self)) planned: {
+        if (try nomic_bert_arch.forwardEmbeddingPlanned(
+            cb,
+            allocator,
+            try planCache(self),
+            cfg,
+            bert_inputs.input_ids,
+            bert_inputs.attention_mask,
+            bert_inputs.token_type_ids,
+            bert_inputs.batch,
+            bert_inputs.seq_len,
+            request.normalize,
+        )) |embedding| break :planned embedding;
+        self.plans_unsupported.store(true, .monotonic);
+        break :planned null;
+    } else null;
+    const embedding = planned orelse (try nomic_bert_arch.forwardEmbeddingCT(
         cb,
         allocator,
         cfg,
@@ -9357,6 +9374,7 @@ const plan_safe_architectures = [_]PlanSafeArchitecture{
     // 7.8 ms warm for 32 texts, 3.6 against 3.6 for one, cold even.
     .{ .arch = "bert", .backend = .metal },
     .{ .arch = "bert", .backend = .cuda },
+    .{ .arch = "nomic_bert", .backend = .metal },
 };
 
 /// On the built-in list for this backend (resident encoder forward only),

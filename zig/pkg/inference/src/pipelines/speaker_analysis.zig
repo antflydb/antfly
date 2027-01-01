@@ -45,6 +45,11 @@ pub const Backend = struct {
     /// Called before the host computes the features of an analysis's first
     /// advance, so a device that sleeps between requests wakes meanwhile.
     wake: ?*const fn (context: *anyopaque) void = null,
+    /// Rows `[first, first + count)` of the log-mel features of a recording
+    /// of `total` samples from `pcm` (the samples from `pcm_start` on), as
+    /// `LogMelPlan.rangeAlloc` computes them, on the model's device. Null
+    /// (or a null result) computes them on the host. Caller frees.
+    features: ?*const fn (context: *anyopaque, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) anyerror!?[]f32 = null,
 };
 
 pub const Options = struct {
@@ -265,13 +270,13 @@ pub const Analyzer = struct {
         // command buffer between frames then costs more than it saves.
         if (frames != 0 and self.pushed_frames == 0) if (backend.wake) |wake| wake(backend.context);
         if (windowed and (frames != 0 or closing)) {
-            const rows = if (frames == 0) &.{} else try self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames));
+            const rows = if (frames == 0) &.{} else try self.featureRows(backend, pcm, pcm_start, total orelse std.math.maxInt(u64), @intCast(frames));
             defer if (frames != 0) self.allocator.free(rows);
             try self.pushWindowed(backend, rows, closing);
             self.pushed_frames += frames;
         } else if (frames != 0) {
             const mels: usize = self.config.num_mel_bins;
-            const rows = try self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames));
+            const rows = try self.featureRows(backend, pcm, pcm_start, total orelse std.math.maxInt(u64), @intCast(frames));
             defer self.allocator.free(rows);
             const padded_frames: usize = @intCast((frames + factor - 1) / factor * factor);
             const stacked = try self.allocator.alloc(f32, padded_frames * mels);
@@ -298,6 +303,13 @@ pub const Analyzer = struct {
             return;
         }
         try self.emit(out);
+    }
+
+    /// The next `count` frames' features: on the backend's device when it
+    /// computes them, else with the host's transform.
+    fn featureRows(self: *Analyzer, backend: Backend, pcm: []const f32, pcm_start: u64, total: u64, count: usize) ![]f32 {
+        if (backend.features) |device| if (try device(backend.context, self.allocator, pcm, pcm_start, total, self.pushed_frames, count)) |rows| return rows;
+        return self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total, self.pushed_frames, count);
     }
 
     /// Embed what the window holds with context on both sides and push it:
