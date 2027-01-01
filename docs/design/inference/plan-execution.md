@@ -24762,6 +24762,188 @@ architecture capture", "planned prompt chunks", "plain steps after a
 speculative", "decode state reserves KV ahead" and "CUDA prefill KV
 reservation".
 
+### Gemma 4 KV checkpoints on Metal planned decode (restore), 2027-01-01
+
+Branch `plan-2106-gemma-metal-am` (on 91c56be275). Stages A1 and A2 of
+the Metal port: a checkpoint exported by the CUDA route resumes on Metal
+planned decode. The fit (A3: shadow queries, FP64 fit, export) is not in
+this round; a Metal server refuses `prepare` in `validateAdmission`.
+
+**What failed.** Metal had no restore route. Four things stood in the way:
+
+1. The server refused every checkpoint request off CUDA (`backend_kind !=
+   .cuda` in the `native_transfer` gate), and `decoder_checkpoint`
+   admitted only a CUDA receiver (`supportsPhysicalRoute`,
+   `restoreAttentionMatchState`, `verifyRestoredAttentionMatch`, the
+   restore shadow's `initEmpty`). These were all comptime `enable_cuda`
+   or `backend.kind() != .cuda` checks.
+2. `decoder_storage.checkpointPool` built every checkpoint request's pool
+   with `backend = .cuda`, whatever owned the KV.
+3. The storage preflight (`allocationBytesWithControl`) and the exact F16
+   codec lived under `ops/cuda`, so a Metal build could not use them.
+4. There were no Metal kernels or Metal KV owner for a fitted cache. The
+   fitted rows are ragged: each head has its own rows, positions, coverage
+   ends and bias. The paged Metal slot storage cannot hold them.
+
+**Fixes.**
+
+- `decoder_checkpoint.Receiver` is the backend's checkpoint owner
+  (`cuda` or `metal`): revision, upload plus install, and activity. CUDA
+  also `prepares`; Metal restores only. Admission, restore and the
+  restore-parity check go through it. Export, clone and the fit stay
+  CUDA-only.
+- The preflight moved to `runtime/kv/attention_match_device_bytes.zig`,
+  and `half_exact.zig` to `runtime/kv`. `checkpointPool` takes the
+  backend. The server gate admits Metal.
+- New Metal programs (`src/tile/families/native/metal/attention_match_decode.metal`,
+  family `attention.match_decode`) port `attention_match_decode_kernels.cuh`:
+  split partials over F16 or F32 planes, a log-sum-exp merge, and an
+  append with a sticky non-finite status. Row visibility, softcap, bias
+  and the split layout follow the CUDA kernels. Sentinels are finite and
+  non-finite tests read exponent bits, so the programs hold under either
+  math mode. Pipelines come from the precise library. The dispatch entry
+  is `antfly_metal_decode_runtime_attention_match_step`. It declares
+  every buffer range it reads or writes to the planned encoder, as the
+  transducer programs do.
+- `ops/metal/attention_match.zig` owns the Metal fitted cache:
+  - Each donor layer has five Shared planes (keys, values, bias,
+    positions, coverage ends), one ring capacity for all its heads.
+  - Per-head rows and ring starts stay on the host. They reach each launch
+    by value (`setBytes`), so a frame encoded ahead of the running one
+    reads its own copy and no table is shared between frames.
+  - Capacity is fixed at upload. A local layer gets its window plus 512
+    rows. A full-history layer gets its rows plus the request's admitted
+    appends (prompt suffix plus `max_tokens`). Nothing grows inside an open
+    frame, and an append past the admitted budget is refused
+    (`CompactionAppendLimit`).
+  - A write settles on the host at encode time (trim the local window,
+    advance rows and logical lengths) and then launches the append.
+    Because Metal re-encodes every planned step and replays none, no
+    per-step settle hook is needed.
+  - A shared layer, or the last rows of a chunk written through
+    `kvCacheWrite`, attends over the donor as it stands, which is its
+    state after this pass's append.
+  - The sticky status is read at the first donor's settle of each pass.
+    Unframed calls, and activity checks (after waiting for any submitted
+    frame), read it fenced.
+- `MetalKvStorage.attention_match` holds the binding. `kvCacheWriteOp`
+  and `gqaPagedAttentionIntoOp` (the single choke point for
+  `cacheAppendAttention`, `cacheAppendAttentionSpans`, `cacheAttention` and
+  `gqaPagedAttention`) route a bound sequence to it. A batch holding a
+  bound sequence is refused. While the binding exists, every paged hook
+  refuses with `UnsupportedAttentionMatchRoute` (suffix writes, gathers,
+  paged and reserved layers, commits, selected-KV repack, scoring), as do
+  shared prefix copies and capacity planning. The prepared decode owner
+  and the grouped append decline. Nothing can read or write pages the
+  fitted cache owns. Releasing the sequence, or tearing down the hook,
+  frees the binding and logs `attention_match_serving backend=metal` with
+  its counters. `truncateSequence` rolls back the latest appends, or
+  invalidates the binding if it cannot.
+- The route contract matches CUDA's: batch 1, no mask, bias or sink, at most
+  512 query rows, the donor's window, scale `1/sqrt(head_dim)`, no
+  softcap. Rotated (compressed) rows are refused at upload. Export with
+  `f32`, `f16` or `fp8` encoding.
+- `qualify_native_checkpoint_http.py` gains `--backend metal` (Metal
+  server, backend header `metal`, no CUDA tuning wrapper, ps-sampled RSS)
+  and `--import-only --reference-output <exporter evidence>`. The
+  import-only mode resumes another backend's checkpoint and requires the
+  exporter's same-process and appended continuations.
+
+**Evidence.**
+
+The checkpoint was exported on the GB10 by the CUDA route of this branch
+(b70a992fa9, ReleaseFast full install, shared lane, so a correctness
+run). It is E4B Q4_0, "violet-729" fact fixture, `f32` encoding (wire
+version 2): 8,189 logical tokens, compacted, global savings 1.83,
+189,355,836 bytes. The CUDA roundtrip passed in full (baseline, prepare,
+same-process, appended multi-chunk, SSE, prefix and checksum rejection,
+recovery, cross-process resume and append; every text "violet-729").
+Exporter peak was 4.04 GB RSS and 5.47 GB GPU. The same file was copied
+to stinkbug (M4 Max) and resumed by a Metal bench server of 6763e4ce75
+(ReleaseFast) with `--backend metal --import-only`:
+
+| Metal request (stinkbug) | HTTP | prompt / cached tokens | text | matches CUDA |
+|---|---|---|---|---|
+| resume, no append | 200 | 8,189 / 8,189 | "violet-729" | yes (same_process) |
+| resume with 1,437 appended tokens (6 chunks) | 200 | 9,626 / 8,189 | "violet-729" | yes (appended_multichunk) |
+| resume, SSE | 200 | 8,189 / 8,189 | "violet-729" | yes |
+| changed prefix | 400 `INVALID_KV_CHECKPOINT` | | | yes |
+| corrupted checksum | 400 `INVALID_KV_CHECKPOINT` | | | yes |
+| recovery after the rejections | 200 | 8,189 / 8,189 | "violet-729" | yes |
+
+Worker peak was 0.78 GB RSS (ps samples; Metal device allocations are
+unified memory and not separated here).
+
+Each resume logged `attention_match_resume backend=metal restored_tokens=8189
+... replayed_tokens=0`. When released, its binding logged
+`attention_match_serving backend=metal`:
+
+- Plain resume: `logical_tokens=8195 attention_calls=252
+  donor_appends=144 allocated_device_bytes=128262400 invalid=0`. That is
+  six decode passes, each through all 42 layers and its 24 donor
+  layers.
+- Appended resume: `logical_tokens=9632 attention_calls=409
+  donor_appends=288 allocated_device_bytes=151861760 invalid=0`. That is
+  the 1,437-row suffix in six prompt chunks, then six decode passes.
+
+With `ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS=1`, 1,163 of the 1,165
+paged attention calls of that run were inside a planned frame: decode steps
+(q=1) and prompt chunks (q=256 and 157), donor and shared layers, local
+(window 512, head dim 256) and global (head dim 512). The remaining two
+were outside a frame.
+
+The first resumed token comes from the checkpoint's saved logits, which
+restore returns unchanged (no forward), so those logits are equal by
+construction. Later tokens come from Metal forwards over the fitted
+cache; they match the CUDA continuation token for token here. No logit
+deltas past the first step were measured: token logprobs need grammar
+decoding, and the qualification requests do not use it.
+
+Tests on 6763e4ce75:
+
+- Metal, laptop (M4 Max), Debug, `-Dtest-architectures=gpt`:
+  - "attention match Metal": 3/3 passed. The first test runs 600 steps per
+    precision (F16, F32) of the two-donor fixture (compacted head with
+    bias ln 2, exact head, window-3 local layer; growth past 256 and 512
+    rows). It compares against an F64 host oracle within 2e-4 relative,
+    checks the local ring stays at window plus one, refuses an append past
+    the admitted budget, and checks the sticky non-finite status. The
+    second covers fresh restore: wrong sequence, length and revision,
+    precision mismatch, initial length, an extra sequence, a cancellation
+    and mutation matrix, allocation failure, success, a second restore
+    refused, activity, and release freeing the binding. The third covers
+    upload bounds and rollback.
+  - Also passed: "attention match device storage preflight" (2),
+    "checkpoint request admission", "Metal KV hook teardown".
+- CUDA, GB10, Debug, `-Dtest-architectures=gpt`, shared lane,
+  `ANTFLY_TEST_CUDA_REPEAT=1`: 192 selected, 162 passed, 30 skipped, 0
+  failed. The skips are Metal, PJRT and other families' tests. Peak was
+  0.62 GB RSS. The filters were the CUDA round's (`attention match`,
+  `attention_match`, "checkpoint shadow queries", "checkpoint request
+  admission", "request replay reaches architecture capture", "planned
+  prompt chunks", "plain steps after a speculative", "decode state
+  reserves KV ahead", "CUDA prefill KV reservation"), including "attention
+  match CUDA fitted attention settled per step replays..." and "...fresh
+  restore validates sequence...".
+- `zig build check -Dstrip=true` passes on macOS, and on the GB10 with and
+  without `-Dcuda=true`. `check_pruned_builds.sh` was not run: no Mac had
+  the disk for 68 builds this round.
+
+**Not done.**
+
+- A3, the fit on Metal (shadow-query capture, FP64 host fit through
+  Accelerate LAPACK, export). A Metal server refuses `prepare`
+  (`Receiver.prepares`). `snapshotAttentionMatchState`,
+  `collectAttentionMatchQueries`, `Shadow.init` (clone) and
+  `probeAttentionMatchFit` are still CUDA-only. A Metal `download`
+  (export of a restored cache) does not exist yet.
+- Rotated (compressed) rows on Metal (`rotate_queries`, packed rows): they
+  are refused at upload.
+- No timing was taken. The partial kernel is a straight port: one 256-row
+  tile per threadgroup, one SIMD group per row.
+- Logit deltas after the first step were not measured (see above).
+
+
 ## Native CPU kernels, round 6, 2026-12-31
 
 wolfspider M4 Max CPU (10 performance and 4 efficiency cores), ReleaseFast
