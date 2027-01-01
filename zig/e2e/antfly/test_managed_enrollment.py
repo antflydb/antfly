@@ -1264,6 +1264,26 @@ def test_checkpoint_transfer_reconciles_the_first_write_without_replay():
     receipts.check_cold_row(trigger, row, private, decrypted=True)
 
 
+def _startup_admission_refused(error):
+    # Before libpq has a session, it formats the ErrorResponse into one
+    # string. Never combine a retry flag from one attempt with another
+    # attempt's refusal or ignore a conflicting receipt.
+    lines = str(error).strip().splitlines()
+    if len(lines) != 2 or lines[1].split() != ["DETAIL:", '{"retryable":true}']:
+        return False
+    prefix, marker, primary = lines[0].partition("ERROR:")
+    if not marker or (prefix and not prefix.rstrip().endswith("failed:")):
+        return False
+    read = "A consistent SQL statement read is temporarily unavailable."
+    command = "The metadata group could not admit the SQL command."
+    return primary.strip() in {
+        read,
+        read + " Retry the complete statement after a bounded delay.",
+        command,
+        command + " No SQL statement was executed. Retry after a bounded delay.",
+    }
+
+
 def _connect_after_publication(connect, *args):
     # The client has sent only startup/authentication frames. The owner
     # may need a quorum read and a durable connection enrollment before
@@ -1276,15 +1296,12 @@ def _connect_after_publication(connect, *args):
         try:
             return connect(*args, connect_timeout=connect_timeout)
         except psycopg.OperationalError as exc:
-            diagnostic = str(exc)
-            refused = '{"retryable":true}' in diagnostic and any(
-                reason in diagnostic
-                for reason in (
-                    "A consistent SQL statement read is temporarily unavailable.",
-                    "The metadata group could not admit the SQL command.",
-                )
+            timed_out = (
+                isinstance(exc, psycopg.errors.ConnectionTimeout)
+                and "ERROR:" not in str(exc)
+                and "DETAIL:" not in str(exc)
             )
-            if not (isinstance(exc, psycopg.errors.ConnectionTimeout) or refused):
+            if not (timed_out or _startup_admission_refused(exc)):
                 raise
             # libpq enforces a two-second minimum connect timeout.
             if deadline - time.monotonic() < 2.25:
@@ -1301,6 +1318,10 @@ def _connect_after_publication(connect, *args):
         None,
         "A consistent SQL statement read is temporarily unavailable.",
         "The metadata group could not admit the SQL command.",
+        "A consistent SQL statement read is temporarily unavailable. "
+        "Retry the complete statement after a bounded delay.",
+        "The metadata group could not admit the SQL command. "
+        "No SQL statement was executed. Retry after a bounded delay.",
     ],
 )
 def test_managed_pgwire_startup_retries_only_before_a_session_exists(
@@ -1312,6 +1333,7 @@ def test_managed_pgwire_startup_retries_only_before_a_session_exists(
         psycopg.errors.ConnectionTimeout()
         if diagnostic is None
         else psycopg.OperationalError(
+            'connection failed: connection to server at "127.0.0.1", port 5000 failed: '
             f'ERROR:  {diagnostic}\nDETAIL:  {{"retryable":true}}'
         )
     )
@@ -1333,6 +1355,14 @@ def test_managed_pgwire_startup_retries_only_before_a_session_exists(
         "A consistent SQL statement read is temporarily unavailable.",
         'The mutation outcome is unknown; it may already have committed.\nDETAIL:  {"retryable":false}',
         'Unexpected error\nDETAIL:  {"retryable":true}',
+        "ERROR:  The connection enrollment outcome is unknown.\n"
+        'DETAIL:  {"retryable":false}\n'
+        "ERROR:  A consistent SQL statement read is temporarily unavailable.\n"
+        'DETAIL:  {"retryable":true}',
+        "ERROR:  The metadata group could not admit the SQL command.\n"
+        'DETAIL:  {"retryable":true}\nDETAIL:  {"transaction_id":"pending"}',
+        "ERROR:  The metadata group could not admit the SQL command. "
+        'Reconcile the supplied enrollment receipt.\nDETAIL:  {"retryable":true}',
     ],
 )
 def test_managed_pgwire_startup_propagates_unproven_refusals(diagnostic):
@@ -1345,10 +1375,23 @@ def test_managed_pgwire_startup_propagates_unproven_refusals(diagnostic):
     connect.assert_called_once_with(1, connect_timeout=35)
 
 
-def test_managed_pgwire_startup_does_not_extend_connection_budget(monkeypatch):
+@pytest.mark.parametrize(
+    "elapsed,diagnostic",
+    [
+        (43, "connection timeout expired"),
+        # A timeout class cannot override an explicit server diagnostic.
+        (
+            1,
+            'ERROR:  The connection enrollment outcome is unknown.\nDETAIL:  {"retryable":false}',
+        ),
+    ],
+)
+def test_managed_pgwire_startup_does_not_extend_connection_budget(
+    monkeypatch, elapsed, diagnostic
+):
     psycopg = pytest.importorskip("psycopg")
-    connect = Mock(side_effect=psycopg.errors.ConnectionTimeout())
-    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 143]))
+    connect = Mock(side_effect=psycopg.errors.ConnectionTimeout(diagnostic))
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 100 + elapsed]))
     delay = Mock()
     monkeypatch.setattr(time, "sleep", delay)
     with pytest.raises(psycopg.errors.ConnectionTimeout):

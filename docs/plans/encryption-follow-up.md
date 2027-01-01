@@ -36,16 +36,25 @@ sources, statistics and sorting. The focused offline guards passed
 415 tests (log `6115e1ab7dff`). The native checks still need a log
 from this revision.
 
-The encrypted checkpoint run on CLI `83bf18629f8b` hit a cold GET
-timeout, an unconfirmed store-root enrollment, a pgwire startup disconnect
-and a misdirected ticket check. An altered parameter produced SQLSTATE
-`42501` during observation. The fixture now requires the denial on the
-altered EXECUTE itself and observes only the unchanged ticket before and
-afterward. A lost denial fails the case. Enrollment status reads can use
-13 seconds within the same 30-second budget, without resubmitting an
-uncertain enrollment. The CI selection passed 412 tests with network and
-process creation disabled (log `89a7f0176f2c`). The live cases need
-fresh clusters.
+The transport, [architecture](../../scripts/ci/test_zig_scratch_policy.py)
+and release guards passed 2,907 tests and 1,174 subtests (log
+`ed3b8b88e45a`). The [checkpoint fixture](../../zig/e2e/antfly/test_managed_enrollment.py)
+waits for the donor and spare in one current report. Each needs a fresh
+process identity on the original disk, the same new term and the complete
+managed Raft roster. Both must have applied the checkpoint before the
+writer connects. The lagging voter can then install the snapshot. This
+checks the managed file group even on a QuePaxa host.
+
+The encrypted run on CLI `83bf18629f8b` encountered cold read and enrollment
+timeouts, a pgwire disconnect, an inconclusive connection enrollment
+after restart and a denial on the wrong ticket request. The fixture now
+requires SQLSTATE `42501` on the changed EXECUTE itself. It checks only
+the original ticket before and after the denial. Enrollment status reads
+can use 13 seconds within the original 30-second budget. Startup retries
+require an isolated timeout or a single explicit admission refusal.
+Do not resubmit a write or retry an unknown enrollment outcome.
+All 419 offline fixture cases passed with network and process creation
+disabled (log `bf2c53b5e57b`). These changes still need a live run.
 
 ### Results before #2358
 
