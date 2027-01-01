@@ -4251,6 +4251,9 @@ pub const Adapter = struct {
                 selected = unioned.items;
             }
             input.indexes = selected;
+            for (requests) |request| if (request.table.graph) |binding| {
+                if (cypher.dependencies.filtersNodes(binding.definition.query)) input.drain = true;
+            };
             if (prunable_tables.contains(input.name)) {
                 var keys: std.StringHashMapUnmanaged(void) = .empty;
                 var full = false;
@@ -4294,7 +4297,10 @@ pub const Adapter = struct {
                         }
                         name.* = iterator.next().?.*;
                     }
-                    if (!full) input.keys = names;
+                    if (!full) {
+                        input.keys = names;
+                        input.drain = false;
+                    }
                 }
             }
         }

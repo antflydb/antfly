@@ -3,13 +3,14 @@
 
 A snapshot is a full table of one or more repositories at fixed commits. A
 view is an overlay table that holds only the documents that differ between a
-snapshot and another commit, branch or working tree of one repository, plus
+snapshot and another commit, branch or working tree of each repository, plus
 tombstones for documents that no longer exist. Document keys are the same in
 every layer, so an edge stored in the snapshot reaches the overlay's version
 of its target, and readers resolve a key in the overlay first.
 
   views.py snapshot <table> name=/path/to/git/checkout@commit ...
   views.py create <view> <repo> <ref> [--base <table>] [--git <checkout>]
+                    [--and <repo> <ref> [--git <checkout>]]...
                                            ref: commit, branch, or WORKTREE;
                                            the nearest snapshot unless --base
   views.py merge <view>                    fold the view into its snapshot
@@ -253,13 +254,14 @@ def changed_paths(
     return present, deleted
 
 
-def build_view(
+def repo_changes(
     view: str,
     repo: str,
     ref: str,
-    repo_dir: str | None = None,
-    base_table: str | None = None,
-) -> dict:
+    repo_dir: str | None,
+    base_table: str | None,
+) -> tuple[list, list, dict]:
+    """One repository's part of a view: documents, tombstones, registry entry."""
     worktree = ref == "WORKTREE"
     probe = repo_dir
     if probe is None:
@@ -289,7 +291,7 @@ def build_view(
         f for f in read_jsonl(os.path.join(d, "base.jsonl")) if f["path"] not in gone
     ] + changed
     log(
-        f"{view}: {len(present)} changed and {len(deleted)} deleted paths, {len(changed)} indexed, extracted in {time.time() - t0:.1f}s"
+        f"{view}: {repo}: {len(present)} changed and {len(deleted)} deleted paths, {len(changed)} indexed, extracted in {time.time() - t0:.1f}s"
     )
     docs = load.resolve(repo, records, tree)
     with open(os.path.join(d, "base.digests.json")) as fh:
@@ -304,6 +306,30 @@ def build_view(
         for key in base_digests
         if key not in keys
     ]
+    write_jsonl(os.path.join(d, f"view-{view}.jsonl"), records)
+    entry = {
+        "ref": ref, "git": os.path.abspath(repo_dir), "commit": commit, "tree": tree,
+        "base_table": table, "base_commit": base["commit"], "total": len(docs),
+    }  # fmt: skip
+    return upserts, tombstones, entry
+
+
+def build_view(
+    view: str, parts: list[tuple[str, str, str | None]], base_table: str | None = None
+) -> dict:
+    """`parts` is (repository, ref, checkout) for each repository of the view.
+
+    Every repository's changes go into the one overlay table, so they must
+    share a snapshot table: the first repository's nearest one, or `--base`.
+    """
+    upserts, tombstones, repos = [], [], {}
+    for repo, ref, repo_dir in parts:
+        more, gone, entry = repo_changes(view, repo, ref, repo_dir, base_table)
+        base_table = entry.pop("base_table")
+        upserts += more
+        tombstones += gone
+        repos[repo] = entry
+    table = base_table
     overlay = f"{table}__{view}"
     client.delete(f"/graphs/{overlay}")
     client.delete(f"/tables/{overlay}")
@@ -319,15 +345,13 @@ def build_view(
     load.send_batches(client, overlay, upserts + tombstones)
     # Needs a server with overlay labels; the MCP tools merge layers either way.
     graph = overlay if load.create_graph(client, overlay, table, overlay) else None
-    write_jsonl(os.path.join(d, f"view-{view}.jsonl"), records)
     record = {
-        "type": "view", "view": view, "repo": repo, "ref": ref, "git": os.path.abspath(repo_dir),
-        "commit": commit, "tree": tree, "base_table": table, "base_commit": base["commit"], "overlay": overlay,
+        "type": "view", "view": view, "repos": repos, "base_table": table, "overlay": overlay,
         "documents": len(upserts), "tombstones": len(tombstones), "graph": graph,
     }  # fmt: skip
     registry_put(f"view:{view}", record)
     log(
-        f"{view}: overlay {overlay} holds {len(upserts)} documents and {len(tombstones)} tombstones of {len(docs)}, written in {time.time() - t0:.1f}s"
+        f"{view}: overlay {overlay} holds {len(upserts)} documents and {len(tombstones)} tombstones of {sum(r['total'] for r in repos.values())}, written in {time.time() - t0:.1f}s"
     )
     return record
 
@@ -339,11 +363,10 @@ def delete_view(view: str):
     client.delete(f"/graphs/{record['overlay']}")
     client.delete(f"/tables/{record['overlay']}")
     registry_delete(f"view:{view}")
-    path = os.path.join(
-        state_dir(record["base_table"], record["repo"]), f"view-{view}.jsonl"
-    )
-    if os.path.exists(path):
-        os.remove(path)
+    for repo in record["repos"]:
+        path = os.path.join(state_dir(record["base_table"], repo), f"view-{view}.jsonl")
+        if os.path.exists(path):
+            os.remove(path)
     log(f"{view}: deleted")
 
 
@@ -352,41 +375,52 @@ def merge_view(view: str):
     record = registry_get(f"view:{view}")
     if record is None:
         raise SystemExit(f"no view {view}")
-    if record["commit"] is None:
-        raise SystemExit("a working-tree view has no commit to merge")
-    table, repo = record["base_table"], record["repo"]
+    table = record["base_table"]
     snap = registry_get(f"snapshot:{table}")
-    if snap["repos"][repo]["commit"] != record["base_commit"]:
-        raise SystemExit(
-            f"{view} was built on {record['base_commit'][:10]} but the snapshot moved; recreate the view first"
+    for repo, part in record["repos"].items():
+        if part["commit"] is None:
+            raise SystemExit("a working-tree view has no commit to merge")
+        if snap["repos"][repo]["commit"] != part["base_commit"]:
+            raise SystemExit(
+                f"{view} was built on {repo}@{part['base_commit'][:10]} but the snapshot moved; recreate the view first"
+            )
+    for repo, part in record["repos"].items():
+        d = state_dir(table, repo)
+        records = read_jsonl(os.path.join(d, f"view-{view}.jsonl"))
+        docs = load.resolve(repo, records, part["tree"])
+        with open(os.path.join(d, "base.digests.json")) as fh:
+            base_digests = json.load(fh)
+        keys = {key for key, _ in docs}
+        upserts = [
+            (key, doc) for key, doc in docs if base_digests.get(key) != digest(doc)
+        ]
+        deletes = [key for key in base_digests if key not in keys]
+        load.send_batches(client, table, upserts, deletes)
+        write_jsonl(os.path.join(d, "base.jsonl"), records)
+        with open(os.path.join(d, "base.digests.json"), "w") as fh:
+            json.dump(digests(docs), fh)
+        snap["repos"][repo].update(commit=part["commit"], tree=part["tree"])
+        log(
+            f"{view}: merged {len(upserts)} documents and {len(deletes)} deletions of {repo} into {table}"
         )
-    d = state_dir(table, repo)
-    records = read_jsonl(os.path.join(d, f"view-{view}.jsonl"))
-    docs = load.resolve(repo, records, record["tree"])
-    with open(os.path.join(d, "base.digests.json")) as fh:
-        base_digests = json.load(fh)
-    keys = {key for key, _ in docs}
-    upserts = [(key, doc) for key, doc in docs if base_digests.get(key) != digest(doc)]
-    deletes = [key for key in base_digests if key not in keys]
-    load.send_batches(client, table, upserts, deletes)
-    write_jsonl(os.path.join(d, "base.jsonl"), records)
-    with open(os.path.join(d, "base.digests.json"), "w") as fh:
-        json.dump(digests(docs), fh)
-    snap["repos"][repo].update(commit=record["commit"], tree=record["tree"])
     registry_put(f"snapshot:{table}", snap)
-    log(
-        f"{view}: merged {len(upserts)} documents and {len(deletes)} deletions into {table}"
-    )
     delete_view(view)
-    # Every other view of this repository was a diff against the old commit.
+    # Every other view of these repositories was a diff against the old commits.
     for other in registry_all().values():
         if (
             other["type"] == "view"
             and other["base_table"] == table
-            and other["repo"] == repo
+            and set(other["repos"]) & set(record["repos"])
         ):
-            log(f"{other['view']}: rebuilding on the new snapshot commit")
-            build_view(other["view"], repo, other["ref"], other["git"], table)
+            log(f"{other['view']}: rebuilding on the new snapshot commits")
+            build_view(
+                other["view"],
+                [
+                    (repo, part["ref"], part["git"])
+                    for repo, part in other["repos"].items()
+                ],
+                table,
+            )
 
 
 def main():
@@ -394,10 +428,19 @@ def main():
     if cmd == "snapshot":
         snapshot(args[0], args[1:])
     elif cmd == "create":
-        options = dict(zip(args[3::2], args[4::2]))
-        build_view(
-            args[0], args[1], args[2], options.get("--git"), options.get("--base")
-        )
+        # create <view> <repo> <ref> [--git d] [--base t] [--and <repo> <ref> [--git d]]...
+        groups, base = [[]], None
+        for arg in args[1:]:
+            if arg == "--and":
+                groups.append([])
+            else:
+                groups[-1].append(arg)
+        parts = []
+        for group in groups:
+            options = dict(zip(group[2::2], group[3::2]))
+            base = options.get("--base", base)
+            parts.append((group[0], group[1], options.get("--git")))
+        build_view(args[0], parts, base)
     elif cmd == "merge":
         merge_view(args[0])
     elif cmd == "delete":
@@ -409,9 +452,13 @@ def main():
                     key, {name: r["commit"][:10] for name, r in record["repos"].items()}
                 )
             else:
+                refs = ", ".join(
+                    f"{repo}@{(part['commit'] or 'WORKTREE')[:10]} over {part['base_commit'][:10]}"
+                    for repo, part in record["repos"].items()
+                )
                 print(
                     key,
-                    f"{record['repo']}@{(record['commit'] or 'WORKTREE')[:10]} over {record['base_table']}@{record['base_commit'][:10]}: {record['documents']} documents, {record['tombstones']} tombstones",
+                    f"{refs} in {record['base_table']}: {record['documents']} documents, {record['tombstones']} tombstones",
                 )
     else:
         raise SystemExit(__doc__)

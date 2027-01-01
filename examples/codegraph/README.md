@@ -123,7 +123,7 @@ Measured on colony (25,926 documents), with a snapshot 105 commits behind the br
 
 Checked against a second full snapshot taken at the head commit: the merged view has the same 25,926 documents; 300 one- and two-hop traversals through the MCP merge return the same nodes; `codegraph_explore` and `codegraph_impact` give the same output for 40 symbols, apart from one equal-depth predecessor; 360 Cypher statements over the layered graph (lookups, callers and callees by key and by name, two-hop and undirected patterns, file members) return the same rows, at 15–51 ms per statement against 17–90 ms on the full snapshot, on a debug build. After `merge` the snapshot table equals the head snapshot. Full-text ranking is the one difference: scores come from two tables with different statistics, so the top hits of a search can differ from a full snapshot's.
 
-Limits: a view covers one repository, so edges from another repository into a changed file keep pointing at the snapshot's symbols by key. Overlay graphs are read-only. SQL `GRAPH_TABLE`, embedded Lite and `CALL antfly.search` read the merged view too; search scores each layer with its own statistics, so ranking can differ from a full snapshot.
+A view can hold changes from several repositories of one snapshot table (`create <view> <repo> <ref> --and <repo> <ref>`); `merge` folds all of them in. Limits: names are resolved within a repository, so there are no cross-repository edges to follow. Overlay graphs are read-only. SQL `GRAPH_TABLE`, embedded Lite and `CALL antfly.search` read the merged view too; search scores each layer with its own statistics, so ranking can differ from a full snapshot.
 
 ## Loading notes
 

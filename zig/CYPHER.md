@@ -67,25 +67,46 @@ tombstoned hits and orders the rest by score; each layer scores with its own
 statistics, so the result is marked approximate. Estimates and population
 bounds are sums over the layers.
 
-Limits of overlay graphs, and the shape each should take:
+Pair seeks and batched expansion take the same steps as single expansion.
+A count is the count of the table below, minus the documents an overlay
+replaces or hides, plus the overlay documents that win their key; the
+corrections are evaluated with the owner count reduction over those two
+document sets, read with only the counted fields. Overlays are read whole for this, so an overlay past 8192
+documents declines and the runtime counts by scanning. Key domains proved for
+a label's table apply to its overlays, because every layer holds the same
+keys and any relationship pattern already reads both endpoint tables in
+full. The pull cursor owns its own merge, so SQL streams `GRAPH_TABLE`.
 
-- They are read-only. A write has to name its layer (the top overlay), turn a
-  delete into a tombstone and copy a base document before changing it; that
-  belongs in `transaction.Overlay` above the merge, not in the owners.
-- Statements capture whole tables, not key domains, because one key is read in
-  several tables. The domain of a label's table can be copied to its overlays.
-- Ordered scans, counts, pair seeks and batched expansion are not offered, so
-  the runtime uses its general paths. An ordered scan is a k-way merge of the
-  layers' ordered scans with the same shadow test. A count is the sum of layer
-  counts minus the keys present in two layers, which needs an owner-side key
-  intersection.
-- The pull cursor (`NodeCursor`) declines overlay graphs, so SQL
-  materializes the `GRAPH_TABLE` result.
-- The server refuses a statement when a row policy applies to one of its
-  overlay tables (`CypherOverlayRowPolicyUnsupported`). An owner answers a
-  hidden key as an absent one, and the merge would then read the version
-  below. Owners need to report presence apart from visibility before this can
-  be allowed. Embedded Lite does not make this check.
+A statement whose node scan can carry a property filter sets `drain` on its
+tables (`dependencies.filtersNodes`). Owners then bring derived indexes to
+their current sequence before the statement fence, as they already do for
+graph indexes, so the pinned text reader is normally current and
+`CypherSnapshotNotReady` is left for writes that land between that wait and
+the fence. Key lookups and unfiltered scans keep the primary-only admission.
+
+What overlay graphs do not do:
+
+- Writes. A write has to go to the top overlay: a delete becomes a
+  tombstone, and changing a document held below copies it up first with all
+  its outgoing relationships. The copy has to pass the overlay table's
+  normalization, its `WITH CHECK` projection and the rebuild of
+  document-owned relationships (`normalize_node`, `project_postimage`,
+  `document_relationships`), each of which is bound to one table today.
+  The rewrite belongs in `mutations.build`, under `transaction.Overlay`.
+- Ordered scans. The runtime sorts instead. A layered ordered scan is the
+  owner merge in `distributed.zig` (`scanOrdered`) with layers as extra
+  heads and the shadow test applied to each head; it needs the same
+  per-item cursors and tie certificates.
+- Row policies on overlay tables. The server refuses the statement
+  (`CypherOverlayRowPolicyUnsupported`): an owner answers a hidden key as
+  an absent one, and the merge would read the version below. Allowing it
+  needs an owner read that reports presence without applying the policy,
+  under the statement's existing authority lease. Embedded Lite has no
+  row policies.
+- Exact search ranking. Each layer scores with its own term statistics, so
+  `antfly.search` marks the merged result approximate. Exact ranking needs
+  the layers' statistics combined before scoring, as
+  `distributed_text_stats` does for shards.
 
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees

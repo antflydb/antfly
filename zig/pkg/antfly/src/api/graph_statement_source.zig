@@ -119,7 +119,7 @@ pub const Statement = struct {
         // replica and retain its primary snapshot without waiting for unrelated
         // enrichment or index publication.
         if (plan.table.indexes) |indexes| {
-            if (indexes.len == 0) return switch (plan.route) {
+            if (indexes.len == 0 and !plan.table.drain) return switch (plan.route) {
                 .local => |source| source.admitStatementReadGroupLocal(self.a, target.group_id, target.table),
                 .remote => |remote| @import("retained_read_client.zig").Client.admit(self.a, remote.executor, remote.base_uri, target.table, plan.fence, plan.table.schema_version, self.input.deadline_ns),
             };

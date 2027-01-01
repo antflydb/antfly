@@ -482,6 +482,17 @@ pub const Layers = struct {
         const call = self.base.vtable.count_nodes.?;
         const stack = try self.overlays(a, table);
         if (stack.len == 0) return call(self.base.ptr, a, table, input);
+        const logical = try view(a, self.graph);
+        // The corrections need the counted fields and the tombstone flags,
+        // not whole documents.
+        if (self.base.vtable.set_read_fields) |narrow| if (try @import("owner_count.zig").Projection.init(a, logical, input)) |projection| {
+            var fields: std.ArrayList([]const u8) = .empty;
+            try fields.appendSlice(a, projection.fields);
+            try fields.appendSlice(a, projection.presence);
+            for (stack) |layer| if (layer.tombstone.len != 0) try fields.append(a, layer.tombstone);
+            narrow(self.base.ptr, fields.items);
+        };
+        defer if (self.base.vtable.set_read_fields) |narrow| narrow(self.base.ptr, null);
         var added: std.ArrayList(*const v.Node) = .empty;
         var winners: std.ArrayList([]const u8) = .empty;
         var examined: usize = 0;
@@ -511,7 +522,6 @@ pub const Layers = struct {
         for (winners.items, identities) |key, *identity| identity.* = .{ .table = table, .key = key };
         var removed: std.ArrayList(*const v.Node) = .empty;
         for (try self.many(a, identities)) |found| if (found) |node| try removed.append(a, node);
-        const logical = try view(a, self.graph);
         var plus: Listed = .{ .nodes = added.items };
         var minus: Listed = .{ .nodes = removed.items };
         var local = input;

@@ -179,6 +179,7 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
         if (!writes) if (domains.table(table.name)) |key_domain| {
             selected.keys = key_domain.keys;
         };
+        selected.drain = !writes and selected.keys == null and cypher.dependencies.filtersNodes(compiled.query);
         try read_tables.append(scratch, selected);
     };
     if (!compiled.query.explain and read_tables.items.len != 0) {

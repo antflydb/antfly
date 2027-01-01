@@ -213,6 +213,26 @@ pub fn required(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph) !?
     for (result) |*out| out.* = try a.dupe(u8, keys.next().?.*);
     return result;
 }
+/// True when a node scan of this statement may carry a property filter, so
+/// an owner can answer it from a derived index. Unknown clauses count.
+pub fn filtersNodes(query: ast.Query) bool {
+    const Walk = struct {
+        fn clauses(list: []const ast.Clause) bool {
+            for (list) |clause| switch (clause.operation) {
+                .match => |match| {
+                    if (match.predicate != null) return true;
+                    for (match.paths) |path| for (path.nodes) |node| if (node.properties.len != 0) return true;
+                },
+                .project, .unwind => {},
+                else => return true,
+            };
+            return false;
+        }
+    };
+    if (Walk.clauses(query.clauses)) return true;
+    for (query.unions) |arm| if (Walk.clauses(arm.clauses)) return true;
+    return false;
+}
 pub fn contains(tables: ?[]const []const u8, name: []const u8) bool {
     for (tables orelse return true) |table| if (std.mem.eql(u8, name, table)) return true;
     return false;

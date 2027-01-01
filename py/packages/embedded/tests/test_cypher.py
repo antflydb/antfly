@@ -1423,6 +1423,20 @@ def test_overlay_label_reads_the_top_version_in_cypher_and_graph_table(require_n
         assert database.sql(
             "SELECT g.id,g.title FROM GRAPH_TABLE(view MATCH (n IS Document) COLUMNS (n.id AS id,n.title AS title)) g ORDER BY g.id"
         )["rows"] == [["a", "Alpha2"], ["b", "Beta"], ["c", "Gamma"], ["e", "Epsilon"]]
+        assert rows("MATCH (n:Document) RETURN count(*)") == [["4"]]
+        assert rows(
+            "MATCH (n:Document) WHERE n.title IN ['Alpha', 'Alpha2', 'Delta', 'Epsilon'] RETURN count(n.title)"
+        ) == [["2"]]
+        assert rows("MATCH (x:Document {id:'a'}), (y:Document {id:'c'}) MATCH (x)-[:KNOWS]->(y) RETURN y.id") == [["c"]]
+        assert rows("MATCH (x:Document {id:'a'}), (y:Document {id:'b'}) MATCH (x)-[:KNOWS]->(y) RETURN y.id") == []
+        assert rows("MATCH (x:Document {id:'c'})-[:KNOWS*1..2]-(y:Document) RETURN DISTINCT y.id ORDER BY y.id") == [
+            ["a"],
+            ["b"],
+            ["e"],
+        ]
+        assert database.sql("SELECT count(*) FROM GRAPH_TABLE(view MATCH (n IS Document) COLUMNS (n.id AS id)) g")[
+            "rows"
+        ] == [["4"]]
         with pytest.raises(af.GraphError) as named:
             database.cypher_json("view", {"query": "MATCH (n:Branch) RETURN n.id"})
         assert named.value.graph_code == "UnknownGraphLabel"

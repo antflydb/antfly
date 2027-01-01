@@ -295,7 +295,8 @@ def use_view(name: str):
     OVERLAY = record["overlay"]
     # The layered named graph of the view, when the server supports overlays.
     GRAPH = os.environ.get("CODEGRAPH_GRAPH", record.get("graph") or GRAPH)
-    ROOTS[record["repo"]] = record["tree"]
+    for repo, part in record["repos"].items():
+        ROOTS[repo] = part["tree"]
 
 
 def edge_lines(
