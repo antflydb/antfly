@@ -13835,6 +13835,8 @@ pub const HBCIndex = struct {
         };
     }
 
+    pub const BenchmarkSearchIo = @import("benchmark_device_io.zig").SearchIo;
+
     /// Borrows the columnar centroid directory from the same immutable native
     /// generation as `txn`. The retained generation becomes the directory's
     /// backing lease, so checkpoint replacement cannot unmap an active query.
@@ -13888,6 +13890,13 @@ pub const HBCIndex = struct {
         const encoded = maybe_encoded orelse return null;
         const reader = vectorindex_centroid_directory.Reader.init(encoded) catch return null;
         if (reader.dims != self.config.dims or reader.metric != @backingInt(self.config.metric)) return null;
+        const perf = @import("dense_perf_experiments.zig");
+        if (builtin.os.tag == .linux and root.retained_segments.len != 0 and perf.enabled("ANTFLY_EXPERIMENT_CENTROID_READAHEAD")) {
+            if (root.retained_segments[0].borrowMapping()) |mapping| {
+                const advised = perf.adviseCentroidScan(mapping.bytes, encoded);
+                if (builtin.is_test) SearchIo.noteCentroidAdvice(advised);
+            }
+        }
 
         const shadowed_ids = try experimentalPostingBaseOverrideIdsAlloc(self.alloc, generation);
         var shadowed_ids_owned = true;
@@ -25656,6 +25665,8 @@ pub const HBCIndex = struct {
         var view = try self.nativeLeafScanView(raw);
         view.lease = lease;
         view.directory_reused = reused;
+        if (builtin.is_test) if (lookup) |sample|
+            sample.recordView(view.quantized.rabit.getCount(), reused);
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
                 const set = &view.quantized.rabit;

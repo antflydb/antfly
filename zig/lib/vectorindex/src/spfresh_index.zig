@@ -1730,6 +1730,13 @@ pub fn selectFlatPostingsAlloc(
     const directory = try acquireFlatCentroidDirectory(self, txn, expected_snapshot, cancellation);
     defer directory.release(self.alloc);
     defer profile.child_expand_ns += elapsed_fn_u64(start);
+    // Keep first-open verification separate from the scan repeated by
+    // every request. The benchmark meter is absent from production code.
+    const measured = comptime builtin.is_test and @hasDecl(@TypeOf(self.*), "BenchmarkSearchIo");
+    const routing = if (measured) @TypeOf(self.*).BenchmarkSearchIo.beginRouting() else {};
+    defer if (measured) {
+        if (routing) |span| span.finish();
+    };
 
     var posting_count: usize = 0;
     var max_block_count: usize = 0;

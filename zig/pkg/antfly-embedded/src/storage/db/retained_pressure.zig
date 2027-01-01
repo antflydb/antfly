@@ -206,6 +206,8 @@ fn probe(db: anytype, text: []const u8, q: Query, request_alloc: Allocator) !boo
         .io = try after.difference(before),
         .stage_io = if (trace) try meter.finish(after) else null,
         .lookup_stats = if (meter.measure_lookups) meter.lookup_stats else null,
+        .acquisition = if (meter.measure_lookups) meter.acquisition else null,
+        .routing = if (meter.measure_lookups) meter.routing else null,
         .leaves = profile.hbc_leaves_explored,
         .ordinal = .{
             .positions = profile.ordinal_lookups,

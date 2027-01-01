@@ -20,6 +20,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import passage_retained_pressure as pressure
@@ -251,6 +252,98 @@ class RetainedPressureTest(unittest.TestCase):
             },
         }
         return row
+
+    def test_turnover_separates_new_returning_and_evicted_posting_pages(self):
+        state = pressure.PageHistory()
+        state.observe("posting", 4, 0b0101)
+        bucket = dict(
+            lookups=2,
+            selected_calls=0,
+            selected_bytes=0,
+            charged_bytes=4096,
+            major_faults=1,
+        )
+        row = self.layout_row() | {
+            "routing": dict(
+                calls=1,
+                reads=1,
+                bytes=4096,
+                major_faults=1,
+                elapsed_ns=75,
+                advised_bytes=8192,
+            ),
+            "acquisition": dict(
+                rows=500,
+                cached=1,
+                elapsed_ns=100,
+                faulting=1,
+                faulting_ns=50,
+                longest_ns=50,
+            ),
+            "lookup_stats": {"singleton": bucket, "multi": dict.fromkeys(bucket, 0)},
+        }
+        with mock.patch.object(
+            pressure, "file_pages", side_effect=[(4, 0b0110), (4, 0b0011)]
+        ):
+            first = pressure.turnover_counts(row, [], state)
+            again = pressure.turnover_counts(row, [], state)
+        self.assertEqual((first["new"], first["returned"], first["evicted"]), (1, 0, 1))
+        self.assertEqual((again["new"], again["returned"], again["evicted"]), (0, 1, 1))
+        self.assertEqual(first["charged_bytes"], 4096)
+        self.assertEqual(first["major_faults"], 1)
+        self.assertEqual(first["routing_advised_bytes"], 8192)
+        self.assertEqual(first["routing_elapsed_ns"], 75)
+        self.assertEqual(first["over_without_routing_ns"], 1)
+        slow = row | {"routing": row["routing"] | {"elapsed_ns": 300_000_000}}
+        with mock.patch.object(pressure, "file_pages", return_value=(4, 0b0011)):
+            self.assertEqual(
+                pressure.turnover_counts(slow, [], state)["over_without_routing_ns"], 0
+            )
+        for bad in (
+            {"routing_calls": 0},
+            {"routing_elapsed_ns": row["elapsed_ns"]},
+            {"faulting": 2},
+            {"id": "private"},
+            {"cached": 3},
+            {"lookup_ns": 49},
+            {"new": True},
+            {"returned": -1},
+        ):
+            with self.assertRaises(ValueError):
+                pressure.validate_turnover(again | bad)
+
+        rows = [row | {"turnover": group} for group in (first, again)] * 204
+        profile = pressure.location_profile(rows, [2, 3] * 204)
+        profile.update(
+            requests=408,
+            stage_io=pressure.stage_totals(rows),
+            **pressure.turnover_totals(rows),
+        )
+        self.assertEqual(
+            verified_layout(profile)["triple"]["turnover"]["returned"], 204
+        )
+        self.assertEqual(verified_layout(profile)["pair"]["turnover"]["returned"], 0)
+        self.assertEqual(
+            verified_layout(profile)["pair"]["turnover"]["routing_reads"], 204
+        )
+        self.assertEqual(
+            verified_latency(profile)["slowest"]["turnover"]["lookups"], 42
+        )
+        self.assertNotIn("private-query", json.dumps(profile))
+        for bad in ({"returned": 0}, {"private": "identifier"}):
+            changed = copy.deepcopy(profile)
+            changed["layout"]["triple"]["turnover"].update(bad)
+            with self.assertRaises(ValueError):
+                verified_layout(changed)
+        with self.assertRaises(ValueError):
+            pressure.turnover_totals([row, rows[1]])
+        old = fixture()
+        partial = copy.deepcopy(old)
+        partial["passes"][0]["turnover"] = first
+        with self.assertRaisesRegex(
+            ValueError, "inconsistent posting turnover sampling"
+        ):
+            comparison([partial, old])
 
     def test_tail_attribution_uses_the_same_requests_for_all_stages(self):
         row = self.layout_row()

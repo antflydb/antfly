@@ -31,6 +31,7 @@ from passage_retained_pressure import (
     validate_backing,
     validate_memory,
     validate_navigation,
+    validate_turnover,
 )
 
 
@@ -118,10 +119,16 @@ def verified_partition(sample, field, left, right):
         "over_795_ms",
     )
     safe = {}
+    instrumented = "turnover" in sample
+    if instrumented:
+        validate_turnover(sample["turnover"])
+    expected = {*fields, "stage_io"}
+    if instrumented:
+        expected.add("turnover")
     for name, g in groups.items():
         if (
             not isinstance(g, dict)
-            or g.keys() != {*fields, "stage_io"}
+            or g.keys() != expected
             or any(type(g[k]) is not int or g[k] < 0 for k in fields)
             or g["requests"] < 10
             or g["leaves"] < g["requests"]
@@ -145,6 +152,16 @@ def verified_partition(sample, field, left, right):
                     raise ValueError("invalid layout stage value")
                 summed[stage][key] += value
         safe[name] = {key: g[key] for key in fields} | {"stage_io": g["stage_io"]}
+        if instrumented:
+            validate_turnover(g["turnover"])
+            if g["turnover"]["over_without_routing_ns"] > g["over_795_ms"]:
+                raise ValueError("invalid routing residual")
+            safe[name]["turnover"] = g["turnover"]
+    if instrumented and any(
+        sum(g["turnover"][k] for g in safe.values()) != v
+        for k, v in sample["turnover"].items()
+    ):
+        raise ValueError("inconsistent posting turnover totals")
     if (
         sum(g["requests"] for g in groups.values()) != sample["requests"]
         or summed != sample["stage_io"]
@@ -300,9 +317,24 @@ def summarize_probe(probe):
                 or rows[offset]["completed"] != min(n, count + probe["stride"])
             ):
                 raise ValueError("missing pass boundary")
+        if "turnover" in p:
+            validate_turnover(p["turnover"])
+            buckets = lookup_totals([p])
+            if (
+                not p.get("layout")
+                or not buckets
+                or (n >= 40 and not p.get("by_position"))
+                or (tail_size(n) >= 10 and not p.get("by_latency"))
+                or any(
+                    p["turnover"][k] != sum(v[k] for v in buckets.values())
+                    for k in ("lookups", "major_faults", "charged_bytes")
+                )
+            ):
+                raise ValueError("inconsistent native lookup measurements")
         passes.append(
             dict(
                 requests=n,
+                turnover=p.get("turnover"),
                 latency_ms={
                     str(pct): p["latency_ms"][str(pct)] for pct in [50, 95, 99, 100]
                 },
@@ -450,6 +482,8 @@ def comparison(probes):
         raise ValueError("different allocation instrumentation")
     if len({"table" in s for x in probes for s in x.get("admission", [])}) > 1:
         raise ValueError("different SST instrumentation")
+    if len({"turnover" in p for x in probes for p in x["passes"]}) != 1:
+        raise ValueError("inconsistent posting turnover sampling")
     if len({stage_layout(p) for x in probes for p in x["passes"]}) != 1:
         raise ValueError("inconsistent stage sampling")
     if (
