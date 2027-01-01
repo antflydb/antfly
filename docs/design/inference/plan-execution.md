@@ -24813,7 +24813,31 @@ encoder it is 201.3.
   against llama.cpp (experts, router, attention) is not done. The encoder
   timing run gives frame totals only (11.3 ms a decode frame with timing
   on, 32 encoders).
-- The table's A4B concurrent arm is the measurement patch's
-  `ANTFLY_BENCH_CONCURRENT=1` on the fence build. The head's default run
-  (resident-experts mark, grid included) against base and llama.cpp
-  follows below if measured.
+- Peak memory: `/usr/bin/time -l` reports the wrapper's own footprint for
+  our server (the Metal allocations are not in it), so no memory
+  comparison was made this round.
+
+### Head against base and llama.cpp (stinkbug, served, resident)
+
+Head is d67ce13387's code, built with the reserve measurement patch and no
+environment switches. Base is d9d118e27f's code. Interleaved base, head,
+llama.cpp, head, base. Values are means of the two rounds' medians (ms),
+and the texts match base:
+
+| row | base | head | llama.cpp 1.2.0 | head against llama.cpp |
+| --- | ---: | ---: | ---: | --- |
+| first token, 194 / 197 tokens | 204.65 | 201.5 | 205.2 | 1.8% ahead |
+| first token, 797 / 800 tokens | 592.3 | 591.5 | 651.2 | 9.2% ahead |
+| first token, 3,477 / 3,480 tokens | 2,661.0 | 2,657.2 | 2,742.3 | 3.1% ahead |
+| first token, 32,227 / 32,230 tokens | 33,628 | 33,007 | 35,015 (previous run) | 5.7% ahead |
+| decode after 194 | 10.17 | 9.92 | 9.61 | 3.2% behind |
+| decode after 797 | 10.45 | 10.23 | 10.00 | 2.3% behind |
+| decode after 3,477 | 10.92 | 10.84 | 10.40 | 4.2% behind |
+
+E2B and E4B head against the tiled-only build: the same first tokens at 190
+tokens (39.55 and 109.3 ms). At 3,473 tokens, 1.5 and 2 ms slower (462.15
+against 460.6, 1,610.4 against 1,608.5): this is the grid's cost at that
+length. Decode and texts are the same.
+
+All planned. Decode remains 2 to 4% behind llama.cpp this session. Per-kernel
+attribution is left to the successor.
