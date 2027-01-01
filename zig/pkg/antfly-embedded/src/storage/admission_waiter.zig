@@ -24,6 +24,10 @@ const time = @import("antfly_platform").time;
 pub const Cancellation = struct {
     ptr: *const anyopaque,
     is_cancelled: *const fn (*const anyopaque) bool,
+    /// A policy may sleep longer between cancellation probes for long
+    /// operations or shorten the wait to the remaining deadline. A grant
+    /// always signals the event immediately.
+    poll_delay: ?*const fn (*const anyopaque) std.Io.Duration = null,
 };
 
 pub const Handoff = struct {
@@ -60,7 +64,10 @@ pub const Handoff = struct {
             if (cancellation) |token| if (token.is_cancelled(token.ptr)) return error.Cancelled;
             if (self.io) |io| {
                 self.ready.waitTimeout(io, .{ .duration = .{
-                    .raw = std.Io.Duration.fromMilliseconds(5),
+                    .raw = if (cancellation) |token|
+                        if (token.poll_delay) |delay| delay(token.ptr) else .fromMilliseconds(5)
+                    else
+                        .fromMilliseconds(5),
                     .clock = .awake,
                 } }) catch |err| switch (err) {
                     error.Timeout => {},

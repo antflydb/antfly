@@ -8753,7 +8753,7 @@ pub const QuerySourceFusion = struct {
 
 /// A transient query dependency or read-availability failure that is safe to retry.
 pub const QueryTemporarilyUnavailableError = struct {
-    /// Stable machine-readable retry classification.
+    /// Stable machine-readable retry classification. `generator_outbound_overloaded` means that local outbound workers were busy before the agent submitted any model request. Retry after the delay in `Retry-After`.
     code: []const u8,
     /// Human-readable error summary.
     message: []const u8,
