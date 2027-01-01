@@ -23,7 +23,12 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import passage_retained_pressure as pressure
-from passage_retained_report import admission_burst, comparison, verified_layout
+from passage_retained_report import (
+    admission_burst,
+    comparison,
+    verified_latency,
+    verified_layout,
+)
 
 
 def fixture():
@@ -222,7 +227,7 @@ class RetainedPressureTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pressure.layout_selection(plan, manifest, 20)
 
-    def test_layout_attributes_ordinal_and_device_work_without_query_data(self):
+    def layout_row(self):
         stages = {
             k: {"reads": 0, "bytes": 0, "spans": 0} for k in pressure.DEVICE_STAGES
         }
@@ -245,6 +250,43 @@ class RetainedPressureTest(unittest.TestCase):
                 "rerank_ns": 50,
             },
         }
+        return row
+
+    def test_tail_attribution_uses_the_same_requests_for_all_stages(self):
+        row = self.layout_row()
+        rows = [row | {"elapsed_ns": 1_000} for _ in range(408)]
+        for i in range(0, 408, 20):
+            rows[i] = row
+        # Tie for the last slot. The earlier request must win.
+        rows[-1] = row | {"reranked": 9_999}
+        profile = pressure.location_profile(rows, [2, 3] * 204)
+        profile.update(requests=len(rows), stage_io=pressure.stage_totals(rows))
+        tail = verified_latency(profile)
+        self.assertNotIn("private-query", json.dumps(tail))
+        self.assertEqual(tail["slowest"]["requests"], 21)
+        self.assertEqual(tail["slowest"]["reranked"], 21 * 102)
+        self.assertEqual(tail["slowest"]["stage_io"]["mapping"]["reads"], 42)
+        self.assertEqual(tail["remainder"]["over_795_ms"], 1)
+        self.assertEqual(rows[-1]["reranked"], 9_999)
+        self.assertNotIn(
+            "by_latency", pressure.location_profile(rows[:180], [2, 3] * 90)
+        )
+        for wrong in ({"requests": 20}, {"private": "id"}, {"over_795_ms": 0}):
+            bad = copy.deepcopy(profile)
+            bad["by_latency"]["slowest"].update(wrong)
+            with self.assertRaises(ValueError):
+                verified_latency(bad)
+        profile["by_latency"]["remainder"]["stage_io"]["mapping"]["reads"] += 1
+        with self.assertRaises(ValueError):
+            verified_latency(profile)
+        probe = fixture()
+        self.assertIsNone(verified_latency(probe["passes"][0]))
+        probe["passes"][0]["by_latency"] = {}
+        with self.assertRaisesRegex(ValueError, "inconsistent latency sampling"):
+            comparison([probe])
+
+    def test_layout_attributes_ordinal_and_device_work_without_query_data(self):
+        row = self.layout_row()
         rows = [row] * 20
         sample = {
             "requests": 20,
