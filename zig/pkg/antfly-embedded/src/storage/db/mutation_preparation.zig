@@ -2252,7 +2252,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     errdefer if (text_owned) memo.alloc.free(text);
                     const generation = try memo.generation(embedder, requestEmbeddingName(request));
                     const forced = containsName(force_names, requestArtifactName(request)) or containsName(force_names, requestEmbeddingName(request));
-                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), generation.revision);
+                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), generation.cacheRevision());
                     if (memo.dense.contains(key_value) or pending.contains(key_value)) {
                         memo.alloc.free(text);
                         text_owned = false;
@@ -2394,9 +2394,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     var text_owned = true;
                     errdefer if (text_owned) memo.alloc.free(text);
-                    const revision = try memo.sparseRevision(embedder, requestEmbeddingName(request));
+                    const generation = try memo.sparseGeneration(embedder, requestEmbeddingName(request));
+                    const revision = generation.revision;
                     const forced = containsName(force_names, requestArtifactName(request)) or containsName(force_names, requestEmbeddingName(request));
-                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), revision);
+                    const key_value = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(memo.alloc, self.core.*.store, request, text, forced), generation.cacheRevision());
                     if (memo.sparse.contains(key_value) or pending.contains(key_value)) {
                         memo.alloc.free(text);
                         text_owned = false;

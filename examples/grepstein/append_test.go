@@ -397,11 +397,12 @@ func TestInvalidPDFRoutingRejectedBeforeCreate(t *testing.T) {
 		profile string
 		flags   []string
 	}{
-		{"pdf", []string{"--reader-config", reader, "--grounding"}},
-		{"pdf", []string{"--reader-config", reader, "--content-aware"}},
+		{"pdf", []string{"--grounding"}},
+		{"pdf", []string{"--content-aware"}},
+		{"pdf", []string{"--reader-config", reader, "--grounding", "--recovery-model="}},
 		{"pdf", []string{"--recovery-model", pinned}},
-		{"pdf", []string{"--reader-config", reader, "--recovery-model", "alias"}},
-		{"pdf", []string{"--reader-config", reader, "--recovery-model", pinned, "--detector-model", "alias"}},
+		{"pdf", []string{"--reader-config", reader, "--recovery-model", "alias@bad"}},
+		{"pdf", []string{"--reader-config", reader, "--recovery-model", pinned, "--detector-model", "alias@bad"}},
 		{"pdf", []string{"--reader-config", reader, "--recovery-model", pinned, "--detector-model="}},
 		{"pdf", []string{"--reader-config", reader, "--grounding", "true", "--recovery-model", pinned}},
 		{"images", []string{"--reader-config", reader, "--recovery-model", pinned}},

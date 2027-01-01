@@ -12045,6 +12045,7 @@ pub fn createPdfIntegration(b: *std.Build, options: struct {
         .optimize = options.optimize,
     }));
     options.imports.configure(b, module, options.imports.platform_link_libc);
+    options.imports.build_info.linkTest(module);
     const executable = b.addExecutable(.{ .name = "pdf-ocr-integration", .root_module = module });
     const run = b.addRunArtifact(executable);
     const qualification = b.addRunArtifact(executable);

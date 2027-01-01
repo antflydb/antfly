@@ -2343,6 +2343,7 @@ test "graph statements bind privacy versions before capturing owners" {
 }
 pub fn testVisualHierarchy() !void {
     const Fixture = struct {
+        revision: ?[]const u8 = "ffffffffffffffffffffffffffffffffffffffff",
         stale: bool = false,
         calls: usize = 0,
         revoke_after: ?usize = null,
@@ -2371,7 +2372,7 @@ pub fn testVisualHierarchy() !void {
             const digest: []const u8 = if (fixture.stale and image) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" else "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             const method: []const u8 = if (image) "visual_description" else "native";
             const payload: []const u8 = if (image) "disk" else "ABC";
-            const unit = .{ .unit_id = "page:000001", .text = payload, .provenance = .{ .method = method, .tasks = .{ .native_text = "completed", .ocr = "partial" }, .page_number = 1, .page_rotation = 0, .page_bbox = .{ 0, 0, 100, 100 }, .source_sha256 = digest, .reader_model = "acme/reader", .reader_revision = "ffffffffffffffffffffffffffffffffffffffff", .extraction_status = "completed", .text_regions = .{.{ .bbox = .{ 1, 1, 10, 10 }, .span = .{ 0, 4 } }} } };
+            const unit = .{ .unit_id = "page:000001", .text = payload, .provenance = .{ .method = method, .tasks = .{ .native_text = "completed", .ocr = "partial" }, .page_number = 1, .page_rotation = 0, .page_bbox = .{ 0, 0, 100, 100 }, .source_sha256 = digest, .reader_model = "acme/reader", .reader_revision = fixture.revision, .extraction_status = "completed", .text_regions = .{.{ .bbox = .{ 1, 1, 10, 10 }, .span = .{ 0, 4 } }} } };
             const hit = .{ ._source = unit, ._sort = .{ token, "id" } };
             return .{ .json = try std.json.Stringify.valueAlloc(a, .{ .responses = .{.{ .hits = .{ .hits = .{hit} } }} }, .{}) };
         }
@@ -2386,6 +2387,13 @@ pub fn testVisualHierarchy() !void {
     try std.testing.expect(std.mem.indexOf(u8, result.json, "\"text\":\"ABC\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.json, "\"captioning\":\"completed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.json, "\"ocr\":\"partial\"") != null);
+    fixture.revision = null;
+    var plain = (try source.queryWithDelivery(a, "docs", req, .read_index, null)).?;
+    defer plain.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, plain.json, "\"model\":\"acme/reader\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.json, "\"revision\":null") != null);
+    fixture.revision = "malformed";
+    try std.testing.expectError(error.InvalidDocumentExtractionState, source.query(a, "docs", req, .read_index));
     fixture.stale = true;
     try std.testing.expectError(error.HierarchyCursorStale, source.query(a, "docs", req, .read_index));
 
