@@ -2368,11 +2368,14 @@ def _schema_catalog_ddl(cluster, session, origin, statement, tag, name, operatio
     return receipt
 
 
-@pytest.mark.parametrize("outcome", ["committed", "rejected", "foreign", "malformed"])
+@pytest.mark.parametrize(
+    "outcome", ["committed", "rejected", "foreign", "malformed", "wrong_type"]
+)
 def test_schema_catalog_ddl_never_resubmits_unknown_security_label(outcome):
     origin = "http://gateway"
     statement = "SECURITY LABEL FOR antfly ON SCHEMA reports IS 'internal'"
     calls = []
+    outcomes = []
     receipt = {
         "kind": "namespace",
         "operation": "alter",
@@ -2389,6 +2392,7 @@ def test_schema_catalog_ddl_never_resubmits_unknown_security_label(outcome):
             response = requests.Response()
             if len(calls) == 1:
                 response.status_code = 409
+                response._record_gateway_outcome = outcomes.append
                 payload = {
                     "command_tag": "DDL PENDING",
                     "transaction_status": "idle",
@@ -2400,6 +2404,8 @@ def test_schema_catalog_ddl_never_resubmits_unknown_security_label(outcome):
                 }
                 if outcome == "malformed":
                     payload["catalog_receipt"]["recovery_token"] = ""
+                elif outcome == "wrong_type":
+                    payload["catalog_receipt"]["recovery_token"] = 7
             else:
                 assert len(calls) == 2
                 response.status_code = 200
@@ -2422,7 +2428,9 @@ def test_schema_catalog_ddl_never_resubmits_unknown_security_label(outcome):
         with pytest.raises(AssertionError):
             submit()
     expected = [(origin + "/sql", {"statement": statement})]
-    if outcome != "malformed":
+    valid = outcome not in ("malformed", "wrong_type")
+    assert outcomes == (["ddl_outcome_unknown"] if valid else [])
+    if valid:
         expected.append(
             (origin + "/sql/operations/status", {"recovery_token": "original"})
         )

@@ -620,6 +620,24 @@ def retryable_snapshot_restart(diagnostic):
     )
 
 
+def assert_unknown_ddl(response):
+    """Check a pending DDL receipt without storing its recovery token in reports."""
+    assert response.status_code == 409, response.status_code
+    result = response.json()
+    receipt = result.get("catalog_receipt") or {}
+    assert result.get("command_tag") == "DDL PENDING"
+    assert result.get("transaction_status") == "idle"
+    assert receipt.get("state") == "unknown"
+    assert receipt["diagnostic"]["code"] == "40003"
+    assert receipt["diagnostic"]["retryable"] is False
+    token = receipt.get("recovery_token")
+    assert isinstance(token, str) and token
+    record = getattr(response, "_record_gateway_outcome", None)
+    if record is not None:
+        record("ddl_outcome_unknown")
+    return result
+
+
 def execute_distributed_sql(
     cluster,
     session,
@@ -649,15 +667,7 @@ def execute_distributed_sql(
         if allow_unknown_catalog and response.status_code == 409:
             # Return a token for read-only reconciliation. Never let an
             # ambiguous mutation fall through to a resubmission branch.
-            result = response.json()
-            receipt = result.get("catalog_receipt") or {}
-            assert result.get("command_tag") == "DDL PENDING"
-            assert result.get("transaction_status") == "idle"
-            assert receipt.get("state") == "unknown"
-            assert receipt["diagnostic"]["code"] == "40003"
-            assert receipt["diagnostic"]["retryable"] is False
-            assert receipt["recovery_token"]
-            return result
+            return assert_unknown_ddl(response)
         if reprepare_sequence and response.status_code == 409:
             # Only setup DDL opts in. The lost-reply mutation and receipt
             # lookup must remain single operations with their original nonce.

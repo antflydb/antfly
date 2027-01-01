@@ -28,6 +28,7 @@ from urllib.parse import quote
 import pytest
 import requests
 from helpers import read_committed_document, wait_until
+from replication_coverage import assert_stateless_commit_outcome
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _quepaxa_backend,
@@ -676,13 +677,16 @@ def test_replicated_stale_occ_aborts_after_cold_recovery(
 
 
 @both_replication_backends
-@pytest.mark.parametrize("owner_link_fault", ["lost-abort-status"], indirect=True)
+@pytest.mark.parametrize(
+    "owner_link_fault", ["lost-abort-status", "lost-abort-all-status"], indirect=True
+)
 def test_replicated_stale_occ_recovers_lost_abort_and_status(
     owner_link_fault, three_by_three_backup_cluster, replicated_api, monkeypatch
 ):
-    """Lose the coordinator's applied abort and the first proof of that abort."""
+    """Lose the applied abort and either one or all proofs of that decision."""
     cluster = three_by_three_backup_cluster
     fault = owner_link_fault
+    withhold_decision = fault.window == "lost-abort-all-status"
     fault.heal()
     participants = set()
     aborts = []
@@ -706,10 +710,10 @@ def test_replicated_stale_occ_recovers_lost_abort_and_status(
                     raise requests.ConnectionError("lost coordinator abort reply")
             elif path.endswith("/txn-status") and aborts and identity == aborts[0]:
                 proofs.append(response.json().get("status"))
-                if len(proofs) == 1:
+                if withhold_decision or len(proofs) == 1:
                     raise requests.ConnectionError("lost authoritative status reply")
 
-    def reject(read_set, tables):
+    def reject(read_set, tables, conflict):
         # A frontend without voters must go through the owner link for both
         # proofs. Send the conflicting public request exactly once.
         with cluster.additional_data_frontend() as (url, _, gateway):
@@ -730,8 +734,12 @@ def test_replicated_stale_occ_recovers_lost_abort_and_status(
             assert len(participants) == 2
             assert len({txn for txn, _ in participants}) == 1
             assert aborts and aborts[0] in participants and aborts.count(aborts[0]) == 1
-            assert proofs[:2] == ["aborted", "aborted"], proofs
-        return reply.status_code, reply.json()
+            assert len(proofs) >= 2 and set(proofs) == {"aborted"}, proofs
+        # The proxy saw the abort, but the gateway can claim it only if
+        # it received proof. Never retry this stateless POST.
+        assert_stateless_commit_outcome(
+            reply, conflict=None if withhold_decision else conflict
+        )
 
     _assert_stale_occ_abort(cluster, replicated_api, reject)
 
@@ -791,7 +799,7 @@ def _assert_stale_occ_abort(cluster, api, reject_before_restart=None):
         assert wait_until(
             lambda: transfer_visible(other.url, "accepted", 1), timeout_s=30
         ), cluster.debug_logs()
-        status, result = reject_before_restart(stale.read_set, rejected)
+        reject_before_restart(stale.read_set, rejected, (users, "account"))
     cluster.restart_cold_majority(metadata=True)
     cluster.restart_cold_majority(metadata=False)
 
@@ -802,11 +810,11 @@ def _assert_stale_occ_abort(cluster, api, reject_before_restart=None):
 
     if reject_before_restart is None:
         status, result = stale.commit(rejected, sync_level="write")
-    assert (status, result.get("status")) == (409, "aborted"), result
-    assert (result["conflict"]["table"], result["conflict"]["key"]) == (
-        users,
-        "account",
-    ), result
+        assert (status, result.get("status")) == (409, "aborted"), result
+        assert (result["conflict"]["table"], result["conflict"]["key"]) == (
+            users,
+            "account",
+        ), result
 
     for base in cluster.data_api_urls[1:]:
         assert transfer_visible(base, "accepted", 1)

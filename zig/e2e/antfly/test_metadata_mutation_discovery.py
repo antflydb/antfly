@@ -30,7 +30,12 @@ from conftest import (
     internal_service_headers,
     setting_authority_header,
 )
-from helpers import execute_distributed_sql, retryable_catalog_rebind, wait_until
+from helpers import (
+    assert_unknown_ddl,
+    execute_distributed_sql,
+    retryable_catalog_rebind,
+    wait_until,
+)
 from replication_coverage import assert_catalog_outcome
 from test_graph import _add_taxonomy_to_hosted_table
 from test_system_catalog import _cold_routine_backends, _committed_sql_catalog_receipt
@@ -1230,14 +1235,12 @@ def _recover_cold_catalog_reply(cluster, fault, kind, template):
             cluster.debug_logs(),
         )
         assert response.status_code == 409, response.text
-        result = response.json()
+        result = (
+            assert_unknown_ddl(response) if kind == "namespace" else response.json()
+        )
         unknown = result["catalog_receipt"]
         if kind == "namespace":
-            assert result["command_tag"] == "DDL PENDING"
-            assert result["transaction_status"] == "idle"
             assert unknown["operation"] == "alter"
-            assert unknown["diagnostic"]["code"] == "40003"
-            assert unknown["diagnostic"]["retryable"] is False
         assert unknown["kind"] == kind
         assert unknown["name"] == name and unknown["state"] == "unknown"
         (original,) = committed_reply

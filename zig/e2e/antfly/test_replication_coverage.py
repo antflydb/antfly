@@ -26,6 +26,7 @@ from replication_coverage import (
     Recorder,
     assert_catalog_outcome,
     assert_distributed_rejection,
+    assert_stateless_commit_outcome,
 )
 
 DOCUMENT = "/db/v1/tables/{name}/documents/{key}"
@@ -384,12 +385,40 @@ def test_catalog_outcomes_require_matching_role_and_exact_result_for_each_fault(
             assert list(matrix.gateway_outcome_failures(routes, [case]))
 
 
+def test_stateless_commit_requires_the_precise_abort_or_unknown_response():
+    recorded = []
+    response = SimpleNamespace(
+        _record_gateway_outcome=recorded.append,
+        status_code=500,
+        text="internal error",
+    )
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=None)
+    response.text = (
+        "transaction outcome is unknown; do not retry this stateless request "
+        "because it may already have committed; use a transaction session "
+        "for retryable commits"
+    )
+    assert_stateless_commit_outcome(response, conflict=None)
+    response.status_code = 409
+    response.json = lambda: {
+        "status": "aborted",
+        "conflict": {"table": "users", "key": "account"},
+    }
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=None)
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=("users", "other"))
+    assert_stateless_commit_outcome(response, conflict=("users", "account"))
+    assert recorded == ["stateless_outcome_unknown", "stateless_aborted"]
+
+
 def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():
     pending = SimpleNamespace(
         status_code=503, text="MetadataMutationOutcomeUnknown", headers={}
     )
     record = []
-    pending._record_catalog_outcome = record.append
+    pending._record_gateway_outcome = record.append
     assert_catalog_outcome(pending, pending.text)
     pending.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
     with pytest.raises(AssertionError):
@@ -560,9 +589,9 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
                     row["matched_by_role"].setdefault(role, []).append(case)
     for case, (operation, status, outcome) in matrix.GATEWAY_OUTCOMES.items():
         if case in cases:
-            routes[operation]["matched_outcomes"] = [
+            routes[operation].setdefault("matched_outcomes", []).append(
                 {"test": case, "role": "data", "status": status, "outcome": outcome}
-            ]
+            )
     routes[DOCUMENT] = {"matched": list(cases)}
     report = {"routes": routes, "builds": [build], "excluded_binary_changes": []}
 

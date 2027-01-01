@@ -266,6 +266,7 @@ test_scaling.py::test_autoscaling_adds_data_node_and_assigns_placements[{engine}
 test_scaling.py::test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads[{engine}]
 test_transactions.py::test_replicated_stale_occ_aborts_after_cold_recovery[{engine}]
 test_transactions.py::test_replicated_stale_occ_recovers_lost_abort_and_status[lost-abort-status-{engine}]
+test_transactions.py::test_replicated_stale_occ_recovers_lost_abort_and_status[lost-abort-all-status-{engine}]
 test_transactions.py::test_replicated_occ_cross_table_commit[write-{engine}]
 test_transactions.py::test_replicated_occ_cross_table_commit[write-remote-{engine}]
 test_resolver_curation.py::test_distributed_curator_review_decisions_survive_restart[resolution-{engine}]
