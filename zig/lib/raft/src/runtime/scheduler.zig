@@ -26,26 +26,8 @@ pub const VirtualTime = struct {
     now_ms: u64 = 0,
 };
 
-pub const QuarantineReason = enum {
-    outbound_ready_too_large,
-    apply_ready_too_large,
-    persistence_ready_too_large,
-};
-
-/// Operator-visible state for a group stopped by a non-retryable host safety
-/// invariant. The payload is allocation-free and remains available until an
-/// explicit operator resume or group removal.
-pub const GroupQuarantine = struct {
-    /// Monotonic process-local incident identity used to fence operator
-    /// acknowledgements. Zero is never issued.
-    incident_id: u64,
-    reason: QuarantineReason,
-    observed_bytes: usize,
-    configured_limit: usize,
-    first_observed_round: u64,
-    last_observed_round: u64,
-    occurrences: u64 = 1,
-};
+pub const QuarantineReason = @import("quarantine.zig").QuarantineReason;
+pub const GroupQuarantine = @import("quarantine.zig").GroupQuarantine;
 
 pub const Scheduler = struct {
     const QueueLinks = struct {

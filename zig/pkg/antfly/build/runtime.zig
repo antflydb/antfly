@@ -151,6 +151,20 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     // Experiment on the cold command entry module without changing the
     // optimization of shared storage/search/inference dependencies or tests.
     const cli_optimize = b.option(std.lang.Optimize, "cli-optimize", "Optimization of the CLI runtime entry module (defaults to product mode)") orelse optimize;
+    // Zig records every literal import, even in unused declarations. Keep
+    // the observer and direct imports on the same Raft type definitions.
+    const raft_contracts = b.createModule(.{
+        .root_source_file = b.path("lib/raft/src/contracts.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "replication_checkpoint", .module = production_antfly_imports.replication_checkpoint }},
+    });
+    const read_observer = b.createModule(.{
+        .root_source_file = b.path("lib/raft/src/read_state_observer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "raft_engine", .module = raft_contracts }},
+    });
     inline for (std.meta.tags(RuntimeLibraryUnit)) |unit| {
         // The server executable and focused server artifacts reuse their owning
         // runtime units. Public embedded products have independent owners.
@@ -165,6 +179,10 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         // The storage kernel provides audio kernels for the other server archives.
         if (unit == .storage_kernel) role_mod.addImport("inference_audio", production_antfly_imports.inference_audio);
         var role_imports = production_antfly_imports;
+        if (unit == .api_kernel or unit == .storage_kernel) {
+            role_imports.raft_engine = raft_contracts;
+            role_imports.read_state_observer = read_observer;
+        }
         role_imports.boundary_profile = switch (unit) {
             .cli, .inference => .common,
             .distributed, .api_kernel, .serverless => .owner,

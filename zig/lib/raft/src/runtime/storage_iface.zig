@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const core = @import("../core/mod.zig");
+const core = @import("../core/contracts.zig");
 
 const checkpoint = @import("replication_checkpoint");
 

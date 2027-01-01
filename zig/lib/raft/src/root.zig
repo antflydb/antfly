@@ -26,6 +26,19 @@ test {
     _ = testing.TraceRecorder;
 }
 
+test "contract-only clients and the full engine use identical types" {
+    const contracts = @import("contracts.zig");
+    inline for (.{ "Entry", "ConfChange", "ConfChangeV2", "HardState", "ReadState", "Ready", "ProposalAdmission" }) |name| {
+        try std.testing.expect(@field(core, name) == @field(contracts.core, name));
+    }
+    try std.testing.expect(runtime.storage_iface == contracts.runtime.storage_iface);
+    try std.testing.expect(runtime.snapshot_transport_iface == contracts.runtime.snapshot_transport_iface);
+    try std.testing.expect(runtime.QuarantineReason == contracts.runtime.QuarantineReason);
+    try std.testing.expect(runtime.GroupQuarantine == contracts.runtime.GroupQuarantine);
+    try std.testing.expect(runtime.multi_raft.GroupQuarantineStatus == contracts.runtime.multi_raft.GroupQuarantineStatus);
+    try std.testing.expect(runtime.multi_raft.ResumeQuarantineOptions == contracts.runtime.multi_raft.ResumeQuarantineOptions);
+}
+
 test "raft runtime retains tracked proposal terms through applied log compaction" {
     var storage = core.MemoryStorage.init(std.testing.allocator);
     defer storage.deinit();

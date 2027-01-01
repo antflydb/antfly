@@ -837,6 +837,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_casbin_test_step.dependOn(&run_lib_casbin_tests.step);
 
     const raft_library_tests = b.addTest(.{
+        .name = "raft-library-tests",
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = raft_engine_mod,
         .filters = selectTestFilters(b, &.{}),
