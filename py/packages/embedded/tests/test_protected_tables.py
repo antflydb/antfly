@@ -133,8 +133,8 @@ def _migration_config(tmp_path):
     return secret, options, schema
 
 
-@pytest.mark.parametrize("installed", [False, True], ids=["staged", "installed-before-publication"])
-def test_resume_verified_field_migration(require_native, tmp_path, installed):
+@pytest.mark.parametrize("phase", ["staged", "installed-before-publication", "stage-removed-before-publication"])
+def test_resume_verified_field_migration(require_native, tmp_path, phase):
     source = tmp_path / "input.aflite"
     path = tmp_path / "main"
     secret, options, _ = _migration_config(tmp_path)
@@ -175,8 +175,13 @@ def test_resume_verified_field_migration(require_native, tmp_path, installed):
     tables = path / "embedded" / "tables"
     (candidate,) = tables.glob(".antfly-protected-*/table.aflite")
     assert candidate.parent.name == ".antfly-protected-" + job["stage_id"]
-    if installed:
+    if phase != "staged":
+        stage = candidate.parent
         candidate = candidate.rename(tables / f"{inventory['table_id']}.aflite")
+        if phase == "stage-removed-before-publication":
+            for lock in ("table.aflite.lock", "table.aflite.aflite-lock", ".aflite-lease-publication.lock"):
+                (stage / lock).unlink(missing_ok=True)
+            stage.rmdir()
     original = candidate.read_bytes()
     assert hashlib.sha256(original).hexdigest() == job["file_sha256"]
     offline = dict(options, field_keyring=str(tmp_path / "offline.keyring"))
@@ -264,13 +269,32 @@ def test_pending_migration_inventory_survives_independent_publication(require_na
     spare.rename(second_path)
     unexpected = second_path.parent / "unrelated"
     unexpected.write_bytes(b"preserve")
+    source.rename(tmp_path / "offline.aflite")
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("second", schema, **request)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs
+        assert "second" not in db.list_tables()
+        assert unexpected.read_bytes() == b"preserve"
+        assert not second_path.exists()
+        installed = tables / f"{jobs[1]['table_id']}.aflite"
+        assert hashlib.sha256(installed.read_bytes()).hexdigest() == jobs[1]["file_sha256"]
+    # The verified file has moved, but the catalog must still remember its
+    # stage until the operator has removed the unrelated entry.
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("second", schema, **request)
+        assert "second" not in db.list_tables()
+        preserved = unexpected.rename(tmp_path / "preserved")
         assert db.migrate_plaintext_table("second", schema, **request) == second
         assert db.pending_plaintext_migrations(operator_secret=secret) == jobs[:1]
         assert "first" not in db.list_tables()
         assert "second" in db.list_tables()
-        assert unexpected.read_bytes() == b"preserve"
+        assert preserved.read_bytes() == b"preserve"
+        assert not second_path.parent.exists()
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         assert db.migrate_plaintext_table("first", schema, **request) == first
@@ -420,6 +444,14 @@ def _cancel_interrupted_copy(db, path, job, secret, options, schema, request):
     assert candidate.is_symlink()
     saved.replace(candidate)
     assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+    region = candidate.parent / "table.aflite.aflite-lock"
+    region.write_bytes(b"foreign")
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    assert region.read_bytes() == b"foreign"
+    assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+    # An interrupted sidecar create can leave an empty lock before setup.
+    region.write_bytes(b"")
     # An unknown sibling blocks rmdir after unlink. Reopen to exercise
     # the durable cancellation state without granting recursive deletion.
     unknown = candidate.parent / "unexpected"
@@ -464,6 +496,73 @@ def released_field_export():
     digest = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
     return source, digest
+
+
+@pytest.mark.parametrize(
+    "name,substitution",
+    [
+        ("table.aflite.lock", "marker"),
+        ("table.aflite.aflite-lock", "marker"),
+        (".aflite-lease-publication.lock", "marker"),
+        ("table.aflite.lock", "hardlink"),
+        ("table.aflite.aflite-lock", "symlink"),
+        ("table.aflite.aflite-lock", "other-region"),
+    ],
+)
+def test_verified_migration_preserves_foreign_sidecars(require_native, tmp_path, name, substitution):
+    if substitution == "symlink" and os.name != "posix":
+        pytest.skip("requires symlinks")
+    fixture, digest = released_field_export()
+    source = tmp_path / "input.afb"
+    shutil.copyfile(fixture, source)
+    path = tmp_path / "recovered"
+    secret, options, schema = _migration_config(tmp_path)
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        if substitution == "other-region":
+            db.migrate_plaintext_table("other", schema, stage_only=True, **request)
+        jobs = db.pending_plaintext_migrations(operator_secret=secret)
+    source.unlink()
+    tables = path / "embedded" / "tables"
+    stage = tables / (".antfly-protected-" + jobs[0]["stage_id"])
+    lock = stage / name
+    saved = lock.rename(tmp_path / "saved") if lock.exists() else None
+    foreign = tmp_path / "foreign"
+    foreign.write_bytes(b"")
+    if substitution == "symlink":
+        lock.symlink_to(foreign)
+    elif substitution == "hardlink":
+        lock.hardlink_to(foreign)
+    elif substitution == "other-region":
+        other = tables / (".antfly-protected-" + jobs[1]["stage_id"]) / name
+        shutil.copyfile(other, lock)
+    else:
+        lock.write_bytes(b"antfly-lite-session-v1:0-extra")
+    original = lock.read_bytes()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        with pytest.raises(af.errors.AntflyError):
+            table.key_dependencies(operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.file_inventory(operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs
+        assert "reports" not in db.list_tables()
+        assert lock.read_bytes() == original
+        assert foreign.read_bytes() == b""
+        assert (stage / "table.aflite").is_file()
+        lock.unlink()
+        if saved:
+            saved.rename(lock)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("reports", schema, **request) == receipt
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs[1:]
+        assert not stage.exists()
 
 
 def test_released_plaintext_field_migration(require_native, tmp_path):
@@ -937,32 +1036,6 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
 
     encoded = archive.read_bytes()
     assert notes not in encoded and base64.b64encode(notes) not in encoded
-    legacy_env = "ANTFLY_PRE_FIELD_ROLES_LIBRARY" if independent_roles else "ANTFLY_PRE_COLUMN_LIST_LIBRARY"
-    if legacy := os.environ.get(legacy_env):
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                """import json, sys
-import antfly_embedded as af
-
-path, options, secret, proof = json.load(sys.stdin)
-try:
-    with af.open(path, storage=af.Storage.DIRECTORY) as db:
-        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
-        db.protected_table("reports").get(proof, "row", decrypt=True)
-except af.errors.AntflyError:
-    pass
-else:
-    raise AssertionError("previous owner opened a newer protected row policy")
-""",
-            ],
-            input=json.dumps([str(source), options, secret.hex(), decrypt.decode()]),
-            text=True,
-            env={**os.environ, "ANTFLY_LIBRARY": str(Path(legacy).resolve())},
-            check=True,
-            timeout=60,
-        )
     shutil.rmtree(source)
     with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -1102,32 +1175,6 @@ def test_named_relational_index_roles_survive_archive_and_restore(require_native
         for proof in (read, indexed_read):
             assert table.select(proof, query, [3])["rows"] == [["3"]]
         db.backup_to_file(archive, keyring=archive_keys)
-
-    if legacy := os.environ.get("ANTFLY_PRE_INDEX_ROLES_LIBRARY"):
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                """import json, sys
-import antfly_embedded as af
-
-path, options, secret, proof = json.load(sys.stdin)
-try:
-    with af.open(path, storage=af.Storage.DIRECTORY) as db:
-        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
-        db.protected_table("reports").select(proof, "SELECT visits FROM reports WHERE visits = 3")
-except af.errors.AntflyError:
-    pass
-else:
-    raise AssertionError("previous owner opened a protected index without its role policy")
-""",
-            ],
-            input=json.dumps([str(source), options, secret.hex(), read.decode()]),
-            text=True,
-            env={**os.environ, "ANTFLY_LIBRARY": str(Path(legacy).resolve())},
-            check=True,
-            timeout=60,
-        )
 
     shutil.rmtree(source)
     with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:

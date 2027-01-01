@@ -64,11 +64,21 @@ pub const Authority = struct {
     pub const max_wire_bytes = 24 * 1024;
 
     cohort: [32]u8,
+    file_plan_digest: [32]u8,
     policy_revision: ?u64,
     next_activation_voter: ?u64 = null,
     pending_activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
     local: ?@import("store_root_enrollment.zig").PqPin,
     remote: ?@import("store_root_enrollment.zig").PqPin,
+
+    /// The ordered cohort authenticates membership. A file replacement can
+    /// retain those voters, so the local reservation must still match in full.
+    pub fn requirePlan(self: *const Authority, a: std.mem.Allocator, plan: @import("managed_table_file.zig").Plan) !void {
+        const commitment = plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, self.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        const digest = try @import("managed_table_file.zig").ReservationOffer.digest(a, plan);
+        if (!std.crypto.timing_safe.eql([32]u8, self.file_plan_digest, digest)) return error.StoreRootEnrollmentChanged;
+    }
 };
 
 /// A single linearizable read binds the pins and activation to the same
@@ -82,11 +92,10 @@ pub const TransferAuthority = struct {
     reporter: u64,
     peer: @import("store_root_enrollment.zig").Identity,
 
-    pub fn requireCurrent(self: *const TransferAuthority, plan: @import("managed_table_file.zig").Plan, reporter: u64, peer: u64) !void {
-        const commitment = plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
-        if (!std.meta.eql(self.plan, plan) or self.reporter != reporter or self.peer.node_id != peer or
-            peer == plan.identity.node_id or !std.crypto.timing_safe.eql([32]u8, self.policy.cohort, commitment))
+    pub fn requireCurrent(self: *const TransferAuthority, a: std.mem.Allocator, plan: @import("managed_table_file.zig").Plan, reporter: u64, peer: u64) !void {
+        if (!std.meta.eql(self.plan, plan) or self.reporter != reporter or self.peer.node_id != peer or peer == plan.identity.node_id)
             return error.StoreRootEnrollmentChanged;
+        try self.policy.requirePlan(a, plan);
     }
 };
 
@@ -275,6 +284,47 @@ pub fn requireSnapshotRetains(
     if (remaining != 0) return error.CheckpointProofDowngrade;
 }
 
+test "managed checkpoint proof binds the exact physical file within a cohort and fits the wire budget" {
+    const a = std.testing.allocator;
+    const file = @import("managed_table_file.zig");
+    const cluster = "0123456789abcdef0123456789abcdef".*;
+    const commitment: [32]u8 = @splat(255);
+    const plan: file.Plan = .{
+        .identity = .{ .metadata_incarnation = cluster, .node_id = 2, .store_id = 3, .root_incarnation = 5, .public_key = @splat(6) },
+        .group = .{ .metadata_incarnation = cluster, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } },
+        .replica_id = 1,
+        .primary_policy = @splat(7),
+        .policy_id = @splat(8),
+        .policy_digest = @splat(9),
+        .expected = .{ .owner_binding = @splat(12), .file_id = @splat(10), .installed_digest = @splat(11) },
+        .cohort_digest = commitment,
+    };
+    const pin: @import("store_root_enrollment.zig").PqPin = .{ .key_id = @splat(255), .public_key = @splat(255) };
+    const proof: Authority = .{
+        .cohort = commitment,
+        .file_plan_digest = try file.ReservationOffer.digest(a, plan),
+        .local = pin,
+        .remote = pin,
+        .policy_revision = null,
+        .pending_activation = .{ .metadata_incarnation = cluster, .data_group = 11, .catalog_revision = 2, .leader_term = 4, .leader = 2, .cohort = commitment, .nonce = @splat(255) },
+        .next_activation_voter = 2,
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, proof, .{});
+    defer a.free(bytes);
+    try std.testing.expect(bytes.len <= Authority.max_wire_bytes);
+    const decoded = try std.json.parseFromSlice(Authority, a, bytes, .{});
+    defer decoded.deinit();
+    try decoded.value.requirePlan(a, plan);
+    var stale = plan;
+    stale.expected.installed_digest[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.value.requirePlan(a, stale));
+    stale = plan;
+    stale.cohort_digest = null;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.value.requirePlan(a, stale));
+    stale.cohort_digest = @splat(1);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.value.requirePlan(a, stale));
+}
+
 test "managed checkpoint activation transfer requires the current reservation and bounded pin pair" {
     const a = std.testing.allocator;
     const enrollment = @import("store_root_enrollment.zig");
@@ -291,37 +341,48 @@ test "managed checkpoint activation transfer requires the current reservation an
     remote.node_id -= 1;
     remote.store_id -= 1;
     const pin: enrollment.PqPin = .{ .key_id = @splat(255), .public_key = @splat(255) };
+    const file = @import("managed_table_file.zig");
+    const plan: file.Plan = .{
+        .identity = local_identity,
+        .group = .{
+            .metadata_incarnation = local_identity.metadata_incarnation,
+            .metadata_group_id = wide,
+            .group_id = wide - 1,
+            .namespace = .{ .table_id = wide, .shard_id = wide, .range_id = wide },
+        },
+        .replica_id = wide,
+        .primary_policy = @splat(255),
+        .policy_id = @splat(255),
+        .policy_digest = @splat(255),
+        .expected = .{ .file_id = @splat(255), .owner_binding = @splat(255), .installed_digest = @splat(255) },
+        .cohort_digest = @splat(255),
+    };
     const reply: TransferAuthority = .{
-        .policy = .{ .cohort = @splat(255), .policy_revision = wide, .local = pin, .remote = pin },
+        .policy = .{
+            .cohort = @splat(255),
+            .file_plan_digest = try file.ReservationOffer.digest(a, plan),
+            .policy_revision = wide,
+            .local = pin,
+            .remote = pin,
+        },
         .reporter = wide,
         .peer = remote,
-        .plan = .{
-            .identity = local_identity,
-            .group = .{
-                .metadata_incarnation = local_identity.metadata_incarnation,
-                .metadata_group_id = wide,
-                .group_id = wide - 1,
-                .namespace = .{ .table_id = wide, .shard_id = wide, .range_id = wide },
-            },
-            .replica_id = wide,
-            .primary_policy = @splat(255),
-            .policy_id = @splat(255),
-            .policy_digest = @splat(255),
-            .expected = .{ .file_id = @splat(255), .owner_binding = @splat(255), .installed_digest = @splat(255) },
-            .cohort_digest = @splat(255),
-        },
+        .plan = plan,
     };
     const bytes = try std.json.Stringify.valueAlloc(a, reply, .{});
     defer a.free(bytes);
     try std.testing.expect(bytes.len <= TransferAuthority.max_wire_bytes);
     const parsed = try std.json.parseFromSlice(TransferAuthority, a, bytes, .{});
     defer parsed.deinit();
-    try parsed.value.requireCurrent(reply.plan, wide, remote.node_id);
+    try parsed.value.requireCurrent(a, reply.plan, wide, remote.node_id);
+    var stale = parsed.value;
+    stale.policy.file_plan_digest[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, stale.requireCurrent(a, reply.plan, wide, remote.node_id));
     var other = reply.plan;
     other.expected.file_id[0] ^= 1;
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(other, wide, remote.node_id));
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide - 1, remote.node_id));
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide, local_identity.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(a, other, wide, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(a, reply.plan, wide - 1, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(a, reply.plan, wide, local_identity.node_id));
     const ordinary = try std.json.Stringify.valueAlloc(a, reply.policy, .{});
     defer a.free(ordinary);
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(TransferAuthority, a, ordinary, .{}));

@@ -68,18 +68,7 @@ pub const question_recipe = "python-strip-unicode-v1;no-empty;no-memory-token";
 /// Apply only to the versioned Memorilla profiles. Ordinary CUDA models keep
 /// their operator-selected diagnostic and reduced-precision routes.
 pub const forbidden_cuda_flags = [_][*:0]const u8{
-    "ANTFLY_CUDA_ALLOW_HOST_ATTENTION_FALLBACK",
-    "ANTFLY_CUDA_FORCE_HOST_GQA_ATTENTION",
-    "ANTFLY_CUDA_CROSS_BACKEND_COPY_SYNC",
-    "ANTFLY_CUDA_ALLOW_PLANNED_FALLBACK",
-    "ANTFLY_CUDA_FORCE_EVAL_SYNC",
     "ANTFLY_GEMMA4_MTP_PROFILE_SYNC",
-    "ANTFLY_INFERENCE_CUDA_RMS_NORM_BF16_MIRROR",
-    "ANTFLY_INFERENCE_CUDA_FUSED_GATE_UP_BF16",
-    "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS",
 };
 
 /// Research-only opt-in, read once per check: with
@@ -96,18 +85,6 @@ pub const research_bf16_matrices_env = "ANTFLY_MEMORILLA_RESEARCH_BF16_MATRICES"
 pub fn researchBf16Matrices() bool {
     if (@import("builtin").is_test) return false;
     return @import("antfly_platform").env.getenvBool(research_bf16_matrices_env);
-}
-
-/// Research-only opt-in (`ANTFLY_MEMORILLA_RESEARCH_FAST_PREFILL=1`): dense
-/// multi-row F32 attention (the encoder passes and the decoder prefill) runs
-/// the cooperative per-(row, head) kernel with an online softmax instead of
-/// the scalar kernel that recomputes Q.K once per output dimension. Same F32
-/// precision, different summation order; it also changes the identity.
-pub const research_fast_prefill_env = "ANTFLY_MEMORILLA_RESEARCH_FAST_PREFILL";
-
-pub fn researchFastPrefill() bool {
-    if (@import("builtin").is_test) return false;
-    return @import("antfly_platform").env.getenvBool(research_fast_prefill_env);
 }
 
 /// Weights the BF16-matrix research mode keeps in BF16: rank-2 decoder-layer
@@ -127,7 +104,7 @@ test "Memorilla research BF16 matrices are the rank-2 layer weights of both mode
     try std.testing.expect(!isResearchBf16Matrix("embed_tokens.weight", 2));
     try std.testing.expect(isResearchBf16Matrix("lm_head.weight", 2));
     try std.testing.expect(!isResearchBf16Matrix("lm_head.weight", 1));
-    try std.testing.expect(!researchBf16Matrices() and !researchFastPrefill());
+    try std.testing.expect(!researchBf16Matrices());
 }
 
 pub fn requireCudaExecutionStats(stats: anytype) !void {
@@ -135,7 +112,7 @@ pub fn requireCudaExecutionStats(stats: anytype) !void {
     const bf16_matrices = researchBf16Matrices();
     inline for (@typeInfo(@TypeOf(stats)).@"struct".field_names) |name| {
         if (comptime std.mem.startsWith(u8, name, "bf16_") or std.mem.startsWith(u8, name, "f16_") or
-            std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits") or std.mem.eql(u8, name, "fused_gate_up_bf16_hits"))
+            std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits"))
         {
             // The research mode's BF16 routes, including the RMS-norm BF16
             // mirror that feeds its BF16 projections.
@@ -152,15 +129,6 @@ pub fn requireCudaExecutionStats(stats: anytype) !void {
 pub fn requireCudaEnvironment() !void {
     const env = @import("antfly_platform").env;
     for (forbidden_cuda_flags) |name| if (env.getenvBool(name)) return error.UnsupportedMemorillaCudaPolicy;
-    if (env.getenv("ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE")) |value| {
-        if (!std.mem.eql(u8, value, "off")) return error.UnsupportedMemorillaCudaPolicy;
-    }
-    if (env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE")) |value| {
-        if (!std.mem.eql(u8, value, "automatic")) return error.UnsupportedMemorillaCudaPolicy;
-    }
-    if (env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_FAST") or
-        env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_TILED") or
-        env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_MMA")) return error.UnsupportedMemorillaCudaPolicy;
     if (env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") != null or
         env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY") != null or
         env.getenvBool("ANTFLY_GEMMA4_MTP_UNSAFE_TARGET_REPLAY")) return error.UnsupportedMemorillaCudaPolicy;
@@ -174,7 +142,6 @@ test "Memorilla execution proof rejects reduced precision and every host fallbac
         bf16_future_kernel_calls: usize = 0,
         f16_cublaslt_activation_staging_calls: usize = 0,
         rms_norm_bf16_mirror_hits: usize = 0,
-        fused_gate_up_bf16_hits: usize = 0,
         host_attention_fallbacks: usize = 0,
         paged_attention_host_fallbacks: usize = 0,
         rope_host_fallbacks: usize = 0,
@@ -187,7 +154,7 @@ test "Memorilla execution proof rejects reduced precision and every host fallbac
             var bad = Stats{};
             @field(bad, name) = 1;
             const precision = comptime std.mem.startsWith(u8, name, "bf16_") or std.mem.startsWith(u8, name, "f16_") or
-                std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits") or std.mem.eql(u8, name, "fused_gate_up_bf16_hits");
+                std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits");
             try std.testing.expectError(if (precision) error.UnsupportedMemorillaPrecision else error.UnsupportedMemorillaCudaPolicy, requireCudaExecutionStats(bad));
         }
     }
@@ -285,7 +252,6 @@ pub fn executionIdentity(profile: Profile) [64]u8 {
     hash.update("\x00");
     if (isResearch(profile)) hash.update("research-lock-in-directory") else hash.update(lock_bytes);
     hash.update(if (researchBf16Matrices()) "\x00bf16-source/bf16-layer-matrices/f32-activations\x00sm_121\x00" else "\x00bf16-source/f32-resident/f32-activations\x00sm_121\x00");
-    if (researchFastPrefill()) hash.update("research-cooperative-f32-prefill-attention\x00");
     hash.update(question_recipe);
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }

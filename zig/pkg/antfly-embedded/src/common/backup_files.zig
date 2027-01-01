@@ -34,25 +34,30 @@ pub const Publication = struct {
     }
 
     pub fn stage(io: std.Io, parent: Dir, basename: []const u8) !std.Io.File.Atomic {
-        return stageAtomic(io, parent, basename, false);
-    }
-
-    pub fn stageReplacement(io: std.Io, parent: Dir, basename: []const u8) !std.Io.File.Atomic {
-        return stageAtomic(io, parent, basename, true);
-    }
-
-    fn stageAtomic(io: std.Io, parent: Dir, basename: []const u8, replace: bool) !std.Io.File.Atomic {
         return parent.createFileAtomic(io, basename, .{
             .permissions = private_permissions,
             .make_path = false,
-            .replace = replace,
+            .replace = false,
         });
     }
 
-    pub fn commitReplacement(io: std.Io, staged: *std.Io.File.Atomic) !void {
-        try staged.file.sync(io);
-        try staged.replace(io);
-        fs_paths.syncDirectoryHandlePortable(io, staged.dir) catch return error.DurabilityOutcomeUnknown;
+    /// Plain exports may replace an earlier backup, but must leave every
+    /// mounted input intact. Follow links on both sides, including a database
+    /// or projected keyring whose target has the requested archive name.
+    fn requireSeparateOutput(io: std.Io, parent: Dir, name: []const u8, inputs: []const ?[]const u8) !void {
+        const output = parent.statFile(io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        for (inputs) |source| {
+            const path = source orelse continue;
+            const current = Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+                // A mounted Lite connection can outlive its keyring.
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (current.inode == output.inode and current.kind == output.kind) return error.InvalidArgument;
+        }
     }
 
     pub fn writeAndSync(io: std.Io, file: std.Io.File, data: []const u8, cancellation: CancellationToken) !void {
@@ -999,28 +1004,84 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
 pub const StagedOutput = struct {
     path: []const u8,
     destination: []const u8,
+    parent: Dir,
     file: std.Io.File,
+    inode: std.Io.File.INode,
+    replacement_inputs: ?[]const ?[]const u8,
     state: enum { writing, closed, published } = .writing,
 
     pub fn create(alloc: Allocator, io: std.Io, destination: []const u8) !StagedOutput {
-        if (std.fs.path.dirname(destination)) |parent| try fs_paths.createDirPathPortable(io, parent);
+        return createPrivate(alloc, io, destination, null, .{ .make_path = true });
+    }
+
+    const Options = struct {
+        make_path: bool = false,
+        read: bool = false,
+    };
+
+    /// Borrow the source names until publication. Callers validating the
+    /// completed stream can request read access to the same descriptor.
+    pub fn createReplacement(alloc: Allocator, io: std.Io, destination: []const u8, inputs: []const ?[]const u8, options: Options) !StagedOutput {
+        return createPrivate(alloc, io, destination, inputs, options);
+    }
+
+    fn createPrivate(alloc: Allocator, io: std.Io, destination: []const u8, inputs: ?[]const ?[]const u8, options: Options) !StagedOutput {
+        if (options.make_path) {
+            if (std.fs.path.dirname(destination)) |folder| try fs_paths.createDirPathPortable(io, folder);
+        }
+        var parent = try Dir.cwd().openDir(io, std.fs.path.dirname(destination) orelse ".", .{});
+        errdefer parent.close(io);
+        if (inputs) |paths| try Publication.requireSeparateOutput(io, parent, std.fs.path.basename(destination), paths);
         const path = try randomName(alloc, io, destination, ".partial-");
         errdefer alloc.free(path);
-        const file = try Publication.createPrivate(io, Dir.cwd(), path, .{ .exclusive = true });
-        return .{ .path = path, .destination = destination, .file = file };
+        const file = try Publication.createPrivate(io, parent, std.fs.path.basename(path), .{ .exclusive = true, .read = options.read });
+        errdefer file.close(io);
+        const initial = try file.stat(io);
+        return .{ .path = path, .destination = destination, .parent = parent, .file = file, .inode = initial.inode, .replacement_inputs = inputs };
+    }
+
+    fn finishWriting(self: *StagedOutput, io: std.Io, verified: ?std.Io.File.Stat) !void {
+        try self.file.sync(io);
+        const generation = @import("backup_generation.zig");
+        const saved = try self.file.stat(io);
+        if (verified) |pin| if (!generation.localArtifactStatsEqual(pin, saved)) return error.SourceFileChanged;
+        self.file.close(io);
+        self.state = .closed;
+        const current = try self.parent.statFile(io, std.fs.path.basename(self.path), .{ .follow_symlinks = false });
+        if (current.kind != .file or !generation.localArtifactStatsEqual(saved, current)) return error.SourceFileChanged;
+        // Re-resolve the supplied path too. A renamed parent must not silently
+        // publish an archive somewhere other than the requested destination.
+        try verifySourcePath(io, self.path, saved);
+    }
+
+    /// For explicit replacement exports only. Bind the published name to the
+    /// generation selected before validation, even when a destination exists.
+    pub fn replaceVerified(self: *StagedOutput, io: std.Io, verified: std.Io.File.Stat) !void {
+        const inputs = self.replacement_inputs orelse return error.InvalidArgument;
+        try self.finishWriting(io, verified);
+        try Publication.requireSeparateOutput(io, self.parent, std.fs.path.basename(self.destination), inputs);
+        try Dir.rename(self.parent, std.fs.path.basename(self.path), self.parent, std.fs.path.basename(self.destination), io);
+        self.state = .published;
+        fs_paths.syncDirectoryHandlePortable(io, self.parent) catch return error.DurabilityOutcomeUnknown;
     }
 
     pub fn publish(self: *StagedOutput, io: std.Io) !void {
-        try self.file.sync(io);
-        self.file.close(io);
-        self.state = .closed;
-        try publishTemporaryFileNoReplace(io, self.path, self.destination);
+        if (self.replacement_inputs != null) return error.InvalidArgument;
+        try self.finishWriting(io, null);
+        const name = std.fs.path.basename(self.path);
+        try linkTemporaryFile(io, self.parent, name, self.parent, std.fs.path.basename(self.destination), self.inode);
         self.state = .published;
     }
 
     pub fn deinit(self: *StagedOutput, alloc: Allocator, io: std.Io) void {
         if (self.state == .writing) self.file.close(io);
-        if (self.state != .published) deleteFile(io, self.path) catch {};
+        if (self.state != .published) {
+            const name = std.fs.path.basename(self.path);
+            if (self.parent.statFile(io, name, .{ .follow_symlinks = false })) |current| {
+                if (current.kind == .file and current.inode == self.inode) self.parent.deleteFile(io, name) catch {};
+            } else |_| {}
+        }
+        self.parent.close(io);
         alloc.free(self.path);
         self.* = undefined;
     }
@@ -1061,13 +1122,20 @@ pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path
 /// operation, fails if `output_path` already exists, and keeps the completed
 /// inode reachable if cleanup of the temporary name is interrupted.
 pub fn publishTemporaryFileNoReplace(io: std.Io, temporary_path: []const u8, output_path: []const u8) !void {
-    std.Io.Dir.hardLink(.cwd(), temporary_path, .cwd(), output_path, io, .{}) catch |err| switch (err) {
-        error.PathAlreadyExists => return error.PathAlreadyExists,
-        else => return err,
-    };
-    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
-    try deleteFile(io, temporary_path);
-    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
+    var parent = try Dir.cwd().openDir(io, std.fs.path.dirname(output_path) orelse ".", .{});
+    defer parent.close(io);
+    const initial = try Dir.cwd().statFile(io, temporary_path, .{ .follow_symlinks = false });
+    if (initial.kind != .file) return error.SourceFileChanged;
+    try linkTemporaryFile(io, .cwd(), temporary_path, parent, std.fs.path.basename(output_path), initial.inode);
+}
+
+fn linkTemporaryFile(io: std.Io, source: Dir, temporary: []const u8, parent: Dir, destination: []const u8, inode: std.Io.File.INode) !void {
+    try Dir.hardLink(source, temporary, parent, destination, io, .{});
+    try fs_paths.syncDirectoryHandlePortable(io, parent);
+    const current = try source.statFile(io, temporary, .{ .follow_symlinks = false });
+    if (current.kind != .file or current.inode != inode) return error.SourceFileChanged;
+    try source.deleteFile(io, temporary);
+    try fs_paths.syncDirectoryHandlePortable(io, parent);
 }
 
 pub fn deleteFile(io: std.Io, path: []const u8) !void {

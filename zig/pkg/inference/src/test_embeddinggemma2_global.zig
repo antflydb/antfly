@@ -15,6 +15,7 @@
 
 const std = @import("std");
 test {
+    try built_architectures.skipUnless(.embedding_gemma2);
     std.testing.refAllDecls(@import("ops/cuda/cublaslt.zig"));
     std.testing.refAllDecls(@import("ops/cuda/families/embedding_gemma2/global.zig"));
     std.testing.refAllDecls(@import("backends/embedding_gemma2_cuda.zig"));
@@ -22,3 +23,5 @@ test {
     std.testing.refAllDecls(@import("ops/cuda/families/embedding_gemma2/policy.zig"));
     std.testing.refAllDecls(@import("models/embedding_gemma2_identity.zig"));
 }
+
+const built_architectures = @import("architectures/built.zig");

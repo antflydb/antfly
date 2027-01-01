@@ -132,6 +132,7 @@ pub fn debertaDisentangledAttentionBlasMaterialized(
 }
 
 test "materialized DeBERTa attention matches shared linalg reference" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     const batch = 1;
     const seq_len = 5;
@@ -351,6 +352,7 @@ pub fn debertaDisentangledAttentionBackwardHost(
 }
 
 test "DeBERTa backward matches finite differences (all keys valid)" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     const batch = 1;
     const seq_len = 4;
@@ -448,6 +450,7 @@ test "DeBERTa backward matches finite differences (all keys valid)" {
 }
 
 test "DeBERTa backward matches finite differences (with padded key)" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     const batch = 1;
     const seq_len = 4;
@@ -552,3 +555,5 @@ test "DeBERTa backward matches finite differences (with padded key)" {
         }
     }
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

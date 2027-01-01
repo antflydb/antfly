@@ -29,6 +29,8 @@ ports to the ops path and for performance work:
 - Perplexity's Decider series
 - Gemma 4, including DiffusionGemma
 - Inkling 2
+- Qwen3 rerankers: Qwen3-Reranker (the documented default reranker) and
+  Qwen3-VL-Reranker
 
 Each must be at least as fast as `main` and as the fastest of llama.cpp,
 whisper.cpp, vLLM and PyTorch that runs the model on that hardware, with
@@ -52,8 +54,15 @@ workflow are in `docs/design/inference/kernel-authoring.md`.
   (`src/dev/`); add subcommands there, never model-specific commands in the
   shipped `antfly` CLI.
 - Measure one architecture with `zig build dev-cli -Ddev-architectures=<a,b>`.
+- `-Dtest-architectures=<a,b>` narrows the test binaries the same way; a
+  family's tests start with `try built.skipUnless(.family);`. Gates never set
+  either option; run `scripts/check_pruned_builds.sh` before pushing.
 - In a pruned build, guard any `*ArchConfig` payload access with
   `if (comptime !model_definition.hasPayload(.tag)) return ...;`.
+- Never write `arch_config != .tag`: Zig 0.17 folds it to `false` when a
+  pruned build makes the tag's payload `noreturn`. Write
+  `std.meta.activeTag(arch_config) != .tag`. `zig build check` and `dev-cli`
+  run `tools/arch_config_audit.zig`, which rejects the bare comparison.
 
 ## Builds and measurements
 

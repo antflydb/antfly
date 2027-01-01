@@ -29,6 +29,7 @@ const driver_mod = @import("../../driver.zig");
 const gpt_arch = @import("../../../../architectures/gpt.zig");
 const gpt_model = @import("../../../../models/gpt.zig");
 const kernels_mod = @import("../../kernels.zig");
+const dense_q4_0_i8_tiles_mod = @import("../../dense_q4_0_i8_tiles.zig");
 const kv_block_mod = @import("../../../../runtime/kv/block.zig");
 const load_plan = @import("../../load_plan.zig");
 const native_compute_mod = @import("../../../native_compute.zig");
@@ -84,6 +85,7 @@ const f32ToBf16BitsRoundNearestEven = cuda_compute.f32ToBf16BitsRoundNearestEven
 const linearNoBiasArgmaxRowsSuppressDevice = cuda_compute.linearNoBiasArgmaxRowsSuppressDevice;
 const max_a4b_prefill_rows = cuda_compute.max_a4b_prefill_rows;
 const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
+const allocOperationScratch = cuda_compute.allocOperationScratch;
 const releaseDeviceBufferLease = cuda_compute.releaseDeviceBufferLease;
 const setenv = cuda_compute.setenv;
 const synchronizeAndDrainDeferredDeviceFrees = cuda_compute.synchronizeAndDrainDeferredDeviceFrees;
@@ -98,12 +100,7 @@ const loadA4bPreparedPackForConfig = CudaCompute.loadA4bPreparedPackForConfig;
 pub fn beginPromptLookupBatch(cb: *const ops.ComputeBackend, config: gpt_model.Config, rows: usize, head: CT) ?CudaCompute.CausalDecodeScope {
     if (!acceptsPhysicalImplementation(cb.vtable)) return null;
     const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK") or
-        platform.env.getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
-        platform.env.getenvBool("ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
-        (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL") orelse 4) != 4 or
-        (config.hasPle() and !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_PLE_GATE_FUSION", true)) or
-        !hasLookupProjections(compute, config)) return null;
+    if (!hasLookupProjections(compute, config)) return null;
     return CudaCompute.CausalDecodeScope.begin(cb, rows, head);
 }
 
@@ -143,6 +140,7 @@ fn hasLookupProjections(compute: *const CudaCompute, config: gpt_model.Config) b
 }
 
 test "CUDA prompt lookup requires complete Q4_0 projections including shared and per-layer paths" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var compute = cuda_compute.metadataOnlyTestCompute();
     defer compute.resident_weights.deinit(a);
@@ -435,6 +433,7 @@ fn testPagesPresent(bytes: []const u8) !usize {
 }
 
 test "CUDA A4B staging releases only file-mapped chunk pages and keeps their bytes" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -482,6 +481,7 @@ test "CUDA A4B staging releases only file-mapped chunk pages and keeps their byt
 }
 
 test "CUDA A4B pipeline drains a final ready slot after workers finish" {
+    try built_architectures.skipUnless(.gpt);
     var slots = [_]CudaA4bLoadSlot{
         .{ .state = .empty },
         .{ .state = .ready, .task_index = 7 },
@@ -501,6 +501,7 @@ test "CUDA A4B pipeline drains a final ready slot after workers finish" {
 }
 
 test "CUDA mapped expert population copies each extent to its own range" {
+    try built_architectures.skipUnless(.gpt);
     const inputs = [_]CudaA4bSourceLoad{
         .{ .name = @constCast("gates"), .raw_bytes = "abcd", .mmap_offset = 9, .load_order = 9 },
         .{ .name = @constCast("down"), .raw_bytes = "ef", .mmap_offset = 3, .load_order = 3 },
@@ -577,7 +578,7 @@ fn a4bPackedProjectionLayout(
 /// them back from it. `ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES=0` keeps
 /// them mapped.
 pub fn releaseUploadedPages() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES", true);
+    return true;
 }
 
 const MappedA4bExperts = struct {
@@ -608,6 +609,7 @@ const MappedA4bExperts = struct {
 };
 
 test "CUDA mapped A4B experts honor process capacity until retirement" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
     var device: MappedA4bExperts.Budget = .{};
     var process: MappedA4bExperts.Budget = .{};
@@ -760,6 +762,7 @@ pub const PleGatePrefillProfile = enum {
 };
 
 test "CUDA PLE gate mirror-first profile is typed default-safe and E2B bounded" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(PleGatePrefillProfile.off, PleGatePrefillProfile.parse("off").?);
     try std.testing.expectEqual(
         PleGatePrefillProfile.mirror_first_sm89_e2b,
@@ -847,13 +850,13 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     self.gemma4.ple_host_enabled = qualified and e4b and @import("ple_host.zig").requested();
     self.gemma4.e4b_sm89_qualified = qualified and e4b and self.ctx.info.compute_major == 8 and self.ctx.info.compute_minor == 9;
     self.kernels.small_q4_q8_decode = self.gemma4.e4b_sm89_qualified and !self.resident_training_cache and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_SMALL_DECODE_TILES", false);
-    self.gemma4.chunked_upload = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_CHUNKED_UPLOAD", true);
+        false;
+    self.gemma4.chunked_upload = self.gemma4.e4b_sm89_qualified;
     self.gemma4.temp_lru = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true);
     try self.configureGemma4Projector(if (self.gemma4.e4b_sm89_qualified) .sm89 else .disabled);
     self.gemma4.raw_q4_prefill = qualified and cudaTensorCoreQuantRequested() and
-        self.kernels.linear_gemma4_q4_0_bf16_raw != null and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL", self.gemma4.e4b_sm89_qualified);
+        self.kernels.linear_q4_0_raw_bf16_m64n32 != null and
+        self.gemma4.e4b_sm89_qualified;
     // Model-scoped defaults: unrelated decoder/encoder profiles retain
     // their existing selection, as do explicit diagnostic overrides.
     if (!self.gemma4.e4b_sm89_qualified) return;
@@ -862,20 +865,17 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     // algorithm in every layer. Retain a bounded larger set without
     // evicting descriptors that a captured/asynchronous caller may borrow.
     if (self.cublaslt) |*blas| try blas.setPlanCacheCapacity(
-        platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES") orelse 1024,
+        1024,
     );
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
-        self.tuned_route_gates.q4_0_cublas_prefill = true;
+    self.tuned_route_gates.q4_0_cublas_prefill = true;
     // The qualified 80-token audio prompt benefits below the general
     // 128-row threshold. Singleton decode retains its GEMV contract.
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS") == null)
-        self.tuned_route_gates.q4_0_cublas_prefill_min_rows = 64;
+    self.tuned_route_gates.q4_0_cublas_prefill_min_rows = 64;
     if (self.kernels.gqa_prefill_profile == .automatic)
         self.kernels.gqa_prefill_profile = .flash_f16_sm89;
     // Split attention avoids serial per-key decode at long contexts. Its
     // F16 storage and exact E4B geometry are checked again at dispatch.
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_E4B_F16_WARP_SPLIT") == null)
-        self.kernels.f16_gqa_warp_split_enabled = self.kernels.gqa_attention_decode_f16_warp_stage1_f32 != null;
+    self.kernels.f16_gqa_warp_split_enabled = self.kernels.gqa_attention_decode_f16_warp_stage1_f32 != null;
     if (self.runtime_policy.split_attention == null) self.runtime_policy.split_attention = true;
     if (self.runtime_policy.split_attention_chunk == null) self.runtime_policy.split_attention_chunk = 64;
     // Exact-size reuse prevents small decoder temporaries from occupying
@@ -913,6 +913,7 @@ fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usi
 }
 
 test "A4B request replay admits every request the replay capacity bounds" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]usize{ 1, 16, 127, 128, 129, 512 }) |output| {
         try std.testing.expect(a4bRequestReplayShape(16, output));
         try std.testing.expect(a4bRequestReplayShape(33, output));
@@ -1549,18 +1550,17 @@ pub fn loadA4bResidentFromHostStore(
         0;
     var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows, .plane_min_rows = plane_min_rows, .block_min_rows = block_min_rows };
     self.kernels.routed_tile_min_rows = kernels_mod.routedTileMinRows();
-    // The resident path attends with the Q16 flash kernels from 512 rows
-    // (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the paged
-    // two-stage kernels). It changes greedy continuations and was
-    // requalified against llama.cpp (docs/design/inference/plan-execution.md).
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL") == null) self.kernels.q16_flash_prefill = .both;
+    // The resident path attends with the Q16 flash kernels from 512 rows.
+    // It changes greedy continuations and was requalified against llama.cpp
+    // (docs/design/inference/plan-execution.md).
+    self.kernels.q16_flash_prefill = .both;
     // The dense BF16 mirrors serve the vendor GEMM from 128 rows, where it
     // already ran on per-chunk dequantized weights with the same sums. Below
     // that a mirror would move the projections off the Q4_0 tensor-core
     // kernel: 75 against 118 ms at 35 tokens, but 8 of 16 short prompts
     // matching llama.cpp for 64 tokens where the Q4_0 kernel matches 13.
     // `ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS=2` takes the speed.
-    if (self.gemma4.prefill_weight_mirrors and platform.env.getenv("ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC") == null)
+    if (self.gemma4.prefill_weight_mirrors)
         self.bf16_mirror_row_selector = .{ .diagnostic_min_rows = @max(@as(usize, 2), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS") orelse 128) };
     var runtime_live = true;
     errdefer if (runtime_live) runtime.deinit(self);
@@ -1648,13 +1648,8 @@ pub fn loadA4bResidentFromHostStore(
     // Prompt rows of the resident model take the vendor GEMM on a
     // dequantized BF16 copy of each Q4_0 projection (GB10, 3,617 tokens:
     // 5.1 against 2.9 s; a 291-token image prompt: 393 against 187 ms).
-    if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
+    if (residentA4bHd72VisionDefaults(self))
         self.tuned_route_gates.q4_0_cublas_prefill = true;
-    // The vision tower's 42 MiB activations miss the temporary cache when a
-    // small request has taken their buffer, and a fresh allocation that size
-    // takes about 1.6 ms. Bounding the waste keeps them cached.
-    if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB") == null)
-        self.runtime_policy.temp_fit_slack_bytes = 1024 * 1024;
 }
 
 fn cudaMtpVerifyDeviceResultEnabled() bool {
@@ -1687,6 +1682,7 @@ fn gemma4RequestReplayCapacity(prompt: usize, output: usize) ?usize {
 }
 
 test "Gemma4 CUDA request replay capacity covers the admitted decode tail" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(?usize, 288), gemma4RequestReplayCapacity(32, 256));
     try std.testing.expectEqual(@as(?usize, 560), gemma4RequestReplayCapacity(419, 128));
     try std.testing.expectEqual(@as(?usize, 1840), gemma4RequestReplayCapacity(1775, 64));
@@ -1862,24 +1858,20 @@ pub fn projectorResidencyRequested(self: *const CudaCompute) bool {
 
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
-    const planned = sm121 and (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
+    // The kernels index the grid per row (`row % grid_x`, `row / grid_x %
+    // grid_y`), so any image size and any number of equal images fit; a
+    // largest-budget image (9,882 patches) takes the fused op too, where it
+    // used to fall back to a norm, four transposes and a rotary per q and k.
     const supported = switch (params.head_dim) {
-        64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.gemma4_vision_norm_rope_f32 != null,
-        72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
-            platform.env.getenvBoolDefault(
-                "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72",
-                residentA4bHd72VisionDefaults(self),
-            ),
+        64 => params.hidden == 768 and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
+        72 => params.hidden == 1152 and self.kernels.spatial_rms_rope_f32_hd72 != null,
         else => false,
     };
-    if (!supported or params.rows == 0 or params.rows > 4 * 3136 or
+    if (!supported or params.rows == 0 or
         params.stride != 0 or params.start != 0 or params.rotate != 1 or params.weighted != 1 or params.cached_rotary != 0 or
         params.grid_x == 0 or params.grid_y == 0 or
-        @as(u64, params.grid_x) * params.grid_y > 3136 or
         params.rows % (@as(u64, params.grid_x) * params.grid_y) != 0 or
-        params.rows / (@as(u64, params.grid_x) * params.grid_y) > 4 or
         !std.math.isFinite(params.eps) or params.eps <= 0 or
         !std.math.isFinite(params.theta) or params.theta <= 0 or !std.math.isFinite(params.scale)) return null;
     const source = tensorFromCt(input);
@@ -1940,7 +1932,8 @@ pub fn a4bScheduleSelectRoutes(ctx: *anyopaque, request: *const ops.MoeSelectRou
     const runtime = self.gemma4.a4b_runtime orelse return null;
     const config = runtime.config;
     if (request.layer_index >= config.geometry.moe_layer_count or request.total == 0 or request.total > max_a4b_prefill_rows or
-        request.num_experts != config.geometry.expert_count or request.top_k != config.geometry.top_k) return null;
+        request.num_experts != config.geometry.expert_count or request.top_k != config.geometry.top_k or
+        request.scoring != .softmax or request.bf16_logits) return null;
     const routes = try checkedMul(request.total, request.top_k);
     var ids = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(u32)));
     errdefer discardUnpublishedDeviceBuffer(self, &ids);
@@ -1965,6 +1958,18 @@ pub fn a4bScheduleRoutedExperts(ctx: *anyopaque, request: *const ops.MoeRoutedEx
     const weights = tensorFromCt(request.route_weights);
     if (ids.elem_count != routes or weights.elem_count != routes) return null;
     return try a4bRoutedExperts(self, runtime, shape, request.input, ids.buffer, weights.buffer);
+}
+
+/// Rows from which the A4B down projection reads gathered q8_1 records.
+/// GB10, 26B-A4B, uniform routes, ms with the gather against the GGUF block
+/// projection: 768 rows 1.57 / 1.47, 896 1.65 / 1.61, 1,024 1.72-1.77 /
+/// 1.76-1.78, 1,280 1.88 / 2.31, 1,536 2.01-2.11 / 2.89, 2,048 2.33 / 4.13.
+/// Below it the block projection stays.
+pub const a4b_record_down_min_rows: usize = 1024;
+
+fn a4bRecordDown(self: *CudaCompute, routes: kernels_mod.KernelModule.RoutedQ4Q8Rows, request: A4bRequestShape) bool {
+    return routes.blocks == .wide and routes.tile_count != null and routes.planes.scope == .off and request.total >= a4b_record_down_min_rows and
+        request.top_k == 8 and request.inter_size == 704 and request.hidden_size == 2816 and dense_q4_0_i8_tiles_mod.supportsDevice(&self.ctx.info);
 }
 
 fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRequestShape, input_ct: CT, route_ids: buffer_mod.DeviceBuffer, route_weights: buffer_mod.DeviceBuffer) !?CT {
@@ -2044,6 +2049,16 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
                 request.hidden_size,
             );
         }
+    } else if (a4bRecordDown(self, projection_routes, request)) {
+        // The routes' q8_1 rows gathered into int8 fragment records: the
+        // block projection's sums, bit for bit, with each record read once
+        // per 128 output columns instead of once per weight fragment.
+        const tile_count = projection_routes.tile_count.?;
+        var records = try allocOperationScratch(self, try dense_q4_0_i8_tiles_mod.routedRecordBytes(tile_count, request.inter_size));
+        defer releaseDeviceBuffer(self, &records);
+        try self.dense_q4_0_i8_tiles.routedRecords(&self.ctx, records, runtime.scratch.encoded, projection_routes.ids, tile_count, request.inter_size, request.top_k, false);
+        try self.dense_q4_0_i8_tiles.routedProject(&self.ctx, runtime.scratch.dense, records, down, projection_routes.ids, layer.down.expert_stride, tile_count, request.inter_size, request.hidden_size);
+        self.stats.a4b_record_down_calls +|= 1;
     } else {
         try self.kernels.launchRoutedDownQ4_0Q8_1F32(
             &self.ctx,
@@ -2077,6 +2092,7 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
 }
 
 test "cuda A4B packed projection layout preserves fused source offsets" {
+    try built_architectures.skipUnless(.gpt);
     var raw = @as([2 * 8 * 18]u8, @splat(0));
     const shape = [_]i64{ 2, 8, 32 };
     const base = weight_source_mod.QuantizedStorage{
@@ -2110,7 +2126,96 @@ test "cuda A4B packed projection layout preserves fused source offsets" {
     );
 }
 
+test "CUDA A4B record down projection gives the GGUF block projection's bits" {
+    try built_architectures.skipUnless(.gpt);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1 or !compute.kernels.supportsRoutedBlocks()) return error.SkipZigTest;
+    const experts = 128;
+    const top_k = 8;
+    const inter = 704;
+    const hidden = 2816;
+    const blocks = inter / 32;
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    const bank = try a.alloc(u8, experts * hidden * blocks * 18);
+    defer a.free(bank);
+    for (0..bank.len / 18) |b| {
+        const block = bank[b * 18 ..][0..18];
+        std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, @floatCast(0.001 + random.float(f32) * 0.01))), .little);
+        random.bytes(block[2..]);
+    }
+    var bank_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, bank.len);
+    defer bank_dev.free(&compute.ctx);
+    try bank_dev.copyFromHost(&compute.ctx, bank);
+    // One token count at the threshold and one past a 16,384-route group.
+    for ([_]usize{ a4b_record_down_min_rows, 2085 }) |rows| {
+        const routes = rows * top_k;
+        const ids = try a.alloc(u32, routes);
+        defer a.free(ids);
+        for (0..rows) |token| {
+            var chosen: [top_k]u32 = undefined;
+            var count: usize = 0;
+            while (count < top_k) {
+                const e = random.uintLessThan(u32, experts);
+                if (std.mem.indexOfScalar(u32, chosen[0..count], e) == null) {
+                    chosen[count] = e;
+                    count += 1;
+                }
+            }
+            @memcpy(ids[token * top_k ..][0..top_k], &chosen);
+        }
+        const q8 = try a.alloc(u8, routes * blocks * 36);
+        defer a.free(q8);
+        for (0..q8.len / 36) |b| {
+            const block = q8[b * 36 ..][0..36];
+            std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, @floatCast(0.002 + random.float(f32) * 0.01))), .little);
+            std.mem.writeInt(u16, block[2..4], 0, .little);
+            random.bytes(block[4..]);
+        }
+        var ids_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, routes * 4);
+        defer ids_dev.free(&compute.ctx);
+        try ids_dev.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(ids));
+        var q8_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, q8.len);
+        defer q8_dev.free(&compute.ctx);
+        try q8_dev.copyFromHost(&compute.ctx, q8);
+        const tag_bytes = (routes + (routes / 16384 + 1) * experts * 63 + 63) / 64 * 4 * 16 * 4;
+        var tags_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, tag_bytes);
+        defer tags_dev.free(&compute.ctx);
+        const layout = try compute.kernels.prepareRoutedQ4Q8Tiles(&compute.ctx, ids_dev, tags_dev, rows, experts, top_k, hidden, inter, .wide);
+        if (layout.tile_count == null or layout.blocks != .wide) return error.SkipZigTest;
+        const tile_count = layout.tile_count.?;
+        var expected_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, routes * hidden * 4);
+        defer expected_dev.free(&compute.ctx);
+        var actual_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, routes * hidden * 4);
+        defer actual_dev.free(&compute.ctx);
+        try compute.kernels.launchRoutedDownQ4_0Q8_1F32(&compute.ctx, expected_dev, q8_dev, bank_dev, layout, hidden * blocks * 18, rows, top_k, inter, hidden);
+        var records = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, try dense_q4_0_i8_tiles_mod.routedRecordBytes(tile_count, inter));
+        defer records.free(&compute.ctx);
+        try compute.dense_q4_0_i8_tiles.routedRecords(&compute.ctx, records, q8_dev, layout.ids, tile_count, inter, top_k, false);
+        try compute.dense_q4_0_i8_tiles.routedProject(&compute.ctx, actual_dev, records, bank_dev, layout.ids, hidden * blocks * 18, tile_count, inter, hidden);
+        const expected = try a.alloc(u32, routes * hidden);
+        defer a.free(expected);
+        const actual = try a.alloc(u32, routes * hidden);
+        defer a.free(actual);
+        try expected_dev.copyToHost(&compute.ctx, std.mem.sliceAsBytes(expected));
+        try actual_dev.copyToHost(&compute.ctx, std.mem.sliceAsBytes(actual));
+        var differing: usize = 0;
+        var nonzero: usize = 0;
+        for (expected, actual) |x, y| {
+            differing += @intFromBool(x != y);
+            nonzero += @intFromBool(x != 0);
+        }
+        std.debug.print("a4b_record_down rows={d} tiles={d} differing={d} nonzero={d}\n", .{ rows, tile_count, differing, nonzero });
+        try std.testing.expectEqual(@as(usize, 0), differing);
+        try std.testing.expect(nonzero > routes * hidden / 2);
+    }
+}
+
 test "CUDA A4B pipeline notification observes ready slots and stop" {
+    try built_architectures.skipUnless(.gpt);
     const Waiter = struct {
         fn run(state: *CudaA4bLoadPipelineState, entered: *std.Io.Event, done: *std.Io.Event) void {
             entered.set(std.testing.io);
@@ -2142,6 +2247,7 @@ test "CUDA A4B pipeline notification observes ready slots and stop" {
 }
 
 test "CUDA A4B pipeline rolls back partial worker startup and drains blocked producers" {
+    try built_architectures.skipUnless(.gpt);
     for (0..3) |capacity| {
         var io_impl = std.Io.Threaded.init(std.testing.allocator, .{
             .async_limit = .nothing,
@@ -2171,6 +2277,7 @@ test "CUDA A4B pipeline rolls back partial worker startup and drains blocked pro
 }
 
 test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated models" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
@@ -2216,8 +2323,6 @@ test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated model
         try std.testing.expectEqual(.automatic, compute.kernels.gqa_prefill_profile);
         try std.testing.expectEqual(.automatic, compute.kernels.gqa_score_prework_mode);
     }
-    var raw_env = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL");
-    defer raw_env.restore(std.testing.allocator);
     const actual_device = compute.ctx.info;
     defer compute.ctx.info = actual_device;
     compute.ctx.info.compute_major = 12;
@@ -2233,10 +2338,9 @@ test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated model
 }
 
 test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var setting = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES");
-    defer setting.restore(a);
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9 or compute.cublaslt == null) return error.SkipZigTest;
@@ -2287,17 +2391,10 @@ test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
             if (pass == 2) try std.testing.expectEqual(hits_before + 12, blas.plan_cache_hits);
         }
     }
-    _ = setenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES", "128", 1);
-    try compute.configureGemma4Dense(true, true);
-    try std.testing.expectEqual(@as(usize, 128), blas.plan_cache_capacity);
-    _ = setenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES", "0", 1);
-    try std.testing.expectError(error.CublasLtUnsupported, compute.configureGemma4Dense(true, true));
-    _ = setenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES", "4097", 1);
-    try std.testing.expectError(error.CublasLtUnsupported, compute.configureGemma4Dense(true, true));
-    try std.testing.expectEqual(@as(usize, 128), blas.plan_cache_capacity);
 }
 
 test "Gemma4 CUDA projector qualification shares GB10 weights without enabling SM89 serving routes" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var residual = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_RESIDUAL");
@@ -2325,6 +2422,7 @@ test "Gemma4 CUDA projector qualification shares GB10 weights without enabling S
 }
 
 test "Gemma4 CUDA projector cache preserves compact dtype and independent admission through borrowers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var controller = @import("../../../../runtime/tier/memory.zig").AdmissionController{};
@@ -2414,13 +2512,14 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
 }
 
 test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects other towers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     const gb10 = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
     if (!gb10 and (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9)) return error.SkipZigTest;
-    try std.testing.expect(compute.kernels.gemma4_vision_norm_rope_f32 != null);
+    try std.testing.expect(compute.kernels.head_rms_rope_two_axis_d64_f32 != null);
     try compute.configureGemma4Dense(true, true);
     if (gb10) compute.gemma4.native_plan = .{ .projection = .packed_q4, .geometry = .{ .donor_layers = 24 } };
     const cb = compute.computeBackend();
@@ -2431,7 +2530,9 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     };
     const weight = try cb.fromFloat32Shape(&weights, &.{64});
     defer cb.free(weight);
-    for ([_][3]usize{ .{ 1, 1, 1 }, .{ 7, 5, 2 }, .{ 48, 48, 1 }, .{ 56, 56, 1 } }) |geometry| {
+    // Past the 3,136-patch grid: the largest image budget (9,882 patches) and
+    // a batch of equal grids beyond four.
+    for ([_][3]usize{ .{ 1, 1, 1 }, .{ 7, 5, 2 }, .{ 48, 48, 1 }, .{ 56, 56, 1 }, .{ 99, 100, 1 }, .{ 5, 3, 7 } }) |geometry| {
         const rows = geometry[0] * geometry[1] * geometry[2];
         const input = try a.alloc(f32, rows * 768);
         defer a.free(input);
@@ -2476,22 +2577,117 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
             other = params;
             other.stride = 1;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, other)) == null);
-            const original_kernel = compute.kernels.gemma4_vision_norm_rope_f32;
-            compute.kernels.gemma4_vision_norm_rope_f32 = null;
+            const original_kernel = compute.kernels.head_rms_rope_two_axis_d64_f32;
+            compute.kernels.head_rms_rope_two_axis_d64_f32 = null;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
-            compute.kernels.gemma4_vision_norm_rope_f32 = original_kernel;
+            compute.kernels.head_rms_rope_two_axis_d64_f32 = original_kernel;
+            // F32 throughout: no plan or qualification flag is needed.
             const plan = compute.gemma4.native_plan;
             const legacy = compute.gemma4.e4b_sm89_qualified;
             compute.gemma4.native_plan = null;
             compute.gemma4.e4b_sm89_qualified = false;
-            try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
+            const unplanned = (try cb.visionNormRope(tensor, weight, params)) orelse return error.MissingFusedVisionRope;
+            cb.free(unplanned);
             compute.gemma4.native_plan = plan;
             compute.gemma4.e4b_sm89_qualified = legacy;
         }
     }
 }
 
+test "CUDA clipped linear gives the bits of clamp, F16- or BF16-weight linear, clamp" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // A vision projection shape and a small one; every bound combination.
+    for ([_][3]usize{ .{ 9_882, 768, 768 }, .{ 37, 64, 96 } }) |shape| {
+        const rows = shape[0];
+        const in_dim = shape[1];
+        const out_dim = shape[2];
+        const input = try a.alloc(f32, rows * in_dim);
+        defer a.free(input);
+        for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 211)) - 105)) / 19;
+        const weights = try a.alloc(u16, out_dim * in_dim);
+        defer a.free(weights);
+        const x = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(in_dim) });
+        defer cb.free(x);
+        // F16 weights, then BF16 ones (the compact vision tower's matrices).
+        for ([_]bool{ false, true }) |bf16| for ([_]u32{ 0, 1, 2, 3, 4, 8, 12, 15 }) |flags| {
+            for (weights, 0..) |*bits, i| {
+                const value = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 64;
+                bits.* = if (!bf16) @bitCast(@as(f16, @floatCast(value))) else f32ToBf16BitsRoundNearestEven(value);
+            }
+            const w = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weights), if (bf16) .bf16 else .f16, &.{ @intCast(out_dim), @intCast(in_dim) })) orelse return error.SkipZigTest;
+            defer cb.free(w);
+            const params: ops.ClippedLinearParams = .{ .rows = @intCast(rows), .in_dim = @intCast(in_dim), .out_dim = @intCast(out_dim), .flags = flags, .input_min = -3.5, .input_max = 2.25, .output_min = -1.5, .output_max = 4 };
+            const fused = (try cb.clippedLinear(x, w, params)) orelse {
+                if (compute.cublaslt == null) return error.SkipZigTest;
+                return error.ClippedLinearDeclined;
+            };
+            defer cb.free(fused);
+            const lower_in: ?f32 = if (flags & 1 != 0) params.input_min else null;
+            const upper_in: ?f32 = if (flags & 2 != 0) params.input_max else null;
+            const clamped = if (lower_in != null or upper_in != null) (try cb.clampScalar(x, lower_in, upper_in)).? else x;
+            defer if (clamped != x) cb.free(clamped);
+            const product = try cb.linearNoBias(clamped, w, rows, in_dim, out_dim);
+            defer cb.free(product);
+            const lower_out: ?f32 = if (flags & 4 != 0) params.output_min else null;
+            const upper_out: ?f32 = if (flags & 8 != 0) params.output_max else null;
+            const reference = if (lower_out != null or upper_out != null) (try cb.clampScalar(product, lower_out, upper_out)).? else product;
+            defer if (reference != product) cb.free(reference);
+            const got = try cb.toFloat32(fused, a);
+            defer a.free(got);
+            const want = try cb.toFloat32(reference, a);
+            defer a.free(want);
+            for (want, got) |expected, actual| try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+        };
+    }
+}
+
+test "CUDA RMS norm rows up to 1024 wide match an F64 reference, one warp a row" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Head norms (64, 72), an odd width without four-wide loads (70), the
+    // encoder widths (768, 1024) and the vision v norm's row count.
+    for ([_][2]usize{ .{ 3, 64 }, .{ 118_584, 64 }, .{ 9, 72 }, .{ 5, 70 }, .{ 9_882, 768 }, .{ 2, 1024 } }) |shape| {
+        const rows = shape[0];
+        const dim = shape[1];
+        const input = try a.alloc(f32, rows * dim);
+        defer a.free(input);
+        for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 197)) - 98)) / 37;
+        const weights = try a.alloc(f32, dim);
+        defer a.free(weights);
+        for (weights, 0..) |*value, i| value.* = 0.25 + @as(f32, @floatFromInt(i % 29)) / 16;
+        const x = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(dim) });
+        defer cb.free(x);
+        const w = try cb.fromFloat32Shape(weights, &.{@intCast(dim)});
+        defer cb.free(w);
+        const y = try cb.rmsNorm(x, w, dim, 1e-6);
+        defer cb.free(y);
+        const actual = try cb.toFloat32(y, a);
+        defer a.free(actual);
+        var worst: f64 = 0;
+        for (0..rows) |row| {
+            var squares: f64 = 0;
+            for (input[row * dim ..][0..dim]) |value| squares += @as(f64, value) * value;
+            const inverse = 1 / @sqrt(squares / @as(f64, @floatFromInt(dim)) + 1e-6);
+            for (0..dim) |i| {
+                const expected = @as(f64, input[row * dim + i]) * inverse * weights[i];
+                worst = @max(worst, @abs(actual[row * dim + i] - expected) / @max(@abs(expected), 1e-3));
+            }
+        }
+        std.debug.print("cuda_rms_norm rows={d} dim={d} worst_relative={e}\n", .{ rows, dim, worst });
+        // A few F32 roundings of the sum, the inverse and two products.
+        try std.testing.expect(worst < 4e-6);
+    }
+}
+
 test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request ownership" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var graph = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY");
@@ -2587,6 +2783,7 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
 }
 
 test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var graph = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY");
@@ -2640,12 +2837,9 @@ test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
 }
 
 test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 singleton arithmetic" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var bf16 = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16");
-    defer bf16.restore(a);
-    var half_env = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16");
-    defer half_env.restore(a);
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
@@ -2674,14 +2868,8 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
     compute.gemma4.e4b_sm89_qualified = false;
     try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
     compute.gemma4.e4b_sm89_qualified = true;
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16", "0", 1);
-    try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16", "1", 1);
     try std.testing.expect(cudaShouldKeepGemma4PleF16(&compute, name, &source));
     try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, "unrelated.weight", &source));
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16", "1", 1);
-    try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
-    _ = unsetenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16");
     const loaded = weight_source_mod.LoadedWeight{ .tensor = source };
     try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
     const weight = try cb.getWeight(name);
@@ -2723,15 +2911,9 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
 }
 
 test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned and fallback errors" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var slots = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS");
-    defer slots.restore(a);
-    var shared = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_E4B_SHARED_KV_PREFILL");
-    defer shared.restore(a);
-    var prepared = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_E4B_PREPARED_SHARED_KV_PREFILL");
-    defer prepared.restore(a);
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS", "0", 1);
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
@@ -2758,8 +2940,7 @@ test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned an
         .kv_cache = .{ .sequence_id = 1, .pool_id = 0, .logical_block_count = 1, .tail_tokens = 3 },
     };
     const values: [3 * 2560]f32 = @splat(0.125);
-    for ([_][:0]const u8{ "1", "0" }) |enabled| {
-        _ = setenv("ANTFLY_INFERENCE_CUDA_E4B_PREPARED_SHARED_KV_PREFILL", enabled, 1);
+    {
         const input = try cb.fromFloat32Shape(&values, &.{ 3, 2560 });
         // The public API consumes input even when a missing model weight
         // aborts before layer zero. Allocator leak checks own the CT header.
@@ -2776,3 +2957,5 @@ test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned an
         ));
     }
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

@@ -23,7 +23,7 @@ pub fn configureBrowserModule(
     storage_boundary: @import("storage_boundary.zig").Modules,
     mod: *std.Build.Module,
     build_options: *std.Build.Step.Options,
-    lite_options: *std.Build.Module,
+    build_capabilities: *std.Build.Module,
     json_mod: *std.Build.Module,
     public_openapi_mod: *std.Build.Module,
     query_openapi_mod: *std.Build.Module,
@@ -51,7 +51,7 @@ pub fn configureBrowserModule(
 ) void {
     storage_boundary.configure(mod, false, false);
     mod.addOptions("build_options", build_options);
-    mod.addImport("antfly_lite_options", lite_options);
+    mod.addImport("antfly_build_capabilities", build_capabilities);
     mod.addImport("antfly-json", json_mod);
     mod.addImport("antfly_public_openapi", public_openapi_mod);
     mod.addImport("antfly_query_openapi", query_openapi_mod);
@@ -236,9 +236,6 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     capi_mod.addImport("antfly_platform", platform_mod);
     const capi_options = b.addOptions();
     capi_options.addOption(bool, "linked_storage", false);
-    // Every native libantfly includes the local inference provider archive.
-    // Unit tests exercise the same host directly.
-    capi_options.addOption(bool, "inference_enabled", true);
     capi_mod.addOptions("capi_build_options", capi_options);
     capi_root_mod.addOptions("capi_build_options", capi_options);
     embedded_support_mod.addOptions("capi_build_options", capi_options);
@@ -316,6 +313,10 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     // no embedded API facade (or installed shared library) is reachable.
     if (antfly_imports.shared_pdf_templates)
         capi_root_mod.linkLibrary(native_enrichment);
+    const providers: []const *std.Build.Step.Compile = if (antfly_imports.local_inference)
+        &.{ native_inference, native_enrichment }
+    else
+        &.{native_enrichment};
     const native_storage = if (antfly_imports.storage_boundary.shared_core) blk: {
         const owner_options = b.addOptions();
         owner_options.addOption(bool, "shared_storage_core", true);
@@ -332,7 +333,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         owner.link_data_sections = true;
         if (stage_storage)
             _ = shared_library.stageArchive(b, owner, "antfly-storage-engine-bitcode", shared_library.linux_storage_bitcode_rss);
-        @import("source_owner.zig").registerStorageProvider(owner, b.allocator.dupe(*std.Build.Step.Compile, &.{ native_inference, native_enrichment }) catch @panic("OOM"));
+        @import("source_owner.zig").registerStorageProvider(owner, b.allocator.dupe(*std.Build.Step.Compile, providers) catch @panic("OOM"));
         break :blk owner;
     } else null;
     // Release metadata belongs to the final product, never to a provider
@@ -350,7 +351,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     // and before any consumer can cache this module's dependency graph.
     antfly_imports.build_info.link(libantfly_link_mod);
     addMacosSdkPaths(b, libantfly_link_mod, target);
-    const libantfly = @import("shared_library.zig").addWithStorageOwner(b, libantfly_link_mod, &.{ native_inference, native_enrichment }, native_storage);
+    const libantfly = @import("shared_library.zig").addWithStorageOwner(b, libantfly_link_mod, providers, native_storage);
     const install_libantfly = libantfly.install;
     // `zig build lite-mp-bench`, then `zig-out/bin/lite-mp-bench --dir DIR`:
     // the multi-writer Lite benchmark, linked against the same storage, inference
@@ -365,7 +366,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         antfly_imports.build_info.link(bench_mod);
         addMacosSdkPaths(b, bench_mod, target);
         bench_mod.linkLibrary(storage_owner);
-        bench_mod.linkLibrary(native_inference);
+        if (antfly_imports.local_inference) bench_mod.linkLibrary(native_inference);
         bench_mod.linkLibrary(native_enrichment);
         const bench_exe = b.addExecutable(.{ .name = "lite-mp-bench", .root_module = bench_mod });
         b.step("lite-mp-bench", "Build the multi-writer Lite C API benchmark (zig-out/bin/lite-mp-bench)").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
@@ -381,7 +382,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         probe_mod.addImport("storage_client", @import("shared_library.zig").storageConsumerModule(b, client_mod));
         probe_mod.linkLibrary(owner);
         antfly_imports.build_info.link(probe_mod);
-        probe_mod.linkLibrary(native_inference);
+        if (antfly_imports.local_inference) probe_mod.linkLibrary(native_inference);
         probe_mod.linkLibrary(native_enrichment);
         const run = @import("shared_library.zig").addStorageProbe(b, probe_mod, "storage-owner-linkage-probe");
         _ = run.addOutputDirectoryArg("storage-owner-linkage");
@@ -431,7 +432,10 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     capi_smoke_mod.addIncludePath(b.path("pkg/antfly-embedded/include"));
     capi_smoke_mod.addCSourceFile(.{
         .file = b.path("pkg/antfly-embedded/tests/capi_smoke.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+        .flags = if (antfly_imports.local_inference)
+            &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" }
+        else
+            &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DANTFLY_EXPECT_NO_LOCAL_INFERENCE" },
     });
     const capi_smoke = b.addExecutable(.{
         .name = "antfly-c-smoke",

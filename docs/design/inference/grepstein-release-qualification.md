@@ -556,11 +556,8 @@ all 37 readiness probes succeed. Automatic QKV and MLP counters each reach
 Graph capture/replay is observed for both readers. No diagnostic optimization
 flags are set. Startup is 10.1 seconds with locally cached artifacts, not a
 new-node download measurement.
-Use `scripts/check_cuda_generated_matmul.py --output REPORT` from the inference
-package to check bundled portable Q4 kernels against a CPU FP64 reference,
-including output guards and readonly inputs. A100 test coverage is an evidence
-gap, not an additional software allowlist or a requirement for manually enabling compatible
-paths.
+A100 test coverage is an evidence gap, not an additional software allowlist or a
+requirement for manually enabling compatible paths.
 
 Final focused CUDA validation selected 165 tests: 164 passed and one optional
 BF16-prefill scratch case skipped. This includes the automatic policy and

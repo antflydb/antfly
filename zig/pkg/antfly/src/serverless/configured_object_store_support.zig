@@ -187,6 +187,36 @@ pub const CatalogResult = union(enum) {
     }
 };
 
+// The request executor can be occupied by synchronous lake callers. Run
+// connection setup and HTTP watchdogs on the same bounded provider lane as
+// object reads. The request context still owns cancellation and deadlines.
+const CatalogHttp = struct {
+    fallback: ?std.Io.Threaded,
+    client: @import("httpx").Client,
+
+    // Initialize in place because the client can borrow our fallback.
+    fn init(self: *CatalogHttp, a: Allocator, options: *const BindingObjectStoreOpenOptions, context: lake_catalog.types.Context, max_response_size: usize) void {
+        self.fallback = null;
+        const io = options.io orelse context.io orelse blk: {
+            self.fallback = .init(a, .{});
+            break :blk self.fallback.?.io();
+        };
+        self.client = @import("httpx").Client.initWithConfig(a, io, .{
+            .keep_alive = false,
+            .cookies_enabled = false,
+            .max_response_size = max_response_size,
+            .timeouts = .{ .connect_ms = 10_000, .read_ms = 30_000, .write_ms = 30_000 },
+            .request_limit = options.requests,
+            .query_request_limit = options.query_requests,
+        });
+    }
+
+    fn deinit(self: *CatalogHttp) void {
+        self.client.deinit();
+        if (self.fallback) |*io| io.deinit();
+    }
+};
+
 pub fn executeLakeCatalogAlloc(a: Allocator, binding: catalog_binding.Binding, unresolved_options: BindingObjectStoreOpenOptions, context: lake_catalog.types.Context, operation: CatalogOperation) !CatalogResult {
     try context.ensureActive();
     try binding.validateSupported();
@@ -228,11 +258,10 @@ pub fn executeLakeCatalogAlloc(a: Allocator, binding: catalog_binding.Binding, u
         if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "Idempotency-Key") or std.ascii.eqlIgnoreCase(entry.key_ptr.*, "Host") or std.ascii.eqlIgnoreCase(entry.key_ptr.*, "Content-Length")) return error.LakeCatalogForbidden;
         try headers.append(scratch, .{ entry.key_ptr.*, value });
     }
-    var io_impl: ?std.Io.Threaded = if (context.io == null) std.Io.Threaded.init(a, .{}) else null;
-    defer if (io_impl) |*io| io.deinit();
-    var http = @import("httpx").Client.initWithConfig(a, context.io orelse io_impl.?.io(), .{ .keep_alive = false, .cookies_enabled = false, .max_response_size = lake_catalog.types.max_metadata_bytes, .timeouts = .{ .connect_ms = 10_000, .read_ms = 30_000, .write_ms = 30_000 } });
+    var http: CatalogHttp = undefined;
+    http.init(a, &options, context, lake_catalog.types.max_metadata_bytes);
     defer http.deinit();
-    var transport: lake_catalog.rest.HttpTransport = .{ .client = &http, .headers = headers.items };
+    var transport: lake_catalog.rest.HttpTransport = .{ .client = &http.client, .headers = headers.items };
     var journal_store: ?object_store_support.OpenedObjectStore = null;
     defer if (journal_store) |*store| store.deinit();
     var journal: ?lake_catalog.rest.Journal = null;
@@ -277,11 +306,10 @@ pub fn executeExternalMaintenanceAlloc(a: Allocator, binding: catalog_binding.Bi
     const identity = try std.json.Stringify.valueAlloc(scratch, .{ .source = binding.source_uri, .catalog = config, .uuid = uuid }, .{});
     const journal_prefix = try std.fmt.allocPrint(scratch, "{s}/lake-provider-maintenance/{d}/{d}/{s}", .{ opened.prefix, options.catalog_table_id, options.catalog_generation, lake_catalog.types.digestHex(identity) });
     const reader_prefix = try @import("lake_snapshot_pins.zig").namespace(scratch, opened.prefix, binding, uuid);
-    var io_impl: ?std.Io.Threaded = if (context.io == null) std.Io.Threaded.init(a, .{}) else null;
-    defer if (io_impl) |*io| io.deinit();
-    var http = @import("httpx").Client.initWithConfig(a, context.io orelse io_impl.?.io(), .{ .keep_alive = false, .cookies_enabled = false, .max_response_size = 16384, .timeouts = .{ .connect_ms = 10_000, .read_ms = 30_000, .write_ms = 30_000 } });
+    var http: CatalogHttp = undefined;
+    http.init(a, &options, context, 16384);
     defer http.deinit();
-    var transport: lake_catalog.rest.HttpTransport = .{ .client = &http, .headers = headers.items };
+    var transport: lake_catalog.rest.HttpTransport = .{ .client = &http.client, .headers = headers.items };
     const controller: lake_catalog.maintenance.Controller = .{ .config = integration, .catalog = config, .transport = transport.transport(), .journal = .{ .client = opened.client, .bucket = opened.bucket, .prefix = journal_prefix }, .context = context };
     return controller.run(a, binding.source_uri, uuid, metadata_location, protected, .{ .connection = node.storage.artifacts.connection.?, .bucket = opened.bucket, .prefix = reader_prefix }, policy);
 }
@@ -617,6 +645,57 @@ fn hasConnectionCapability(connection: common_config.Config.ConnectionConfig, ca
         if (std.mem.eql(u8, value, capability)) return true;
     }
     return false;
+}
+
+test "external lake REST catalog borrows the provider connector and both request budgets" {
+    const a = std.testing.allocator;
+    var cfg = try common_config.Config.parseFromSlice(a,
+        \\{"connections":{"catalog":{"kind":"external_io","capabilities":["lake_catalog_read"],"external_io":{"protocol":"http","hosts":["http://127.0.0.1"]}}}}
+    );
+    defer cfg.deinit();
+    const binding: catalog_binding.Binding = .{
+        .table_id = "items",
+        .format = .iceberg,
+        .source_uri = "file://items",
+        .schema_fingerprint = "schema",
+        .catalog = .{ .type = .rest, .connection = "catalog", .uri = "http://127.0.0.1", .namespace = &.{"events"}, .name = "items" },
+    };
+    // No real sockets. The two executors report distinct failures so a
+    // scheduler accidentally used for network I/O fails the test.
+    const Probe = struct {
+        const Ip = std.Io.net.IpAddress;
+        fn scheduler(_: ?*anyopaque, _: *const Ip, _: Ip.ConnectOptions) Ip.ConnectError!std.Io.net.Socket {
+            return error.NetworkDown;
+        }
+        fn provider(_: ?*anyopaque, _: *const Ip, _: Ip.ConnectOptions) Ip.ConnectError!std.Io.net.Socket {
+            return error.ConnectionRefused;
+        }
+    };
+    var scheduler = std.testing.io.vtable.*;
+    scheduler.netConnectIp = Probe.scheduler;
+    var provider = std.testing.io.vtable.*;
+    provider.netConnectIp = Probe.provider;
+    const context: lake_catalog.types.Context = .{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &scheduler } };
+    var requests: @import("httpx").RequestLimit = .{ .capacity = 1 };
+    var query_requests: @import("httpx").RequestLimit = .{ .capacity = 1 };
+    var options: BindingObjectStoreOpenOptions = .{
+        .node_config = &cfg,
+        .io = .{ .userdata = std.testing.io.userdata, .vtable = &provider },
+        .requests = &requests,
+        .query_requests = &query_requests,
+    };
+    try std.testing.expectError(error.ConnectionRefused, executeLakeCatalogAlloc(a, binding, options, context, .load));
+    try std.testing.expectEqual(0, requests.active);
+    try std.testing.expectEqual(0, query_requests.active);
+    requests.capacity = 0;
+    try std.testing.expectError(error.ConcurrencyUnavailable, executeLakeCatalogAlloc(a, binding, options, context, .load));
+    try std.testing.expectEqual(0, query_requests.active);
+    requests.capacity = 1;
+    query_requests.capacity = 0;
+    try std.testing.expectError(error.ConcurrencyUnavailable, executeLakeCatalogAlloc(a, binding, options, context, .load));
+    query_requests.capacity = 1;
+    options.io = null;
+    try std.testing.expectError(error.NetworkDown, executeLakeCatalogAlloc(a, binding, options, context, .load));
 }
 
 test "credentialed binding object store opens scoped filesystem source" {

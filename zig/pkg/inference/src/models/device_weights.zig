@@ -63,24 +63,14 @@ const MetalJitRouteScope = if (build_options.enable_metal) metal_runtime.MetalJi
 const directQuantEnabled = host_weights.directQuantEnabled;
 
 pub fn gpuHostedQuantExecutionMode(direct_quant_enabled: bool) GpuHostedQuantExecutionMode {
-    if (!direct_quant_enabled) return .prefer_backend_dense;
-
-    const slice = platform.env.getenv("ANTFLY_METAL_QUANT_MODE") orelse return .device_native;
-    if (std.ascii.eqlIgnoreCase(slice, "dense") or std.ascii.eqlIgnoreCase(slice, "prefer_backend_dense")) {
-        return .prefer_backend_dense;
-    }
-    if (std.ascii.eqlIgnoreCase(slice, "wrapper") or std.ascii.eqlIgnoreCase(slice, "wrapper_direct_quant")) {
-        return .wrapper_direct_quant;
-    }
-    if (std.ascii.eqlIgnoreCase(slice, "device") or std.ascii.eqlIgnoreCase(slice, "device_native")) {
-        return .device_native;
-    }
-    return .device_native;
+    return if (direct_quant_enabled) .device_native else .prefer_backend_dense;
 }
 
+/// Weight bytes up to which a Metal-hosted model loads densely and eagerly.
+const gpu_hosted_eager_dense_max_bytes: u64 = 1024 * 1024 * 1024;
+
 fn gpuHostedEagerDenseMaxBytes() u64 {
-    const mb = platform.env.getenvUsize("ANTFLY_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
-    return mb * 1024 * 1024;
+    return gpu_hosted_eager_dense_max_bytes;
 }
 
 fn shouldUseMetalHostedEagerDenseLoad(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, arch_config: ArchConfig) bool {
@@ -713,7 +703,7 @@ pub fn sessionDirectQuantEnabled(
             .fp32, .fp16_encoder => false,
         } else false;
     }
-    return direct_quant_enabled and arch_config != .embedding_gemma2 and !usesDenseF32EncoderBudget(manifest, arch_config);
+    return direct_quant_enabled and std.meta.activeTag(arch_config) != .embedding_gemma2 and !usesDenseF32EncoderBudget(manifest, arch_config);
 }
 
 pub fn recommendedGpuHostedBgeM3BudgetFloor(model_weight_bytes: u64) runtime.tier.memory.Limits {
@@ -844,7 +834,7 @@ fn prepareMetalReaderPageSources(
     weights: *std.StringHashMapUnmanaged(gpu_hosted_store_mod.LazyWeightEntry),
     cache: *runtime.tier.cache.SharedCache,
 ) !usize {
-    if (!manifest.isLightOnOcr3() or arch != .gpt) return 0;
+    if (!manifest.isLightOnOcr3() or std.meta.activeTag(arch) != .gpt) return 0;
     if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
     const cfg = arch.gpt;
     const store = source orelse return 0;
@@ -886,9 +876,6 @@ fn prepareMetalReaderPageSources(
 pub fn prepareMetalReaderTemporalPatch(data: *gpu_hosted_store_mod.WeightStore, cfg: @import("gpt.zig").Config) !void {
     if (data.reader_page_source_bytes == 0 or cfg.vision_patch_size != 16 or cfg.vision_temporal_patch_size != 2 or
         (cfg.vision_hidden_size != 768 and cfg.vision_hidden_size != 1024)) return;
-    const env = @import("antfly_platform").env;
-    if (env.getenvBool("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS") or env.getenvBool("ANTFLY_METAL_PREFER_HOST_LOADED_WEIGHTS") or
-        env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS") or env.getenvBool("ANTFLY_METAL_DISABLE_PREPARED_TEMPORAL_PATCH")) return;
     try gpu_hosted_store_mod.prepareTemporalPatch(data, .{ .kernel = "model.visual.patch_embed.proj.weight", .bias = "model.visual.patch_embed.proj.bias", .patch_size = cfg.vision_patch_size, .output_dim = cfg.vision_hidden_size });
 }
 
@@ -906,22 +893,22 @@ pub fn lightOnOcr4bBudgetPolicy(
     return residentBf16WeightsBudgetPolicy(model_weight_bytes, gib(1));
 }
 
-/// GLiDE decoder checkpoints keep every projection resident, like the
-/// LightOnOCR-3 4B bundle that shares their Qwen3.5 backbone. GLiDE-2B's
-/// 3.8 GB of BF16 weights exceed the generic Metal weight cache on a 16 GB
-/// machine, so every decoder checkpoint is charged its exact weight bytes.
-/// Their resident weights are backend bytes (`glideDecoderResidentLoadAmounts`).
+/// Decider checkpoints keep every projection resident, like the LightOnOCR-3
+/// 4B bundle that shares their Qwen3.5 backbone. Their BF16 weights exceed
+/// the generic Metal weight cache on a 16 GB machine, so every checkpoint is
+/// charged its exact weight bytes. Their resident weights are backend bytes
+/// (`deciderResidentLoadAmounts`).
 /// The floor keeps LightOn's 1 GiB of backend headroom for forward workspace:
 /// a larger floor lets a decoder load beside other resident models without
 /// evicting them, and run admission (which does not evict) then starves its
 /// own forwards. Longer prompts than that headroom admits need an explicit
 /// `--backend-budget-mb`.
-pub fn glideDecoderBudgetPolicy(
+pub fn deciderDecoderBudgetPolicy(
     model_weight_bytes: u64,
     manifest: manifest_mod.ModelManifest,
     arch_config: ArchConfig,
 ) ?GpuHostedBudgetPolicy {
-    if (!manifest.glide_declared or manifest.glide_unsupported or manifest.glide_backbone != .decoder) return null;
+    if (!manifest.decider_declared or manifest.decider_unsupported) return null;
     if (manifest.usesGgufWeights() or model_weight_bytes == 0) return null;
     const qwen35 = switch (arch_config) {
         .gpt => |cfg| cfg.isQwen35(),
@@ -959,7 +946,7 @@ fn sharedGpuHostedBudgetPolicy(
     // mapped source and prepared GPU weights before loading any projections.
     // Explicit serving limits are applied after this automatic floor.
     if (lightOnOcr4bBudgetPolicy(model_weight_bytes, manifest, arch_config)) |policy| return policy;
-    if (glideDecoderBudgetPolicy(model_weight_bytes, manifest, arch_config)) |policy| return policy;
+    if (deciderDecoderBudgetPolicy(model_weight_bytes, manifest, arch_config)) |policy| return policy;
     const prefer_f32_dense_tensors = shouldPreferGpuHostedF32DenseTensors(arch_config);
     const lazy_quant_budget_floor = if (shouldUseLargeGpuHostedLazyQuantBudgets(model_weight_bytes, manifest, quant_mode, false))
         recommendedGpuHostedLazyQuantBudgetFloor(model_weight_bytes, quant_mode)
@@ -1139,7 +1126,7 @@ pub const PreparedDeviceWeights = struct {
     memorilla_profile: ?memorilla_qualification.Profile = null,
     memorilla_metal_bf16: bool = false,
     memorilla_metal_q4: bool = false,
-    glide_head: ?*@import("glide.zig").Head = null,
+    decider_head: ?*@import("decider.zig").Head = null,
     architecture: ArchConfig,
     task: SessionTask,
     span_family: manifest_mod.GlinerSpanEncoderFamily,
@@ -1153,17 +1140,17 @@ pub const PreparedDeviceWeights = struct {
     cache_floor: runtime.tier.cache.Budget,
     owns_weights: bool = true,
 
-    pub fn takeGlideHead(self: *@This()) ?*@import("glide.zig").Head {
-        const head = self.glide_head;
-        self.glide_head = null;
+    pub fn takeDeciderHead(self: *@This()) ?*@import("decider.zig").Head {
+        const head = self.decider_head;
+        self.decider_head = null;
         return head;
     }
     pub fn deinit(self: *PreparedDeviceWeights) void {
         if (comptime !build_options.enable_metal) return;
         if (self.projector_path) |path| self.weights.allocator.free(path);
-        if (self.glide_head) |head| {
-            host_weights.destroyGlideHead(self.weights.allocator, head);
-            self.glide_head = null;
+        if (self.decider_head) |head| {
+            host_weights.destroyDeciderHead(self.weights.allocator, head);
+            self.decider_head = null;
         }
         if (!self.owns_weights) return;
         self.owns_weights = false;
@@ -1205,7 +1192,7 @@ pub fn prepare(
     const model_weight_bytes = estimateNativeWeightBytes(allocator, mf) catch 0;
 
     var arch_config = loaded_model.architecture;
-    try host_weights.requireGlideBackend(mf, backend_type);
+    try host_weights.requireDeciderBackend(mf, backend_type);
     if (arch_config == .embedding_gemma2 and backend_type != .metal) return error.UnsupportedEmbeddingGemma2Backend;
     if (arch_config == .gliner_boundary and backend_type != .metal) return error.UnsupportedGlinerBoundaryBackend;
     var boundary_identity: ?boundary_bundle.Identity = null;
@@ -1218,9 +1205,8 @@ pub fn prepare(
     // retain the existing direct-quant policy.
     const memorilla_metal_q4 = if (mf.memorilla_profile) |profile| memorilla_qualification.metalQ4Decoder(profile) else false;
     const memorilla_generation = if (mf.memorilla_profile) |profile| blk: {
-        if (backend_type != .metal or override != null or a4b_request != null or arch_config != .gpt or arch_config.gpt.family != .qwen3)
+        if (backend_type != .metal or override != null or a4b_request != null or std.meta.activeTag(arch_config) != .gpt or arch_config.gpt.family != .qwen3)
             return error.UnsupportedMemorillaArtifact;
-        if (memorilla_qualification.researchFastPrefill()) return error.UnsupportedMemorillaPrecision;
         if ((memorilla_metal_q4 or memorilla_qualification.researchBf16Matrices()) and
             (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)) return error.UnsupportedMemorillaDevice;
         const before = try memorilla_qualification.artifactGeneration(allocator, std.Options.debug_io, model_path, profile, control);
@@ -1295,7 +1281,7 @@ pub fn prepare(
         gpuHostedBudgetPolicy(backend_type, model_weight_bytes, mf, arch_config, quant_mode);
     // Boundary artifacts have an exact per-tensor precision contract. Keep
     // original F16 matrix bytes available to the strict resident operations.
-    const prefer_f32_dense_tensors = mf.memorilla_profile != null or (arch_config != .gliner_boundary and budget_policy.prefer_f32_dense_tensors);
+    const prefer_f32_dense_tensors = mf.memorilla_profile != null or (std.meta.activeTag(arch_config) != .gliner_boundary and budget_policy.prefer_f32_dense_tensors);
     const budget_floor = budget_policy.budget_floor;
     var shared_cache_floor = budget_policy.shared_cache_floor;
     if (mf.memorilla_profile != null)
@@ -1512,7 +1498,7 @@ pub fn prepare(
     else
         null;
     errdefer if (projector_path) |path| allocator.free(path);
-    const glide_head = try host_weights.loadGlideHead(allocator, mf, model_path, arch_config, backend_type);
+    const decider_head = try host_weights.loadDeciderHead(allocator, mf, model_path, arch_config, backend_type);
     const weights: GpuHostedData = .{
         .reader_page_source_bytes = reader_page_source_bytes,
         .allocator = allocator,
@@ -1539,7 +1525,7 @@ pub fn prepare(
         .memorilla_profile = mf.memorilla_profile,
         .memorilla_metal_q4 = memorilla_metal_q4,
         .memorilla_metal_bf16 = mf.memorilla_profile != null and !memorilla_metal_q4 and memorilla_qualification.researchBf16Matrices(),
-        .glide_head = glide_head,
+        .decider_head = decider_head,
         .task = task,
         .span_family = mf.gliner_span_encoder_family,
         .weights = weights,
@@ -1575,7 +1561,7 @@ fn disablePrefetchWorkerDebug() bool {
 /// generation wrapper its config's model type implies.
 fn unwrapBareLanguageModelPrefix(arch_config: *ArchConfig, names: []const []const u8) void {
     if (comptime !model_definition.hasPayload(.gpt)) return;
-    if (arch_config.* != .gpt or !std.mem.eql(u8, arch_config.gpt.weight_prefix, "model.language_model")) return;
+    if (std.meta.activeTag(arch_config.*) != .gpt or !std.mem.eql(u8, arch_config.gpt.weight_prefix, "model.language_model")) return;
     var wrapped = false;
     var bare = false;
     for (names) |name| {
@@ -1585,6 +1571,7 @@ fn unwrapBareLanguageModelPrefix(arch_config: *ArchConfig, names: []const []cons
 }
 
 test "Metal weights take the bare language model prefix of a Qwen3_5Model checkpoint" {
+    try built.skipUnlessPayload(.gpt);
     var config: ArchConfig = .{ .gpt = .{ .weight_prefix = "model.language_model" } };
     unwrapBareLanguageModelPrefix(&config, &.{ "language_model.embed_tokens.weight", "visual.patch_embed.proj.weight" });
     try std.testing.expectEqualStrings("language_model", config.gpt.weight_prefix);
@@ -1593,13 +1580,13 @@ test "Metal weights take the bare language model prefix of a Qwen3_5Model checkp
     try std.testing.expectEqualStrings("model.language_model", config.gpt.weight_prefix);
 }
 
-pub const glide_decoder_prepared_bytes: usize = 256 * 1024 * 1024;
+pub const decider_decoder_prepared_bytes: usize = 256 * 1024 * 1024;
 
 pub fn applyGlinerDecideMetalExecutionPolicy(arch_config: *ArchConfig, backend: BackendType, identity: ?gliner_decide_qualification.Identity) !void {
     if (backend != .metal) return;
     _ = gliner_decide_qualification.metalExecutionPolicy(identity orelse return) orelse return;
     if (comptime !model_definition.hasPayload(.gliner)) return error.UnsupportedGlinerDecisionArtifact;
-    if (arch_config.* != .gliner) return error.UnsupportedGlinerDecisionArtifact;
+    if (std.meta.activeTag(arch_config.*) != .gliner) return error.UnsupportedGlinerDecisionArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
     arch_config.gliner.metal_decide_execution_policy = true;
 }

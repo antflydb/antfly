@@ -16,7 +16,7 @@
 const std = @import("std");
 
 // Keep default execution disjoint from the focused ownership roots.
-const execution_batch_filters = [_][]const u8{ "ops.execution_scope.test.", "ops.execution_batch.test.execution batch", "pipelines.generation.test.cooperative decode publication", "pipelines.generation.test.execution batch", "ops.cuda.cuda_compute.test.cooperative decode batches", "runtime.scheduler.native_generate.test.", "ops.cuda.gemma_decode_head.test.cooperative decode batches", "server.server.test.generation cooperative execution", "runtime.scheduler.generation_admission.test.generation admission work", "runtime.kv.prompt_cache.test.prompt cache", "pipelines.generation.test.execution scope", "pipelines.generation.test.prompt cache" };
+const execution_batch_filters = [_][]const u8{ "ops.execution_scope.test.", "ops.execution_batch.test.execution batch", "pipelines.generation.test.cooperative decode publication", "pipelines.generation.test.execution batch", "ops.cuda.cuda_compute.test.cooperative decode batches", "runtime.scheduler.native_generate.test.", "ops.cuda.q6_k_pair_head.test.cooperative decode batches", "server.server.test.generation cooperative execution", "runtime.scheduler.generation_admission.test.generation admission work", "runtime.kv.prompt_cache.test.prompt cache", "pipelines.generation.test.execution scope", "pipelines.generation.test.prompt cache" };
 const cuda_lifecycle_filters = [_][]const u8{ "ops.cuda.buffer.test.CUDA physical OOM", "ops.cuda.buffer.test.CUDA quarantine", "ops.cuda.allocation_ledger.test.CUDA ", "ops.cuda.allocation_budget.test.CUDA boundary physical allocation budget", "test_cuda_allocation_lifecycle.test.CUDA quarantine" };
 const executor_microbatch_filters = [_][]const u8{ "gliner microbatch", "executor microbatch", "executor_microbatch.test.", "embedding text batch", "gliner span v2 batch admission", "tensor microbatch" };
 const Context = @import("context.zig").Context;
@@ -172,19 +172,11 @@ pub fn create(ctx: Context) Suite {
     tests.root_module.addImport("antfly_reader_config", ctx.graph.reader_config_mod);
     tests.root_module.addImport("inference_internal", tests.root_module);
     if (ctx.backend.enable_cuda) {
-        const fast_root = b.createModule(.{ .root_source_file = ctx.path("src/test_gliner25_fast_f32.zig"), .target = ctx.target, .optimize = ctx.optimize });
-        var fast_imports = tests.root_module.import_table.iterator();
-        while (fast_imports.next()) |entry| fast_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
-        fast_root.link_libc = true;
-        const fast_tests = b.addTest(.{ .root_module = fast_root, .filters = &.{"GLiNER fast FP32"} });
-        const fast_run = ctx.addRunArtifact(fast_tests);
-        fast_run.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
-        ctx.step("test-gliner25-fast-f32", "Require CUDA and validate accurate Tensor Core projections").dependOn(&fast_run.step);
         const attention_root = b.createModule(.{ .root_source_file = ctx.path("src/test_gliner25_fp32_attention.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var imports = tests.root_module.import_table.iterator();
         while (imports.next()) |entry| attention_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
         attention_root.link_libc = true;
-        const attention_tests = b.addTest(.{ .root_module = attention_root, .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple }, .filters = &.{ "GLiNER FP32 attention", "GLiNER fast FP32", "GLiNER BF16 attention", "GLiNER BF16 projections", "GLiNER BF16 relative cache", "GLiNER BF16 bias", "GLiNER BF16 norm", "GLiNER CUDA long document", "gliner boundary shared pool stable ties", "GLiNER experimental banded", "GLiNER experimental parallel", "GLiNER shared pool", "GLiNER BF16 FFN", "GLiNER BF16 encoder upload", "GLiNER BF16 optional", "CUDA vendor cache descriptor destruction", "CUDA vendor captured GEMM", "BF16 deferred", "DeBERTa native bucketed relative", "GPU boundary request groups distinct ragged inputs within physical limits", "gliner boundary optimized required outputs preserve only requested record work", "embeddinggemma2 CUDA tuned BF16 GEMM caches and replays fresh inputs", "LightOnOCR3 CUDA bounded GEMM" } });
+        const attention_tests = b.addTest(.{ .root_module = attention_root, .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple }, .filters = &.{ "GLiNER FP32 attention", "GLiNER fast FP32", "GLiNER BF16 projections", "GLiNER CUDA long document", "gliner boundary shared pool stable ties", "GLiNER shared pool", "GLiNER BF16 encoder upload", "GLiNER BF16 optional", "CUDA vendor cache descriptor destruction", "CUDA vendor captured GEMM", "BF16 deferred", "DeBERTa native bucketed relative", "GPU boundary request groups distinct ragged inputs within physical limits", "gliner boundary optimized required outputs preserve only requested record work", "embeddinggemma2 CUDA tuned BF16 GEMM caches and replays fresh inputs", "LightOnOCR3 CUDA bounded GEMM" } });
         ctx.step("gliner25-fp32-attention-test-build", "Build focused GLiNER CUDA tests for a serialized GPU run").dependOn(&b.addInstallArtifact(attention_tests, .{}).step);
         const attention_run = ctx.addRunArtifact(attention_tests);
         attention_run.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
@@ -212,7 +204,9 @@ pub fn create(ctx: Context) Suite {
         .test_runner = runtime_filter_test_runner,
         .max_rss = tests.step.max_rss,
     });
-    ctx.step("check-inference-tests", "Type-check the inference tests without emitting a binary").dependOn(&test_check.step);
+    const check_tests_step = ctx.step("check-inference-tests", "Type-check the inference tests without emitting a binary (honors -Dtest-architectures)");
+    check_tests_step.dependOn(&test_check.step);
+    check_tests_step.dependOn(&@import("commands.zig").addArchConfigAudit(ctx).step);
 
     // Keep the standalone server's CLI and configuration parsing covered too.
     // `src/inference.zig` does not import `src/main.zig`, so tests declared by
@@ -351,7 +345,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const selected_test_filters = suite.selected_test_filters;
     const run_tests = suite.run_tests;
     const run_cli_tests = suite.run_cli_tests;
-    const quant_kernel_codegen_test_check = checks.codegen;
+    const tile_kernel_codegen_check = checks.codegen;
     const cuda_artifact_source_policy_check = checks.cuda_source;
     const run_quant_kernel_metal_runtime_check_tests = checks.metal_runtime;
     const run_bge_m3_e2e_bench_tests = checks.bge_benchmark;
@@ -410,7 +404,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     while (training_graph_imports.next()) |entry| training_graph_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     const training_graph_tests = b.addTest(.{
         .root_module = training_graph_root,
-        .filters = &.{ "plan compute", "primitive elementwise", "GLiDE CUDA vision", "GLiDE CUDA hybrid adjoints", "CUDA generic paged attention reads authoritative", "CUDA eager paged attention splits", "stateful: paged attention", "stateful: causal attention", "CompiledTrainSession", "seeded training", "recomputed training", "buildForwardGraph:", "qwen3_5", "decoder graph cache", "cached decoder graph preparation", "model program capture", "TracingCompute", "arena placement", "buffer plan", "EmbeddingGemma2 CUDA tape", "EmbeddingGemma2 projection", "EmbeddingGemma2 objective", "EmbeddingGemma2 checkpoint", "EmbeddingGemma2 SplitMix", "EmbeddingGemma2 optimizer", "EmbeddingGemma2 resident adapter", "packed Adam", "EG2 checkpoint", "owned staging", "CUDA command workspace", "layout planner" },
+        .filters = &.{ "plan compute", "primitive elementwise", "CUDA generic paged attention reads authoritative", "CUDA eager paged attention splits", "stateful: paged attention", "stateful: causal attention", "CompiledTrainSession", "seeded training", "recomputed training", "buildForwardGraph:", "qwen3_5", "decoder graph cache", "cached decoder graph preparation", "model program capture", "TracingCompute", "arena placement", "buffer plan", "EmbeddingGemma2 CUDA tape", "EmbeddingGemma2 projection", "EmbeddingGemma2 objective", "EmbeddingGemma2 checkpoint", "EmbeddingGemma2 SplitMix", "EmbeddingGemma2 optimizer", "EmbeddingGemma2 resident adapter", "packed Adam", "EG2 checkpoint", "owned staging", "CUDA command workspace", "layout planner" },
     });
     ctx.step("test-training-graph", "Check semantic plan capture, autodiff, buffer reuse and checkpoint layouts").dependOn(&ctx.addRunArtifact(training_graph_tests).step);
     const lifecycle_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_allocation_lifecycle.zig"), .target = ctx.target, .optimize = ctx.optimize });
@@ -623,7 +617,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         cancellation_e2e_step.dependOn(integration);
         if (selected_test_filters.len == 0) test_step.dependOn(cancellation_e2e_step);
     }
-    test_step.dependOn(&quant_kernel_codegen_test_check.step);
+    test_step.dependOn(&tile_kernel_codegen_check.step);
     test_step.dependOn(&cuda_artifact_source_policy_check.step);
     test_step.dependOn(&run_quant_kernel_metal_runtime_check_tests.step);
     test_step.dependOn(&run_tests.step);
@@ -653,7 +647,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     run_gliner25_cuda_tests.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
     const cuda_step = ctx.step("test-gliner25-cuda", "Run required-hardware GLiNER2.5 CUDA parity, optimizer and lifecycle tests");
     cuda_step.dependOn(&run_gliner25_cuda_tests.step);
-    cuda_step.dependOn(&quant_kernel_codegen_test_check.step);
+    cuda_step.dependOn(&tile_kernel_codegen_check.step);
     cuda_step.dependOn(&cuda_artifact_source_policy_check.step);
     // Serving qualification is separate from the optimizer/kernel gate above.
     // A passing run requires real pinned artifacts and the production policy;

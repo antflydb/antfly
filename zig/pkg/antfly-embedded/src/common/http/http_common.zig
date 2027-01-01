@@ -211,6 +211,18 @@ pub const HttpResponse = struct {
         return null;
     }
 
+    /// Select a singleton header carrying admission or completion evidence.
+    /// Duplicate values cannot serve as proof, even if the first one matches.
+    pub fn singleHeader(self: HttpResponse, name: []const u8) error{DuplicateHeader}!?[]const u8 {
+        var result: ?[]const u8 = null;
+        for (self.headers) |entry| {
+            if (!std.ascii.eqlIgnoreCase(entry.name, name)) continue;
+            if (result != null) return error.DuplicateHeader;
+            result = std.mem.trim(u8, entry.value, " \t\r\n");
+        }
+        return result;
+    }
+
     pub fn deinit(self: *HttpResponse, fallback_alloc: std.mem.Allocator) void {
         const alloc = self.owner_allocator orelse fallback_alloc;
         if (self.content_type) |content_type| alloc.free(content_type);

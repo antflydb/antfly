@@ -34,6 +34,13 @@ pub const Reader = enum {
 
     pub fn identify(bytes: []const u8) !Reader {
         const hash = model.digest(bytes);
+        for (std.enums.values(Reader)) |variant| {
+            if (std.mem.eql(u8, &hash, &variant.checkpointDigest())) return variant;
+        }
+        return error.UnrecognizedReader;
+    }
+
+    pub fn checkpointDigest(self: Reader) [64]u8 {
         const hashes = std.enums.EnumArray(Reader, []const u8).init(.{
             .general = "cbb1dc04720766a67ea1e009dd00012c2308d90290ce5ce7b7e530aade72092f",
             .qa = "6684d2a65c3dbc4be1414ccfb5db4061fbaff24b8145ee8efcdf38055be73ccf",
@@ -41,10 +48,7 @@ pub const Reader = enum {
             .pmv2 = "e10af1a94b685b69e8ae5f52f25ce3f1b3fc85c24f0638790ca7eefd585f27b4",
             .qwen = "3a7ec610dc29818c2aa29c3867d3be3e69908a191a94d0d6f0f416d564d3470e",
         });
-        for (std.enums.values(Reader)) |variant| {
-            if (std.mem.eql(u8, &hash, hashes.get(variant))) return variant;
-        }
-        return error.UnrecognizedReader;
+        return hashes.get(self)[0..64].*;
     }
 
     pub fn config(self: Reader) model.Config {
@@ -61,7 +65,7 @@ pub const Reader = enum {
     }
 
     /// Single unpadded query. Inputs and result are row-major F32.
-    pub fn read(self: Reader, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) ![]f32 {
+    pub fn readTensor(self: Reader, cache: *@import("../plan/root.zig").Cache, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) !ops.CT {
         const cfg = self.config();
         const d = cfg.embedding_dim;
         const n = docs.len / d;
@@ -76,13 +80,18 @@ pub const Reader = enum {
         const mask = try a.alloc(bool, n);
         defer a.free(mask);
         @memset(mask, false);
-        const y = try pipeline.forward(cb, a, cfg, .{
+        return pipeline.read(cache, cb, a, cfg, .{
             .documents = x,
             .question = q,
             .padding_mask = mask,
             .batch = 1,
             .num_documents = n,
-        }, null);
+        });
+    }
+
+    pub fn read(self: Reader, cache: *@import("../plan/root.zig").Cache, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) ![]f32 {
+        const cfg = self.config();
+        const y = try self.readTensor(cache, cb, a, docs, question);
         defer cb.free(y);
         const result = try cb.toFloat32(y, a);
         errdefer a.free(result);
@@ -96,11 +105,17 @@ pub const Reader = enum {
 /// PyTorch stores Q, K, V consecutively along the output axis, biases included.
 /// A sink takes ownership of the expanded F32 allocation on success.
 pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
+    return loadWithCheckpoint(a, bytes, null, sink);
+}
+
+pub fn loadWithCheckpoint(a: A, bytes: []const u8, checkpoint: ?[]const u8, sink: anytype) !Reader {
     const reader = try Reader.identify(bytes);
+    if (checkpoint != null and reader == .qwen) return error.ExpectedGemmarilla;
     const parsed = try safe.parseHeader(a, bytes);
     var header = parsed.header;
     defer header.deinit();
-    const payload = bytes[@intCast(parsed.data_offset)..];
+    const offset: usize = @intCast(parsed.data_offset);
+    const payload = if (checkpoint) |data| try @import("../models/gemmarilla_checkpoint.zig").verify(data, reader.checkpointDigest(), bytes[0..offset], bytes.len - offset) else bytes[offset..];
     var it = header.tensors.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -119,6 +134,11 @@ pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
                 try std.fmt.bufPrint(&buf, "{s}.{c}_proj.{s}", .{ name[0..pos], "qkv"[i], name[pos + ".in_proj_".len ..] })
             else
                 name;
+            // Saving uses the same Q/K/V boundaries in reverse.
+            if (comptime @hasDecl(@TypeOf(sink), "writeRange")) {
+                try sink.writeRange(key, offset + @as(usize, @intCast(t.data_start)) + i * stride, stride);
+                continue;
+            }
             const chunk = raw[i * stride ..][0..stride];
             const values = try a.alloc(f32, stride / @as(usize, if (t.dtype == .bf16) 2 else 4));
             errdefer a.free(values);
@@ -127,6 +147,9 @@ pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
             } else {
                 @memcpy(std.mem.sliceAsBytes(values), chunk);
             }
+            if (checkpoint != null) for (values) |v| {
+                if (!std.math.isFinite(v)) return error.NonfiniteReaderWeight;
+            };
             try sink.put(key, dims, values);
         }
     }
@@ -135,8 +158,10 @@ pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
 
 pub const NativeSink = struct {
     store: *native.WeightStore,
+    projection: ?@import("../models/gemmarilla_projection.zig").Adapter = null,
 
     pub fn put(self: NativeSink, name: []const u8, shape: []const i64, values: []f32) !void {
+        if (self.projection) |adapter| try adapter.apply(name, values);
         const a = self.store.allocator;
         const key = try a.dupe(u8, name);
         errdefer a.free(key);
@@ -178,12 +203,10 @@ pub fn prefill(cb: *const ops.ComputeBackend, a: A, cfg: gpt.Config, ids: []cons
     defer cb.free(weights);
     const text = try gpt.lookupScaledTokenEmbeddings(cb, a, cfg, weights, identity, ids.len, cfg.hidden_size);
     defer cb.free(text);
-    const rows = try cb.toFloat32(text, a);
-    defer a.free(rows);
-    @memcpy(rows[start * cfg.hidden_size ..][0..memory.len], memory);
-    // The decoder uses flat [tokens, hidden] matrices. CUDA fused residual
-    // addition requires the attention output and residual to have identical ranks.
-    const hidden = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(rows, &.{ @intCast(ids.len), 2560 }));
+    const memory_rows = try cb.fromFloat32Shape(memory, &.{ 16, 2560 });
+    defer cb.free(memory_rows);
+    const combined = try @import("memorilla_generation.zig").spliceRows(cb, a, text, memory_rows, ids.len, start, 16, cfg.hidden_size);
+    const hidden = try cb.ensureDeviceResidentOwned(combined);
     const ple = gpt.computePleVectors(cb, a, cfg, identity, hidden, ids.len) catch |err| {
         cb.free(hidden);
         return err;
@@ -193,4 +216,37 @@ pub fn prefill(cb: *const ops.ComputeBackend, a: A, cfg: gpt.Config, ids: []cons
     };
     defer cb.free(ple);
     return gpt.forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(cb, a, cfg, hidden, .{}, 1, ids.len, ctx, ple);
+}
+
+test "Gemmarilla plan splices memory while preserving text and PLE pad identities" {
+    const a = std.testing.allocator;
+    const plans = @import("../plan/root.zig");
+    var cpu = try plans.TestBackend.init(a);
+    defer cpu.deinit(a);
+    const plan = try plans.PlanCompute.create(a, cpu.cb, .{ .regions = .hidden });
+    defer plan.destroy();
+    const cb = plan.backend();
+    for ([_]usize{ 0, 1, 2 }) |start| {
+        var ids: [18]i64 = @splat(7);
+        @memset(ids[start..][0..16], 258880);
+        const identities = try promptIdentities(a, &ids);
+        defer a.free(identities);
+        plan.begin(plans.key("gemma-test-splice", &.{start}));
+        {
+            const base = try cb.fromFloat32Shape(&@as([36]f32, @splat(1.5)), &.{ 18, 2 });
+            defer cb.free(base);
+            const memory = try cb.fromFloat32Shape(&@as([32]f32, @splat(-0.25)), &.{ 16, 2 });
+            defer cb.free(memory);
+            const hidden = try @import("memorilla_generation.zig").spliceRows(&cb, a, base, memory, 18, start, 16, 2);
+            defer cb.free(hidden);
+            const rows = try cb.toFloat32(hidden, a);
+            defer a.free(rows);
+            for (identities, 0..) |id, i| {
+                const replaced = i >= start and i < start + 16;
+                try std.testing.expectEqual(@as(i64, if (replaced) 0 else 7), id);
+                try std.testing.expect(std.mem.allEqual(f32, rows[2 * i ..][0..2], if (replaced) -0.25 else 1.5));
+            }
+        }
+        try plan.end();
+    }
 }

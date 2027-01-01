@@ -46,6 +46,7 @@ pub const PolicyPins = std.AutoHashMapUnmanaged(u64, cohort.TableProof.Policy);
 pub const RecoverySource = struct {
     location: []const u8,
     connection: []const u8,
+    head: ?@import("backups.zig").ClusterBackupAttemptHead = null,
     plan_digest: ?[32]u8 = null,
 
     pub fn fromListed(alloc: std.mem.Allocator, job: cohort.Job) !RecoverySource {
@@ -58,6 +59,7 @@ pub const RecoverySource = struct {
         if (!std.mem.eql(u8, job.location, self.location) or
             !std.mem.eql(u8, job.connection, self.connection)) return error.BackupCohortChanged;
         if (self.plan_digest) |expected| if (!std.mem.eql(u8, &expected, &digest)) return error.BackupCohortChanged;
+        if (self.head) |head| if (!std.mem.eql(u8, head.attempt_id, job.attempt_id)) return error.BackupCohortChanged;
     }
 };
 
@@ -133,7 +135,16 @@ pub fn Session(comptime Source: type) type {
                     @import("antfly_platform").time.sleepNs(@as(u64, delay_ms) * std.time.ns_per_ms);
                 }
                 request.ensureActive() catch return failure;
-                var current = (load(alloc, source, read, write, request, id) catch return failure) orelse {
+                var current = (load(alloc, source, read, write, request, id) catch |err| {
+                    // The successor may have the checkpoint before its read
+                    // barrier is ready. Only repeat the observation. A corrupt
+                    // record or a lost grant must never authorize another CAS.
+                    if (@import("../metadata/authority.zig").isRetryableError(err)) continue;
+                    switch (@as(anyerror, err)) {
+                        error.RemoteUnavailable, error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded => continue,
+                        else => return failure,
+                    }
+                }) orelse {
                     if (prior == null) continue;
                     return failure;
                 };
@@ -209,19 +220,24 @@ pub fn Session(comptime Source: type) type {
                 .native => .native,
                 .portable => .portable,
             }, .location = location, .connection = connection, .tables = proofs.items, .state = .{ .phase = if (owners.items.len == 0) .exporting else .freezing, .metadata_digest = digest, .owners = owners.items } };
+            return submitAdmission(alloc, source, read, write, request, job);
+        }
+
+        fn submitAdmission(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, job: cohort.Job) !Self {
             try job.validate();
-            const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
-            const result = writeCheckpoint(source, alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request, job.state.phase);
-            var outcome: anyerror = error.BackupCohortChanged;
-            var current = if (result) |_|
-                (load(alloc, source, read, write, request, id) catch return error.MetadataMutationOutcomeUnknown) orelse return error.MetadataMutationOutcomeUnknown
-            else |err| recovery: {
-                if (err != error.MetadataMutationOutcomeUnknown and err != error.BackupCohortChanged) return err;
-                outcome = err;
-                break :recovery try observe(source, alloc, read, write, request, id, null, err);
+            const digest = try job.planDigest(alloc);
+            const encoded = try std.json.Stringify.valueAlloc(alloc, job, .{});
+            defer alloc.free(encoded);
+            const result = writeCheckpoint(source, alloc, .{ .job_id = job.id, .expected_revision = 0, .value = encoded }, request, job.state.phase);
+            const failure: ?anyerror = if (result) null else |err| switch (err) {
+                error.MetadataMutationOutcomeUnknown, error.BackupCohortChanged => err,
+                else => return err,
             };
+            // Even an acknowledged admission needs the current progress, which
+            // may be served by another voter. Keep the original attempt identity.
+            var current = try observe(source, alloc, read, write, request, job.id, null, failure orelse error.MetadataMutationOutcomeUnknown);
             errdefer current.deinit();
-            if (!std.mem.eql(u8, &current.plan_digest, &try job.planDigest(a))) return outcome;
+            if (!std.mem.eql(u8, &current.plan_digest, &digest)) return failure orelse error.BackupCohortChanged;
             return current;
         }
 
@@ -669,12 +685,15 @@ test "backup cohort discovery pins the repository and plan across concurrent pro
         .state = .{ .phase = .exporting, .metadata_digest = @splat(2), .owners = &.{} },
     };
     const listed = try RecoverySource.fromListed(a, job);
-    const head: RecoverySource = .{ .location = job.location, .connection = job.connection };
+    const head: RecoverySource = .{ .location = job.location, .connection = job.connection, .head = .{ .attempt_id = job.attempt_id, .generation = 2, .state = .failed } };
     job.revision += 1;
     job.state.phase = .publishing;
     const current = try job.planDigest(a);
     try listed.requireCurrent(job, current);
     try head.requireCurrent(job, current);
+    job.attempt_id = "replacement";
+    try std.testing.expectError(error.BackupCohortChanged, head.requireCurrent(job, current));
+    job.attempt_id = "original";
     job.location = "file:///other";
     try std.testing.expectError(error.BackupCohortChanged, head.requireCurrent(job, current));
     job.location = listed.location;
@@ -694,17 +713,23 @@ test "backup cohort ambiguous publication requires exact durable state without r
         reads_count: usize = 0,
         observed: ?cohort.Job = null,
         delayed: ?cohort.Job = null,
-        failure: anyerror = error.MetadataMutationOutcomeUnknown,
+        read_failure: ?anyerror = null,
+        failure: ?anyerror = error.MetadataMutationOutcomeUnknown,
+        expected_revision: u64 = 7,
 
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
             self.writes_count += 1;
-            try std.testing.expectEqual(@as(u64, 7), req.expected_revision);
-            return self.failure;
+            try std.testing.expectEqual(self.expected_revision, req.expected_revision);
+            if (self.failure) |err| return err;
         }
 
         fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
             self.reads_count += 1;
             try std.testing.expectEqual(@as(u64, 1), id);
+            if (self.read_failure) |err| {
+                self.read_failure = null;
+                return err;
+            }
             const observed = self.observed orelse return null;
             if (self.delayed) |next_job| self.observed = next_job;
             return try std.json.Stringify.valueAlloc(alloc, observed, .{});
@@ -753,11 +778,41 @@ test "backup cohort ambiguous publication requires exact durable state without r
     fake.failure = error.MetadataMutationOutcomeUnknown;
     fake.delayed = fake.observed;
     fake.observed = job;
+    // The replacement voter can be reachable before its catalog is readable.
+    // It then observes the predecessor before the publishing CAS becomes visible.
+    fake.read_failure = error.MetadataSnapshotUnavailable;
     try session.exported();
     try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
     try std.testing.expectEqual(.publishing, session.parsed.value.state.phase);
     try std.testing.expectEqual(@as(usize, 6), fake.writes_count);
-    try std.testing.expectEqual(@as(usize, 12), fake.reads_count);
+    try std.testing.expectEqual(@as(usize, 13), fake.reads_count);
     fake.observed.?.id = 2;
     try std.testing.expectError(error.InvalidBackupCohort, Session(*Fake).load(a, &fake, undefined, undefined, .{}, 1));
+
+    var initial = job;
+    initial.revision = 1;
+    for ([_]?anyerror{ null, error.MetadataMutationOutcomeUnknown }) |reply| {
+        var cold: Fake = .{
+            .failure = reply,
+            .expected_revision = 0,
+            .read_failure = error.MetadataLinearizableReadTimeout,
+            .observed = initial,
+        };
+        var admitted = try Session(*Fake).submitAdmission(a, &cold, undefined, undefined, .{}, initial);
+        defer admitted.deinit();
+        try std.testing.expectEqualStrings(initial.attempt_id, admitted.parsed.value.attempt_id);
+        try std.testing.expectEqual(@as(usize, 1), cold.writes_count);
+        try std.testing.expectEqual(@as(usize, 2), cold.reads_count);
+
+        cold.observed.?.attempt_id = "other";
+        try std.testing.expectError(reply orelse error.BackupCohortChanged, Session(*Fake).submitAdmission(a, &cold, undefined, undefined, .{}, initial));
+        try std.testing.expectEqual(@as(usize, 2), cold.writes_count);
+        try std.testing.expectEqual(@as(usize, 3), cold.reads_count);
+
+        cold.observed = initial;
+        cold.read_failure = error.Forbidden;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Session(*Fake).submitAdmission(a, &cold, undefined, undefined, .{}, initial));
+        try std.testing.expectEqual(@as(usize, 3), cold.writes_count);
+        try std.testing.expectEqual(@as(usize, 4), cold.reads_count);
+    }
 }

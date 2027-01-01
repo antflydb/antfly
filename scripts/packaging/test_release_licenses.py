@@ -27,10 +27,90 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from zig.tools import linux_executable_link, server_link_map
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReleaseLicenseTests(unittest.TestCase):
+    def test_linux_linker_paths_are_not_shell_quoted(self):
+        cache = "/tmp/project cache"
+        obj = "/work/user's sources/provider.o"
+        args = ["ld.lld", "-o", cache + "/provisional", cache + "/crt.o", obj]
+        self.assertEqual(
+            linux_executable_link.linker_args(" ".join(args), [obj, cache]), args
+        )
+
+    def test_mapped_server_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "linked"
+            binary.write_bytes(b"stripped")
+            binary.chmod(0o755)
+            staged, symbols, link_map = (
+                root / "server",
+                root / "symbols",
+                root / "antfly.map",
+            )
+            command = [
+                "bash",
+                ROOT / "scripts/packaging/stage_server_symbols.sh",
+                "x86_64-linux-musl",
+                binary,
+                staged,
+                symbols,
+                "true",
+                link_map,
+            ]
+            raw = root / "raw"
+            raw.write_text(
+                "  10 10 4 16 /build/provider.a(owner.o):(.text..Lstorage.db.open)\n"
+                "  14 14 8 16 /build/provider.a(owner.o):(.rodata.str1)\n"
+            )
+            server_link_map.save_map(
+                binary, raw, link_map, server_link_map.elf_functions
+            )
+            subprocess.run(command, check=True)
+            self.assertEqual(staged.read_bytes(), binary.read_bytes())
+            self.assertFalse((symbols / "antfly").exists())
+            lines = (symbols / "antfly.map").read_text().splitlines()
+            self.assertEqual(lines[:-1], ["10 14 .Lstorage.db.open"])
+            self.assertEqual(
+                server_link_map.lookup(lines, 0x13), ".Lstorage.db.open + 0x3"
+            )
+            self.assertIsNone(server_link_map.lookup(lines, 0x14))
+            for bad in (
+                "",
+                lines[0] + "\n",
+                lines[0] + "\n# sha256 stale functions 1",
+                lines[0] + "\n" + lines[1].replace("functions 1", "functions 2"),
+                "10 14 main\n" + lines[1],
+                "14 10 .Lstorage.db.open\n" + lines[1],
+            ):
+                link_map.write_text(bad)
+                self.assertNotEqual(
+                    subprocess.run(
+                        command, check=False, capture_output=True
+                    ).returncode,
+                    0,
+                )
+
+    def test_macho_map_keeps_only_live_code(self):
+        lines = [
+            "# Sections:",
+            "0x1000 0x100 __TEXT __text",
+            "# Symbols:",
+            "0x1000 0x000 [  2] _alias",
+            "0x1000 0x020 [  2] l_storage.db.read",
+            "0x1300 0x008 [  2] FDE for: l_storage.db.read",
+            "# Dead Stripped Symbols:",
+            "0x1020 0x004 [  3] _unused",
+        ]
+        self.assertEqual(
+            list(server_link_map.macho_functions(lines)),
+            [(0x1000, 32, "l_storage.db.read")],
+        )
+
     @unittest.skipUnless(
         all(
             shutil.which(tool)
@@ -113,6 +193,7 @@ class ReleaseLicenseTests(unittest.TestCase):
                         "--product",
                         product,
                     ],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -140,6 +221,7 @@ class ReleaseLicenseTests(unittest.TestCase):
                     str(tools / "out"),
                 ],
                 env={**os.environ, "PATH": str(tools)},
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -176,6 +258,7 @@ class ReleaseLicenseTests(unittest.TestCase):
             )
             (root / "zig/tools").mkdir(parents=True)
             (root / "zig/pkg/inference").mkdir(parents=True)
+            (root / "zig/build.zig").write_text('"server-link-map"')
             (root / "zig/tools/run_bounded_zig_build.py").write_text(
                 "import json, os, sys\n"
                 "from pathlib import Path\n"
@@ -200,6 +283,10 @@ class ReleaseLicenseTests(unittest.TestCase):
                 "    path.parent.mkdir(parents=True, exist_ok=True)\n"
                 "    path.write_text('fixture artifact\\n')\n"
                 "    path.chmod(0o755)\n"
+                "if '-Dserver-link-map=true' in args:\n"
+                "    import hashlib\n"
+                "    digest = hashlib.sha256((prefix / 'bin/antfly').read_bytes()).hexdigest()\n"
+                "    (prefix / 'antfly.map').write_text(f'10 20 .Lstorage.db.open\\n# sha256 {digest} functions 1\\n')\n"
             )
             probe_zig = os.environ.get("RELEASE_CACHE_PROBE_ZIG")
             if probe_zig:
@@ -302,6 +389,7 @@ pub fn build(b: *std.Build) void {
                 if compile_failed:
                     break  # Later cases require this first provider/cache to exist.
                 with self.subTest(product=product, target=target):
+                    mapped = product == "server" and "linux" in target
                     built = subprocess.run(
                         [
                             "bash",
@@ -328,8 +416,12 @@ pub fn build(b: *std.Build) void {
                             **os.environ,
                             "PATH": f"{tools}:{os.environ['PATH']}",
                             "RUNNER_TEMP": str(root / "build"),
+                            "ANTFLY_RELEASE_SYMBOLS_DIR": str(root / "private")
+                            if mapped
+                            else "",
                             "SOURCE_DATE_EPOCH": "0",
                         },
+                        check=False,
                         capture_output=True,
                         text=True,
                     )
@@ -354,6 +446,11 @@ pub fn build(b: *std.Build) void {
                     self.assertFalse(
                         any(arg.startswith("-Dapple-ocr=") for arg in args)
                     )
+                    self.assertEqual(mapped, "-Dserver-link-map=true" in args)
+                    if mapped:
+                        self.assertIn("-Dstrip=true", args)
+                        self.assertTrue((root / "private/antfly.map").is_file())
+                        self.assertFalse((root / "private/antfly").exists())
                     self.assertNotIn("--max-rss-cap", args)
                     project_cache = Path(args[args.index("--cache-dir") + 1])
                     self.assertEqual(project_cache, root / ".zig-cache/release")
@@ -374,6 +471,7 @@ pub fn build(b: *std.Build) void {
                         )
                     compiled_targets.add(target)
                     with tarfile.open(root / "out" / (product + ".tar.gz")) as archive:
+                        self.assertNotIn("./antfly.map", archive.getnames())
                         self.assertNotIn("./grepaf", archive.getnames())
                         self.assertNotIn("./antfly-grep", archive.getnames())
                         self.assertFalse(

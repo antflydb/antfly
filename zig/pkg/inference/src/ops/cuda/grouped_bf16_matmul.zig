@@ -57,6 +57,10 @@ pub const Module = struct {
         row_offset: usize,
         /// The staged schedule (`quant_matmul.GroupedBf16.staged`).
         staged: bool = false,
+        /// The paired canvas schedule (`quant_matmul.GroupedBf16.paired`):
+        /// two consecutive 64-row tiles of an expert a 256-thread block,
+        /// bit-identical to the unstaged 64-row tiles. Ignored when staged.
+        paired: bool = false,
     };
 
     /// Tile y of the grouping multiplies its gathered input rows (route /
@@ -79,7 +83,8 @@ pub const Module = struct {
         var offset_u32: u32 = @intCast(r.row_offset);
         var per_input_u32: u32 = @intCast(r.routes_per_input);
         var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &out_u32, &source_u32, &offset_u32, &per_input_u32 };
-        try self.program.launch(ctx, if (r.staged) .bf16_staged else .bf16, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), 128, &args);
+        const entry: Program.Entry = if (r.staged) .bf16_staged else if (r.paired) .bf16_paired else .bf16;
+        try self.program.launch(ctx, entry, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), if (entry == .bf16_paired) 256 else 128, &args);
     }
 
     /// The tile schedule of `run` over a grouping, for the fused pair.

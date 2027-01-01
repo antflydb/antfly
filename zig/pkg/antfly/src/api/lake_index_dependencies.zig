@@ -110,7 +110,7 @@ fn canonical(a: A, value: *V) anyerror!void {
     switch (value.*) {
         .object => |*obj| {
             const names = try a.dupe([]const u8, obj.keys());
-            std.mem.sort([]const u8, names, {}, struct {
+            std.mem.sortUnstable([]const u8, names, {}, struct {
                 fn less(_: void, l: []const u8, r: []const u8) bool {
                     return std.mem.lessThan(u8, l, r);
                 }

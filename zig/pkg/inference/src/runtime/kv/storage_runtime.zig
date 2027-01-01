@@ -957,6 +957,16 @@ pub const KvStorageRuntime = struct {
         try self.releaseSequenceByIndex(idx, current);
     }
 
+    /// The CUDA device capacity a request reserved for its whole length
+    /// (`reserveDeviceTokenCapacity`), or null where it set none: none of
+    /// its writes reach past it.
+    pub fn deviceCapacityLimitTokens(self: *const KvStorageRuntime, sequence_id: SequenceId) ?usize {
+        const idx = sequenceIndex(sequence_id) orelse return null;
+        if (idx >= self.sequences.items.len or !self.sequences.items[idx].active) return null;
+        const limit = self.sequences.items[idx].device_capacity_limit_tokens;
+        return if (limit == 0) null else limit;
+    }
+
     pub fn tokenCount(self: *const KvStorageRuntime, sequence_id: SequenceId) ?usize {
         const idx = sequenceIndex(sequence_id) orelse return null;
         if (idx >= self.sequences.items.len) return null;

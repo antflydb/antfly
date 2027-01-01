@@ -54,6 +54,130 @@ test "pg spool artifact shared mount requires provisioned incarnation and shares
     try std.testing.expectError(error.PgSpoolStorageUnsupported, successor.sharedSpoolArtifactStore(namespace, .{}));
 }
 
+test "pg spool artifact encrypted live mount rejects detached roots and replaced inventory and resumes the same fences" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/spool", .{temp.sub_path});
+    defer a.free(path);
+    try temp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const keyring = try temp.dir.realPathFileAlloc(io, "keyring", a);
+    defer a.free(keyring);
+    const namespace = try FsStore.provisionReplicationSpool(a, path, keyring);
+    var fs = try FsStore.openReplicationSpool(a, path, keyring);
+    defer fs.deinit();
+    const floors = "spool/.upload-fences-v1/floors";
+    // Cold activation and audit must not recreate a protected fence history.
+    try temp.dir.rename(floors, temp.dir, "saved", io);
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, fs.sharedSpoolArtifactStore(namespace, .none));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, fs.verifySpoolIdentity(io, namespace));
+    try std.testing.expectError(error.ArtifactUploadFenceCorrupt, fs.existingSpoolIdentity(io));
+    try std.testing.expectError(error.FileNotFound, temp.dir.access(io, floors, .{}));
+    try temp.dir.rename("saved", temp.dir, floors, io);
+
+    var store = try fs.sharedSpoolArtifactStore(namespace, .none);
+    const registry = adapter.Registry{ .store = store, .io = io };
+    const request = @import("antfly_local_sources").api_operation.RequestContext{};
+    var mismatched = registry;
+    mismatched.store.namespace_identity.?[0] ^= 1;
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, mismatched.requireAvailable(true, request));
+    // The live guard must not need the key provider after opening.
+    try temp.dir.deleteFile(io, "keyring");
+    const old = try artifacts.UploadScope.forPublication(@splat(42), 1, io);
+    const fresh = try artifacts.UploadScope.forPublication(old.domain, 2, io);
+    var payload = try store.putScoped(old, "committed", .none);
+    defer payload.deinit(a);
+    try store.retireScopedUploads(old.domain, 1, .none);
+    try temp.dir.rename("spool", temp.dir, "detached", io);
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, registry.requireAvailable(true, request));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.putScoped(fresh, "detached", .none));
+    try std.testing.expectError(error.FileNotFound, temp.dir.access(io, "spool", .{}));
+    try temp.dir.createDir(io, "spool", .default_dir);
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, registry.requireAvailable(true, request));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.putScoped(fresh, "replacement", .none));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.retireScopedUploads(old.domain, 2, .none));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.scopedUploadsReclaimed(old, .none));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.getAlloc(payload.artifact_id));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.delete(payload.artifact_id));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.retentionWitness(old, .none));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.retainedClosure(payload.artifact_id, .none));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.sealClosures(.none));
+    // deleteDir succeeds only if no operation provisioned files on the replacement.
+    try temp.dir.deleteDir(io, "spool");
+    // Even the original marker, keys and fencing directories cannot authorize
+    // a different payload root on a live handle.
+    try temp.dir.createDir(io, "spool", .default_dir);
+    inline for (.{ "artifact.key", "artifact.key.lock", ".upload-inventory", ".upload-fences-v1" }) |entry| {
+        try temp.dir.rename("detached/" ++ entry, temp.dir, "spool/" ++ entry, io);
+    }
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, registry.requireAvailable(true, request));
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.putScoped(fresh, "other root", .none));
+    inline for (.{ "artifact.key", "artifact.key.lock", ".upload-inventory", ".upload-fences-v1" }) |entry| {
+        try temp.dir.rename("spool/" ++ entry, temp.dir, "detached/" ++ entry, io);
+    }
+    try temp.dir.deleteDir(io, "spool");
+    try temp.dir.rename("detached", temp.dir, "spool", io);
+    try registry.requireAvailable(true, request);
+    const bytes = try store.getAlloc(payload.artifact_id);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("committed", bytes);
+
+    const marker = "spool/.upload-inventory/.spool-identity-v1";
+    const encoded = try temp.dir.readFileAlloc(io, marker, a, .limited(69));
+    defer a.free(encoded);
+    try temp.dir.writeFile(io, .{ .sub_path = marker, .data = "corrupt" });
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, registry.requireAvailable(true, request));
+    try temp.dir.writeFile(io, .{ .sub_path = marker, .data = encoded });
+    for ([_][]const u8{ "spool/.upload-inventory", "spool/.upload-fences-v1/locks", floors }) |member| {
+        try temp.dir.rename(member, temp.dir, "saved", io);
+        try temp.dir.createDir(io, member, .default_dir);
+        // Even a copy of the exact namespace cannot replace the live inventory.
+        const inventory = std.mem.eql(u8, member, "spool/.upload-inventory");
+        if (inventory) try temp.dir.writeFile(io, .{ .sub_path = marker, .data = encoded });
+        try std.testing.expectError(error.PgSpoolStorageUnsupported, registry.requireAvailable(true, request));
+        try std.testing.expectError(error.PgSpoolStorageUnsupported, store.putScoped(old, "delayed", .none));
+        if (inventory) try temp.dir.deleteFile(io, marker);
+        try temp.dir.deleteDir(io, member);
+        try temp.dir.rename("saved", temp.dir, member, io);
+        try registry.requireAvailable(true, request);
+        try std.testing.expectError(error.ArtifactUploadAttemptRetired, store.putScoped(old, "delayed", .none));
+    }
+
+    // Detach after staging but before the retirement rename. Cleanup must
+    // target the original handle, and the failed retirement must not advance.
+    const Detach = struct {
+        dir: std.Io.Dir,
+        pending: []const u8,
+        detached: bool = false,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.detached) return;
+            self.dir.access(std.testing.io, self.pending, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            try self.dir.rename("spool", self.dir, "detached", std.testing.io);
+            try self.dir.createDir(std.testing.io, "spool", .default_dir);
+            self.detached = true;
+        }
+    };
+    const pending = try std.fmt.allocPrint(a, "{s}/{s}.pending-v2", .{ floors, std.fmt.bytesToHex(&old.domain, .lower) });
+    defer a.free(pending);
+    var detach = Detach{ .dir = temp.dir, .pending = pending };
+    try std.testing.expectError(error.PgSpoolStorageUnsupported, store.retireScopedUploads(old.domain, 2, .{ .ptr = &detach, .check_fn = Detach.check }));
+    try std.testing.expect(detach.detached);
+    try temp.dir.deleteDir(io, "spool");
+    try temp.dir.rename("detached", temp.dir, "spool", io);
+    try std.testing.expectError(error.FileNotFound, temp.dir.access(io, pending, .{}));
+    try std.testing.expectError(error.ArtifactUploadAttemptRetired, store.putScoped(old, "delayed", .none));
+    var next = try store.putScoped(fresh, "resumed", .none);
+    defer next.deinit(a);
+}
+
 test "pg spool artifact adapter persists verified pages closure and exact replay across reopen" {
     const a = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});

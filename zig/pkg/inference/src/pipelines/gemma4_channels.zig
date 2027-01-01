@@ -88,6 +88,11 @@ pub const Projection = struct {
                         self.thought_end = i;
                         self.public_start = i + 1;
                         self.stage = .public;
+                    } else if (token == self.channel_start and i > 0) {
+                        // A repeated <|channel> inside the header opens
+                        // nothing: block diffusion can commit the opener
+                        // again in place of the header's newline
+                        // (`<|channel>thought<|channel><channel|>The ...`).
                     } else if (token == self.channel_start or token == self.turn_end) {
                         self.stage = .closed;
                     } else {
@@ -134,6 +139,7 @@ pub const Projection = struct {
 };
 
 test "canonical Gemma4 projection preserves public answers and hides thoughts across every stream split" {
+    try built_architectures.skipUnless(.gpt);
     const header = [_]i32{ 100, 101, 102 };
     const cases = [_]struct { tokens: []const i64, answer: []const i64, thought: []const i64, private: bool = false }{
         .{ .tokens = &.{ 7, 8, 104 }, .answer = &.{ 7, 8 }, .thought = &.{} },
@@ -149,6 +155,10 @@ test "canonical Gemma4 projection preserves public answers and hides thoughts ac
         // (vLLM's text there also lacks the newline).
         .{ .tokens = &.{ 100, 101, 103, 103, 7, 8, 104 }, .answer = &.{ 7, 8 }, .thought = &.{} },
         .{ .tokens = &.{ 100, 101, 102, 103, 103, 7 }, .answer = &.{7}, .thought = &.{} },
+        // The opener committed again in place of the newline: DiffusionGemma's
+        // served ids for a 31,770-token prompt were 100, 45518, 100, 101, 818
+        // (vLLM's text for the same prompt opens the answer).
+        .{ .tokens = &.{ 100, 101, 100, 103, 7, 8, 104 }, .answer = &.{ 7, 8 }, .thought = &.{} },
         .{ .tokens = &.{ 7, 103, 8 }, .answer = &.{7}, .thought = &.{} },
         .{ .tokens = &.{ 100, 101, 103, 7, 8, 104 }, .answer = &.{ 7, 8 }, .thought = &.{} },
         .{ .tokens = &.{ 100, 103, 7 }, .answer = &.{7}, .thought = &.{} },
@@ -170,3 +180,5 @@ test "canonical Gemma4 projection preserves public answers and hides thoughts ac
         try std.testing.expectEqualSlices(i64, case.answer, buffered.publicTokens(case.tokens));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

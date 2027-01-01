@@ -67,13 +67,11 @@ pub const DenseLt = struct {
             .allocator = allocator,
             .enabled_ = false,
             .workspace_bytes = 0,
-            .min_ops = platform.env.getenvUsize("ANTFLY_CUDA_CUBLASLT_MIN_OPS") orelse default_min_ops,
+            .min_ops = default_min_ops,
         };
-        if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_CUBLASLT_MATMUL")) return self;
         if (!libraries.hasCublasLt()) return self;
 
-        const workspace_mb = platform.env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") orelse
-            default_workspace_mb;
+        const workspace_mb = default_workspace_mb;
         const workspace_bytes = std.math.mul(usize, workspace_mb, 1024 * 1024) catch |err| {
             if (libraries.policy == .required) return err;
             return self;
@@ -287,7 +285,8 @@ pub const DenseLt = struct {
         var max_workspace = self.workspace_bytes;
         if (fns.preferenceSetAttribute(pref, libraries_mod.CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, @sizeOf(usize)) != libraries_mod.CUBLAS_STATUS_SUCCESS) return error.CublasLtFallback;
 
-        var result: [1]libraries_mod.CublasLtMatmulHeuristicResult = undefined;
+        // Zeroed: the plan launches with the algorithm bytes cuBLASLt leaves unwritten.
+        var result: [1]libraries_mod.CublasLtMatmulHeuristicResult = .{std.mem.zeroes(libraries_mod.CublasLtMatmulHeuristicResult)};
         var count: c_int = 0;
         const status = fns.matmulAlgoGetHeuristic(handle, op_desc, a_desc, b_desc, c_desc, d_desc, pref, 1, &result, &count);
         if (status != libraries_mod.CUBLAS_STATUS_SUCCESS or count <= 0) return error.CublasLtFallback;

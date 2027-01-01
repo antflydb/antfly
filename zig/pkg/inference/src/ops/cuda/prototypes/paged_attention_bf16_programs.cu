@@ -17,13 +17,13 @@
 #include <math.h>
 #include <stdint.h>
 
-struct LightOnAttentionPage {
+struct PagedAttentionPage {
   uint32_t tokens;
   uint32_t query_position;
   uint32_t block_count;
   uint32_t block_offset;
 };
-struct LightOnAttentionParams {
+struct PagedAttentionParams {
   const float *q;
   const __half *k;
   const __half *v;
@@ -39,30 +39,30 @@ struct LightOnAttentionParams {
   uint32_t page_size;
   uint32_t row_values;
   uint32_t capacity;
-  LightOnAttentionPage pages[64];
+  PagedAttentionPage pages[64];
   uint32_t blocks[4096];
   const uint32_t *graph_progress;
   uint32_t graph_step;
   uint32_t page_table_offset;
 };
-static_assert(sizeof(LightOnAttentionPage) == 16, "page ABI");
-static_assert(sizeof(LightOnAttentionParams) == 17520, "packet ABI");
+static_assert(sizeof(PagedAttentionPage) == 16, "page ABI");
+static_assert(sizeof(PagedAttentionParams) == 17520, "packet ABI");
 
-struct LightOnAttentionPageTable {
-  LightOnAttentionPage pages[64];
+struct PagedAttentionPageTable {
+  PagedAttentionPage pages[64];
   uint32_t blocks[4096];
 };
-static_assert(sizeof(LightOnAttentionPageTable) == 17408, "page table ABI");
+static_assert(sizeof(PagedAttentionPageTable) == 17408, "page table ABI");
 
-__device__ __forceinline__ const LightOnAttentionPageTable *device_page_table(
-    const LightOnAttentionParams &p) {
+__device__ __forceinline__ const PagedAttentionPageTable *device_page_table(
+    const PagedAttentionParams &p) {
   return p.page_table_offset == 0 ? nullptr :
-      reinterpret_cast<const LightOnAttentionPageTable *>(
+      reinterpret_cast<const PagedAttentionPageTable *>(
           reinterpret_cast<const char *>(p.graph_progress) + p.page_table_offset);
 }
 
-__device__ __forceinline__ bool valid_page(const LightOnAttentionParams &p,
-                                           const LightOnAttentionPage &page,
+__device__ __forceinline__ bool valid_page(const PagedAttentionParams &p,
+                                           const PagedAttentionPage &page,
                                            uint32_t delta) {
   if (p.page_size == 0 || page.tokens == 0 || page.block_count == 0 ||
       page.block_offset > 4096 || page.block_count > 4096 - page.block_offset)
@@ -84,7 +84,7 @@ return;
 // Each page owns an exclusive writable tail. Host validation proves bounds,
 // physical capacity and non-aliasing before a single suffix is changed.
 template <unsigned Positions>
-__device__ __forceinline__ void write_paged_suffix(const LightOnAttentionParams &p) {
+__device__ __forceinline__ void write_paged_suffix(const PagedAttentionParams &p) {
   const uint32_t row = blockIdx.y, item = row / Positions;
   const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
   if (item >= p.items || d >= p.row_values)
@@ -108,12 +108,12 @@ __device__ __forceinline__ void write_paged_suffix(const LightOnAttentionParams 
   const_cast<__half *>(p.v)[destination] = __float2half_rn(p.new_v[source]);
 }
 
-extern "C" __global__ void lighton_attention_write_suffix(
-    const __grid_constant__ LightOnAttentionParams p) {
+extern "C" __global__ void antfly_paged_kv_write_f32_f16(
+    const __grid_constant__ PagedAttentionParams p) {
   write_paged_suffix<1>(p);
 }
 extern "C" __global__ void antfly_paged_kv_write_pair_f32_f16(
-    const __grid_constant__ LightOnAttentionParams p) {
+    const __grid_constant__ PagedAttentionParams p) {
   write_paged_suffix<2>(p);
 }
 
@@ -131,7 +131,7 @@ __device__ __forceinline__ float warp_max(float x) {
 // Small cohorts retain four warps per query head to fill the device.
 template <unsigned Chunk>
 __device__ __forceinline__ void
-attention_chunks(const LightOnAttentionParams &p) {
+attention_chunks(const PagedAttentionParams &p) {
   const uint32_t head = blockIdx.x;
   const uint32_t item = blockIdx.y / p.chunks;
   const uint32_t chunk = blockIdx.y % p.chunks;
@@ -258,7 +258,7 @@ __device__ __forceinline__ void load_half8(const __half *src, float (&out)[8]) {
 
 template <unsigned Chunk, unsigned Positions = 1>
 __device__ __forceinline__ void
-attention_grouped_chunks(const LightOnAttentionParams &p) {
+attention_grouped_chunks(const PagedAttentionParams &p) {
   const unsigned item = blockIdx.y / p.chunks, chunk = blockIdx.y % p.chunks;
   const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5,
                  kh = blockIdx.x, head = kh * 4 + (Positions == 1 ? warp : warp % 4);
@@ -364,11 +364,11 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
 }
 
 extern "C" __global__ void
-lighton_attention_chunks(const __grid_constant__ LightOnAttentionParams p) {
+antfly_paged_attention_chunks32_d256(const __grid_constant__ PagedAttentionParams p) {
   attention_chunks<32>(p);
 }
 extern "C" __global__ void
-lighton_attention_chunks128(const __grid_constant__ LightOnAttentionParams p) {
+antfly_paged_attention_chunks128_d256(const __grid_constant__ PagedAttentionParams p) {
   attention_chunks<128>(p);
 }
 
@@ -435,7 +435,7 @@ antfly_paged_attention_combine_partials_d256(const __grid_constant__ AttentionCo
 
 // One ordered stream operation advances both graph steps and all M-RoPE axes.
 extern "C" __global__ void
-lighton_graph_advance(uint32_t *positions, uint32_t *progress, uint32_t count) {
+antfly_decode_graph_advance_positions(uint32_t *positions, uint32_t *progress, uint32_t count) {
   if (blockIdx.x != 0 || blockDim.x != 512 || count == 0 || count > 384)
     return;
   if (threadIdx.x < count)
@@ -444,17 +444,17 @@ lighton_graph_advance(uint32_t *positions, uint32_t *progress, uint32_t count) {
     *progress += 1;
 }
 
-extern "C" __global__ void lighton_attention_grouped_chunks32(
-    const __grid_constant__ LightOnAttentionParams p) {
+extern "C" __global__ void antfly_paged_gqa4_chunks32_d256(
+    const __grid_constant__ PagedAttentionParams p) {
   attention_grouped_chunks<32>(p);
 }
-extern "C" __global__ void lighton_attention_grouped_chunks128(
-    const __grid_constant__ LightOnAttentionParams p) {
+extern "C" __global__ void antfly_paged_gqa4_chunks128_d256(
+    const __grid_constant__ PagedAttentionParams p) {
   attention_grouped_chunks<128>(p);
 }
 
 extern "C" __global__ void antfly_paged_gqa_pair_chunks32_d256(
-    const __grid_constant__ LightOnAttentionParams p) {
+    const __grid_constant__ PagedAttentionParams p) {
   attention_grouped_chunks<32, 2>(p);
 }
 

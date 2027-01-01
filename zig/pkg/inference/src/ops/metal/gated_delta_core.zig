@@ -184,6 +184,26 @@ fn tileStep(self: *MetalCompute, request: *const ops.GatedDeltaStepRequest, runt
     return try self.ctFromOwnedMetalTensor(output);
 }
 
+/// Make a layer's device history and recurrent matrix before any eager
+/// core ran: a sequence whose prompt chunks were planned gets its state
+/// from their write-back (`gpt.PlainRecurrentState.writeBack`). Side
+/// weights stay lazy, as the eager core loads them on first use.
+pub fn ensureState(cb: *const ops.ComputeBackend, state: *MetalRecurrentState, key_heads: usize, value_heads: usize, dim: usize, kernel: usize) !void {
+    if (!cb.isDirect(.metal)) return error.UnsupportedOperation;
+    if (state.key_heads != 0 and (state.key_heads != key_heads or state.value_heads != value_heads)) return error.InvalidTensorShape;
+    const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
+    const runtime: *anyopaque = @ptrCast(raw);
+    const channels = (key_heads * 2 + value_heads) * dim;
+    for (&state.conv) |*tensor| {
+        if (tensor.* == null) tensor.* = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, runtime, channels * kernel * 4, .private, &.{ @intCast(channels), @intCast(kernel) });
+    }
+    if (state.recurrent == null) state.recurrent = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, runtime, value_heads * dim * dim * 4, .private, &.{ @intCast(value_heads), @intCast(dim), @intCast(dim) });
+    state.key_heads = key_heads;
+    state.value_heads = value_heads;
+    state.initialized = true;
+}
+
 /// Retained views of a prefilled layer's current conv history and recurrent
 /// matrix: where a planned step's recurrent state is copied from and
 /// written back to.
@@ -280,7 +300,7 @@ pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGated
         .conv_kernel = @as(usize, 4),
         .eps = request.eps,
     };
-    const core = (try MetalCompute.glidePackedCore(&cb, fields)) orelse serial: {
+    const core = (try MetalCompute.packedDeltaCore(&cb, fields)) orelse serial: {
         const output = (try cb.allocUninitF32Shape(&.{ @intCast(n), @intCast(width) })) orelse return null;
         errdefer cb.free(output);
         var state: MetalRecurrentState = .{};
@@ -335,8 +355,7 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
     // The generated step (lib/tile gated_delta_step) serves every head map
     // and gate; the qualified core, grouped heads with a SiLU gate.
-    const tile = request.head_map != .grouped or request.gate != .silu or
-        @import("antfly_platform").env.getenvBool("ANTFLY_METAL_GATED_DELTA_TILE");
+    const tile = request.head_map != .grouped or request.gate != .silu;
     if (request.key_head_dim != 128 or request.value_head_dim != 128 or request.kernel != 4) return null;
     if (!tile and request.eps != 1e-6) return null;
     if (request.rows == 0 or request.rows > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or

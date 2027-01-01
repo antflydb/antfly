@@ -478,12 +478,14 @@ fn splitMix64(state: *u64) u64 {
 }
 
 test "EmbeddingGemma2 optimizer parameters reject nonfinite and invalid ranges" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try (OptimizerConfig{}).validate();
     try std.testing.expectError(error.InvalidEmbeddingGemma2Optimizer, (OptimizerConfig{ .learning_rate = 0 }).validate());
     try std.testing.expectError(error.InvalidEmbeddingGemma2Optimizer, (OptimizerConfig{ .beta2 = std.math.nan(f64) }).validate());
 }
 
 test "EmbeddingGemma2 checkpoint specifications exactly cover optimizer state" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const layout = try adapter_state.Layout.init(.{});
     const state = ResidentAdapterState{
         .allocator = std.testing.allocator,
@@ -502,6 +504,7 @@ test "EmbeddingGemma2 checkpoint specifications exactly cover optimizer state" {
 }
 
 test "EmbeddingGemma2 SplitMix initialization is reproducible" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var a: u64 = 42;
     var b: u64 = 42;
     for (0..32) |_| try std.testing.expectEqual(splitMix64(&a), splitMix64(&b));
@@ -525,5 +528,8 @@ pub fn compileProbe() !void {
 }
 
 test "EmbeddingGemma2 resident adapter lifecycle remains fully instantiated" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try compileProbe();
 }
+
+const built_architectures = @import("../architectures/built.zig");

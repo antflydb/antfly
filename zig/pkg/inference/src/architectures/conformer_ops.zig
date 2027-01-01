@@ -785,9 +785,14 @@ const Positions = struct {
     dim: usize,
     table: ?CT = null,
     command_frame: ?*bool = null,
+    /// Without a cache, one layer's projection over `t` frames, which a
+    /// shorter sequence of a batch reads the center of (`layer`'s).
+    uncached: ?CT = null,
+    uncached_layer: usize = 0,
 
     fn deinit(self: *Positions, cb: *const ComputeBackend) void {
         if (self.table) |table| cb.free(table);
+        if (self.uncached) |value| cb.free(value);
     }
 
     fn ensureTable(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator) !void {
@@ -799,16 +804,24 @@ const Positions = struct {
     }
 
     /// The projection for a sequence of `t` frames, at most `self.t`: the
-    /// center of the cached table, or without a cache its own.
+    /// center of the layer's projection over the longest, cached or not.
     fn projectedFor(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize, t: usize) !PositionProjection {
-        if (t != self.t and self.cache == null) {
-            const host = try relativePositions(allocator, t, self.dim);
-            defer allocator.free(host);
-            const table = try cb.fromFloat32Shape(host, &shapeI32(.{ 2 * t - 1, self.dim }));
-            defer cb.free(table);
-            return .{ .tensor = try w.linear(table, 2 * t - 1, self.dim, self.dim, false, layer, .position), .owned = true };
-        }
+        if (t > self.t) return error.InvalidInputShape;
         if (self.cache) |cache| if (try cache.rows(cb, layer, t, self.dim)) |cached| return cached;
+        if (self.cache == null) {
+            // A batch longer than the cache holds: each sequence reads the
+            // center of one projection over the longest, as the cache would
+            // serve it.
+            if (self.uncached == null or self.uncached_layer != layer) {
+                if (self.uncached) |old| cb.free(old);
+                self.uncached = null;
+                try self.ensureTable(cb, allocator);
+                self.uncached = try w.linear(self.table.?, 2 * self.t - 1, self.dim, self.dim, false, layer, .position);
+                self.uncached_layer = layer;
+            }
+            if (t == self.t) return .{ .tensor = self.uncached.?, .owned = false };
+            return .{ .tensor = try cb.sliceRows2D(allocator, self.uncached.?, self.t - t, 2 * t - 1, self.dim), .owned = true };
+        }
         try self.ensureTable(cb, allocator);
         const frames = if (self.cache) |cache| cache.frames else self.t;
         const r = try w.linear(self.table.?, 2 * frames - 1, self.dim, self.dim, false, layer, .position);

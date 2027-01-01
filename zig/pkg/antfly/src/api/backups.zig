@@ -2043,6 +2043,15 @@ pub const ClusterBackupAttemptHead = struct {
     state: ClusterBackupAttemptState = .active,
     /// Monotonic sequence for attempt publication and state transitions.
     generation: u64,
+
+    /// A successor holds the repository lease but has not published its
+    /// own head yet. The previous lease can be gone while its table locks
+    /// still exist. Neither lease expiry nor a failed head proves absence.
+    pub fn fenceBeforeReplacement(self: @This(), alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, backup_id: []const u8, now: u64) !void {
+        if (self.state == .committed) return error.BackupCohortChanged;
+        if (!try fenceUnpublishedCohortAttempt(alloc, io, location, backup_id, self.attempt_id, now))
+            return error.BackupRepositoryBusy;
+    }
 };
 
 const ClusterBackupReservationLease = @import("antfly_local_sources").api_local_backups.ClusterBackupReservationLease;
@@ -15868,7 +15877,13 @@ test "deadline-fenced cluster cleanup retires table writer tombstones" {
     const next = "attempt-retry";
     try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, marker.cluster_backup_id, next, now_unix_ns + std.time.ns_per_s);
     try std.testing.expectError(error.FileNotFound, cleanupClusterBackupAttemptByIdAtLocation(alloc, io, &location, marker.attempt_id));
-    try std.testing.expect(try fenceUnpublishedCohortAttempt(alloc, io, &location, marker.cluster_backup_id, marker.attempt_id, now_unix_ns));
+    const previous = (try readClusterBackupAttemptHead(alloc, io, &location)).?;
+    defer previous.deinit();
+    try std.testing.expectEqual(ClusterBackupAttemptState.failed, previous.value.state);
+    try previous.value.fenceBeforeReplacement(alloc, io, &location, marker.cluster_backup_id, now_unix_ns);
+    var committed = previous.value;
+    committed.state = .committed;
+    try std.testing.expectError(error.BackupCohortChanged, committed.fenceBeforeReplacement(alloc, io, &location, marker.cluster_backup_id, now_unix_ns));
     try std.testing.expect(try renewClusterBackupAttemptLeaseAtLocation(alloc, io, &location, marker.cluster_backup_id, next, now_unix_ns + 2 * std.time.ns_per_s));
     const lease_suffix = try tableBackupWriterLeasePath(alloc, "", tables[0].artifact_backup_id);
     defer alloc.free(lease_suffix);
@@ -15922,6 +15937,10 @@ test "expired recovery preserves an oversized remote commit record" {
     // The coordinator can retire its marker after publishing, between
     // recovery's initial manifest miss and its marker lookup. Even an
     // unreadable commit record must prevent cancellation of the native pins.
+    for ([_]ClusterBackupAttemptState{ .active, .failed }) |state| {
+        const previous: ClusterBackupAttemptHead = .{ .attempt_id = "attempt-snap", .generation = 1, .state = state };
+        try std.testing.expectError(error.BackupRepositoryBusy, previous.fenceBeforeReplacement(alloc, io, &location, "cluster-snap", std.math.maxInt(u64)));
+    }
     try std.testing.expect(!try fenceUnpublishedCohortAttempt(
         alloc,
         io,

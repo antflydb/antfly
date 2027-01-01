@@ -123,7 +123,11 @@ fn printCompiledPackageSummary(
 }
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    const opts = try parseArgs(args);
+    for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return printUsage();
+    const opts = parseArgs(args) catch |err| {
+        printUsage();
+        return err;
+    };
     try validateCompileBackend(opts.backend);
 
     var session_manager = backends.SessionManager.initWithIo(allocator, io);
@@ -1922,7 +1926,7 @@ fn parsePjrtParameterExportMode(raw: []const u8) ?PjrtParameterExportMode {
 
 pub fn printUsage() void {
     print(
-        \\usage: antfly inference compile-artifact <model-dir> <prompt> [--backend xla] [--attention-mode auto|full_recompute|paged_prefill|paged_decode] [--artifact-role prefill|decode] [--xla-artifact-kind hlo|executable] [--xla-parameter-mode embedded|inputs] [--xla-package-decode-max-seq-len N] [--output <path>] [--list-partitions] [--list-op-nodes <op>] [--list-node-window N] [--list-node-window-radius N] [--best-partition] [--partition-index N] [--node-index N] [--node-range START END] [--node-closure] [--node-neighborhood N] [--seq-len N] [--query-seq-len N] [--no-chat-template] [--raw-prompt]
+        \\usage: antfly-inference-dev compile-artifact <model-dir> <prompt> [--backend xla] [--attention-mode auto|full_recompute|paged_prefill|paged_decode] [--artifact-role prefill|decode] [--xla-artifact-kind hlo|executable] [--xla-parameter-mode embedded|inputs] [--xla-package-decode-max-seq-len N] [--output <path>] [--list-partitions] [--list-op-nodes <op>] [--list-node-window N] [--list-node-window-radius N] [--best-partition] [--partition-index N] [--node-index N] [--node-range START END] [--node-closure] [--node-neighborhood N] [--seq-len N] [--query-seq-len N] [--no-chat-template] [--raw-prompt]
         \\
         \\Compiles a traced generation graph into an offline artifact for a concrete shape.
         \\  default artifact dir mirrors model layout: ~/.antfly/inference/artifacts/<owner>/<model>/<backend>/...

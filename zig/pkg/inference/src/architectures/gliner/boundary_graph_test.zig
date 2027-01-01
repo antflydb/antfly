@@ -63,6 +63,7 @@ fn fixtureCotangent(fixture: std.json.Value, case: std.json.Value, name: []const
 }
 
 test "boundary training graph shared cotangents retain explicit zero and reject incomplete overrides" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, a,
         \\{"cotangents":{"logits":1,"auxiliary":2},"cases":[{},
@@ -87,10 +88,12 @@ fn allocationLifecycle(a: Allocator) !void {
     _ = try build(&g);
 }
 test "boundary training graph releases descriptors and graph on allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, allocationLifecycle, .{});
 }
 
 test "boundary training input gradients preserve independent shift accumulation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_]graph_mod.InputGradientProfile{ .grouped_v1, .pytorch_v2 }) |profile| {
         var graph = ml.Graph.init(a);
@@ -154,6 +157,7 @@ test "boundary training input gradients preserve independent shift accumulation"
 }
 
 test "boundary training graph validates shape masks index bounds cancellation and budget" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var graph = ml.Graph.init(a);
     defer graph.deinit();
@@ -195,10 +199,12 @@ fn candidateLifecycle(a: Allocator) !void {
 }
 
 test "boundary training graph candidate scratch and descriptors survive allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, candidateLifecycle, .{});
 }
 
 test "boundary training graph builds explicit spans relations and every record mode with live inputs" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |extended| {
         var graph = ml.Graph.init(a);
@@ -280,6 +286,7 @@ test "boundary training graph builds explicit spans relations and every record m
 }
 
 test "boundary training graph candidate construction fails closed at unsupported options and limits" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var graph = ml.Graph.init(a);
     defer graph.deinit();
@@ -406,6 +413,9 @@ fn recordBatchParity(batch: u32, candidates: u32) !void {
 }
 
 test "boundary record batch preserves mixed-mode forward and VJPs with uneven padding" {
+    try built_architectures.skipUnless(.gliner);
     try recordBatchParity(3, 3);
     try recordBatchParity(1, 1);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

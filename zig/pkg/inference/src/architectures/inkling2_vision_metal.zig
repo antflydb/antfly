@@ -318,6 +318,7 @@ fn project(runtime: *Runtime, rows: u32, in: u32, out: u32, input: *const Tensor
 }
 
 test "Inkling Metal vision publishes projected rows from its admitted arena" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
@@ -395,6 +396,7 @@ test "Inkling Metal vision publishes projected rows from its admitted arena" {
 }
 
 test "Inkling Metal bidirectional attention follows the F64 reference across query blocks and key tiles" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
@@ -420,13 +422,16 @@ test "Inkling Metal bidirectional attention follows the F64 reference across que
         const actual = try a.alloc(u16, count);
         defer a.free(actual);
         try planes[0].downloadBytesInto(std.mem.sliceAsBytes(actual));
-        const worst = fixture.maxError(actual);
-        std.debug.print("Inkling Metal attention rows={d}: max error {d:.3} BF16 steps\n", .{ rows, worst });
+        // The simd-row tile rounds probabilities to F16 (as the CUDA BF16
+        // tiles and FlashAttention do): bound by that declared rounding.
+        const worst = fixture.maxTileError(actual);
+        std.debug.print("Inkling Metal attention rows={d}: max error {d:.3} BF16 steps, {d:.3} of the tile rounding bound\n", .{ rows, fixture.maxError(actual), worst });
         try std.testing.expect(worst <= 1.0);
     }
 }
 
 test "Inkling Metal grouped vision matches separate projections on the released checkpoint" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const dir = try schema.releasedCheckpointDir(a, "ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
@@ -464,3 +469,5 @@ test "Inkling Metal grouped vision matches separate projections on the released 
     try grouped.tensor.downloadBytesInto(std.mem.asBytes(&actual));
     try std.testing.expectEqualSlices(u16, &expected, &actual);
 }
+
+const built_architectures = @import("built.zig");

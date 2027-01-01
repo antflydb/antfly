@@ -109,6 +109,9 @@ accept integer milliseconds or quoted `ms`, `s`, and `min` units. Session change
 inside a transaction commit/roll back with it; local changes expire at the
 transaction boundary; savepoint rollback restores both values. Zero disables
 the client-requested timeout but never the operator's hard statement deadline.
+The server reserves the last 5% of the hard limit, up to one second, for
+canceling work and sending the result. A shorter client limit still applies
+in full. If cleanup exceeds the hard limit, the watchdog closes the connection.
 `SET [SESSION|LOCAL] application_name`, `SHOW application_name`, and
 `RESET application_name` accept at most 128 bytes of UTF-8 text without
 control characters. Startup `application_name` obeys the same bound. Local and
@@ -295,6 +298,33 @@ implicit projections remain unsupported. COPY is a wire streaming operation,
 not an alias for a JSON SQL response; ordinary nonstreaming execution rejects it.
 As in PostgreSQL, `TO STDIN` is accepted as an alternative spelling for client
 output; the TO/FROM direction determines the operation, not the stream token.
+
+## Connection admission
+
+After authenticating a SQL client, pgwire loads login settings and enrolls
+the connection before sending `ReadyForQuery`. Enrollment can durably register
+the session and bind its notification PID. A failed startup therefore can
+leave a pending enrollment even though the server has executed no client SQL.
+
+The server retries a temporarily unavailable login settings or discovery
+read at most twice within the original deadline. A confirmed PID collision
+allows another PID. A lost write acknowledgment never triggers a fresh
+enrollment attempt. Within the same deadline, the server can continue if
+the durable state confirms the exact write. Session creation requires the
+expected idle session and its expiry entry. Notification registration
+requires a successful receipt for the same command, a current lease and
+the matching live PID binding. A lost reply to the session update also
+requires an exact match for the change to that PID. An unrelated session
+or a matching PID alone cannot confirm enrollment.
+
+| Startup response | Client action |
+| --- | --- |
+| `53300` for a catalog read or a refusal before proposal, with `retryable=true` | Retry connection admission within the existing connection budget. |
+| `57P03` for a direct quorum refusal, with `retryable=true` | Wait for service availability before reconnecting. |
+| `40003` with `retryable=false` | Stop automatic retries. An unknown enrollment can have committed. Preserve any receipt in `DETAIL` for reconciliation. A lease change can also return this code. |
+
+These rules apply before the first `ReadyForQuery`. A startup refusal never
+authorizes replaying an earlier SQL statement.
 
 ## DDL admission and readiness
 
@@ -822,12 +852,27 @@ retirement. Recovery applies the same rule, so permanently rejected plans stop
 retrying while their consumer evidence remains available for acknowledgement.
 A failed abort write leaves the transaction unresolved for a later recovery pass.
 
-Metadata API nodes bind a persistent node-local session store before opening SQL
-listeners. Every issuer runs bounded local recovery regardless of metadata
-leadership. On restart, recovery scans only references allocated by earlier
-store instances. Unpublished subscriptions are discarded without claiming the
-underlying transaction or DDL completed; published receipts still require a
-terminal witness and Cloud acknowledgement. Discard markers reject late pins.
+Metadata API nodes attach their durable session store before opening SQL
+listeners. With the hosted catalog journal, a connection remains bound to
+its authenticated issuer across a metadata handoff. Each new connection
+or command record transaction selects the local journal or the catalog's
+replicated session protocol. A transaction opened on the former worker
+retains its original fence. A lost compare reply requires reconciliation
+against the same journal entry. A managed write client can use the original
+ticket and parameters to observe its receipt on the same socket.
+
+Before sending buffered SELECT rows, pgwire rechecks the portal's policy
+and catalog binding. A transient loss of the catalog read can trigger
+two further checks under the original deadline. Each attempt releases
+query admission before waiting. A changed binding, denied grant or lost
+session stops delivery. These checks do not execute the statement again
+or authorize replay of a mutation with RETURNING.
+
+Each issuer runs bounded local recovery. On restart, recovery scans only
+references allocated by earlier store instances. Recovery discards unpublished
+subscriptions without claiming the transaction or DDL completed. Published
+receipts still require a terminal witness and Cloud acknowledgement. Discard
+markers reject late pins.
 
 Schema rewrite and TRUNCATE admission report the actual persistence boundary.
 Failures before submission retire their prepared consumer; failures after a

@@ -25,7 +25,7 @@
 //! | `antfly_rgb_patch_rows_bf16` | 20x20 RGB8 patches to normalized rows; pixels past the image extent read as -1 |
 //! | `antfly_patch_position_bf16` | class row plus bilinear sample of a 32x32 learned position grid |
 //! | `antfly_patch_rotary_bf16` | in-place 2D rotary rotation of Q and K: 16 x frequencies then 16 y frequencies per 64-wide head |
-//! | `antfly_bidirectional_attention_d64_bf16` | head-dim 64 full attention: 64 queries of one head per threadgroup, two threads per query, 32-key K/V tiles in threadgroup memory, online softmax |
+//! | `antfly_attention_simd_rows_d64_bf16` | head-dim 64 full attention rendered from the `attention` description below: 64 queries of one head per threadgroup, F16 simdgroup-matrix QK and PV over 32-key tiles, online softmax in F32 |
 //! | `antfly_layer_scale_residual_bf16` | `hidden += bf16(update * gamma)` |
 //! | `antfly_erf_gelu_bf16` | in-place erf-form GELU through a five-term erf polynomial |
 //! | `antfly_merge_patch_rows_bf16` | concatenates each 2x2 patch neighborhood into one row |
@@ -105,51 +105,7 @@ pub const metal_source =
     \\    }
     \\}
     \\
-    \\// native-program:entry antfly_bidirectional_attention_d64_bf16
-    \\kernel void antfly_bidirectional_attention_d64_bf16(
-    \\    device bfloat *out [[buffer(0)]], device const bfloat *q [[buffer(1)]],
-    \\    device const bfloat *k [[buffer(2)]], device const bfloat *v [[buffer(3)]],
-    \\    constant PatchTransformerParams &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
-    \\    uint tid [[thread_index_in_threadgroup]]) {
-    \\    // 32 keys of K and V as F32, dimension d of a key at slot 2 * (d % 32) + d / 32 so the two
-    \\    // halves of a query read neighbouring words.
-    \\    threadgroup float keys[32 * 64], values[32 * 64];
-    \\    const uint head = tg.y, half_dim = tid & 1u, query = tg.x * 64u + (tid >> 1u);
-    \\    const ulong at = ulong(min(query, p.rows - 1u)) * p.width + head * 64u + half_dim * 32u;
-    \\    float qs[32], acc[32];
-    \\    for (uint d = 0; d < 32u; ++d) { qs[d] = float(q[at + d]); acc[d] = 0.0f; }
-    \\    float maximum = -INFINITY, mass = 0.0f;
-    \\    for (uint start = 0; start < p.rows; start += 32u) {
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        for (uint i = tid; i < 32u * 64u; i += 128u) {
-    \\            const uint key = start + i / 64u, d = i % 64u, slot = (i / 64u) * 64u + 2u * (d % 32u) + d / 32u;
-    \\            const ulong from = ulong(key) * p.width + head * 64u + d;
-    \\            keys[slot] = key < p.rows ? float(k[from]) : 0.0f;
-    \\            values[slot] = key < p.rows ? float(v[from]) : 0.0f;
-    \\        }
-    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        const uint count = min(32u, p.rows - start);
-    \\        for (uint j = 0; j < count; ++j) {
-    \\            threadgroup const float *kr = keys + j * 64u + half_dim, *vr = values + j * 64u + half_dim;
-    \\            float partial = 0.0f;
-    \\            for (uint d = 0; d < 32u; ++d) partial = fma(qs[d], kr[2u * d], partial);
-    \\            const float score = (partial + simd_shuffle_xor(partial, 1u)) * 0.125f;
-    \\            // The online softmax rescales only when a key raises the running peak.
-    \\            const float next = max(score, maximum), add = exp(score - next);
-    \\            if (score > maximum) {
-    \\                const float old = exp(maximum - next);
-    \\                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d] * old);
-    \\                mass = fma(mass, old, add);
-    \\            } else {
-    \\                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d]);
-    \\                mass += add;
-    \\            }
-    \\            maximum = next;
-    \\        }
-    \\    }
-    \\    if (query < p.rows) for (uint d = 0; d < 32u; ++d) out[at + d] = bfloat(acc[d] / mass);
-    \\}
-    \\
+++ attention_entry ++
     \\// native-program:entry antfly_layer_scale_residual_bf16
     \\kernel void antfly_layer_scale_residual_bf16(
     \\    device bfloat *hidden [[buffer(0)]], device const bfloat *update [[buffer(1)]],
@@ -224,13 +180,35 @@ pub const metal_source =
 ;
 
 const std = @import("std");
+const attention_ir = @import("attention.zig");
+const attention_gpu = @import("attention_gpu.zig");
+
+/// Full bidirectional attention over the BF16 Q, K and V matrices (rows x
+/// width, one 64-wide head per 64 columns). Launch it with `attention_ir.launch`
+/// and `attention_ir.Params{ .batch = 1, .tq = rows, .tk = rows, .heads =
+/// width / 64, .ld_* = width, .scale = 0.125 }`. Operands round to F16 (the
+/// query after scaling), scores, the online state and the accumulation stay
+/// F32, and the output rounds once to BF16. Validated against the F64
+/// reference; Q and K entries must stay inside the F16 range.
+pub const attention: attention_ir.Attention = .{
+    .name = "antfly_attention_simd_rows_d64_bf16",
+    .head_dim = 64,
+    .layout = .token_major,
+    .schedule = .{ .matrix_tile = .{ .query_rows = 64, .key_cols = 32, .warps = 8, .skew = 8, .accumulate = .simd_rows, .vector = 4 } },
+    .storage = .{ .q = .bf16, .k = .bf16, .v = .bf16, .out = .bf16, .operand = .f16, .probabilities = .f16 },
+    .mask = .{ .causal = .none },
+    .scale = .{ .source = .param, .apply = .query },
+    .softmax = .{ .finite_guard = true, .final = .reciprocal },
+};
+
+const attention_entry = "// native-program:entry " ++ attention.name ++ "\n" ++ attention_gpu.renderKernel(attention, .metal) ++ "\n";
 
 test "patch transformer bf16 Metal source carries its eight stages in order" {
     const entries = [_][]const u8{
         "antfly_rgb_patch_rows_bf16",
         "antfly_patch_position_bf16",
         "antfly_patch_rotary_bf16",
-        "antfly_bidirectional_attention_d64_bf16",
+        attention.name,
         "antfly_layer_scale_residual_bf16",
         "antfly_erf_gelu_bf16",
         "antfly_merge_patch_rows_bf16",
@@ -247,3 +225,255 @@ test "patch transformer bf16 Metal source carries its eight stages in order" {
     try std.testing.expect(std.mem.startsWith(u8, metal_source, "// native-program:entry "));
     try std.testing.expect(std.mem.endsWith(u8, metal_source, "}\n"));
 }
+
+/// The CUDA standalone image of the same stages (`patch_transformer_bf16.ptx`,
+/// CUDA 13.0, compute_80); tile codegen writes it to
+/// `pkg/inference/src/ops/cuda/prototypes/patch_transformer_bf16.cu`. Its entries
+/// keep their own names (`antfly_rgb_patches20_bf16`, ...) and the attention
+/// stage is a WMMA kernel, `antfly_bidirectional_attention_d64_bf16`.
+pub const cuda_source =
+    \\#include <mma.h>
+    \\#include <stdint.h>
+    \\#include "../kernels/row_program.cuh"
+    \\
+    \\namespace {
+    \\constexpr unsigned width = 1024, dim = 64, patch = 20;
+    \\__device__ float f(__nv_bfloat16 x) { return __bfloat162float(x); }
+    \\__device__ __nv_bfloat16 b(float x) { return __float2bfloat16_rn(x); }
+    \\__device__ float interpolate(float a, float c, float t) {
+    \\    return t < 0.5f ? __fmaf_rn(a, 1.0f - t, c * t) : __fmaf_rn(c, t, a * (1.0f - t));
+    \\}
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_rgb_patches20_bf16(
+    \\    __nv_bfloat16* out, const uint8_t* rgb, unsigned image_x, unsigned image_y, unsigned grid_x
+    \\) {
+    \\    constexpr unsigned features = patch * patch * 3;
+    \\    constexpr float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    \\    constexpr float processor_std[3] = {0.26862954f, 0.2613026f, 0.2757771f};
+    \\    constexpr float std[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+    \\    const unsigned x = (blockIdx.x % grid_x) * patch;
+    \\    const unsigned y = (blockIdx.x / grid_x) * patch;
+    \\    for (unsigned i = threadIdx.x; i < features; i += blockDim.x) {
+    \\        const unsigned px = x + i / 3 % patch, py = y + i / (3 * patch), channel = i % 3;
+    \\        const float value = px < image_x && py < image_y ? rgb[((size_t)py * image_x + px) * 3 + channel] : -1.0f;
+    \\        const float normalized = f(b((value / 255.0f - mean[channel]) / processor_std[channel]));
+    \\        out[(size_t)blockIdx.x * features + i] = b(2.0f * (normalized * std[channel] + mean[channel]) - 1.0f);
+    \\    }
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_patch_position_bf16(
+    \\    __nv_bfloat16* out, const __nv_bfloat16* tokens, const __nv_bfloat16* positions,
+    \\    const __nv_bfloat16* cls, const __nv_bfloat16* cls_pos, unsigned gx, unsigned gy
+    \\) {
+    \\    const unsigned row = blockIdx.x;
+    \\    const float x = row == 0 ? 0 : fmaxf(0, fminf(31, 32.0f * ((row - 1) % gx + 0.5f) / gx - 0.5f));
+    \\    const float y = row == 0 ? 0 : fmaxf(0, fminf(31, 32.0f * ((row - 1) / gx + 0.5f) / gy - 0.5f));
+    \\    const unsigned x0 = (unsigned)x, x1 = min(x0 + 1, 31u), y0 = (unsigned)y, y1 = min(y0 + 1, 31u);
+    \\    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+    \\        float value;
+    \\        if (row == 0) value = f(cls[i]) + f(cls_pos[i]);
+    \\        else {
+    \\            const float top = interpolate(f(positions[(y0 * 32 + x0) * width + i]), f(positions[(y0 * 32 + x1) * width + i]), x - x0);
+    \\            const float bottom = interpolate(f(positions[(y1 * 32 + x0) * width + i]), f(positions[(y1 * 32 + x1) * width + i]), x - x0);
+    \\            value = f(tokens[(size_t)(row - 1) * width + i]) + f(b(interpolate(top, bottom, y - y0)));
+    \\        }
+    \\        out[(size_t)row * width + i] = b(value);
+    \\    }
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_apply_patch_rotary_bf16(__nv_bfloat16* q, __nv_bfloat16* k, unsigned grid_x) {
+    \\    const unsigned row = blockIdx.x;
+    \\    if (row == 0) return;
+    \\    const unsigned x = (row - 1) % grid_x + 1, y = (row - 1) / grid_x + 1;
+    \\    for (unsigned i = threadIdx.x; i < width / 2; i += blockDim.x) {
+    \\        const unsigned pair = i % (dim / 2);
+    \\        const float angle = (pair < dim / 4 ? x : y) * powf(10000.0f, -(float)(pair % (dim / 4)) / (dim / 4));
+    \\        float sin, cos;
+    \\        sincosf(angle, &sin, &cos);
+    \\        const size_t j = (size_t)row * width + 2 * i;
+    \\        const float qe = f(q[j]), qo = f(q[j+1]), ke = f(k[j]), ko = f(k[j+1]);
+    \\        q[j] = b(__fmaf_rn(qe, cos, -qo * sin)); q[j+1] = b(__fmaf_rn(qo, cos, qe * sin));
+    \\        k[j] = b(__fmaf_rn(ke, cos, -ko * sin)); k[j+1] = b(__fmaf_rn(ko, cos, ke * sin));
+    \\    }
+    \\}
+    \\
+    \\// 64 queries of one head per 128-thread block, 16 per warp. Keys and values
+    \\// arrive 32 at a time as F32 in shared memory. Each warp forms its 16x32
+    \\// scores and adds its 16x64 share of probabilities times values on TF32
+    \\// tensor cores (BF16 queries, keys and values are exact in TF32;
+    \\// probabilities enter as a TF32 high part and remainder) with F32
+    \\// accumulation. The online softmax gives each score row to a lane pair
+    \\// (16 keys a lane). The output rows live in shared memory, where each block
+    \\// rescales them before adding its values.
+    \\extern "C" __global__ void __launch_bounds__(128) antfly_bidirectional_attention_d64_bf16(
+    \\    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, unsigned rows
+    \\) {
+    \\    using namespace nvcuda;
+    \\    constexpr unsigned Rows = 64, Keys = 32;
+    \\    __shared__ __align__(32) float keys[Keys * dim];
+    \\    __shared__ __align__(32) float values[Keys * dim];
+    \\    __shared__ __align__(32) float scores[Rows * Keys];
+    \\    __shared__ __align__(32) float output[Rows * dim];
+    \\    __shared__ float peaks[Rows], totals[Rows];
+    \\    const unsigned head = blockIdx.y, first = blockIdx.x * Rows, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    \\    // Stage the block's queries, prescaled by 1/8 (exact), through `output`.
+    \\    for (unsigned i = threadIdx.x; i < Rows * dim; i += blockDim.x) {
+    \\        const unsigned row = first + i / dim;
+    \\        output[i] = row < rows ? f(q[(size_t)row * width + head * dim + i % dim]) * 0.125f : 0.0f;
+    \\    }
+    \\    if (threadIdx.x < Rows) {
+    \\        peaks[threadIdx.x] = -INFINITY;
+    \\        totals[threadIdx.x] = 0;
+    \\    }
+    \\    __syncthreads();
+    \\    wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> query[dim / 8];
+    \\    float* const own = output + warp * 16 * dim;
+    \\    float* const own_scores = scores + warp * 16 * Keys;
+    \\#pragma unroll
+    \\    for (unsigned d = 0; d < dim / 8; ++d) {
+    \\        wmma::load_matrix_sync(query[d], own + d * 8, dim);
+    \\#pragma unroll
+    \\        for (int e = 0; e < query[d].num_elements; ++e) query[d].x[e] = wmma::__float_to_tf32(query[d].x[e]);
+    \\    }
+    \\    __syncwarp();
+    \\    for (unsigned i = lane; i < 16 * dim; i += 32) own[i] = 0;
+    \\    // This lane's half of one score row.
+    \\    const unsigned pair_row = lane / 2, half = lane % 2, row = warp * 16 + pair_row;
+    \\    for (unsigned start = 0; start < rows; start += Keys) {
+    \\        __syncthreads();
+    \\        for (unsigned i = threadIdx.x; i < Keys * dim; i += blockDim.x) {
+    \\            const unsigned key = start + i / dim;
+    \\            const size_t from = (size_t)key * width + head * dim + i % dim;
+    \\            keys[i] = key < rows ? f(k[from]) : 0.0f;
+    \\            values[i] = key < rows ? f(v[from]) : 0.0f;
+    \\        }
+    \\        __syncthreads();
+    \\#pragma unroll
+    \\        for (unsigned n = 0; n < Keys; n += 16) {
+    \\            wmma::fragment<wmma::accumulator, 16, 16, 8, float> score;
+    \\            wmma::fill_fragment(score, 0.0f);
+    \\#pragma unroll
+    \\            for (unsigned d = 0; d < dim / 8; ++d) {
+    \\                // Column-major keys from the row-major block are K transposed.
+    \\                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::col_major> key;
+    \\                wmma::load_matrix_sync(key, keys + n * dim + d * 8, dim);
+    \\#pragma unroll
+    \\                for (int e = 0; e < key.num_elements; ++e) key.x[e] = wmma::__float_to_tf32(key.x[e]);
+    \\                wmma::mma_sync(score, query[d], key, score);
+    \\            }
+    \\            wmma::store_matrix_sync(own_scores + n, score, Keys, wmma::mem_row_major);
+    \\        }
+    \\        __syncwarp();
+    \\        {
+    \\            float* const line = own_scores + pair_row * Keys + half * 16;
+    \\            float x[16], peak = -INFINITY;
+    \\#pragma unroll
+    \\            for (unsigned j = 0; j < 16; ++j) {
+    \\                x[j] = start + half * 16 + j < rows ? line[j] : -INFINITY;
+    \\                peak = fmaxf(peak, x[j]);
+    \\            }
+    \\            const float previous = peaks[row];
+    \\            const float m = fmaxf(previous, fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1)));
+    \\            const float alpha = __expf(previous - m);
+    \\            float sum = 0;
+    \\#pragma unroll
+    \\            for (unsigned j = 0; j < 16; ++j) {
+    \\                const float weight = __expf(x[j] - m);
+    \\                line[j] = weight;
+    \\                sum += weight;
+    \\            }
+    \\            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    \\            float* const result = own + pair_row * dim + half * 32;
+    \\#pragma unroll
+    \\            for (unsigned c = 0; c < 32; ++c) result[c] *= alpha;
+    \\            __syncwarp();
+    \\            if (half == 0) {
+    \\                totals[row] = __fmaf_rn(alpha, totals[row], sum);
+    \\                peaks[row] = m;
+    \\            }
+    \\        }
+    \\        __syncwarp();
+    \\#pragma unroll
+    \\        for (unsigned n = 0; n < dim; n += 16) {
+    \\            wmma::fragment<wmma::accumulator, 16, 16, 8, float> acc;
+    \\            wmma::load_matrix_sync(acc, own + n, dim, wmma::mem_row_major);
+    \\#pragma unroll
+    \\            for (unsigned r = 0; r < Keys; r += 8) {
+    \\                wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> prob, rest;
+    \\                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> value;
+    \\                wmma::load_matrix_sync(prob, own_scores + r, Keys);
+    \\                wmma::load_matrix_sync(value, values + r * dim + n, dim);
+    \\                // Probabilities as a TF32 pair (high part, then the remainder).
+    \\#pragma unroll
+    \\                for (int e = 0; e < prob.num_elements; ++e) {
+    \\                    const float high = wmma::__float_to_tf32(prob.x[e]);
+    \\                    rest.x[e] = wmma::__float_to_tf32(prob.x[e] - high);
+    \\                    prob.x[e] = high;
+    \\                }
+    \\#pragma unroll
+    \\                for (int e = 0; e < value.num_elements; ++e) value.x[e] = wmma::__float_to_tf32(value.x[e]);
+    \\                wmma::mma_sync(acc, prob, value, acc);
+    \\                wmma::mma_sync(acc, rest, value, acc);
+    \\            }
+    \\            wmma::store_matrix_sync(own + n, acc, dim, wmma::mem_row_major);
+    \\        }
+    \\        __syncwarp();
+    \\    }
+    \\    for (unsigned i = lane; i < 16 * dim; i += 32) {
+    \\        const unsigned out_row = first + warp * 16 + i / dim;
+    \\        if (out_row < rows) out[(size_t)out_row * width + head * dim + i % dim] = b(own[i] / totals[warp * 16 + i / dim]);
+    \\    }
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_layer_scale_residual_bf16(
+    \\    __nv_bfloat16* hidden, const __nv_bfloat16* update, const __nv_bfloat16* gamma, unsigned count
+    \\) {
+    \\    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < count) hidden[i] = b(f(hidden[i]) + f(b(f(update[i]) * f(gamma[i % width]))));
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_exact_gelu_bf16(__nv_bfloat16* input, unsigned count) {
+    \\    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < count) {
+    \\        const float x = f(input[i]);
+    \\        input[i] = b(x * 0.5f * (1.0f + erff(x * 0.70710678118f)));
+    \\    }
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_merge_2x2_patch_rows_bf16(__nv_bfloat16* out, const __nv_bfloat16* hidden, unsigned grid_x) {
+    \\    const unsigned merged = blockIdx.x, half_width = grid_x / 2;
+    \\    const unsigned top_left = 1 + 2 * (merged / half_width) * grid_x + 2 * (merged % half_width);
+    \\    for (unsigned i = threadIdx.x; i < 4 * width; i += blockDim.x) {
+    \\        const unsigned part = i / width;
+    \\        out[(size_t)merged * 4 * width + i] = hidden[(size_t)(top_left + (part / 2) * grid_x + part % 2) * width + i % width];
+    \\    }
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_patch_layer_norm_bf16(
+    \\    __nv_bfloat16* out, const __nv_bfloat16* input,
+    \\    const __nv_bfloat16* gamma, const __nv_bfloat16* beta, float eps
+    \\) {
+    \\    const size_t offset = (size_t)blockIdx.x * width;
+    \\    __shared__ float partials[4], mean, inv;
+    \\    float sum = 0;
+    \\    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) sum += f(input[offset + i]);
+    \\    float values[] = {sum};
+    \\    float* const planes[] = {partials};
+    \\    antfly_warp_block_statistics<false, 1, 4>(values, planes, [&](const float* total) { mean = total[0] / width; });
+    \\    __syncthreads();
+    \\    float square = 0;
+    \\    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+    \\        const float centered = f(input[offset + i]) - mean;
+    \\        square = __fmaf_rn(centered, centered, square);
+    \\    }
+    \\    values[0] = square;
+    \\    antfly_warp_block_statistics<false, 1, 4>(values, planes, [&](const float* total) { inv = rsqrtf(total[0] / width + eps); });
+    \\    __syncthreads();
+    \\    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+    \\        const float centered = f(input[offset + i]) - mean;
+    \\        out[offset + i] = b(__fmaf_rn(f(gamma[i]), centered * inv, f(beta[i])));
+    \\    }
+    \\}
+    \\
+;

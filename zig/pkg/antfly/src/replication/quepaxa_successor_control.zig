@@ -25,12 +25,26 @@ pub const max_request_bytes = 8192;
 pub const suffix = "/quepaxa-successor";
 pub const LearnerCheckpoint = struct { index: u64 };
 
+/// A fresh destination can check its decoder and load its enrolled signing
+/// keys before it has a shard. This response cannot authorize activation.
+pub const Destination = struct {
+    member: @import("../metadata/initial_placement.zig").Genesis.Member,
+    plan_digest: [32]u8,
+    decoder_version: u16,
+};
+
+pub const DestinationProbe = struct {
+    ptr: *anyopaque,
+    observe: *const fn (*anyopaque, @FieldType(Destination, "member")) anyerror!?Destination,
+};
+
 pub const Command = struct {
     group: u64,
     table: []const u8,
     predecessor_epoch: u64,
     plan_digest: [32]u8,
     action: union(enum) {
+        check_destination: struct { node_id: u64 },
         prepare_protected_compaction: void,
         seal: void,
         stage: struct { donor_node: u64, cut: successor.ReadyCut.Cut, compacted_history: bool = false },
@@ -44,6 +58,7 @@ pub const Command = struct {
             self.predecessor_epoch == std.math.maxInt(u64) or
             std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidSuccessorControl;
         switch (self.action) {
+            .check_destination => |target| if (target.node_id == 0) return error.InvalidSuccessorControl,
             .seal, .prepare_learner, .prepare_protected_compaction => {},
             .copy_learner => |copy| if (copy.donor_node == 0 or copy.index == 0) return error.InvalidSuccessorControl,
             .stage => |stage| if (stage.donor_node == 0 or stage.cut.index == 0 or
@@ -60,7 +75,7 @@ pub const Result = union(enum) {
     pub fn fromError(group: u64, err: anyerror) Result {
         const status: u16 = switch (err) {
             error.InvalidSuccessorControl, error.InvalidSuccessorPlan, error.InvalidSuccessorReadiness => 400,
-            error.WrongReplicaPlacement, error.WrongReplicaRoot, error.WrongSuccessor, error.WrongPredecessorHistory, error.ParentNotSealed, error.ConfigurationSealed, error.ReplicaManifestMismatch, error.ConflictingSuccessorReadiness, error.SuccessorAlreadyActive => 409,
+            error.WrongReplicaPlacement, error.WrongReplicaRoot, error.WrongSuccessor, error.WrongPredecessorHistory, error.ParentNotSealed, error.ConfigurationSealed, error.ReplicaManifestMismatch, error.ConflictingSuccessorReadiness, error.SuccessorAlreadyActive, error.StoreRootEnrollmentChanged => 409,
             error.NotFound, error.SuccessorPlanNotApplied => 404,
             error.HandoffUnavailable, error.HandoffCompactedHistoryUnsupported, error.HandoffSnapshotUnsupported, error.ApplicationSnapshotUnavailable, error.ApplicationSnapshotRecoveryRequired, error.TableNotMounted, error.ReplicaNotServing, error.ApplyBudgetExhausted, error.IncompleteHandoff, error.MetadataSnapshotUnavailable, error.TransitionDestinationProvisioningBusy, error.ProposalBudgetExhausted, error.SuccessorPlanQuorumUnavailable, error.RaftApplyWriterUnavailable, error.StorageBusy, error.UnsupportedOperation => 503,
             error.Canceled, error.Cancelled => 408,

@@ -35,6 +35,34 @@ pub const delete_sentinel = "\x00";
 pub fn isDeletion(key: []const u8, value: []const u8) bool {
     return std.mem.startsWith(u8, key, "documents/") and std.mem.eql(u8, value, delete_sentinel);
 }
+
+/// A completed log entry can still be a failed comparison. Verify its
+/// projection before reporting success. Once a privacy upload is admitted,
+/// a failed readback must never look like a refusal to stage the upload.
+pub fn confirmPublication(a: A, key: []const u8, value: []const u8, observation: anyerror!?[]u8) !bool {
+    const privacy = std.mem.startsWith(u8, key, "privacy/");
+    const deletion = isDeletion(key, value) or (privacy and std.mem.eql(u8, value, delete_sentinel));
+    const current = (observation catch |err| {
+        if (privacy) return @import("transition_commit.zig").outcomeUnknown(err);
+        return err;
+    }) orelse return deletion;
+    defer a.free(current);
+    return !deletion and std.mem.eql(u8, current, value);
+}
+
+test "privacy publication requires a readable matching projection after apply" {
+    const a = std.testing.allocator;
+    const key = "privacy/upload";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, confirmPublication(a, key, "chunk", error.NotLeader));
+    try std.testing.expect(!try confirmPublication(a, key, "chunk", null));
+    try std.testing.expect(!try confirmPublication(a, key, "chunk", try a.dupe(u8, "other")));
+    try std.testing.expect(try confirmPublication(a, key, "chunk", try a.dupe(u8, "chunk")));
+    try std.testing.expect(try confirmPublication(a, key, delete_sentinel, null));
+    try std.testing.expect(!try confirmPublication(a, key, delete_sentinel, try a.dupe(u8, "chunk")));
+    try std.testing.expectError(error.NotLeader, confirmPublication(a, "documents/job", "value", error.NotLeader));
+    try std.testing.expect(try confirmPublication(a, "documents/job", delete_sentinel, null));
+}
+
 pub const Row = struct { key: []const u8, value: []const u8 };
 pub const Page = struct { rows: []const Row, next: ?[]const u8 = null };
 pub fn validateKey(key: []const u8) !void {

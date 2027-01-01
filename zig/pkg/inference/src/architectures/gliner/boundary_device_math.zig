@@ -26,6 +26,10 @@ const CT = compute.CT;
 /// Optimized inference requires a separately admitted immutable model owner.
 pub const ExecutionPolicy = enum { reference_v1, optimized_v2 };
 
+/// The family parity test's reference arm: the unfused FFN composition. Test
+/// code sets it; serving never does.
+pub var test_disable_fused_ffn: bool = false;
+
 pub const Limits = struct {
     max_batch: usize = 8,
     max_text_words: usize = 8192,
@@ -77,7 +81,6 @@ const Trace = struct {
     enabled: bool = false,
     layer_stages: bool = false,
     role: TraceRole = .head,
-    scope_start: device.ScopeStats = .{},
 };
 
 fn count(values: []const usize) !usize {
@@ -103,7 +106,6 @@ pub const Context = struct {
     limits: Limits,
     control: ?Control = null,
     encoder_precision: device.WeightPrecision = .f32,
-    experimental_bf16_heads: bool = false,
     stats: Stats = .{},
     entries: std.ArrayList(Entry) = .empty,
     weights: std.StringHashMapUnmanaged(CT) = .{},
@@ -136,7 +138,7 @@ pub const Context = struct {
     /// Whether `cb` can run the boundary forward: its boundary entries,
     /// called directly or through a plan.
     pub fn supportedBackend(cb: *const compute.ComputeBackend) bool {
-        return (cb.kind() == .metal or cb.kind() == .cuda) and cb.hasBoundaryOps();
+        return (cb.kind() == .metal or cb.kind() == .cuda or cb.kind() == .native) and cb.hasBoundaryOps();
     }
 
     pub fn destroy(self: *Context) void {
@@ -172,16 +174,13 @@ pub const Context = struct {
 
     pub fn configure(self: *Context, policy: ExecutionPolicy) void {
         self.resident_weights = policy == .optimized_v2;
-        self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.vtable.boundaryPackedQkv != null and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
-        self.fused_ffn_enabled = ((policy == .optimized_v2 and self.cb.kind() == .metal) or self.cb.kind() == .cuda) and
+        self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.vtable.boundaryPackedQkv != null;
+        // The fused FFN's switch is the family parity test's reference arm.
+        self.fused_ffn_enabled = ((policy == .optimized_v2 and self.cb.kind() == .metal) or self.cb.kind() == .cuda or self.cb.kind() == .native) and
             self.encoder_precision == .f32 and self.cb.boundaryFusedFfnAvailable() and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN") and
-            !platform.env.getenvBool("ANTFLY_INFERENCE_GLINER_PLAN_SEPARATE_FFN");
-        self.qkv_composite = !self.packed_qkv_enabled and self.encoder_precision == .f32 and self.cb.vtable.boundaryQkv != null and
-            !platform.env.getenvBool("ANTFLY_INFERENCE_GLINER_PLAN_SEPARATE_QKV");
-        self.stage_downloads = self.cb.vtable.stageReadback != null and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS");
+            !test_disable_fused_ffn;
+        self.qkv_composite = !self.packed_qkv_enabled and self.encoder_precision == .f32 and self.cb.vtable.boundaryQkv != null;
+        self.stage_downloads = self.cb.vtable.stageReadback != null;
         if (platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_STAGES")) self.trace.enabled = true;
     }
 
@@ -389,7 +388,7 @@ pub const Context = struct {
 
     pub fn linear(self: *Context, input: CT, rows: usize, in_dim: usize, out_dim: usize, prefix: []const u8) !CT {
         var name: [256]u8 = undefined;
-        const reduced = self.encoder_precision != .f32 and (std.mem.startsWith(u8, prefix, "encoder.layer.") or (self.experimental_bf16_heads and (std.mem.startsWith(u8, prefix, "boundary_head.") or std.mem.startsWith(u8, prefix, "classifier."))));
+        const reduced = self.encoder_precision != .f32 and std.mem.startsWith(u8, prefix, "encoder.layer.");
         const weight_name = try std.fmt.bufPrint(&name, "{s}.weight", .{prefix});
         const w = if (reduced) try self.encoderMatrix(weight_name, out_dim, in_dim, true) else try self.weight(weight_name, &.{ @intCast(out_dim), @intCast(in_dim) });
         const b = try self.weight(try std.fmt.bufPrint(&name, "{s}.bias", .{prefix}), &.{@intCast(out_dim)});
@@ -398,16 +397,6 @@ pub const Context = struct {
         try self.reserve(try std.math.mul(usize, try bytes(elements), 2));
         if (reduced) return self.execute(.{ .linear_reduced = .{ .input = input, .weight = w, .bias = b, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .precision = self.encoder_precision } }, elements);
         return self.execute(.{ .linear = .{ .input = input, .weight = w, .bias = b, .rows = rows, .in_dim = in_dim, .out_dim = out_dim } }, elements);
-    }
-
-    /// One strict FP32 packed projection for an optimized resident DeBERTa
-    /// layer. Unsupported backends and every reference/reduced route decline
-    /// before allocating or dispatching so the caller can use three linears.
-    /// Explicit CUDA experiment: model weights are BF16 and returned attention
-    /// operands retain that storage through the paired BF16 attention callback.
-    pub fn bf16AttentionProjections(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize, batch: usize, sequence: usize, projections: usize, relative_policy: ?compute.DebertaBf16RelativePolicy) !?compute.DebertaBf16ProjectionsResult {
-        _ = .{ self, input, rows, hidden, layer, batch, sequence, projections, relative_policy };
-        return null;
     }
 
     pub fn linearQkv(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize) !?device.PackedQkvResult {
@@ -583,10 +572,7 @@ pub const Context = struct {
     }
 
     pub fn addNormEps(self: *Context, input: CT, residual: CT, rows: usize, width: usize, prefix: []const u8, eps: f32) !CT {
-        if ((self.resident_weights and self.encoder_precision == .f32 and self.cb.kind() == .metal and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ADD_NORM")) or
-            (self.encoder_precision == .bf16 and self.cb.kind() == .cuda))
-        {
+        if (self.resident_weights and self.encoder_precision == .f32 and self.cb.kind() == .metal) {
             var name: [256]u8 = undefined;
             const w = try self.weight(try std.fmt.bufPrint(&name, "{s}.weight", .{prefix}), &.{@intCast(width)});
             const b = try self.weight(try std.fmt.bufPrint(&name, "{s}.bias", .{prefix}), &.{@intCast(width)});

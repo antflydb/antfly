@@ -147,8 +147,6 @@ def main():
             "tgproj16x16",
             "vecgate16x4",
             "vecproj16x4",
-            "previousproduction",
-            "previousmerger",
             "prefill32x64",
             "prefill64x32",
             "prefill8x32",
@@ -160,7 +158,6 @@ def main():
             "prefilltg16n32",
             "prefilltg8m16n32",
             "prefilltg16m16n32",
-            "previousprefill",
             "decodevec16x2",
             "decodevec32x4",
             "decodempp16",
@@ -236,7 +233,6 @@ def main():
             )
         ):
             os.environ.pop(key)
-    os.environ["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY"] = "1"
     native = ctypes.CDLL(str(native_path))
     native.ocr_pair_runtime_sha.restype = ctypes.c_char_p
     native.ocr_pair_bridge_sha.restype = ctypes.c_char_p
@@ -300,8 +296,8 @@ def main():
         "tgproj16x16",
         "vecgate16x4",
         "vecproj16x4",
-        "previousproduction",
-        "previousmerger",
+        None,  # retired arm; keeps the later native ids stable
+        None,  # retired arm; keeps the later native ids stable
         "prefill32x64",
         "prefill64x32",
         "prefill8x32",
@@ -313,7 +309,7 @@ def main():
         "prefilltg16n32",
         "prefilltg8m16n32",
         "prefilltg16m16n32",
-        "previousprefill",
+        None,  # retired arm; keeps the later native ids stable
         "decodevec16x2",
         "decodevec32x4",
         "decodempp16",

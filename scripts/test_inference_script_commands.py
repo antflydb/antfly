@@ -168,6 +168,40 @@ class InferenceScriptCommandsTests(unittest.TestCase):
         )
         self.assertEqual(calls, [["inference", "cuda-info", "--smoke"]])
 
+    def test_gate_runs_bench_cuda_on_the_development_binary(self):
+        runtime = self.directory / "antfly"
+        shutil.copyfile(self.runtime, runtime)
+        runtime.chmod(0o755)
+        development = self.directory / "antfly-inference-dev"
+        shutil.copyfile(self.runtime, development)
+        development.chmod(0o755)
+        for env, smoke in (
+            (
+                {"BIN": str(runtime), "DEV_BIN": str(development)},
+                ["inference", "cuda-info", "--smoke"],
+            ),
+            ({"BIN": str(development)}, ["cuda-info", "--smoke"]),
+        ):
+            with self.subTest(binary=Path(env["BIN"]).name):
+                self.record.unlink(missing_ok=True)
+                calls = self.run_script(
+                    "scripts/gemma4_cuda_production_gate.sh",
+                    env={
+                        **env,
+                        "RUN_BUILD": "0",
+                        "RUN_SMOKE": "1",
+                        "RUN_MICROBENCH": "1",
+                        "RUN_DEFAULT_POLICY": "0",
+                        "RUN_TARGET_ONLY": "0",
+                        "RUN_12B_MTP": "0",
+                        "RUN_E2B_MTP": "0",
+                    },
+                )
+                self.assertEqual(len(calls), 2, calls)
+                self.assertEqual(calls[0], smoke)
+                self.assertEqual(calls[1][0], "bench-cuda")
+                self.assertIn("--gemma4-shapes", calls[1])
+
     def test_resolver_finds_the_monorepo_cli(self):
         repo = self.directory / "resolver"
         package = repo / "zig/pkg/inference"

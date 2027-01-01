@@ -13,23 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Immutable dispatch recipe. Qualified L4 singleton encoders select the measured
-//! profile automatically; explicit overrides retain their existing behavior.
+//! Immutable dispatch recipe. Explicit overrides select the resident
+//! encoder's optional mechanisms; the automatic bits name the recipe in the
+//! artifact identity and promote nothing (they were promoted only on a device
+//! named exactly "NVIDIA L4", a gate the planned text forward replaced).
 const std = @import("std");
 const env = @import("antfly_platform").env;
 pub const automatic_recipe = "automatic-l4-b1-encoder8192-tiled-tails-v2";
 pub const Stage = enum { encoder, vision };
-pub const Device = struct {
-    name: []const u8,
-    major: i32,
-    minor: i32,
-    has_wmma: bool,
-    has_blas: bool,
-
-    pub fn qualified(self: Device) bool {
-        return std.mem.eql(u8, self.name, "NVIDIA L4") and self.major == 8 and self.minor == 9 and self.has_wmma and self.has_blas;
-    }
-};
 /// Complete eager audio requires classic BF16, the source addmm Lt bias
 /// epilogue, and a retained source convolution provider. Text is independent.
 pub const AudioArithmetic = enum {
@@ -94,8 +85,8 @@ pub const Policy = struct {
     /// where the native BF16 code exists (`configured`); elsewhere the tiled
     /// BF16 schedule serves unless `prefix_rf_required`.
     prefix_rf_q64_k64: bool = false,
-    /// `ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=1` was explicit: a device
-    /// without the native code refuses instead of taking the tiled schedule.
+    /// A device without the native code refuses instead of taking the tiled
+    /// schedule (tests only).
     /// Admission only, not arithmetic: not in `arithmeticBits`.
     prefix_rf_required: bool = false,
     media_batch: bool = false,
@@ -109,24 +100,11 @@ pub const Policy = struct {
     audio_graph: bool = false,
     source_grouped_gemm: bool = false,
 
-    pub fn resolve(self: Policy, device: Device, stage: Stage, batch: usize, sequence: usize) Policy {
+    /// The policy a run uses: its explicit settings, automatic bits cleared.
+    pub fn explicit(self: Policy) Policy {
         var result = self;
         result.automatic_bits = 0;
-        if (stage != .encoder or !device.qualified() or batch != 1 or sequence == 0 or sequence > 8192) return result;
-        inline for (promoted_fields) |name| {
-            if (self.automatic_bits & fieldBit(name) != 0) @field(result, name) = true;
-        }
-        // Graph buckets that refuse a costly tail also suppress the existing
-        // 64-row padding. Those exact tails lose more attention throughput than
-        // replay saves. Keep normal tiled padding unless replay was forced.
-        if (self.automatic_bits & fieldBit("graph_replay") != 0 and
-            sequence >= 128 and sequence % 64 != 0 and graphSequence(sequence, 8192) == sequence)
-            result.graph_replay = false;
         return result;
-    }
-
-    pub fn globalPlansEnabled(self: Policy, device: Device) bool {
-        return self.global_gemm or (device.qualified() and self.automatic_bits & fieldBit("global_gemm") != 0);
     }
     pub fn prefixAttentionSchedule(self: Policy, native_available: bool) !PrefixAttentionSchedule {
         if (self.prefix_rf_q64_k64 and native_available) return .register_bf16_q64_k64;
@@ -159,41 +137,30 @@ pub fn automatic(enabled: bool, overrides: Overrides) Policy {
     }
     return result;
 }
-fn optionalFlag(comptime name: [:0]const u8) ?bool {
-    if (env.getenv(name) == null) return null;
-    return env.getenvBoolDefault(name, false);
-}
 pub fn configured() Policy {
-    var result = automatic(env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUTOMATIC", true), .{
-        .global_gemm = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_GLOBAL_GEMM"),
-        .extended_flash = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_EXTENDED_FLASH"),
-        .packed_projections = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_PACKED_PROJECTIONS"),
-        .graph_replay = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_GRAPH_REPLAY"),
-        .fused_backbone = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_FUSED_BACKBONE"),
-    });
+    var result = automatic(true, .{});
     const experimental = Policy{
-        .source_convolution = if (env.getenvBool("ANTFLY_INFERENCE_CUDA_BF16_CONVOLUTION_GRAPH")) .backend_graph else .legacy,
-        .source_bias_workspace = if (env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_BIAS_WORKSPACE_1MIB")) .source_1mib else .funded_capacity,
+        .source_convolution = .legacy,
+        .source_bias_workspace = .funded_capacity,
         .audio_arithmetic = if (@import("../../libraries.zig").Policy.current() == .off) .full_f32 else .source_bf16,
         .matmul_arithmetic = if (@import("../../libraries.zig").Policy.current() == .off) .full_f32 else .bf16_reduced,
         .audio_conv_gemm = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_CONV_GEMM"),
         .audio_conv_bf16 = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_CONV_BF16"),
         .audio_graph = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_GRAPH"),
-        .source_grouped_gemm = env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM"),
+        .source_grouped_gemm = false,
         .audio_frontend_fused = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_FRONTEND_FUSED"),
         .audio_fft = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_FFT"),
         .spatial_pool = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_SPATIAL_POOL", false),
-        .tuned_gemm = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_TUNED_GEMM", false),
+        .tuned_gemm = false,
         // GB10, images of 896 and 5,600 pixels: 124 -> 72 ms and 324 -> 272 ms,
         // 145 MiB less device memory, and cosine to PyTorch F32 0.99980 and
         // 0.99953 (PyTorch BF16's own: 0.99978 and 0.99949).
-        // `ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=0` keeps the tiled BF16 schedule.
-        .prefix_rf_q64_k64 = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION", true),
-        .prefix_rf_required = env.getenvBool("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION"),
+        .prefix_rf_q64_k64 = true,
+        .prefix_rf_required = false,
         .native_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_NATIVE_VISION", false),
-        .media_batch = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_MEDIA_BATCH", false),
+        .media_batch = false,
         .fused_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_FUSED_VISION", false),
-        .image_batch = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_IMAGE_BATCH", false),
+        .image_batch = false,
     };
     inline for (@typeInfo(Policy).@"struct".field_names) |name| {
         if (comptime !std.mem.eql(u8, name, "automatic_bits")) {
@@ -207,65 +174,28 @@ pub fn configured() Policy {
     return result;
 }
 
-const qualified_l4 = Device{ .name = "NVIDIA L4", .major = 8, .minor = 9, .has_wmma = true, .has_blas = true };
-
-test "embeddinggemma2 CUDA arithmetic automatic defaults match qualified explicit stages" {
+test "embeddinggemma2 CUDA automatic bits promote nothing; explicit settings stand" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const defaults = automatic(true, .{});
-    const measured = automatic(false, .{ .extended_flash = true, .global_gemm = true, .packed_projections = true, .graph_replay = true, .fused_backbone = true });
-    for ([_]usize{ 1, 29, 128, 304, 512, 754, 1157, 2048, 8192 }) |n| {
-        const resolved = defaults.resolve(qualified_l4, .encoder, 1, n);
-        try std.testing.expectEqual(measured, resolved);
-        try std.testing.expect(!resolved.tuned_gemm and !resolved.native_vision and !resolved.audio_conv_bf16 and !resolved.media_batch);
-    }
-    try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .vision, 1, 2520));
-    try std.testing.expect(defaults.globalPlansEnabled(qualified_l4));
     try std.testing.expect(defaults.automatic_bits != 0);
-    try std.testing.expectEqual(@as(u32, 0), defaults.arithmeticBits());
-}
-
-test "embeddinggemma2 CUDA arithmetic automatic graph tails preserve tiled padding and explicit overrides" {
-    const defaults = automatic(true, .{});
-    for ([_]usize{ 129, 264, 270, 513 }) |sequence| {
-        const resolved = defaults.resolve(qualified_l4, .encoder, 1, sequence);
-        const expected_graph = graphSequence(sequence, 8192) != sequence;
-        try std.testing.expectEqual(expected_graph, resolved.graph_replay);
-        try std.testing.expect(resolved.extended_flash and resolved.packed_projections and resolved.fused_backbone and resolved.global_gemm);
-        const forced = automatic(true, .{ .graph_replay = true });
-        try std.testing.expect(forced.resolve(qualified_l4, .encoder, 1, sequence).graph_replay);
-    }
-}
-
-test "embeddinggemma2 CUDA arithmetic automatic defaults reject unsupported geometry and devices" {
-    const defaults = automatic(true, .{});
-    for ([_]usize{ 0, 2, 4, 8 }) |batch| try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .encoder, batch, 512));
-    for ([_]usize{ 0, 8193, 40000 }) |sequence| try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .encoder, 1, sequence));
-    try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .vision, 1, 3137));
-    try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .vision, 2, 2520));
-    for ([_]Device{
-        .{ .name = "NVIDIA A100", .major = 8, .minor = 0, .has_wmma = true, .has_blas = true },
-        .{ .name = "NVIDIA GeForce RTX 4090", .major = 8, .minor = 9, .has_wmma = true, .has_blas = true },
-        .{ .name = "NVIDIA L4", .major = 9, .minor = 0, .has_wmma = true, .has_blas = true },
-        .{ .name = "NVIDIA L4", .major = 8, .minor = 9, .has_wmma = false, .has_blas = true },
-        .{ .name = "NVIDIA L4", .major = 8, .minor = 9, .has_wmma = true, .has_blas = false },
-    }) |device| {
-        try std.testing.expectEqual(Policy{}, defaults.resolve(device, .encoder, 1, 2048));
-        try std.testing.expect(!defaults.globalPlansEnabled(device));
-    }
+    try std.testing.expectEqual(Policy{}, defaults.explicit());
+    const manual = automatic(true, .{ .packed_projections = true, .global_gemm = false });
+    try std.testing.expectEqual(Policy{ .packed_projections = true }, manual.explicit());
 }
 
 test "embeddinggemma2 CUDA arithmetic automatic defaults honor explicit enables and disables" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(Policy{}, automatic(false, .{}));
     const no_global = automatic(true, .{ .global_gemm = false });
-    const resolved = no_global.resolve(qualified_l4, .encoder, 1, 8192);
-    try std.testing.expect(!resolved.global_gemm and resolved.extended_flash and resolved.packed_projections and resolved.graph_replay and resolved.fused_backbone);
-    try std.testing.expect(!no_global.globalPlansEnabled(qualified_l4));
+    try std.testing.expect(!no_global.global_gemm and no_global.explicit().automatic_bits == 0);
     const manual = automatic(false, .{ .packed_projections = true, .global_gemm = false });
-    try std.testing.expectEqual(Policy{ .packed_projections = true }, manual.resolve(qualified_l4, .encoder, 4, 16384));
+    try std.testing.expectEqual(Policy{ .packed_projections = true }, manual.explicit());
     const disabled = automatic(true, .{ .extended_flash = false, .global_gemm = false, .packed_projections = false, .graph_replay = false, .fused_backbone = false });
     try std.testing.expectEqual(Policy{}, disabled);
 }
 
 test "embeddinggemma2 CUDA arithmetic profiles are disjoint including graph padding and image cohorts" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const profiles = [_]Policy{ .{}, .{ .global_gemm = true }, .{ .matmul_arithmetic = .full_f32 }, .{ .matmul_arithmetic = .bf16_f32_accumulate }, .{ .extended_flash = true }, .{ .fused_vision = true }, .{ .packed_projections = true }, .{ .graph_replay = true }, .{ .image_batch = true }, .{ .native_vision = true }, .{ .prefix_rf_q64_k64 = true }, .{ .source_bias_workspace = .source_1mib }, .{ .source_convolution = .backend_graph }, .{ .source_grouped_gemm = true }, .{ .media_batch = true }, .{ .fused_backbone = true }, .{ .tuned_gemm = true }, .{ .spatial_pool = true }, .{ .audio_conv_gemm = true }, .{ .audio_conv_bf16 = true }, .{ .audio_fft = true }, .{ .audio_frontend_fused = true }, .{ .audio_graph = true }, .{ .tuned_gemm = true, .packed_projections = true }, .{ .tuned_gemm = true, .fused_backbone = true, .graph_replay = true } };
     for (profiles, 0..) |left, i| for (profiles[i + 1 ..]) |right| try std.testing.expect(left.arithmeticBits() != right.arithmeticBits());
 }
@@ -290,6 +220,7 @@ pub fn attentionRoutes(shape: anytype, has_wmma: bool, mask_kind: u8) AttentionR
 }
 
 test "embeddinggemma2 graph buckets bound redundant work for short and tail queries" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     for (1..8193) |sequence| {
         const bucket = graphSequence(sequence, 8192);
         try std.testing.expect(bucket >= sequence and bucket <= 8192);
@@ -301,6 +232,7 @@ test "embeddinggemma2 graph buckets bound redundant work for short and tail quer
 }
 
 test "embeddinggemma2 extended attention routes qualify mask geometry and artifact boundaries" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Shape = struct { batch: u32 = 2, seq: u32, q_heads: u32 = 4, kv_heads: u32 = 1, head_dim: u32 = 512, local_radius: u32 = 0 };
     for ([_]u32{ 1, 15, 16, 63, 64, 65, 512, 8192 }) |seq| {
         for (0..3) |mask| {
@@ -316,6 +248,7 @@ test "embeddinggemma2 extended attention routes qualify mask geometry and artifa
 }
 
 test "cold audio completeness is independent of bias-free text arithmetic" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     for ([_]bool{ false, true }) |classic| for ([_]bool{ false, true }) |bias| for ([_]bool{ false, true }) |convolution| {
         try std.testing.expectEqual(AudioArithmetic.full_f32, try AudioArithmetic.select(.off, classic, bias, convolution));
         try std.testing.expectEqual(if (classic and bias and convolution) AudioArithmetic.source_bf16 else AudioArithmetic.full_f32, try AudioArithmetic.select(.auto, classic, bias, convolution));
@@ -333,6 +266,7 @@ test "cold audio completeness is independent of bias-free text arithmetic" {
 }
 
 test "source vision geometry records retained Lt independently of text and audio arithmetic" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@import("../../../ops.zig").SourceVisionGeometry.legacy_dense, selectSourceVisionGeometry(false, 12));
     try std.testing.expectEqual(@import("../../../ops.zig").SourceVisionGeometry.legacy_dense, selectSourceVisionGeometry(true, 7));
     try std.testing.expectEqual(@import("../../../ops.zig").SourceVisionGeometry.source_padded, selectSourceVisionGeometry(true, 8));
@@ -345,6 +279,7 @@ test "source vision geometry records retained Lt independently of text and audio
 }
 
 test "register BF16 Q64 K64 prefix attention serves where its native code exists and refuses only when required" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(PrefixAttentionSchedule.tiled_bf16, try (Policy{}).prefixAttentionSchedule(true));
     try std.testing.expectEqual(PrefixAttentionSchedule.online_wmma_bf16, try (Policy{ .native_vision = true }).prefixAttentionSchedule(true));
     try std.testing.expectEqual(PrefixAttentionSchedule.tiled_bf16, try (Policy{ .native_vision = true }).prefixAttentionSchedule(false));
@@ -359,6 +294,7 @@ test "register BF16 Q64 K64 prefix attention serves where its native code exists
 }
 
 test "source bias workspace preference never grows existing funding" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     for ([_]usize{ 0, 256, SourceBiasWorkspace.source_bytes, 32 * 1024 * 1024, std.math.maxInt(usize) }) |funded| {
         try std.testing.expectEqual(funded, SourceBiasWorkspace.funded_capacity.bytes(funded));
         try std.testing.expectEqual(@min(funded, SourceBiasWorkspace.source_bytes), SourceBiasWorkspace.source_1mib.bytes(funded));
@@ -368,9 +304,12 @@ test "source bias workspace preference never grows existing funding" {
 }
 
 test "backend convolution graph policy preserves default and separates cached arithmetic" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(SourceConvolution.legacy, (Policy{}).source_convolution);
     const graph = Policy{ .source_convolution = .backend_graph };
     try std.testing.expectEqual(@as(u32, 1) << 20, graph.arithmeticBits() ^ (Policy{}).arithmeticBits());
     try std.testing.expectEqual((Policy{}).audio_arithmetic, graph.audio_arithmetic);
     try std.testing.expectEqual((Policy{}).matmul_arithmetic, graph.matmul_arithmetic);
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

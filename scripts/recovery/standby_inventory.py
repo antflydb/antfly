@@ -35,6 +35,7 @@ from .standby_seed import SEEDS
 
 # Match seed_capture.zig, seed_topology.zig and validation.isIdentifier.
 TOPOLOGY = "TOPOLOGY.json"
+STATEMENT_PAGE_READER = 65
 MAX_TOPOLOGY = 64 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 64 * 1024**3
 PLAINTEXT_METADATA = "standalone-metadata.bin"
@@ -159,13 +160,21 @@ def _generation(path, pins, plaintext, *, activation=False):
     if (
         not isinstance(doc, dict)
         or type(doc.get("format_version")) is not int
-        or doc["format_version"] not in (3, 4)
+        or doc["format_version"] not in (3, 4, 5)
         or doc.get("generation") != path.name
         or type(doc.get("auth_enabled")) is not bool
     ):
         raise ValueError("invalid standby capture topology")
+    # V5 applies to all new seeds, even if no further statements appear in
+    # the log. Preserve the original declarations on historical captures.
+    reader = doc.get("minimum_artifact_journal_reader")
+    if doc["format_version"] == 5:
+        if type(reader) is not int or reader != STATEMENT_PAGE_READER:
+            raise ValueError("invalid standby artifact journal reader")
+    elif reader is not None:
+        raise ValueError("unexpected standby artifact journal reader")
     # Released public v3 seeds can share a capture root with new generations.
-    # Protected artifacts require explicit v4 declarations and a native audit.
+    # Protected artifacts require explicit declarations and a native audit.
     if doc["format_version"] == 3 and (
         doc["auth_enabled"] or doc.get("standalone_metadata") is not None
     ):

@@ -141,11 +141,23 @@ fn mentionsMissingText(description: []const u8, literal: []const u8, budget: *us
     // Restrict hints to explicit cues and compact printed identifiers.
     // Never infer letters from ordinary prose or copy them to the index.
     var tokens = std.mem.tokenizeAny(u8, description, " \t\r\n,:;()");
+    var map = false;
+    var map_detail = false;
     var previous: []const u8 = "";
     while (tokens.next()) |raw| {
         const token = std.mem.trimEnd(u8, raw, ".!?");
         defer previous = token;
         if (token.len == 0 or token.len > 32) continue;
+        // A described route map can contain street and landmark names
+        // outside its title. A model number on equipment can be unquoted.
+        // Both are leads for a bounded, independent read of this box.
+        if (std.ascii.eqlIgnoreCase(token, "map")) map = true;
+        if (std.ascii.eqlIgnoreCase(token, "route") or std.ascii.eqlIgnoreCase(token, "routes") or
+            std.ascii.eqlIgnoreCase(token, "streets") or std.ascii.eqlIgnoreCase(token, "labels")) map_detail = true;
+        // Some readers group an entire sheet into one image. A mixed-case
+        // filename in its description can expose an omitted row even if
+        // counting visual regions would suggest complete coverage.
+        if ((modelNumber(token) or document.numberedLabel(token)) and phraseMissing(token, literal, budget)) return true;
         if (!(std.ascii.eqlIgnoreCase(previous, "letter") or std.ascii.eqlIgnoreCase(previous, "letters") or
             std.ascii.eqlIgnoreCase(previous, "number") or std.ascii.eqlIgnoreCase(previous, "labeled") or
             std.ascii.eqlIgnoreCase(previous, "labelled") or std.ascii.eqlIgnoreCase(previous, "marked"))) continue;
@@ -154,7 +166,21 @@ fn mentionsMissingText(description: []const u8, literal: []const u8, budget: *us
             if (!std.ascii.isUpper(c) and !std.ascii.isDigit(c) and c != '-' and c != '_' and c != '.') break;
         } else if (phraseMissing(token, literal, budget)) return true;
     }
-    return false;
+    return map and map_detail;
+}
+
+fn modelNumber(token: []const u8) bool {
+    if (token.len < 5 or !std.ascii.isUpper(token[0]) or !std.ascii.isAlphanumeric(token[token.len - 1])) return false;
+    var letters: usize = 0;
+    var digits: usize = 0;
+    var hyphen = false;
+    for (token) |ch| switch (ch) {
+        'A'...'Z' => letters += 1,
+        '0'...'9' => digits += 1,
+        '-' => hyphen = true,
+        else => return false,
+    };
+    return hyphen and letters >= 2 and digits >= 2;
 }
 
 fn phraseMissing(phrase: []const u8, literal: []const u8, budget: *usize) bool {
@@ -185,8 +211,16 @@ test "content aware OCR caption hints require distinct uncorroborated words" {
     try std.testing.expect(!mentionsMissingText("large letter K", "K\nREF123", &budget));
     try std.testing.expect(!mentionsMissingText("labeled boxes, number plate", "", &budget));
     try std.testing.expect(mentionsMissingText("Door number 9.", "REF999", &budget));
+    try std.testing.expect(mentionsMissingText("ACME ZX-300 chassis", "ABC123456", &budget));
+    try std.testing.expect(!mentionsMissingText("ACME ZX-300 chassis", "Model ZX-300.", &budget));
+    try std.testing.expect(!mentionsMissingText("A black-and-white photo dated 1998-01-02", "", &budget));
+    try std.testing.expect(mentionsMissingText("Map showing route to city", "City", &budget));
+    try std.testing.expect(!mentionsMissingText("A folded map in a box", "", &budget));
     try std.testing.expect(mentionsMissingText("Unit labeled EF-3", "EF-4", &budget));
     try std.testing.expect(!mentionsMissingText("rectangle labeled IMG_1540.JPG", "IMG_1540.JPG", &budget));
+    try std.testing.expect(mentionsMissingText("Sheet labeled Shot021.JPG to Shot029.JPG.", "Shot027.JPG Shot028.JPG Shot029.JPG", &budget));
+    try std.testing.expect(mentionsMissingText("Sheet labeled Shot021.JPG to Shot029.JPG.", "Shot021.JPG", &budget));
+    try std.testing.expect(!mentionsMissingText("Photos Shot021.JPG and Shot029.JPG.", "shot021.jpg SHOT029.JPG", &budget));
     try std.testing.expect(!mentionsMissingText("The sign says \"Open\"", "OPEN now", &budget));
     try std.testing.expect(mentionsMissingText("The sign says “Open”", "unopened", &budget));
     try std.testing.expect(mentionsMissingText("The door says \"EXIT\"", "", &budget));
@@ -641,6 +675,18 @@ pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *doc
 // searchable text. Only a single, attributable whole-page reading can
 // corroborate a retained transcript. A crop cannot speak for the rest.
 pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []const u8) !bool {
+    return confirmPage(a, unit, literal, false);
+}
+
+/// Failed primary reads have no complete literal of their own. Require
+/// byte equality (including cell boundaries), a single attributable page
+/// read and no outstanding region or layout ambiguity. This can retain a
+/// disputed reading for review, never establish human verification.
+pub fn confirmsFailedPage(a: std.mem.Allocator, unit: document.Unit, literal: []const u8) !bool {
+    return confirmPage(a, unit, literal, true);
+}
+
+fn confirmPage(a: std.mem.Allocator, unit: document.Unit, literal: []const u8, failed: bool) !bool {
     const receipt = unit.ocr_recovery orelse return false;
     if (receipt.outcome != .review or receipt.route != .quality_retry or receipt.calls == 0 or receipt.calls > 2) return false;
     const raw = unit.grounded_page_json orelse return false;
@@ -651,6 +697,9 @@ pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []con
         width: u32,
         height: u32,
         recovery_reader: []const u8,
+        missing: []const PixelBox = &.{},
+        ambiguous_table: []const u16 = &.{},
+        rejected_visual: bool = false,
         candidates: [1]Candidate,
     };
     var parsed = std.json.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -673,6 +722,8 @@ pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []con
         // independently decoded identifier. Leave that conflict for review.
         if (code.len != 0 and !d.corroborated) return false;
     }
+    if (failed) return item.detail == null and receipt.calls == 1 and page.missing.len == 0 and page.ambiguous_table.len == 0 and
+        !page.rejected_visual and literal.len != 0 and std.mem.eql(u8, literal, item.text);
     return sameLiteral(literal, item.text);
 }
 

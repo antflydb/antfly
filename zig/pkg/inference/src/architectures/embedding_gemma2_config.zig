@@ -34,6 +34,11 @@ pub const Config = struct {
     per_layer_input_dim: usize = 512,
     sliding_window: u32 = 512,
     rms_norm_eps: f32 = 1e-6,
+    /// Each layer's `layer_scalar`, read before a planned forward (a plan
+    /// cannot read a host value mid-forward without ending a segment).
+    layer_scalars: ?*const [max_layers]f32 = null,
+
+    pub const max_layers = 32;
 
     pub fn headDim(_: Config, layer: usize) usize {
         return if ((layer + 1) % 6 == 0) 512 else 256;
@@ -169,6 +174,7 @@ fn requireString(obj: std.json.ObjectMap, key: []const u8, expected: []const u8)
 }
 
 test "resident config propagates allocation failures from the nested model parser" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             const cfg = try parseConfig(a, @embedFile("embedding_gemma2_config.json"));
@@ -177,3 +183,5 @@ test "resident config propagates allocation failures from the nested model parse
     };
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
+
+const built_architectures = @import("built.zig");

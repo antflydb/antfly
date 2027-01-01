@@ -237,7 +237,11 @@ var plan_cache: ?plan_mod.Cache = null;
 fn planCache() *plan_mod.Cache {
     platform.sync.lockYielding(&plan_cache_lock);
     defer plan_cache_lock.unlock();
-    if (plan_cache == null) plan_cache = plan_mod.Cache.init(std.heap.page_allocator, plan_mod.Cache.Limits.fromEnv());
+    // A general-purpose heap: a plan allocates a handle and a node record
+    // per entry, and the page allocator made each one a system call (about
+    // 1.3 ms of a 16-word native request).
+    const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+    if (plan_cache == null) plan_cache = plan_mod.Cache.init(allocator, plan_mod.Cache.Limits.fromEnv());
     return &plan_cache.?;
 }
 
@@ -303,7 +307,7 @@ fn executeForward(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
     var headed: ?head.Result = if (admitted.head != null) blk: {
         var input = try encoded.asHeadInput(options.pipeline.control);
         input.segment_donor = encoded.math;
-        if (options.execution_policy == .optimized_v2 or cb.kind() == .cuda) input.required_outputs = requiredHeadOutputs(schemas);
+        if (options.execution_policy == .optimized_v2 or cb.kind() == .cuda or cb.kind() == .native) input.required_outputs = requiredHeadOutputs(schemas);
         break :blk try head.forwardDevice(cb, allocator, config, input, options.limits.head);
     } else null;
     defer if (headed) |*value| value.deinit();

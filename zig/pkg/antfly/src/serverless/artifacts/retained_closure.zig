@@ -43,7 +43,7 @@ pub fn witness(fs: *Fs, scope: api.UploadScope, token: Token) !?api.RetentionWit
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const dir = fs.openMemberDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => return err,
     };
@@ -61,7 +61,8 @@ pub fn witness(fs: *Fs, scope: api.UploadScope, token: Token) !?api.RetentionWit
     // mutation, independent of filesystem timestamp granularity.
     const epoch_path = try epochPath(fs, fs.alloc, scope);
     defer fs.alloc.free(epoch_path);
-    const epoch: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(io, epoch_path, fs.alloc, .limited(17)) catch |err| switch (err) {
+    const target = try fs.liveMember(io, epoch_path);
+    const epoch: ?[]u8 = target.dir.readFileAlloc(io, target.path, fs.alloc, .limited(17)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
@@ -85,7 +86,8 @@ fn readEpoch(fs: *Fs, scope: api.UploadScope, token: Token) !?[16]u8 {
     defer fs.alloc.free(path);
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
-    const bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, fs.alloc, .limited(17)) catch |err| switch (err) {
+    const target = try fs.liveMember(threaded.io(), path);
+    const bytes = target.dir.readFileAlloc(threaded.io(), target.path, fs.alloc, .limited(17)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -104,10 +106,10 @@ pub fn invalidate(fs: *Fs, scope: api.UploadScope, token: Token) !void {
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    try fs.durable_dirs.ensure(fs.alloc, io, std.fs.path.dirname(path).?);
+    try fs.ensurePath(io, std.fs.path.dirname(path).?);
     var epoch: [16]u8 = undefined;
     io.random(&epoch);
-    try @import("fs_store.zig").writeFileAtomicallyWithCancellation(path, &epoch, token);
+    try fs.writeMember(path, &epoch, token);
 }
 
 fn pathAlloc(fs: *Fs, a: A, id: []const u8) ![]u8 {
@@ -121,7 +123,8 @@ fn load(fs: *Fs, a: A, id: []const u8, token: Token) !Certificate {
     const path = try pathAlloc(fs, a, id);
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, a, .limited(1024 * 1024));
+    const target = try fs.liveMember(threaded.io(), path);
+    const bytes = try target.dir.readFileAlloc(threaded.io(), target.path, a, .limited(1024 * 1024));
     if (bytes.len < 41 or !std.mem.eql(u8, bytes[0..9], "AFRETAIN1")) return error.InvalidRetentionCertificate;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes[41..], &digest, .{});
@@ -150,18 +153,20 @@ pub fn forgetNamespace(fs: *Fs, scope: api.UploadScope) !void {
     defer fs.alloc.free(path);
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
-    std.Io.Dir.cwd().deleteFile(threaded.io(), path) catch |err| switch (err) {
+    const target = try fs.liveMember(threaded.io(), path);
+    target.dir.deleteFile(threaded.io(), target.path) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
-    try @import("antfly_runtime_fs").fs_paths.syncDirPortable(threaded.io(), std.fs.path.dirname(path).?);
+    try target.syncParent(threaded.io());
 }
 pub fn forget(fs: *Fs, id: []const u8) !void {
     const path = try pathAlloc(fs, fs.alloc, id);
     defer fs.alloc.free(path);
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
-    std.Io.Dir.cwd().deleteFile(threaded.io(), path) catch |err| switch (err) {
+    const target = try fs.liveMember(threaded.io(), path);
+    target.dir.deleteFile(threaded.io(), target.path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
@@ -169,8 +174,9 @@ pub fn forget(fs: *Fs, id: []const u8) !void {
 pub fn retained(fs: *Fs, id: []const u8, token: Token) !bool {
     var arena = std.heap.ArenaAllocator.init(fs.alloc);
     defer arena.deinit();
-    const cert = load(fs, arena.allocator(), id, token) catch {
+    const cert = load(fs, arena.allocator(), id, token) catch |err| {
         try token.check();
+        if (err == error.PgSpoolStorageUnsupported) return err;
         return false;
     };
     return valid(fs, cert.witnesses, token);
@@ -183,7 +189,7 @@ pub fn remember(fs: *Fs, id: []const u8, witnesses: []const api.RetentionWitness
     defer threaded.deinit();
     var scope_fence = if (try api.uploadScopeFromArtifactId(id)) |scope| try fs.scopeWriteGuard(threaded.io(), scope, token) else null;
     defer if (scope_fence) |*guard| guard.deinit();
-    try fs.durable_dirs.ensure(fs.alloc, threaded.io(), std.fs.path.dirname(path).?);
+    try fs.ensurePath(threaded.io(), std.fs.path.dirname(path).?);
     const bytes = try std.json.Stringify.valueAlloc(fs.alloc, Certificate{ .root = id, .witnesses = witnesses }, .{});
     defer fs.alloc.free(bytes);
     if (bytes.len > 1024 * 1024 - 41) return;
@@ -192,7 +198,7 @@ pub fn remember(fs: *Fs, id: []const u8, witnesses: []const api.RetentionWitness
     @memcpy(framed[0..9], "AFRETAIN1");
     std.crypto.hash.sha2.Sha256.hash(bytes, framed[9..41], .{});
     @memcpy(framed[41..], bytes);
-    try @import("fs_store.zig").writeFileAtomicallyWithCancellation(path, framed, token);
+    try fs.writeMember(path, framed, token);
 }
 pub fn inherit(self: *Self, fs: *Fs, id: []const u8, previous: ?[]const u8, fresh: api.UploadScope, token: Token) !void {
     try token.check();
@@ -202,6 +208,7 @@ pub fn inherit(self: *Self, fs: *Fs, id: []const u8, previous: ?[]const u8, fres
     try self.mutex.lock(io);
     defer self.mutex.unlock(io);
     try token.check();
+    try fs.requireSpoolMounted(io);
     if (!std.meta.eql((try api.uploadScopeFromArtifactId(id)) orelse return error.InvalidRetentionCertificate, fresh)) return error.InvalidRetentionCertificate;
     // Same-attempt descendants inherit an unsealed proof by construction.
     // Replace the advisory ancestor entry so per-file checkpoints cannot fill
@@ -219,8 +226,9 @@ pub fn inherit(self: *Self, fs: *Fs, id: []const u8, previous: ?[]const u8, fres
     const a = arena.allocator();
     var witnesses: []const api.RetentionWitness = &.{};
     if (previous) |old| {
-        const cert = load(fs, a, old, token) catch {
+        const cert = load(fs, a, old, token) catch |err| {
             try token.check();
+            if (err == error.PgSpoolStorageUnsupported) return err;
             return;
         };
         if (!try valid(fs, cert.witnesses, token)) return;
@@ -244,6 +252,7 @@ pub fn seal(self: *Self, fs: *Fs, token: Token) !void {
     try self.mutex.lock(io);
     defer self.mutex.unlock(io);
     try token.check();
+    try fs.requireSpoolMounted(io);
     defer {
         for (self.pending.items) |*pending| pending.arena.deinit();
         self.pending.clearRetainingCapacity();

@@ -80,7 +80,9 @@ extern "C" __global__ void antfly_add_weighted_scalars_f32(
     unsigned int n
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = a[i] * scale_a + b[i] * scale_b;
+    // The gathers that fold this sum into one kernel round as this does:
+    // `a`'s product fused, `b`'s rounded.
+    if (i < n) dst[i] = fmaf(a[i], scale_a, b[i] * scale_b);
 }
 // native-program:entry antfly_round_f32
 extern "C" __global__ void antfly_round_f32(

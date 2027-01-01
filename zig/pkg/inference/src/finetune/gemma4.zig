@@ -1717,6 +1717,7 @@ fn applyScheduleFreeInPlace(params: []f32, grads: []const f32, z: []f32, v: []f3
 }
 
 test "hash supervised token transitions ignores masked labels" {
+    try built_architectures.skipUnless(.gpt);
     var row: [32]f32 = @as([32]f32, @splat(0));
     const input_ids = [_]i32{ 10, 11, 12, 13, 14 };
     const labels = [_]i32{ -100, -100, 12, -100, 14 };
@@ -1733,6 +1734,7 @@ test "hash supervised token transitions ignores masked labels" {
 }
 
 test "selectRenderableGemmaMessageWindow drops oldest turns first" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var messages = [_]gemma_chat_data.Message{
         .{ .role = .system, .content = "system" },
@@ -1754,6 +1756,7 @@ test "selectRenderableGemmaMessageWindow drops oldest turns first" {
 }
 
 test "expandMessageMediaMarkers expands image and audio runs" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var image_idx: usize = 0;
     var audio_idx: usize = 0;
@@ -1765,6 +1768,7 @@ test "expandMessageMediaMarkers expands image and audio runs" {
 }
 
 test "validateMultimodalExampleShape catches placeholder mismatch" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const messages = try allocator.alloc(gemma_chat_data.Message, 1);
     defer allocator.free(messages);
@@ -1777,11 +1781,13 @@ test "validateMultimodalExampleShape catches placeholder mismatch" {
 }
 
 test "normalizePreparedSchemaVersion accepts supported versions" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqualStrings(prepared_schema_v2, try normalizePreparedSchemaVersion(prepared_schema_v2));
     try std.testing.expectEqualStrings(prepared_schema_v3, try normalizePreparedSchemaVersion(prepared_schema_v3));
 }
 
 test "normalizePreparedSchemaVersion rejects unknown version" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectError(error.UnsupportedPreparedInputsSchema, normalizePreparedSchemaVersion("gemma4_prepared/v999"));
 }
 
@@ -1816,6 +1822,7 @@ fn isRegularFilePath(path: []const u8) bool {
 }
 
 test "findDecoderGgufPathInDir ignores projector ggufs and returns sole decoder" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -1834,6 +1841,7 @@ test "findDecoderGgufPathInDir ignores projector ggufs and returns sole decoder"
 }
 
 test "findDecoderGgufPathInDir rejects ambiguous decoder ggufs" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -1849,6 +1857,7 @@ test "findDecoderGgufPathInDir rejects ambiguous decoder ggufs" {
 }
 
 test "gemma4 lora initializer frontend uses real EVA LoRA-GA and LoftQ paths" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(LoRAInitKind.eva, try parseLoRAInitKind("eva"));
     try std.testing.expectEqual(LoRAInitKind.lora_ga, try parseLoRAInitKind("lora-ga"));
     try std.testing.expectEqual(LoRAInitKind.lora_ga, try parseLoRAInitKind("loraga"));
@@ -1894,6 +1903,7 @@ test "gemma4 lora initializer frontend uses real EVA LoRA-GA and LoftQ paths" {
 }
 
 test "gemma4 bootstrap EVA and LoRA-GA require and consume stats files" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gemma4_real_initializer_stats_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
@@ -1963,6 +1973,7 @@ test "gemma4 bootstrap EVA and LoRA-GA require and consume stats files" {
 }
 
 test "gemma4 moe expert preset targets only expert parameter tensors" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gemma4_moe_expert_targets_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
@@ -1995,3 +2006,5 @@ test "gemma4 moe expert preset targets only expert parameter tensors" {
     try std.testing.expectEqual(@as(usize, 2), targets[0].output_dim);
     try std.testing.expectEqual(@as(usize, 3), targets[0].input_dim);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -157,9 +157,7 @@ pub const Filter = union(enum) {
     fn matchAll(alloc: Allocator, seg: *const index_mod.SegmentEntry) FilterError!roaring.RoaringBitmap {
         var bm = roaring.RoaringBitmap.init(alloc);
         errdefer bm.deinit();
-        for (0..seg.reader.doc_count) |i| {
-            try bm.add(@intCast(i));
-        }
+        try bm.addRange(0, seg.reader.doc_count);
         return bm;
     }
 };
@@ -1019,13 +1017,36 @@ fn executeShouldClauses(
     }
 
     if (min_should_match <= 1) {
+        // The query compiler may already have folded the whole disjunction
+        // into one point set. Avoid regrouping it for every segment.
+        if (should.len == 1 and should[0] == .range) {
+            if (scope) |domain| return should[0].executeWithinScope(alloc, seg, doc_offset, domain, control);
+            return should[0].withControl(control).executeWithOffset(alloc, seg, doc_offset);
+        }
         var result = roaring.RoaringBitmap.init(alloc);
         errdefer result.deinit();
+        // Ranges over one column share a single scan instead of one per clause.
+        var ranges_by_field: std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(RangeFilter)) = .empty;
+        defer {
+            for (ranges_by_field.values()) |*ranges| ranges.deinit(alloc);
+            ranges_by_field.deinit(alloc);
+        }
         for (should) |clause| {
             try control.check();
+            if (clause == .range) {
+                const entry = try ranges_by_field.getOrPut(alloc, clause.range.field);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(alloc, clause.range);
+                continue;
+            }
             var clause_bm = if (scope) |domain| try clause.executeWithinScope(alloc, seg, doc_offset, domain, control) else try clause.withControl(control).executeWithOffset(alloc, seg, doc_offset);
             defer clause_bm.deinit();
             try result.orWith(&clause_bm);
+        }
+        for (ranges_by_field.values()) |ranges| {
+            var range_bm = try RangeFilter.executeAny(ranges.items, alloc, seg, scope, control);
+            defer range_bm.deinit();
+            try result.orWith(&range_bm);
         }
         return result;
     }
@@ -1810,6 +1831,8 @@ pub const GeoShapeFilter = struct {
     }
 };
 
+pub threadlocal var test_range_scans: ?*usize = null;
+
 /// Numeric range filter: matches documents with f64 typed doc values in a range.
 /// Default: [min, max) — inclusive min, exclusive max.
 pub const RangeFilter = struct {
@@ -1822,6 +1845,9 @@ pub const RangeFilter = struct {
     min_val: ?f64 = null,
     max_val: ?f64 = null,
     exact_bounds: ?ExactBounds = null,
+    // A compiled OR of closed points uses the same cursor and scoped probes
+    // as a single range. exact_bounds selects typed vs legacy f64 comparison.
+    points: []const typed_dv.NumericValue = &.{},
     require_numeric_column: bool = false,
     inclusive_min: bool = true,
     inclusive_max: bool = false,
@@ -1829,9 +1855,31 @@ pub const RangeFilter = struct {
     control: ExecutionControl = .{},
 
     pub fn execute(self: RangeFilter, alloc: Allocator, seg: *const index_mod.SegmentEntry) FilterError!roaring.RoaringBitmap {
-        try self.control.check();
-        var reader = (try seg.reader.typedDocValuesScoped(alloc, self.field)) orelse {
-            if (self.require_numeric_column) return error.InvalidSegment;
+        return scan(.{ .ranges = &.{self} }, alloc, seg, self.control);
+    }
+
+    fn executeWithScope(self: RangeFilter, alloc: Allocator, seg: *const index_mod.SegmentEntry, scope: *const roaring.RoaringBitmap) FilterError!roaring.RoaringBitmap {
+        return probe(.{ .ranges = &.{self} }, alloc, seg, scope, self.control);
+    }
+
+    /// Matches documents in any of `ranges`, which must all name the same field. Reorders `ranges`.
+    fn executeAny(ranges: []RangeFilter, alloc: Allocator, seg: *const index_mod.SegmentEntry, scope: ?*const roaring.RoaringBitmap, control: ExecutionControl) FilterError!roaring.RoaringBitmap {
+        try control.check();
+        const set: Set = .{ .ranges = ranges, .disjoint = Set.sortDisjoint(ranges) };
+        if (scope) |domain| {
+            if (domain.cardinality() == 0) return roaring.RoaringBitmap.init(alloc);
+            return probe(set, alloc, seg, domain, control);
+        }
+        seg.beginAccess();
+        defer seg.endAccess();
+        return scan(set, alloc, seg, control);
+    }
+
+    fn scan(set: Set, alloc: Allocator, seg: *const index_mod.SegmentEntry, control: ExecutionControl) FilterError!roaring.RoaringBitmap {
+        try control.check();
+        const require_numeric_column = set.requiresNumericColumn();
+        var reader = (try seg.reader.typedDocValuesScoped(alloc, set.ranges[0].field)) orelse {
+            if (require_numeric_column) return error.InvalidSegment;
             return roaring.RoaringBitmap.init(alloc);
         };
         defer reader.deinit();
@@ -1842,15 +1890,18 @@ pub const RangeFilter = struct {
         switch (reader.value_type) {
             .u64_val, .i64_val, .f64_val, .numeric_val => {},
             else => {
-                if (self.require_numeric_column) return error.InvalidSegment;
+                if (require_numeric_column) return error.InvalidSegment;
                 return result;
             },
         }
         var cursor = typed_dv.TypedDocValuesReader.Cursor.init(&reader);
         defer cursor.deinit();
+        if (@import("builtin").is_test) if (test_range_scans) |n| {
+            n.* += 1;
+        };
         var visited: usize = 0;
         while (try cursor.next()) |entry| : (visited += 1) {
-            if ((visited & 1023) == 0) try self.control.check();
+            if ((visited & 1023) == 0) try control.check();
             if (entry.doc_id >= seg.reader.doc_count) return error.InvalidSegment;
             const doc_id = entry.doc_id;
             const value: typed_dv.NumericValue = switch (entry.value) {
@@ -1858,44 +1909,181 @@ pub const RangeFilter = struct {
                 .numeric_val => |number| number,
                 else => continue,
             };
-            if (self.matchesNumeric(value)) try result.add(@intCast(doc_id));
+            if (set.matches(value)) try result.add(@intCast(doc_id));
         }
 
         return result;
     }
 
-    fn executeWithScope(self: RangeFilter, alloc: Allocator, seg: *const index_mod.SegmentEntry, scope: *const roaring.RoaringBitmap) FilterError!roaring.RoaringBitmap {
+    fn probe(set: Set, alloc: Allocator, seg: *const index_mod.SegmentEntry, scope: *const roaring.RoaringBitmap, control: ExecutionControl) FilterError!roaring.RoaringBitmap {
+        const require_numeric_column = set.requiresNumericColumn();
         var result = roaring.RoaringBitmap.init(alloc);
         errdefer result.deinit();
-        var reader = (try seg.reader.typedDocValuesScoped(alloc, self.field)) orelse {
-            if (self.require_numeric_column) return error.InvalidSegment;
+        var reader = (try seg.reader.typedDocValuesScoped(alloc, set.ranges[0].field)) orelse {
+            if (require_numeric_column) return error.InvalidSegment;
             return result;
         };
         defer reader.deinit();
         if (scope.cardinality() > 1) reader.enableOptionalPointCache(64 * 1024);
         var docs = scope.iterator();
         while (docs.next()) |doc| {
-            try self.control.check();
-            if (try self.matchesDocument(&reader, doc)) try result.add(doc);
+            try control.check();
+            const value = (try readNumeric(&reader, doc, require_numeric_column)) orelse continue;
+            if (set.matches(value)) try result.add(doc);
         }
         return result;
     }
 
-    fn matchesDocument(self: RangeFilter, reader: *const typed_dv.TypedDocValuesReader, doc: u32) !bool {
-        const value: typed_dv.NumericValue = switch (reader.value_type) {
-            .f64_val => .{ .f64_val = (try reader.getF64(doc)) orelse return false },
-            .i64_val => .{ .i64_val = (try reader.getI64(doc)) orelse return false },
-            .u64_val => .{ .u64_val = (try reader.getU64(doc)) orelse return false },
-            .numeric_val => (try reader.getNumeric(doc)) orelse return false,
-            else => {
-                if (self.require_numeric_column) return error.InvalidSegment;
+    /// Non-empty ranges over one field.
+    const Set = struct {
+        ranges: []const RangeFilter,
+        /// Ascending and non-overlapping, so at most one range can match a value.
+        disjoint: bool = false,
+
+        fn sortDisjoint(ranges: []RangeFilter) bool {
+            // A point set's first original bound does not describe its extent.
+            for (ranges) |range| if (range.exact_bounds == null or range.points.len != 0) return false;
+            std.mem.sort(RangeFilter, ranges, {}, startsBefore);
+            for (ranges[0 .. ranges.len - 1], ranges[1..]) |range, next| {
+                const max = range.exact_bounds.?.max orelse return false;
+                const next_min = next.exact_bounds.?.min orelse return false;
+                if (typed_dv.compareNumericValues(max, next_min) != .lt) return false;
+            }
+            return true;
+        }
+
+        fn startsBefore(_: void, a: RangeFilter, b: RangeFilter) bool {
+            const b_min = b.exact_bounds.?.min orelse return false;
+            const a_min = a.exact_bounds.?.min orelse return true;
+            return typed_dv.compareNumericValues(a_min, b_min) == .lt;
+        }
+
+        fn requiresNumericColumn(self: Set) bool {
+            for (self.ranges) |range| if (range.require_numeric_column) return true;
+            return false;
+        }
+
+        fn matches(self: Set, value: typed_dv.NumericValue) bool {
+            if (!self.disjoint) {
+                for (self.ranges) |range| if (range.matchesNumeric(value)) return true;
                 return false;
-            },
+            }
+            var low: usize = 0;
+            var high = self.ranges.len;
+            while (low < high) {
+                const mid = low + (high - low) / 2;
+                const starts_after = if (self.ranges[mid].exact_bounds.?.min) |min| typed_dv.compareNumericValues(min, value) == .gt else false;
+                if (starts_after) high = mid else low = mid + 1;
+            }
+            return low != 0 and self.ranges[low - 1].matchesNumeric(value);
+        }
+    };
+
+    fn matchesDocument(self: RangeFilter, reader: *const typed_dv.TypedDocValuesReader, doc: u32) !bool {
+        return self.matchesNumeric((try readNumeric(reader, doc, self.require_numeric_column)) orelse return false);
+    }
+
+    fn readNumeric(reader: *const typed_dv.TypedDocValuesReader, doc: u32, require_numeric_column: bool) !?typed_dv.NumericValue {
+        return switch (reader.value_type) {
+            .f64_val => .{ .f64_val = (try reader.getF64(doc)) orelse return null },
+            .i64_val => .{ .i64_val = (try reader.getI64(doc)) orelse return null },
+            .u64_val => .{ .u64_val = (try reader.getU64(doc)) orelse return null },
+            .numeric_val => try reader.getNumeric(doc),
+            else => if (require_numeric_column) error.InvalidSegment else null,
         };
-        return self.matchesNumeric(value);
+    }
+
+    fn closedPoint(self: RangeFilter) ?typed_dv.NumericValue {
+        if (!self.inclusive_min or !self.inclusive_max or self.points.len != 0) return null;
+        if (self.exact_bounds) |bounds| {
+            const min = bounds.min orelse return null;
+            const max = bounds.max orelse return null;
+            if (typed_dv.compareNumericValues(min, max) != .eq) return null;
+            return min;
+        }
+        const min = self.min_val orelse return null;
+        if (!std.math.isFinite(min) or min != (self.max_val orelse return null)) return null;
+        return .{ .f64_val = min };
+    }
+
+    fn pointLess(_: void, a: typed_dv.NumericValue, b: typed_dv.NumericValue) bool {
+        return typed_dv.compareNumericValues(a, b) == .lt;
+    }
+
+    fn sortedUniquePoints(points: []typed_dv.NumericValue) []const typed_dv.NumericValue {
+        std.sort.pdq(typed_dv.NumericValue, points, {}, pointLess);
+        var len: usize = 0;
+        for (points) |point| {
+            if (len != 0 and typed_dv.compareNumericValues(points[len - 1], point) == .eq) continue;
+            points[len] = point;
+            len += 1;
+        }
+        return points[0..len];
+    }
+
+    /// Only membership with one required vote may discard duplicate clauses.
+    /// Retain the first slot of each group so unrelated clauses stay in order.
+    pub fn fusePointsArena(arena: Allocator, clauses: []Filter) ![]Filter {
+        if (clauses.len < 2) return clauses;
+        // A plain list needs just one allocation and no grouping table.
+        if (clauses[0] == .range) {
+            const first = clauses[0].range;
+            for (clauses) |clause| {
+                if (clause != .range or clause.range.closedPoint() == null or
+                    !std.mem.eql(u8, first.field, clause.range.field) or
+                    (first.exact_bounds != null) != (clause.range.exact_bounds != null) or
+                    first.require_numeric_column != clause.range.require_numeric_column) break;
+            } else {
+                const points = try arena.alloc(typed_dv.NumericValue, clauses.len);
+                for (clauses, points) |clause, *point| point.* = clause.range.closedPoint().?;
+                clauses[0].range.points = sortedUniquePoints(points);
+                return clauses[0..1];
+            }
+        }
+
+        const Group = struct {
+            slot: usize,
+            points: std.ArrayListUnmanaged(typed_dv.NumericValue) = .empty,
+        };
+        // Legacy numeric ranges round stored integers to f64. They must never
+        // share a lookup with exact bounds, even on the same column.
+        var legacy: std.StringArrayHashMapUnmanaged(Group) = .empty;
+        var exact: std.StringArrayHashMapUnmanaged(Group) = .empty;
+        var kept: usize = 0;
+        for (clauses, 0..) |clause, i| {
+            if (clause == .range) {
+                const range = clause.range;
+                if (range.closedPoint()) |point| {
+                    const groups = if (range.exact_bounds != null) &exact else &legacy;
+                    const entry = try groups.getOrPut(arena, range.field);
+                    const group = entry.value_ptr;
+                    if (entry.found_existing) {
+                        const first = &clauses[group.slot].range;
+                        if (group.points.items.len == 0) try group.points.append(arena, first.closedPoint().?);
+                        try group.points.append(arena, point);
+                        first.require_numeric_column = first.require_numeric_column or range.require_numeric_column;
+                        continue;
+                    }
+                    group.* = .{ .slot = kept };
+                }
+            }
+            if (kept != i) clauses[kept] = clause;
+            kept += 1;
+        }
+        for ([_][]Group{ legacy.values(), exact.values() }) |groups| {
+            for (groups) |group| {
+                if (group.points.items.len != 0) clauses[group.slot].range.points = sortedUniquePoints(group.points.items);
+            }
+        }
+        return clauses[0..kept];
     }
 
     fn matchesNumeric(self: RangeFilter, value: typed_dv.NumericValue) bool {
+        if (self.points.len != 0) {
+            const key: typed_dv.NumericValue = if (self.exact_bounds != null) value else .{ .f64_val = typed_dv.numericValueAsF64(value) };
+            if (key == .f64_val and std.math.isNan(key.f64_val)) return false;
+            return std.sort.binarySearch(typed_dv.NumericValue, self.points, key, typed_dv.compareNumericValues) != null;
+        }
         return if (self.exact_bounds) |bounds|
             self.matchesExact(value, bounds)
         else
@@ -2770,11 +2958,50 @@ pub const SegmentMembership = union(enum) {
     }
 };
 
+pub threadlocal var test_number_visits: ?*usize = null;
+
 /// Global numeric document filter: matches documents by snapshot-global doc ID.
 pub const DocNumFilter = struct {
     doc_nums: []const u32,
     bitmap: ?*const roaring.RoaringBitmap = null,
     producer: ?DocNumProducer = null,
+    sorted: bool = false,
+
+    /// Classify a borrowed list once during query lowering. A raw filter
+    /// literal may contain numbers in any order and keeps the scan fallback.
+    pub fn init(ids: []const u32, bitmap: ?*const roaring.RoaringBitmap, producer: ?DocNumProducer) DocNumFilter {
+        return .{ .doc_nums = ids, .bitmap = bitmap, .producer = producer, .sorted = std.sort.isSorted(u32, ids, {}, std.sort.asc(u32)) };
+    }
+
+    fn compare(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
+    }
+
+    fn segmentNumbers(self: DocNumFilter, lower: u32, upper: u32) []const u32 {
+        const ids = self.doc_nums;
+        if (!self.sorted or ids.len == 0) return ids;
+        if (ids[0] >= upper or ids[ids.len - 1] < lower) return &.{};
+        const begin = if (ids[0] >= lower) 0 else std.sort.lowerBound(u32, ids, lower, compare);
+        const end = if (ids[ids.len - 1] < upper) ids.len else begin + std.sort.lowerBound(u32, ids[begin..], upper, compare);
+        return ids[begin..end];
+    }
+
+    // Rebase and deduplicate before bulk insertion. Keep the previous value
+    // across tiles so duplicates on a tile boundary are also coalesced.
+    fn appendSegment(result: *roaring.RoaringBitmap, numbers: []const u32, offset: u32) !void {
+        var batch: [256]u32 = undefined;
+        var used: usize = 0;
+        for (numbers, 0..) |id, i| {
+            if (i != 0 and id == numbers[i - 1]) continue;
+            batch[used] = id - offset;
+            used += 1;
+            if (used == batch.len) {
+                try result.addSortedAscending(&batch);
+                used = 0;
+            }
+        }
+        if (used != 0) try result.addSortedAscending(batch[0..used]);
+    }
 
     pub fn executeWithOffset(self: DocNumFilter, alloc: Allocator, seg: *const index_mod.SegmentEntry, doc_offset: u32) FilterError!roaring.RoaringBitmap {
         return self.refine(alloc, seg, doc_offset, null);
@@ -2793,7 +3020,13 @@ pub const DocNumFilter = struct {
             result = roaring.RoaringBitmap.init(alloc);
             result = try bitmap.sliceRebased(alloc, doc_offset, upper);
         }
-        for (self.doc_nums) |doc_num| {
+        const numbers = self.segmentNumbers(doc_offset, upper);
+        if (@import("builtin").is_test) if (test_number_visits) |n| {
+            n.* += numbers.len;
+        };
+        if (self.sorted) {
+            try appendSegment(&result, numbers, doc_offset);
+        } else for (numbers) |doc_num| {
             if (doc_num < doc_offset or doc_num >= upper) continue;
             try result.add(doc_num - doc_offset);
         }
@@ -2845,6 +3078,25 @@ pub const BoolFieldFilter = struct {
 // Multi-segment filter execution
 // ============================================================================
 
+/// Return owned local matches. Release both the deletion lock and the
+/// segment lease before callers run predicates that can re-enter storage.
+pub fn liveSegmentMatches(
+    alloc: Allocator,
+    snap: *const index_mod.IndexSnapshot,
+    filter: Filter,
+    segment_idx: usize,
+    doc_offset: u32,
+) !roaring.RoaringBitmap {
+    var lease = try snap.leaseSegment(segment_idx);
+    defer lease.deinit();
+    const seg = lease.entry;
+    var matches = try filter.executeWithOffset(alloc, seg, doc_offset);
+    seg.shared.lockDeletionShared();
+    defer seg.shared.unlockDeletionShared();
+    if (seg.shared.deleted) |*deleted| matches.andNotWith(deleted);
+    return matches;
+}
+
 /// Execute a filter across all segments in a snapshot.
 /// Returns matching global doc IDs (with per-segment offsets applied).
 pub fn executeFilter(
@@ -2856,19 +3108,10 @@ pub fn executeFilter(
     defer all_ids.deinit(alloc);
 
     var doc_offset: u32 = 0;
-    for (snap.segments, 0..) |_, segment_idx| {
-        var segment_lease = try snap.leaseSegment(segment_idx);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        var bm = try filter.executeWithOffset(alloc, seg, doc_offset);
+    for (snap.segments, 0..) |*physical, segment_idx| {
+        const next_offset = std.math.add(u32, doc_offset, physical.reader.doc_count) catch return error.CountOverflow;
+        var bm = try liveSegmentMatches(alloc, snap, filter, segment_idx, doc_offset);
         defer bm.deinit();
-
-        // Remove deleted docs while pinning the shared bitmap containers.
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            if (seg.shared.deleted) |d| bm.andNotWith(&d);
-        }
 
         try all_ids.ensureUnusedCapacity(alloc, bm.cardinality());
         var iter = bm.iterator();
@@ -2876,7 +3119,7 @@ pub fn executeFilter(
             all_ids.appendAssumeCapacity(doc_id + doc_offset);
         }
 
-        doc_offset += seg.reader.doc_count;
+        doc_offset = next_offset;
     }
 
     return try all_ids.toOwnedSlice(alloc);
@@ -2898,16 +3141,8 @@ pub fn executeFilterBitmap(
         const next_offset = std.math.add(u32, doc_offset, physical.reader.doc_count) catch return error.CountOverflow;
         defer doc_offset = next_offset;
         if (physical.liveDocCount() == 0) continue;
-        var segment_lease = try snap.leaseSegment(segment_idx);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        var local = try filter.executeWithOffset(alloc, seg, doc_offset);
+        var local = try liveSegmentMatches(alloc, snap, filter, segment_idx, doc_offset);
         defer local.deinit();
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            if (seg.shared.deleted) |d| local.andNotWith(&d);
-        }
 
         var shifted = try local.addOffset(doc_offset);
         defer shifted.deinit();
@@ -4594,6 +4829,132 @@ test "wildcard match function" {
     try testing.expect(wildcardMatch("a*b*c", "abc"));
     try testing.expect(wildcardMatch("a*b*c", "aXbYc"));
     try testing.expect(!wildcardMatch("a*b*c", "aXbY"));
+}
+
+test "ranges on one field in a disjunction share a scan" {
+    const alloc = testing.allocator;
+    var seg_writer = segment_mod.SegmentWriter.init(alloc);
+    defer seg_writer.deinit();
+
+    const doc_count = 300;
+    var group_writer = typed_dv.TypedDocValuesWriter.init(alloc, .numeric_val, 128);
+    defer group_writer.deinit();
+    var price_writer = typed_dv.TypedDocValuesWriter.init(alloc, .numeric_val, 128);
+    defer price_writer.deinit();
+    for (0..doc_count) |doc| {
+        // Every seventh document has no group.
+        if (doc % 7 != 0) try group_writer.add(@intCast(doc), .{ .numeric_val = switch (doc % 3) {
+            0 => .{ .i64_val = @intCast(doc % 50) },
+            1 => .{ .u64_val = doc % 50 },
+            else => .{ .f64_val = @floatFromInt(doc % 50) },
+        } });
+        try price_writer.add(@intCast(doc), .{ .numeric_val = .{ .i64_val = @intCast(doc) } });
+        var key: [8]u8 = undefined;
+        try seg_writer.addStoredDoc(try std.fmt.bufPrint(&key, "{d}", .{doc}), "{}");
+    }
+    const group_data = try group_writer.build();
+    defer alloc.free(group_data);
+    const price_data = try price_writer.build();
+    defer alloc.free(price_data);
+    try seg_writer.addSection(try seg_writer.addField("group"), .typed_doc_values, group_data);
+    try seg_writer.addSection(try seg_writer.addField("price"), .typed_doc_values, price_data);
+    const seg_bytes = try seg_writer.build();
+    defer alloc.free(seg_bytes);
+    var writer = try index_mod.IndexWriter.init(alloc);
+    defer writer.deinit();
+    try writer.addSegment(seg_bytes);
+    const seg = &writer.snapshot().segments[0];
+
+    const clauses = [_]Filter{
+        .{ .range = .{ .field = "group", .min_val = 3, .max_val = 3, .inclusive_max = true } },
+        .{ .range = .{ .field = "price", .min_val = 290 } },
+        .{ .range = .{ .field = "group", .exact_bounds = .{ .min = .{ .i64_val = 10 }, .max = .{ .i64_val = 12 } }, .inclusive_min = false } },
+        .match_none,
+        // Overlaps the previous group range.
+        .{ .range = .{ .field = "group", .min_val = 11, .max_val = 14 } },
+        .{ .range = .{ .field = "missing", .min_val = 0 } },
+    };
+    const disjunction = Filter{ .bool_filter = .{ .must = &.{}, .should = &clauses, .must_not = &.{} } };
+
+    var expected = roaring.RoaringBitmap.init(alloc);
+    defer expected.deinit();
+    for (0..doc_count) |doc| {
+        const group = doc % 50;
+        const in_group = doc % 7 != 0 and (group == 3 or (group >= 11 and group < 14));
+        if (in_group or doc >= 290) try expected.add(@intCast(doc));
+    }
+
+    var scans: usize = 0;
+    test_range_scans = &scans;
+    defer test_range_scans = null;
+    var actual = try disjunction.execute(alloc, seg);
+    defer actual.deinit();
+    try testing.expectEqual(@as(usize, 2), scans);
+    try testing.expectEqual(expected.cardinality(), actual.cardinality());
+    var it = expected.iterator();
+    while (it.next()) |doc| try testing.expect(actual.contains(doc));
+
+    var scope = roaring.RoaringBitmap.init(alloc);
+    defer scope.deinit();
+    for (0..doc_count) |doc| if (doc % 2 == 0) try scope.add(@intCast(doc));
+    var scoped = try disjunction.executeWithinScope(alloc, seg, 0, &scope, .{});
+    defer scoped.deinit();
+    expected.andWith(&scope);
+    try testing.expectEqual(expected.cardinality(), scoped.cardinality());
+    it = expected.iterator();
+    while (it.next()) |doc| try testing.expect(scoped.contains(doc));
+
+    // Every matching range counts toward min_should_match.
+    const overlapping = [_]Filter{
+        .{ .range = .{ .field = "price", .min_val = 100 } },
+        .{ .range = .{ .field = "price", .max_val = 200 } },
+        .match_none,
+    };
+    var both = try (Filter{ .bool_filter = .{ .must = &.{}, .should = &overlapping, .must_not = &.{}, .min_should_match = 2 } }).execute(alloc, seg);
+    defer both.deinit();
+    try testing.expectEqual(@as(usize, 100), both.cardinality());
+    try testing.expect(both.contains(100) and both.contains(199));
+
+    const bad = [_]Filter{
+        .{ .range = .{ .field = "missing", .min_val = 0 } },
+        .{ .range = .{ .field = "missing", .min_val = 5, .require_numeric_column = true } },
+    };
+    const strict = Filter{ .bool_filter = .{ .must = &.{}, .should = &bad, .must_not = &.{} } };
+    try testing.expectError(error.InvalidSegment, strict.execute(alloc, seg));
+}
+
+test "range sets agree with checking every range" {
+    const Bounds = struct { ?i64, ?i64, bool, bool };
+    const cases = [_]struct { bounds: []const Bounds, disjoint: bool }{
+        .{ .bounds = &.{ .{ 7, 7, true, true }, .{ 1, 1, true, true }, .{ 4, 4, true, true } }, .disjoint = true },
+        .{ .bounds = &.{ .{ 8, null, false, true }, .{ null, 2, true, false }, .{ 4, 6, false, true } }, .disjoint = true },
+        // Inverted ranges match nothing.
+        .{ .bounds = &.{ .{ 5, 3, true, true }, .{ 5, 6, true, true } }, .disjoint = true },
+        .{ .bounds = &.{ .{ 3, 3, true, true }, .{ 3, 3, true, true } }, .disjoint = false },
+        .{ .bounds = &.{ .{ 1, 5, true, false }, .{ 5, 7, false, true } }, .disjoint = false },
+        .{ .bounds = &.{ .{ 2, 8, true, true }, .{ 4, 5, true, true } }, .disjoint = false },
+        .{ .bounds = &.{ .{ null, 3, true, true }, .{ null, 5, true, true } }, .disjoint = false },
+    };
+    for (cases) |case| {
+        var buffer: [3]RangeFilter = undefined;
+        for (case.bounds, 0..) |b, i| buffer[i] = .{
+            .field = "group",
+            .exact_bounds = .{
+                .min = if (b[0]) |min| .{ .i64_val = min } else null,
+                .max = if (b[1]) |max| .{ .f64_val = @floatFromInt(max) } else null,
+            },
+            .inclusive_min = b[2],
+            .inclusive_max = b[3],
+        };
+        const ranges = buffer[0..case.bounds.len];
+        const set: RangeFilter.Set = .{ .ranges = ranges, .disjoint = RangeFilter.Set.sortDisjoint(ranges) };
+        try testing.expectEqual(case.disjoint, set.disjoint);
+        for (0..20) |half| {
+            const value: typed_dv.NumericValue = .{ .f64_val = @as(f64, @floatFromInt(half)) / 2 };
+            const linear: RangeFilter.Set = .{ .ranges = ranges };
+            try testing.expectEqual(linear.matches(value), set.matches(value));
+        }
+    }
 }
 
 test "range filter inclusive_max includes boundary" {

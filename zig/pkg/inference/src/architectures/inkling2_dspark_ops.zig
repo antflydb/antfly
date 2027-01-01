@@ -41,6 +41,7 @@ const ops = @import("../ops/ops.zig");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const safetensors = @import("../models/safetensors.zig");
 const target = @import("inkling2_ops.zig");
+const plan_mod = @import("../plan/root.zig");
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
@@ -96,10 +97,29 @@ fn uploadBf16(cb: *const ComputeBackend, bytes: []const u8, rows: usize, cols: u
 }
 
 fn zerosBf16(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: usize, cols: usize) !CT {
+    // A device fill where the backend has one (each upload of zeros
+    // synchronizes the stream; `beginRequest` makes these per request).
+    if (try cb.zerosBf16(@intCast(rows), @intCast(cols))) |zeros| return zeros;
     const bytes = try allocator.alloc(u8, rows * cols * 2);
     defer allocator.free(bytes);
     @memset(bytes, 0);
     return uploadBf16(cb, bytes, rows, cols);
+}
+
+/// Device bytes of the drafter's own BF16 weights for a target vocabulary
+/// of `padded_vocab` rows: the layers, the Markov head's recurrence and
+/// previous-token table and the folded head (the embedding and vocabulary
+/// head are the target's).
+pub fn weightBytes(padded_vocab: usize) usize {
+    var elements: usize = 0;
+    for (std.enums.values(LayerWeight)) |key| {
+        var count: usize = 1;
+        for (layer_tensors.get(key).shape) |d| count *= @intCast(d);
+        elements += num_layers * count;
+    }
+    elements += rnn_input_width * 3 * rank + 3 * rank + 2 * padded_vocab * rank + padded_vocab;
+    elements += (block_rows + 3) * width;
+    return elements * 2;
 }
 
 /// Bytes of the drafter's per-request state for a context of `capacity`
@@ -122,11 +142,21 @@ pub const Draft = struct {
     padded_vocab: u32,
     logit_cap: f32,
     mix_weights: [4][4]f32,
-    /// Borrowed from the target model.
-    embed: CT,
+    /// Borrowed from the target model, whose host embedding table gives the
+    /// anchor row (`target.Model.tokenRows`).
+    model: *const target.Model,
     embed_norm: CT,
     unembed: CT,
+    /// The target's head storage (`Model.unembed_format`): a GGUF's Q8_0
+    /// head serves the drafter's base logits and folds as it is.
+    unembed_format: ops.DenseWeightFormat = .bf16,
     layers: [num_layers][@typeInfo(LayerWeight).@"enum".field_names.len]CT,
+    /// The anchor's embedding row `[1, width]`: each proposal uploads it
+    /// from the host table on the raw backend and copies it here, so a
+    /// recorded block always reads this one tensor.
+    anchor_row: CT,
+    /// The last upload, kept until the next proposal's so its copy completes.
+    anchor_upload: ?CT,
     final_norm: CT,
     context_norm: CT,
     rnn: CT,
@@ -190,9 +220,11 @@ pub const Draft = struct {
         self.vocab = text.unpadded_vocab_size;
         self.padded_vocab = text.vocab_size;
         self.logit_cap = text.final_logit_softcapping;
-        self.embed = model.embed;
+        self.model = model;
+        self.anchor_upload = null;
         self.embed_norm = model.embed_norm;
         self.unembed = model.unembed;
+        self.unembed_format = model.unembed_format;
         self.loaded = 0;
         self.capacity = 0;
         self.position = 0;
@@ -255,8 +287,15 @@ pub const Draft = struct {
         defer cb.free(latent_weight);
         const latent_bias = try uploadBf16(cb, try tensorBytes(&reader, .{ .name = "markov_head.hidden_out.bias", .shape = &.{width} }), 1, width);
         defer cb.free(latent_bias);
-        self.folded = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = self.unembed, .weight = latent_weight, .rows = @intCast(padded), .in_width = width, .out_width = rank })) orelse return error.UnsupportedOperation);
-        self.fold_bias = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = latent_bias, .weight = self.unembed, .rows = 1, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation);
+        self.folded = try S.keep(&owned, allocator, switch (self.unembed_format) {
+            .bf16 => (try cb.bf16Linear(&.{ .input = self.unembed, .weight = latent_weight, .rows = @intCast(padded), .in_width = width, .out_width = rank })) orelse return error.UnsupportedOperation,
+            // A Q8_0 head is only a weight operand: project `hidden_out^T`
+            // by it (`[rank, padded]`) and transpose its rows on the host.
+            .q8_0 => try foldThroughWeight(cb, allocator, latent_weight, self.unembed, padded),
+            // The head is never packed (`inkling2.Model.unembed_format`).
+            .bf16_packed => return error.UnsupportedInkling2Checkpoint,
+        });
+        self.fold_bias = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = latent_bias, .weight = self.unembed, .weight_format = self.unembed_format, .rows = 1, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation);
 
         const mask = try tensorBytes(&reader, .{ .name = "mask_embed", .shape = &.{width} });
         const template = try allocator.alloc(u8, block_rows * width * 2);
@@ -265,14 +304,34 @@ pub const Draft = struct {
         for (1..block_rows) |r| @memcpy(template[r * width * 2 ..][0 .. width * 2], mask);
         self.block = try S.keep(&owned, allocator, try uploadBf16(cb, template, block_rows, width));
         self.zero_state = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, rank));
+        self.anchor_row = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, width));
         owned.clearRetainingCapacity();
         return self;
     }
 
+    /// `unembed @ hidden_out` (`[padded, rank]` BF16) for a head that is
+    /// only a weight operand: `latent_weight` (`hidden_out^T`, `[rank, width]`)
+    /// projected by the head, then transposed.
+    fn foldThroughWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, latent_weight: CT, head: CT, padded: usize) !CT {
+        const across = (try cb.bf16Linear(&.{ .input = latent_weight, .weight = head, .weight_format = .q8_0, .rows = rank, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation;
+        defer cb.free(across);
+        const values = try cb.toFloat32(across, allocator);
+        defer allocator.free(values);
+        const bytes = try allocator.alloc(u8, padded * rank * 2);
+        defer allocator.free(bytes);
+        for (0..rank) |r| for (0..padded) |v| {
+            // Each value is already BF16; its upper half is exact.
+            const bits: u32 = @bitCast(values[r * padded + v]);
+            std.mem.writeInt(u16, bytes[(v * rank + r) * 2 ..][0..2], @truncate(bits >> 16), .little);
+        };
+        return uploadBf16(cb, bytes, padded, rank);
+    }
+
     pub fn deinit(self: *Draft, cb: *const ComputeBackend) void {
         self.endRequest(cb);
+        if (self.anchor_upload) |t| cb.free(t);
         for (self.layers) |layer| for (layer) |t| cb.free(t);
-        for ([_]CT{ self.final_norm, self.context_norm, self.rnn, self.rnn_bias, self.previous, self.folded, self.fold_bias, self.block, self.zero_state }) |t| cb.free(t);
+        for ([_]CT{ self.final_norm, self.context_norm, self.rnn, self.rnn_bias, self.previous, self.folded, self.fold_bias, self.block, self.zero_state, self.anchor_row }) |t| cb.free(t);
     }
 
     /// Reserve a request's caches for `capacity` tokens and feature planes
@@ -327,7 +386,15 @@ pub const Draft = struct {
         allocator: std.mem.Allocator,
 
         fn need(self: *Temps, t: ?CT) !CT {
-            const tensor = t orelse return error.UnsupportedOperation;
+            return self.needAt(@src(), t);
+        }
+
+        /// `need`, naming the call site of a declined op.
+        fn needAt(self: *Temps, comptime src: std.builtin.SourceLocation, t: ?CT) !CT {
+            const tensor = t orelse {
+                std.log.err("inkling2 dspark: declined op at {s}:{d}", .{ src.file, src.line });
+                return error.UnsupportedOperation;
+            };
             errdefer self.cb.free(tensor);
             try self.list.append(self.allocator, tensor);
             return tensor;
@@ -342,9 +409,16 @@ pub const Draft = struct {
             return self.need(try self.cb.elementView(&.{ .tensor = tensor, .first = first * cols, .rows = @intCast(count), .cols = @intCast(cols) }));
         }
 
+        /// Rows by index, so a cache row or a token's table row is a plan
+        /// step operand rather than part of the call's identity.
+        fn copyRows(self: *Temps, dst: CT, dst_row: u32, src: CT, src_row: u32, count: u32, cols: u32) !void {
+            if (!try self.cb.copyRows(&.{ .dst = dst, .dst_row = dst_row, .src = src, .src_row = src_row, .rows = count, .width = cols }))
+                return declined(@src());
+        }
+
         fn copy(self: *Temps, dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize) !void {
             if (!try self.cb.copyElements(&.{ .dst = dst, .dst_first = dst_first, .src = src, .src_first = src_first, .count = count }))
-                return error.UnsupportedOperation;
+                return declined(@src());
         }
 
         fn linear(self: *Temps, input: CT, weight: CT, count: usize, in_width: usize, out_width: usize) !CT {
@@ -356,7 +430,7 @@ pub const Draft = struct {
         const f = self.features.?;
         var planes: [4]CT = undefined;
         for (&planes, f.planes) |*slot, plane| slot.* = if (first == 0) plane else try temps.rows(plane, first, count, width);
-        return temps.need(try temps.cb.weightedRowsRms(&.{ .planes = planes, .weights = self.mix_weights[weights_row], .gamma = gamma, .rows = count, .width = width, .epsilon = self.eps }));
+        return temps.needAt(@src(), try temps.cb.weightedRowsRms(&.{ .plane0 = planes[0], .plane1 = planes[1], .plane2 = planes[2], .plane3 = planes[3], .weights = self.mix_weights[weights_row], .gamma = gamma, .rows = count, .width = width, .epsilon = self.eps }));
     }
 
     /// The target committed `count` rows starting at `start` (the draft's
@@ -370,9 +444,9 @@ pub const Draft = struct {
             const mixed = try self.mix(&temps, 0, count, i, self.layerWeight(i, .context_norm));
             const k = try temps.linear(mixed, self.layerWeight(i, .context_k), count, width, kv_width);
             const v = try temps.linear(mixed, self.layerWeight(i, .context_v), count, width, kv_width);
-            const k_rot = try temps.need(try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .context_k_norm), .rows = count, .heads = kv_heads, .start = start, .theta = self.theta, .epsilon = self.eps }));
-            try temps.copy(self.kv[i][0].?, @as(usize, start) * kv_width, k_rot, 0, @as(usize, count) * kv_width);
-            try temps.copy(self.kv[i][1].?, @as(usize, start) * kv_width, v, 0, @as(usize, count) * kv_width);
+            const k_rot = try temps.needAt(@src(), try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .context_k_norm), .rows = count, .heads = kv_heads, .start = start, .theta = self.theta, .epsilon = self.eps }));
+            try temps.copyRows(self.kv[i][0].?, start, k_rot, 0, count, kv_width);
+            try temps.copyRows(self.kv[i][1].?, start, v, 0, count, kv_width);
         }
         const last = try self.mix(&temps, count - 1, 1, num_layers, self.context_norm);
         try temps.copy(self.context_rnn.?, 0, last, 0, width);
@@ -382,75 +456,144 @@ pub const Draft = struct {
     /// Draft `count` (at most seven) tokens after `anchor`, the target's
     /// token at the draft's position. Device work only; `readProposal`
     /// returns the tokens once the backend has run it.
-    pub fn propose(self: *Draft, cb: *const ComputeBackend, anchor: u32, count: u32) !void {
+    /// `raw_cb` is the unplanned backend `cb` wraps (or `cb` itself): the
+    /// anchor's embedding row is uploaded there, outside any recording.
+    pub fn propose(self: *Draft, cb: *const ComputeBackend, raw_cb: *const ComputeBackend, anchor: u32, count: u32) !void {
         if (anchor >= self.vocab or self.position == 0 or self.position >= self.capacity or count > proposal_rows or count == 0)
             return error.InvalidInkling2DraftContext;
         var temps: Temps = .{ .cb = cb, .allocator = self.allocator };
         defer temps.deinit();
         const position = self.position;
         // The block: the anchor's normalized embedding, then the masks.
-        const anchor_row = try temps.need(try cb.indexedRowRms(&.{ .table = self.embed, .gamma = self.embed_norm, .ids = &.{anchor}, .table_rows = self.padded_vocab, .width = width, .epsilon = self.eps }));
+        const fresh = try self.model.tokenRows(raw_cb, &.{anchor});
+        if (self.anchor_upload) |old| raw_cb.free(old);
+        self.anchor_upload = fresh;
+        if (!try raw_cb.copyElements(&.{ .dst = self.anchor_row, .dst_first = 0, .src = fresh, .src_first = 0, .count = width }))
+            return error.UnsupportedOperation;
+        const source = if (plan_mod.PlanCompute.fromBackend(cb)) |plan| try temps.need(try plan.adoptAs(self.anchor_row, plan_mod.key("inkling2-dspark-anchor-row", &.{}))) else self.anchor_row;
+        const anchor_row = try temps.needAt(@src(), try cb.indexedRowRms(&.{ .table = source, .gamma = self.embed_norm, .ids = &.{0}, .table_rows = 1, .width = width, .epsilon = self.eps }));
         try temps.copy(self.block, 0, anchor_row, 0, width);
         var residual = self.block;
-        var normed = try temps.need(try cb.weightedRowsRms(&.{ .planes = @splat(residual), .weights = .{ 1, 0, 0, 0 }, .gamma = self.layerWeight(0, .input_norm), .rows = block_rows, .width = width, .epsilon = self.eps }));
+        var normed = try temps.needAt(@src(), try cb.weightedRowsRms(&.{ .plane0 = residual, .plane1 = residual, .plane2 = residual, .plane3 = residual, .weights = .{ 1, 0, 0, 0 }, .gamma = self.layerWeight(0, .input_norm), .rows = block_rows, .width = width, .epsilon = self.eps }));
         for (0..num_layers) |i| {
             const q = try temps.linear(normed, self.layerWeight(i, .q), block_rows, width, q_width);
             const k = try temps.linear(normed, self.layerWeight(i, .k), block_rows, width, kv_width);
             const v = try temps.linear(normed, self.layerWeight(i, .v), block_rows, width, kv_width);
-            const q_rot = try temps.need(try cb.headRmsRope(&.{ .input = q, .gamma = self.layerWeight(i, .q_norm), .rows = block_rows, .heads = q_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
-            const k_rot = try temps.need(try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .k_norm), .rows = block_rows, .heads = kv_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
+            const q_rot = try temps.needAt(@src(), try cb.headRmsRope(&.{ .input = q, .gamma = self.layerWeight(i, .q_norm), .rows = block_rows, .heads = q_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
+            const k_rot = try temps.needAt(@src(), try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .k_norm), .rows = block_rows, .heads = kv_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
             const keys_plane = self.kv[i][0].?;
             const values_plane = self.kv[i][1].?;
-            try temps.copy(keys_plane, @as(usize, position) * kv_width, k_rot, 0, block_rows * kv_width);
-            try temps.copy(values_plane, @as(usize, position) * kv_width, v, 0, block_rows * kv_width);
+            try temps.copyRows(keys_plane, position, k_rot, 0, block_rows, kv_width);
+            try temps.copyRows(values_plane, position, v, 0, block_rows, kv_width);
             const first: u32 = if (self.local[i]) position -| self.window else 0;
             const keys = position + block_rows - first;
-            const attended = try temps.need(try cb.blockGqaAttention(&.{
+            const attended = try temps.needAt(@src(), try cb.blockGqaAttention(&.{
                 .query = q_rot,
-                .keys = try temps.rows(keys_plane, first, keys, kv_width),
-                .values = try temps.rows(values_plane, first, keys, kv_width),
+                .keys = keys_plane,
+                .values = values_plane,
                 .rows = block_rows,
                 .q_heads = q_heads,
                 .kv_heads = kv_heads,
                 .key_count = keys,
+                .first_key = first,
             }));
             const attention_update = try temps.linear(attended, self.layerWeight(i, .attention_out), block_rows, q_width, width);
-            const after_attention = (try cb.residualAddRms(&.{ .residual = residual, .update = attention_update, .gamma = self.layerWeight(i, .post_norm), .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return error.UnsupportedOperation;
-            residual = try temps.need(after_attention.sum);
-            normed = try temps.need(after_attention.normed);
+            const after_attention = (try cb.residualAddRms(&.{ .residual = residual, .update = attention_update, .gamma = self.layerWeight(i, .post_norm), .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return declined(@src());
+            residual = try temps.needAt(@src(), after_attention.sum);
+            normed = try temps.needAt(@src(), after_attention.normed);
             const gate = try temps.linear(normed, self.layerWeight(i, .gate), block_rows, width, inner);
             const up = try temps.linear(normed, self.layerWeight(i, .up), block_rows, width, inner);
-            const activated = try temps.need(try cb.swigluBf16(&.{ .gate = gate, .up = up, .values = block_rows * inner }));
+            const activated = try temps.needAt(@src(), try cb.swigluBf16(&.{ .gate = gate, .up = up, .values = block_rows * inner }));
             const ffn_update = try temps.linear(activated, self.layerWeight(i, .down), block_rows, inner, width);
             const next_gamma = if (i + 1 == num_layers) self.final_norm else self.layerWeight(i + 1, .input_norm);
-            const after_ffn = (try cb.residualAddRms(&.{ .residual = residual, .update = ffn_update, .gamma = next_gamma, .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return error.UnsupportedOperation;
-            residual = try temps.need(after_ffn.sum);
-            normed = try temps.need(after_ffn.normed);
+            const after_ffn = (try cb.residualAddRms(&.{ .residual = residual, .update = ffn_update, .gamma = next_gamma, .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return declined(@src());
+            residual = try temps.needAt(@src(), after_ffn.sum);
+            normed = try temps.needAt(@src(), after_ffn.normed);
         }
         const padded: usize = self.padded_vocab;
-        const base = try temps.linear(try temps.rows(normed, 1, count, width), self.unembed, count, width, padded);
+        const base = try temps.need(try cb.bf16Linear(&.{ .input = try temps.rows(normed, 1, count, width), .weight = self.unembed, .weight_format = self.unembed_format, .rows = @intCast(count), .in_width = width, .out_width = @intCast(padded) }));
         // Markov head input: [state | previous token row | row hidden | context feature].
         const input = self.rnn_input.?;
         try temps.copy(input, 0, self.zero_state, 0, rank);
-        try temps.copy(input, rank, self.previous, @as(usize, anchor) * rank, rank);
+        try temps.copyRows(input, 1, self.previous, anchor, 1, rank);
         try temps.copy(input, 2 * rank + width, self.context_rnn.?, 0, width);
         const tokens = self.tokens.?;
         for (0..count) |i| {
             if (i != 0) {
-                const prev = try temps.need(try cb.indexedRowGather(&.{ .table = self.previous, .index = tokens, .index_element = @intCast(i - 1), .row_count = self.vocab, .width = rank }));
+                const prev = try temps.needAt(@src(), try cb.indexedRowGather(&.{ .table = self.previous, .index = tokens, .index_element = @intCast(i - 1), .row_count = self.vocab, .width = rank }));
                 try temps.copy(input, rank, prev, 0, rank);
             }
             try temps.copy(input, 2 * rank, normed, (i + 1) * width, width);
-            const raw = try temps.need(try cb.bf16Linear(&.{ .input = input, .weight = self.rnn, .bias = self.rnn_bias, .rows = 1, .in_width = rnn_input_width, .out_width = 3 * rank, .f32_output = true }));
+            const raw = try temps.needAt(@src(), try cb.bf16Linear(&.{ .input = input, .weight = self.rnn, .bias = self.rnn_bias, .rows = 1, .in_width = rnn_input_width, .out_width = 3 * rank, .f32_output = true }));
             const state = try temps.rows(input, 0, 1, rank);
-            const gated = (try cb.lowRankRecurrentGate(&.{ .state = state, .raw = raw, .rank = rank })) orelse return error.UnsupportedOperation;
-            _ = try temps.need(gated.state);
-            const latent = try temps.need(gated.latent);
+            const gated = (try cb.lowRankRecurrentGate(&.{ .state = state, .raw = raw, .rank = rank })) orelse return declined(@src());
+            _ = try temps.needAt(@src(), gated.state);
+            const latent = try temps.needAt(@src(), gated.latent);
             try temps.copy(input, 0, gated.state, 0, rank);
-            const correction = try temps.need(try cb.bf16Linear(&.{ .input = latent, .weight = self.folded, .bias = self.fold_bias, .rows = 1, .in_width = rank, .out_width = @intCast(padded) }));
+            const correction = try temps.needAt(@src(), try cb.bf16Linear(&.{ .input = latent, .weight = self.folded, .bias = self.fold_bias, .rows = 1, .in_width = rank, .out_width = @intCast(padded) }));
             if (!try cb.softcappedSumArgmax(&.{ .base = try temps.rows(base, i, 1, padded), .bias = correction, .count = self.vocab, .cap = self.logit_cap, .destination = tokens, .destination_index = @intCast(i) }))
-                return error.UnsupportedOperation;
+                return declined(@src());
         }
+    }
+
+    /// `stageContext` in one frame of `cb`, or through `plan` (keyed by the
+    /// row count, the position as the step value).
+    pub fn stageContextOn(self: *Draft, cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, start: u32, count: u32) !void {
+        const p = plan orelse {
+            // One frame for the context's projections rather than one per op.
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try self.stageContext(cb, start, count);
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            return;
+        };
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            // `stageContext` advances the draft's position only on success.
+            const before = self.position;
+            p.beginStepWithExtra(plan_mod.key("inkling2-dspark-context", &.{count}), start, start + count, &.{});
+            var forward = p.backend();
+            const failure: anyerror = blk: {
+                self.stageContext(&forward, start, count) catch |err| break :blk err;
+                p.end() catch |err| {
+                    self.position = before;
+                    break :blk err;
+                };
+                return;
+            };
+            p.abandon();
+            if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+            return failure;
+        }
+    }
+
+    /// `propose` then `readProposal`: in one frame of `cb`, or through
+    /// `plan`, whose step values are the draft's position (rotary start,
+    /// live keys, cache rows), the local layers' first key and the anchor's
+    /// Markov table row.
+    pub fn proposeOn(self: *Draft, cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, anchor: u32, count: u32) ![proposal_rows]u32 {
+        if (plan) |p| {
+            const at: usize = self.position;
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + block_rows, &.{ at -| self.window, anchor });
+                var forward = p.backend();
+                const failure: anyerror = blk: {
+                    self.propose(&forward, cb, anchor, count) catch |err| break :blk err;
+                    p.end() catch |err| break :blk err;
+                    break;
+                };
+                p.abandon();
+                if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+                return failure;
+            }
+        } else {
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try self.propose(cb, cb, anchor, count);
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+        }
+        return self.readProposal(cb, count);
     }
 
     /// The tokens of the last `propose` (one read of the device indices).
@@ -494,7 +637,7 @@ fn testRead(cb: *const ComputeBackend, tensor: CT, rows: usize, cols: usize) ![]
     for (0..cols) |i| identity[i * cols + i] = 1;
     const eye = try testUpload(cb, identity, cols, cols);
     defer cb.free(eye);
-    const widened = (try cb.bf16Linear(&.{ .input = tensor, .weight = eye, .rows = @intCast(rows), .in_width = @intCast(cols), .out_width = @intCast(cols), .f32_output = true })) orelse return error.UnsupportedOperation;
+    const widened = (try cb.bf16Linear(&.{ .input = tensor, .weight = eye, .rows = @intCast(rows), .in_width = @intCast(cols), .out_width = @intCast(cols), .f32_output = true })) orelse return declined(@src());
     defer cb.free(widened);
     return cb.toFloat32(widened, testing.allocator);
 }
@@ -535,7 +678,7 @@ fn checkBlockDecoderOps(backend: ComputeBackend, _: ComputeBackend) !void {
 
     // Weighted rows RMS.
     {
-        const out = (try cb.weightedRowsRms(&.{ .planes = planes, .weights = weights, .gamma = gamma, .rows = rows, .width = w, .epsilon = 1e-6 })) orelse return error.SkipZigTest;
+        const out = (try cb.weightedRowsRms(&.{ .plane0 = planes[0], .plane1 = planes[1], .plane2 = planes[2], .plane3 = planes[3], .weights = weights, .gamma = gamma, .rows = rows, .width = w, .epsilon = 1e-6 })) orelse return error.SkipZigTest;
         defer cb.free(out);
         const got = try testRead(cb, out, rows, w);
         defer a.free(got);
@@ -741,9 +884,18 @@ fn checkBlockDecoderOps(backend: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "block decoder ops match host references on Metal" {
+    try built_architectures.skipUnless(.inkling2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkBlockDecoderOps);
 }
 
 test "block decoder ops match host references on CUDA" {
+    try built_architectures.skipUnless(.inkling2);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkBlockDecoderOps);
 }
+
+fn declined(comptime src: std.builtin.SourceLocation) error{UnsupportedOperation} {
+    std.log.err("inkling2 dspark: declined op at {s}:{d}", .{ src.file, src.line });
+    return error.UnsupportedOperation;
+}
+
+const built_architectures = @import("built.zig");

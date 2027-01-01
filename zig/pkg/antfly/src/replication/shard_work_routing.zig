@@ -42,5 +42,15 @@ pub const Assignment = struct {
 
 pub const Port = struct {
     ptr: *anyopaque,
-    resolve: *const fn (*anyopaque, u64, Request, operation.RequestContext) anyerror!Token.Encoded,
+    resolve_fn: @FieldType(VTable, "resolve"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const VTable = struct {
+        resolve: *const fn (*anyopaque, u64, Request, operation.RequestContext) anyerror!Token.Encoded,
+    };
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
+
+    pub fn resolve(self: Port, group: u64, request: Request, context: operation.RequestContext) !Token.Encoded {
+        return Boundary.call("resolve", self.boundary_dispatch, self.resolve_fn, .{ self.ptr, group, request, context });
+    }
 };

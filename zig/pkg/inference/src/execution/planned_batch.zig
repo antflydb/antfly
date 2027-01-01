@@ -76,10 +76,8 @@ pub const PlannedBatch = struct {
         /// text it produces alone.
         each,
 
-        /// ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE=1 takes wide rows on
-        /// CUDA for measurement; its tokens are not the single-row ones.
         fn of(cb: *const ComputeBackend) Rows {
-            if (cb.kind() != .cuda or platform.env.getenvBool("ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE")) return .wide;
+            if (cb.kind() != .cuda) return .wide;
             return .each;
         }
     };
@@ -303,7 +301,7 @@ pub const PlannedBatch = struct {
             const token = [_]i64{id};
             var attempt: usize = 0;
             const one = attempts: while (true) : (attempt += 1) {
-                self.plan.beginStepShifted(plan_mod.key("gpt-plain-recurrent-row", &.{start % 2}), start, length, delta);
+                self.plan.beginStepShifted(plan_mod.key("gpt-plain-recurrent-row", &.{state.slot(start)}), start, length, delta);
                 const failure: anyerror = blk: {
                     const out = gpt_arch.forward(&backend, allocator, config.*, &token, 1, 1, &ctx) catch |err| break :blk err;
                     self.plan.end() catch |err| {
@@ -318,7 +316,7 @@ pub const PlannedBatch = struct {
                 return failure;
             };
             cache.positions = length;
-            state.committed = length;
+            state.commit(start, length);
             defer allocator.free(one);
             if (joined == null) joined = try allocator.alloc(f32, one.len * caches.len);
             if (joined.?.len != one.len * caches.len) return error.InvalidBatchDecodeState;

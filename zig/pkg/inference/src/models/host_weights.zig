@@ -19,7 +19,7 @@
 const std = @import("std");
 const BackendType = @import("../backends/backends.zig").BackendType;
 const platform = @import("antfly_platform");
-const glide_mod = @import("glide.zig");
+const decider_mod = @import("decider.zig");
 const bert = @import("bert.zig");
 const gpt_mod = @import("gpt.zig");
 const deberta_mod = @import("deberta.zig");
@@ -242,7 +242,7 @@ pub fn requiresModernBertSpanClassifier(manifest: manifest_mod.ModelManifest) bo
 
 /// Whether a Laya checkpoint serves its linear weights as Q8_0 (LAYA.md 1d).
 pub fn layaQuantizesWeights(arch_config: ArchConfig) !bool {
-    if (arch_config != .modern_bert) return false;
+    if (std.meta.activeTag(arch_config) != .modern_bert) return false;
     const config = arch_config.modern_bert.laya orelse return false;
     return try config.effectiveWeightQuantization() == .q8_0;
 }
@@ -268,6 +268,10 @@ pub const HostPreparation = struct {
     intent: enum { execute, device_upload } = .execute,
     include_auxiliary_tensors: bool = false,
     bind_native_packed_experts: bool = false,
+    /// The native backend executes this session: its projection and
+    /// embedding kernels read every GGUF block format directly, so dense
+    /// decoders keep one quantized copy (`nativeKeepsGptWeightQuantizedOnly`).
+    native_execution: bool = false,
 };
 
 /// Detect the model architecture from config.json.
@@ -1545,7 +1549,7 @@ pub fn shouldKeepResidentGptEmbeddingQuantizedOnly(
     return switch (config.family) {
         .gemma => isCudaResidentEmbeddingQuantType(tensor_type),
         .qwen3_5 => config.hasQwen35VisionArchitectureContract() and tensor_type.eql(.{ .known = .Q6_K }),
-        .llama, .mistral, .qwen2, .qwen3, .bitnet => std.meta.eql(tensor_type, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 }),
+        .llama, .mistral, .qwen2, .qwen3, .qwen3_vl, .bitnet => std.meta.eql(tensor_type, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 }),
         else => false,
     };
 }
@@ -1569,10 +1573,13 @@ pub fn shouldKeepResidentGptWeightQuantizedOnly(
         return (tt.eql(.{ .known = .Q4_K }) or tt.eql(.{ .known = .Q6_K })) and
             std.mem.startsWith(u8, key, "model.layers.") and std.mem.endsWith(u8, key, ".weight");
     }
-    // Qwen3's resident CPU/GPU paths can consume these Q8 matrices directly.
-    // Keep other formats and auxiliary tensors on their existing load policy
-    // until their quantized-only execution paths have been qualified.
-    if (config.family == .qwen3) {
+    // Qwen3's resident CPU/GPU paths can consume these Q8 matrices directly,
+    // and Qwen3-VL's decoder is the same forward (a Q8_0 Qwen3-VL reranker
+    // otherwise kept a widened F32 copy of every matrix on the host, 9 GB of
+    // RSS for a 1.8 GB checkpoint). Keep other formats and auxiliary tensors
+    // on their existing load policy until their quantized-only execution
+    // paths have been qualified.
+    if (config.family == .qwen3 or config.family == .qwen3_vl) {
         const tt = tensor_type orelse return false;
         if (!std.meta.eql(tt, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 })) return false;
         if (std.mem.eql(u8, key, "model.embed_tokens.weight") or
@@ -1611,6 +1618,54 @@ pub fn shouldKeepResidentGptWeightQuantizedOnly(
     };
 }
 
+/// Native dense decoders read their GGUF blocks directly: projections go
+/// through the quantized linear routes and embedding rows dequantize on
+/// lookup (`embeddingLookupInto`), so a widened F32 copy is never read. A
+/// Qwen3 0.6B Q4_K_M load kept 2.5 GB of such copies against a 0.46 GB
+/// checkpoint. Device uploads keep the shared policy above.
+fn nativeKeepsGptWeightQuantizedOnly(store: tensor_store_mod.TensorStore, arch_config: ArchConfig, key: []const u8, source_name: []const u8) !bool {
+    if (comptime !model_definition.hasPayload(.gpt)) return false;
+    if (store.kind() != .gguf or std.meta.activeTag(arch_config) != .gpt) return false;
+    const config = arch_config.gpt;
+    switch (config.family) {
+        .llama, .mistral, .qwen2, .qwen3, .qwen3_vl => {},
+        else => return false,
+    }
+    if (config.usesMoe() or !nativeDenseDecoderMatrixKey(key)) return false;
+    const file = store.ggufFile() orelse return false;
+    const tensor = gguf_mod.tensor_catalog.Catalog.init(file).find(source_name) orelse return false;
+    return nativeReadsQuantizedGptWeight(tensor.tensor_type);
+}
+
+fn nativeDenseDecoderMatrixKey(key: []const u8) bool {
+    if (isGptEmbeddingTableKey(key) or std.mem.eql(u8, key, "lm_head.weight")) return true;
+    if (!std.mem.startsWith(u8, key, "model.layers.")) return false;
+    const suffixes = [_][]const u8{ ".self_attn.q_proj.weight", ".self_attn.k_proj.weight", ".self_attn.v_proj.weight", ".self_attn.o_proj.weight", ".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight" };
+    for (suffixes) |suffix| if (std.mem.endsWith(u8, key, suffix)) return true;
+    return false;
+}
+
+fn nativeReadsQuantizedGptWeight(tensor_type: gguf_mod.tensor_types.TensorType) bool {
+    return switch (tensor_type) {
+        .known => |known| switch (known) {
+            .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+test "native dense decoders keep quantized projections and embeddings only" {
+    try std.testing.expect(nativeDenseDecoderMatrixKey("model.embed_tokens.weight"));
+    try std.testing.expect(nativeDenseDecoderMatrixKey("lm_head.weight"));
+    try std.testing.expect(nativeDenseDecoderMatrixKey("model.layers.3.mlp.down_proj.weight"));
+    try std.testing.expect(!nativeDenseDecoderMatrixKey("model.layers.3.input_layernorm.weight"));
+    try std.testing.expect(!nativeDenseDecoderMatrixKey("visual.blocks.0.attn.qkv.weight"));
+    try std.testing.expect(nativeReadsQuantizedGptWeight(.{ .known = .Q4_K }));
+    try std.testing.expect(nativeReadsQuantizedGptWeight(.{ .known = .Q6_K }));
+    try std.testing.expect(!nativeReadsQuantizedGptWeight(.{ .known = .F16 }));
+}
+
 pub fn defaultResidentExpertsPerLayer(arch_config: ArchConfig) usize {
     return switch (arch_config) {
         .gpt => |cfg| blk: {
@@ -1634,12 +1689,15 @@ pub fn preservesMappedF32(arch: ArchConfig, mf: manifest_mod.ModelManifest) bool
     if (!mf.jina_adapter_selection_captured or usesJinaRetrievalAdapter(mf, .native)) return false;
     return switch (arch) {
         .gpt => |config| config.family != .gpt2 and !config.usesMoe(),
-        .modern_bert, .gliner_modern_bert => |config| config.laya == null,
+        .modern_bert => |config| config.laya == null,
+        .gliner_modern_bert => |config| config.laya == null,
         .bert, .nomic_bert, .embedding_gemma2, .deberta, .t5, .whisper, .florence, .clip, .clap, .gliner, .gliner_boundary, .layoutlmv3 => true,
     };
 }
 
 test "PJRT admission mapped F32 preservation excludes rewriting architectures" {
+    try built_architectures.skipUnlessPayload(.bert);
+    try built_architectures.skipUnlessPayload(.modern_bert);
     var mf = manifest_mod.ModelManifest{ .allocator = std.testing.allocator };
     try std.testing.expect(!preservesMappedF32(.{ .modern_bert = .{} }, mf));
     mf.jina_adapter_selection_captured = true;
@@ -1919,7 +1977,7 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
 
     // Detect architecture from config.json
     var arch_config = loaded_model.architecture;
-    try requireGlideBackend(mf, if (preparation.intent == .device_upload) .cuda else .native);
+    try requireDeciderBackend(mf, if (preparation.intent == .device_upload) .cuda else .native);
     // Determine weight prefix for the native backend (strip from source tensor names)
     var store = loaded_model.takeWeights();
     var store_owned = true;
@@ -2113,7 +2171,9 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
             continue;
         }
 
-        if (direct_quant_enabled and ((keep_gliner_q8 and try storeTensorIsQuantized(allocator, store, full_name)) or try shouldKeepResidentWeightQuantizedOnly(allocator, store, arch_config, key, full_name))) {
+        if (direct_quant_enabled and ((keep_gliner_q8 and try storeTensorIsQuantized(allocator, store, full_name)) or try shouldKeepResidentWeightQuantizedOnly(allocator, store, arch_config, key, full_name) or
+            (preparation.native_execution and try nativeKeepsGptWeightQuantizedOnly(store, arch_config, key, full_name))))
+        {
             const tensor_ref = try store.describeTensor(allocator, full_name);
             defer {
                 var ref = tensor_ref;
@@ -2289,6 +2349,7 @@ test "Jina legacy adapter discovery owns incomplete pair cleanup" {
 }
 
 fn inspectionReportNameOwnershipScenario(allocator: std.mem.Allocator) !void {
+    try built_architectures.skipUnlessPayload(.gpt);
     var dimensions = [_]u64{ 32, 32 };
     var tensors = [_]gguf_mod.format.TensorInfo{
         .{ .name = "token_embd.weight", .dimensions = &dimensions, .tensor_type = .{ .known = .F32 }, .offset = 0, .data_offset = 0 },
@@ -2329,38 +2390,32 @@ fn inspectionReportNameOwnershipScenario(allocator: std.mem.Allocator) !void {
 }
 
 test "GGUF inspection report owns names across container growth and duplicate normalized keys" {
+    try built_architectures.skipUnlessPayload(.gpt);
     try inspectionReportNameOwnershipScenario(std.testing.allocator);
 }
 
 test "GGUF inspection report unwinds every owned name and container allocation failure" {
+    try built_architectures.skipUnlessPayload(.gpt);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, inspectionReportNameOwnershipScenario, .{});
 }
 
-pub fn requireGlideBackend(mf: manifest_mod.ModelManifest, backend: BackendType) !void {
-    if (!mf.glide_declared) return;
-    if (mf.glide_unsupported) return error.UnsupportedGlideCheckpoint;
-    if (mf.decider_joint and backend != .cuda and backend != .metal) return error.UnsupportedGlideBackend;
-    if (mf.glide_midloop and backend != .cuda) return error.UnsupportedGlideLoopedCheckpoint;
-    if (mf.glide_backbone == .decoder and backend != .metal and backend != .cuda) return error.GlideDecoderRequiresGpu;
+pub fn requireDeciderBackend(mf: manifest_mod.ModelManifest, backend: BackendType) !void {
+    if (!mf.decider_declared) return;
+    if (mf.decider_unsupported) return error.UnsupportedDeciderCheckpoint;
+    if (backend != .metal and backend != .cuda) return error.DeciderRequiresGpu;
 }
 
-pub fn loadGlideHead(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, model_path: []const u8, arch_config: ArchConfig, backend: BackendType) !?*glide_mod.Head {
-    if (!mf.glide_declared) return null;
-    try requireGlideBackend(mf, backend);
+pub fn loadDeciderHead(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, model_path: []const u8, arch_config: ArchConfig, backend: BackendType) !?*decider_mod.Head {
+    if (!mf.decider_declared) return null;
+    try requireDeciderBackend(mf, backend);
     const hidden_size: usize = switch (arch_config) {
-        .modern_bert => |cfg| if (mf.glide_backbone == .encoder) cfg.hidden_size else return error.UnsupportedGlideBackbone,
-        .gpt => |cfg| if (mf.glide_backbone == .decoder and cfg.isQwen35()) cfg.hidden_size else return error.UnsupportedGlideBackbone,
-        else => return error.UnsupportedGlideBackbone,
+        .gpt => |cfg| if (cfg.isQwen35()) cfg.hidden_size else return error.UnsupportedDeciderBackbone,
+        else => return error.UnsupportedDeciderBackbone,
     };
-    const head = try glide_mod.loadHead(allocator, model_path, hidden_size);
-    errdefer destroyGlideHead(allocator, head);
-    if (head.config.joint != mf.decider_joint) return error.UnsupportedGlideCheckpoint;
-    if (head.config.midloop and (backend != .cuda or arch_config != .gpt or arch_config.gpt.num_hidden_layers != 64 or hidden_size != 5120))
-        return error.UnsupportedGlideLoopedCheckpoint;
-    return head;
+    return decider_mod.loadHead(allocator, model_path, hidden_size);
 }
 
-pub fn destroyGlideHead(allocator: std.mem.Allocator, head: *glide_mod.Head) void {
+pub fn destroyDeciderHead(allocator: std.mem.Allocator, head: *decider_mod.Head) void {
     head.deinit();
     allocator.destroy(head);
 }
@@ -2381,6 +2436,9 @@ pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []con
     defer file.deinit(allocator);
     try gguf_mod.format.validateTensorDataRanges(&file, mapped.data.len);
     const arch = try model_definition.detectArchitectureWithGgufFile(allocator, model_path, manifest, &file);
-    if (arch != .gpt or !ple.eligibleConfig(arch.gpt)) return 0;
+    if (comptime !model_definition.hasPayload(.gpt)) return 0;
+    if (std.meta.activeTag(arch) != .gpt or !ple.eligibleConfig(arch.gpt)) return 0;
     return ple.estimateParsedBytes(&file);
 }
+
+const built_architectures = @import("../architectures/built.zig");

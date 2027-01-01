@@ -116,6 +116,12 @@ pub const Model = struct {
     /// Heap-allocated: the session and tokenizer may keep pointers into the
     /// manifest, so it must not move after they are made.
     pub fn open(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, backend: backends.BackendType) !*Model {
+        return openWith(allocator, io, dir, backend, null);
+    }
+
+    /// `open` with the session made by `create` (a backend's own session
+    /// constructor) instead of from the manifest.
+    pub fn openWith(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, backend: backends.BackendType, create: ?*const fn (std.mem.Allocator, []const u8) anyerror!backends.Session) !*Model {
         const started = std.Io.Clock.awake.now(io);
         const self = try allocator.create(Model);
         errdefer allocator.destroy(self);
@@ -126,7 +132,10 @@ pub const Model = struct {
         const kind = try tokenizer_loader.select(allocator, dir, self.manifest);
         self.tokenizers = try tokenizer_loader.loadSelected(allocator, dir, &self.manifest, kind, .{});
         errdefer self.tokenizers.deinit(allocator);
-        self.session = try session_factory.createSessionFromManifest(allocator, dir, &self.manifest, backend, .{}, .dynamic, null, null, false);
+        self.session = if (create) |make| try make(allocator, dir) else try session_factory.createSessionFromManifest(allocator, dir, &self.manifest, backend, .{}, .dynamic, null, null, false);
+        // The server's session manager attaches its runtime Io, which gives
+        // native compute its worker pool; measure the same configuration.
+        session_factory.attachIo(self.session, io);
         self.load_ns = @intCast(started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
         return self;
     }

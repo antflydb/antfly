@@ -21,9 +21,8 @@ See the [repository README](../../../README.md) and [C API](../../CAPI.md).
 From `zig/`, build the public CLI with `zig build antfly`, the embedding library
 with `zig build libantfly`, or both with `zig build release`.
 
-For backend development and qualification, run
-`python3 ../../tools/run_bounded_zig_build.py -- build` inside this directory
-to enable [local cache cleanup](../../README.md#reusing-local-build-outputs).
+Plain `zig build` automatically performs [local cache cleanup](../../README.md#reusing-local-build-outputs) before the next compilation. For memory-bounded builds and immediate cleanup after success, run
+`python3 ../../tools/run_bounded_zig_build.py -- build` inside this directory.
 This runs the same standalone graph as `zig build` and
 builds `zig-out/bin/antfly-inference-dev`. It accepts direct commands such as
 `antfly-inference-dev run`; benchmark and qualification scripts use it to avoid
@@ -64,14 +63,14 @@ to retain stage logs and placement measurements.
 
 ## CUDA deployment
 
-Canonical artifacts are generated with CUDA 13.2.86. Precompiled native images
-require a driver exposing CUDA Driver API 13.0 or newer (normally NVIDIA R580+);
+Native images are built with the newest CUDA toolkit (13.5.79) and every
+shipped PTX with CUDA 13.0.88 (PTX ISA 9.0). All of them require a driver
+exposing CUDA Driver API 13.0 or newer (normally NVIDIA R580+);
 installing the CUDA toolkit on the deployment host is unnecessary. L4 uses the
 bundled SM89 image and A100 uses SM80.
 
 The portable profile, and fatbin fallback on a future GPU without a bundled
-native image, require CUDA Driver API 13.2 or newer to JIT the bundled PTX 9.2.
-Use a driver compatible with CUDA 13.2 (normally R595+) for those paths. The
+native image, JIT the PTX 9.0 with the same Driver API 13.0. The
 standalone SM89 profile admits only compatible SM89 devices. Canonical profiles
 require compute capability 7.5 or newer.
 

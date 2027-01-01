@@ -1171,7 +1171,7 @@ dependency state, and only a group's leader plans changes to it.
   and rejects generated-input cycles across tables against the catalog.
 - The leader plans each dependency-store change against a recording reader
   and proposes a private `context_dependency` command (data Raft batch
-  protocol 31) with the exact effects and a digest of everything it read.
+  protocol 75) with the exact effects and a digest of everything it read.
   Every replica validates the read set at the same log position and applies
   the effects verbatim, or applies nothing (the leader re-plans). Replicas
   never plan, so planning needs no determinism.

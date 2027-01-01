@@ -483,6 +483,7 @@ fn layerParam(bld: *Builder, layer: u32, suffix: []const u8, dims: anytype) !Nod
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 test "buildForwardGraph constructs ModernBERT graph with correct output shape" {
+    try built_architectures.skipUnless(.modern_bert);
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -552,3 +553,5 @@ test "buildForwardGraph constructs ModernBERT graph with correct output shape" {
     // Total = 3 + 2 + 2*15 + 4 = 39.
     try std.testing.expect(g.parameters.items.len >= 35);
 }
+
+const built_architectures = @import("built.zig");

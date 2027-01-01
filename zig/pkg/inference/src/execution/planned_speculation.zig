@@ -60,12 +60,68 @@ pub const max_rows = 17;
 pub fn maxDrafts(target: gpt_mod.Config) usize {
     // The row check (diagnosis) looks for the cause at five rows and more.
     if (@import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS")) return max_rows - 1;
-    return if (target.usesMoe()) 3 else max_rows - 1;
+    return if (target.usesMoe()) 3 else row_invariant_rows - 1;
+}
+
+/// Most rows whose products are row-invariant on every backend a round runs
+/// on (each row's sums equal its one-row step's): CUDA's BF16 projections
+/// keep their reduction order for one to eight rows (`bf16_rows_projection`,
+/// cuBLASLt above it), and Metal's row-invariant Q4_0 and split attention row
+/// forms are verified bit for bit for one to eight rows.
+pub const row_invariant_rows = 8;
+
+test "a round's verify never takes more rows than its products are row-invariant for" {
+    const dense: gpt_mod.Config = .{};
+    try std.testing.expect(!dense.usesMoe());
+    try std.testing.expect(maxDrafts(dense) + 1 <= row_invariant_rows);
 }
 
 /// Roles of a round's inputs, which are new tensors every round.
 const newest_role: u64 = 1;
 const activation_role: u64 = 2;
+
+/// Host drafts (prompt lookup) verified as one planned forward: `ids` are
+/// the newest token, at `start` (its row not yet written), and the drafts
+/// after it; row `i` is a one-row decode step at `start + i`
+/// (`plain_kv_batch` over copies of the views, as the scheduler's planned
+/// batch runs its sequences), so on a backend whose wide rows compute what
+/// its single rows do, each row's logits are the planned step's. The
+/// forward writes every row's keys and values. Returns the rows' logits
+/// (`ids.len * vocab_size`), the caller's to free. A forward that diverged
+/// from the plan reruns up to `diverged_retries` times: it writes the same
+/// rows (a plan whose steps assume optional answers can diverge once per
+/// entry it guessed).
+pub fn verifyHostDrafts(plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, config: *const gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, ids: []const i64, start: usize, diverged_retries: usize) ![]f32 {
+    const rows = ids.len;
+    if (rows == 0 or rows > max_rows) return error.InvalidSpeculativeK;
+    var positions: [max_rows]u64 = undefined;
+    var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
+    var views: [max_rows]*const gpt_arch.PlainKvCache = undefined;
+    for (0..rows) |i| {
+        positions[i] = start + i;
+        copies[i] = cache.*;
+        copies[i].positions = start + i;
+        views[i] = &copies[i];
+    }
+    const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..rows] };
+    var backend = plan.backend();
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.beginDynamic(plan_mod.key("host-drafts-verify", &.{rows}), positions[0..rows]);
+        const failure: anyerror = blk: {
+            const out = gpt_arch.forward(&backend, allocator, config.*, ids, rows, 1, &ctx) catch |err| break :blk err;
+            plan.end() catch |err| {
+                allocator.free(out);
+                break :blk err;
+            };
+            return out;
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        if (failure == error.PlanDiverged and attempt < diverged_retries) continue;
+        return failure;
+    }
+}
 
 /// The name prefix the drafter's weights are served under.
 pub const companion_prefix = "mtp.";
@@ -110,6 +166,32 @@ pub const Round = struct {
     /// The newest token ran as verify row 0 (`newestRowFirst` off): then
     /// `activation` holds every verify row until `finish` keeps row `matched`.
     folded: bool = false,
+    /// The round's frames copied its choices and drafts into token slots
+    /// from `slot_base` (`roundSlot`), read without a device wait.
+    staged: bool = false,
+    slot_base: ?usize = null,
+};
+
+/// Token slots of a round in flight (`PlanCompute.stageToken`): two sets,
+/// so a pipelined round's values never land in the slots of the round ahead
+/// of it before those are read. Each set holds the choices, then the drafts.
+pub fn roundSlotBase(parity: usize) usize {
+    return 2 + (parity % 2) * 2 * max_rows;
+}
+
+fn choiceSlot(base: usize, row: usize) usize {
+    return base + row;
+}
+
+fn draftSlot(base: usize, i: usize) usize {
+    return base + max_rows + i;
+}
+
+/// The newest token of a round: a host id, uploaded, or the device token a
+/// round ahead of it chose (a pipelined round).
+pub const Newest = union(enum) {
+    id: i64,
+    device: CT,
 };
 
 /// `ANTFLY_INFERENCE_SPECULATION_NEWEST_ROW_FIRST=1` runs the newest token
@@ -123,12 +205,7 @@ fn newestRowFirst() bool {
 }
 
 /// Drafts the target's choices accept, before the first that differs.
-pub fn matchedDrafts(drafts: []const i64, choices: []const u32) usize {
-    for (drafts, 0..) |draft, i| {
-        if (draft < 0 or choices[i] != @as(u32, @intCast(draft))) return i;
-    }
-    return drafts.len;
-}
+pub const matchedDrafts = @import("speculative_round.zig").matchedDrafts;
 
 /// One round: `k` drafts after `newest` (at `start`, whose row is not
 /// written yet), from `activation` (the hidden state that chose `newest`,
@@ -148,13 +225,40 @@ pub fn round(
     activation: ?CT,
     suppress: []const i32,
 ) !Round {
+    var out = try launch(plan, target, allocator, config, assistant, cache, .{ .id = newest }, start, k, activation, suppress, null);
+    return finish(target, allocator, config.*, &out, k);
+}
+
+/// The round's forward, ended: with `plan` pipelined its frame is still in
+/// flight. `finish` reads it once the frame has finished. `slot_base` stages
+/// its choices and drafts into token slots (`roundSlotBase`).
+pub fn launch(
+    plan: *plan_mod.PlanCompute,
+    target: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: *const gpt_mod.Config,
+    assistant: *const Assistant,
+    cache: *const gpt_arch.PlainKvCache,
+    newest: Newest,
+    start: usize,
+    k: usize,
+    activation: ?CT,
+    suppress: []const i32,
+    slot_base: ?usize,
+) !Round {
     if (k + 1 > max_rows or start == 0) return error.InvalidSpeculativeK;
     if (activation == null and k != 0) return error.MissingGemma4MtpActivation;
     var positions: [max_rows]u64 = undefined;
     for (0..k + 1) |i| positions[i] = start + i;
-    const value = std.math.cast(i32, newest) orelse return error.InvalidTokenId;
-    const uploaded = (try target.fromConstantBytes(std.mem.asBytes(&value), .i32, &.{1})) orelse return error.UnsupportedBackend;
-    defer target.free(uploaded);
+    const uploaded: ?CT = switch (newest) {
+        .id => |id| upload: {
+            const value = std.math.cast(i32, id) orelse return error.InvalidTokenId;
+            break :upload (try target.fromConstantBytes(std.mem.asBytes(&value), .i32, &.{1})) orelse return error.UnsupportedBackend;
+        },
+        .device => null,
+    };
+    defer if (uploaded) |t| target.free(t);
+    const newest_tensor = uploaded orelse newest.device;
     var backend = plan.backend();
     const fold = !newestRowFirst();
     // The verify's few-row products compute each row as the one-row step
@@ -166,17 +270,21 @@ pub fn round(
     while (true) : (attempt += 1) {
         plan.beginDynamic(plan_mod.key("speculative-round", &.{ k, @intFromBool(assistant.screened), @intFromBool(fold) }), positions[0 .. k + 1]);
         const failure: anyerror = blk: {
-            var out = roundForward(&backend, plan, allocator, config.*, assistant, cache, uploaded, start, k, activation, suppress, fold) catch |err| break :blk err;
+            var out = roundForward(&backend, plan, allocator, config.*, assistant, cache, newest_tensor, start, k, activation, suppress, fold, slot_base) catch |err| break :blk err;
             plan.end() catch |err| {
+                _ = plan.takeTokenStaged();
                 target.free(out.activation);
                 if (out.verify_hidden) |t| target.free(t);
                 for (out.draft_tokens) |token| if (token) |t| target.free(t);
                 for (out.choice_tokens) |token| if (token) |t| target.free(t);
                 break :blk err;
             };
-            return finish(target, allocator, config.*, &out, k);
+            out.staged = slot_base != null and plan.takeTokenStaged();
+            out.slot_base = slot_base;
+            return out;
         };
         plan.abandon();
+        _ = plan.takeTokenStaged();
         if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
         if (failure == error.PlanDiverged and attempt == 0) continue;
         return failure;
@@ -196,8 +304,9 @@ fn roundForward(
     activation_in: ?CT,
     suppress: []const i32,
     fold: bool,
+    slot_base: ?usize,
 ) !Round {
-    if (fold) return foldedRoundForward(backend, plan, allocator, config, assistant, cache, newest_upload, start, k, activation_in, suppress);
+    if (fold) return foldedRoundForward(backend, plan, allocator, config, assistant, cache, newest_upload, start, k, activation_in, suppress, slot_base);
     const rows = k + 1;
     const hidden_size: usize = config.hidden_size;
     const vocab: usize = config.vocab_size;
@@ -323,6 +432,7 @@ fn foldedRoundForward(
     k: usize,
     activation_in: ?CT,
     suppress: []const i32,
+    slot_base: ?usize,
 ) !Round {
     const rows = k + 1;
     const hidden_size: usize = config.hidden_size;
@@ -344,9 +454,14 @@ fn foldedRoundForward(
     errdefer for (out.choice_tokens) |token| if (token) |t| plan.inner.free(t);
 
     // Drafts: each queries the newest token's position over the rows
-    // before it.
+    // before it, the rows the target has written (`read_rows`); the newest
+    // token's own row is the verify's first write. Reading `start + 1` rows
+    // took that unwritten (or rejected) row, which a window ring cannot
+    // serve (`RingKvRequiresPagedAttention`) and full history served from a
+    // host gather.
     var draft_view = cache.*;
     draft_view.positions = start - 1;
+    draft_view.read_rows = start;
     const draft_ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + 1, .query_sequence_len = 1, .kv_sequence_len = start + 1, .plain_kv = &draft_view };
     var chain: CT = if (activation_in) |seed| try plan.adoptAs(seed, activation_role) else undefined;
     var owns_chain = false;
@@ -395,6 +510,13 @@ fn foldedRoundForward(
             chosen[row] = token;
         } else try greedyRows(backend, allocator, logits_row, 1, vocab, suppress, out.choices[row..][0..1]);
     }
+    const device_choices = for (chosen[0..rows]) |token| {
+        if (token == null) break false;
+    } else true;
+    if (slot_base) |base| if (device_choices) {
+        for (0..rows) |row| try plan.stageToken(chosen[row].?, choiceSlot(base, row));
+        for (0..k) |i| try plan.stageToken(tokens[i + 1].?, draftSlot(base, i));
+    };
     for (0..rows) |row| if (chosen[row]) |token| {
         out.choice_tokens[row] = try plan.detach(token);
         chosen[row] = null;
@@ -507,7 +629,9 @@ fn greedyRows(backend: *const ComputeBackend, allocator: std.mem.Allocator, logi
 
 /// Read the drafts on the target's backend, match them, and keep the
 /// hidden row that chose the next token.
-fn finish(target: *const ComputeBackend, allocator: std.mem.Allocator, config: gpt_mod.Config, out: *Round, k: usize) !Round {
+/// Read a launched round's choices and drafts (its frame has finished) and
+/// keep the activation row of the next round.
+pub fn finish(target: *const ComputeBackend, allocator: std.mem.Allocator, config: gpt_mod.Config, out: *Round, k: usize) !Round {
     const newest_hidden = out.activation;
     defer target.free(newest_hidden);
     defer if (out.verify_hidden) |t| target.free(t);
@@ -519,13 +643,20 @@ fn finish(target: *const ComputeBackend, allocator: std.mem.Allocator, config: g
         target.free(t);
         token.* = null;
     };
-    for (0..k + 1) |i| if (out.choice_tokens[i]) |device| {
-        const token = gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, device) catch |err| return stage("choice token read", err);
+    // A staged round's last choice can be lent to the round launched
+    // behind it (its tensor null here): the slot still holds it.
+    for (0..k + 1) |i| {
+        const token = if (out.staged)
+            try stagedToken(target, config, choiceSlot(out.slot_base.?, i))
+        else if (out.choice_tokens[i]) |device|
+            gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, device) catch |err| return stage("choice token read", err)
+        else
+            continue;
         if (token >= config.vocab_size) return error.InvalidModelOutput;
         out.choices[i] = @intCast(token);
-    };
+    }
     for (0..k) |i| {
-        const token = gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, out.draft_tokens[i].?) catch |err| return stage("draft token read", err);
+        const token = if (out.staged) try stagedToken(target, config, draftSlot(out.slot_base.?, i)) else gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, out.draft_tokens[i].?) catch |err| return stage("draft token read", err);
         if (token >= config.vocab_size) return error.InvalidModelOutput;
         out.drafts[i] = @intCast(token);
     }
@@ -539,6 +670,38 @@ fn finish(target: *const ComputeBackend, allocator: std.mem.Allocator, config: g
     var done = out.*;
     done.verify_hidden = null;
     return done;
+}
+
+fn stagedToken(target: *const ComputeBackend, config: gpt_mod.Config, slot: usize) !usize {
+    const value = target.decoderRuntimeStagedToken(slot) orelse return error.InvalidModelOutput;
+    if (!(value >= 0) or value >= @as(f32, @floatFromInt(config.vocab_size))) return error.InvalidModelOutput;
+    return @intFromFloat(value);
+}
+
+/// Free a launched round that will not be finished (a pipelined round whose
+/// prediction missed), once its frame has finished.
+pub fn discard(target: *const ComputeBackend, out: *Round) void {
+    target.free(out.activation);
+    if (out.verify_hidden) |t| target.free(t);
+    for (&out.draft_tokens) |*token| if (token.*) |t| {
+        target.free(t);
+        token.* = null;
+    };
+    for (&out.choice_tokens) |*token| if (token.*) |t| {
+        target.free(t);
+        token.* = null;
+    };
+}
+
+/// The device inputs of the round after `out` if it keeps every draft:
+/// the newest token (its last choice) and the hidden row that chose it, a
+/// view of `out`'s rows. Null where `out` has no device choice or is not
+/// folded. The view is the caller's to free.
+pub fn predictedNext(target: *const ComputeBackend, allocator: std.mem.Allocator, config: gpt_mod.Config, out: *const Round, k: usize) !?struct { newest: CT, activation: CT } {
+    if (!out.folded) return null;
+    const newest = out.choice_tokens[k] orelse return null;
+    const activation = try target.sliceRows2D(allocator, out.activation, k, 1, config.hidden_size);
+    return .{ .newest = newest, .activation = activation };
 }
 
 /// Name the round's failing stage in the log, then fail with its error.
@@ -642,14 +805,6 @@ fn draftStep(
         break :token (try backend.argmaxTokenTensor(logits, vocab, &.{})) orelse return error.UnsupportedBackend;
     };
     return .{ .token = token, .activation = projected };
-}
-
-test "matched drafts stop at the first draft the target does not choose" {
-    const choices = [_]u32{ 5, 7, 9, 11 };
-    try std.testing.expectEqual(@as(usize, 0), matchedDrafts(&.{ 4, 7, 9 }, &choices));
-    try std.testing.expectEqual(@as(usize, 2), matchedDrafts(&.{ 5, 7, 1 }, &choices));
-    try std.testing.expectEqual(@as(usize, 3), matchedDrafts(&.{ 5, 7, 9 }, &choices));
-    try std.testing.expectEqual(@as(usize, 0), matchedDrafts(&.{}, &choices));
 }
 
 /// A verify's rows (one-row steps over copies of one sequence's views, as

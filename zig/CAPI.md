@@ -146,10 +146,13 @@ to release the mounted key.
 | Node | `createWithOptions(path, { fileKeyring })` or `openWithOptions(path, { fileKeyring })` |
 
 A physical snapshot taken through a handle uses the source file key.
-An embedded portable backup exports plaintext AFB. To import AFB under a
-different file key, create an encrypted destination and import through its
-handle. For a portable archive that stays encrypted in transit and storage,
-use the CLI's authenticated AFE export with an independent archive keyring.
+To transfer a database to a different file key, create an encrypted
+destination and import an embedded database archive through its handle.
+Use `antfly_db_backup_encrypted_file` with a separate archive keyring
+to keep the portable copy encrypted in transit and storage.
+The Lite CLI writes a single-table format that also uses the `.afb`
+and `.afe` extensions. Restore those exports with `antfly lite restore`.
+The embedded import functions expect archives from the embedded backup API.
 [Keyring configuration and recovery commands](ENCRYPTION.md#volumes-and-backups-today)
 
 ## Backup and Restore
@@ -168,7 +171,9 @@ must end in `.afb`. Empty options select all tables. A selection such as
 Any selected managed table requires encrypted export. The writer enforces
 the 16 GiB file restore limit. It syncs the complete file, atomically
 replaces the destination and syncs the parent directory. Failures before
-replacement leave the old file intact. If directory sync fails after
+replacement leave the old file intact. Choose a destination separate from
+the open database and its keyring. The native writer checks for aliases
+before staging and again before replacement. If directory sync fails after
 replacement, inspect the result before retrying (`ANTFLY_OUTCOME_UNKNOWN`).
 
 Python and Node use the buffered file helper with older libraries lacking
@@ -181,6 +186,18 @@ Portable `.afb` backups are storage-neutral:
 
 - `antfly_db_backup` writes a backup of the entire embedded database.
 - `antfly_db_import_backup` imports one into an empty database of either kind.
+- `antfly_db_import_backup_file(db, path, source_sha256)` streams the
+  archive into an empty, writable database using its mounted keys. Open
+  the destination with its own keyring first to encrypt the restored
+  generation. The `.afb` itself contains plaintext. Supply a trusted
+  whole-file SHA-256 as 64 ASCII hex digits or pass an empty slice to
+  check only the built-in checksum and archive structure. A mismatch
+  prevents publication. Close table handles, cursors and sessions first.
+  Inspect the destination before retrying an unknown publication outcome.
+  For directory imports, keep the archive, archive keyring and mounted
+  database keyring outside the destination directory. Publication retires
+  its entire previous generation. This also applies to encrypted file
+  imports and to the database keyring used for an in-memory import.
 - `antfly_restore_backup_json` and `antfly_restore_backup_file_json` create a
   new database at a path, of the storage kind in the passed
   `antfly_open_options` (NULL means directory storage). The database is built
@@ -197,6 +214,9 @@ File restore reads the locked AFB through a 256 KiB input buffer. It
 checks the archive digest and exact end of input before activating the
 staged tables. The digest detects corruption and does not establish who
 created the file. Managed archives require the encrypted import path.
+Keep the archive and its keyring mounted at the same paths until publication.
+A conflicting exclusive lock or a change to either file during streaming
+returns `ANTFLY_BUSY`. Retry with the intended archive and keyring.
 Record size, staging batches, and index rebuilding still affect peak memory.
 
 A backup of either kind restores or imports into either kind.

@@ -75,6 +75,7 @@ fn tensorElements(shape: []const i64) usize {
 }
 
 test "Inkling 2 vision weight bytes count every stored BF16 tensor once" {
+    try built_architectures.skipUnless(.inkling2);
     // About 607 MiB on the GB10 in the 2026-12-25 memory measurement.
     const bytes = weightBytes();
     try std.testing.expect(bytes > 500 << 20 and bytes < 700 << 20);
@@ -162,6 +163,286 @@ pub const WorkspacePlan = struct {
 
 pub const max_image_side = 4096;
 
+// The tower on the shared vision encoder block (`vision_encoder_ops.zig`):
+// 23 layers over the 20-pixel patch grid with one class row, the 2x2 merge
+// and the projector into the decoder's 2,304-wide rows. The result is the
+// image's decoder input rows for `inkling2_ops.append`.
+
+const ops = @import("../ops/ops.zig");
+const vision_encoder = @import("vision_encoder_ops.zig");
+
+pub const Capture = vision_encoder.Capture;
+
+pub const encoder_config: vision_encoder.Config = .{
+    .width = width,
+    .heads = width / 64,
+    .head_dim = 64,
+    .inner = inner,
+    .epsilon = eps,
+    .activation = .gelu,
+    .rotary = .patch_grid,
+};
+
+fn tensorBytes(source: anytype, name: []const u8, shape: []const i64) ![]const u8 {
+    const entry = source.reader.header.tensors.get(name) orelse return error.MissingInkling2Weight;
+    if (entry.dtype != .bf16 or entry.encoding != .dense or !std.mem.eql(i64, entry.shape, shape)) return error.InvalidInkling2Weight;
+    return source.reader.rawTensorBytes(name);
+}
+
+fn upload(cb: *const ops.ComputeBackend, bytes: []const u8, shape: []const i64) !ops.CT {
+    var dims: [2]i64 = .{ 1, 1 };
+    if (shape.len == 1) dims[1] = shape[0] else dims = .{ shape[0], shape[1] };
+    return (try cb.fromConstantBytes(bytes, .i16, &dims)) orelse error.UnsupportedTensorType;
+}
+
+/// The checkpoint's tower tensors by their safetensors names.
+fn CheckpointTensors(comptime Source: type) type {
+    return struct {
+        source: Source,
+
+        fn model(self: @This(), _: std.mem.Allocator, key: Weight) ![]const u8 {
+            var name_buf: [128]u8 = undefined;
+            const tensor = model_tensors.get(key);
+            return tensorBytes(self.source, try std.fmt.bufPrint(&name_buf, "model.visual.{s}", .{tensor.name}), tensor.shape);
+        }
+
+        fn layer(self: @This(), _: std.mem.Allocator, index: usize, key: Layer) ![]const u8 {
+            var name_buf: [128]u8 = undefined;
+            const tensor = layer_tensors.get(key);
+            return tensorBytes(self.source, try std.fmt.bufPrint(&name_buf, "model.visual.backbone.layers.{d}.{s}", .{ index, tensor.name }), tensor.shape);
+        }
+    };
+}
+
+/// The projector GGUF's tower tensors (`inkling2_gguf.visionModelTensor`).
+const GgufTensors = struct {
+    reader: *const @import("inkling2_gguf.zig").Reader,
+
+    fn model(self: @This(), a: std.mem.Allocator, key: Weight) ![]const u8 {
+        const gguf = @import("inkling2_gguf.zig");
+        const spec = gguf.visionModelTensor(key);
+        const raw = try self.reader.bf16(a, spec.name, spec.shape());
+        if (key != .patch) return raw;
+        // GGUF stores each filter as CHW; the patch projection takes HWC.
+        const hwc = try a.alloc(u8, raw.len);
+        for (0..width) |filter| for (0..400) |pixel| for (0..3) |channel| {
+            const from = 2 * (filter * patch_features + channel * 400 + pixel);
+            const to = 2 * (filter * patch_features + pixel * 3 + channel);
+            @memcpy(hwc[to..][0..2], raw[from..][0..2]);
+        };
+        return hwc;
+    }
+
+    fn layer(self: @This(), a: std.mem.Allocator, index: usize, key: Layer) ![]const u8 {
+        var name_buf: [80]u8 = undefined;
+        const spec = try @import("inkling2_gguf.zig").visionLayerTensor(&name_buf, index, key);
+        return self.reader.bf16(a, spec.name, spec.shape());
+    }
+};
+
+/// The tower's weights on a `ComputeBackend`.
+pub const Vision = struct {
+    weights: std.EnumArray(Weight, ops.CT),
+    layers: [layers]std.EnumArray(Layer, ops.CT),
+    blocks: [layers]vision_encoder.Layer,
+
+    /// From the checkpoint (`inkling2_checkpoint.Checkpoint`).
+    pub fn load(cb: *const ops.ComputeBackend, source: anytype) !Vision {
+        return loadFrom(cb, std.heap.page_allocator, CheckpointTensors(@TypeOf(source)){ .source = source });
+    }
+
+    /// From the released projector GGUF (`mmproj-*.gguf`, `clip` with the
+    /// Inkling 2 image contract): its BF16 tensors, each patch filter
+    /// reordered from CHW to the HWC the patch projection reads.
+    pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, path: []const u8) !Vision {
+        const gguf = @import("inkling2_gguf.zig");
+        var reader = try gguf.Reader.openArchitecture(allocator, path, "clip");
+        defer reader.deinit();
+        const contract = try @import("projector_format.zig").inspectFileContract(&reader.file);
+        if (contract.kind != .clip_inkling2v_image) return error.UnsupportedInkling2Checkpoint;
+        return loadFrom(cb, allocator, GgufTensors{ .reader = &reader });
+    }
+
+    fn loadFrom(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: anytype) !Vision {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const memory_site = @import("inkling2_ops.zig").memory_site;
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
+        var self: Vision = undefined;
+        var loaded: usize = 0;
+        errdefer for (self.weights.values[0..loaded]) |t| cb.free(t);
+        for (std.enums.values(Weight), &self.weights.values) |key, *slot| {
+            const tensor = model_tensors.get(key);
+            slot.* = try upload(cb, try source.model(scratch.allocator(), key), tensor.shape);
+            _ = scratch.reset(.retain_capacity);
+            loaded += 1;
+        }
+        var layers_loaded: usize = 0;
+        var in_layer: usize = 0;
+        errdefer {
+            for (self.layers[0..layers_loaded]) |*layer| for (&layer.values) |t| cb.free(t);
+            if (layers_loaded < layers) for (self.layers[layers_loaded].values[0..in_layer]) |t| cb.free(t);
+        }
+        for (&self.layers, &self.blocks, 0..) |*layer, *block, index| {
+            in_layer = 0;
+            for (std.enums.values(Layer), &layer.values) |key, *slot| {
+                const tensor = layer_tensors.get(key);
+                slot.* = try upload(cb, try source.layer(scratch.allocator(), index, key), tensor.shape);
+                _ = scratch.reset(.retain_capacity);
+                in_layer += 1;
+            }
+            layers_loaded += 1;
+            block.* = .{
+                .attention_norm = .{ .gamma = layer.get(.ln1), .beta = layer.get(.bias1) },
+                .q = .{ .weight = layer.get(.q), .bias = layer.get(.q_bias) },
+                .k = .{ .weight = layer.get(.k), .bias = layer.get(.k_bias) },
+                .v = .{ .weight = layer.get(.v), .bias = layer.get(.v_bias) },
+                .out = .{ .weight = layer.get(.out), .bias = layer.get(.out_bias) },
+                .attention_scale = layer.get(.scale1),
+                .mlp_norm = .{ .gamma = layer.get(.ln2), .beta = layer.get(.bias2) },
+                .up = .{ .weight = layer.get(.up), .bias = layer.get(.up_bias) },
+                .down = .{ .weight = layer.get(.down), .bias = layer.get(.down_bias) },
+                .mlp_scale = layer.get(.scale2),
+            };
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Vision, cb: *const ops.ComputeBackend) void {
+        for (&self.layers) |*layer| for (&layer.values) |t| cb.free(t);
+        for (&self.weights.values) |t| cb.free(t);
+    }
+};
+
+fn markStage(cb: *const ops.ComputeBackend, stage: vision_encoder.Stage) void {
+    @import("inkling2_ops.zig").Profile.mark(cb, switch (stage) {
+        .projections => .vision_projections,
+        .attention => .vision_attention,
+        .other => .vision_other,
+    });
+}
+
+/// The image's decoder input rows, BF16 `[geometry.mergedRows(), 2304]`,
+/// from RGB bytes `[y, x, 3]`. The caller frees them on `cb`.
+pub fn encode(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const u8, x: u32, y: u32) !ops.CT {
+    return encodeCaptured(cb, vision, rgb, x, y, null);
+}
+
+/// `encode` with each layer's rows passed to `capture` (`vision_encoder.Capture`).
+pub fn encodeCaptured(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const u8, x: u32, y: u32, capture: ?vision_encoder.Capture) !ops.CT {
+    const Profile = @import("inkling2_ops.zig").Profile;
+    const geometry = try Geometry.fromRgb(rgb, x, y);
+    const patch_rows = geometry.patchRows();
+    const e: vision_encoder.Encoder = .{
+        .cb = cb,
+        .config = encoder_config,
+        .shape = .{ .rows = patch_rows + 1, .grid_x = geometry.grid_x, .grid_y = geometry.grid_y, .lead_rows = 1 },
+        .marker = markStage,
+        .capture = capture,
+    };
+    const rows = e.shape.rows;
+    Profile.start(cb);
+    defer Profile.mark(cb, .vision_other);
+    const pixels = (try cb.fromConstantBytes(rgb, .u8, &.{@intCast(rgb.len)})) orelse return error.UnsupportedTensorType;
+    const patches = blk: {
+        defer cb.free(pixels);
+        break :blk try e.patchStage(.{ .stage = .patches, .input = pixels, .rows = patch_rows, .width = width, .image_x = x, .image_y = y });
+    };
+    const embedded = blk: {
+        defer cb.free(patches);
+        break :blk try e.linear(patches, .{ .weight = vision.weights.get(.patch) }, patch_rows, patch_features, width, .none);
+    };
+    const positioned = blk: {
+        defer cb.free(embedded);
+        break :blk try e.patchStage(.{ .stage = .positions, .input = embedded, .second = vision.weights.get(.pos), .third = vision.weights.get(.cls), .fourth = vision.weights.get(.cls_pos), .rows = rows, .width = width });
+    };
+    const hidden = blk: {
+        defer cb.free(positioned);
+        break :blk try e.norm(positioned, .{ .gamma = vision.weights.get(.pre), .beta = vision.weights.get(.pre_bias) }, rows);
+    };
+    const encoded = try e.layers(hidden, &vision.blocks, true);
+    const merged = blk: {
+        defer cb.free(encoded);
+        break :blk try e.patchStage(.{ .stage = .merge, .input = encoded, .rows = rows, .width = width });
+    };
+    defer cb.free(merged);
+    const projector: vision_encoder.Projector = .{
+        .in = .{ .weight = vision.weights.get(.in) },
+        .out = .{ .weight = vision.weights.get(.out) },
+        .in_width = width * 4,
+        .inner = inner,
+        .out_width = text_width,
+    };
+    return projector.project(e, merged, geometry.mergedRows());
+}
+
+/// The plan key of `encodePlanned` for an `x` by `y` image.
+pub fn planKey(x: u32, y: u32) u64 {
+    const geometry = Geometry.fromDimensions(x, y);
+    return vision_encoder.planKey("inkling2", &.{ geometry.grid_x, geometry.grid_y, x, y });
+}
+
+/// The tower plans a plan keeps: the `capacity` image shapes used last, so
+/// a repeated shape replays its recording while device memory stays at two
+/// shapes' activations (a 4096x4096 tower's are about a gigabyte). The
+/// least recently used shape is forgotten.
+pub const TowerPlans = struct {
+    pub const capacity = 2;
+    keys: [capacity]u64 = undefined,
+    count: usize = 0,
+
+    /// `key` was just used on `plan`.
+    pub fn touch(self: *TowerPlans, plan: anytype, key: u64) void {
+        var index: usize = 0;
+        while (index < self.count and self.keys[index] != key) : (index += 1) {}
+        if (index == self.count) {
+            if (self.count == capacity) {
+                plan.forget(self.keys[capacity - 1]);
+                index = capacity - 1;
+            } else self.count += 1;
+        }
+        // Move to the front.
+        while (index > 0) : (index -= 1) self.keys[index] = self.keys[index - 1];
+        self.keys[0] = key;
+    }
+
+    pub fn forgetAll(self: *TowerPlans, plan: anytype) void {
+        for (self.keys[0..self.count]) |key| plan.forget(key);
+        self.count = 0;
+    }
+};
+
+test "Inkling tower plans keep the two shapes used last" {
+    try built_architectures.skipUnless(.inkling2);
+    const Recorder = struct {
+        forgotten: [8]u64 = undefined,
+        count: usize = 0,
+        fn forget(self: *@This(), key: u64) void {
+            self.forgotten[self.count] = key;
+            self.count += 1;
+        }
+    };
+    var recorder: Recorder = .{};
+    var plans: TowerPlans = .{};
+    for ([_]u64{ 1, 2, 1, 3, 3, 4 }) |key| plans.touch(&recorder, key);
+    // 1 was used again before 3 arrived, so 2 goes, then 1.
+    try std.testing.expectEqualSlices(u64, &.{ 2, 1 }, recorder.forgotten[0..recorder.count]);
+    try std.testing.expectEqualSlices(u64, &.{ 4, 3 }, plans.keys[0..plans.count]);
+}
+
+/// `encode` through a recorded plan, one recording per image shape. The
+/// rows come back detached to `cb`; the caller frees them on `cb`.
+pub fn encodePlanned(cb: *const ops.ComputeBackend, plan: anytype, vision: *const Vision, rgb: []const u8, x: u32, y: u32) !ops.CT {
+    _ = try Geometry.fromRgb(rgb, x, y);
+    const Context = struct { vision: *const Vision, rgb: []const u8, x: u32, y: u32 };
+    return vision_encoder.encodePlanned(cb, plan, planKey(x, y), Context{ .vision = vision, .rgb = rgb, .x = x, .y = y }, struct {
+        fn run(planned: *const ops.ComputeBackend, c: Context) anyerror!ops.CT {
+            return encode(planned, c.vision, c.rgb, c.x, c.y);
+        }
+    }.run);
+}
+
 /// The released checkpoint for released-weight tests: `variable` when set,
 /// else `thinkingmachines/Inkling-2-Mini` in the shared model store when it
 /// holds a config, so hosts that keep the checkpoint run them by default.
@@ -195,6 +476,8 @@ pub const AttentionFixture = struct {
     k: []u16,
     v: []u16,
     expected: []f64,
+    /// sum_j p_j |v_j| / sum_j p_j per output: what F16 probabilities can move it by.
+    weighted: []f64,
 
     fn bf16(x: f32) u16 {
         const bits: u32 = @bitCast(x);
@@ -207,7 +490,7 @@ pub const AttentionFixture = struct {
 
     pub fn init(a: std.mem.Allocator, rows: u32, seed: u64) !AttentionFixture {
         const count = @as(usize, rows) * width;
-        var result: AttentionFixture = .{ .rows = rows, .q = try a.alloc(u16, count), .k = undefined, .v = undefined, .expected = undefined };
+        var result: AttentionFixture = .{ .rows = rows, .q = try a.alloc(u16, count), .k = undefined, .v = undefined, .expected = undefined, .weighted = undefined };
         errdefer a.free(result.q);
         result.k = try a.alloc(u16, count);
         errdefer a.free(result.k);
@@ -215,6 +498,8 @@ pub const AttentionFixture = struct {
         errdefer a.free(result.v);
         result.expected = try a.alloc(f64, count);
         errdefer a.free(result.expected);
+        result.weighted = try a.alloc(f64, count);
+        errdefer a.free(result.weighted);
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
         // Scores spread over several units so the softmax is neither flat nor one-hot.
@@ -240,8 +525,14 @@ pub const AttentionFixture = struct {
             }
             for (0..64) |d| {
                 var sum: f64 = 0;
-                for (0..rows) |j| sum += scores[j] * value(result.v[j * width + head * 64 + d]);
+                var magnitude: f64 = 0;
+                for (0..rows) |j| {
+                    const x = value(result.v[j * width + head * 64 + d]);
+                    sum += scores[j] * x;
+                    magnitude += scores[j] * @abs(x);
+                }
                 result.expected[i * width + head * 64 + d] = sum / total;
+                result.weighted[i * width + head * 64 + d] = magnitude / total;
             }
         };
         return result;
@@ -252,6 +543,22 @@ pub const AttentionFixture = struct {
         a.free(self.k);
         a.free(self.v);
         a.free(self.expected);
+        a.free(self.weighted);
+    }
+
+    /// The largest error over the BF16 output as a fraction of the rounding
+    /// a tile with F16 probabilities declares (at most 1 passes): half a BF16
+    /// step at the reference value plus 2^-11 (half an F16 step, relative) of
+    /// sum p|v| / sum p. A single key (p = 1) leaves only the half step.
+    pub fn maxTileError(self: AttentionFixture, actual: []const u16) f64 {
+        var worst: f64 = 0;
+        for (actual, self.expected, self.weighted) |bits, expected, weighted| {
+            const step = if (expected == 0) 0 else std.math.pow(f64, 2, @floor(std.math.log2(@abs(expected))) - 7);
+            const probability_term = if (self.rows == 1) 0 else weighted / 2048.0;
+            const bound = 0.5 * step + probability_term + 1e-30;
+            worst = @max(worst, @abs(value(bits) - expected) / bound);
+        }
+        return worst;
     }
 
     /// The largest error over the BF16 output in units of its own rounding
@@ -272,6 +579,7 @@ pub const AttentionFixture = struct {
 };
 
 test "Inkling image grid pads each dimension to complete merge blocks" {
+    try built_architectures.skipUnless(.inkling2);
     const rgb: [41 * 79 * 3]u8 = undefined;
     const geometry = try Geometry.fromRgb(&rgb, 41, 79);
     try std.testing.expectEqual(@as(u32, 4), geometry.grid_x);
@@ -283,6 +591,7 @@ test "Inkling image grid pads each dimension to complete merge blocks" {
 }
 
 test "Inkling vision workspaces keep live planes disjoint at each phase" {
+    try built_architectures.skipUnless(.inkling2);
     for ([_]Geometry{ .fromDimensions(1, 1), .fromDimensions(41, 79), .fromDimensions(max_image_side, max_image_side) }) |geometry| {
         const plan = WorkspacePlan.init(geometry);
         for ([_][]const Plane{
@@ -303,3 +612,5 @@ test "Inkling vision workspaces keep live planes disjoint at each phase" {
         try std.testing.expectEqual(plan.offsets.get(.q), plan.offsets.get(.wide));
     }
 }
+
+const built_architectures = @import("built.zig");

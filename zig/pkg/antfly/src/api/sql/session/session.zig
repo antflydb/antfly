@@ -26,15 +26,69 @@ const platform_time = @import("antfly_platform").time;
 
 // A timed-out statement may still need a quorum publication, a native
 // lock observation and release, and a durable acknowledgement. Give the
-// entire cleanup one budget, independent of the expired statement clock.
+// entire cleanup one budget, even when the statement clock has expired.
 pub const cleanup_timeout_ns = 10 * std.time.ns_per_s;
 
+pub fn constraintFailure(reason: ?transactions.CommitConflictReason) ?sql.ConstraintFailure {
+    return switch (reason orelse return null) {
+        .unique_constraint_violation => .unique_constraint_violation,
+        .foreign_key_parent_missing => .foreign_key_parent_missing,
+        .foreign_key_referenced => .foreign_key_referenced,
+    };
+}
+
+fn cleanupDeadline(now: u64, live_deadline: ?u64) u64 {
+    const fallback = now +| cleanup_timeout_ns;
+    const deadline = live_deadline orelse return fallback;
+    // A NOWAIT conflict can arrive early in a statement. Don't shorten a
+    // still-live request to the emergency cleanup window mid-transaction.
+    // Cap borrowed time at one normal statement and leave room for delivery.
+    const cap = (@import("../../../pgwire/protocol.zig").Limits{}).statement_timeout_ms;
+    return @max(fallback, @min(deadline, now +| @as(u64, cap) * std.time.ns_per_ms) -| std.time.ns_per_s);
+}
+
 pub fn cleanupContext(original: operation.RequestContext) operation.RequestContext {
+    const live = original.platformDeadline() catch null;
     var result = original;
     result.cancellation = .none;
     result.deadline_io = null;
-    result.deadline_ns = platform_time.monotonicNs() +| cleanup_timeout_ns;
+    result.deadline_ns = cleanupDeadline(platform_time.monotonicNs(), if (live) |valid| valid.deadline_ns else null);
     return result;
+}
+
+/// A client's sealed transaction can own multiple lock-release steps.
+/// Use the remaining statement budget for this work, with time to report
+/// its outcome. Unlike emergency cleanup, never disregard cancellation or
+/// extend a short client deadline.
+pub fn completionContext(original: operation.RequestContext) !operation.RequestContext {
+    var bounded = try original.platformDeadline();
+    const limit = cleanupDeadline(platform_time.monotonicNs(), bounded.deadline_ns);
+    // A caller can supply an I/O clock without a deadline. The fallback
+    // is always measured on the platform clock, even in that case.
+    bounded.deadline_io = null;
+    bounded.deadline_ns = @min(bounded.deadline_ns orelse limit, limit);
+    return bounded;
+}
+
+test "SQL command producer native cleanup preserves one bounded live budget and an expired fallback" {
+    const now: u64 = 200 * std.time.ns_per_s;
+    for ([_]?u64{ null, now - 1, now, now + std.time.ns_per_s }) |deadline| {
+        try std.testing.expectEqual(now + cleanup_timeout_ns, cleanupDeadline(now, deadline));
+    }
+    try std.testing.expectEqual(now + 18 * std.time.ns_per_s, cleanupDeadline(now, now + 19 * std.time.ns_per_s));
+    try std.testing.expectEqual(now + 29 * std.time.ns_per_s, cleanupDeadline(now, std.math.maxInt(u64)));
+
+    const start = platform_time.monotonicNs();
+    const short = start + 2 * std.time.ns_per_s;
+    const live = start + 20 * std.time.ns_per_s;
+    try std.testing.expectEqual(short, (try completionContext(.{ .deadline_ns = short })).deadline_ns.?);
+    try std.testing.expectEqual(live - std.time.ns_per_s, (try completionContext(.{ .deadline_ns = live })).deadline_ns.?);
+    const fallback = (try completionContext(.{})).deadline_ns.?;
+    try std.testing.expect(fallback >= start + cleanup_timeout_ns);
+    try std.testing.expect(fallback <= platform_time.monotonicNs() + cleanup_timeout_ns);
+    try std.testing.expectError(error.DeadlineExceeded, completionContext(.{ .deadline_ns = start }));
+    var canceled: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Canceled, completionContext(.{ .cancellation = operation.CancellationToken.fromAtomic(&canceled) }));
 }
 
 pub const Coordinator = struct {
@@ -68,7 +122,12 @@ pub const Coordinator = struct {
         defer if (lease) |held| held.release();
         var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
-        if (state.terminal_abort) return;
+        if (state.terminal_abort) {
+            // The decision can precede physical release. Rejoin only its
+            // durable outbox before allowing the adapter to detach, including
+            // for an earlier statement or a recovered abort.
+            return @import("prepared_coordinator.zig").drainSessionCompletion(self.server, id, self.context);
+        }
         if (state.execution_started or state.terminal != null or state.terminal_prepare) return error.SqlTransactionOutcomeUnknown;
         const result = try @import("prepared_coordinator.zig").commitScoped(self.server, self.identity.*, self.context, guard, &.{}, true);
         if (result.outcome != .aborted or result.pending_abort_cleanup) return error.SqlTransactionOutcomeUnknown;
@@ -100,7 +159,7 @@ pub const Coordinator = struct {
         const fence = self.context.sql_command_fence orelse return error.SqlConnectionBusy;
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         phase.* = .session;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         const connection = state.connection_id orelse return error.SqlConnectionNotFound;
         const producer = @import("command_producer.zig");
@@ -128,7 +187,7 @@ pub const Coordinator = struct {
             try self.context.ensureActive();
             plan.now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             phase.* = .publication;
-            _ = (self.server.txn_sessions.changeSqlSavepoint(self.server.alloc, id, name, action, plan) catch |err| switch (err) {
+            _ = (self.server.txn_sessions.changeSqlSavepoint(self.server.alloc, id, name, action, plan, self.context) catch |err| switch (err) {
                 // A failed source CAS aborts the whole SQL publication. Only
                 // that proven pre-publication failure permits replanning.
                 error.SqlConnectionChanged => continue,
@@ -145,12 +204,20 @@ pub const Coordinator = struct {
     /// work under a bounded cleanup budget. The failed SQL shell stays attached.
     pub fn failed(ptr: *anyopaque, scope: sql.Scope, id: sql.Id) !void {
         const self: *Coordinator = @ptrCast(@alignCast(ptr));
-        const guard = try self.server.txn_sessions.mutation(self.server.alloc, id, self.server.localSessionNodeId());
-        return failedAdmitted(ptr, scope, guard);
+        return self.failedWithCleanup(scope, id, cleanupContext(self.context));
+    }
+
+    pub fn failedWithCleanup(self: *Coordinator, scope: sql.Scope, id: sql.Id, cleanup: operation.RequestContext) !void {
+        const guard = try self.server.txn_sessions.mutationControlled(self.server.alloc, id, self.server.localSessionNodeId(), cleanup);
+        return self.failGuarded(scope, guard, cleanup);
     }
 
     pub fn failedAdmitted(ptr: *anyopaque, scope: sql.Scope, guard: transactions.Mutation) !void {
         const self: *Coordinator = @ptrCast(@alignCast(ptr));
+        return self.failGuarded(scope, guard, cleanupContext(self.context));
+    }
+
+    fn failGuarded(self: *Coordinator, scope: sql.Scope, guard: transactions.Mutation, cleanup: operation.RequestContext) !void {
         var stage: enum { inspect, command, snapshot, cancel, publish, drain } = .inspect;
         errdefer if (comptime @import("builtin").mode == .debug) {
             std.debug.print("SQL failure cleanup stage={s}\n", .{@tagName(stage)});
@@ -158,10 +225,10 @@ pub const Coordinator = struct {
         const id = guard.id;
         const old = self.context;
         defer self.context = old;
-        self.context = cleanupContext(old);
+        self.context = cleanup;
         const fence = self.context.sql_command_fence orelse return error.SqlConnectionBusy;
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         if (state.execution_started or state.terminal != null or state.terminal_prepare or state.terminal_abort) return error.TransactionCommitSealed;
         const connection = state.connection_id orelse return error.SqlConnectionNotFound;
@@ -174,16 +241,12 @@ pub const Coordinator = struct {
             stage = .command;
             try self.context.ensureActive();
             const now = platform_time.realtimeNs() / std.time.ns_per_ms;
-            try frame.requireExecuting(self.server.alloc, now);
-            var owned = (try producer.loadControlled(store, self.server.alloc, connection, self.context)) orelse return error.SqlConnectionNotFound;
+            // Authorize the exact command revision that we will compare in
+            // failSqlWithControl. A second load can cross a ticket change.
+            var owned = try frame.loadExecuting(self.server.alloc, now, self.context);
             defer owned.deinit();
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
-            if (owned.value.control_effect != null) {
-                stage = .drain;
-                try self.drainControl(scope.principal, connection, instance, owned.value.ticket.?);
-                continue;
-            }
             if (owned.value.pending != null and owned.value.pending.?.operation == .renew) {
                 producer.advance(store, self.server.alloc, scope.principal, owned.value, instance, now, nonce, native.port()) catch |err| switch (err) {
                     error.MetadataMutationOutcomeUnknown, error.SqlConnectionChanged => {},
@@ -210,10 +273,13 @@ pub const Coordinator = struct {
             };
             plan.now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             stage = .publish;
-            self.server.txn_sessions.failSqlWithControl(self.server.alloc, guard, plan) catch |err| switch (err) {
+            self.server.txn_sessions.failSqlWithControl(self.server.alloc, guard, plan, self.context) catch |err| switch (err) {
                 error.SqlConnectionChanged => continue,
                 else => return err,
             };
+            // stageSavepointTxn atomically marks the transaction failed and
+            // stages rollback only for a bound native lock transaction.
+            if (plan.transaction == null) return;
             stage = .drain;
             try self.drainControl(scope.principal, connection, instance, owned.value.ticket.?);
             return;
@@ -268,27 +334,14 @@ pub const Coordinator = struct {
         const producer = @import("command_producer.zig");
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         const io = self.server.embedding_provider_runtime.io;
-        var native: producer.NativePort = .{ .server = self.server, .context = self.context };
+        const bounded = if (self.context.deadline_ns == null) try completionContext(self.context) else self.context;
+        var native: producer.NativePort = .{ .server = self.server, .context = bounded };
         var quanta: u8 = 0;
         while (true) {
-            try self.context.ensureActive();
-            var current = (try producer.loadControlled(store, self.server.alloc, connection, self.context)) orelse return error.SqlConnectionNotFound;
-            defer current.deinit();
-            if (current.value.recovery or current.value.phase != .executing or !std.meta.eql(current.value.ticket, @as(?producer.Ticket, ticket))) return error.SqlConnectionBusy;
-            if (current.value.control_effect == null) return;
+            try bounded.ensureActive();
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
-            const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
-            const progress = if (current.value.pending.?.operation != .renew and current.value.registration.lease.expires_at_ms > now_ms and current.value.registration.lease.expires_at_ms - now_ms <= producer.renew_before_ms)
-                producer.renew(store, principal, current.value, instance, now_ms +| producer.execution_lease_ms, current.value.pending.?.admission.head, nonce, now_ms)
-            else
-                producer.advance(store, self.server.alloc, principal, current.value, instance, now_ms, nonce, native.port());
-            progress catch |err| switch (err) {
-                // Retry the already published control, including renewal CAS
-                // races. SQL metadata publication must never run a second time.
-                error.MetadataMutationOutcomeUnknown, error.SqlConnectionChanged => {},
-                else => return err,
-            };
+            if (try producer.advancePublishedControl(store, self.server.alloc, principal, connection, instance, ticket, nonce, native.port())) return;
             quanta += 1;
             if (quanta == 8) {
                 try io.sleep(.fromMilliseconds(1), .awake);
@@ -406,12 +459,7 @@ pub const Coordinator = struct {
                 const unknown: sql.CommitResult = .{ .outcome = .unknown, .reconciliation_id = id };
                 const persisted = server.txn_sessions.recordAttemptAbortWithReason(alloc, id, plan.publication, conflict.reason);
                 _ = (persisted catch return unknown) orelse return unknown;
-                const reason: ?sql.ConstraintFailure = if (conflict.reason) |value| switch (value) {
-                    .unique_constraint_violation => .unique_constraint_violation,
-                    .foreign_key_parent_missing => .foreign_key_parent_missing,
-                    .foreign_key_referenced => .foreign_key_referenced,
-                } else null;
-                return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = reason };
+                return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = constraintFailure(conflict.reason) };
             },
             .committed => |committed| {
                 const status = transactions.terminalCommitStatusForOutcome(committed.propagation_pending, committed.visibility_pending, committed.visibility_retry_pending, committed.visibility_repair_required);
@@ -487,11 +535,13 @@ pub const Adapter = struct {
         if (options.isolation != .read_committed and !self.supports_range_guards) return error.SqlRangeTrackingRequired;
         if (options.deferrable and options.isolation == .serializable and options.mode == .read_only) return error.UnsupportedSqlShape;
         const txn_id = transactions.newSessionTxnId(self.node_id);
-        if (self.connection_id) |connection| try self.connectionMutation(scope, .{ .begin = .{
+        // The connection fence is admission. A failed read here has not
+        // started a transaction, but a missing compare reply is ambiguous.
+        if (self.connection_id) |connection| self.connectionMutation(scope, .{ .begin = .{
             .id = connection,
             .expected_revision = self.connection_revision orelse return error.SqlConnectionChanged,
             .txn_id = txn_id,
-        } });
+        } }) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
         const info = self.registry.beginForPrincipalWithSettingsAndId(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
             .database = scope.database,
             .namespace = scope.namespace,
@@ -535,12 +585,7 @@ pub const Adapter = struct {
         var state = try self.check(scope, id);
         defer state.deinit(self.alloc);
         if (state.terminal_abort) {
-            const reason: ?sql.ConstraintFailure = if (state.terminal_abort_reason) |value| switch (value) {
-                .unique_constraint_violation => .unique_constraint_violation,
-                .foreign_key_parent_missing => .foreign_key_parent_missing,
-                .foreign_key_referenced => .foreign_key_referenced,
-            } else null;
-            return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = reason };
+            return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = constraintFailure(state.terminal_abort_reason) };
         }
         if (state.execution_started or state.terminal != null) {
             self.observed_execution_started = state.execution_started;
@@ -565,9 +610,14 @@ pub const Adapter = struct {
 
     fn rollback(ptr: *anyopaque, scope: sql.Scope, id: sql.Id) !void {
         const self = cast(ptr);
+        var phase: enum { admission, decision, detach, retire } = .admission;
+        errdefer if (comptime @import("builtin").mode == .debug) {
+            std.log.debug("SQL rollback failed phase={s} scoped={}", .{ @tagName(phase), self.command_fence != null });
+        };
         var state = try self.check(scope, id);
         defer state.deinit(self.alloc);
         if (self.command_fence != null) {
+            phase = .decision;
             const callback = self.rollback_fn orelse return error.SqlTransactionOutcomeUnknown;
             callback(self.commit_context, scope, self.admitted.?) catch |err| {
                 if (err == error.SqlTransactionOutcomeUnknown) if (self.connection_id) |connection|
@@ -577,9 +627,11 @@ pub const Adapter = struct {
             // A known ABORT is not complete at this SQL boundary until
             // its exact connection attachment is durably detached. A lost
             // detach reply retains same-ID reconciliation ownership.
+            phase = .detach;
             if (self.connection_id) |connection| try self.connectionMutation(scope, .{ .terminal = .{ .id = connection, .txn_id = id } });
             return;
         }
+        phase = .retire;
         if (self.failed_commit_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
         const retirement = if (self.rollback_for_commit)
             self.registry.finishSqlCommitBeforeExecution(self.alloc, self.admitted.?, state.version, false)

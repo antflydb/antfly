@@ -167,6 +167,7 @@ pub const Endpoints = struct {
 };
 
 test "Inkling Metal decoder endpoints embed and project vocabulary logits in one frame" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
@@ -212,3 +213,5 @@ test "Inkling Metal decoder endpoints embed and project vocabulary logits in one
     try std.testing.expectApproxEqAbs(@as(f32, 0.76159416), scores[0], 0.00001);
     try std.testing.expectApproxEqAbs(@as(f32, -0.76159416), scores[1], 0.00001);
 }
+
+const built_architectures = @import("built.zig");

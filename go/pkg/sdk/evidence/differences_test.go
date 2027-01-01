@@ -49,3 +49,27 @@ func TestCompareLiteral(t *testing.T) {
 		t.Fatal("unbounded or invalid preview")
 	}
 }
+
+func TestHeadingLayoutIsOnlyAReviewHint(t *testing.T) {
+	const heading = "Title <table><tr><th>Debit</th><th>Credit</th></tr><tr><td></td><td></td></tr></table> AB12"
+	const plain = "Title Debit Credit AB12"
+	for _, pair := range [][2]string{{heading, plain}, {plain, heading}} {
+		d := CompareLiteral(pair[0], pair[1])
+		if !d.HeadingLayout || len(d.Changes) == 0 {
+			t.Fatal(d)
+		}
+	}
+	if PreserveLiteral(heading, plain) == nil {
+		t.Fatal("structural loss passed qualification")
+	}
+	for _, pair := range [][2]string{
+		{heading, "Title debit Credit AB12"}, {heading, "Title Credit Debit AB12"},
+		{heading, "Title Debit Credit AB123"}, {heading, "Title Debit Credit AB12 AB12"},
+		{strings.Replace(heading, "th>Debit</th", "td>Debit</td", 1), plain},
+		{heading + "<table>", plain},
+	} {
+		if CompareLiteral(pair[0], pair[1]).HeadingLayout {
+			t.Fatal(pair)
+		}
+	}
+}

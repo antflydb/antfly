@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const ant_json = @import("antfly-json");
+const span_writer = @import("db/query/json_span_writer.zig");
 
 pub const position_version = "hn3";
 const legacy_position_version = "hn2";
@@ -366,18 +367,86 @@ pub fn encodedComponentMatches(encoded: []const u8, raw: []const u8) bool {
     return true;
 }
 
+/// The public encoder applies the final field mask. A storage projection
+/// that selects or removes an array index compacts that array, so a second
+/// pass could silently return a different element. In that case fetch just
+/// the requested roots, preserving the explicit producer for special fields.
+pub const DeferredFields = struct {
+    fields: []const []const u8,
+    include_all: bool,
+    roots: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    pub fn init(a: std.mem.Allocator, fields: []const []const u8, include_all: bool, deferred: bool) !@This() {
+        var selected = @This(){ .fields = fields, .include_all = include_all };
+        if (include_all or !deferred) return selected;
+        for (fields) |field| {
+            var parts = std.mem.tokenizeScalar(u8, field, '.');
+            _ = parts.next(); // the top-level document is an object
+            while (parts.next()) |part| {
+                if (std.mem.indexOfNone(u8, part, "0123456789") == null) break;
+            } else continue;
+            break;
+        } else return selected;
+
+        errdefer selected.deinit(a);
+        for (fields) |field| {
+            if (std.mem.startsWith(u8, field, "-")) {
+                if (std.mem.indexOfScalar(u8, field, '.') == null) try selected.roots.put(a, field, {});
+                continue;
+            }
+            var parts = std.mem.tokenizeScalar(u8, field, '.');
+            const first = parts.next() orelse continue;
+            if (std.mem.eql(u8, first, "_chunks") or std.mem.eql(u8, first, "_embeddings") or std.mem.eql(u8, first, "_artifacts")) _ = parts.next();
+            try selected.roots.put(a, field[0..parts.index], {});
+        }
+        selected.fields = selected.roots.keys();
+        selected.include_all = selected.fields.len == 0;
+        return selected;
+    }
+
+    pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        self.roots.deinit(a);
+    }
+};
+
+test "deferred fields preserve array positions and keep named producers" {
+    const a = std.testing.allocator;
+    const fields = [_][]const u8{ "tags.1.name", "tags.2", "-tags.0", "title", "_chunks.parts.2.text", "_embeddings.named", "-large" };
+    var picks = try DeferredFields.init(a, &fields, false, true);
+    defer picks.deinit(a);
+    try std.testing.expect(!picks.include_all);
+    const expected = [_][]const u8{ "tags", "title", "_chunks.parts", "_embeddings.named", "-large" };
+    try std.testing.expectEqual(expected.len, picks.fields.len);
+    for (expected, picks.fields) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    var full = try DeferredFields.init(a, &.{"-tags.0"}, false, true);
+    defer full.deinit(a);
+    try std.testing.expect(full.include_all and full.fields.len == 0);
+    var immediate = try DeferredFields.init(a, &fields, false, false);
+    defer immediate.deinit(a);
+    try std.testing.expect(immediate.fields.ptr == fields[0..].ptr);
+}
+
 pub fn stripUnitFingerprintAlloc(alloc: std.mem.Allocator, stored: []const u8) ![]u8 {
     return stripUnitFingerprintWithOptions(alloc, stored, .{});
 }
 
 pub fn stripUnitFingerprintWithOptions(alloc: std.mem.Allocator, stored: []const u8, options: std.json.ParseOptions) ![]u8 {
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    var parsed = try std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, options);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDocumentExtractionState;
-    stripUnitFingerprintValue(scratch.allocator(), &parsed.value);
-    return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+    // Non-default duplicate handling or per-token limits require the
+    // general parser. Only the final bytes belong to the result arena.
+    if (options.duplicate_field_behavior != .@"error" or options.max_value_len != null) {
+        const work = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, work, stored, options);
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidDocumentExtractionState;
+        for (unit_storage_fields) |field| _ = parsed.value.object.orderedRemove(field);
+        return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+    }
+    const result = span_writer.omitRootFieldsAlloc(alloc, stored, &unit_storage_fields, options.parse_numbers, .always) catch |err| switch (err) {
+        error.InvalidProjectedDocumentJson => return error.InvalidDocumentExtractionState,
+        else => return err,
+    };
+    return result.?;
 }
 
 /// Produces the public representation of an artifact payload while preserving
@@ -398,19 +467,10 @@ pub fn publicArtifactPayloadAlloc(alloc: std.mem.Allocator, stored: []const u8) 
 pub fn sanitizedArtifactPayloadAlloc(alloc: std.mem.Allocator, stored: []const u8) !?[]u8 {
     if (!objectContainsPrivateFieldToken(stored)) return null;
 
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, .{}) catch |err| switch (err) {
+    return span_writer.omitRootFieldsAlloc(alloc, stored, &public_internal_fields, true, .if_changed) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionState,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDocumentExtractionState;
-    for (public_internal_fields) |field| {
-        if (parsed.value.object.contains(field)) break;
-    } else return null;
-    stripPublicInternalFieldsValue(scratch.allocator(), &parsed.value);
-    return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
 }
 
 /// Detects reserved key-shaped tokens in object-shaped payloads without first
@@ -559,6 +619,92 @@ test "hierarchy positions round trip arbitrary components and preserve artifact 
         error.HierarchyNavigationPositionVersionStale,
         parsePosition("hn2/legacy"),
     );
+}
+
+test "hierarchy payloads retain only encoded fields across a page of coordinate arrays" {
+    const a = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "{\"_artifact_unit_fingerprint\":\"marker\",\"provenance\":{\"boxes\":[");
+    for (0..255) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.appendSlice(a, "[0]]}}");
+    const visible = raw.items[std.mem.indexOf(u8, raw.items, "\"provenance\"").?..];
+    for ([_]bool{ false, true }) |artifact| {
+        var page = std.heap.ArenaAllocator.init(a);
+        defer page.deinit();
+        var outputs: [32][]const u8 = undefined;
+        for (&outputs) |*out| out.* = if (artifact)
+            try publicArtifactPayloadAlloc(page.allocator(), raw.items)
+        else
+            try stripUnitFingerprintAlloc(page.allocator(), raw.items);
+        // No borrowed input, parsed objects or growing writer buffers may
+        // remain in the request arena. Allow for arena growth and alignment.
+        for (outputs) |out| {
+            try std.testing.expectEqual(@as(u8, '{'), out[0]);
+            try std.testing.expectEqualStrings(visible, out[1..]);
+        }
+        try std.testing.expect(page.queryCapacity() < 4 * outputs.len * visible.len);
+    }
+}
+
+fn hierarchyPayloadReplayCase(a: std.mem.Allocator) !void {
+    // Cross the writer's sizing buffer, including escapes on both sides
+    // of a long string, and leave keys to validate after the omitted value.
+    const body: [8192]u8 = @splat('x');
+    const raw = "{\"t\":\"\\u0061" ++ body ++ "\\n\",\"_artifact_unit_fingerprint\":{\"k\":1},\"\\u0062\":false}";
+    const expected = "{\"t\":\"a" ++ body ++ "\\n\",\"b\":false}";
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(expected, try stripUnitFingerprintAlloc(arena.allocator(), raw));
+    try std.testing.expectEqualStrings(expected, try publicArtifactPayloadAlloc(arena.allocator(), raw));
+}
+
+test "hierarchy payloads replay large escaped strings into the result owner" {
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, hierarchyPayloadReplayCase, .{});
+}
+
+fn hierarchyProjectionAllocationCase(a: std.mem.Allocator) !void {
+    const raw =
+        \\{ "_artifact_unit_finger\u0070rint": {"x":[1,false]}, "ke\u0079": [1.00,1e+0,true,null,{"_artifact_unit_fingerprint":"keep","x":"\uD83D\uDE00"}] }
+    ;
+    const projected = try stripUnitFingerprintAlloc(a, raw);
+    defer a.free(projected);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    _ = parsed.value.object.orderedRemove(unit_fingerprint_field);
+    const expected = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, projected);
+    const artifact = try publicArtifactPayloadAlloc(a, raw);
+    defer a.free(artifact);
+    try std.testing.expectEqualStrings(expected, artifact);
+}
+
+test "hierarchy payload streaming checks skipped fields and unwinds allocation failures" {
+    const a = std.testing.allocator;
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, hierarchyProjectionAllocationCase, .{});
+    for ([_][]const u8{
+        "{\"_artifact_unit_fingerprint\":1,\"_artifact_unit_finger\\u0070rint\":2}",
+        "{\"_artifact_unit_fingerprint\":{\"x\":1,\"\\u0078\":2}}",
+        "{\"_artifact_unit_fingerprint\":1,\"a\":[{\"x\":1,\"\\u0078\":2}]}",
+    }) |raw| {
+        try std.testing.expectError(error.DuplicateField, stripUnitFingerprintAlloc(a, raw));
+        try std.testing.expectError(error.InvalidDocumentExtractionState, publicArtifactPayloadAlloc(a, raw));
+    }
+    try std.testing.expectError(error.InvalidDocumentExtractionState, stripUnitFingerprintAlloc(a, "[]"));
+    try std.testing.expectError(error.InvalidDocumentExtractionState, publicArtifactPayloadAlloc(a, "{\"_artifact_unit_fingerprint\":1}[]"));
+}
+
+test "hierarchy payload streaming retains SQL precision and custom parser policies" {
+    const a = std.testing.allocator;
+    const raw = "{\"_artifact_unit_fingerprint\":1,\"n\":[1.0000000000000001,-0.00,1e-400,1e400]}";
+    const precise = try stripUnitFingerprintWithOptions(a, raw, .{ .parse_numbers = false });
+    defer a.free(precise);
+    try std.testing.expectEqualStrings("{\"n\":[1.0000000000000001,-0.00,1e-400,1e400]}", precise);
+    const last = try stripUnitFingerprintWithOptions(a, "{\"x\":0,\"x\":1}", .{ .duplicate_field_behavior = .use_last });
+    defer a.free(last);
+    try std.testing.expectEqualStrings("{\"x\":1}", last);
+    try std.testing.expectError(error.ValueTooLong, stripUnitFingerprintWithOptions(a, raw, .{ .max_value_len = 2 }));
 }
 
 test "hierarchy stored-value sanitizer always removes the unit fingerprint" {

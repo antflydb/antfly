@@ -59,7 +59,7 @@ const makeRootBuildOptions = antfly_storage_build.makeRootBuildOptions;
 const selectTestFilters = antfly_tests_build.selectTestFilters;
 
 pub fn build(b: *std.Build) void {
-    defer @import("build_support/antfly/cache_records.zig").add(b);
+    defer @import("build_support/antfly/cache_records.zig").automatic(b, "tools/zig_cache_gc.py");
     if (b.option(bool, "grep-only", "Compose only the standalone native grep CLI") orelse false) {
         defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
         @import("pkg/grepaf/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
@@ -1174,13 +1174,11 @@ pub fn create(b: *std.Build) ?Artifacts {
         const entry = linked_consumer_modules.getOrPut(b.allocator, tests.root_module) catch @panic("OOM");
         if (entry.found_existing) continue;
         tests.root_module.addObject(consumer_test_metadata.object);
-        inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-            tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+        antfly_runtime_build.linkStorageRuntime(tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     }
     const standalone_initial_fk_tests = owner_tests.standalone_initial_fk_tests;
     standalone_initial_fk_tests.root_module.addObject(consumer_test_metadata.object);
-    inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-        standalone_initial_fk_tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+    antfly_runtime_build.linkStorageRuntime(standalone_initial_fk_tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     const run_standalone_initial_fk_tests = antfly_tests_build.addFilteredTestRunArtifact(b, standalone_initial_fk_tests);
     b.step("antfly-standalone-initial-fk-test", "Run linked native standalone initial-FK owner publication tests").dependOn(&run_standalone_initial_fk_tests.step);
     const sql_connection_admission_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
@@ -1267,8 +1265,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     // Keep this focused target without compiling a duplicate aggregate image.
     const standalone_policy_ha_tests = owner_tests.standalone_policy_ha_tests;
     standalone_policy_ha_tests.root_module.addObject(consumer_test_metadata.object);
-    inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-        standalone_policy_ha_tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+    antfly_runtime_build.linkStorageRuntime(standalone_policy_ha_tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     const run_standalone_policy_ha_tests = antfly_tests_build.addFilteredTestRunArtifact(b, standalone_policy_ha_tests);
     b.step("antfly-standalone-policy-ha-test", "Run native standalone and HA row-policy publication regressions").dependOn(&run_standalone_policy_ha_tests.step);
     // Native activation must remain covered by the existing physical-owner
@@ -1294,8 +1291,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         const entry = linked_consumer_modules.getOrPut(b.allocator, tests.root_module) catch @panic("OOM");
         if (entry.found_existing) continue;
         tests.root_module.addObject(consumer_test_metadata.object);
-        inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-            tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+        antfly_runtime_build.linkStorageRuntime(tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     }
 
     const storage_owner_runs = @import("pkg/antfly/build/storage_owner_tests.zig").add(b, target, optimize, production_antfly_imports, vopr_mod, runtime_library_artifacts);
@@ -1361,25 +1357,36 @@ pub fn create(b: *std.Build) ?Artifacts {
         6 * 1024 * 1024 * 1024,
     );
 
-    const install_antfly: *std.Build.Step = if (target.result.os.tag == .macos and optimize == .debug and target.result.cpu.arch == b.graph.host.result.cpu.arch) native_debug: {
-        // The large Debug server exceeds Zig's Mach-O relocation range. Use
-        // the same native final linker as checked owners and storage probes.
+    const server_map = b.option(bool, "server-link-map", "Install a private address map from the stripped server link") orelse false;
+    if (server_map and (!strip or !link_libc or (target.result.os.tag != .macos and target.result.os.tag != .linux)))
+        std.process.fatal("-Dserver-link-map requires a stripped Linux or macOS server with libc", .{});
+    const native_debug = target.result.os.tag == .macos and optimize == .debug and target.result.cpu.arch == b.graph.host.result.cpu.arch;
+    const install_antfly: *std.Build.Step = if (server_map or native_debug) external: {
+        // External linkers expose the final address map and handle the
+        // large Debug server beyond Zig's Mach-O relocation range.
         const native = @import("build_support/embedded/shared_library.zig");
         // Provider archives own these C/ObjC implementations. A relocatable
         // entry must import only their declarations: bundling them again
         // corrupts selector references during the final Mach-O link.
         @import("build_support/embedded/source_owner.zig").finalizeExecutableLinks(b, antfly_main);
         const entry_module = native.nativeExecutableEntryModule(b, antfly_main.root_module);
-        const object = b.addObject(.{ .name = "antfly-debug-entry", .root_module = entry_module, .use_llvm = true });
-        object.entry = .enabled;
+        const object = b.addObject(.{
+            .name = if (native_debug) "antfly-debug-entry" else "antfly-server-entry",
+            .root_module = entry_module,
+            .use_llvm = true,
+        });
+        // Linux CRT supplies _start only at the final executable link.
+        object.entry = if (target.result.os.tag == .linux) .{ .symbol_name = "main" } else .enabled;
         object.bundle_compiler_rt = false;
         object.bundle_ubsan_rt = false;
-        const image = native.nativeExecutableLink(b, object, "antfly");
+        const image = native.executableLink(b, object, "antfly", server_map);
         // Lite CLI commands open storage on the main thread. Match the 32 MiB
         // Debug stack used by embedded runtime-open workers for dense indexes.
-        image.link.addArgs(&.{ "-stack_size", "0x2000000" });
+        if (native_debug) image.link.addArgs(&.{ "-stack_size", "0x2000000" });
         native.addNativeExecutableLinks(b, image, object, antfly_main.root_module);
-        break :native_debug &b.addInstallFileWithDir(image.binary, .bin, antfly_bin_name).step;
+        const install = b.addInstallFileWithDir(image.binary, .bin, antfly_bin_name);
+        if (image.map) |map| install.step.dependOn(&b.addInstallFile(map, "antfly.map").step);
+        break :external &install.step;
     } else &b.addInstallArtifact(antfly_main, .{ .dest_sub_path = antfly_bin_name }).step;
     if (install_apple_bridge) |install| install_antfly.dependOn(&install.step);
     const install_antfarm_assets = b.addInstallDirectory(.{
@@ -1404,6 +1411,7 @@ pub fn create(b: *std.Build) ?Artifacts {
             .optimize = optimize,
         }),
     });
+    lite_cli_smoke.root_module.addImport("antfly_build_capabilities", production_antfly_imports.build_capabilities);
     const run_antfly_lite_cli_smoke = b.addRunArtifact(lite_cli_smoke);
     run_antfly_lite_cli_smoke.addArtifactArg2(antfly_main, .{ .make_absolute = true });
     b.step("cli-smoke-test", "Exercise public Lite and inference commands without model downloads").dependOn(&run_antfly_lite_cli_smoke.step);
@@ -1530,6 +1538,19 @@ pub fn create(b: *std.Build) ?Artifacts {
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("antfly_platform").strip_policy.apply(b, strip);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
+    if (server_map and target.result.os.tag == .linux) {
+        // ELF local symbol names disappear under -fstrip. LLD retains the
+        // names of live input sections, including private Zig functions.
+        var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+        defer steps.deinit();
+        @import("build_support/compile_memory.zig").collectSteps(install_antfly, &steps, false);
+        var it = steps.keyIterator();
+        while (it.next()) |step| {
+            const artifact = step.*.cast(std.Build.Step.Compile) orelse continue;
+            if (artifact.kind == .lib or artifact.kind == .obj) artifact.link_function_sections = true;
+        }
+    }
+    if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }

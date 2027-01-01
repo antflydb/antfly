@@ -59,6 +59,17 @@ pub const Model = struct {
     session: ?plan_mod.Session = null,
     planned_positions: ?parakeet_arch.PositionCache = null,
     planned_convolutions: parakeet_arch.ConvolutionCache = .{},
+    /// The TDT decoder's CPU backend when the encoder runs on the GPU.
+    decoder_view: ?wasm_compute.WasmCompute = null,
+    /// Greedy TDT (`parakeet_arch.DeviceDecoder`) on `decoder_view`, else on
+    /// `compute`. Its label table holds embeddings rather than first-layer
+    /// input products, to keep wasm32 memory down.
+    device_decoder: ?parakeet_arch.DeviceDecoder = null,
+
+    fn decoderBackend(self: *Model) ops.ComputeBackend {
+        if (self.decoder_view) |*view| return view.computeBackend();
+        return self.compute.computeBackend();
+    }
 
     const Encode = struct {
         model: *Model,
@@ -187,6 +198,11 @@ pub fn finalize(handle: u32) !void {
         model.planned_positions = .{ .allocator = model.backing, .max_bytes = model.positions.max_bytes, .warm_frames = model.positions.warm_frames };
         model.planned_convolutions = .{ .owner_allocator = model.backing };
     }
+    if (model.config.head == .tdt) {
+        if (model.compute.use_gpu) model.decoder_view = model.compute.cpuView();
+        const decoder_cb = model.decoderBackend();
+        model.device_decoder = try parakeet_arch.DeviceDecoder.init(&decoder_cb, model.backing, model.config, .{ .input_table = false });
+    }
     model.finalized = true;
     model.pool.packing = false;
 }
@@ -204,6 +220,8 @@ pub fn unload(handle: u32) void {
     }
     model.convolutions.deinit(&cb, model.backing);
     model.positions.deinit(&cb);
+    if (model.device_decoder) |*decoder| decoder.deinit();
+    if (model.decoder_view) |*view| view.computeBackend().deinit();
     cb.deinit();
     model.vocab.deinit();
     if (model.tokenizer) |tokenizer| tokenizer.deinitSelf();
@@ -250,9 +268,7 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
     const samples = try audio.copyOrResample(allocator, pcm, sample_rate, config.sampling_rate);
     defer allocator.free(samples);
     var cb = model.compute.computeBackend();
-    var decoder = if (model.compute.use_gpu and config.head == .tdt) model.compute.cpuView() else null;
-    const host_decoder = if (decoder) |*cpu| cpu.computeBackend() else null;
-    defer if (host_decoder) |host| host.deinit();
+    const decoder: ?*parakeet_arch.DeviceDecoder = if (model.device_decoder) |*device| device else null;
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(allocator);
     var stats = Stats{
@@ -276,9 +292,9 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
             defer allocator.free(hidden);
             const encoder_frames = config.encoderFrames(features.frames);
             var timing = parakeet_arch.Timing{ .encoder_frames = encoder_frames };
-            const tokens = try parakeet_arch.decodeHidden(if (host_decoder) |*host| host else &cb, allocator, config, hidden, encoder_frames, &timing, options);
+            const tokens = try parakeet_arch.decodeHidden(&cb, allocator, config, hidden, encoder_frames, &timing, options, decoder);
             break :planned .{ .tokens = tokens, .timing = timing };
-        } else try parakeet_arch.transcribeFeaturesWithOptions(&cb, allocator, config, features.data, features.frames, &model.positions, &model.convolutions, false, if (host_decoder) |*host| host else null, options);
+        } else try parakeet_arch.transcribeFeaturesWithOptions(&cb, allocator, config, features.data, features.frames, &model.positions, &model.convolutions, false, decoder, options);
         defer transcript.deinit(allocator);
         const ids = try allocator.alloc(u32, transcript.tokens.len);
         defer allocator.free(ids);

@@ -199,61 +199,6 @@ pub fn packetGeometrySupported(key_heads: usize, value_heads: usize, dim: usize,
     return dim == 128 and value_dim == 128 and conv_kernel == 4 and key_heads == 16 and (value_heads == 16 or value_heads == 32);
 }
 
-/// Per page and value head, retain a normalized 128-element key, the 128
-/// value-column updates and one decay. These factors use the same F32
-/// multiplication and addition order as the ordinary P2 decode.
-pub fn verifiedRecordBytes(items: usize, value_heads: usize) !usize {
-    if (items == 0 or (value_heads != 16 and value_heads != 32)) return error.InvalidShape;
-    return std.math.mul(usize, try std.math.mul(usize, items, value_heads), 257 * @sizeOf(f32));
-}
-
-pub const CommitBinding = extern struct {
-    state: driver.CUdeviceptr = 0,
-    updates: driver.CUdeviceptr = 0,
-};
-const CommitPacket = extern struct {
-    pages: [192]CommitBinding = @splat(.{}),
-};
-pub const max_commit_bindings = @typeInfo(@FieldType(CommitPacket, "pages")).array.len;
-pub const PairSelection = extern struct {
-    winners: driver.CUdeviceptr = 0,
-    rows: u32 = 0,
-    proposed: u32 = 0,
-    tokens: [16]u32 = @splat(0),
-
-    pub fn init(bank: buffer.DeviceBuffer, proposals: []const ?u32) !PairSelection {
-        var result = PairSelection{};
-        if (bank.ptr == 0 or proposals.len == 0 or proposals.len > result.tokens.len or
-            bank.len < proposals.len * 2 * @sizeOf(u32)) return error.InvalidExecutionPlan;
-        result.winners = bank.ptr;
-        result.rows = @intCast(proposals.len);
-        for (proposals, 0..) |proposal, row| if (proposal) |token| {
-            result.proposed |= @as(u32, 1) << @intCast(row);
-            result.tokens[row] = token;
-        };
-        return result;
-    }
-
-    pub fn matches(self: *const PairSelection, row: usize, first: u32) bool {
-        return self.proposed & (@as(u32, 1) << @intCast(row)) != 0 and first == self.tokens[row];
-    }
-};
-comptime {
-    if (@sizeOf(CommitBinding) != 16 or @sizeOf(CommitPacket) != 3072 or @sizeOf(PairSelection) != 80)
-        @compileError("GDN verified commit ABI changed");
-}
-
-test "verified pair selection distinguishes token zero from an absent proposal" {
-    const inputs = [_]?u32{ 0, null, 31 };
-    const bytes = 2 * inputs.len * @sizeOf(u32);
-    const choice = try PairSelection.init(.{ .ptr = 8, .len = bytes }, &inputs);
-    try std.testing.expect(choice.matches(0, 0));
-    try std.testing.expect(!choice.matches(1, 0));
-    try std.testing.expect(choice.matches(2, 31));
-    try std.testing.expect(!choice.matches(2, 30));
-    try std.testing.expectError(error.InvalidExecutionPlan, PairSelection.init(.{ .ptr = 8, .len = bytes - 1 }, &inputs));
-}
-
 /// The convolution and recurrent intermediates are private to the packet
 /// and retire together after submission.
 pub const PacketScratch = struct {
@@ -274,8 +219,6 @@ pub const PacketScratch = struct {
 
 pub const Module = struct {
     program: Program = .{},
-    bf16_prefill: ?@import("recurrent_prefill.zig").Module = null,
-    bf16_prefill_configured: bool = false,
 
     prefix_shared_qk_calls: usize = 0,
     ragged_batch_calls: usize = 0,
@@ -297,31 +240,13 @@ pub const Module = struct {
         try self.program.launch(ctx, .split_projections, (count + 255) / 256, 1, 256, &args);
     }
 
-    /// Resolve the opt-in library once per compute owner, before any claim
-    /// can mutate histories. An invalid requested library is a hard error.
-    pub fn configureBf16Prefill(self: *Module, ctx: *context.CudaContext, path: ?[]const u8) !void {
-        if (self.bf16_prefill_configured) return;
-        if (path) |name| {
-            if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return error.LightOnPrefillUnsupportedDevice;
-            self.bf16_prefill = try @import("recurrent_prefill.zig").Module.init(name);
-        }
-        self.bf16_prefill_configured = true;
-    }
-
     pub fn deinit(self: *Module, ctx: *context.CudaContext) void {
-        if (self.bf16_prefill) |*prefill| {
-            prefill.deinitChecked(ctx) catch return;
-            self.bf16_prefill = null;
-        }
         self.program.deinitChecked(ctx) catch return;
         self.* = .{};
     }
 
     pub fn deinitWithCleanup(self: *Module, ctx: *context.CudaContext, current: @import("../../execution/cleanup_context.zig").Context) !void {
-        if (self.bf16_prefill) |*prefill| {
-            try prefill.deinitWithCleanup(ctx, current);
-            self.bf16_prefill = null;
-        }
+        _ = current;
         try self.program.deinitChecked(ctx);
         self.* = .{};
     }
@@ -359,55 +284,6 @@ pub const Module = struct {
         self.cached_batch_calls += 1;
     }
 
-    /// First commit the trusted input for each page. Its history is now in
-    /// next_history. A second projected input, when present, writes tentative
-    /// history into the original history buffer and emits compact state factors.
-    /// Separate launches order the shared convolution key-head histories across CTAs.
-    pub fn runVerifiedPair(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, records: buffer.DeviceBuffer) !void {
-        const items = params.base.items;
-        if (items == 0 or items > max_packet_rows or !packetGeometrySupported(params.base.key_heads, params.base.value_heads, 128, 128, 4))
-            return error.InvalidExecutionPlan;
-        const record_bytes = try verifiedRecordBytes(items, params.base.value_heads);
-        _ = try buffer.validateRegion(records, record_bytes, @alignOf(f32));
-        var rows: u32 = 0;
-        for (params.lengths[0..items], params.offsets[0..items], params.base.pages[0..items]) |length, offset, page| {
-            if (length != 2 or offset != rows or page.state == 0 or page.history == 0 or
-                page.next_history == 0 or page.history == page.next_history) return error.InvalidExecutionPlan;
-            rows += length;
-        }
-        var record_ptr = records.ptr;
-        // The normal decode kernel uses each page's packed offset. Present
-        // only its first position without moving activations or kernel code.
-        var first = params.*;
-        @memset(first.lengths[0..items], 1);
-        var trusted = [_]?*anyopaque{@ptrCast(&first)};
-        const heads = items * params.base.value_heads;
-        try self.launchFusedDecode(ctx, &first, &trusted, items);
-        // CUDA copies launch parameters on submission. Reuse the same
-        // one-position packet for the proposed input and its next history.
-        for (first.offsets[0..items], first.initialized[0..items], first.base.pages[0..items]) |*offset, *initialized, *page| {
-            offset.* += 1;
-            initialized.* = 1;
-            std.mem.swap(driver.CUdeviceptr, &page.history, &page.next_history);
-        }
-        var proposal = [_]?*anyopaque{ @ptrCast(&first), &record_ptr };
-        try self.program.launch(ctx, .verify_proposal_p2, 1, heads, 256, &proposal);
-    }
-
-    /// Bindings contain complete layers in the same page order as the target
-    /// head. The device tests that head before writing each private matrix.
-    pub fn commitMatching(self: *Module, ctx: *context.CudaContext, bindings: []const CommitBinding, value_heads: u32, selection: PairSelection) !void {
-        if (bindings.len == 0 or bindings.len > max_commit_bindings or selection.rows == 0 or
-            selection.rows > selection.tokens.len or bindings.len % selection.rows != 0 or (value_heads != 16 and value_heads != 32))
-            return error.InvalidExecutionPlan;
-        var packet: CommitPacket = .{};
-        @memcpy(packet.pages[0..bindings.len], bindings);
-        var heads = value_heads;
-        var gate = selection;
-        var args = [_]?*anyopaque{ &packet, &heads, &gate };
-        try self.program.launch(ctx, .commit_matching_p2, 128 * 128 / 256, @as(u32, @intCast(bindings.len)) * heads, 256, &args);
-    }
-
     fn launchFusedDecode(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, packet: []?*anyopaque, pages: usize) !void {
         try self.program.launch(ctx, .decode_fused_p2, 1, params.base.items * params.base.value_heads, 256, packet);
         self.fused_decode_calls += 1;
@@ -419,22 +295,13 @@ pub const Module = struct {
     }
 
     pub fn runRaggedWithDecodeFusion(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, rows: u32, fused_decode: bool) !void {
-        return self.runRaggedWithPrefill(ctx, params, rows, fused_decode, 0, 0);
-    }
-
-    pub fn runRaggedWithPrefill(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, rows: u32, fused_decode: bool, scratch: driver.CUdeviceptr, scratch_bytes: usize) !void {
         var packet = [_]?*anyopaque{@ptrCast(params)};
         const channels: usize = (2 * params.base.key_heads + params.base.value_heads) * 128;
         var decode_pages: usize = 0;
         if (fused_decode) for (params.lengths[0..params.base.items]) |n| {
             decode_pages += @intFromBool(n == 1);
         };
-        if (scratch_bytes != 0) {
-            const prefill = if (self.bf16_prefill) |*value| value else return error.LightOnPrefillUnavailable;
-            try prefill.run(params, scratch, scratch_bytes, ctx.info.selected_device, ctx.stream);
-            try self.launch(ctx, .ragged_prefix_gated_norm, rows * params.base.value_heads, 1, &packet);
-            if (decode_pages > 0) try self.launchFusedDecode(ctx, params, &packet, decode_pages);
-        } else if (decode_pages > 0) {
+        if (decode_pages > 0) {
             if (decode_pages < params.base.items) {
                 try self.launch(ctx, .ragged_prefix_conv, channels / 128, rows, &packet);
                 try self.launch(ctx, .ragged_recurrent_prefix_only, 4, params.base.items * params.base.value_heads, &packet);
@@ -485,9 +352,9 @@ pub const Module = struct {
         try self.launch(ctx, .gated_norm, params.items * params.value_heads, 1, &gate);
     }
 
-    /// GLiDE starts each row from zero state. Prepare the same normalized
+    /// Decider starts each row from zero state. Prepare the same normalized
     /// convolution and gate values consumed by the exact recurrent kernel.
-    pub fn prepareGlide(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize) !void {
+    pub fn prepareDecider(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize) !void {
         var p = pointers;
         var n: i32 = @intCast(seq);
         const channel_heads = 2 * key_heads + value_heads;
@@ -497,7 +364,7 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid, &p[5], &p[6], &p[7], &p[8], &p[13], &vh };
         try self.launchPrefixConv(ctx, channel_heads, seq, &args);
     }
-    pub fn finishGlide(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, heads: usize, eps: f32) !void {
+    pub fn finishDecider(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, heads: usize, eps: f32) !void {
         var p = pointers;
         var vh: i32 = @intCast(heads);
         var epsilon = eps;

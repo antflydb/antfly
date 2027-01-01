@@ -29,6 +29,7 @@ import hashlib
 
 def managed(text):
     authored, generated, owners = [], [], []
+    # Baselines before the quant generator's retirement still carry its markers.
     marker = re.compile(r"\s*// (quant-kernel-codegen|tile-codegen):(begin|end)\b")
     for line in text.splitlines(True):
         match = marker.match(line)

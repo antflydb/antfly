@@ -280,7 +280,7 @@ pub fn executeWithScratchLimit(a: std.mem.Allocator, scratch: std.mem.Allocator,
     // Group similar lengths so a chunk pads to its own longest input rather
     // than the request's.
     const bucketing = if (session.backend() == .cuda)
-        platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_OPTIMIZATIONS", true) and platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_BUCKETING", true)
+        true
     else
         platform.env.getenvBoolDefault("ANTFLY_LAYA_BUCKETING", true);
     const order = if (bucketing) try bucketOrder(a, sequences) else null;

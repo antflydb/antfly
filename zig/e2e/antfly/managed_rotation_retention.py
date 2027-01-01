@@ -201,12 +201,11 @@ def audit_stopped_rotation(cluster, policy, voters, *, recovered=False):
     assert {ref for root in coverage for ref in root["replica_wal_refs"]} == {
         item["ref"] for item in items if item["format"] == "directory_manifest_artifact"
     }
-    if recovered:
-        _replay_retirement(inventory, roots, items, report)
+    _replay_retirement(inventory, roots, items, report, recovered=recovered)
     return {row["ref"]: row for row in report["copies"]}
 
 
-def _replay_retirement(inventory, roots, items, report):
+def _replay_retirement(inventory, roots, items, report, *, recovered):
     """Distinguish obsolete originals from the selected, cold-opened generations."""
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(SCRIPTS))
@@ -233,9 +232,14 @@ def _replay_retirement(inventory, roots, items, report):
         envelopes,
         inventory=pins,
     )
-    assert mounted["verified_raft_generations"] == 6
-    assert mounted["verified_rotation_captures"] == 3
-    assert mounted["verified_envelopes"] == 18
+    # Check each stopped voter with its authenticated capture, selector and
+    # both generations together, then repeat for the full cold-opened roster.
+    assert len(roots) == (3 if recovered else 1)
+    assert mounted["verified_raft_generations"] == 2 * len(roots)
+    assert mounted["verified_rotation_captures"] == len(roots)
+    assert mounted["verified_envelopes"] == 6 * len(roots)
+    if not recovered:
+        return
 
     receipt = base / "rotation-retention.json"
     receipt.write_text(json.dumps(report))

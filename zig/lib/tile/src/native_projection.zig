@@ -86,22 +86,6 @@ test "ordered expert rank pairs preserve BF16 midpoint" {
     try @import("std").testing.expectEqual(@as(u32, 46683) << 16, @as(u32, @bitCast(result)));
 }
 
-/// CUDA widening, separate F32 products and pair additions, then BF16 publication.
-pub const cuda_sum_weighted_rank_pairs8 =
-    \\    float sum;
-    \\    #pragma unroll
-    \\    for (unsigned rank = 0; rank < 4; ++rank) {
-    \\        const uint2 a = routes[row * 8 + rank];
-    \\        const uint2 b = routes[row * 8 + rank + 4];
-    \\        const float x = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)a.x * width + column]));
-    \\        const float y = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)b.x * width + column]));
-    \\        const float pair = __fadd_rn(__fmul_rn(x, __uint_as_float(a.y)),
-    \\                                    __fmul_rn(y, __uint_as_float(b.y)));
-    \\        sum = rank == 0 ? pair : __fadd_rn(sum, pair);
-    \\    }
-    \\    output[i] = __bfloat162float(__float2bfloat16_rn(sum));
-;
-
 /// Projection tiles over stable runs of routed rows. All three descriptor
 /// planes use the grouped output row order, including short expert runs.
 pub const GroupedRowTiles = struct {

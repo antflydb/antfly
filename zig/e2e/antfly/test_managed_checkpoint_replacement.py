@@ -22,15 +22,23 @@ import json
 import os
 import re
 import secrets
+import signal
 import struct
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 import requests
-from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
+from conftest import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    DEFAULT_ANTFLY_BIN,
+    REPO_ROOT,
+    resolve_binary_path,
+)
 from e2e_scheduler import e2e_resource
 from helpers import wait_until, write_private_fixture
 from recovery_files import (
@@ -42,6 +50,7 @@ from test_backup_restore import _quepaxa_backend
 from test_managed_enrollment import (
     ManagedEnrollmentCluster,
     _binary_hex,
+    _managed_document_get,
     _reserve_enrollment_through_pgwire,
     _strict_tls_enrollment_cluster,
     _write_keyring,
@@ -52,7 +61,9 @@ _TABLE = "replacement_records"
 _TARGET = {"database": "default", "namespace": "public", "table": _TABLE}
 _PATH = f"/databases/default/namespaces/public/tables/{_TABLE}"
 _ROLES = ("replacement_read", "replacement_write", "replacement_decrypt")
+_TRANSFER_KEY_ID = "transfer"
 _OWNER = b'"POST /db/v1/raft/checkpoint-policy/replacement/owner '
+_OPERATOR = b'"POST /db/v1/raft/checkpoint-policy/replacement '
 
 
 def _owner_failure(path, action, offset):
@@ -114,8 +125,10 @@ def _replacement(voters, roots, leader):
     raise AssertionError("no ordered one-slot replacement")
 
 
-def _ready(cluster, group, voters, *, after=0, ballot=None):
+def _ready(cluster, group, voters, *, after=0, ballot=None, suspended=False):
     """Wait for a stable metadata report from each required voter."""
+    if suspended:
+        assert ballot is not None
     if ballot is not None:
         assert ballot["data_group"] == group and ballot["leader"] in voters
         assert _binary_hex(ballot["metadata_incarnation"]) == _binary_hex(
@@ -171,11 +184,32 @@ def _ready(cluster, group, voters, *, after=0, ballot=None):
             for node, status in reports
         ):
             return None
+        if suspended:
+            # The old leader is stopped. Require its retained report and a
+            # coherent higher term on *both* other successors. This holds the
+            # mixed-term preflight open until the test resumes that leader.
+            original = latest[ballot["leader"]]
+            if not original["leader"] or original["term"] != ballot["leader_term"]:
+                return None
+            reports = [(n, status) for n, status in reports if n != ballot["leader"]]
+            assert len(reports) == 2
         cuts = {
             (int(status["raft_term"]), int(status["raft_applied_index"]))
             for _, status in reports
         }
         leaders = [node for node, status in reports if status["local_leader"]]
+        if suspended:
+            if len(cuts) == len(leaders) == 1:
+                term, index = cuts.pop()
+                if term > ballot["leader_term"] and index > after:
+                    return leaders[0], index
+            return None
+        if ballot is not None and any(term > ballot["leader_term"] for term, _ in cuts):
+            # The publication requires this exact term. Waiting for a new
+            # leader or collecting a replacement ballot would change the cut.
+            raise AssertionError(
+                ("checkpoint ballot superseded", group, ballot["leader_term"], latest)
+            )
         if len(cuts) != 1 or len(leaders) != 1:
             return None
         term, index = cuts.pop()
@@ -262,7 +296,7 @@ def _enroll(cluster, psycopg):
         receipt = _reserve_enrollment_through_pgwire(conn, statement, enrollment)
     # All four data processes, including the future learner, share one
     # policy-indexed transfer keyring. Publish it before releasing enrollment.
-    _write_keyring(cluster.snapshot_keyrings / f"{policy}.json", "transfer")
+    _write_keyring(cluster.snapshot_keyrings / f"{policy}.json", _TRANSFER_KEY_ID)
     _write_keyring(cluster.primary_keyrings / f"{policy}.json", "disk")
     status = {
         "managed_table_enrollment_status": {
@@ -413,6 +447,7 @@ class Replacement:
                 "start",
                 "collect",
                 "publish",
+                "retry",
             ):
                 # The operator may resume the exact command pinned in its
                 # authenticated journal. Never resubmit the original body.
@@ -431,13 +466,16 @@ class Replacement:
         base = (
             self.cluster.data_api_urls[self.cluster.data_node_ids.index(node)] + _PATH
         )
+        private_values = tuple(row["notes"] for row in self.rows.values())
         for key, row in self.rows.items():
             for decrypt in (False, True):
-                response = requests.get(
+                response = _managed_document_get(
+                    requests,
                     f"{base}/documents/{key}",
                     params={"decrypt": "true"} if decrypt else {},
                     auth=self.auth,
-                    timeout=10,
+                    private_values=private_values,
+                    timeout_s=10,
                 )
                 if revoked and decrypt:
                     assert response.status_code == 403, (node, response.status_code)
@@ -485,6 +523,39 @@ def _listeners(cluster, route, *, offset=0, status=b"200"):
             for line in stream
             if line.endswith(b"\n") and route in line and line.split()[5] == status
         }
+
+
+def _operator_responses(log, offset, worker):
+    return _checkpoint_responses(log, offset, worker - 1, _OPERATOR)
+
+
+def _checkpoint_responses(log, offset, listener, route):
+    """Only completed HTTP statuses for this request, listener and route."""
+    peer = f"peer{listener}~".encode()
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        return tuple(
+            parts[5]
+            for line in stream
+            if line.endswith(b"\n") and route in line
+            if len(parts := line.split()) > 5 and parts[2] == peer
+            if re.fullmatch(rb"[1-5][0-9][0-9]", parts[5])
+        )
+
+
+def test_checkpoint_operator_responses_exclude_previous_and_unrelated_calls(tmp_path):
+    log = tmp_path / "metadata.log"
+    log.write_bytes(b"addr time peer1~ svc elapsed 409 " + _OPERATOR + b'HTTP/1.1"\n')
+    offset = log.stat().st_size
+    with log.open("ab") as stream:
+        stream.write(b"addr time peer0~ svc elapsed 409 " + _OPERATOR + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer1~ svc elapsed 403 " + _OWNER + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer1~ svc elapsed hidden " + _OWNER + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer1~ svc elapsed 200 " + _OPERATOR + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer1~ svc elapsed 503 " + _OPERATOR + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer1~ svc elapsed 409 " + _OPERATOR)
+    assert _operator_responses(log, offset, 2) == (b"200", b"503")
+    assert _checkpoint_responses(log, offset, 1, _OWNER) == (b"403",)
 
 
 def _prepare(cluster, psycopg):
@@ -683,6 +754,7 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
                 snapshot(8, 6, 42, missing=7),
                 snapshot(8, 6, 42, joint=True),
                 snapshot(7, 6, 42),
+                snapshot(8, None, 42),
                 snapshot(8, 4, 42),
                 snapshot(8, 6, 41),
                 snapshot(8, 6, 42, replay=False),
@@ -704,7 +776,7 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
             return response
 
     def poll(observe, **kwargs):
-        for _ in range(8):
+        for _ in range(9):
             assert observe() is None
         return observe()
 
@@ -718,16 +790,52 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
     assert _ready(Reports(), group, voters, after=41, ballot=ballot) == (6, 42)
     with pytest.raises(AssertionError):
         _ready(Reports(), group + 1, voters, after=41, ballot=ballot)
+    Reports.samples = iter([snapshot(9, 6, 43)])
+    with pytest.raises(AssertionError, match="checkpoint ballot superseded"):
+        _ready(Reports(), group, voters, after=41, ballot=ballot)
+
+    def election(term, leader, index, **kwargs):
+        report = snapshot(term, leader, index, **kwargs)
+        # Preserve the suspended leader's last observed status.
+        for store in report["stores"]:
+            if store["store_id"] == "6":
+                store["group_statuses"][0].update(
+                    local_leader=True, raft_term="8", raft_applied_index="42"
+                )
+        return report
+
+    mixed = election(9, 4, 43)
+    mixed["stores"][-1]["group_statuses"][0]["raft_term"] = "8"
+    Reports.samples = iter(
+        [
+            snapshot(8, 6, 42),
+            snapshot(9, 4, 43),
+            election(9, 4, 43, missing=7),
+            election(9, 4, 43, joint=True),
+            election(9, 4, 43, replay=False),
+            election(9, None, 43),
+            election(8, 4, 43),
+            election(9, 4, 42),
+            mixed,
+            election(9, 4, 43),
+        ]
+    )
+    held = _ready(Reports(), group, voters, after=42, ballot=ballot, suspended=True)
+    assert held == (4, 43)
 
 
-def _resume_pending_checkpoint(invoke, action, previous, report):
-    """Recover one lost metadata reply using only the independent binding."""
-    assert action in ("start", "collect", "publish")
+def _observe_pending_checkpoint(invoke, action, previous, report):
+    """Require a cold, authenticated preview of the exact pending command."""
+    assert action in ("start", "collect", "publish", "retry")
     assert report["failure"] == "MetadataMutationOutcomeUnknown"
     assert report.get("confirmed") is None
     before = previous["next"]
-    assert before["phase"] == action and not before["paused"]
-    assert before.get("pending_command") is None
+    assert not before["paused"]
+    if action == "retry":
+        assert before["phase"] in ("start", "collect", "publish")
+        assert before["pending_command"] == report["next"]["pending_command"]
+    else:
+        assert before["phase"] == action and before.get("pending_command") is None
     assert previous["generation"] == before["generation"]
     generation = previous["generation"] + 1
     pending = report["next"]["pending_command"]
@@ -746,9 +854,163 @@ def _resume_pending_checkpoint(invoke, action, previous, report):
     observed = invoke("preview", pin)
     assert observed.get("failure") is None and observed.get("confirmed") is None
     assert {k: observed[k] for k in expected} == expected
-    result = invoke("retry", pin)
-    assert result["generation"] > generation
-    return result
+    return expected
+
+
+def _diagnostic_offset(path):
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _checkpoint_diagnostics(offsets):
+    # Keep the response evidence even if a voter stopped or rotated its log.
+    tags = []
+    for path, offset in offsets:
+        if offset is None:
+            continue
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(offset, stream.tell() - 65536))
+                tags.extend(
+                    re.findall(
+                        rb"managed checkpoint ((?:catalog|operator) deferred err=[A-Za-z0-9_]{1,96}"
+                        rb"(?: budget_ms=[0-9]{1,20} elapsed_ms=[0-9]{1,20})?)\r?$",
+                        stream.read(65536),
+                        re.MULTILINE,
+                    )
+                )
+        except OSError:
+            continue
+    return tags
+
+
+def _pending_checkpoint_evidence(cluster, group, offset, offsets):
+    """Report only HTTP statuses and public Raft positions, never journal bytes."""
+    evidence = {"diagnostics": _checkpoint_diagnostics(offsets)}
+    if offset is not None:
+        try:
+            evidence["responses"] = {
+                node: _operator_responses(cluster.metadata_tls_log, offset, node)
+                for node in range(1, len(cluster.metadata_admin_urls) + 1)
+            }
+        except OSError as exc:
+            evidence["log_error"] = type(exc).__name__
+    try:
+        worker = cluster.metadata_work_owner_once(request_timeout_s=1)
+        evidence["worker"] = worker
+        if worker is not None:
+            response = cluster.metadata_snapshot_response(worker, request_timeout_s=1)
+            evidence["snapshot"] = response.status_code
+            if response.status_code == 200:
+                evidence["voters"] = {
+                    int(store["store_id"]): {
+                        key: status.get(key)
+                        for key in (
+                            "raft_term",
+                            "raft_applied_index",
+                            "local_leader",
+                            "joint_consensus",
+                            "transition_pending",
+                        )
+                    }
+                    for store in response.json()["stores"]
+                    for status in store.get("group_statuses", ())
+                    if int(status["group_id"]) == group and status["local_voter"]
+                }
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as exc:
+        evidence["snapshot_error"] = type(exc).__name__
+    return evidence
+
+
+def test_pending_checkpoint_evidence_is_scoped_to_current_requests_and_voters(tmp_path):
+    log = tmp_path / "metadata.log"
+    log.write_bytes(b"addr time peer0~ svc elapsed 200 " + _OPERATOR + b'HTTP/1.1"\n')
+    offset = log.stat().st_size
+    with log.open("ab") as stream:
+        stream.write(b"addr time peer1~ svc elapsed 503 " + _OPERATOR + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer0~ svc elapsed 200 " + _OWNER + b'HTTP/1.1"\n')
+
+    class Cluster:
+        metadata_admin_urls = ["one", "two"]
+        metadata_tls_log = log
+
+        def metadata_work_owner_once(self, **kwargs):
+            return 0
+
+        def metadata_snapshot_response(self, worker, **kwargs):
+            assert worker == 0
+            status = dict(group_id=42, local_voter=True, raft_term=8, private="hidden")
+            response = requests.Response()
+            response.status_code = 200
+            response.json = lambda: {
+                "stores": [
+                    {"store_id": 4, "group_statuses": [status]},
+                    {"store_id": 5, "group_statuses": [{**status, "group_id": 43}]},
+                    {
+                        "store_id": 6,
+                        "group_statuses": [{**status, "local_voter": False}],
+                    },
+                ]
+            }
+            return response
+
+    catalog = tmp_path / "catalog.log"
+    catalog.write_bytes(b"managed checkpoint catalog deferred err=OldFailure\n")
+    missing = tmp_path / "missing.log"
+    offsets = [
+        (catalog, _diagnostic_offset(catalog)),
+        (tmp_path / "gone.log", 0),
+        (missing, _diagnostic_offset(missing)),
+    ]
+    missing.write_bytes(catalog.read_bytes())
+    with catalog.open("ab") as stream:
+        stream.write(
+            b"warning: managed checkpoint operator deferred err=MetadataMutationNotApplied\n"
+            b"managed checkpoint catalog deferred err=ReadUnavailable budget_ms=10 elapsed_ms=3\n"
+            b"managed checkpoint catalog deferred err=ReadUnavailable unexpected=hidden\n"
+        )
+    evidence = _pending_checkpoint_evidence(Cluster(), 42, offset, offsets)
+    assert evidence["diagnostics"] == [
+        b"operator deferred err=MetadataMutationNotApplied",
+        b"catalog deferred err=ReadUnavailable budget_ms=10 elapsed_ms=3",
+    ]
+    assert evidence["responses"] == {1: (), 2: (b"503",)}
+    assert set(evidence["voters"]) == {4}
+    assert evidence["voters"][4]["raft_term"] == 8
+    assert "hidden" not in str(evidence)
+    Cluster.metadata_tls_log = tmp_path / "gone.log"
+    assert (
+        _pending_checkpoint_evidence(Cluster(), 42, offset, offsets)["log_error"]
+        == "FileNotFoundError"
+    )
+
+
+def _resume_pending_checkpoint(invoke, action, previous, report, *, diagnose=None):
+    """Retry a lost reply only after independently checking the full cursor."""
+    assert action in ("start", "collect", "publish")
+    for _ in range(3):
+        observed = _observe_pending_checkpoint(invoke, action, previous, report)
+        digest = _binary_hex(observed["next"]["pending_command"])
+        pin = {key: observed[key] for key in ("binding", "generation")}
+        report = invoke("retry", pin)
+        if report.get("failure") is None:
+            assert report["generation"] == observed["generation"] + 2
+            assert _binary_hex(report["confirmed"]["command_sha256"]) == digest
+            return report
+        previous, action = observed, "retry"
+    detail = f" {diagnose()}" if diagnose else ""
+    pytest.fail(
+        f"checkpoint {previous['next']['phase']} remains unconfirmed after three pinned retries{detail}"
+    )
 
 
 @pytest.mark.parametrize("phase", ["start", "collect", "publish"])
@@ -776,7 +1038,11 @@ def test_checkpoint_operator_reopens_only_the_pinned_command(phase):
     def invoke(action, body):
         assert body == {"binding": before["binding"], "generation": 9}
         calls.append(action)
-        return observed if action == "preview" else {"generation": 11}
+        return (
+            observed
+            if action == "preview"
+            else {"generation": 11, "confirmed": {"command_sha256": [5] * 32}}
+        )
 
     for changed in (
         {"binding": {"ref": {"data_group": 43}}},
@@ -800,6 +1066,68 @@ def test_checkpoint_operator_reopens_only_the_pinned_command(phase):
     assert not calls
     assert _resume_pending_checkpoint(invoke, phase, before, lost)["generation"] == 11
     assert calls == ["preview", "retry"]
+    if phase == "publish":
+        retried = {**lost, "generation": 10, "next": {**lost["next"], "generation": 10}}
+
+        def reopen(action, request):
+            assert action == "preview"
+            assert request == {"binding": after["binding"], "generation": 10}
+            return {**retried, "failure": None}
+
+        preview = _observe_pending_checkpoint(reopen, "retry", after, retried)
+        assert preview["next"] == retried["next"]
+        changed = {
+            **retried,
+            "next": {**retried["next"], "pending_command": [6] * 32},
+        }
+        with pytest.raises(AssertionError):
+            _observe_pending_checkpoint(
+                lambda *_: pytest.fail("a changed pin reached preview"),
+                "retry",
+                after,
+                changed,
+            )
+
+    def again(action, body):
+        generation = 9 + len(calls) // 2
+        assert body == {"binding": before["binding"], "generation": generation}
+        calls.append(action)
+        if action == "retry" and generation == 10:
+            return {"generation": 12, "confirmed": {"command_sha256": [5] * 32}}
+        if action == "retry":
+            generation += 1
+        return {
+            **after,
+            "generation": generation,
+            "next": {**after["next"], "generation": generation},
+            "failure": None if action == "preview" else lost["failure"],
+        }
+
+    calls.clear()
+    assert _resume_pending_checkpoint(again, phase, before, lost)["generation"] == 12
+    assert calls == ["preview", "retry", "preview", "retry"]
+
+    def changed_retry(action, body):
+        result = again(action, body)
+        if action == "retry":
+            result["next"]["pending_command"] = [6] * 32
+        return result
+
+    calls.clear()
+    with pytest.raises(AssertionError):
+        _resume_pending_checkpoint(changed_retry, phase, before, lost)
+    assert calls == ["preview", "retry"]
+
+    def changed_confirmation(action, body):
+        result = invoke(action, body)
+        if action == "retry":
+            result["confirmed"]["command_sha256"] = [6] * 32
+        return result
+
+    calls.clear()
+    with pytest.raises(AssertionError):
+        _resume_pending_checkpoint(changed_confirmation, phase, before, lost)
+    assert calls == ["preview", "retry"]
 
 
 @dataclass
@@ -819,8 +1147,67 @@ class _Operator:
         _write_keyring(self.keyring, "journal")
         self.ref = self.run("enroll", "start")["binding"]["ref"]
 
-    def run(self, action, phase, *, slot=None, **extra):
+    def _invoke(self, command, request, *, responses=None):
         cluster = self.case.cluster
+        listener = None
+        if command not in ("enroll", "refresh", "preview"):
+            worker = cluster.current_metadata_worker_id()
+            listener = (
+                worker,
+                cluster.metadata_admin_urls[worker - 1],
+                cluster.meta_control_urls[worker - 1],
+            )
+        if responses is not None:
+            assert listener is not None
+            log = cluster.metadata_tls_log
+            offset = log.stat().st_size
+        report = self.case._cli(
+            command,
+            request,
+            listener=listener,
+            arguments=(
+                "--journal",
+                str(self.journal),
+                "--keyring",
+                str(self.keyring),
+                "--owner",
+                self.owner,
+            ),
+        )
+        if responses is not None:
+            # A connection failure can produce the same CLI error. Require
+            # this command's final responses, allowing for an earlier retry
+            # during the read-only reservation inspection.
+            assert wait_until(
+                lambda: (
+                    _operator_responses(log, offset, listener[0])[-len(responses) :]
+                    == responses
+                ),
+                timeout_s=5,
+                interval_s=0.1,
+            ), (command, _operator_responses(log, offset, listener[0]))
+        return report
+
+    def require_pending_publication(self, action):
+        assert action in ("publish", "retry")
+        before = json.loads(self.pin.read_bytes())
+        body = (
+            {"current": self.current}
+            if action == "publish"
+            else {"binding": before["binding"]}
+        )
+        # Publish first inspects the live reservation and makes exactly two
+        # identical attempts. An explicit stale retry bypasses inspection
+        # and receives a single definitive refusal after the election.
+        responses = (b"200", b"503", b"503") if action == "publish" else (b"409",)
+        report = self._invoke(
+            action, {**body, "generation": before["generation"]}, responses=responses
+        )
+        observed = _observe_pending_checkpoint(self._invoke, action, before, report)
+        write_private_fixture(self.pin, observed)
+        return observed["next"]["pending_command"]
+
+    def run(self, action, phase, *, slot=None, **extra):
         initial = action == "enroll"
         previous = None if initial else json.loads(self.pin.read_bytes())
         observe = action in ("preview", "verify")
@@ -832,32 +1219,20 @@ class _Operator:
         if previous:
             body["generation"] = previous["generation"]
 
-        def invoke(command, request):
-            listener = None
-            if command not in ("enroll", "refresh", "preview"):
-                worker = cluster.current_metadata_worker_id()
-                listener = (
-                    worker,
-                    cluster.metadata_admin_urls[worker - 1],
-                    cluster.meta_control_urls[worker - 1],
-                )
-            return self.case._cli(
-                command,
-                request,
-                listener=listener,
-                arguments=(
-                    "--journal",
-                    str(self.journal),
-                    "--keyring",
-                    str(self.keyring),
-                    "--owner",
-                    self.owner,
+        cluster = self.case.cluster
+        offset = _diagnostic_offset(cluster.metadata_tls_log)
+        logs = [(path, _diagnostic_offset(path)) for path in cluster.metadata_log_paths]
+        result = self._invoke(action, body)
+        if result.get("failure") == "MetadataMutationOutcomeUnknown":
+            result = _resume_pending_checkpoint(
+                self._invoke,
+                action,
+                previous,
+                result,
+                diagnose=lambda: _pending_checkpoint_evidence(
+                    cluster, self.case.group, offset, logs
                 ),
             )
-
-        result = invoke(action, body)
-        if result.get("failure") == "MetadataMutationOutcomeUnknown":
-            result = _resume_pending_checkpoint(invoke, action, previous, result)
         binding, cursor = result["binding"], result["next"]
         assert result.get("failure") is None
         assert (
@@ -890,6 +1265,12 @@ class _Operator:
             )
         if action not in ("enroll", "refresh", "preview"):
             assert result["confirmed"]["ref"] == binding["ref"]
+        if action == "verify":
+            # Use the independently pinned preview, before accepting any
+            # evidence from online verification into the operator's state.
+            _require_archive_dependencies(result, journal=previous["journal"])
+        else:
+            assert result.get("archive_dependencies") is None
         write_private_fixture(
             self.pin,
             {key: result[key] for key in ("generation", "binding", "journal", "next")},
@@ -916,20 +1297,98 @@ class _Operator:
                 assert receipt["recipient"] == staged[node]
             assert receipt["evidence_sha256"] == messages[node]["command_sha256"]
 
-    def verify(self):
+    def verify(self, floor):
+        # The authenticated journal supplies the observed archive. Verification
+        # reads the live policy and compares it with that archive. Starting an
+        # activation here could instead create a new floor on a stale catalog.
         archived = json.loads(self.archive_file.read_bytes())
         self.run("preview", "verify")
         progress = self.run("verify", "verify")["confirmed"]
-        _require_archive(progress, archived)
-        return archived
+        _require_archive(progress, archived, floor)
+        return progress["published"]["revision"]
 
 
-def _require_archive(progress, archive):
-    assert progress["observed"]
+def _require_archive_dependencies(report, *, journal):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.checkpoint_archive import checkpoint_archive_dependencies
+
+    dependencies = checkpoint_archive_dependencies(report, journal=journal)
+    progress = report["confirmed"]
+    revision = progress["published"]["revision"]
+    decision = progress["decision"]
+    # This replacement archives exactly one pair. Keep both uses even though
+    # their manifests share a transfer key, separate from disk and journal.
+    assert [(dep.role, dep.key_reference, dep.member) for dep in dependencies] == [
+        (
+            role,
+            _TRANSFER_KEY_ID,
+            f"revision-{revision}/{role}/{_binary_hex(seal['manifest_sha256'])}",
+        )
+        for role, seal in (
+            ("checkpoint_source", decision["sealed"]),
+            ("checkpoint_converted", decision["target"]["converted"]),
+        )
+    ]
+    for dep in dependencies:
+        assert dep.scope == "directory_key"
+        assert dep.ciphers == {"aes256-gcm"}
+        assert dep.envelope is not None and dep.envelope.role == "raft_manifest"
+        assert dep.envelope.key_reference == _TRANSFER_KEY_ID
+
+
+def _require_archive(progress, archive, floor):
+    assert progress["observed"] is True
     assert progress["decision"] == archive["decision"]
     assert progress["installed"] == progress["approvals"] == 3
+    assert progress["published"] == floor
+    assert type(progress["published"]["revision"]) is int
     assert progress["published"]["revision"] == archive["archive"]["revision"]
     assert progress["checksum"] == archive["archive"]["checksum"]
+
+
+def test_checkpoint_operator_observes_only_the_pinned_live_policy(tmp_path):
+    floor = {"scope": {"data_group": 42}, "cohort": [3] * 32, "revision": 88}
+    decision = {"predecessor": {"revision": 45}}
+    archive = {"decision": decision, "archive": {"revision": 88, "checksum": [7] * 32}}
+    progress = {
+        "observed": True,
+        "published": floor,
+        "decision": decision,
+        "installed": 3,
+        "approvals": 3,
+        "checksum": archive["archive"]["checksum"],
+    }
+
+    class Observer:
+        archive_file = tmp_path / "archive.json"
+
+        def run(self, action, phase):
+            calls.append((action, phase))
+            return {"confirmed": observed} if action == "verify" else {}
+
+    operator = Observer()
+    write_private_fixture(operator.archive_file, archive)
+    calls = []
+    observed = progress
+    assert _Operator.verify(operator, floor) == 88
+    assert calls == [("preview", "verify"), ("verify", "verify")]
+    for mismatch in (
+        {"published": None},
+        {"published": dict(floor, scope={"data_group": 43})},
+        {"published": dict(floor, cohort=[4] * 32)},
+        {"published": dict(floor, revision=45)},
+        {"published": dict(floor, revision=89)},
+        {"published": dict(floor, revision=88.0)},
+        {"observed": False},
+        {"approvals": 2},
+        {"checksum": [8] * 32},
+    ):
+        calls.clear()
+        observed = progress | mismatch
+        with pytest.raises(AssertionError):
+            _Operator.verify(operator, floor)
+        assert calls == [("preview", "verify"), ("verify", "verify")]
 
 
 class _Change:
@@ -974,16 +1433,26 @@ class _Change:
         # errors and lost responses under the same unknown outcome.
         cluster = self.case.cluster
         offset = cluster.cohort_tls_log.stat().st_size
-        peer = len(cluster.data_raft_ports) + cluster.data_node_ids.index(node)
+        index = cluster.data_node_ids.index(node)
+        peer = len(cluster.data_raft_ports) + index
+        log = cluster.data_log_paths[index]
+        start = log.stat().st_size
         with pytest.raises(
             pytest.fail.Exception, match=f"{action} on node {node} failed"
         ):
             self.step(node, action, value)
-        assert wait_until(
+        rejected_by = wait_until(
             lambda: _listeners(cluster, _OWNER, offset=offset, status=status),
             timeout_s=10,
             interval_s=0.1,
-        ) == {f"peer{peer}~".encode()}
+        )
+        assert rejected_by == {f"peer{peer}~".encode()}, (
+            node,
+            action,
+            status,
+            _checkpoint_responses(cluster.cohort_tls_log, offset, peer, _OWNER),
+            _owner_failure(log, action, start),
+        )
 
     def status(self, node, action="status", value=None):
         result = self.step(node, action, value)["status"]
@@ -1174,7 +1643,7 @@ class _Change:
         assert committed is not None, ("install awaiting committed file report", node)
         return committed
 
-    def publish(self):
+    def prepare_files(self):
         positions = self.join()
         donor = self.case.donor
         converted = self.step(donor, "convert")["sealed"]
@@ -1192,6 +1661,39 @@ class _Change:
                 self.copy(node, converted)
         self.staged = {}
         installed = {n: self.install(n, seal) for n in self.successors}
+        return positions, converted, installed
+
+    def pin_during_election(self, decision):
+        """Hold exactly one fixture process until mixed-term preflight rejects."""
+        cluster = self.case.cluster
+        cut = decision["cut"]
+        voter = cut["leader"]
+        assert voter in self.successors
+        process = cluster.data_procs[cluster.data_node_ids.index(voter)]
+        assert process.poll() is None
+        process.send_signal(signal.SIGSTOP)
+        try:
+            status = wait_until(
+                lambda: os.waitpid(process.pid, os.WUNTRACED | os.WNOHANG)[1],
+                timeout_s=5,
+                interval_s=0.05,
+            )
+            assert status and os.WIFSTOPPED(status), (voter, status)
+            elected, _ = _ready(
+                cluster,
+                self.case.group,
+                self.successors,
+                after=decision["target"]["converted"]["cut"]["index"] - 1,
+                ballot=cut,
+                suspended=True,
+            )
+            assert elected != voter
+            return self.operator.require_pending_publication("publish")
+        finally:
+            process.send_signal(signal.SIGCONT)
+
+    def approve(self, positions, converted, installed, *, superseding=None):
+        seal = converted["seal"]
         leader, term, _ = self.converge(self.successors, seal["cut"]["index"])
         response = self.step(leader, "ballot")["ballot"]
         ballot = response["ballot"]
@@ -1214,37 +1716,135 @@ class _Change:
         _require_activation_roster(
             self.case.cluster, op.current["successor"], self.successors
         )
-        op.run("refresh", "install", slot=1)
-        op.confirm(installed, "file", self.successors, self.staged)
+
         # File receipts do not guarantee metadata has seen the post-exit
         # Raft reports required for this exact ballot. Observe before submit.
-        _ready(
-            self.case.cluster,
-            self.case.group,
-            self.successors,
-            after=seal["cut"]["index"] - 1,
-            ballot=cut,
-        )
+        def require_ballot():
+            _ready(
+                self.case.cluster,
+                self.case.group,
+                self.successors,
+                after=seal["cut"]["index"] - 1,
+                ballot=cut,
+            )
+
+        if superseding is None:
+            op.run("refresh", "install", slot=1)
+        else:
+            prior, prior_approvals, pending = superseding
+            old_cut = prior["cut"]
+            assert decision == {**prior, "cut": cut}
+            assert cut["leader_term"] > old_cut["leader_term"]
+            assert cut["catalog_revision"] >= old_cut["catalog_revision"]
+            assert cut["nonce"] != old_cut["nonce"]
+            require_ballot()
+            # A late refusal of the exact prior publication cannot clear
+            # the authenticated outbox. The CLI must reopen it unchanged.
+            assert op.require_pending_publication("retry") == pending
+            observed = op.run("supersede", "install", slot=1, ballot=ballot)[
+                "confirmed"
+            ]
+            assert observed["observed"] and observed["decision"] == decision
+            assert observed["installed"] == 3 and observed["approvals"] == 0
+            assert observed.get("published") is None
+            assert observed.get("checksum") is None
+            assert observed["collected_sha256"] != observed["command_sha256"]
+
+        op.confirm(installed, "file", self.successors, self.staged)
+        require_ballot()
         collected = op.run("collect", "approve", slot=1, ballot=ballot)["confirmed"]
         assert collected["decision"] == decision and collected["installed"] == 3
+        if superseding is not None:
+            digest = collected.get("collected_sha256") or collected["command_sha256"]
+            assert observed["collected_sha256"] == digest
         approvals = {n: self.step(n, "approve")["progress"] for n in self.successors}
+        for node, approval in approvals.items():
+            assert approval["decision"] == decision
+            if superseding is not None:
+                assert (
+                    approval["command_sha256"]
+                    != prior_approvals[node]["command_sha256"]
+                )
         op.confirm(approvals, "approval", self.successors, self.staged)
-        published = op.run("publish", "verify")["confirmed"]
+        # Approval and per-slot confirmation span multiple RPCs. Check the
+        # leader again before first submission. Once submitted, the pinned
+        # retry must be able to observe a committed archive after a handoff.
+        require_ballot()
+        return decision, approvals
+
+    def publish_during_sql(self):
+        """Admit unrelated session updates during the signed publication."""
+        import psycopg
+
+        cluster = self.case.cluster
+        start = Barrier(2, timeout=15)
+
+        def publish():
+            start.wait()
+            return self.operator.run("publish", "verify")
+
+        # Use the same gateway as the operator. Native command admission
+        # and completion advance the catalog even for a read-only statement.
+        with (
+            psycopg.connect(
+                host=cluster.host,
+                port=cluster.pgwire_ports[cluster.wait_for_metadata_work_owner()],
+                dbname="default",
+                user=_ADMIN[0],
+                password=_ADMIN[1],
+                autocommit=True,
+                connect_timeout=10,
+            ) as session,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            result = pool.submit(publish)
+            start.wait()
+            for count in range(1, 33):
+                assert session.execute("SELECT 1", prepare=False).fetchone() == (1,)
+                if result.done():
+                    break
+            self.publication_queries = count
+            return result.result()
+
+    def publish(self, *, supersede=False):
+        positions, converted, installed = self.prepare_files()
+        decision, approvals = self.approve(positions, converted, installed)
+        if supersede:
+            pending = self.pin_during_election(decision)
+            original = decision
+            decision, _ = self.approve(
+                positions,
+                converted,
+                installed,
+                superseding=(original, approvals, pending),
+            )
+            self.election_terms = (
+                original["cut"]["leader_term"],
+                decision["cut"]["leader_term"],
+            )
+        seal = converted["seal"]
+        op = self.operator
+        report = op.run("publish", "verify") if supersede else self.publish_during_sql()
+        published = report["confirmed"]
         floor = published["published"]
-        assert floor["cohort"] == seal["cut"]["cohort"]
-        assert floor["revision"] > decision["predecessor"]["revision"]
-        assert published["decision"] == decision and published["checksum"]
-        write_private_fixture(
-            op.archive_file,
-            {
-                "decision": decision,
-                "archive": {
-                    "revision": floor["revision"],
-                    "checksum": published["checksum"],
-                },
-            },
+        assert floor["scope"] == decision["predecessor"]["scope"]
+        assert floor["scope"]["data_group"] == self.case.group
+        assert _binary_hex(floor["scope"]["metadata_incarnation"]) == _binary_hex(
+            self.case.cluster.catalog_incarnation
         )
-        archive = op.verify()
+        assert floor["cohort"] == seal["cut"]["cohort"]
+        assert type(floor["revision"]) is int
+        assert 0 < decision["predecessor"]["revision"] < floor["revision"] < 2**64
+        assert published["decision"] == decision and published["checksum"]
+        archive = {
+            "decision": decision,
+            "archive": {
+                "revision": floor["revision"],
+                "checksum": published["checksum"],
+            },
+        }
+        write_private_fixture(op.archive_file, archive)
+        op.verify(floor)
         # Both rosters are authenticated but only the successor names the
         # incoming root. Supplying the predecessor must leave it untouched.
         self.rejected(
@@ -1258,9 +1858,11 @@ class _Change:
             finish = dict(archive, roster=op.current[role])
             progress = self.step(node, "finish", finish)["progress"]
             assert progress["ref"] == self.ref
-            _require_archive(progress, archive)
+            _require_archive(progress, archive, floor)
             # A lost final reply can be recovered after private owner close.
-            _require_archive(self.step(node, "finish", finish)["progress"], archive)
+            _require_archive(
+                self.step(node, "finish", finish)["progress"], archive, floor
+            )
         return floor
 
 
@@ -1373,11 +1975,42 @@ def _reopen_successors(case, change, floor, *, after):
     )
     # Registration can precede replay. Verify the archive against the
     # serving installation after every successor reports the new cut.
-    change.operator.verify()
+    revision = change.operator.verify(floor)
     for node in cluster.data_node_ids:
         root = cluster._data_volume(node) / f"data-{node}-replicas"
         assert not list((root / "managed-checkpoint-staging").iterdir())
-    return leader, applied, route["publication"]["installation"]
+    return leader, applied, route["publication"]["installation"], revision
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a pausable local Raft voter")
+def test_managed_checkpoint_supersede_cold_reopen(
+    managed_checkpoint_replacement, record_property
+):
+    """A real election must fence a pinned publish on either metadata backend."""
+    case = managed_checkpoint_replacement
+    change = _Change(case)
+    floor = change.publish(supersede=True)
+    case.cluster.cold_restart_metadata_voters()
+    _, applied, _, revision = _reopen_successors(
+        case, change, floor, after=case.applied
+    )
+    assert revision == floor["revision"]
+    for node in change.successors:
+        case.check_rows(node)
+    record_property(
+        "managed_checkpoint_supersession",
+        json.dumps(
+            {
+                "catalog": case.cluster.backend,
+                "group": case.group,
+                "successors": change.successors,
+                "terms": change.election_terms,
+                "published_revision": floor["revision"],
+                "cold_revision": revision,
+                "cold_applied": applied,
+            }
+        ),
+    )
 
 
 def test_managed_checkpoint_replacement_cold_reopen(
@@ -1398,7 +2031,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
     cluster = case.cluster
     cluster.cold_restart_metadata_voters()
 
-    leader, applied, installation = _reopen_successors(
+    leader, applied, installation, first_revision = _reopen_successors(
         case, change, floor, after=case.applied
     )
     # Verify both the transferred prefix and a normal write made through
@@ -1415,7 +2048,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
     case.rows["visit-d"] = new
     for node in change.successors:
         case.check_rows(node)
-    change.operator.verify()
+    change.operator.verify(floor)
     for node in change.successors:
         origin = cluster.data_urls[cluster.data_node_ids.index(node)]
         requests.delete(
@@ -1426,11 +2059,13 @@ def test_managed_checkpoint_replacement_cold_reopen(
         ).raise_for_status()
     for node in change.successors:
         case.check_rows(node, revoked=True)
-    change.operator.verify()
+    change.operator.verify(floor)
 
     # A second cold open must retain the post-transfer write, the same
     # successor installation, and each listener's durable role revocation.
-    _, confirmed, reopened = _reopen_successors(case, change, floor, after=applied)
+    _, confirmed, reopened, second_revision = _reopen_successors(
+        case, change, floor, after=applied
+    )
     assert reopened == installation
     revoked = []
     for node in change.successors:
@@ -1448,8 +2083,12 @@ def test_managed_checkpoint_replacement_cold_reopen(
                 "successors": change.successors,
                 "source": case.donor,
                 "alternate": alternate,
+                "publication_queries": change.publication_queries,
                 "sealed": int(change.source["seal"]["cut"]["index"]),
                 "cold_applied": [applied, confirmed],
+                "previous_revision": int(case.policy["policy_revision"]),
+                "successor_revision": floor["revision"],
+                "cold_revisions": [first_revision, second_revision],
                 "revoked": revoked,
                 "rows": len(case.rows),
             }

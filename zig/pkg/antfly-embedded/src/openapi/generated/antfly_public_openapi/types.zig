@@ -9372,6 +9372,15 @@ pub const LsmStorageStatus = struct {
     }
 };
 
+pub const MemoryModuleCitation = struct {
+    /// Zero-based index into hits.
+    hit_index: i64,
+    field: []const u8,
+    start_byte: i64,
+    end_byte: i64,
+    text: []const u8,
+};
+
 /// Result merge statistics for hybrid search.
 pub const MergeProfile = struct {
     /// Merge strategy that was used.
@@ -14219,6 +14228,8 @@ pub const ResearchReportSection = struct {
 
 /// Configuration for researchers. Every researcher is a bounded retrieval agent run over the request's authorized queries. `tools` narrows the top-level tools policy and cannot widen it.
 pub const ResearchRetrievalStepConfig = struct {
+    /// Generate each finding from ranked passages. Unsupported findings remain evidence gaps.
+    memory_module: ?antfly_generating_api_openapi.MemoryModuleConfig = null,
     /// Generator for researchers. Defaults to the top-level generator.
     generator: ?antfly_generating_openapi.GeneratorConfig = null,
     /// Chain of generators for researchers.
@@ -14232,6 +14243,7 @@ pub const ResearchRetrievalStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "memory_module", "memory_module", false },
         .{ "generator", "generator", false },
         .{ "chain", "chain", true },
         .{ "instructions", "instructions", true },
@@ -14249,6 +14261,13 @@ pub const ResearchRetrievalStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.memory_module) |value| {
+            try jw.objectField("memory_module");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("memory_module");
+            try jw.write(@as(?u8, null));
+        }
         if (self.generator) |value| {
             try jw.objectField("generator");
             try jw.write(value);
@@ -15160,6 +15179,8 @@ pub const RetrievalAgentResult = struct {
     incomplete_details: ?IncompleteDetails = null,
     /// Token usage and resource statistics from this execution
     usage: ?RetrievalAgentUsage = null,
+    /// Supporting UTF-8 spans in the returned source fields, with exclusive end offsets.
+    memory_citations: ?[]const MemoryModuleCitation = null,
     /// Retrieved query hits
     hits: []const QueryHit,
     /// Shared bounded-agent execution trace for this retrieval run.
@@ -15206,6 +15227,7 @@ pub const RetrievalAgentResult = struct {
         .{ "status", "status", false },
         .{ "incomplete_details", "incomplete_details", true },
         .{ "usage", "usage", true },
+        .{ "memory_citations", "memory_citations", true },
         .{ "hits", "hits", false },
         .{ "steps", "steps", true },
         .{ "strategy_used", "strategy_used", true },
@@ -15260,6 +15282,10 @@ pub const RetrievalAgentResult = struct {
         }
         if (self.usage) |value| {
             try jw.objectField("usage");
+            try jw.write(value);
+        }
+        if (self.memory_citations) |value| {
+            try jw.objectField("memory_citations");
             try jw.write(value);
         }
         try jw.objectField("hits");

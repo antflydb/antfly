@@ -17,6 +17,23 @@ const std = @import("std");
 const Context = @import("context.zig").Context;
 const runtime_build = @import("runtime.zig");
 
+/// Fails the build on `arch_config != .tag`, which Zig 0.17 miscompiles for a
+/// family a `-Ddev-architectures` build excludes; see tools/arch_config_audit.zig.
+pub fn addArchConfigAudit(ctx: Context) *std.Build.Step.Run {
+    const b = ctx.b;
+    const audit = b.addExecutable(.{
+        .name = "antfly-arch-config-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = ctx.path("tools/arch_config_audit.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    const run = ctx.addRunArtifact(audit);
+    run.addArgs(&.{ "src/architectures/model_definition.zig", "src" });
+    return run;
+}
+
 pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile {
     const b = ctx.b;
     if (ctx.backend.enable_cuda) {
@@ -33,7 +50,9 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
     if (install_default) b.getInstallStep().dependOn(&install_exe.step);
     // `-Ddev-architectures=inkling2,...` narrows this binary to those
     // architectures' subcommands; see src/dev/root.zig.
-    ctx.step("dev-cli", "Install only antfly-inference-dev (honors -Ddev-architectures)").dependOn(&install_exe.step);
+    const dev_cli = ctx.step("dev-cli", "Install only antfly-inference-dev (honors -Ddev-architectures)");
+    dev_cli.dependOn(&install_exe.step);
+    dev_cli.dependOn(&addArchConfigAudit(ctx).step);
 
     const run_exe = ctx.addRunArtifact(exe);
     run_exe.step.dependOn(&install_exe.step);

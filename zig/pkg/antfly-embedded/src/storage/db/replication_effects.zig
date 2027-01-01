@@ -138,9 +138,13 @@ pub const ordered_restore_query_lineage_version: u32 = 59;
 // bound publication envelope. Older standbys must upgrade before rotation.
 pub const model_rotation_reader: u32 = bound_artifact_publication_version + 1;
 pub const ordered_repair_reader: u32 = model_rotation_reader + 1;
-pub const artifact_journal_format = ordered_repair_reader;
+pub const committed_context_statement_audience_version: u32 = ordered_repair_reader + 1;
+pub const context_statement_audience_intent_version: u32 = committed_context_statement_audience_version + 1;
+pub const statement_audience_page_reader: u32 = context_statement_audience_intent_version + 1;
+pub const artifact_journal_format = statement_audience_page_reader;
 
 fn artifactReader(request: db_types.BatchRequest) ?u32 {
+    if (db_types.carriesStatementAudiencePage(request)) return statement_audience_page_reader;
     if (db_types.requiresOrderedRepairReader(request)) return ordered_repair_reader;
     if (db_types.requiresModelRotationReader(request)) return model_rotation_reader;
     return null;
@@ -162,7 +166,8 @@ const ContextDependencyEnvelope = struct {
 
 fn isContextEffectsVersion(version: u32) bool {
     return version == committed_context_dependency_version or
-        version == committed_context_row_evidence_version or version == committed_context_inherited_rows_version;
+        version == committed_context_row_evidence_version or version == committed_context_inherited_rows_version or
+        version == committed_context_statement_audience_version;
 }
 
 pub fn validateContextDependencyEffectsRequest(request: db_types.BatchRequest) !void {
@@ -170,15 +175,20 @@ pub fn validateContextDependencyEffectsRequest(request: db_types.BatchRequest) !
         return error.InvalidBatchRequest;
 }
 
-pub fn encodeContextDependencyEffectsAlloc(alloc: Allocator, frame: replicated_mutation.ContextDependencyEffects) ![]u8 {
-    try frame.validate();
-    const version = if (frame.inherited_rows == true)
+fn contextEffectsVersion(frame: replicated_mutation.ContextDependencyEffects) u32 {
+    return if (frame.statement_audience == true)
+        committed_context_statement_audience_version
+    else if (frame.inherited_rows == true)
         committed_context_inherited_rows_version
     else if (frame.row_digests == true)
         committed_context_row_evidence_version
     else
         committed_context_dependency_version;
-    return std.json.Stringify.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = version, .request = .{}, .context_dependency_effects = frame }, .{});
+}
+
+pub fn encodeContextDependencyEffectsAlloc(alloc: Allocator, frame: replicated_mutation.ContextDependencyEffects) ![]u8 {
+    try frame.validate();
+    return std.json.Stringify.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = contextEffectsVersion(frame), .request = .{}, .context_dependency_effects = frame }, .{});
 }
 
 const DagPublicationSealEnvelope = struct {
@@ -350,6 +360,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.schema_version != inherited_context_audience_intent_version and
         payload.schema_version != context_row_evidence_intent_version and
         payload.schema_version != context_inherited_rows_intent_version and
+        payload.schema_version != context_statement_audience_intent_version and
         payload.accepted_inherited_publication == null and
         payload.schema_version != graph_upload_begin_journal_version and
         payload.schema_version != artifact_upload_journal_version and
@@ -374,7 +385,7 @@ fn unwrapSchemaVersion(version: *u32, inner: *?u32) !void {
 }
 
 fn unwrapArtifactReader(version: *u32, inner: *?u32) !void {
-    if (version.* != model_rotation_reader and version.* != ordered_repair_reader) return;
+    if (version.* != model_rotation_reader and version.* != ordered_repair_reader and version.* != statement_audience_page_reader) return;
     const apply = inner.* orelse return error.UnsupportedBatchMutationPayloadVersion;
     if (apply == 0 or apply >= model_rotation_reader or apply == 20 or apply == graph_apply_envelope_version)
         return error.UnsupportedBatchMutationPayloadVersion;
@@ -407,11 +418,17 @@ pub const restore_owner_audience_version = 34;
 pub const restore_missing_audience_version = 35;
 pub const inherited_context_audience_intent_version = 36;
 
+fn contextIntentVersion(command: anytype) ?u32 {
+    if (command.carries_statement_audience) return context_statement_audience_intent_version;
+    if (command.carries_inherited_rows) return context_inherited_rows_intent_version;
+    if (command.carries_row_digests) return context_row_evidence_intent_version;
+    if (command.carries_inherited_audience) return inherited_context_audience_intent_version;
+    return null;
+}
+
 fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (request.context_dependency) |command| {
-        if (command.carries_inherited_rows) return context_inherited_rows_intent_version;
-        if (command.carries_row_digests) return context_row_evidence_intent_version;
-        if (command.carries_inherited_audience) return inherited_context_audience_intent_version;
+        if (contextIntentVersion(command)) |version| return version;
     }
     if (hasSqlLocks(request)) return 24;
     if (request.resolver_review != null) return 22;
@@ -783,6 +800,23 @@ test "storage.hot_standby merge pages require version two and reject silent down
     try std.testing.expectEqual(@as(u32, merge_context_audience_tail_version), decoded_audience_tail.value.schema_version);
     try std.testing.expectEqualDeep(request.merge_page.?, decoded_audience_tail.value.request.merge_page.?);
     try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
+
+    const covered_key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00covered:v1:srv:7";
+    request.merge_page.?.context_audience_keys = &.{covered_key};
+    request.merge_page.?.digest = pages.commandDigest(request);
+    const marked = try encodeBatchMutationRequestAlloc(alloc, request);
+    defer alloc.free(marked);
+    try std.testing.expectEqual(statement_audience_page_reader, try batchMutationEnvelopeVersion(alloc, marked));
+    record.payload = marked;
+    var decoded_marked = try decodeBatchMutationRequest(alloc, record);
+    defer decoded_marked.deinit();
+    try std.testing.expectEqual(@as(u32, merge_context_audience_tail_version), decoded_marked.value.schema_version);
+    try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
+    const stripped = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{ .schema_version = merge_context_audience_tail_version, .request = request }, .{});
+    defer alloc.free(stripped);
+    record.payload = stripped;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
 }
 
 test "storage.hot_standby merge pages chunk receipts require version four" {
@@ -1178,6 +1212,97 @@ pub fn encodeRaftBatchMutationRequestAlloc(alloc: Allocator, request: db_types.B
     return encodeBatchPayloadAlloc(alloc, payload);
 }
 
+test "storage.hot_standby statement audience archived lineage gates both standby restore envelopes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const store = @import("enrichment/context_dependency_store.zig");
+    const staging = @import("restore_staging_contract.zig");
+    const key = try store.archivedLineageKeyAlloc(a, "report", "digest");
+    defer a.free(key);
+    const marker = try (store.StatementAudience{ .source_id = 7, .sql_table_id = 13 }).encode(a);
+    defer a.free(marker);
+    // A document source reading an upstream generated field carries a
+    // direct row image and inherits the upstream statement's selector.
+    var lineage: store.Manifest = .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = @splat(2),
+        .producer_recipe = "statement:v1:unrelated",
+        .output_digest = store.sourceRowDigest("report"),
+        .frontier = "{\"srv:20\":\"1\"}",
+        .inputs = &.{.{
+            .source = "note",
+            .table_id = "srv:20",
+            .key = "note",
+            .revision = @splat(3),
+            .row_digest = store.sourceRowDigest("{}"),
+        }},
+        .inherited_source_table_ids = &.{ "srv:7", marker },
+    };
+    const manifest = try store.encodeManifestAlloc(a, lineage);
+    defer a.free(manifest);
+    try store.validateArchivedLineageEntry(a, key, manifest);
+    var page: staging.ImportPage = .{
+        .expected = @splat(3),
+        .next = "progress",
+        .scope = @splat(5),
+        .timestamps = &.{},
+        .artifact_lineage_page = true,
+        .artifacts = &.{.{ .key = key, .value = manifest, .source_context_declaration = "{}" }},
+    };
+    var record: replication_record.RecordView = .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 1,
+        .previous_lsn = 0,
+        .payload = "",
+    };
+    for ([_]bool{ false, true }) |query_lineage| {
+        page.restore_query_lineage = query_lineage;
+        const request: db_types.BatchRequest = .{ .restore_staging = .{ .import_page = page } };
+        try t.expect(db_types.carriesStatementAudiencePage(request));
+        for ([_]bool{ false, true }) |ordered| {
+            const encoded = if (ordered)
+                try encodeRaftBatchMutationRequestAlloc(a, request, .{ .term = 3, .index = 9 })
+            else
+                try encodeBatchMutationRequestAlloc(a, request);
+            defer a.free(encoded);
+            try t.expectEqual(statement_audience_page_reader, try batchMutationEnvelopeVersion(a, encoded));
+            record.payload = encoded;
+            var decoded = try decodeBatchMutationRequest(a, record);
+            defer decoded.deinit();
+            try t.expectEqualDeep(page, decoded.value.request.restore_staging.?.import_page);
+            try t.expectEqual(ordered, decoded.value.ordinary_raft_entry != null);
+            try t.expect(try decodeRestoreFinishForReplay(a, record) == null);
+            // Re-encoding just the inner apply record loses the reader gate.
+            const downgraded = try std.json.Stringify.valueAlloc(a, decoded.value, .{});
+            defer a.free(downgraded);
+            record.payload = downgraded;
+            try t.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+            try t.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(a, record));
+        }
+    }
+    lineage.inherited_source_table_ids = &.{"srv:7"};
+    const ordinary = try store.encodeManifestAlloc(a, lineage);
+    defer a.free(ordinary);
+    try store.validateArchivedLineageEntry(a, key, ordinary);
+    page.artifacts = &.{.{ .key = key, .value = ordinary, .source_context_declaration = "{}" }};
+    try t.expect(!db_types.carriesStatementAudiencePage(.{ .restore_staging = .{ .import_page = page } }));
+    for ([_][]const u8{
+        "{\"inherited_source_table_ids\":[\"\\u0073tatement:v1:unclassified\"]}",
+        "{\"inherited_source_table_ids\":[],\"inherited_source_table_ids\":[]}",
+        "{\"inherited_source_table_ids\":[",
+    }) |ambiguous| {
+        page.artifacts = &.{.{ .key = key, .value = ambiguous, .source_context_declaration = "{}" }};
+        try t.expect(db_types.carriesStatementAudiencePage(.{ .restore_staging = .{ .import_page = page } }));
+        try t.expect(db_types.carriesStatementAudiencePage(.{ .restore_staging = .{ .rewrite_page = page } }));
+    }
+}
+
 test "storage.hot_standby ordered restore artifact pages preserve the Raft receipt and reject downgrade" {
     const alloc = std.testing.allocator;
     const Page = @import("restore_staging_contract.zig").ImportPage;
@@ -1193,7 +1318,7 @@ test "storage.hot_standby ordered restore artifact pages preserve the Raft recei
     lineage.artifact_lineage_page = true;
     lineage.artifacts = &.{.{
         .key = &.{ 0x00, 0xff, 0x5e, 0x0c },
-        .value = "retained lineage",
+        .value = "{\"producer_recipe\":\"statement:v1:unrelated\",\"inherited_source_table_ids\":[\"srv:20\"]}",
         .source_context_declaration = "{}",
     }};
     const raft_entry: db_types.OrderedApplyReceipt = .{ .term = 7, .index = 15 };
@@ -1209,6 +1334,7 @@ test "storage.hot_standby ordered restore artifact pages preserve the Raft recei
         const request: db_types.BatchRequest = .{ .restore_staging = .{ .import_page = page } };
         const unordered = try encodeBatchMutationRequestAlloc(alloc, request);
         defer alloc.free(unordered);
+        try std.testing.expectEqual(old_version, try batchMutationEnvelopeVersion(alloc, unordered));
         var record: replication_record.RecordView = .{
             .kind = .batch_mutation,
             .payload_codec = .json,
@@ -1230,6 +1356,7 @@ test "storage.hot_standby ordered restore artifact pages preserve the Raft recei
         var decoded = try decodeBatchMutationRequest(alloc, record);
         defer decoded.deinit();
         const expected_ordered = if (page.restore_query_lineage) ordered_restore_query_lineage_version else ordered_restore_artifact_page_version;
+        try std.testing.expectEqual(expected_ordered, try batchMutationEnvelopeVersion(alloc, ordered));
         try std.testing.expectEqual(expected_ordered, decoded.value.schema_version);
         try std.testing.expectEqual(raft_entry, decoded.value.ordinary_raft_entry.?);
         try std.testing.expectEqualDeep(page, decoded.value.request.restore_staging.?.import_page);
@@ -1633,8 +1760,19 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
+    try validateDecodedBatch(alloc, record, &parsed);
+    return parsed;
+}
+
+// Validate in place. The batch envelope includes all control variants. Keeping
+// a separate result for each validation branch can exhaust the standby stack
+// before the JSON parser has finished decoding even a small merge page.
+fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView, parsed: *std.json.Parsed(BatchMutationPayload)) !void {
     const outer_version = parsed.value.schema_version;
-    const reader: ?u32 = if (outer_version == model_rotation_reader or outer_version == ordered_repair_reader) outer_version else null;
+    const reader: ?u32 = switch (outer_version) {
+        model_rotation_reader, ordered_repair_reader, statement_audience_page_reader => outer_version,
+        else => null,
+    };
     if (reader != artifactReader(parsed.value.request))
         return error.UnsupportedBatchMutationPayloadVersion;
     try unwrapArtifactReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
@@ -1646,7 +1784,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_receipt_release orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null) {
         if (parsed.value.schema_version != dag_authority_terminal_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1656,7 +1794,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_authority_terminal orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null) {
         if (parsed.value.schema_version != dag_authority_activation_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1666,7 +1804,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_authority_activation orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_authority_vote_journal_version or parsed.value.dag_authority_vote != null) {
         if (parsed.value.schema_version != dag_authority_vote_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1676,7 +1814,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_authority_vote orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_publication_preseal_abort_journal_version or parsed.value.dag_publication_preseal_abort != null) {
         if (parsed.value.schema_version != dag_publication_preseal_abort_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1686,7 +1824,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_publication_preseal_abort orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_publication_resolution_journal_version or parsed.value.dag_publication_resolution != null) {
         if (parsed.value.schema_version != dag_publication_resolution_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1696,7 +1834,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_publication_resolution orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_publication_activation_journal_version or parsed.value.dag_publication_activation != null) {
         if (parsed.value.schema_version != dag_publication_activation_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1706,7 +1844,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_publication_activation orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_publication_seal_journal_version or parsed.value.dag_publication_seal != null) {
         if (parsed.value.schema_version != dag_publication_seal_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1716,7 +1854,7 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         try (parsed.value.dag_publication_seal orelse return error.InvalidBatchRequest).validate();
-        return parsed;
+        return;
     }
     if (parsed.value.schema_version == dag_source_fence_journal_version or
         parsed.value.dag_source_fence_raft_entry != null or parsed.value.request.dag_source_fence != null)
@@ -1730,7 +1868,7 @@ pub fn decodeBatchMutationRequest(
         if (strict.value.dag_source_fence_raft_entry.term == 0 or strict.value.dag_source_fence_raft_entry.index == 0)
             return error.InvalidBatchRequest;
         try DagSourceFenceCommand.validateRequest(parsed.value.request);
-        return parsed;
+        return;
     }
     const accepted = parsed.value.accepted_inherited_publication != null;
     const accepted_version = parsed.value.schema_version == accepted_inherited_publication_version or
@@ -1749,15 +1887,9 @@ pub fn decodeBatchMutationRequest(
         };
         defer strict.deinit();
         const frame = parsed.value.context_dependency_effects orelse return error.InvalidContextDependencyCommand;
-        if (parsed.value.schema_version == committed_context_inherited_rows_version) {
-            if (frame.inherited_rows != true) return error.UnsupportedBatchMutationPayloadVersion;
-        } else {
-            if (frame.inherited_rows != null or
-                frame.row_digests != (if (parsed.value.schema_version == committed_context_row_evidence_version) @as(?bool, true) else null))
-                return error.UnsupportedBatchMutationPayloadVersion;
-        }
+        if (parsed.value.schema_version != contextEffectsVersion(frame)) return error.UnsupportedBatchMutationPayloadVersion;
         try frame.validate();
-        return parsed;
+        return;
     }
     if (parsed.value.index_owner_control != null or parsed.value.schema_version == @import("relational/indexes/owner_control.zig").envelope_version) {
         if (record.payload.len > @import("relational/indexes/owner_control.zig").max_wire_bytes) return error.InvalidBatchRequest;
@@ -1775,7 +1907,7 @@ pub fn decodeBatchMutationRequest(
         defer strict.deinit();
         try validateIndexOwnerPayload(parsed.value);
         if (record.payload.len > parsed.value.index_owner_control.?.effect.wireLimit()) return error.InvalidBatchRequest;
-        return parsed;
+        return;
     }
     try unwrapGraphApplyEnvelope(&parsed.value);
     try db_types.validateContextArtifactOutputBinding(parsed.value.request);
@@ -1784,12 +1916,12 @@ pub fn decodeBatchMutationRequest(
         parsed.value.schema_version == ordered_restore_query_lineage_version)
     {
         try validateOrdinaryRaftPayload(parsed.value);
-        return parsed;
+        return;
     }
     if (parsed.value.ordinary_raft_entry != null) return error.InvalidBatchRequest;
     if (parsed.value.schema_version == 13) {
         try validateNativeTopologyPayload(alloc, parsed.value);
-        return parsed;
+        return;
     }
     if (parsed.value.native_topology_position != null) return error.InvalidControlReceiptPosition;
     try db_types.validateGraphEndpointCleanupCommand(parsed.value.request);
@@ -1834,7 +1966,6 @@ pub fn decodeBatchMutationRequest(
         return error.InvalidRestoreStagingCommand;
     if ((parsed.value.request.online_source != null) != (parsed.value.online_source_applied_index != null)) return error.MissingOnlineSourceAppliedIndex;
     try validatePageFields(parsed.value.request);
-    return parsed;
 }
 
 fn canonicalRequestHash(request: db_types.BatchRequest) ![32]u8 {
@@ -1874,6 +2005,14 @@ pub fn encodeNativeTopologyMutationRequestAlloc(alloc: Allocator, request: db_ty
     return encodeBatchPayloadAlloc(alloc, payload);
 }
 
+// Replay keeps the small, non-owning projection live during validation.
+// Share one full decode frame across the mutually exclusive control forms.
+fn validateReplayControl(alloc: Allocator, record: replication_record.RecordView) !?@FieldType(@import("restore_staging_contract.zig").Control, "finish") {
+    var control = try decodeBatchMutationRequest(alloc, record);
+    defer control.deinit();
+    return null;
+}
+
 /// Inspect only the fixed-size restore completion proof on duplicate replay.
 /// Unknown JSON values (notably ordinary row payloads) are scanned without
 /// materializing them, so published restore tombstones do not make later
@@ -1910,7 +2049,12 @@ pub fn decodeRestoreFinishForReplay(
             dag_source_fence: ?struct {} = null,
             artifact_publication: ?struct {} = null,
             artifact_publication_transport: ?struct { standby_journal: bool = false, graph_journal: bool = false } = null,
-            context_dependency: ?struct { carries_inherited_audience: bool = false, carries_row_digests: bool = false, carries_inherited_rows: bool = false } = null,
+            context_dependency: ?struct {
+                carries_inherited_audience: bool = false,
+                carries_row_digests: bool = false,
+                carries_inherited_rows: bool = false,
+                carries_statement_audience: bool = false,
+            } = null,
             merge_proof_adoption: ?struct {} = null,
             restore_staging: ?struct {
                 finish: ?Finish = null,
@@ -1938,46 +2082,29 @@ pub fn decodeRestoreFinishForReplay(
         parsed.value.schema_version == dag_source_fence_journal_version or
         parsed.value.dag_source_fence_raft_entry != null or parsed.value.request.dag_source_fence != null)
     {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     if (parsed.value.accepted_inherited_publication != null or parsed.value.schema_version == accepted_inherited_publication_version or
         parsed.value.schema_version == accepted_inherited_finalize_version)
     {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     if (parsed.value.context_dependency_effects != null or isContextEffectsVersion(parsed.value.schema_version)) {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     const journal_upload = if (parsed.value.request.artifact_publication_transport) |upload| upload.standby_journal or upload.graph_journal else false;
     if (journal_upload or parsed.value.schema_version == artifact_upload_journal_version or parsed.value.schema_version == graph_upload_begin_journal_version or
         parsed.value.journaled_finalize_outcome != null or parsed.value.schema_version == artifact_upload_finalize_outcome_version)
     {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
-    const context_version: ?u32 = if (parsed.value.request.context_dependency) |command|
-        if (command.carries_inherited_rows)
-            context_inherited_rows_intent_version
-        else if (command.carries_row_digests)
-            context_row_evidence_intent_version
-        else if (command.carries_inherited_audience)
-            inherited_context_audience_intent_version
-        else
-            null
-    else
-        null;
-    if (context_version != null or parsed.value.schema_version == inherited_context_audience_intent_version or parsed.value.schema_version == context_row_evidence_intent_version or parsed.value.schema_version == context_inherited_rows_intent_version) {
+    const context_version = if (parsed.value.request.context_dependency) |command| contextIntentVersion(command) else null;
+    if (context_version != null or parsed.value.schema_version == inherited_context_audience_intent_version or
+        parsed.value.schema_version == context_row_evidence_intent_version or parsed.value.schema_version == context_inherited_rows_intent_version or
+        parsed.value.schema_version == context_statement_audience_intent_version)
+    {
         if (context_version != parsed.value.schema_version) return error.UnsupportedBatchMutationPayloadVersion;
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     const restores_queries = if (parsed.value.request.restore_staging) |staging|
         if (staging.import_page) |page| page.restore_query_lineage else false
@@ -1988,9 +2115,7 @@ pub fn decodeRestoreFinishForReplay(
     if (parsed.value.schema_version == ordered_restore_artifact_page_version or parsed.value.schema_version == restore_query_lineage_version or
         parsed.value.schema_version == ordered_restore_query_lineage_version)
     {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     const restore_lineage = if (parsed.value.request.restore_staging) |staging|
         if (staging.import_page) |page| page.artifact_lineage_page else false
@@ -1998,9 +2123,7 @@ pub fn decodeRestoreFinishForReplay(
         false;
     if (restore_lineage or parsed.value.schema_version == restore_artifact_lineage_version) {
         if (!restore_lineage or parsed.value.schema_version != restore_artifact_lineage_version) return error.UnsupportedBatchMutationPayloadVersion;
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     if (parsed.value.request.restore_staging) |staging| {
         const restore_audience = if (staging.import_page) |page| page.artifact_audience_page else false;
@@ -2012,17 +2135,13 @@ pub fn decodeRestoreFinishForReplay(
             return error.UnsupportedBatchMutationPayloadVersion;
     }
     if (parsed.value.index_owner_control != null or parsed.value.schema_version == @import("relational/indexes/owner_control.zig").envelope_version) {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     // A duplicate ordinary batch needs only this small projection. Preserve
     // the no-row-copy replay path even for the graph capability envelope.
     try unwrapSchemaVersion(&parsed.value.schema_version, &parsed.value.apply_schema_version);
     if (parsed.value.schema_version == 19 or parsed.value.schema_version == 18 or parsed.value.schema_version == 22 or parsed.value.schema_version == 23 or parsed.value.schema_version == 24 or parsed.value.schema_version == 25) {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     if (parsed.value.schema_version == 15) {
         const entry = parsed.value.ordinary_raft_entry orelse return error.InvalidBatchRequest;
@@ -2034,25 +2153,19 @@ pub fn decodeRestoreFinishForReplay(
     }
     if (parsed.value.ordinary_raft_entry != null) return error.InvalidBatchRequest;
     if (parsed.value.schema_version == 17 or parsed.value.schema_version == graph_adoption_version) {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     if (parsed.value.schema_version == bound_artifact_publication_version or parsed.value.schema_version == bound_artifact_finalize_version or
         parsed.value.schema_version == audience_artifact_publication_version or parsed.value.schema_version == audience_artifact_finalize_version)
     {
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     if (parsed.value.schema_version == 16) {
         const entry = parsed.value.artifact_publication_transport_raft_entry orelse return error.InvalidBatchRequest;
         if (entry.term == 0 or entry.index == 0 or parsed.value.request.artifact_publication_transport == null or
             parsed.value.artifact_publication_raft_entry != null or parsed.value.request.artifact_publication != null or
             parsed.value.request.restore_staging != null) return error.InvalidBatchRequest;
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     if (parsed.value.schema_version == 14) {
         const entry = parsed.value.artifact_publication_raft_entry orelse return error.InvalidBatchRequest;
@@ -2068,9 +2181,7 @@ pub fn decodeRestoreFinishForReplay(
         parsed.value.artifact_publication_raft_entry != null or parsed.value.request.artifact_publication != null) return error.UnsupportedBatchMutationPayloadVersion;
     if (parsed.value.schema_version == 12 or parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version or parsed.value.schema_version == merge_context_audience_tail_version or parsed.value.schema_version == restore_context_audience_version or parsed.value.schema_version == restore_owner_audience_version or parsed.value.schema_version == restore_missing_audience_version) {
         // Validate these bounded control records before accepting a duplicate.
-        var control = try decodeBatchMutationRequest(alloc, record);
-        defer control.deinit();
-        return null;
+        return validateReplayControl(alloc, record);
     }
     const has_page = parsed.value.request.merge_page != null or if (parsed.value.request.merge_checkpoint) |checkpoint|
         checkpoint.page_source != null or checkpoint.page_receiver_namespace != null
@@ -2515,6 +2626,73 @@ test "db graph owner revival HA transports checkpoint guards and exact replay in
         try std.testing.expect(!try contract.guardMatches(restored.graph_endpoint_cleanup_guards[0], job_key, next));
         if (ordered) try std.testing.expectEqual(@as(u64, 8), parsed.value.ordinary_raft_entry.?.index);
     }
+}
+
+test "statement audience standby versions preserve effects, command intents and transferred coverage" {
+    const a = std.testing.allocator;
+    const covered = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00covered:v1:srv:10";
+    const requests = [_]db_types.BatchRequest{
+        .{ .context_dependency = .{
+            .puts = &.{.{ .key = "61", .value = "62" }},
+            .carries_statement_audience = true,
+        } },
+        .{ .restore_staging = .{ .import_page = .{
+            .expected = @splat(3),
+            .next = "progress",
+            .scope = @splat(5),
+            .timestamps = &.{},
+            .artifact_page = true,
+            .artifact_audience_page = true,
+            .artifact_owner_audience_page = true,
+            .artifacts = &.{.{ .key = covered, .value = "" }},
+        } } },
+    };
+    var record: replication_record.RecordView = .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 1,
+        .previous_lsn = 0,
+        .payload = "",
+    };
+    for (requests, [_]u32{ context_statement_audience_intent_version, statement_audience_page_reader }, [_]u32{ 1, restore_owner_audience_version }) |request, selected, old| {
+        const payload = try encodeBatchMutationRequestAlloc(a, request);
+        defer a.free(payload);
+        record.payload = payload;
+        try std.testing.expectEqual(selected, try batchMutationEnvelopeVersion(a, payload));
+        var decoded = try decodeBatchMutationRequest(a, record);
+        defer decoded.deinit();
+        try std.testing.expect(try decodeRestoreFinishForReplay(a, record) == null);
+        const stripped = try std.json.Stringify.valueAlloc(a, BatchMutationPayload{ .schema_version = old, .request = request }, .{});
+        defer a.free(stripped);
+        record.payload = stripped;
+        try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+        try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(a, record));
+    }
+    var frame: replicated_mutation.ContextDependencyEffects = .{
+        .namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 2 },
+        .entry = .{ .term = 7, .index = 11 },
+        .effects = &.{},
+        .statement_audience = true,
+        .row_digests = true,
+    };
+    const effects = try encodeContextDependencyEffectsAlloc(a, frame);
+    defer a.free(effects);
+    record.payload = effects;
+    var decoded = try decodeBatchMutationRequest(a, record);
+    defer decoded.deinit();
+    try std.testing.expectEqual(committed_context_statement_audience_version, decoded.value.schema_version);
+    try std.testing.expectEqualDeep(frame, decoded.value.context_dependency_effects.?);
+    try std.testing.expect(try decodeRestoreFinishForReplay(a, record) == null);
+    const legacy = try std.json.Stringify.valueAlloc(a, ContextDependencyEnvelope{ .schema_version = committed_context_row_evidence_version, .request = .{}, .context_dependency_effects = frame }, .{});
+    defer a.free(legacy);
+    record.payload = legacy;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(a, record));
+    frame.statement_audience = false;
+    try std.testing.expectError(error.InvalidContextDependencyCommand, encodeContextDependencyEffectsAlloc(a, frame));
 }
 
 test "inherited row intents require their own standby batch version" {

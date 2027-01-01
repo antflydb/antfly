@@ -30,6 +30,10 @@
 # the three servers do not fit the host together with other tenants, so
 # compare arms run back to back and read the `others=` column. Thinking
 # effort is 0 on every arm (the effort our CLI renders by default).
+# OURS_BODY replaces our arm's request fields (default
+# '{"reasoning_effort":0}'), e.g. to add "speculation_policy" and
+# "speculative_k": the script sets depth_bench.py's DEPTH_BODY itself, so a
+# caller's DEPTH_BODY never reaches the requests.
 #
 # ANTFLY_BIN is antfly-inference-dev (a `-Ddev-architectures=inkling2` build
 # is enough for `ids`; `depth ours` serves, so it needs the default build). MODEL is the checkpoint directory
@@ -63,6 +67,8 @@ case $cmd in
       "${ANTFLY_BIN:?set ANTFLY_BIN}" inkling2 generate --model "$M" "${prompts[$((n - 1))]}" --backend "${BACKEND:-cuda}" --max-tokens 64 > "$WORK/ids-ours-$n.txt" 2>&1
       grep -a -E "^inkling2-ops:|^text:" "$WORK/ids-ours-$n.txt" | cut -c1-300
     done
+    # A caller's timeout must not leave the reference server behind.
+    case $ref_kind in vllm|llama) trap '"$ref/server.sh" stop "inkling-$ref_kind"' EXIT; trap 'exit 143' INT TERM;; esac
     case $ref_kind in
       vllm) vllm_start || exit 1; url=http://127.0.0.1:28990; served=inkling-vllm;;
       llama) LLAMA_CTX=4096 "$ref/server.sh" start inkling-llama 28992 llama "${GGUF:?set GGUF}"; url=http://127.0.0.1:28992; served=llama;;
@@ -74,11 +80,15 @@ case $cmd in
     case $ref_kind in vllm|llama) "$ref/server.sh" stop "inkling-$ref_kind";; esac;;
   depth)
     kind=${1:?kind}; depths=${2:?paragraphs}; tokens=${3:?tokens}; reps=${4:?reps}; tag=${5:-$kind}
+    # Whatever ends this script (a caller's timeout included) stops its server.
+    trap '[ -n "$name" ] && "$ref/server.sh" stop "$name"' EXIT; trap 'exit 143' INT TERM
+    case $kind in ours) name=inkling-ours;; vllm) name=inkling-vllm;; llama) name=inkling-llama;; esac
     case $kind in
       ours)
         "$ref/server.sh" start inkling-ours 28991 ours x
         arm="ours=ours=http://127.0.0.1:28991=thinkingmachines/Inkling-2-Mini=$(cat "$WORK/srv/inkling-ours.pid")"
-        body='{"ours":{"reasoning_effort":0}}'; name=inkling-ours;;
+        ours_body=${OURS_BODY:-}; [ -n "$ours_body" ] || ours_body='{"reasoning_effort":0}'
+        body="{\"ours\":$ours_body}"; name=inkling-ours;;
       vllm)
         vllm_start || exit 1
         arm="vllm=vllm=http://127.0.0.1:28990=inkling-vllm=$(cat "$WORK/srv/inkling-vllm.pid")"

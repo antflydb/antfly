@@ -186,7 +186,10 @@ pub const Model = struct {
         const opened = switch (backend) {
             .native => try openNative(backend_allocator, io, tensor_store, &source, names),
             .metal => try openMetal(allocator, io, &source, names),
-            .cuda => try openCuda(allocator, tensor_store, names),
+            .cuda => blk: {
+                @import("native_parakeet.zig").readAheadCheckpoint(allocator, weights_path);
+                break :blk try openCuda(allocator, tensor_store, names);
+            },
         };
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const silence = try arch.silenceEmbedding(&opened.compute, allocator, config);
@@ -822,6 +825,7 @@ fn referenceEnv() ?ReferenceEnv {
 }
 
 test "nemotron3 diarization matches the transformers reference" {
+    try built_architectures.skipUnless(.parakeet);
     const env = referenceEnv() orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     var model = try Model.load(a, null, env.model_dir, .native);
@@ -878,6 +882,7 @@ test "nemotron3 diarization matches the transformers reference" {
 }
 
 test "diarization plan execution matches eager calls" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     plan_mod.test_override = true;
@@ -959,6 +964,7 @@ test "diarization plan steps over a cached FastConformer match uncached eager st
 }
 
 test "diarization plan from raw audio matches the host front end" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     plan_mod.test_override = true;
@@ -1026,6 +1032,7 @@ test "diarization plan from raw audio matches the host front end" {
 }
 
 test "nemotron3 diarization accelerated backends match native" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     defer plan_mod.test_override = null;
@@ -1088,6 +1095,7 @@ test "nemotron3 diarization accelerated backends match native" {
 }
 
 test "diarization plan speed on accelerated backends" {
+    try built_architectures.skipUnless(.parakeet);
     // Opt-in timing: ANTFLY_PLAN_BENCH=1 with the model directory set.
     if (platform.env.getenv("ANTFLY_PLAN_BENCH") == null) return error.SkipZigTest;
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
@@ -1135,6 +1143,7 @@ test "diarization plan speed on accelerated backends" {
 }
 
 test "streamed segments follow each speaker's bit across regions" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     var streamed: Streamed = .{};
     defer streamed.deinit(a);
@@ -1160,6 +1169,7 @@ test "streamed segments follow each speaker's bit across regions" {
 const stream_step_samples = Model.stream_step_frames * 160;
 
 test "streamed diarization of encoded audio matches the whole-recording pass" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     defer plan_mod.test_override = null;
@@ -1207,6 +1217,7 @@ test "streamed diarization of encoded audio matches the whole-recording pass" {
 }
 
 test "nemotron3 diarization loads NVIDIA's GGUF export" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const gguf_path = try std.fs.path.join(a, &.{ model_dir, "model.q8_0.gguf" });
@@ -1239,6 +1250,7 @@ test "nemotron3 diarization loads NVIDIA's GGUF export" {
 // ANTFLY_SORTFORMER_REFERENCE_DIR to the output of
 // `scripts/sortformer/reference.py` for the same checkpoint.
 test "sortformer matches the NeMo reference" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_SORTFORMER_MODEL_DIR") orelse return error.SkipZigTest;
     const reference_dir = platform.env.getenv("ANTFLY_SORTFORMER_REFERENCE_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1316,3 +1328,5 @@ test "sortformer matches the NeMo reference" {
         }
     }
 }
+
+const built_architectures = @import("architectures/built.zig");

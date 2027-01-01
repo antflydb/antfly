@@ -223,6 +223,7 @@ pub const Embeddings = struct {
 };
 
 test "CUDA BF16 bidirectional attention follows the F64 reference across query blocks and key tiles" {
+    try built_architectures.skipUnless(.inkling2);
     var ctx = Context.initDefault() catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
     defer ctx.deinit();
     const a = std.testing.allocator;
@@ -256,6 +257,7 @@ test "CUDA BF16 bidirectional attention follows the F64 reference across query b
 }
 
 test "CUDA BF16 patch norm reads BF16 inputs, scales and biases" {
+    try built_architectures.skipUnless(.inkling2);
     var ctx = Context.initDefault() catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
     defer ctx.deinit();
     var vision: Vision = .{ .ctx = &ctx };
@@ -284,3 +286,5 @@ test "CUDA BF16 patch norm reads BF16 inputs, scales and biases" {
         try std.testing.expectEqual(expected[i % 2], std.mem.readInt(u16, host.constBytes()[3 * row_bytes + 2 * i ..][0..2], .little));
     }
 }
+
+const built_architectures = @import("built.zig");

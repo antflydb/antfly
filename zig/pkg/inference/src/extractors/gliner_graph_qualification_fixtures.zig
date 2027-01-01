@@ -20,6 +20,7 @@ pub const decide_1b_windows = @embedFile("testdata/knowledge_graph/decide_1b_win
 pub const decide_1b_spans = @embedFile("testdata/knowledge_graph/decide_1b_spans.json");
 
 test "GLiNER knowledge graph qualification fixture pins" {
+    try built_architectures.skipUnless(.gliner);
     try check(base_windows, "afda1606fcf133e07e2eb08d6b8d619b7a5f2794fb20bb3d6256d898a7e1bf27");
     try check(multi_decide_windows, "6a6198b32cbae9c2ea7923e1cf25be02992f791b958b57610d6b61db26001de7");
     try check(decide_1b_windows, "a5cff9fd74c25a93c8367490218170c94c3c47f6edcc035a2db356202f8dad81");
@@ -31,3 +32,5 @@ fn check(bytes: []const u8, expected: []const u8) !void {
     const hex = std.fmt.bytesToHex(digest, .lower);
     try std.testing.expectEqualStrings(expected, &hex);
 }
+
+const built_architectures = @import("../architectures/built.zig");

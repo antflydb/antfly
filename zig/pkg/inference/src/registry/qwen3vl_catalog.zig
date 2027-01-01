@@ -622,6 +622,7 @@ pub fn validate() !void {
 }
 
 test "Qwen3-VL artifact catalog is immutable and internally consistent" {
+    try built_architectures.skipUnless(.gpt);
     try validate();
     try std.testing.expectEqual(@as(usize, 3), generation_bundles.len);
     try std.testing.expect(findGenerationBundle("QWEN3-VL-4B-INSTRUCT-Q4-K-M") != null);
@@ -668,3 +669,5 @@ test "Qwen3-VL artifact catalog is immutable and internally consistent" {
         url,
     );
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -46,46 +46,7 @@ pub const Weights = struct {
 /// compilation. Backend/weight adapters are explicit borrows; task publication
 /// is outside this interface. The backend owner must outlive cache bindings
 /// and resident outputs.
-/// Explicit physical Reader ownership seam. The synchronous callback retains
-/// its SAME worker step while dropping/reacquiring all actual numerical lanes.
-/// Disabled builds contain no CUDA graph type or runtime callback work.
-/// Synchronous borrowed release of the numerical caller's actual KV mutex.
-/// The Reader may invoke this only after deciding to leave execution; it must
-/// never retain this stack capability or treat it as model/quota authority.
-pub const CapturedGraphOutside = struct {
-    ptr: *anyopaque,
-    release_fn: *const fn (*anyopaque) void,
-    pub fn release(self: CapturedGraphOutside) void {
-        self.release_fn(self.ptr);
-    }
-};
-
-pub const CapturedGraphPreparation = if (build_options.enable_cuda) struct {
-    const graph = @import("../ops/cuda/bounded_decode_graph.zig");
-    ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, *const ops.ComputeBackend, graph.Descriptor, *graph.GraphPhase, CapturedGraphOutside, InferenceExecutionControl) anyerror!bool,
-} else struct {};
-
-/// Actual Reader keeps its SAME worker step while preparing this independent
-/// optional DSO working set outside all numerical owners. No payload pointer
-/// is supplied until cold funding has been adopted under the restored owner.
-pub const ExternalPrefillPreparation = if (build_options.enable_cuda) struct {
-    ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, *const ops.ComputeBackend, *@import("../ops/cuda/prefill_phase.zig").Phase, InferenceExecutionControl) anyerror!void,
-} else struct {};
-
-/// One mandatory packed CPU packet, independent of optional DSO workspace.
-/// The real Reader owns the synchronous outside-window transition; no loan
-/// or borrowed phase can confer Model/provider/step authority by itself.
-pub const PackedHostPreparation = struct {
-    ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, *const ops.ComputeBackend, usize, InferenceExecutionControl) anyerror!@import("../execution/packed_host_loan.zig").Loan,
-};
-
 pub const Context = struct {
-    before_owned_forward: ?PackedHostPreparation = null,
-    external_prefill_preparation: ?ExternalPrefillPreparation = null,
-    graph_preparation: ?CapturedGraphPreparation = null,
     allocator: std.mem.Allocator,
     cb: *const ops.ComputeBackend,
     gpt_config: *const @import("../models/gpt.zig").Config,

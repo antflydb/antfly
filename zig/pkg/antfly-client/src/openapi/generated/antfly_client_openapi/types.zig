@@ -11701,7 +11701,7 @@ pub const DecisionChoiceProbability = struct {
     probability: f64,
 };
 
-/// Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Direct GLiDE-27B CUDA inference accepts text strings and ordered user messages with text or up to eight inline still images per item. Other native trained and embedding deciders require text strings. Evidence is limited to 1 MiB per item and 16 MiB across a batch. Hosted deciders accept at most 128 images per item. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
+/// Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Native trained and embedding deciders require text strings. Evidence is limited to 1 MiB per item and 16 MiB across a batch. Hosted deciders accept at most 128 images per item. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
 pub const DecisionEvidence = std.json.Value;
 
 pub const DecisionEvidenceImage = struct {
@@ -11815,7 +11815,7 @@ pub const DecisionEvidenceText = struct {
 pub const DecisionInput = struct {
     id: ?[]const u8 = null,
     input: DecisionEvidence,
-    /// Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Direct GLiDE-27B CUDA inference accepts text strings and ordered user messages with text or up to eight inline still images per item. Other native trained and embedding deciders require text strings. Generated deciders accept image evidence when the selected generator supports images and constrained output.
+    /// Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Native trained and embedding deciders require text strings. Generated deciders accept image evidence when the selected generator supports images and constrained output.
     context_index: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -23469,6 +23469,8 @@ pub const GeneratedScoreDecisionQuestion = struct {
 
 /// Configuration for the generation step. This step generates the final response from retrieved documents using the reasoning as context.
 pub const GenerationStepConfig = struct {
+    /// Condition the Antfly generator on ranked passages. Incompatible with generator chains.
+    memory_module: ?MemoryModuleConfig = null,
     /// Canonical generator configuration for this step. When omitted, the top-level request generator is used.
     generator: ?GeneratorConfig = null,
     /// Chain of generators to try in order. Mutually exclusive with 'generator'.
@@ -23480,6 +23482,7 @@ pub const GenerationStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "memory_module", "memory_module", true },
         .{ "generator", "generator", true },
         .{ "chain", "chain", true },
         .{ "system_prompt", "system_prompt", true },
@@ -23496,6 +23499,10 @@ pub const GenerationStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.memory_module) |value| {
+            try jw.objectField("memory_module");
+            try jw.write(value);
+        }
         if (self.generator) |value| {
             try jw.objectField("generator");
             try jw.write(value);
@@ -35377,6 +35384,7 @@ pub const InferenceGenerateMessage = struct {
 pub const InferenceGenerateRequest = struct {
     /// Name of the generator model from models_dir/generators/
     model: []const u8,
+    memory_module: ?InferenceMemoryModuleOptions = null,
     /// Conversation messages (OpenAI-compatible format). When `context_management.checkpoint` is supplied, this array is the active suffix; the archived prefix represented by the checkpoint is not resent.
     messages: []const InferenceChatMessage,
     /// Return actual token log-probabilities for non-streaming native grammar decoding. Incompatible routes reject the request.
@@ -35442,6 +35450,7 @@ pub const InferenceGenerateRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", false },
+        .{ "memory_module", "memory_module", true },
         .{ "messages", "messages", false },
         .{ "logprobs", "logprobs", true },
         .{ "top_logprobs", "top_logprobs", true },
@@ -35489,6 +35498,10 @@ pub const InferenceGenerateRequest = struct {
         try jw.beginObject();
         try jw.objectField("model");
         try jw.write(self.model);
+        if (self.memory_module) |value| {
+            try jw.objectField("memory_module");
+            try jw.write(value);
+        }
         try jw.objectField("messages");
         try jw.write(self.messages);
         if (self.logprobs) |value| {
@@ -35637,6 +35650,9 @@ pub const InferenceGenerateResponse = struct {
     choices: []const InferenceGenerateChoice,
     /// Provider-reported token usage, or null when the provider does not supply it.
     usage: OpenApiOptionalNullable(InferenceGenerateUsage) = .absent,
+    /// Supporting spans in the original passages for memory-assisted generation.
+    citations: ?[]const InferenceMemoryModuleSpan = null,
+    memory_diagnostics: ?InferenceMemoryModuleDiagnostics = null,
     speculation: OpenApiOptionalNullable(InferenceGenerateSpeculationStatus) = .absent,
     context: ?InferenceContextDiagnostics = null,
     /// Validated structured memory for an archived prefix. `covered_messages` is provenance for that archive and does not index the current request's active `messages` suffix.
@@ -35650,6 +35666,8 @@ pub const InferenceGenerateResponse = struct {
         .{ "model", "model", false },
         .{ "choices", "choices", false },
         .{ "usage", "usage", false },
+        .{ "citations", "citations", true },
+        .{ "memory_diagnostics", "memory_diagnostics", true },
         .{ "speculation", "speculation", false },
         .{ "context", "context", true },
         .{ "checkpoint", "checkpoint", true },
@@ -35685,6 +35703,14 @@ pub const InferenceGenerateResponse = struct {
                 try jw.objectField("usage");
                 try jw.write(value);
             },
+        }
+        if (self.citations) |value| {
+            try jw.objectField("citations");
+            try jw.write(value);
+        }
+        if (self.memory_diagnostics) |value| {
+            try jw.objectField("memory_diagnostics");
+            try jw.write(value);
         }
         switch (self.speculation) {
             .absent => {},
@@ -35984,6 +36010,107 @@ pub const InferenceMemoryConfig = struct {
     }
 };
 
+pub const InferenceMemoryModuleDiagnostics = struct {
+    model: []const u8,
+    embedder: []const u8,
+    abstained: bool,
+    /// Whether the module used supplied documents, embeddings, or both.
+    context_source: []const u8,
+};
+
+/// Select a trained checkpoint and the installed embedder it was trained with. The outer model selects the compatible generator. Supply exactly one user message containing the question, with no tools, streaming, or sampling. Supply text on every passage or none, and embeddings on every passage or none. Stored vectors require their exact encoder execution identity. Span reads require the original texts in the same order.
+pub const InferenceMemoryModuleOptions = struct {
+    model: []const u8,
+    embedder: []const u8,
+    passages: []const InferenceMemoryModulePassage,
+    /// Producer identity for all supplied embeddings. Omit for text alone.
+    encoder_execution_identity: ?[]const u8 = null,
+    /// Optional span cascade policy on modules that support it.
+    read_mode: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", false },
+        .{ "embedder", "embedder", false },
+        .{ "passages", "passages", false },
+        .{ "encoder_execution_identity", "encoder_execution_identity", true },
+        .{ "read_mode", "read_mode", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("model");
+        try jw.write(self.model);
+        try jw.objectField("embedder");
+        try jw.write(self.embedder);
+        try jw.objectField("passages");
+        try jw.write(self.passages);
+        if (self.encoder_execution_identity) |value| {
+            try jw.objectField("encoder_execution_identity");
+            try jw.write(value);
+        }
+        if (self.read_mode) |value| {
+            try jw.objectField("read_mode");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const InferenceMemoryModulePassage = struct {
+    /// Unique identifier for this passage and its revision within the request.
+    id: []const u8,
+    text: ?[]const u8 = null,
+    embedding: ?[]const f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "id", "id", false },
+        .{ "text", "text", true },
+        .{ "embedding", "embedding", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(self.id);
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
+        if (self.embedding) |value| {
+            try jw.objectField("embedding");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const InferenceMemoryModuleSpan = struct {
+    passage_id: []const u8,
+    /// Inclusive UTF-8 byte offset.
+    start_byte: i64,
+    /// Exclusive UTF-8 byte offset.
+    end_byte: i64,
+    text: []const u8,
+};
+
 /// Optional backend preference for model loading or request execution. `auto` keeps the node default behavior. `xla` selects the PJRT/XLA backend and may require a PJRT plugin path via `ANTFLY_INFERENCE_XLA_PLUGIN`, `ANTFLY_INFERENCE_PJRT_PLUGIN`, `PJRT_PLUGIN_PATH`, or `PJRT_PLUGIN`. `webgpu` selects the Wasm/WebGPU backend in Wasm builds; pair it with `mode: "compiled"` on generation requests to request WebGPU graph partition execution.
 pub const InferenceModelBackend = enum {
     auto,
@@ -36227,6 +36354,7 @@ pub const InferenceModelKind = enum {
     classifier,
     rewriter,
     reader,
+    memory_module,
     transcriber,
     extractor,
 
@@ -36239,6 +36367,7 @@ pub const InferenceModelKind = enum {
             .classifier => "classifier",
             .rewriter => "rewriter",
             .reader => "reader",
+            .memory_module => "memory_module",
             .transcriber => "transcriber",
             .extractor => "extractor",
         };
@@ -36258,6 +36387,7 @@ pub const InferenceModelKind = enum {
             .{ "classifier", .classifier },
             .{ "rewriter", .rewriter },
             .{ "reader", .reader },
+            .{ "memory_module", .memory_module },
             .{ "transcriber", .transcriber },
             .{ "extractor", .extractor },
         });
@@ -36289,6 +36419,8 @@ pub const InferenceModelsResponse = struct {
     generators: std.json.ArrayHashMap(InferenceModelInfo),
     /// Available Seq2Seq rewriter models from models_dir/rewriters/
     rewriters: std.json.ArrayHashMap(InferenceModelInfo),
+    /// Independently installed memory module checkpoints
+    memory_modules: ?std.json.ArrayHashMap(InferenceModelInfo) = null,
     /// Available reader/OCR models from models_dir/readers/
     readers: std.json.ArrayHashMap(InferenceModelInfo),
     /// Available transcriber/speech-to-text models from models_dir/transcribers/
@@ -36308,6 +36440,7 @@ pub const InferenceModelsResponse = struct {
         .{ "deciders", "deciders", false },
         .{ "generators", "generators", false },
         .{ "rewriters", "rewriters", false },
+        .{ "memory_modules", "memory_modules", true },
         .{ "readers", "readers", false },
         .{ "transcribers", "transcribers", false },
     };
@@ -36348,6 +36481,10 @@ pub const InferenceModelsResponse = struct {
         try jw.write(self.generators);
         try jw.objectField("rewriters");
         try jw.write(self.rewriters);
+        if (self.memory_modules) |value| {
+            try jw.objectField("memory_modules");
+            try jw.write(value);
+        }
         try jw.objectField("readers");
         try jw.write(self.readers);
         try jw.objectField("transcribers");
@@ -44507,6 +44644,60 @@ pub const MemoryLineageHead = struct {
 pub const MemoryLineageRevert = struct {
     checkpoint: []const u8,
     expected_revision: u64,
+};
+
+pub const MemoryModuleCitation = struct {
+    /// Zero-based index into hits.
+    hit_index: i64,
+    field: []const u8,
+    start_byte: i64,
+    end_byte: i64,
+    text: []const u8,
+};
+
+/// Use a trained memory module for the final answer from ranked passages. The step generator selects the Antfly decoder. The module and embedder must be installed on the same inference worker. The field must contain the original passage text on the authorized hits.
+pub const MemoryModuleConfig = struct {
+    model: []const u8,
+    embedder: []const u8,
+    field: []const u8,
+    read_mode: ?[]const u8 = null,
+    max_tokens: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", false },
+        .{ "embedder", "embedder", false },
+        .{ "field", "field", false },
+        .{ "read_mode", "read_mode", true },
+        .{ "max_tokens", "max_tokens", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("model");
+        try jw.write(self.model);
+        try jw.objectField("embedder");
+        try jw.write(self.embedder);
+        try jw.objectField("field");
+        try jw.write(self.field);
+        if (self.read_mode) |value| {
+            try jw.objectField("read_mode");
+            try jw.write(value);
+        }
+        if (self.max_tokens) |value| {
+            try jw.objectField("max_tokens");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const MemoryObservationRequest = struct {
@@ -55273,6 +55464,8 @@ pub const ResearchReportSection = struct {
 
 /// Configuration for researchers. Every researcher is a bounded retrieval agent run over the request's authorized queries. `tools` narrows the top-level tools policy and cannot widen it.
 pub const ResearchRetrievalStepConfig = struct {
+    /// Generate each finding from ranked passages. Unsupported findings remain evidence gaps.
+    memory_module: ?MemoryModuleConfig = null,
     /// Generator for researchers. Defaults to the top-level generator.
     generator: ?GeneratorConfig = null,
     /// Chain of generators for researchers.
@@ -55286,6 +55479,7 @@ pub const ResearchRetrievalStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "memory_module", "memory_module", true },
         .{ "generator", "generator", true },
         .{ "chain", "chain", true },
         .{ "instructions", "instructions", true },
@@ -55303,6 +55497,10 @@ pub const ResearchRetrievalStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.memory_module) |value| {
+            try jw.objectField("memory_module");
+            try jw.write(value);
+        }
         if (self.generator) |value| {
             try jw.objectField("generator");
             try jw.write(value);
@@ -57482,6 +57680,8 @@ pub const RetrievalAgentResult = struct {
     incomplete_details: ?IncompleteDetails = null,
     /// Token usage and resource statistics from this execution
     usage: ?RetrievalAgentUsage = null,
+    /// Supporting UTF-8 spans in the returned source fields, with exclusive end offsets.
+    memory_citations: ?[]const MemoryModuleCitation = null,
     /// Retrieved query hits
     hits: []const QueryHit,
     /// Shared bounded-agent execution trace for this retrieval run.
@@ -57528,6 +57728,7 @@ pub const RetrievalAgentResult = struct {
         .{ "status", "status", false },
         .{ "incomplete_details", "incomplete_details", true },
         .{ "usage", "usage", true },
+        .{ "memory_citations", "memory_citations", true },
         .{ "hits", "hits", false },
         .{ "steps", "steps", true },
         .{ "strategy_used", "strategy_used", true },
@@ -57582,6 +57783,10 @@ pub const RetrievalAgentResult = struct {
         }
         if (self.usage) |value| {
             try jw.objectField("usage");
+            try jw.write(value);
+        }
+        if (self.memory_citations) |value| {
+            try jw.objectField("memory_citations");
             try jw.write(value);
         }
         try jw.objectField("hits");

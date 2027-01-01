@@ -56,6 +56,7 @@ fn tinyConfig(a: std.mem.Allocator) !model.Config {
 }
 
 test "gliner boundary device admission separates transfer and query chunk budgets" {
+    try built_architectures.skipUnless(.gliner);
     const config = try tinyConfig(std.testing.allocator);
     const input = device.Input{ .batch = 2, .text_length = 7, .queries = 3, .text_states = @ptrFromInt(8), .query_states = @ptrFromInt(16), .text_lengths = &.{ 7, 3 }, .query_mask = &.{ true, true, true, true, false, true } };
     const plan = try device.plan(&config, input, .{ .query_chunk = 2 });
@@ -85,6 +86,7 @@ fn failedPrepare(a: std.mem.Allocator, cb: *const ops.ComputeBackend, config: *c
 }
 
 test "gliner boundary device rejects fallback and cleans failed preparation allocations" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const config = try tinyConfig(a);
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -97,6 +99,10 @@ test "gliner boundary device rejects fallback and cleans failed preparation allo
     const queries = try cb.fromFloat32Shape(&(@as([2 * 3 * 32]f32, @splat(0))), &.{ 2, 3, 32 });
     defer cb.free(queries);
     const input = device.Input{ .batch = 2, .text_length = 7, .queries = 3, .text_states = text, .query_states = queries, .text_lengths = &.{ 7, 3 }, .query_mask = &.{ true, true, true, true, false, true } };
+    // Native has the boundary entries; a backend without them is refused.
+    var bare = cb.vtable.*;
+    inline for (.{ "boundaryUpload", "boundaryWeight", "boundaryActivation", "boundaryLinear", "boundaryKernel", "relativeBoundaryAttention" }) |field| @field(bare, field) = null;
+    cb.vtable = &bare;
     try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, device.prepare(&cb, a, &config, input, .{}));
     try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, cb.boundaryActivation(&.{ .input = text }));
     // Backend-independent rejection after owner construction proves that
@@ -129,3 +135,5 @@ pub fn loadMetalWeights(a: std.mem.Allocator, fixture: *const parity.TensorFixtu
     }
     return store;
 }
+
+const built_architectures = @import("../../architectures/built.zig");

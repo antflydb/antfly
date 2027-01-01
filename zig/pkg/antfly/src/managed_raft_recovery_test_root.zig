@@ -37,6 +37,8 @@ test {
     _ = @import("metadata/sql/relation_lifecycle/hidden_lifetimes.zig");
     _ = @import("api/relational_fk_generation_publication.zig");
     _ = @import("api/kernel_owner_source.zig");
+    _ = @import("api/status_source.zig");
+    _ = @import("system_catalog/operation_policy.zig");
     _ = @import("system_catalog/server_call.zig");
     _ = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
     _ = @import("metadata/sql/relation_lifecycle/target_images.zig");

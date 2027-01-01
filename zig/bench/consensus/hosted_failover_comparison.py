@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -12,6 +13,8 @@ import time
 from collections import Counter
 from pathlib import Path
 from statistics import median
+
+from voter_resources import APPEND_SYNC_TRACE
 
 HARNESS = Path(__file__).with_name("hosted_catalog_recovery.py").resolve()
 PROFILES = (
@@ -104,6 +107,23 @@ def verify_voter_counts(resources, profile):
                 )
 
 
+def verify_append_sync(samples, profile):
+    for role in ("data", "metadata", "cluster"):
+        # A data-voter crash does not drive any catalog mutations.
+        minimum = 0 if role == "metadata" and profile == "public_voter_crash" else 1
+        if (
+            samples[role].get("append_sync_calls", -1) < minimum
+            or samples[role].get("append_sync_ns", -1) < minimum
+        ):
+            raise ValueError(f"Missing native append sync samples for {role}")
+    for field in ("append_sync_calls", "append_sync_ns"):
+        if (
+            samples["cluster"][field]
+            != samples["data"][field] + samples["metadata"][field]
+        ):
+            raise ValueError(f"Inconsistent cluster {field}")
+
+
 def verify(rows, engine, profile, pairs=25, payload_bytes=0):
     expected_operations = 16 * pairs
 
@@ -120,6 +140,15 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
         measured = phase(profile)
     else:
         measured = phase("steady")
+    # A complete cold history alone cannot prove which guarantees the
+    # clients requested. Check all profiles against the same contract.
+    if (
+        measured.get("write_sync_level") != "write"
+        or measured.get("read_consistency") != "read_index"
+    ):
+        raise ValueError(
+            f"{profile} requires write acknowledgments and read_index reads"
+        )
     if not (
         measured["data_backend"] == measured["metadata_backend"] == engine
         and measured["default_full_text"]
@@ -293,6 +322,8 @@ def trial_metrics(profile, measured, storage):
                 "sampled_cpu_s",
                 "sampled_peak_rss_bytes",
                 "sampled_peak_threads",
+                "append_sync_calls",
+                "append_sync_ns",
             ):
                 if field in samples[role]:
                     metrics[f"{role}_{field}"] = samples[role][field]
@@ -303,6 +334,8 @@ def trial_metrics(profile, measured, storage):
         "threads_at_peak_rss",
         "sampled_disk_read_bytes",
         "sampled_disk_write_bytes",
+        "append_sync_calls",
+        "append_sync_ns",
     ):
         if key in resources:
             metrics[key] = resources[key]
@@ -396,6 +429,11 @@ def main():
         "output", type=Path, help="New directory for trial logs and report"
     )
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument(
+        "--trace-append-sync",
+        action="store_true",
+        help="Run a separate diagnostic comparison measuring native LSM append file syncs",
+    )
     parser.add_argument("--profile", choices=PROFILES, help="Run one matched profile")
     parser.add_argument("--pairs-per-client", type=int, default=25)
     parser.add_argument(
@@ -426,6 +464,9 @@ def main():
     if binary.name != "antfly" or options.rounds < 1:
         parser.error("Expected the combined antfly binary and at least one round")
     expected = digest(binary)
+    # Never silently instrument a baseline comparison through the caller's
+    # environment. Trace output itself adds log traffic to the workload.
+    env = {**os.environ, APPEND_SYNC_TRACE: "1" if options.trace_append_sync else "0"}
     output = options.output.resolve()
     output.mkdir(parents=True)
     trials = []
@@ -459,6 +500,7 @@ def main():
                 ):
                     subprocess.run(
                         command + ["--root", root],
+                        env=env,
                         check=True,
                         stdout=stream,
                         stderr=subprocess.STDOUT,
@@ -478,6 +520,8 @@ def main():
                     options.pairs_per_client,
                     options.crash_payload_bytes,
                 )
+                if options.trace_append_sync:
+                    verify_append_sync(measured["voter_resources"], profile)
                 if profile in catalogs:
                     catalogs[profile][engine].append(
                         (label, measured["catalog_creates"])
@@ -503,6 +547,7 @@ def main():
         json.dumps(
             {
                 "binary_sha256": expected,
+                "trace_append_sync": options.trace_append_sync,
                 "trial_medians": summary,
                 "catalog_totals": {
                     profile: {

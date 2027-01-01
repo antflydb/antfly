@@ -675,91 +675,6 @@ class SchedulingAndParsingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "collect-only"):
             benchmark.resolve_antfly_execution_profile(enforced_args, fixture, {})
 
-    def test_versioned_flash_splitk_profile_is_explicit_locked_and_collect_only(
-        self,
-    ) -> None:
-        fixture = benchmark.load_fixture(FIXTURE)
-        namespace = argparse.Namespace(
-            backend="cuda",
-            output_tokens=300,
-            antfly_env=[],
-            antfly_server_prefix="",
-            llama_server_prefix="",
-            enforce_performance=False,
-            cuda_execution_profile="gemma4-e2b-sm89-flash-splitk-v1",
-        )
-        profile = benchmark.resolve_antfly_execution_profile(namespace, fixture, {})
-        self.assertEqual(
-            "antfly.gemma4_e2b_sm89_flash_splitk_online_server.v1", profile["name"]
-        )
-        for name, value in benchmark.GEMMA4_E2B_SM89_FLASH_COMMON_ENV.items():
-            self.assertEqual(value, profile["effective_env"][name])
-            self.assertEqual("reviewed_versioned_profile", profile["sources"][name])
-        self.assertEqual(
-            "required-splitk-online-sm89",
-            profile["effective_env"]["ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE"],
-        )
-        self.assertEqual(
-            "1",
-            profile["effective_env"]["ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL"],
-        )
-        self.assertEqual(
-            "0",
-            profile["effective_env"][
-                "ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16"
-            ],
-        )
-        self.assertEqual(
-            "0", profile["effective_env"]["ANTFLY_INFERENCE_CUDA_RMS_NORM_BF16_MIRROR"]
-        )
-        self.assertEqual(
-            "0", profile["effective_env"]["ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16"]
-        )
-        self.assertEqual(
-            "2400",
-            profile["effective_env"]["ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY"],
-        )
-        self.assertEqual(19_000, profile["server_budget_mb"]["backend"])
-        self.assertEqual(
-            "decode-splitk-online-sm89", profile["route_contract"]["decode"]["route"]
-        )
-
-        for environment, override in (
-            ({"ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0"}, []),
-            ({}, ["ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE=off"]),
-            ({"ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2432"}, []),
-        ):
-            with self.subTest(environment=environment, override=override):
-                changed = argparse.Namespace(**vars(namespace))
-                changed.antfly_env = override
-                with self.assertRaisesRegex(
-                    ValueError, "locked CUDA execution profile forbids overriding"
-                ):
-                    benchmark.resolve_antfly_execution_profile(
-                        changed, fixture, environment
-                    )
-
-        for environment, override in (
-            ({"ANTFLY_UNREVIEWED_CUDA_TUNING": "1"}, []),
-            ({}, ["ANTFLY_UNREVIEWED_CUDA_TUNING=1"]),
-        ):
-            with self.subTest(
-                unreviewed_environment=environment, unreviewed_override=override
-            ):
-                changed = argparse.Namespace(**vars(namespace))
-                changed.antfly_env = override
-                with self.assertRaisesRegex(
-                    ValueError, "forbids unreviewed environment variable"
-                ):
-                    benchmark.resolve_antfly_execution_profile(
-                        changed, fixture, environment
-                    )
-
-        enforced = argparse.Namespace(**vars(namespace))
-        enforced.enforce_performance = True
-        with self.assertRaisesRegex(ValueError, "collect-only"):
-            benchmark.resolve_antfly_execution_profile(enforced, fixture, {})
-
     def test_cuda_gqa_prefill_telemetry_parser_requires_exact_active_route(
         self,
     ) -> None:
@@ -856,39 +771,6 @@ class SchedulingAndParsingTests(unittest.TestCase):
         self.assertEqual(
             contract["routes_by_head_dim"], observation["routes_by_head_dim"]
         )
-        self.assertEqual(0, telemetry["fallback_count"])
-        self.assertEqual(0, telemetry["rejected_count"])
-
-    def test_cuda_splitk_decode_telemetry_enforces_required_profile_and_both_head_dims(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            log_path = pathlib.Path(temporary) / "server.log"
-            log_path.write_text(
-                "info: cuda_gqa_decode_profile: status=configured "
-                "profile=required-splitk-online-sm89 source=canonical\n"
-                "info: cuda_gqa_decode_profile: status=active "
-                "profile=required-splitk-online-sm89 route=decode-splitk-online-sm89 "
-                "reason=qualified-contract head_dim=256\n"
-                "info: cuda_gqa_decode_profile: status=active "
-                "profile=required-splitk-online-sm89 route=decode-splitk-online-sm89 "
-                "reason=qualified-contract head_dim=512\n",
-                encoding="utf-8",
-            )
-            telemetry = benchmark.parse_cuda_gqa_decode_telemetry(log_path)
-        contract = benchmark.CUDA_EXECUTION_PROFILES["gemma4-e2b-sm89-flash-splitk-v1"][
-            "route_contract"
-        ]["decode"]
-        observation = benchmark.cuda_gqa_decode_route_observation(telemetry, contract)
-        self.assertEqual(
-            ["required-splitk-online-sm89"], telemetry["configured_profiles"]
-        )
-        self.assertEqual("decode-splitk-online-sm89", observation["route"])
-        # Server logs are bounded route observations, not CLI launch counters:
-        # one active event is retained for each qualified head dimension.
-        self.assertEqual(2, telemetry["active_count"])
-        self.assertEqual(2, observation["active_count"])
-        self.assertEqual([256, 512], observation["gemma4_head_dims"])
         self.assertEqual(0, telemetry["fallback_count"])
         self.assertEqual(0, telemetry["rejected_count"])
 

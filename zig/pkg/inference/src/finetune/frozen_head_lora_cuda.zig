@@ -168,7 +168,7 @@ pub const Trainer = struct {
             .blas = blas,
             .optimizer = try slots.Update.init(allocator),
             .math = try TrainingMath.init(ctx),
-            .norm_plan = .{ .enabled = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_CUDA_TRAIN_NORM_REPLAY", false) },
+            .norm_plan = .{ .enabled = false },
             .head = head,
             .hidden = hidden,
             .vocab = vocab,

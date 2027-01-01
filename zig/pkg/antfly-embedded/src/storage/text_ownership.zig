@@ -23,11 +23,9 @@ pub const Scope = struct {
     range: ByteRange,
     members: bool,
 
-    pub fn contains(self: Scope, alloc: Allocator, key: []const u8) !bool {
+    pub fn contains(self: Scope, key: []const u8) !bool {
         if (self.members and (keys.isChunkArtifactRecordKey(key) or keys.isDocumentUnitArtifactRecordKey(key) or keys.isAssetArtifactKey(key))) {
-            const owner = (try keys.decodeDocumentComponentAlloc(alloc, key)) orelse return error.InvalidSegment;
-            defer alloc.free(owner);
-            return self.range.contains(owner);
+            return keys.documentComponentInRange(key, self.range.start, self.range.end) orelse error.InvalidSegment;
         }
         return self.range.contains(key);
     }

@@ -248,6 +248,7 @@ fn classificationRow(logits: []const f32, batch: usize, width: usize, index: usi
 }
 
 test "boundary window classification selects the correct padded batch row" {
+    try built_architectures.skipUnless(.gliner);
     const logits = [_]f32{ 9, -2, 0, -3, 8, 0 };
     try std.testing.expectEqualSlices(f32, &.{ -3, 8, 0 }, try classificationRow(&logits, 2, 3, 1));
     try std.testing.expectError(error.InvalidBoundaryScorerOutput, classificationRow(&logits, 2, 2, 1));
@@ -827,7 +828,7 @@ fn prepareTokenizedWindows(allocator: Allocator, tokenizer: Tokenizer, item: *co
 fn prepareWindowGroup(backend: compute.BackendKind, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, item: *const wire.Item, planned: *const PreparedDocument, start: usize, maximum: usize) !processor.PreparedBatch {
     _ = tokenizer;
     var count = @min(maximum, planned.options.processor.max_batch_items, planned.engine_options.limits.max_batch, planned.options.pipeline.head_limits.max_batch, planned.options.pipeline.task_limits.math.max_batch);
-    if (backend == .metal or backend == .cuda) count = @min(count, planned.options.device.head.max_batch);
+    if (backend == .native or backend == .metal or backend == .cuda) count = @min(count, planned.options.device.head.max_batch);
     if (count == 0) return error.ResourceLimitExceeded;
     while (true) {
         try check(planned.options);
@@ -842,8 +843,8 @@ fn prepareWindowGroup(backend: compute.BackendKind, allocator: Allocator, config
             return err;
         };
         const admitted = switch (backend) {
-            .native, .wasm => checkNativeGroup(config, &prepared, planned.engine_options, planned.options.pipeline.head_limits),
-            .metal, .cuda => checkDeviceGroup(allocator, config, &prepared, item, planned.device_options),
+            .wasm => checkNativeGroup(config, &prepared, planned.engine_options, planned.options.pipeline.head_limits),
+            .native, .metal, .cuda => checkDeviceGroup(allocator, config, &prepared, item, planned.device_options),
             else => error.UnsupportedGlinerBoundaryBackend,
         };
         admitted catch |err| {
@@ -966,7 +967,7 @@ fn encodeGroup(
 ) !pipeline.WindowResult {
     if (compiled_session) |session| return @import("../pipelines/gliner_boundary_program.zig").runWindows(session, allocator, output_allocator, config, prepared, schemas, pipeline_options, engine_options);
     return switch (cb.kind()) {
-        .native, .wasm => native: {
+        .wasm => native: {
             var encoded = try engine.encodeNative(cb, allocator, config, prepared, engine_options);
             defer encoded.deinit();
             var headed: ?head.Result = if (prepared.query_width > 0) try head.forwardNative(cb, allocator, config, encoded.asHeadInput(control), head_limits) else null;
@@ -974,7 +975,7 @@ fn encodeGroup(
             var scorer = pipeline.scoring.NativeContext{ .cb = cb, .config = config, .prepared = prepared, .core = .{ .text_states = encoded.text_states, .query_states = encoded.query_states, .classification_states = encoded.classification_states, .text_lengths = encoded.text_lengths }, .scores = if (headed) |*value| value else null };
             break :native try pipeline.runScoredWindows(output_allocator, config, prepared, schemas, if (headed) |*value| pipeline.scoring.CandidateScoreView.fromNative(value) else null, scorer.scorer(), pipeline_options, &.{});
         },
-        .metal, .cuda => (try device_request.runWindowsWithOutputAllocator(cb, allocator, output_allocator, config, prepared, schemas, device_options)).outputs,
+        .native, .metal, .cuda => (try device_request.runWindowsWithOutputAllocator(cb, allocator, output_allocator, config, prepared, schemas, device_options)).outputs,
         else => return error.UnsupportedGlinerBoundaryBackend,
     };
 }
@@ -1087,6 +1088,9 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
         start += n;
         if (start == group_end) group_index += 1;
     }
+    // The last completed window is a cut too: a request cancelled during
+    // the final group stops before merging.
+    try check(options);
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     observation.emit(options.observer, .{ .phase = .merging });
@@ -1097,6 +1101,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
 }
 
 test "boundary qualification default document work admits the full encoder context" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const config_bytes = try fixtures.fixtureBytes(a, "models/base/config.json");
@@ -1115,6 +1120,7 @@ test "boundary qualification default document work admits the full encoder conte
 }
 
 test "gliner boundary long executor profile includes effective caps and excludes callback addresses" {
+    try built_architectures.skipUnless(.gliner);
     const Cancel = struct {
         fn check(_: ?*anyopaque) !void {
             return error.Cancelled;
@@ -1142,6 +1148,7 @@ test "gliner boundary long executor profile includes effective caps and excludes
 }
 
 test "gliner boundary long executor profile excludes browser encoder execution scope" {
+    try built_architectures.skipUnless(.gliner);
     const Host = struct {
         fn enter(_: *anyopaque) void {}
     };
@@ -1156,6 +1163,7 @@ test "gliner boundary long executor profile excludes browser encoder execution s
 }
 
 test "gliner boundary long executor profile preserves declared policy across workspace growth" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"profile","schema":{"entities":["person"]},"inputs":[{"content":"Ada"}]}
@@ -1176,6 +1184,7 @@ test "gliner boundary long executor profile preserves declared policy across wor
 }
 
 test "gliner boundary long executor declared evidence cap preserves backing OOM and releases partial allocations" {
+    try built_architectures.skipUnless(.gliner);
     var terminal: EvidenceAllocationFailure = null;
     var budget = BoundedAllocator{ .backing = std.testing.allocator, .limit = 64, .failure_context = &terminal, .allocation_failed = observeEvidenceAllocation };
     const a = budget.allocator();
@@ -1207,6 +1216,7 @@ test "gliner boundary long executor declared evidence cap preserves backing OOM 
 }
 
 test "gliner boundary long executor word splitter binds inference and window identities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"entities":["person"]},"inputs":[{"content":"東京 京都"},{"content":"東京 京都","options":{"word_splitter":"whitespace"}},{"content":"東京 京都","options":{"word_splitter":"char"}}]}
@@ -1237,11 +1247,13 @@ test "gliner boundary long executor word splitter binds inference and window ide
 }
 
 test "gliner boundary long executor pinned small one-window task parity and global admission" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     try testPinnedSmallWindows(directory, false);
 }
 
 test "gliner boundary long executor pinned small Metal one-window task parity and global admission" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     try testPinnedSmallWindows(directory, true);
@@ -1419,6 +1431,7 @@ fn exerciseFakeMerge(a: Allocator, mode: FakeMergeMode) !void {
 }
 
 test "gliner boundary long executor fake windows preserve global decisions ownership and atomic limits" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]FakeMergeMode{ .success, .output_limit, .cancelled, .exhausted }) |mode| try exerciseFakeMerge(std.testing.allocator, mode);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseFakeMerge, .{FakeMergeMode.success});
 }
@@ -1426,6 +1439,7 @@ test "gliner boundary long executor fake windows preserve global decisions owner
 // The current Zig arena can reject a larger speculative resize then try a
 // smaller fresh node. This is a real allocator path, not a manually set denial.
 test "gliner boundary long executor evidence terminal allocation preserves backing failure after speculative resize" {
+    try built_architectures.skipUnless(.gliner);
     var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
     var terminal: EvidenceAllocationFailure = null;
     var budget = BoundedAllocator{ .backing = fail.allocator(), .limit = 2048, .failure_context = &terminal, .allocation_failed = observeEvidenceAllocation };
@@ -1446,6 +1460,7 @@ test "gliner boundary long executor evidence terminal allocation preserves backi
 // A fixed whole-request byte ceiling also constrains retained decoder evidence
 // and is sensitive to platform allocation layout; it cannot isolate this retry.
 test "gliner boundary long executor adaptive group shrink recovers from injected encode-phase OutOfMemory" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const factory = @import("../architectures/session_factory.zig");
@@ -1522,6 +1537,7 @@ test "gliner boundary long executor adaptive group shrink recovers from injected
 }
 
 test "gliner boundary long executor adaptive group shrink strictly decreases and always reaches one" {
+    try built_architectures.skipUnless(.gliner);
     // The core correctness property of the OutOfMemory retry in the group
     // execution loop: starting from any group size, repeatedly halving
     // (rounding up) strictly decreases the group and reaches exactly 1 in a
@@ -1542,6 +1558,7 @@ test "gliner boundary long executor adaptive group shrink strictly decreases and
 }
 
 test "gliner boundary long executor evidence terminal allocation retains declared memory limit" {
+    try built_architectures.skipUnless(.gliner);
     var terminal: EvidenceAllocationFailure = null;
     var budget = BoundedAllocator{ .backing = std.testing.allocator, .limit = 64, .failure_context = &terminal, .allocation_failed = observeEvidenceAllocation };
     defer std.debug.assert(budget.live == 0);
@@ -1553,3 +1570,5 @@ test "gliner boundary long executor evidence terminal allocation retains declare
     try std.testing.expectEqual(error.MemoryBudgetExceeded, evidenceAllocationError(terminal, actual));
     try std.testing.expectEqual(error.OutOfMemory, evidenceAllocationError(null, error.OutOfMemory));
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -36,7 +36,7 @@
 #          Decider fast path, in their own directory (not in the vLLM venv).
 # decider  Decider Flash v1.2 at the pinned revision into the model store,
 #          its BF16 GGUF with llama.cpp's converter, and the llama.cpp
-#          benchmark of ../glide/bench_decider_llama.cpp. Read the snapshot's
+#          benchmark of ../decider/bench_decider_llama.cpp. Read the snapshot's
 #          source/ before running it: decider_reference.sh imports it.
 # inkling  The NVFP4 GGUF of Inkling 2 Mini for llama.cpp (17.6 GB).
 # whispercpp-cuda  whisper.cpp v1.9.6 (the Macs' release) with CUDA for the
@@ -86,7 +86,7 @@ decider() {
   W=${WORK:-$PWD/decider-reference}; mkdir -p "$W"
   L=$R/llama.cpp-build/bin
   [ -x "$W/bench-llama" ] || g++ -O3 -std=c++17 -I"$R/llama.cpp/include" -I"$R/llama.cpp/ggml/include" -I"$R/llama.cpp/vendor" \
-    "$here/../glide/bench_decider_llama.cpp" -L"$L" -Wl,-rpath,"$L" -lllama -o "$W/bench-llama"
+    "$here/../decider/bench_decider_llama.cpp" -L"$L" -Wl,-rpath,"$L" -lllama -o "$W/bench-llama"
   echo "export GGUF=$g"
 }
 inkling() {

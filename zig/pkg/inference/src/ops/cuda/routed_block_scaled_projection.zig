@@ -40,6 +40,8 @@ const min_grouped_bf16_ffn_rows = 8;
 const routes_per_group = 8;
 const routes_per_wide_group = 32;
 const routes_per_large_group = 64;
+/// Columns of the wide NVFP4 expert tile (`project_nvfp4_wide_expert_tile`).
+const wide_tile_columns = 128;
 const route_group_threads = 256;
 const wide_route_group_threads = 128;
 
@@ -161,13 +163,14 @@ fn validate(r: Request) !void {
     try buffer.validateRegions(7, .{ r.activation, r.activation_block_scale, r.weight, r.weight_block_scale, r.expert_ids, r.row_outer_scale, r.output }, lengths, .{ 1, 1, 1, 1, 4, 4, 2 }, 6);
 }
 
-fn sm120(ctx: *const Context) bool {
+/// The image is compute_120f PTX: the block-scaled m16n8k64 MMA family.
+fn blockScaledMmaIsa(ctx: *const Context) bool {
     return ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
 }
 
 fn supportsMatvec(ctx: *const Context, r: Request) bool {
     const fp4 = r.format == .nvfp4;
-    if (!sm120(ctx) or r.out_dim % 16 != 0 or
+    if (!blockScaledMmaIsa(ctx) or r.out_dim % 16 != 0 or
         r.in_dim % @as(u32, if (fp4) 64 else 32) != 0) return false;
     if (r.interleaved and r.weight.ptr % 16 != 0) return false;
     const packed_addresses = r.activation.ptr | r.weight.ptr;
@@ -409,6 +412,9 @@ pub const Module = struct {
     program: Program = .{},
     matvec: Matvec = .{},
     use_single_route: bool = false,
+    /// Keep the 64-column NVFP4 expert tiles: the frozen originals the wide
+    /// tile is qualified against bit for bit.
+    use_narrow_expert_tiles: bool = false,
 
     pub fn deinit(self: *Module, ctx: *Context) void {
         self.matvec.deinit(ctx);
@@ -481,11 +487,11 @@ pub const Module = struct {
             return;
         }
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &addresses[4], &addresses[5], &addresses[6], &width, &repeat, &experts };
-        if (fp4 and sm120(ctx)) {
+        if (fp4 and blockScaledMmaIsa(ctx)) {
             try self.matvec.init(ctx);
             const share = !self.use_single_route and r.repeat > 1 and r.activation.ptr % @alignOf(u64) == 0;
             try self.matvec.launch(ctx, if (share) .quantize_nvfp4_routes else .quantize_nvfp4, if (share) r.input_rows else output_rows, 1, 256, &args);
-        } else if (!fp4 and !self.use_single_route and sm120(ctx) and r.input_rows >= min_grouped_input_rows and r.activation.ptr % @alignOf(u32) == 0) {
+        } else if (!fp4 and !self.use_single_route and blockScaledMmaIsa(ctx) and r.input_rows >= min_grouped_input_rows and r.activation.ptr % @alignOf(u32) == 0) {
             try self.matvec.init(ctx);
             try self.matvec.launch(ctx, .quantize_mxfp8_routes, r.input_rows, 1, threads, &args);
         } else {
@@ -499,7 +505,7 @@ pub const Module = struct {
     pub fn interleaveWeights(self: *Module, ctx: *Context, weights: *PackedWeights, format: Format, k: u32, n: u32, experts: u32) !void {
         if (format == .q8_0) return error.UnsupportedWeightFormat;
         const group: u32 = if (format == .nvfp4) 64 else 32;
-        if (weights.interleaved or !sm120(ctx) or k == 0 or k % group != 0 or n == 0 or n % 16 != 0 or experts == 0) return;
+        if (weights.interleaved or !blockScaledMmaIsa(ctx) or k == 0 or k % group != 0 or n == 0 or n % 16 != 0 or experts == 0) return;
         if (weights.values.borrowed or weights.scales.borrowed) return error.InvalidShape;
         const groups = try std.math.mul(u32, n / 16, experts);
         const tile_count: usize = try std.math.mul(usize, groups, k / group);
@@ -551,9 +557,15 @@ pub const Module = struct {
                 const fp4 = r.format == .nvfp4;
                 const pipelined = r.use_pipelined_projection and fp4 and grouped.width == routes_per_large_group and
                     r.rows >= 8192 and r.out_dim % 64 == 0 and (r.activation.ptr | r.weight.ptr | r.output.ptr) % 16 == 0;
-                const banded = pipelined and ctx.info.compute_minor == 1 and r.in_dim == 1152 and r.out_dim == 2304;
+                // A tuned schedule for this shape, measured on the GB10
+                // (SM 12.1), the one SM 12.x part we have; keyed on shape.
+                const banded = pipelined and r.in_dim == 1152 and r.out_dim == 2304;
+                // The wide tile: the same products over 128 columns, so each
+                // expert's weights and each route's activation are read by
+                // half as many blocks.
+                const wide = banded and r.out_dim % wide_tile_columns == 0 and !self.use_narrow_expert_tiles;
                 const more_columns = grouped.width == routes_per_large_group and r.out_dim % 32 == 0;
-                const entry: Matvec.Entry = if (banded) .nvfp4_routes64_cols64_band16 else if (pipelined) .nvfp4_routes64_cols64_pipelined else switch (grouped.width) {
+                const entry: Matvec.Entry = if (wide) .nvfp4_routes64_cols128_band16 else if (banded) .nvfp4_routes64_cols64_band16 else if (pipelined) .nvfp4_routes64_cols64_pipelined else switch (grouped.width) {
                     routes_per_group => if (fp4) .nvfp4_routes8 else .mxfp8_routes8,
                     routes_per_wide_group => if (fp4) .nvfp4_routes32 else .mxfp8_routes32,
                     routes_per_large_group => if (more_columns)
@@ -564,7 +576,7 @@ pub const Module = struct {
                 };
                 var count = grouped.count.ptr;
                 var grouped_args = args ++ [_]?*anyopaque{&count};
-                const columns: u32 = if (pipelined) 64 else if (more_columns) 32 else 16;
+                const columns: u32 = if (wide) wide_tile_columns else if (pipelined) 64 else if (more_columns) 32 else 16;
                 const block_threads: u32 = if (pipelined) 256 else threads;
                 const groups = grouped.table.len / groupBytes(grouped.width);
                 const grid_y = if (banded) std.mem.alignForward(usize, groups, 16) else groups;
@@ -592,7 +604,7 @@ pub const Module = struct {
         const fp4 = r.format == .nvfp4;
         const tile_width: u32 = if (fp4) 64 else 32;
         const scale_group: u32 = if (fp4) 16 else 32;
-        if (!sm120(ctx)) return error.UnsupportedCudaDevice;
+        if (!blockScaledMmaIsa(ctx)) return error.UnsupportedCudaDevice;
         if (!r.weights.interleaved or r.input_rows == 0 or r.repeat == 0 or r.expert_count == 0 or
             r.in_dim == 0 or r.in_dim % tile_width != 0 or r.out_dim == 0 or r.out_dim % 16 != 0)
             return error.InvalidShape;
@@ -616,7 +628,7 @@ pub const Module = struct {
         if (fp4 and r.weights.scales.ptr % 4 != 0) return error.InvalidShape;
         try self.matvec.init(ctx);
         const share_weights = grouped.table.ptr != 0;
-        const stream = !share_weights and ctx.info.compute_minor == 1 and rows == 8 and r.out_dim == 2304;
+        const stream = !share_weights and blockScaledMmaIsa(ctx) and rows == 8 and r.out_dim == 2304;
         const routing = if (share_weights) grouped.table.ptr else r.expert_ids.ptr;
         var ptrs = [_]u64{ r.output.ptr, r.input.ptr, r.weights.values.ptr, r.weights.scales.ptr, routing, r.weights.amax.ptr, r.weights.denominator.ptr };
         var k = r.in_dim;
@@ -654,7 +666,7 @@ pub const Module = struct {
     fn groupRoutes(self: *Module, ctx: *Context, r: FfnRequest, layout: FfnLayout, ids: DeviceBuffer) !GroupedRoutes {
         if (self.use_single_route or !r.gate_up.interleaved or !r.down.interleaved or layout.groups.bytes == 0 or
             (r.activation_precision != .bf16 and r.rows < min_grouped_input_rows) or
-            ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return .{};
+            !blockScaledMmaIsa(ctx)) return .{};
         const groups: GroupedRoutes = .{ .table = try layout.groups.view(r.scratch), .count = try layout.group_count.view(r.scratch), .width = layout.group_width };
         try self.matvec.init(ctx);
         var ptrs = [_]u64{ groups.table.ptr, groups.count.ptr, ids.ptr };
@@ -732,8 +744,9 @@ pub const Module = struct {
         const group_band: usize = if (fp4) 8 else 16;
         const groups = grouped.table.len / groupBytes(grouped.width);
         const grid_y = std.mem.alignForward(usize, groups, group_band);
-        const entry: Matvec.Entry = if (fp4) .nvfp4_routes64_cols64_compact8_swiglu else .mxfp8_routes64_cols48_compact8_swiglu;
-        const columns: u32 = if (fp4) 64 else 48;
+        const wide = fp4 and r.out_dim % wide_tile_columns == 0 and !self.use_narrow_expert_tiles;
+        const entry: Matvec.Entry = if (wide) .nvfp4_routes64_cols128_compact8_swiglu else if (fp4) .nvfp4_routes64_cols64_compact8_swiglu else .mxfp8_routes64_cols48_compact8_swiglu;
+        const columns: u32 = if (wide) wide_tile_columns else if (fp4) 64 else 48;
         const block_threads: u32 = if (fp4) 256 else threads;
         try self.matvec.launch(ctx, entry, r.out_dim / columns, @intCast(grid_y), block_threads, &args);
     }
@@ -741,6 +754,7 @@ pub const Module = struct {
     /// Routed FFN for checkpoint-native packed weights. Router
     /// logits are supplied in F32 by the caller's BF16 projection.
     pub fn runFfn(self: *Module, ctx: *Context, r: FfnRequest) !void {
+        if (r.format == .q8_0) return self.runQ8Ffn(ctx, r);
         const layout = try FfnLayout.plan(r);
         if (!std.math.isFinite(r.route_scale) or r.route_scale <= 0 or
             !std.math.isFinite(r.gate_cap) or r.gate_cap <= 0 or
@@ -789,7 +803,7 @@ pub const Module = struct {
         var topk = r.topk;
         const grouped = try self.groupRoutes(ctx, r, layout, ids);
         const swiglu: ?WeightedSwiGlu = if (!self.use_single_route and r.activation_precision == .bf16 and
-            r.rows == 1 and sm120(ctx) and ctx.info.compute_minor == 1)
+            r.rows == 1 and blockScaledMmaIsa(ctx))
             .{ .route_weights = route_weights, .gate_cap = r.gate_cap, .up_cap = r.up_cap }
         else
             null;
@@ -825,7 +839,7 @@ pub const Module = struct {
             .expert_count = r.experts,
         };
         const fused_gate_up = r.use_pipelined_projection and r.activation_precision == .block_scaled and
-            sm120(ctx) and ctx.info.compute_minor == 1 and grouped.width == routes_per_large_group and
+            blockScaledMmaIsa(ctx) and ctx.info.compute_minor == 1 and grouped.width == routes_per_large_group and
             layout.routed_rows >= 8192 and r.hidden == 2304 and r.intermediate == 1152 and r.topk == 8 and
             (r.gate_up.values.ptr | r.gate_up.scales.ptr) % 16 == 0;
         if (fused_gate_up) {
@@ -850,7 +864,7 @@ pub const Module = struct {
         var routed_rows = layout.routed_rows;
         var gate_cap = r.gate_cap;
         var up_cap = r.up_cap;
-        const fuse = !self.use_single_route and r.activation_precision == .block_scaled and sm120(ctx) and
+        const fuse = !self.use_single_route and r.activation_precision == .block_scaled and blockScaledMmaIsa(ctx) and
             r.rows >= min_grouped_input_rows and r.intermediate == 1152;
         if (fuse and !fused_gate_up) {
             try self.matvec.init(ctx);
@@ -888,6 +902,63 @@ pub const Module = struct {
         var combine_args = [_]?*anyopaque{ &output, &routed_output, &hidden, &rows, &topk };
         if (self.program.module == null) try self.program.init(ctx);
         try self.program.launch(ctx, .combine, (r.hidden - 1) / threads + 1, r.rows, threads, &combine_args);
+    }
+
+    /// `runFfn` over Q8_0 banks (BF16 activations, chosen routes only):
+    /// the gate/up and down projections take `antfly_routed_q8_0_projection_bf16`
+    /// (`antfly_tile.block_scaled.cuda_routed_q8_header`), between them the
+    /// weighted capped SwiGLU and after them the route sum the other formats
+    /// use. Every route computes on its own, so a row's outputs keep their
+    /// bits at any row count.
+    fn runQ8Ffn(self: *Module, ctx: *Context, r: FfnRequest) !void {
+        var plain = r;
+        plain.activation_precision = .bf16;
+        const layout = try FfnLayout.plan(plain);
+        const routes = r.selected orelse return error.InvalidShape;
+        if (!std.math.isFinite(r.gate_cap) or r.gate_cap <= 0 or !std.math.isFinite(r.up_cap) or r.up_cap <= 0) return error.InvalidShape;
+        const gate_up_values = @as(usize, r.experts) * 2 * r.intermediate * r.hidden;
+        const down_values = @as(usize, r.experts) * r.hidden * r.intermediate;
+        try buffer.validateRegions(7, .{ r.input, r.gate_up.values, r.gate_up.scales, r.down.values, r.down.scales, r.output, r.scratch }, .{
+            @as(usize, r.rows) * r.hidden * 2, gate_up_values, gate_up_values / 16, down_values, down_values / 16, @as(usize, r.rows) * r.hidden * 2, layout.bytes,
+        }, .{ 16, 16, 2, 16, 2, 2, 16 }, 6);
+        const ids = try layout.ids.view(r.scratch);
+        const route_weights = try layout.route_weights.view(r.scratch);
+        const projected = try layout.projected.view(r.scratch);
+        const activated = try layout.activated.view(r.scratch);
+        const bytes = @as(usize, layout.routed_rows) * 4;
+        if (routes.ids.len < bytes or routes.weights.len < bytes) return error.InvalidShape;
+        try ids.copyFromCurrentDevice(ctx, routes.ids, bytes);
+        try route_weights.copyFromCurrentDevice(ctx, routes.weights, bytes);
+        try self.program.init(ctx);
+        try self.projectQ8(ctx, projected, r.input, r.gate_up, ids, r.hidden, 2 * r.intermediate, r.experts, r.topk, layout.routed_rows);
+        var activation_ptrs = [3]u64{ activated.ptr, projected.ptr, route_weights.ptr };
+        var intermediate = r.intermediate;
+        var routed_rows = layout.routed_rows;
+        var gate_cap = r.gate_cap;
+        var up_cap = r.up_cap;
+        var activation_args = [_]?*anyopaque{ &activation_ptrs[0], &activation_ptrs[1], &activation_ptrs[2], &intermediate, &routed_rows, &gate_cap, &up_cap };
+        try self.program.launch(ctx, .activate, (r.intermediate - 1) / threads + 1, layout.routed_rows, threads, &activation_args);
+        try self.projectQ8(ctx, projected, activated, r.down, ids, r.intermediate, r.hidden, r.experts, 1, layout.routed_rows);
+        var output = r.output.ptr;
+        var routed_output = projected.ptr;
+        var hidden = r.hidden;
+        var rows = r.rows;
+        var topk = r.topk;
+        var combine_args = [_]?*anyopaque{ &output, &routed_output, &hidden, &rows, &topk };
+        try self.program.launch(ctx, .combine, (r.hidden - 1) / threads + 1, r.rows, threads, &combine_args);
+    }
+
+    /// `routes` rows of `[routes, n]` BF16 from Q8_0 expert weights.
+    pub fn projectQ8(self: *Module, ctx: *Context, out: DeviceBuffer, input: DeviceBuffer, weights: PackedWeights, ids: DeviceBuffer, k: u32, n: u32, experts: u32, repeat: u32, routes: u32) !void {
+        if (k == 0 or k % 32 != 0 or n == 0 or routes == 0 or routes > 65535 or repeat == 0 or experts == 0) return error.InvalidShape;
+        try self.program.init(ctx);
+        var ptrs = [_]u64{ out.ptr, input.ptr, weights.values.ptr, weights.scales.ptr, ids.ptr };
+        var kk = k;
+        var nn = n;
+        var ee = experts;
+        var rr = repeat;
+        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &kk, &nn, &ee, &rr };
+        try self.program.launch(ctx, .q8_0, (n + 3) / 4, routes, 128, &args);
     }
 
     /// Gate, up and down as three independent NVFP4 projections (see
@@ -1048,3 +1119,200 @@ pub const Module = struct {
         try self.program.launch(ctx, .combine_weighted, (r.hidden - 1) / threads + 1, r.rows, threads, &combine_args);
     }
 };
+
+/// Q8_0 expert banks for the tests: GGUF layer 23's (`ANTFLY_INKLING2_GGUF_DIR`)
+/// when set, otherwise seeded codes and scales of the same geometry.
+const Q8TestBanks = struct {
+    gate_up_values: []u8,
+    gate_up_scales: []u8,
+    down_values: []u8,
+    down_scales: []u8,
+    from_gguf: bool,
+
+    const hidden = 2304;
+    const intermediate = 1152;
+    const experts = 128;
+
+    fn init(allocator: std.mem.Allocator) !Q8TestBanks {
+        const platform = @import("antfly_platform");
+        if (platform.env.getenv("ANTFLY_INKLING2_GGUF_DIR")) |dir| {
+            const gguf_model = @import("../../architectures/inkling2_gguf.zig");
+            var manifest = try @import("../../models/manifest.zig").loadListingFromDir(allocator, dir);
+            defer manifest.deinit();
+            var model = try gguf_model.Model.openForInspection(allocator, manifest.gguf_path.?);
+            defer model.deinit();
+            var gate_up = try model.reader.projection(23, .w13, model.text);
+            defer gate_up.deinit();
+            var down = try model.reader.projection(23, .w2, model.text);
+            defer down.deinit();
+            if (gate_up.outer_scale != null) return error.TestUnexpectedResult;
+            return .{
+                .gate_up_values = try allocator.dupe(u8, gate_up.values),
+                .gate_up_scales = try allocator.dupe(u8, gate_up.scales),
+                .down_values = try allocator.dupe(u8, down.values),
+                .down_scales = try allocator.dupe(u8, down.scales),
+                .from_gguf = true,
+            };
+        }
+        var prng = std.Random.DefaultPrng.init(23);
+        const self: Q8TestBanks = .{
+            .gate_up_values = try allocator.alloc(u8, experts * 2 * intermediate * hidden),
+            .gate_up_scales = try allocator.alloc(u8, experts * 2 * intermediate * hidden / 16),
+            .down_values = try allocator.alloc(u8, experts * hidden * intermediate),
+            .down_scales = try allocator.alloc(u8, experts * hidden * intermediate / 16),
+            .from_gguf = false,
+        };
+        for ([_][]u8{ self.gate_up_values, self.down_values }) |values| for (values) |*v| {
+            v.* = @bitCast(@as(i8, @intCast(prng.random().intRangeAtMost(i32, -127, 127))));
+        };
+        for ([_][]u8{ self.gate_up_scales, self.down_scales }) |scales| for (0..scales.len / 2) |i| {
+            const scale: f16 = @floatCast(prng.random().float(f32) * 0.002 + 0.0001);
+            std.mem.writeInt(u16, scales[2 * i ..][0..2], @bitCast(scale), .little);
+        };
+        return self;
+    }
+
+    fn deinit(self: *Q8TestBanks, allocator: std.mem.Allocator) void {
+        for ([_][]u8{ self.gate_up_values, self.gate_up_scales, self.down_values, self.down_scales }) |bytes| allocator.free(bytes);
+    }
+};
+
+test "CUDA Q8_0 routed projection is bit identical to its host reference over Q8_0 experts" {
+    const build_options = @import("build_options");
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var module: Module = .{};
+    defer module.deinit(&ctx);
+    var banks = try Q8TestBanks.init(allocator);
+    defer banks.deinit(allocator);
+    const B = Q8TestBanks;
+    const description = @import("antfly_tile").block_scaled;
+    const routes = 16;
+    const ids = [routes]u32{ 0, 5, 17, 42, 63, 64, 99, 127, 3, 3, 88, 101, 12, 77, 120, 200 };
+    var prng = std.Random.DefaultPrng.init(5);
+    const input = try allocator.alloc(u16, routes * B.hidden);
+    defer allocator.free(input);
+    for (input) |*v| v.* = @truncate(@as(u32, @bitCast((prng.random().float(f32) - 0.5) * 4)) >> 16);
+    var device = struct { values: DeviceBuffer, scales: DeviceBuffer, x: DeviceBuffer, ids: DeviceBuffer, out: DeviceBuffer }{
+        .values = try DeviceBuffer.allocWithPurpose(&ctx, banks.gate_up_values.len, .command_workspace),
+        .scales = try DeviceBuffer.allocWithPurpose(&ctx, banks.gate_up_scales.len, .command_workspace),
+        .x = try DeviceBuffer.allocWithPurpose(&ctx, input.len * 2, .command_workspace),
+        .ids = try DeviceBuffer.allocWithPurpose(&ctx, routes * 4, .command_workspace),
+        .out = try DeviceBuffer.allocWithPurpose(&ctx, routes * 2 * B.intermediate * 2, .command_workspace),
+    };
+    defer inline for (.{ "values", "scales", "x", "ids", "out" }) |name| @field(device, name).free(&ctx);
+    try device.values.copyFromHost(&ctx, banks.gate_up_values);
+    try device.scales.copyFromHost(&ctx, banks.gate_up_scales);
+    try device.x.copyFromHost(&ctx, std.mem.sliceAsBytes(input));
+    try device.ids.copyFromHost(&ctx, std.mem.sliceAsBytes(&ids));
+    const n = 2 * B.intermediate;
+    // Gate/up over one input row per route (repeat 1).
+    try module.projectQ8(&ctx, device.out, device.x, .{ .values = device.values, .scales = device.scales }, device.ids, B.hidden, n, B.experts, 1, routes);
+    const got = try allocator.alloc(u16, routes * n);
+    defer allocator.free(got);
+    try device.out.copyToHost(&ctx, std.mem.sliceAsBytes(got));
+    var nonzero: usize = 0;
+    for (0..routes) |route| for (0..n) |column| {
+        const expected: u16 = if (ids[route] >= B.experts) 0 else blk: {
+            const row = @as(usize, ids[route]) * n + column;
+            const codes: []const i8 = @ptrCast(banks.gate_up_values[row * B.hidden ..][0..B.hidden]);
+            const scales: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, banks.gate_up_scales[row * (B.hidden / 16) ..][0 .. B.hidden / 16]));
+            const value = description.routedQ8Reference(input[route * B.hidden ..][0..B.hidden], codes, scales);
+            const bits: u32 = @bitCast(value);
+            break :blk @truncate((bits +% (0x7fff + ((bits >> 16) & 1))) >> 16);
+        };
+        if (expected & 0x7fff != 0) nonzero += 1;
+        try std.testing.expectEqual(expected, got[route * n + column]);
+    };
+    try std.testing.expect(nonzero > routes * n / 2);
+    std.debug.print("Q8_0 routed projection: {d} outputs bit identical to the host reference ({s} experts)\n", .{ routes * n, if (banks.from_gguf) "GGUF layer 23" else "seeded" });
+}
+
+test "CUDA Q8_0 routed FFN gives each row the bits of its one-row FFN from 1 to 8 rows" {
+    const build_options = @import("build_options");
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var module: Module = .{};
+    defer module.deinit(&ctx);
+    var banks = try Q8TestBanks.init(allocator);
+    defer banks.deinit(allocator);
+    const B = Q8TestBanks;
+    const max_rows = 8;
+    const topk = 8;
+    var prng = std.Random.DefaultPrng.init(9);
+    const input = try allocator.alloc(u16, max_rows * B.hidden);
+    defer allocator.free(input);
+    for (input) |*v| v.* = @truncate(@as(u32, @bitCast((prng.random().float(f32) - 0.5) * 4)) >> 16);
+    var ids: [max_rows * topk]u32 = undefined;
+    var weights: [max_rows * topk]f32 = undefined;
+    for (&ids, &weights) |*id, *w| {
+        id.* = prng.random().uintLessThan(u32, B.experts);
+        w.* = prng.random().float(f32) * 0.3;
+    }
+    const D = DeviceBuffer;
+    var values = [_]D{
+        try D.allocWithPurpose(&ctx, banks.gate_up_values.len, .command_workspace),
+        try D.allocWithPurpose(&ctx, banks.gate_up_scales.len, .command_workspace),
+        try D.allocWithPurpose(&ctx, banks.down_values.len, .command_workspace),
+        try D.allocWithPurpose(&ctx, banks.down_scales.len, .command_workspace),
+    };
+    defer for (&values) |*v| v.free(&ctx);
+    for (&values, [_][]const u8{ banks.gate_up_values, banks.gate_up_scales, banks.down_values, banks.down_scales }) |*v, bytes| try v.copyFromHost(&ctx, bytes);
+    var x = try D.allocWithPurpose(&ctx, input.len * 2, .command_workspace);
+    defer x.free(&ctx);
+    try x.copyFromHost(&ctx, std.mem.sliceAsBytes(input));
+    var route_ids = try D.allocWithPurpose(&ctx, ids.len * 4, .command_workspace);
+    defer route_ids.free(&ctx);
+    var route_weights = try D.allocWithPurpose(&ctx, weights.len * 4, .command_workspace);
+    defer route_weights.free(&ctx);
+    try route_ids.copyFromHost(&ctx, std.mem.sliceAsBytes(&ids));
+    try route_weights.copyFromHost(&ctx, std.mem.sliceAsBytes(&weights));
+    var out = try D.allocWithPurpose(&ctx, max_rows * B.hidden * 2, .command_workspace);
+    defer out.free(&ctx);
+    var request: FfnRequest = .{
+        .format = .q8_0,
+        .input = x,
+        .logits = .{},
+        .router_bias = .{},
+        .gate_up = .{ .values = values[0], .scales = values[1] },
+        .down = .{ .values = values[2], .scales = values[3] },
+        .output = out,
+        .scratch = .{},
+        .rows = max_rows,
+        .hidden = B.hidden,
+        .intermediate = B.intermediate,
+        .experts = B.experts,
+        .topk = topk,
+        .route_scale = 1,
+        .gate_cap = 10,
+        .up_cap = 20,
+        .activation_precision = .bf16,
+        .selected = .{ .ids = route_ids, .weights = route_weights },
+    };
+    var scratch = try D.allocWithPurpose(&ctx, try ffnScratchBytes(request), .command_workspace);
+    defer scratch.free(&ctx);
+    request.scratch = scratch;
+    const many = try allocator.alloc(u16, max_rows * B.hidden);
+    defer allocator.free(many);
+    const one = try allocator.alloc(u16, B.hidden);
+    defer allocator.free(one);
+    for (1..max_rows + 1) |rows| {
+        var wide = request;
+        wide.rows = @intCast(rows);
+        try module.runFfn(&ctx, wide);
+        try out.copyToHost(&ctx, std.mem.sliceAsBytes(many[0 .. rows * B.hidden]));
+        for (0..rows) |r| {
+            var single = request;
+            single.rows = 1;
+            single.input = try x.borrowRange(r * B.hidden * 2, B.hidden * 2);
+            single.selected = .{ .ids = try route_ids.borrowRange(r * topk * 4, topk * 4), .weights = try route_weights.borrowRange(r * topk * 4, topk * 4) };
+            try module.runFfn(&ctx, single);
+            try out.copyToHost(&ctx, std.mem.sliceAsBytes(one));
+            try std.testing.expectEqualSlices(u16, one, many[r * B.hidden ..][0..B.hidden]);
+        }
+    }
+}

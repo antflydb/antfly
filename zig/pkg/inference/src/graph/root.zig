@@ -47,9 +47,8 @@ pub const backend_contracts = @import("backend_contracts.zig");
 pub const quant_kernel_compiler = @import("quant_kernel_compiler.zig");
 pub const kernel_jit = @import("kernel_jit.zig");
 pub const quant_kernel_catalog = @import("quant_kernel_catalog.zig");
-pub const quant_kernel_model_catalog = @import("quant_kernel_model_catalog.zig");
 pub const quant_recipe = @import("quant_recipe.zig");
-pub const quant_kernel_metal_renderer = @import("quant_kernel_metal_renderer.zig");
+pub const quant_kernel_metal_renderer = @import("antfly_tile").quant_metal_renderer;
 pub const quant_kernel_wgsl_renderer = @import("quant_kernel_wgsl_renderer.zig");
 pub const model_runtime = @import("../execution/model_runtime.zig");
 pub const session_decoder = @import("../execution/session_decoder.zig");
@@ -103,7 +102,7 @@ pub const metal_executor = if (build_options.enable_metal) @import("metal_execut
         return false;
     }
 
-    pub fn servesFamily(_: gpt_mod.ModelFamily) bool {
+    pub fn servesConfig(_: gpt_mod.Config) bool {
         return false;
     }
 
@@ -173,7 +172,6 @@ test {
     _ = quant_kernel_compiler;
     _ = kernel_jit;
     _ = quant_kernel_catalog;
-    _ = quant_kernel_model_catalog;
     _ = quant_kernel_metal_renderer;
     _ = quant_kernel_wgsl_renderer;
     _ = quant_recipe;

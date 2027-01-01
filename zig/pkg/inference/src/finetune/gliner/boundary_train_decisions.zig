@@ -213,6 +213,7 @@ pub fn selectPool(a: Allocator, head: model.HeadConfig, input: Input, gold: ?los
 }
 
 test "boundary training decisions select live endpoint union and explicit gold geometry" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var head = model.HeadConfig{};
     head.candidate_pool = .shared;
@@ -239,3 +240,5 @@ test "boundary training decisions select live endpoint union and explicit gold g
     defer second.deinit();
     try std.testing.expect(!std.mem.eql(u8, &result.fingerprint, &second.fingerprint));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

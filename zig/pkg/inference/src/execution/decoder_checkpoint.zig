@@ -32,7 +32,6 @@ const decoder_storage = @import("decoder_storage.zig");
 const decoder_forward = @import("decoder_forward.zig");
 const mtpProfileTimestamp = decoder_forward.profileTimestamp;
 const mtpProfileElapsedNs = decoder_forward.profileElapsedNs;
-const cudaReplayLastLogitsEnabled = decoder_forward.cudaReplayLastLogitsEnabled;
 
 const PrefillChunkPlan = runtime.scheduler.native_generate.PrefillChunkPlan;
 
@@ -1074,11 +1073,16 @@ pub const Runtime = struct {
         if (options.repeat_mode != .reference and receiver == null) return error.UnsupportedCompactionQueryRoute;
         // Graph and pinned-temporary state belongs to the live request. Never
         // reset it or accidentally capture pointers to short-lived shadow KV.
+        // A forward reaches a capture probe only when it prefers a graph
+        // (request-local replay or a process replay policy). Last-row logit
+        // projection is the CUDA default and starts no capture on its own,
+        // nor does the default temporary-arena autoplan. A forced replay KV
+        // capacity or fixed temporary slot period would resize or re-slot the
+        // shadow storage, so those diagnostic overrides stay excluded.
         const replay = platform.env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") orelse "off";
-        if (self.context.backend.debugCudaGraphReplayRequested() or !std.mem.eql(u8, replay, "off") or cudaReplayLastLogitsEnabled() or
+        if (gpt_arch.cudaDecodeGraphReplayPrefersGraph(self.context.backend) or !std.mem.eql(u8, replay, "off") or
             (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY") orelse 0) != 0 or
-            (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD") orelse 0) != 0 or
-            platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN"))
+            (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD") orelse 0) != 0)
             return error.UnsupportedCompactionQueryReplay;
         const dtype = self.context.kv_dtype orelse return error.UnsupportedCompactionQueryDType;
         if (dtype != .f16 and dtype != .f32) return error.UnsupportedCompactionQueryDType;

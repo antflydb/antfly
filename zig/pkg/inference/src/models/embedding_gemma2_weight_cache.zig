@@ -66,6 +66,7 @@ pub fn metalClass(name: []const u8) ?MetalClass {
 }
 
 test "embeddinggemma2 video Metal cache admits only checkpoint vision linears and projector" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(MetalClass.language, metalClass("language_model.layers.0.self_attn.q_proj.weight").?);
     try std.testing.expectEqual(MetalClass.vision, metalClass("vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight").?);
     try std.testing.expectEqual(MetalClass.vision, metalClass("vision_tower.encoder.layers.0.mlp.down_proj.linear.weight").?);
@@ -92,6 +93,7 @@ pub fn eligibleName(name: []const u8) bool {
 }
 
 test "embeddinggemma2 immutable weight cache excludes vocabulary media and unnamed tensors" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expect(eligibleName("language_model.layers.0.self_attn.q_proj.weight"));
     try std.testing.expect(eligibleName("language_model.ple.per_layer_model_projection.weight"));
     try std.testing.expect(eligibleName("language_model.layers.0.layer_scalar"));
@@ -100,6 +102,7 @@ test "embeddinggemma2 immutable weight cache excludes vocabulary media and unnam
 }
 
 test "embeddinggemma2 media cache classes remain independently bounded" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(MetalClass.vision, nativeClass("vision_tower.encoder.layers.0.self_attn.q_norm.weight").?);
     try std.testing.expectEqual(MetalClass.audio, nativeClass("audio_tower.layers.0.norm_out.weight").?);
     try std.testing.expectEqual(MetalClass.audio, metalClass("audio_tower.layers.0.self_attn.q_proj.linear.weight").?);
@@ -133,6 +136,7 @@ pub fn projectionGroup(name: []const u8) ?ProjectionGroup {
 }
 
 test "embeddinggemma2 canonical projection groups preserve unequal KV and reject unrelated names" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const g = projectionGroup("language_model.layers.23.self_attn.k_proj.weight").?;
     var storage: [3][256]u8 = undefined;
     var names: [3][]const u8 = undefined;
@@ -171,6 +175,7 @@ pub const ScalarBoundsCache = struct {
 };
 
 test "embeddinggemma2 scalar metadata owns keys and unwinds failed publication" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             var cache = ScalarBoundsCache{};
@@ -188,3 +193,5 @@ test "embeddinggemma2 scalar metadata owns keys and unwinds failed publication" 
     };
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
+
+const built_architectures = @import("../architectures/built.zig");

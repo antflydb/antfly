@@ -77,10 +77,63 @@ pub fn tilesBf16(comptime head_dim: u32, comptime layout: attention.Layout) atte
     d.storage.k = .bf16;
     d.storage.v = .bf16;
     d.storage.out = .bf16;
+    // Width 64 (the Inkling 2 tower): eight warps of two 16-row tiles share
+    // each staged key tile, and the next one is loaded while the current is
+    // multiplied. Each row's arithmetic is unchanged (output bits equal to the
+    // one-tile schedule); 246 to 144 ms at 42,437 rows on a GB10.
+    if (head_dim == 64) d.schedule = .{ .matrix_tile = .{ .query_rows = 256, .key_cols = 64, .warps = 8, .skew = 8, .accumulate = .warp_rows, .vector = 4, .ldmatrix = true, .row_tiles = 2, .prefetch = true } };
     return d;
 }
 
 pub const tile_bf16_widths = [_]u32{ 64, 72 };
+
+/// Long sequences (`tile_long_min_keys` keys or more, token-major) at widths
+/// 64 and 72: eight warps of two 16-row tiles share each staged 64-key tile,
+/// the next one is loaded into registers while the current is multiplied,
+/// the query carries log2(e) with the scale and probabilities are `exp2f`
+/// (one fewer multiply per score), and a warp skips rescaling its output
+/// when no row's maximum moved. Over F32 buffers (`input = .f32`, F16
+/// operands as in `tiles`) or BF16 buffers (as in `tilesBf16`). Not bit-identical
+/// to the short schedules (the exponential differs); validated against F64
+/// within the same bounds (ops/cuda/attention_bit_identity.zig). On a GB10 at
+/// 9,882 rows: d64 x 12 heads 18.2 to 4.2 ms (F32), d72 x 16 heads 18.6 to
+/// 7.2 ms (F32) and 17.1 to 6.4 ms (BF16); BF16 d64 x 16 heads at 8,113 rows
+/// 4.1 to 3.4 ms.
+pub const LongInput = enum { f32, bf16 };
+
+pub fn tilesLong(comptime head_dim: u32, comptime input: LongInput) attention.Attention {
+    var d = if (input == .bf16) tilesBf16(head_dim, .token_major) else tiles(head_dim, .token_major);
+    d.name = @import("std").fmt.comptimePrint("antfly_attention_tiles_long_{s}_d{d}_token_major", .{ if (input == .bf16) "bf16" else "f16", head_dim });
+    d.schedule = .{ .matrix_tile = .{ .query_rows = 256, .key_cols = 64, .warps = 8, .skew = 8, .accumulate = .warp_rows, .vector = 4, .ldmatrix = true, .row_tiles = 2, .prefetch = true, .skip_rescale = true } };
+    d.softmax.exp = .exp2;
+    return d;
+}
+
+/// `tilesLong` over F32 queries and output with F16 key and value buffers
+/// (the caller rounds K and V to F16 with `__float2half_rn`, the rounding
+/// the F32 tiles apply when they stage them): four warps of two 16-row
+/// tiles (128 queries a block, so two blocks share an SM), and each next
+/// key tile is copied to shared memory with `cp.async` while the current
+/// one is multiplied. Every row's arithmetic is `tilesLong(.f32)`'s, so the
+/// output bits are the same. On a GB10 at 65,536 rows, width 64 x 16 heads
+/// (the LightOnOCR-3 4B tower): 235 to 208 ms.
+pub fn tilesLongF16Kv(comptime head_dim: u32) attention.Attention {
+    var d = tilesLong(head_dim, .f32);
+    d.name = @import("std").fmt.comptimePrint("antfly_attention_tiles_long_f16kv_d{d}_token_major", .{head_dim});
+    d.storage.k = .f16;
+    d.storage.v = .f16;
+    d.schedule.matrix_tile.query_rows = 128;
+    d.schedule.matrix_tile.warps = 4;
+    d.schedule.matrix_tile.async_copy = true;
+    return d;
+}
+
+pub const tile_long_f16kv_widths = [_]u32{64};
+
+pub const tile_long_widths = [_]u32{ 64, 72 };
+/// Sequences of this many keys or more take `tilesLong` (shorter ones keep
+/// the `tiles`/`tilesBf16` schedules and their bits).
+pub const tile_long_min_keys: usize = 2048;
 
 pub const tiles_source = blk: {
     var s: []const u8 = "";
@@ -92,6 +145,14 @@ pub const tiles_source = blk: {
         const desc = tilesBf16(w, l);
         s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
     };
+    for (tile_long_widths) |w| for ([_]LongInput{ .f32, .bf16 }) |input| {
+        const desc = tilesLong(w, input);
+        s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
+    };
+    for (tile_long_f16kv_widths) |w| {
+        const desc = tilesLongF16Kv(w);
+        s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
+    }
     break :blk s;
 };
 
@@ -255,7 +316,7 @@ pub const exact_source = blk: {
 /// Row softmax over materialized scores (between the vendor score and value
 /// GEMMs), F32 round-to-nearest subtract/add/divide, precise exponential,
 /// halving shuffles; one warp or 1,024 threads per row
-/// (`antfly_embedding_gemma2_training_softmax_f32` as the inference row
+/// (`antfly_attention_softmax_training_f32` as the inference row
 /// softmax).
 pub fn scoreSoftmax(comptime threads: u32) attention.ScoreSoftmax {
     return .{ .name = @import("std").fmt.comptimePrint("antfly_attention_score_softmax_f32_t{d}", .{threads}), .threads = threads };

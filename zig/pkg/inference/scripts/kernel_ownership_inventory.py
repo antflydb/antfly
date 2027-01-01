@@ -15,7 +15,7 @@
 
 """Verify emitted ownership metadata against shipped sources and inventory native leaves.
 
-Run both generator freshness checks before exporting quant-kernel-codegen
+Run the generator freshness check before exporting tile-kernel-codegen
 --inventory. This report consumes that export; it is not another kernel registry.
 Native surrounds and local include leaves remain canonical authored programs.
 """
@@ -26,9 +26,7 @@ import hashlib
 import json
 import re
 
-MARKER = re.compile(
-    rb"(?m)^[ \t]*// (tile-codegen|quant-kernel-codegen):(begin|end) ([^\n]+)\n"
-)
+MARKER = re.compile(rb"(?m)^[ \t]*// (tile-codegen):(begin|end) ([^\n]+)\n")
 INCLUDE = re.compile(rb'(?m)^\s*#include\s+"([^"\n]+)"')
 
 
@@ -41,9 +39,7 @@ def source_regions(data):
     opened = None
     for match in MARKER.finditer(data):
         generator, boundary, label = (v.decode() for v in match.groups())
-        label = label.split(" (do not edit;", 1)[0]
-        if generator == "tile-codegen":
-            label = label.removesuffix(" family")
+        label = label.split(" (do not edit;", 1)[0].removesuffix(" family")
         if boundary == "begin":
             if opened is not None:
                 raise ValueError("overlapping native ownership")
@@ -66,15 +62,7 @@ def verify_shared_dependencies(root):
     core = root / "zig/lib/tile/src"
     cache = root / "zig/pkg/inference/src/ops/cuda/retained_execution_cache.zig"
     bindings = cache.with_name("encoder_multimodal.zig")
-    retained = [
-        cache.with_name(name + ".zig")
-        for name in (
-            "bounded_decode_graph",
-            "recurrent_prefill",
-            "paged_prefill_attention",
-            "recurrent_device_policy",
-        )
-    ]
+    retained = [cache.with_name(name + ".zig") for name in ("recurrent_device_policy",)]
     imports = re.compile(r'@import\(\s*"([^"\n]+)"\s*\)')
     checked = []
     for source in sorted(core.rglob("*.zig")) + [
@@ -187,12 +175,6 @@ def verify(root, inventory):
                 **fingerprint(path(source).read_bytes()),
             }
         owner, name = entry["owner"], entry["family_region"]
-        if owner == "quant_region":
-            name = (
-                name.strip()
-                .removeprefix("// quant-kernel-codegen:begin ")
-                .split(" (do not edit;", 1)[0]
-            )
         key = (entry["output"], owner, name)
         if key in indexed:
             raise ValueError("duplicate native ownership")
@@ -214,8 +196,7 @@ def verify(root, inventory):
             continue
         cursor, surrounds = 0, []
         for generator, label, start, end, body in source_regions(data):
-            owner = "tile_region" if generator == "tile-codegen" else "quant_region"
-            key = (output, owner, label)
+            key = (output, "tile_region", label)
             if key not in indexed:
                 raise ValueError("unregistered native region: " + repr(key))
             entry = indexed[key]

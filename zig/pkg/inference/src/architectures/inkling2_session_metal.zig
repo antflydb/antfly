@@ -84,6 +84,7 @@ fn imageAdmission(prompt: chat.Prompt, chunk_rows: usize, hidden_size: usize) !v
 }
 
 test "Inkling chat frontend accounts for overlapping resident image rows" {
+    try built_architectures.skipUnless(.inkling2);
     const input: chat.Prompt.Image = .{ .bytes = &.{}, .width = 80, .height = 80 };
     var marker = [_]i32{0};
     var separator: [32]i32 = @splat(0);
@@ -276,6 +277,7 @@ fn requestCacheFormat(config: generation.GenerationConfig) !@import("../runtime/
 }
 
 test "Inkling Metal rejects unsupported streaming configuration during preflight" {
+    try built_architectures.skipUnless(.inkling2);
     try std.testing.expectEqual(.bf16, try requestCacheFormat(.{}));
     try std.testing.expectEqual(.q4_head128, try requestCacheFormat(.{ .cache_dtype = "int4" }));
     try std.testing.expectError(error.UnsupportedInkling2Request, requestCacheFormat(.{ .cache_dtype = "int8" }));
@@ -322,8 +324,7 @@ pub const TextPipeline = struct {
     }
 
     fn selectsInPrefill(config: generation.GenerationConfig) bool {
-        return chat.usesUnpenalizedGreedy(config) and
-            @import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_PREFILL_GREEDY_SELECTION", config.max_tokens == 1);
+        return chat.usesUnpenalizedGreedy(config) and config.max_tokens == 1;
     }
 
     fn prefillTokenCount(self: *const TextPipeline, config: generation.GenerationConfig) usize {
@@ -559,6 +560,7 @@ pub const ServingPipeline = struct {
 };
 
 test "Inkling Metal serves a released GGUF decoder and image projector" {
+    try built_architectures.skipUnless(.inkling2);
     const metal = @import("../backends/metal_runtime.zig");
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const platform = @import("antfly_platform");
@@ -639,3 +641,5 @@ test "Inkling Metal serves a released GGUF decoder and image projector" {
         }
     }
 }
+
+const built_architectures = @import("built.zig");

@@ -66,7 +66,6 @@ pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled
     metal_runtime_mod.antfly_metal_decode_runtime_lighton_vision_pack_stats(raw, &self.lighton_vision_pack_baseline);
     metal_runtime_mod.antfly_metal_decode_runtime_lighton_mpp_encoder_stats(raw, &self.lighton_mpp_encoder_baseline);
     self.lighton_single_frame_stats = @splat(0);
-    self.lighton_prefill_ffn_calls = 0;
     self.lighton_gpu_token_bursts = 0;
     self.lighton_gpu_token_burst_extra_steps = 0;
     self.lighton_gpu_token_burst_extra_rows = 0;
@@ -98,9 +97,8 @@ pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (states.len > self.lighton_prepared_rows) return null;
     const raw = self.provider_impl.raw_decode_runtime orelse return null;
-    if (!self.lightonocr3_projections or !self.lightonocr3_policy.packed_core or !metal_runtime.hasActiveFrame(raw) or
-        (cb.decoderRuntimeHasSubmittedFrame() and !lightOnPreparedStreamReady(cb, config, states.len)) or
-        platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
+    if (!self.lightonocr3_projections or !metal_runtime.hasActiveFrame(raw) or
+        (cb.decoderRuntimeHasSubmittedFrame() and !lightOnPreparedStreamReady(cb, config, states.len))) return null;
     if (self.lighton_prepared_hidden != 0 and self.lighton_prepared_hidden != config.hidden_size) return null;
     const rows = states.len;
     const h = config.hidden_size;
@@ -216,9 +214,7 @@ pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *MetalRe
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (states.len < 2 or states.len > lightOnRecurrentGroupRows(cb) or
         request.key_heads != 16 or (request.value_heads != 16 and request.value_heads != 32) or
-        request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6 or
-        !self.lightonocr3_policy.packed_core or
-        getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
+        request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
     if (!lightOnDirectCoreOutputEnabled(cb)) return null;
     const raw = self.provider_impl.raw_decode_runtime orelse return null;
     if (!metal_runtime_mod.hasActiveFrame(raw) or metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;
@@ -304,17 +300,20 @@ pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *MetalRe
 }
 
 test "LightOnOCR3 decoder weight descriptors retain only cached backing and release idle host mirrors" {
+    try built_architectures.skipUnless(.gpt);
     try checkLightOnWeightDescriptors(std.testing.allocator, true);
     try checkLightOnWeightDescriptors(std.testing.allocator, false);
 }
 
 test "LightOnOCR3 decoder weight descriptor allocation failures unwind owners and aliases" {
+    try built_architectures.skipUnless(.gpt);
     if (!build_options.enable_metal) return error.SkipZigTest;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, checkLightOnWeightDescriptors, .{true});
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, checkLightOnWeightDescriptors, .{false});
 }
 
 test "LightOnOCR3 row reporting covers sixty-four cohorts without shift overflow" {
+    try built_architectures.skipUnless(.gpt);
     var seen: u64 = 0;
     for (1..65) |rows| {
         const bit = lightOnReportedRowBit(rows);
@@ -372,3 +371,5 @@ fn lightOnReportedRowBit(rows: usize) u64 {
     if (rows == 0 or rows > 64) return 0;
     return @as(u64, 1) << @as(u6, @intCast(rows - 1));
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

@@ -89,16 +89,16 @@ pub const State = struct {
     /// Routes chosen from the environment when the backend starts.
     pub fn configured() State {
         return .{
-            .fused_attention_inputs_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_ATTENTION_INPUTS"),
-            .grouped_channel_tc_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_GROUPED_CHANNEL_TC"),
-            .f16_weights_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_F16_WEIGHTS"),
-            .channel_tc_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CHANNEL_TC"),
-            .fused_bias_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_BIAS"),
-            .fused_depthwise_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_DEPTHWISE"),
-            .bart_ffn_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN"),
-            .fused_append_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_KV_APPEND"),
-            .fused_cross_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_CROSS_ATTENTION"),
-            .fused_mlp_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_MLP"),
+            .fused_attention_inputs_enabled = false,
+            .grouped_channel_tc_enabled = false,
+            .f16_weights_enabled = false,
+            .channel_tc_enabled = false,
+            .fused_bias_enabled = false,
+            .fused_depthwise_enabled = false,
+            .bart_ffn_enabled = false,
+            .fused_append_enabled = false,
+            .fused_cross_enabled = false,
+            .fused_mlp_enabled = false,
         };
     }
 };
@@ -603,6 +603,7 @@ pub fn tryFlorenceCudnnConv(self: *CudaCompute, output: buffer_mod.DeviceBuffer,
 }
 
 test "LightOnOCR3 CUDA Florence cuDNN convolutions match CPU borders channels and batch lanes" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -662,6 +663,7 @@ test "LightOnOCR3 CUDA Florence cuDNN convolutions match CPU borders channels an
 }
 
 test "LightOnOCR3 CUDA Florence channel tensor cores match independent attention at all DaViT stages" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -706,6 +708,7 @@ test "LightOnOCR3 CUDA Florence channel tensor cores match independent attention
 }
 
 test "LightOnOCR3 CUDA Florence fused DaViT MLP preserves exact GELU and residual at all stages" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -772,6 +775,7 @@ test "LightOnOCR3 CUDA Florence fused DaViT MLP preserves exact GELU and residua
 }
 
 test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layouts and rejects padding and other profiles" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
@@ -837,6 +841,7 @@ test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layout
 }
 
 test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active prefixes and unused pages" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
@@ -916,6 +921,7 @@ test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active pref
 }
 
 test "LightOnOCR3 CUDA Florence BART FFN fusion preserves exact GELU residual and post norm" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -1112,3 +1118,5 @@ fn checkFlorenceMlpCommitBoundary(compute: *CudaCompute, cb: *const ops.ComputeB
         try std.testing.expectEqual(completed, compute.florence.fused_mlp_calls);
     }
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

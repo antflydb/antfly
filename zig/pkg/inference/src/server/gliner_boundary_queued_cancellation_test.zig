@@ -14,10 +14,10 @@
 // limitations under the License.
 
 //! A real managed-Metal HTTP request owns admitted host scratch while waiting
-//! for the existing model mutex to snapshot its resident workspace. Observe
+//! for the existing model mutex. Observe
 //! completed preprocessing, reset its owned TCP socket, and require cancellation
 //! to drain that request while the test still holds the mutex. The immutable
-//! model and workspace retain their own leases. This proves queued cancellation,
+//! model retains its own lease. This proves queued cancellation,
 //! not interruption inside an encoder/kernel. No production hooks or global
 //! backend policy changes are used. Kept separate from ledger-pinned tests.
 const std = @import("std");
@@ -83,9 +83,7 @@ const CacheIdentity = struct {
     model: usize,
     session: usize,
     model_generation: u64,
-    workspace_generation: u64,
     model_bytes: usize,
-    workspace_bytes: usize,
 };
 
 fn cached(node: *Node, directory: []const u8, pins: pipeline.PublishedModelFiles, handles: usize) !CacheIdentity {
@@ -118,16 +116,13 @@ fn cached(node: *Node, directory: []const u8, pins: pipeline.PublishedModelFiles
     // HeldRequest, which already owns the model execution mutex.
     const resident = try factory.glinerBoundaryResidentStats(loaded.session);
     try std.testing.expect(resident.ready);
-    try std.testing.expect(resident.generation != 0 and resident.workspace_generation != 0);
-    try std.testing.expect(resident.model_live_bytes > 0 and resident.workspace_live_bytes > 0);
-    try std.testing.expectEqual(resident.workspace_capacity_bytes, resident.workspace_live_bytes);
+    try std.testing.expect(resident.generation != 0);
+    try std.testing.expect(resident.model_live_bytes > 0);
     return .{
         .model = @intFromPtr(loaded),
         .session = @intFromPtr(loaded.session.ptr),
         .model_generation = resident.generation,
-        .workspace_generation = resident.workspace_generation,
         .model_bytes = resident.model_live_bytes,
-        .workspace_bytes = resident.workspace_live_bytes,
     };
 }
 
@@ -153,9 +148,7 @@ fn idle(node: *Node, handles: usize) !memory.AdmissionAmounts {
         const lease = loaded.resource_lease orelse return error.MissingModelResourceLease;
         // With zero handles the cache lock excludes new owners. When handles
         // is one, the test already owns the execution mutex via HeldRequest.
-        const workspace = factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session);
-        try std.testing.expect(workspace.host_scratch_bytes > 0 and workspace.backend_scratch_bytes > 0);
-        retained_scratch = try lease.amounts.merge(workspace);
+        retained_scratch = lease.amounts;
     }
     const domain = node.model_manager.resource_domain orelse return error.MissingResourceDomain;
     const amounts = domain.admission.snapshot();
@@ -275,12 +268,12 @@ const HeldRequest = struct {
             try control.check();
             const admission = self.node.inference_admission.stats();
             const amounts = resource_admission.snapshot();
-            // Real preprocessing has completed before the first workspace
-            // snapshot lock. Only host request scratch is newly admitted;
-            // persistent GPU workspace remains owned by the cached model.
+            // Real preprocessing has completed and the request's device
+            // scratch is admitted before it waits for the model mutex.
             // No reservation or timing-based queue assumption is made here.
             if (admission.in_flight_requests == 1 and admission.in_flight_units == 1 and
-                std.meta.eql(expected, amounts) and
+                amounts.host_scratch_bytes == expected.host_scratch_bytes and
+                amounts.backend_scratch_bytes > expected.backend_scratch_bytes and
                 self.node.metrics.extraction_v2.phase_visits.get(.preflight) > preflights and
                 self.node.metrics.extraction_v2.phase_visits.get(.tokenizing) > tokenizations)
             {
@@ -333,6 +326,7 @@ fn expectDeviceWork(before: metal_tensor.MemoryStats, after: metal_tensor.Memory
 }
 
 test "gliner boundary socket pinned small Metal queued cancellation releases admission before unlock and retries" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
     const requested = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -395,7 +389,9 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
             try std.testing.expectEqual(@as(u64, 2), @atomicLoad(u64, &node.metrics.extraction_v2.parsed_items.impl.count, .monotonic));
             try std.testing.expectEqual(@as(u64, 1), @atomicLoad(u64, &node.metrics.extraction_v2.decoded_items.impl.count, .monotonic));
             // Phase counters count completions, not entry into the phase.
-            try std.testing.expectEqual(model_phases + 1, node.metrics.extraction_v2.phase_visits.get(.model));
+            // The model phase is visited before preflight and again for the
+            // load after it, before tokenizing.
+            try std.testing.expectEqual(model_phases + 2, node.metrics.extraction_v2.phase_visits.get(.model));
             try std.testing.expectEqual(tokenizations + 1, node.metrics.extraction_v2.phase_visits.get(.tokenizing));
             try std.testing.expectEqual(before_queued, metal_tensor.memoryStatsSnapshot());
             try held.resetPeer();
@@ -409,7 +405,7 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
             try std.testing.expectEqual(@as(u64, 1), transport.server.httpRuntimeStats().h1_hard_disconnect_cancellations_total);
             try std.testing.expectEqual(@as(u64, 1), node.metrics.extraction_v2.outcomes.get(.cancelled));
             try std.testing.expectEqual(@as(u64, 1), node.metrics.extraction_v2.failure_stages.get(.model));
-            try std.testing.expectEqual(model_phases + 2, node.metrics.extraction_v2.phase_visits.get(.model));
+            try std.testing.expectEqual(model_phases + 3, node.metrics.extraction_v2.phase_visits.get(.model));
             try std.testing.expectEqual(@as(u64, 1), @atomicLoad(u64, &node.metrics.extraction_v2.decoded_items.impl.count, .monotonic));
             try std.testing.expectEqual(@as(u64, 1), @atomicLoad(u64, &node.metrics.extraction_v2.returned_items.impl.count, .monotonic));
             // The queue never created a managed compute backend or executed
@@ -451,7 +447,7 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
         _ = try idle(&node, 0);
         {
             // The transport has stopped. Retire via the real manager owner so
-            // its independent close watchdog protects immutable/workspace
+            // its independent close watchdog protects immutable
             // teardown before checking the still-live admission controller.
             var final_handle = node.model_manager.acquireLoadedModel(directory) orelse return error.MissingCachedModel;
             defer final_handle.release();
@@ -466,7 +462,6 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
             try std.testing.expectEqual(@as(usize, 0), node.model_manager.loaded_aliases.count());
             try std.testing.expectEqual(@as(usize, 0), node.model_manager.in_flight_loads.count());
         }
-        try std.testing.expect(!boundary.runtime_available);
     }
     const final_physical = metal_tensor.memoryStatsSnapshot();
     try std.testing.expectEqual(original_physical.device_owned_live_bytes, final_physical.device_owned_live_bytes);
@@ -477,3 +472,5 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
     );
     try shared.verifyFiles(a, directory, pins);
 }
+
+const built_architectures = @import("../architectures/built.zig");

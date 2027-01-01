@@ -162,19 +162,23 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     if (antfly_bin_name.len == 0 or std.mem.indexOfAny(u8, antfly_bin_name, "/\\") != null) {
         @panic("-Dantfly-bin-name must be a non-empty filename, not a path");
     }
-    const inference_enable_metal = if (link_libc)
+    const local_inference = b.option(bool, "local-inference", "Include the native model runtime in Antfly and libantfly") orelse true;
+    const requested_metal = if (link_libc)
         b.option(bool, "metal", "Enable Apple Metal kernels for embedded inference") orelse (target.result.os.tag == .macos)
     else
         false;
-    const inference_enable_cuda = b.option(bool, "cuda", "Enable CUDA inference support through the NVIDIA Driver API") orelse false;
+    const inference_enable_metal = local_inference and requested_metal;
+    const requested_cuda = b.option(bool, "cuda", "Enable CUDA inference support through the NVIDIA Driver API") orelse false;
+    const inference_enable_cuda = local_inference and requested_cuda;
     const inference_cuda_artifacts = b.option([]const u8, "cuda-artifacts", "CUDA artifact bundle: fatbin SASS+PTX, portable PTX, or sm89 cubin") orelse "fatbin";
     if (!std.mem.eql(u8, inference_cuda_artifacts, "portable") and !std.mem.eql(u8, inference_cuda_artifacts, "fatbin") and !std.mem.eql(u8, inference_cuda_artifacts, "sm89")) {
         @panic("invalid -Dcuda-artifacts (expected portable, fatbin, or sm89)");
     }
-    const inference_enable_pjrt = if (link_libc)
+    const requested_pjrt = if (link_libc)
         b.option(bool, "pjrt", "Enable PJRT inference support through runtime-loaded plugins") orelse false
     else
         false;
+    const inference_enable_pjrt = local_inference and requested_pjrt;
     const inference_blas_root_opt = b.option([]const u8, "blas-root", "Path to system BLAS root with include/ and lib/ for non-macOS native acceleration");
     const inference_blas = @import("../../pkg/inference/build/blas.zig").configure(b, link_libc, target.result.os.tag == .macos, inference_blas_root_opt != null);
     const inference_enable_system_blas = inference_blas.system;
@@ -201,7 +205,6 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     // This remains a build option so a caller can still opt out of
     // advertising the capability; freestanding/wasm builds always disable it
     // regardless of this flag (see storage/lite/capabilities.zig).
-    const lite_local_inference_runtime = b.option(bool, "lite-local-inference-runtime", "Advertise an embedded local inference runtime in Antfly Lite status") orelse true;
     const platform_tests = platform_build.addTests(b, .{
         .root = b.path("lib/platform"),
         .target = target,
@@ -1519,6 +1522,12 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .inference_host = inference_host_mod,
         .inference_engine = inference_engine_mod,
         .shared_inference_core = shared_inference_core,
+        .stripped_remote = if (!with_tla and link_libc and !shared_lake_execution and !shared_image_operations and
+            shared_pdf_templates and !shared_pdf_sessions_requested and
+            (target.result.os.tag != .linux or (!inference_enable_system_blas and inference_blas.runtime)))
+            @import("../compile_memory.zig").StrippedRemote.select(b.graph.host.result, target.result, optimize, strip, local_inference, sanitize_thread)
+        else
+            null,
         .darwin_release_memory = darwin_release_memory,
         .linux_cpu_debug_archives = linux_cpu_debug_archives,
         .darwin_shared_storage_sdk27 = darwin_shared_storage_sdk27,
@@ -1529,7 +1538,8 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .build_options = build_options,
         .lake_execution_options = lake_source_module,
         .lake_provider_options = lake_source_module,
-        .lite_options = antfly_storage_build.createLiteOptions(b, lite_local_inference_runtime),
+        .local_inference = local_inference,
+        .build_capabilities = antfly_storage_build.createBuildCapabilities(b, local_inference),
         .embedded_openapi = pkg_antfly_build_codegen.addEmbeddedSpecs(b, .{
             .root_source_file = b.path("pkg/antfly/src/openapi/embedded_specs.zig"),
             .schema_root = b.path("../specs/openapi"),

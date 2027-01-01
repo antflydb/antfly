@@ -40,6 +40,7 @@ const ops = @import("ops/ops.zig");
 const Qwen4 = @import("architectures/qwen4_session.zig");
 const InklingCuda = @import("architectures/inkling2_session.zig");
 const InklingMetal = @import("architectures/inkling2_session_metal.zig");
+const InklingOps = @import("architectures/inkling2_ops_session.zig");
 const InklingOptions = @import("architectures/inkling2_chat.zig").ChatOptions;
 const chat_media = @import("chat_media.zig");
 const print = std.debug.print;
@@ -918,6 +919,8 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const model = try model_manager.loadFromDir(model_dir);
     const load_finished_at = std.Io.Timestamp.now(io, .awake);
 
+    if (InklingOps.Runtime.fromSession(model.session)) |planned|
+        return runResidentChat(InklingOps.Pipeline, allocator, io, opts, model, planned, planned.model.text.model_max_length);
     if (comptime build_options.enable_cuda) {
         if (Qwen4.Runtime.fromSession(model.session)) |resident| {
             const core = @import("architectures/qwen4_graph.zig");
@@ -1002,8 +1005,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     };
     defer cb.deinit();
 
-    const sliding_trim_forced = platform.env.getenvBool("ANTFLY_INFERENCE_KV_SLIDING_TRIM");
-    const sliding_window_size = gpt_config.kvPoolSlidingWindowSize(sliding_trim_forced);
+    const sliding_window_size = gpt_config.kvPoolSlidingWindowSize(false);
     const pool_config: runtime.kv.pool.KvPoolConfig = .{
         .backend = backend_kind,
         .dtype = kv_dtype,
@@ -1017,7 +1019,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var kv_manager = runtime.kv.manager.KvManager.init(allocator);
     defer kv_manager.deinit();
     const pool_id = try kv_manager.addPool(pool_config);
-    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, pool_config);
+    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, @import("execution/decoder_storage.zig").requestStoragePool(pool_config));
     defer kv_storage.deinit();
     try cb.provisionKvDeviceWriteHook(&kv_storage);
 

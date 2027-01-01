@@ -1925,6 +1925,7 @@ fn runStep(plan: *Plan, a: Allocator, cb: *const ops.ComputeBackend, parameters:
 }
 
 test "boundary training step control preserves independent callbacks cancellation deadlines and worker carriers" {
+    try built_architectures.skipUnless(.gliner);
     const execution = @import("../../execution_control.zig");
     const Probe = struct {
         calls: usize = 0,
@@ -2043,6 +2044,7 @@ test "boundary training step control preserves independent callbacks cancellatio
 }
 
 test "boundary training step terminal allocation cause survives resize misses and nested owner limits" {
+    try built_architectures.skipUnless(.gliner);
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var aggregate: HostOwner = undefined;
     aggregate.init(backing.allocator(), 64);
@@ -2089,6 +2091,7 @@ test "boundary training step terminal allocation cause survives resize misses an
 }
 
 test "boundary training step cached plan runs compose host checks and reset terminal allocation history" {
+    try built_architectures.skipUnless(.gliner);
     const fixture = @import("boundary_train_step_test.zig");
     const native = @import("../../ops/native_compute.zig");
     const Probe = struct {
@@ -2171,6 +2174,7 @@ test "boundary training step cached plan runs compose host checks and reset term
 }
 
 test "boundary training step construction methods classify terminal causes and preserve invalidation" {
+    try built_architectures.skipUnless(.gliner);
     const fixture = @import("boundary_train_step_test.zig");
     const a = std.testing.allocator;
     var schema = try schema_mod.compile(a, "{\"classifications\":[{\"name\":\"intent\",\"labels\":[\"yes\",\"no\"]}]}", .{});
@@ -2203,12 +2207,14 @@ test "boundary training step construction methods classify terminal causes and p
 }
 
 test {
+    try built_architectures.skipUnless(.gliner);
     _ = @import("boundary_train_step_test.zig");
     _ = objectives;
     _ = decisions;
 }
 
 test "boundary relation padding preserves heterogeneous group slots and rejects overflow" {
+    try built_architectures.skipUnless(.gliner);
     var used = [_]usize{ 0, 0, 0, 0 };
     var packing = RelationPacking{ .batch = 2, .relations = 2, .capacity = 2, .used = &used };
     try std.testing.expectEqual(@as(usize, 4), try packing.next(1, 0));
@@ -2223,6 +2229,7 @@ test "boundary relation padding preserves heterogeneous group slots and rejects 
 }
 
 test "boundary classification groups preserve heterogeneous outputs gradients and dropout sites" {
+    try built_architectures.skipUnless(.gliner);
     const fixture = @import("boundary_train_step_test.zig");
     const native = @import("../../ops/native_compute.zig");
     const a = std.testing.allocator;
@@ -2287,3 +2294,5 @@ test "boundary classification groups preserve heterogeneous outputs gradients an
     defer a.free(gradient);
     for (gradient, 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 16 and i % 4 == 0) @floatFromInt(i / 4 + 1) else 0), v);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

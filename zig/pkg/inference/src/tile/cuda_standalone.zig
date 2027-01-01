@@ -37,9 +37,9 @@ pub const Profile = struct {
         return spec;
     }
 };
-pub const attention: Profile = .{ .family = "attention_inputs", .file = "attention_inputs_partial_mrope_f32.ptx", .entry = "lighton_qk_norm_partial_mrope_gate", .producer = "attention_inputs_partial_mrope_f32.cu", .target = 75 };
-pub const encoder: Profile = .{ .family = "encoder_block", .file = "encoder_block_phases_bf16.ptx", .entry = "lighton_bf16_vision_norm", .producer = "encoder_block_phases_bf16.cu", .exports = &.{ encoder_entries.norm, encoder_entries.add, encoder_entries.gelu, encoder_entries.qkv_rope }, .target = 80 };
-pub const encoder_entries = .{ .norm = "lighton_bf16_vision_norm", .add = "lighton_bf16_vision_add", .gelu = "lighton_bf16_vision_gelu", .qkv_rope = "lighton_bf16_vision_qkv_rope" };
+pub const attention: Profile = .{ .family = "attention_inputs", .file = "attention_inputs_partial_mrope_f32.ptx", .entry = "antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256", .producer = "attention_inputs_partial_mrope_f32.cu", .target = 75 };
+pub const encoder: Profile = .{ .family = "encoder_block", .file = "encoder_block_phases_bf16.ptx", .entry = "antfly_layer_norm_welford_vec4_bf16", .producer = "encoder_block_phases_bf16.cu", .exports = &.{ encoder_entries.norm, encoder_entries.add, encoder_entries.gelu, encoder_entries.qkv_rope }, .target = 80 };
+pub const encoder_entries = .{ .norm = "antfly_layer_norm_welford_vec4_bf16", .add = "antfly_add_bf16", .gelu = "antfly_gelu_tanh_bf16", .qkv_rope = "antfly_bf16_qkv_rope_two_axis_bf16" };
 
 fn projection(comptime is_gelu: bool, comptime hidden: u32, comptime bf16: bool) Profile {
     const wide = hidden * 4;
@@ -68,12 +68,6 @@ pub const paged_causal_prefill: Profile = .{
     .threads = 128,
     .shared = 73728,
 };
-pub const top1 = [_]Profile{
-    .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_k1024_n248320_partial.ptx", .entry = "lighton_head_top1_partial", .producer = "projection_top1_bf16.py", .hidden = 1024, .wide = 248320, .threads = 256, .shared = 32768 },
-    .{ .family = "projection_top1_finish", .file = "projection_top1_bf16_k1024_n248320_finish.ptx", .entry = "lighton_head_top1_finish", .producer = "projection_top1_bf16.py", .threads = 128, .shared = 16 },
-    .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_runtime_k_rows128.ptx", .entry = "projection_top1_bf16_partial_runtime_k", .producer = "projection_top1_bf16.py", .wide = 248320, .threads = 256, .shared = 32768 },
-};
-
 // Historical image filenames and entry symbols preserve the qualification ABI.
 // New owners, producer paths and policy names describe reusable operations.
 fn nativeProfile(comptime family: []const u8, comptime file: []const u8, comptime producer: []const u8, comptime target: u16, comptime entries: anytype, comptime flags: []const []const u8) Profile {
@@ -92,73 +86,73 @@ pub const activation_bf16_entries = .{
     .head_rms_partial_rope = "antfly_head_rms_partial_rope_d256",
     .softmax_strided_f16 = "antfly_softmax_strided_f16_4096",
     .softmax_strided_f16_8192 = "antfly_softmax_strided_f16_8192",
-    .silu_product_f32 = "lighton_silu_up_bf16",
-    .packed_silu_product_f32 = "lighton_packed_silu_up_bf16",
+    .silu_product_f32 = "antfly_silu_product_f32_bf16",
+    .packed_silu_product_f32 = "antfly_packed_silu_product_f32_bf16",
     .rms_f32 = "antfly_rms_tree_bf16",
     .rms_f32_to_f16 = "antfly_rms_tree_f16",
-    .silu_product_bf16 = "lighton_silu_up_bf16_inputs",
-    .residual_f32 = "lighton_bf16_residual_f32",
+    .silu_product_bf16 = "antfly_silu_product_bf16",
+    .residual_f32 = "antfly_bf16_residual_add_f32",
 };
-pub const activation_bf16 = nativeProfile("activation_bf16", "lighton_activation.ptx", "bf16_activation_programs.cu", 80, activation_bf16_entries, &.{});
+pub const activation_bf16 = nativeProfile("activation_bf16", "bf16_activation.ptx", "bf16_activation_programs.cu", 80, activation_bf16_entries, &.{});
 pub const paged_attention_bf16_entries = .{
-    .chunks_d128 = "lighton_attention_chunks",
+    .chunks_d128 = "antfly_paged_attention_chunks32_d256",
     .combine_partials = "antfly_paged_attention_combine_partials_d256",
-    .write_suffix = "lighton_attention_write_suffix",
-    .chunks128_d128 = "lighton_attention_chunks128",
-    .advance_graph = "lighton_graph_advance",
-    .grouped_chunks32_d128 = "lighton_attention_grouped_chunks32",
-    .grouped_chunks128_d128 = "lighton_attention_grouped_chunks128",
+    .write_suffix = "antfly_paged_kv_write_f32_f16",
+    .chunks128_d128 = "antfly_paged_attention_chunks128_d256",
+    .advance_graph = "antfly_decode_graph_advance_positions",
+    .grouped_chunks32_d128 = "antfly_paged_gqa4_chunks32_d256",
+    .grouped_chunks128_d128 = "antfly_paged_gqa4_chunks128_d256",
     .grouped_pair_chunks32_d256 = "antfly_paged_gqa_pair_chunks32_d256",
     .write_pair_suffix = "antfly_paged_kv_write_pair_f32_f16",
 };
-pub const paged_attention_bf16 = nativeProfile("paged_attention_bf16", "lighton_attention.ptx", "paged_attention_bf16_programs.cu", 75, paged_attention_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
+pub const paged_attention_bf16 = nativeProfile("paged_attention_bf16", "paged_attention_bf16.ptx", "paged_attention_bf16_programs.cu", 75, paged_attention_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const gated_delta_entries = .{
     .causal_conv = "antfly_gdn_causal_conv",
-    .normalize_qk = "lighton_normalize",
-    .recurrent = "lighton_recurrent",
-    .gated_norm = "lighton_gated_norm",
-    .batch_causal_conv = "lighton_batch_conv",
-    .batch_recurrent = "lighton_batch_recurrent",
-    .batch_conv_normalize = "lighton_batch_conv_normalize",
-    .batch_recurrent_norm = "lighton_batch_recurrent_norm",
-    .batch_conv_normalize_cached_gates = "lighton_batch_conv_normalize_cached_gates",
-    .batch_recurrent_norm_cached_gates = "lighton_batch_recurrent_norm_cached_gates",
-    .conv_cached_gates = "lighton_conv_cached_gates",
-    .recurrent_cached_gates = "lighton_recurrent_cached_gates",
-    .split_projections = "lighton_split_projections",
-    .prefix_conv_normalize_cached_gates = "lighton_prefix_conv_normalize_cached_gates",
-    .prefix_batch_conv_normalize = "lighton_prefix_batch_conv_normalize",
-    .prefix_batch_recurrent = "lighton_prefix_batch_recurrent",
-    .prefix_batch_recurrent_shared_qk = "lighton_prefix_batch_recurrent_shared_qk",
-    .ragged_conv_normalize_cached_gates = "lighton_ragged_conv_normalize_cached_gates",
-    .ragged_recurrent_shared_qk = "lighton_ragged_recurrent_shared_qk",
-    .ragged_prefix_conv = "lighton_ragged_prefix_conv",
-    .ragged_recurrent_prefix_only = "lighton_ragged_recurrent_prefix_only",
-    .ragged_prefix_gated_norm = "lighton_ragged_prefix_gated_norm",
-    .decode_fused_p2 = "lighton_decode_fused_p2",
+    .normalize_qk = "antfly_gdn_normalize",
+    .recurrent = "antfly_gdn_recurrent",
+    .gated_norm = "antfly_gdn_gated_norm",
+    .batch_causal_conv = "antfly_gdn_batch_conv",
+    .batch_recurrent = "antfly_gdn_batch_recurrent",
+    .batch_conv_normalize = "antfly_gdn_batch_conv_normalize",
+    .batch_recurrent_norm = "antfly_gdn_batch_recurrent_norm",
+    .batch_conv_normalize_cached_gates = "antfly_gdn_batch_conv_normalize_cached_gates",
+    .batch_recurrent_norm_cached_gates = "antfly_gdn_batch_recurrent_norm_cached_gates",
+    .conv_cached_gates = "antfly_gdn_conv_cached_gates",
+    .recurrent_cached_gates = "antfly_gdn_recurrent_cached_gates",
+    .split_projections = "antfly_gdn_split_projections",
+    .prefix_conv_normalize_cached_gates = "antfly_gdn_prefix_conv_normalize_cached_gates",
+    .prefix_batch_conv_normalize = "antfly_gdn_prefix_batch_conv_normalize",
+    .prefix_batch_recurrent = "antfly_gdn_prefix_batch_recurrent",
+    .prefix_batch_recurrent_shared_qk = "antfly_gdn_prefix_batch_recurrent_shared_qk",
+    .ragged_conv_normalize_cached_gates = "antfly_gdn_ragged_conv_normalize_cached_gates",
+    .ragged_recurrent_shared_qk = "antfly_gdn_ragged_recurrent_shared_qk",
+    .ragged_prefix_conv = "antfly_gdn_ragged_prefix_conv",
+    .ragged_recurrent_prefix_only = "antfly_gdn_ragged_recurrent_prefix_only",
+    .ragged_prefix_gated_norm = "antfly_gdn_ragged_prefix_gated_norm",
+    .decode_fused_p2 = "antfly_gdn_decode_fused_p2",
     .decode_fused_p2_device_pages = "antfly_gdn_decode_p2_device_pages",
     .verify_proposal_p2 = "antfly_gdn_verify_proposal_p2",
     .commit_matching_p2 = "antfly_gdn_commit_matching_pair_f32",
 };
-pub const gated_delta = nativeProfile("gated_delta", "lighton_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
+pub const gated_delta = nativeProfile("gated_delta", "gated_delta_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const vision_projection_bf16_entries = .{
-    .layer_norm_bf16 = "lighton_vision_norm_bf16",
-    .bias_gelu_bf16 = "lighton_vision_bias_gelu_bf16",
-    .bias_residual_f32 = "lighton_vision_bias_residual_f32",
+    .layer_norm_bf16 = "antfly_layer_norm_tree256_f32_bf16",
+    .bias_gelu_bf16 = "antfly_bias_gelu_tanh_f32_bf16",
+    .bias_residual_f32 = "antfly_bias_residual_f32",
     .split_qkv_rope_2d_bf16 = "antfly_qkv_rope_two_axis_bf16",
-    .learned_positions = "lighton_vision_learned_positions_f32",
+    .learned_positions = "antfly_learned_positions_bilinear_merge_f32",
 };
-pub const vision_projection_bf16 = nativeProfile("vision_projection_bf16", "lighton_vision.ptx", "vision_projection_programs.cu", 80, vision_projection_bf16_entries, &.{});
+pub const vision_projection_bf16 = nativeProfile("vision_projection_bf16", "vision_projection_bf16.ptx", "vision_projection_programs.cu", 80, vision_projection_bf16_entries, &.{});
 pub const encoder_decoder_f16_entries = .{
     .token_depthwise_residual = "antfly_depthwise_3x3_residual_f32",
     .layer_norm_f16 = "antfly_layer_norm_warp_finish_f16",
-    .exact_gelu_f16 = "florence_exact_gelu_f16",
-    .cross_q1_h12_d64_f32 = "florence_cross_q1_f32",
+    .exact_gelu_f16 = "antfly_exact_gelu_finite_f32_f16",
+    .cross_q1_h12_d64_f32 = "antfly_cross_attention_q1_h12_d64_f32",
     .window_norm_f16 = "antfly_window_layer_norm_warp_finish_f16",
-    .split_qkv_f16 = "florence_split_qkv_f16",
-    .append_self_kv_f32 = "florence_append_self_kv_f32",
+    .split_qkv_f16 = "antfly_split_qkv_f32_f16",
+    .append_self_kv_f32 = "antfly_append_gather_kv_rows_f32",
 };
-pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_fused.ptx", "vision_f16_programs.cu", 80, encoder_decoder_f16_entries, &.{});
+pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "encoder_decoder_f16.ptx", "vision_f16_programs.cu", 80, encoder_decoder_f16_entries, &.{});
 
 pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32", .add_strided = "antfly_stream_gated_add_strided_f32" };
 pub const stream_gates = nativeProfile("gated_residual_streams_f32", "gated_residual_streams_f32.ptx", "gated_residual_streams_f32.cu", 75, stream_gates_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
@@ -170,6 +164,9 @@ pub const transducer_step_entries = .{
     .joint_f16 = "antfly_transducer_joint_input_f16w",
     .advance_f16 = "antfly_transducer_greedy_advance_f16t",
     .head_f16 = "antfly_transducer_joint_head_f16w",
+    .biased = "antfly_transducer_biased_advance_f32",
+    .biased_f16 = "antfly_transducer_biased_advance_f16t",
+    .checkpoint = "antfly_transducer_checkpoint_rows_f32",
 };
 pub const transducer_step = nativeProfile("transducer_step", "transducer_step.ptx", "transducer_step.cu", 75, transducer_step_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(256);
 pub const pooled_selection_entries = .{
@@ -189,6 +186,7 @@ pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "ro
 pub const routed_block_scaled_projection_entries = .{
     .nvfp4 = "antfly_routed_e2m1_e4m3_projection_bf16",
     .mxfp8 = "antfly_routed_e4m3_e8m0_projection_bf16",
+    .q8_0 = "antfly_routed_q8_0_projection_bf16",
     .quantize_nvfp4 = "antfly_quantize_bf16_rows_e2m1_e4m3",
     .quantize_nvfp4_calibrated = "antfly_quantize_bf16_rows_e2m1_e4m3_calibrated",
     .quantize_mxfp8 = "antfly_quantize_bf16_rows_e4m3_e8m0",
@@ -301,25 +299,25 @@ pub const patch_transformer_entries = .{
 };
 pub const patch_transformer = nativeProfile("patch_transformer_bf16", "patch_transformer_bf16.ptx", "patch_transformer_bf16.cu", 80, patch_transformer_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const routed_block_scaled_matvec_entries = .{
-    .nvfp4 = "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
-    .mxfp8 = "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
-    .quantize_nvfp4 = "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
+    .nvfp4 = "antfly_routed_e2m1_e4m3_m16n8k64_bf16",
+    .mxfp8 = "antfly_routed_e4m3_e8m0_m16n8k32_bf16",
+    .quantize_nvfp4 = "antfly_quantize_bf16_rows_e2m1_e4m3_native",
     .quantize_nvfp4_calibrated = "antfly_quantize_bf16_routed_e2m1_e4m3_calibrated",
-    .quantize_nvfp4_routes = "antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120",
-    .quantize_nvfp4_w2304_compact8 = "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120",
-    .quantize_nvfp4_w1152_quad = "antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120",
-    .quantize_mxfp8_routes = "antfly_quantize_bf16_tokens_e4m3_e8m0_routes_sm120",
-    .activate_nvfp4_1152 = "antfly_weighted_swiglu_1152_e2m1_e4m3_sm120",
-    .activate_mxfp8_1152 = "antfly_weighted_swiglu_1152_e4m3_e8m0_sm120",
-    .pack = "antfly_pack_m16n8_routed_weights_sm120",
-    .nvfp4_bf16 = "antfly_routed_e2m1_e4m3_bf16_input_m16n8k16_sm120",
-    .mxfp8_bf16 = "antfly_routed_e4m3_e8m0_bf16_input_m16n8k16_sm120",
-    .nvfp4_bf16_swiglu = "antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16_sm120",
-    .mxfp8_bf16_swiglu = "antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16_sm120",
-    .nvfp4_bf16_stream = "antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16_sm120",
-    .mxfp8_bf16_stream = "antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16_sm120",
-    .nvfp4_bf16_stream_swiglu = "antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16_sm120",
-    .mxfp8_bf16_stream_swiglu = "antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16_sm120",
+    .quantize_nvfp4_routes = "antfly_quantize_bf16_tokens_e2m1_e4m3_routes",
+    .quantize_nvfp4_w2304_compact8 = "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8",
+    .quantize_nvfp4_w1152_quad = "antfly_quantize_bf16_w1152_e2m1_e4m3_quad",
+    .quantize_mxfp8_routes = "antfly_quantize_bf16_tokens_e4m3_e8m0_routes",
+    .activate_nvfp4_1152 = "antfly_weighted_swiglu_1152_e2m1_e4m3",
+    .activate_mxfp8_1152 = "antfly_weighted_swiglu_1152_e4m3_e8m0",
+    .pack = "antfly_pack_m16n8_routed_weights",
+    .nvfp4_bf16 = "antfly_routed_e2m1_e4m3_bf16_input_m16n8k16",
+    .mxfp8_bf16 = "antfly_routed_e4m3_e8m0_bf16_input_m16n8k16",
+    .nvfp4_bf16_swiglu = "antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16",
+    .mxfp8_bf16_swiglu = "antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16",
+    .nvfp4_bf16_stream = "antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16",
+    .mxfp8_bf16_stream = "antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16",
+    .nvfp4_bf16_stream_swiglu = "antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16",
+    .mxfp8_bf16_stream_swiglu = "antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16",
     .group_rows = "antfly_group_routed_rows8",
     .group_rows_512 = "antfly_group_routed_rows8_512",
     .group_rows32_4096 = "antfly_group_routed_rows32_4096",
@@ -327,26 +325,28 @@ pub const routed_block_scaled_matvec_entries = .{
     .group_rows8_scatter = "antfly_group_routed_rows8_scatter",
     .group_rows64_count = "antfly_group_routed_rows64_count",
     .group_rows64_scatter = "antfly_group_routed_rows64_scatter",
-    .nvfp4_bf16_grouped = "antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16_sm120",
-    .mxfp8_bf16_grouped = "antfly_routed_e4m3_e8m0_bf16_input_grouped_m16n8k16_sm120",
-    .nvfp4_bf16_routes32 = "antfly_routed_e2m1_e4m3_bf16_input_routes32_m16n8k16_sm120",
-    .mxfp8_bf16_routes32 = "antfly_routed_e4m3_e8m0_bf16_input_routes32_m16n8k16_sm120",
-    .nvfp4_routes8 = "antfly_routed_e2m1_e4m3_routes8_m16n8k64_bf16_sm120",
-    .mxfp8_routes8 = "antfly_routed_e4m3_e8m0_routes8_m16n8k32_bf16_sm120",
-    .nvfp4_routes32 = "antfly_routed_e2m1_e4m3_routes32_m16n8k64_bf16_sm120",
-    .mxfp8_routes32 = "antfly_routed_e4m3_e8m0_routes32_m16n8k32_bf16_sm120",
-    .nvfp4_bf16_routes64 = "antfly_routed_e2m1_e4m3_bf16_input_routes64_m16n8k16_sm120",
-    .mxfp8_bf16_routes64 = "antfly_routed_e4m3_e8m0_bf16_input_routes64_m16n8k16_sm120",
-    .nvfp4_routes64 = "antfly_routed_e2m1_e4m3_routes64_m16n8k64_bf16_sm120",
-    .mxfp8_routes64 = "antfly_routed_e4m3_e8m0_routes64_m16n8k32_bf16_sm120",
-    .nvfp4_routes64_cols64_pipelined = "antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120",
-    .nvfp4_routes64_cols64_band16 = "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
-    .mxfp8_routes64_cols48_compact8_swiglu = "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
-    .nvfp4_routes64_cols64_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
-    .nvfp4_routes64_cols32 = "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
-    .mxfp8_routes64_cols32 = "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120",
+    .nvfp4_bf16_grouped = "antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16",
+    .mxfp8_bf16_grouped = "antfly_routed_e4m3_e8m0_bf16_input_grouped_m16n8k16",
+    .nvfp4_bf16_routes32 = "antfly_routed_e2m1_e4m3_bf16_input_routes32_m16n8k16",
+    .mxfp8_bf16_routes32 = "antfly_routed_e4m3_e8m0_bf16_input_routes32_m16n8k16",
+    .nvfp4_routes8 = "antfly_routed_e2m1_e4m3_routes8_m16n8k64_bf16",
+    .mxfp8_routes8 = "antfly_routed_e4m3_e8m0_routes8_m16n8k32_bf16",
+    .nvfp4_routes32 = "antfly_routed_e2m1_e4m3_routes32_m16n8k64_bf16",
+    .mxfp8_routes32 = "antfly_routed_e4m3_e8m0_routes32_m16n8k32_bf16",
+    .nvfp4_bf16_routes64 = "antfly_routed_e2m1_e4m3_bf16_input_routes64_m16n8k16",
+    .mxfp8_bf16_routes64 = "antfly_routed_e4m3_e8m0_bf16_input_routes64_m16n8k16",
+    .nvfp4_routes64 = "antfly_routed_e2m1_e4m3_routes64_m16n8k64_bf16",
+    .mxfp8_routes64 = "antfly_routed_e4m3_e8m0_routes64_m16n8k32_bf16",
+    .nvfp4_routes64_cols64_pipelined = "antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16",
+    .nvfp4_routes64_cols64_band16 = "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16",
+    .mxfp8_routes64_cols48_compact8_swiglu = "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16",
+    .nvfp4_routes64_cols64_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16",
+    .nvfp4_routes64_cols128_band16 = "antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16",
+    .nvfp4_routes64_cols128_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16",
+    .nvfp4_routes64_cols32 = "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16",
+    .mxfp8_routes64_cols32 = "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16",
 };
-pub const routed_block_scaled_matvec = nativeProfile("routed_block_scaled_matvec_sm120", "routed_block_scaled_matvec_sm120.ptx", "routed_block_scaled_matvec_sm120.cu", 120, routed_block_scaled_matvec_entries, &.{ "-arch=compute_120f", "--fmad=false", "-std=c++17" });
+pub const routed_block_scaled_matvec = nativeProfile("routed_block_scaled_matvec", "routed_block_scaled_matvec.ptx", "routed_block_scaled_matvec.cu", 120, routed_block_scaled_matvec_entries, &.{ "-arch=compute_120f", "--fmad=false", "-std=c++17" });
 pub const dense_bf16_matvec_entries = .{
     .f32_2304 = "antfly_dense_bf16_matvec_f32_2304",
     .f32_64 = "antfly_dense_bf16_matvec_f32_64",
@@ -363,6 +363,11 @@ pub const dense_bf16_matvec_entries = .{
     .packed_stream_bf16_2304 = "antfly_dense_interleaved_stream_matvec_bf16_2304",
     .packed_stream_bf16_3072 = "antfly_dense_interleaved_stream_matvec_bf16_3072",
     .segmented_stream_bf16_2304 = "antfly_dense_interleaved_stream_segmented_matvec_bf16_2304",
+    .packed_rows_bf16_2304 = "antfly_dense_interleaved_matvec_rows_bf16_2304",
+    .packed_stream_rows_bf16_2304 = "antfly_dense_interleaved_stream_matvec_rows_bf16_2304",
+    .packed_rows_bf16_3072 = "antfly_dense_interleaved_matvec_rows_bf16_3072",
+    .packed_stream_rows_bf16_3072 = "antfly_dense_interleaved_stream_matvec_rows_bf16_3072",
+    .restore_interleaved_bf16 = "antfly_restore_interleaved_bf16_tiles",
     .pack_int8 = "antfly_pack_interleaved_int8_matvec_tiles",
     .packed_int8_bf16_2304 = "antfly_dense_interleaved_int8_matvec_bf16_2304",
     .packed_int8_bf16_3072 = "antfly_dense_interleaved_int8_matvec_bf16_3072",
@@ -399,15 +404,88 @@ pub const block_decoder_bf16_entries = .{
     .argmax_merge = "antfly_argmax_merge_tiles_f32",
 };
 pub const bf16_rows_projection_entries = .{
-    .f32_split8 = "antfly_bf16_rows_projection_f32_split8",
-    .f32_split8_tiles4 = "antfly_bf16_rows_projection_f32_split8_tiles4",
     .f32_split32 = "antfly_bf16_rows_projection_f32_split32",
-    .bf16_split8 = "antfly_bf16_rows_projection_bf16_split8",
-    .bf16_split8_tiles4 = "antfly_bf16_rows_projection_bf16_split8_tiles4",
     .bf16_split32 = "antfly_bf16_rows_projection_bf16_split32",
+    .f32_split32_rows16 = "antfly_bf16_rows_projection_f32_split32_rows16",
+    .f32_split32_rows24 = "antfly_bf16_rows_projection_f32_split32_rows24",
+    .bf16_split32_rows16 = "antfly_bf16_rows_projection_bf16_split32_rows16",
+    .bf16_split32_rows24 = "antfly_bf16_rows_projection_bf16_split32_rows24",
+    .f32_split2 = "antfly_bf16_rows_projection_f32_split2",
+    .bf16_split2 = "antfly_bf16_rows_projection_bf16_split2",
+    .f32_split2_rows16 = "antfly_bf16_rows_projection_f32_split2_rows16",
+    .f32_split2_rows24 = "antfly_bf16_rows_projection_f32_split2_rows24",
+    .bf16_split2_rows16 = "antfly_bf16_rows_projection_bf16_split2_rows16",
+    .bf16_split2_rows24 = "antfly_bf16_rows_projection_bf16_split2_rows24",
+    .q8_f32_split32 = "antfly_q8_rows_projection_f32_split32",
+    .q8_f32_split32_rows16 = "antfly_q8_rows_projection_f32_split32_rows16",
+    .q8_f32_split32_rows24 = "antfly_q8_rows_projection_f32_split32_rows24",
+    .q8_bf16_split32 = "antfly_q8_rows_projection_bf16_split32",
+    .q8_bf16_split32_rows16 = "antfly_q8_rows_projection_bf16_split32_rows16",
+    .q8_bf16_split32_rows24 = "antfly_q8_rows_projection_bf16_split32_rows24",
+    .q8_restore_bf16 = "antfly_q8_rows_restore_bf16",
 };
 pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });
+/// Entries of the `lib/tile` BF16-weight row top-1 head (`bf16_weight_rows_mma`);
+/// launch geometry is that module's `schedule`.
+pub const bf16_weight_rows_entries = .{
+    .top1_n16 = "antfly_bf16_weight_rows_top1_partial_f32_m256n16",
+    .top1_n32 = "antfly_bf16_weight_rows_top1_partial_f32_m256n32",
+    .top1_n64 = "antfly_bf16_weight_rows_top1_partial_bf16_m256n64",
+    .top1_n128 = "antfly_bf16_weight_rows_top1_partial_bf16_m256n128",
+    .top1_round_inputs = "antfly_bf16_weight_rows_round_inputs_f32_bf16",
+    .top1_finish = "antfly_top1_partials_finish",
+};
+pub const bf16_weight_rows = nativeProfile("bf16_weight_rows_mma", "bf16_weight_rows_mma.ptx", "bf16_weight_rows_mma.cu", 80, bf16_weight_rows_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
+
+/// Two-row Q6_K x Q8_1 vocabulary head (`lib/tile` `q6_k_q8_1_pair_head`),
+/// compiled with the default FMA contraction it was qualified with.
+pub const q6_k_pair_head_entries = .{ .pair = "antfly_q6_k_q8_1_pair_rows_k2560" };
+pub const q6_k_pair_head = nativeProfile("q6_k_q8_1_pair_head", "q6_k_q8_1_pair_head.ptx", "q6_k_q8_1_pair_head.cu", 75, q6_k_pair_head_entries, &.{});
+
+/// Segment-bounded bidirectional attention: F32 and WMMA F16 kernels, dense
+/// pack/softmax/unpack for vendor GEMMs (`lib/tile` `segment_attention`).
+pub const segment_attention_entries = .{
+    .attention_f32 = "antfly_segment_attention_f32",
+    .attention_f16 = "antfly_segment_attention_f16",
+    .pack_kv = "antfly_segment_pack_kv",
+    .pack_q = "antfly_segment_pack_q",
+    .softmax = "antfly_segment_softmax",
+    .unpack_o = "antfly_segment_unpack_o",
+};
+pub const segment_attention = nativeProfile("segment_attention", "segment_attention.ptx", "segment_attention.cu", 80, segment_attention_entries, &.{"-std=c++17"});
+/// Chunked grouped delta rule at key width 128 (`lib/tile` `grouped_delta_chunk`),
+/// two or three value heads per key head.
+pub const grouped_delta_chunk_entries = .{
+    .prepare_g3 = "antfly_grouped_delta_prepare_f16_k128_chunk32_g3",
+    .scan_g3 = "antfly_grouped_delta_scan_f16_k128_chunk32_g3",
+    .fused_g3 = "antfly_grouped_delta_fused_f16_k128_chunk16_g3",
+    .prepare_g2 = "antfly_grouped_delta_prepare_f16_k128_chunk32_g2",
+    .scan_g2 = "antfly_grouped_delta_scan_f16_k128_chunk32_g2",
+    .fused_g2 = "antfly_grouped_delta_fused_f16_k128_chunk16_g2",
+};
+pub const grouped_delta_chunk = nativeProfile("grouped_delta_chunk", "grouped_delta_chunk.ptx", "grouped_delta_chunk.cu", 80, grouped_delta_chunk_entries, &.{"-std=c++17"});
+/// SiLU product of F32 gate and up planes published as F16 (`lib/tile` `silu_product_f16`).
+pub const silu_product_f16_entries = .{ .product = "antfly_silu_product_f32_f16" };
+pub const silu_product_f16 = nativeProfile("silu_product_f16", "silu_product_f16.ptx", "silu_product_f16.cu", 80, silu_product_f16_entries, &.{"-std=c++17"});
+
+/// Element-wise precision boundaries (`lib/tile` `precision_boundary_f32`).
+pub const precision_boundary_entries = .{
+    .clamp = "antfly_clamp_f32",
+    .clamp_narrow_f16 = "antfly_clamp_narrow_f16",
+    .clamp_narrow_bf16 = "antfly_clamp_narrow_bf16",
+    .widen = "antfly_widen_16bit_f32",
+    .nonfinite_f16 = "antfly_mark_nonfinite_f16",
+    .split = "antfly_split_bf16_terms_toward_zero",
+    .split_rounded = "antfly_split_rounded_terms",
+    .finish_projection = "antfly_finish_projection_repair_nonfinite",
+};
+pub const precision_boundary = nativeProfile("precision_boundary_f32", "precision_boundary_f32.ptx", "precision_boundary_f32.cu", 75, precision_boundary_entries, &.{ "--fmad=false", "-std=c++17" });
+
+/// Grouped-query flash attention at head widths 256 and 512 (`lib/tile`
+/// `grouped_flash_attention`); launch geometry stays in `unmasked_gqa_flash.zig`.
+pub const unmasked_gqa_flash_entries = .{ .hd256 = "antfly_unmasked_gqa_flash_hd256_f16kv_f32", .hd512 = "antfly_unmasked_gqa_flash_hd512_f16kv_f32", .convert = "antfly_head_major_f32_to_token_f16", .hd256_f16q_bf16 = "antfly_unmasked_gqa_flash_hd256_f16qkv_bf16", .hd512_f16q_bf16 = "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16" };
+pub const unmasked_gqa_flash = nativeProfile("unmasked_gqa_flash", "unmasked_gqa_flash.ptx", "unmasked_gqa_flash.cu", 80, unmasked_gqa_flash_entries, &.{});
 
 pub const merged_lora_q8_entries = .{ .merge = "antfly_merged_lora_bf16_q8_0", .merge_q4_k = "antfly_merged_lora_bf16_q4_k" };
 pub const merged_lora_q8 = nativeProfile("merged_lora_q8", "merged_lora_q8.ptx", "merged_lora_q8.cu", 80, merged_lora_q8_entries, &.{ "--fmad=false", "-std=c++17" });
@@ -435,22 +513,6 @@ pub const block_scaled_weight_decode_entries = .{
 };
 pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode_bf16", "block_scaled_weight_decode_bf16.ptx", "block_scaled_weight_decode_bf16.cu", 80, block_scaled_weight_decode_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const bidirectional_delta_training_entries = .{
-    .row_norm_f32_vjp = "row_norm_f32_vjp",
-    .activation_product_f32_vjp = "activation_product_f32_vjp",
-    .add_low_rank_bf16 = "add_low_rank_bf16",
-    .rotary_grouped_heads_f32 = "rotary_grouped_heads_f32",
-    .softmax_rows_scaled_f32_vjp = "softmax_rows_scaled_f32_vjp",
-    .causal_depthwise4_l2_f32_vjp = "causal_depthwise4_l2_f32_vjp",
-    .causal_depthwise4_f32_adjoint = "causal_depthwise4_f32_adjoint",
-    .delta_gates_f32 = "delta_gates_f32",
-    .delta128_innovation_f32 = "delta128_innovation_f32",
-    .delta128_value_adjoint_f32 = "delta128_value_adjoint_f32",
-    .delta128_key_adjoint_f32 = "delta128_key_adjoint_f32",
-    .delta128_gate_adjoint_f32 = "delta128_gate_adjoint_f32",
-};
-pub const bidirectional_delta_training = nativeProfile("bidirectional_delta_training", "bidirectional_delta_training.ptx", "bidirectional_delta_training.cu", 80, bidirectional_delta_training_entries, &.{ "--fmad=false", "-std=c++17" });
-
 pub const causal_relative_gqa_training_entries = .{
     .adjoint_prepare = "antfly_gqa_adjoint_prepare",
     .adjoint_pack = "antfly_gqa_adjoint_pack",
@@ -472,7 +534,14 @@ pub const relative_score_softmax = nativeProfile("relative_score_softmax_f32", "
 pub const quant_plane_f16_entries = .{ .q4_k = "antfly_q4_k_plane_f16", .q6_k = "antfly_q6_k_plane_f16" };
 pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.ptx", "quant_plane_f16.cu", 80, quant_plane_f16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum" };
+pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum", .bf16_paired = "antfly_bf16_grouped_mm_paired" };
+/// The final-logit softcap over logits rounded to BF16 values (`lib/tile`
+/// `logit_softcap`): the BF16 runtimes' published logits, read in place.
+/// (BF16-valued router logits are a selector of the shared `route_select`
+/// family.)
+pub const bf16_logit_heads_entries = .{ .softcap = "antfly_softcap_bf16_logits_f32" };
+pub const bf16_logit_heads = nativeProfile("bf16_logit_heads", "bf16_logit_heads.ptx", "bf16_logit_heads.cu", 80, bf16_logit_heads_entries, &.{ "--fmad=false", "-std=c++17" });
+
 pub const grouped_bf16_matmul = nativeProfile("grouped_bf16_matmul", "grouped_bf16_matmul.ptx", "grouped_bf16_matmul.cu", 80, grouped_bf16_matmul_entries, &.{ "--fmad=false", "-std=c++17" });
 
 /// Entries of the `lib/tile` causal paged prefill (`prefill_attention.PagedCausal`).
@@ -483,7 +552,7 @@ pub const paged_causal_tiles_f16 = nativeProfile("paged_causal_prefill_f16_m128n
 pub const dense_bf16_projection_k16_entries = .{ .m16n32 = "antfly_dense_q4_0_bf16_projection_k16_m16n32", .m48n32 = "antfly_dense_q4_0_bf16_projection_k16_m48n32" };
 pub const dense_bf16_projection_k16 = nativeProfile("dense_bf16_projection_k16", "dense_bf16_projection_k16.ptx", "dense_bf16_projection_k16.cu", 80, dense_bf16_projection_k16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-/// Entries of the `lib/tile` dense Q4_0 int8-tile projection (`dense_q4_0_i8_projection`).
+/// Entries of the `lib/tile` dense Q4_0 and Q8_0 int8-tile projection (`dense_q4_0_i8_projection`).
 pub const dense_q4_0_i8_projection_entries = .{
     .quantize = "antfly_quantize_f32_i8_row_tiles",
     .m16n32 = "antfly_dense_q4_0_i8_projection_m16n32",
@@ -493,6 +562,13 @@ pub const dense_q4_0_i8_projection_entries = .{
     .m80n32 = "antfly_dense_q4_0_i8_projection_m80n32",
     .gated_pair_m16 = "antfly_gated_pair_q4_0_i8_row_tiles_m16",
     .gated_pair_m64 = "antfly_gated_pair_q4_0_i8_row_tiles_m64",
+    .q8_m16n32 = "antfly_dense_q8_0_i8_projection_m16n32",
+    .q8_m32n32 = "antfly_dense_q8_0_i8_projection_m32n32",
+    .q8_m48n64 = "antfly_dense_q8_0_i8_projection_m48n64",
+    .q8_m64n48 = "antfly_dense_q8_0_i8_projection_m64n48",
+    .q8_m80n32 = "antfly_dense_q8_0_i8_projection_m80n32",
+    .routed_records = "antfly_routed_q8_1_records",
+    .routed_m32n128 = "antfly_routed_q4_0_q8_1_records_m32n128",
 };
 pub const dense_q4_0_i8_projection = nativeProfile("dense_q4_0_i8_projection", "dense_q4_0_i8_projection.ptx", "dense_q4_0_i8_projection.cu", 80, dense_q4_0_i8_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 
@@ -500,9 +576,56 @@ pub const dense_q4_0_i8_projection = nativeProfile("dense_q4_0_i8_projection", "
 // the Memorilla runner. The attention and adapter schedules are independent.
 pub const memorilla_entries = .{
     .tiled = "memorilla_gqa_prefill_tiled_f32",
-    .flash = "memorilla_gqa_prefill_flash_bf16",
     .lora = "memorilla_lora_up_add_f32",
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ [_]Profile{ paged_causal_prefill, bf16_weight_rows, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash, precision_boundary };
+
+/// Standalone images, families and exports are named for their operation,
+/// never a model or a device. The legacy exports that remain are listed here
+/// with their owner; the list only shrinks.
+const legacy_exports = [_][]const u8{
+    // Shared with the Metal Whisper logits hook (`whisper_logits.zig`).
+    "antfly_tile_whisper_logits_partials",
+    "antfly_tile_whisper_logits_partials_combine",
+};
+
+/// The Triton SM121 vision projection images (`gelu`, `residual`)
+/// keep their device-named files and `lighton_*` entries until the lib/tile
+/// `bf16_weight_rows_mma` replacement matches them in every row band
+/// (branch `plan-2106-standalonemove`); then they go, with this list.
+const legacy_producers = [_][]const u8{ "projection_gelu_bf16.py", "projection_residual_bf16.py" };
+
+fn legacyProducer(producer: []const u8) bool {
+    for (legacy_producers) |name| if (std.mem.eql(u8, name, producer)) return true;
+    return false;
+}
+
+fn deviceToken(token: []const u8) bool {
+    return token.len > 2 and std.ascii.eqlIgnoreCase(token[0..2], "sm") and std.ascii.isDigit(token[2]);
+}
+
+fn operationName(name: []const u8) bool {
+    if (!@import("region.zig").operationFamilyName(name)) return false;
+    var tokens = std.mem.tokenizeAny(u8, name, "._-/");
+    while (tokens.next()) |token| if (deviceToken(token)) return false;
+    return true;
+}
+
+test "standalone CUDA images and exports carry no model or device names" {
+    for (profiles) |spec| {
+        if (legacyProducer(spec.producer)) continue;
+        try std.testing.expect(operationName(spec.family));
+        try std.testing.expect(operationName(spec.file));
+        try std.testing.expect(operationName(spec.producer));
+        const exports = if (spec.exports.len == 0) &[_][]const u8{spec.entry} else spec.exports;
+        for (exports) |name| {
+            if (operationName(name)) continue;
+            var legacy = false;
+            for (legacy_exports) |allowed| legacy = legacy or std.mem.eql(u8, allowed, name);
+            if (!legacy) std.debug.print("model- or device-named standalone export: {s}\n", .{name});
+            try std.testing.expect(legacy);
+        }
+    }
+}

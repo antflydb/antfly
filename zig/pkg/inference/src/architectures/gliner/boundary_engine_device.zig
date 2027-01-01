@@ -29,7 +29,6 @@ const CT = ops.CT;
 pub const Options = struct {
     backend: ops.BackendKind = .metal,
     /// Offline qualification only: the session must own BF16 encoder matrices.
-    experimental_bf16_encoder: bool = false,
     /// Must come from the authenticated artifact identity, never from a model
     /// name or an assumption about a loader's preferred compute dtype.
     precision: artifact.Precision = .fp32,
@@ -82,9 +81,8 @@ pub fn plan(config: *const model.Config, prepared: *const processor.PreparedBatc
     const tokens = try mul(admitted.batch, prepared.sequence_length);
     const transient = try mul(tokens, @max(try mul(12, h), try mul(3, i)));
     const relative = try mul(4, try mul(e.max_position_embeddings, h));
-    const attention_workspace: usize = if (options.backend == .cuda) (if (options.experimental_bf16_encoder) @import("../../ops/cuda/families/gliner/gliner25_bf16_attention.zig").workspace_limit else @import("../../ops/cuda/families/gliner/gliner25_fp32_attention.zig").workspace_limit) else 0;
-    const reduced_staging = if (options.experimental_bf16_encoder) try mul(try mul(tokens, @max(h, i)), 2) else 0;
-    const activation_bytes = try add(try add(try add(try mul(try add(transient, relative), 4), admitted.routed_bytes), attention_workspace), reduced_staging);
+    const attention_workspace: usize = if (options.backend == .cuda) @import("../../ops/cuda/families/gliner/gliner25_fp32_attention.zig").workspace_limit else 0;
+    const activation_bytes = try add(try add(try mul(try add(transient, relative), 4), admitted.routed_bytes), attention_workspace);
     // One metadata upload may overlap its staging buffer. Mask and relative
     // IDs persist while each routing index buffer is temporary.
     const route_width = @max(@max(prepared.word_width, prepared.query_width), @max(@max(prepared.classification_width, prepared.group_width), admitted.relation_width));
@@ -159,7 +157,7 @@ pub const Result = struct {
     }
 
     pub fn asHeadInput(self: *const Result, control: ?Control) !head.Input {
-        return .{ .batch = self.prepared.samples.len, .text_length = self.prepared.word_width, .queries = self.prepared.query_width, .experimental_bf16_linears = self.math.experimental_bf16_heads, .text_states = self.text_states, .query_states = self.query_states orelse return error.NoBoundaryQueries, .text_lengths = self.text_lengths, .query_mask = self.prepared.query_marker_mask, .execution_policy = if (self.math.resident_weights) .optimized_v2 else .reference_v1, .control = control };
+        return .{ .batch = self.prepared.samples.len, .text_length = self.prepared.word_width, .queries = self.prepared.query_width, .text_states = self.text_states, .query_states = self.query_states orelse return error.NoBoundaryQueries, .text_lengths = self.text_lengths, .query_mask = self.prepared.query_marker_mask, .execution_policy = if (self.math.resident_weights) .optimized_v2 else .reference_v1, .control = control };
     }
 
     pub fn download(self: *Result, tensor: CT, elements: usize) ![]f32 {
@@ -196,7 +194,7 @@ const CompactRelativeLayout = struct {
     rows: usize = 0,
 };
 
-fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize) ?CompactRelativeLayout {
+fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize, alignment: usize) ?CompactRelativeLayout {
     if (sequence == 0 or sequence > 512 or buckets != 256 or maximum != 512) return null;
     var layout = CompactRelativeLayout{};
     var lookup: [512]i32 = @splat(-1);
@@ -209,17 +207,19 @@ fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize) ?Compact
         }
         offset.* = lookup[bucket];
     }
-    // Keep the GEMM leading dimension aligned. Padded duplicates are never
-    // referenced by the offset map and introduce no new relative positions.
-    const padded = std.mem.alignForward(usize, layout.rows, 32);
+    // Keep the GEMM leading dimension aligned (CUDA). Padded duplicates are
+    // never referenced by the offset map and introduce no new relative
+    // positions.
+    const padded = std.mem.alignForward(usize, layout.rows, alignment);
     @memset(layout.buckets[layout.rows..padded], layout.buckets[layout.rows - 1]);
     layout.rows = padded;
     return layout;
 }
 
 test "GLiNER FP32 attention boundary compact rows preserve every bucket" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]usize{ 1, 31, 128, 129, 511, 512 }) |sequence| {
-        const compact = compactRelativeLayout(sequence, 256, 512).?;
+        const compact = compactRelativeLayout(sequence, 256, 512, 32).?;
         try std.testing.expect(compact.rows > 0 and compact.rows <= 512 and compact.rows % 32 == 0);
         for (compact.offsets[0 .. 2 * sequence - 1], 0..) |offset, i| {
             const expected = @import("../../models/deberta.zig").relativePositionBucket(@as(i64, @intCast(i)) - @as(i64, @intCast(sequence - 1)), 256, 512);
@@ -227,9 +227,9 @@ test "GLiNER FP32 attention boundary compact rows preserve every bucket" {
             try std.testing.expectEqual(expected, @as(u32, @intCast(compact.buckets[@intCast(offset)])));
         }
     }
-    try std.testing.expectEqual(@as(usize, 256), compactRelativeLayout(128, 256, 512).?.rows);
-    try std.testing.expect(compactRelativeLayout(513, 256, 512) == null);
-    try std.testing.expect(compactRelativeLayout(128, 128, 512) == null);
+    try std.testing.expectEqual(@as(usize, 256), compactRelativeLayout(128, 256, 512, 32).?.rows);
+    try std.testing.expect(compactRelativeLayout(513, 256, 512, 32) == null);
+    try std.testing.expect(compactRelativeLayout(128, 128, 512, 32) == null);
 }
 
 fn encoderLayer(math: *math_mod.Context, hidden: CT, relative: CT, relative_ids: CT, mask: CT, config: *const model.Config, batch: usize, sequence: usize, relative_rows: usize, layer: usize) !CT {
@@ -239,17 +239,15 @@ fn encoderLayer(math: *math_mod.Context, hidden: CT, relative: CT, relative_ids:
     var name: [192]u8 = undefined;
     var stage_started_ns = math.traceNow();
     var stage_started_dispatches = math.stats.device_dispatches;
-    const direct_qkv = try math.bf16AttentionProjections(hidden, rows, h, layer, batch, sequence, 3, null);
-    const packed_qkv = if (direct_qkv) |p| @as(?ops.gliner_boundary_device.PackedQkvResult, .{ .query = p[0].?, .key = p[1].?, .value = p[2].? }) else try math.linearQkv(hidden, rows, h, layer);
+    const packed_qkv = try math.linearQkv(hidden, rows, h, layer);
     const q = if (packed_qkv) |result| result.query else try math.linear(hidden, rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.query_proj", .{layer}));
     const k = if (packed_qkv) |result| result.key else try math.linear(hidden, rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.key_proj", .{layer}));
     const v = if (packed_qkv) |result| result.value else try math.linear(hidden, rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.value_proj", .{layer}));
-    const direct_relative = try math.bf16AttentionProjections(relative, relative_rows, h, layer, batch, sequence, 2, .{ .layout = .boundary_padded_v1, .normalization_eps = e.layer_norm_eps, .position_buckets = e.position_buckets, .max_position = e.max_position_embeddings });
-    const qr = if (direct_relative) |p| p[0].? else if (math.resident_weights)
+    const qr = if (math.resident_weights)
         try math.derived(.{ .relative_query = @intCast(layer) }, &.{ @intCast(relative_rows), h })
     else
         try math.linear(relative, relative_rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.query_proj", .{layer}));
-    const kr = if (direct_relative) |p| p[1].? else if (math.resident_weights)
+    const kr = if (math.resident_weights)
         try math.derived(.{ .relative_key = @intCast(layer) }, &.{ @intCast(relative_rows), h })
     else
         try math.linear(relative, relative_rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.key_proj", .{layer}));
@@ -326,9 +324,7 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     const resource_plan = try plan(config, prepared, planning_options);
     const math = try math_mod.Context.create(allocator, cb, .{ .max_device_bytes = options.max_device_bytes, .max_result_download_bytes = options.max_result_download_bytes }, options.control);
     errdefer math.destroy();
-    if (options.experimental_bf16_encoder and (cb.kind() != .cuda or options.precision != .fp32 or options.execution_policy != .reference_v1)) return error.UnsupportedGlinerBoundaryPrecision;
-    math.encoder_precision = if (options.experimental_bf16_encoder) .bf16 else physicalPrecision(options.precision);
-    math.experimental_bf16_heads = options.experimental_bf16_encoder;
+    math.encoder_precision = physicalPrecision(options.precision);
     math.configure(options.execution_policy);
     math.setTraceRole(.encoder);
     const e = config.encoder;
@@ -360,7 +356,9 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     const relative_values = try allocator.alloc(i32, sequence * 2 - 1);
     defer allocator.free(relative_values);
     var relative_rows: usize = e.max_position_embeddings;
-    const compact = if (!math.resident_weights and cb.kind() == .cuda and cb.compactDebertaRelativeProjectionEnabled(sequence)) compactRelativeLayout(sequence, e.position_buckets, e.max_position_embeddings) else null;
+    // Native projects only the request's relative buckets, as its eager
+    // encoder does.
+    const compact = if (!math.resident_weights and ((cb.kind() == .cuda and cb.compactDebertaRelativeProjectionEnabled(sequence)) or cb.kind() == .native)) compactRelativeLayout(sequence, e.position_buckets, e.max_position_embeddings, if (cb.kind() == .native) 1 else 32) else null;
     if (compact != null and compact.?.rows < e.max_position_embeddings) {
         const layout = compact.?;
         @memcpy(relative_values, layout.offsets[0..relative_values.len]);
@@ -436,3 +434,5 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     math.traceStage(.routing, routing_started_ns);
     return .{ .math = math, .prepared = prepared, .hidden_states = hidden, .text_states = text, .query_states = queries, .classification_states = classification, .parent_states = parents, .relation_query_states = relation_states, .text_lengths = lengths, .relation_routes = relation_routes, .relation_width = relation_width, .relation_query_dim = resource_plan.native.relation_query_dim };
 }
+
+const built_architectures = @import("../../architectures/built.zig");

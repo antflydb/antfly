@@ -235,6 +235,7 @@ export interface NativeLibrary {
   dbBackup: KoffiFunc<(handle: unknown, out: object) => number>;
   dbBackupJson?: KoffiFunc<(handle: unknown, options: object, out: object) => number>;
   dbBackupFile?: KoffiFunc<(handle: unknown, path: string, options: object) => number>;
+  dbImportBackupFile?: KoffiFunc<(handle: unknown, path: string, sourceSha256: object) => number>;
   dbBackupEncryptedFile?: KoffiFunc<
     (handle: unknown, path: string, keyring: string, options: object) => number
   >;
@@ -567,6 +568,16 @@ function buildNative(): NativeLibrary {
   } catch {
     dbBackupFile = undefined;
   }
+  let dbImportBackupFile: NativeLibrary["dbImportBackupFile"];
+  try {
+    dbImportBackupFile = f("antfly_db_import_backup_file", "uint32_t", [
+      PAntflyDb,
+      "str",
+      AntflySlice,
+    ]);
+  } catch {
+    dbImportBackupFile = undefined;
+  }
   let dbBackupEncryptedFile: NativeLibrary["dbBackupEncryptedFile"];
   let dbImportEncryptedFile: NativeLibrary["dbImportEncryptedFile"];
   try {
@@ -701,6 +712,7 @@ function buildNative(): NativeLibrary {
     bufferFreeZero,
     dbBackupJson,
     dbBackupFile,
+    dbImportBackupFile,
     dbBackupEncryptedFile,
     dbImportEncryptedFile,
     dbImportEncryptedFilePinned,

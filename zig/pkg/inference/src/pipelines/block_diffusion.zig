@@ -27,8 +27,8 @@ pub const Tokens = [canvas_length]u32;
 pub const Entropies = [canvas_length]f32;
 
 /// Compute categorical statistics for one position. The weights slice may
-/// alias the logits row. Keep the full self-conditioning tensor
-/// in BF16, as the next decoder pass reads the processed logits at that dtype.
+/// alias the logits row. The self-conditioning row keeps the processed logits
+/// rounded to BF16 and widened to F32, as the next decoder pass reads them.
 pub const Position = struct {
     argmax: u32,
     sampled: u32,
@@ -39,7 +39,7 @@ pub const Position = struct {
         temperature_value: f32,
         uniform: f32,
         weights: []f32,
-        conditioning: []u16,
+        conditioning: []f32,
     ) !Position {
         if (logits.len == 0 or logits.len > std.math.maxInt(u32) or weights.len != logits.len or
             conditioning.len != logits.len or !std.math.isFinite(temperature_value) or temperature_value <= 0 or
@@ -51,7 +51,7 @@ pub const Position = struct {
             if (!std.math.isFinite(value)) return error.InvalidLogits;
             processed.* = value;
             const bits: u32 = @bitCast(value);
-            signal.* = @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+            signal.* = @bitCast((bits +% 0x7fff +% ((bits >> 16) & 1)) & 0xffff_0000);
             if (value > peak) {
                 peak = value;
                 best = @intCast(index);
@@ -205,7 +205,8 @@ pub const CheckpointMemory = struct {
         var mapped_experts: usize = 0;
         var mapped_pages: usize = 0;
         var vocab: usize = 0;
-        const retain_experts = backend == .cuda and model.cudaResidentBf16ExpertSources();
+        // CUDA holds every BF16 expert bank on the device (uploaded or mapped).
+        const retain_experts = backend == .cuda;
         for (file.tensors) |t| {
             var size: usize = @sizeOf(f32);
             for (t.dimensions) |d| size = try std.math.mul(usize, size, std.math.cast(usize, d) orelse return error.InvalidTensorShape);
@@ -286,47 +287,15 @@ pub const CheckpointMemory = struct {
     }
 };
 
-fn cudaDeviceSamplingRequested() bool {
-    return @import("../architectures/diffusion_gemma_arithmetic.zig").residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING");
-}
-
-fn reuseBlockRotaryTables() bool {
-    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_BLOCK_ROTARY_TABLES");
-}
-
-pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config, media: bool) void {
-    if (reuseBlockRotaryTables()) {
-        // Both attention geometries retain a cosine and sine table while refining the block.
-        estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.maxHeadDim()) *| 4 *| @sizeOf(f32);
-    }
-    if (cudaDeviceSamplingRequested()) {
-        // Widened BF16 conditioning, row uniforms and three-word sample results.
-        estimate.scratch_bytes +|= canvas_length *| (@as(usize, cfg.vocab_size) *| 4 +| 16);
-    }
-    if (model.cudaFullConditioning()) {
-        // Full F32 scores and probabilities and the GEMM's packed BF16 input.
-        estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.vocab_size) *| 10;
-    }
-    if (model.cudaGroupedExpertTransfers()) {
-        const rows = prefillRows(estimate.prompt_tokens, media);
-        const routes = rows *| cfg.num_experts_per_tok;
-        const row_bytes = @as(usize, cfg.hidden_size) *| @sizeOf(f32);
-        estimate.scratch_bytes +|= (routes *| 2 +| rows) *| row_bytes +| routes *| @sizeOf(i64);
-        estimate.host_metadata_bytes +|= routes *| (row_bytes +| @sizeOf(i64));
-        if (model.cudaGroupedExpertActivation()) {
-            estimate.scratch_bytes +|= routes *| cfg.expertIntermediateSize() *| 8 *| @sizeOf(f32);
-            if (model.cudaPackExpertRows()) {
-                // The gate/up projection has the larger packed output. A skewed
-                // router can put an entire canvas into a single weight group.
-                estimate.scratch_bytes +|= routes *| (@as(usize, cfg.hidden_size) +| 2 *| @as(usize, cfg.expertIntermediateSize())) *| @sizeOf(u16);
-            }
-        }
-        if (cfg.num_experts_per_tok == 8 and model.cudaDeviceExpertMix()) {
-            estimate.scratch_bytes +|= rows *| (8 *| row_bytes +| @sizeOf(f32));
-            estimate.host_metadata_bytes +|= routes *| @sizeOf(i64) +| rows *| @sizeOf(f32);
-        }
-    }
-    reserveCudaBf16Attention(estimate, cfg, media);
+/// The CUDA scratch a request adds: device sampling, the full-canvas
+/// conditioning and, with the resident BF16 text weights, the output
+/// projection's packed BF16 operands.
+fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+    // Widened BF16 conditioning, row uniforms and three-word sample results.
+    estimate.scratch_bytes +|= canvas_length *| (@as(usize, cfg.vocab_size) *| 4 +| 16);
+    // The conditioning's F32 probabilities and its product's BF16 (source
+    // arithmetic) or BF16-rounded F32 (F32 contraction) input.
+    estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.vocab_size) *| 8;
     if (model.arithmetic.cudaEnabled()) {
         // The output embedding is the largest projection. cuBLAS needs packed
         // BF16 operands, a BF16 result, its vendor workspace and span alignment.
@@ -335,23 +304,6 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
         estimate.scratch_bytes +|= 2 *| (width *| vocab +| canvas_length *| width +| canvas_length *| vocab) +|
             @import("../ops/cuda/libraries.zig").MatmulArithmetic.maximum_workspace_bytes +| 1024;
     }
-    if (cfg.num_experts_per_tok == 8 and model.cudaReferenceExpertMixEnabled()) {
-        const rows = prefillRows(estimate.prompt_tokens, media);
-        estimate.host_metadata_bytes +|= rows *| @as(usize, cfg.hidden_size) *| 8 *| @sizeOf(f32);
-    }
-}
-
-pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config, media: bool) void {
-    if (!model.cudaBf16AttentionEnabled()) return;
-    var dim: usize = 0;
-    for (0..cfg.num_hidden_layers) |layer| dim = @max(dim, cfg.effectiveHeadDimForLayer(layer));
-    const heads: usize = cfg.num_attention_heads;
-    const rows = prefillRows(estimate.prompt_tokens, media);
-    const keys = estimate.retained_tokens;
-    const block = model.attentionBlockRows(heads, rows, keys);
-    // Repeat K or V as F32, pack both operands and the result as BF16.
-    // Scores and value mixtures have the same three packed extents.
-    estimate.scratch_bytes +|= heads *| (6 *| keys *| dim +| 2 *| rows *| dim +| 2 *| block *| keys) +| 1024;
 }
 
 /// CLI admission spans upload and generation. A resident session can reserve
@@ -359,7 +311,7 @@ pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig")
 pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize, media: bool) !TextMemoryPlan {
     const checkpoint = try CheckpointMemory.inspect(store, backend);
     var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output, media);
-    if (backend == .cuda) reserveCudaReferenceWorkspace(&request, cfg, media);
+    if (backend == .cuda) reserveCudaReferenceWorkspace(&request, cfg);
     request.scratch_bytes = @max(request.scratch_bytes, checkpoint.compact_upload);
     request.host_metadata_bytes +|= checkpoint.largest_dense_upload;
     return .{ .host_weights = checkpoint.host_weights, .backend_weights = checkpoint.backend_weights, .request = request };
@@ -384,8 +336,9 @@ test "resident diffusion request sizes retain pending KV and omit one-time uploa
     try std.testing.expectError(error.Overflow, checkpoint.requestEstimate(cfg, std.math.maxInt(usize), 256, false));
 }
 
-/// Request-local state for the checkpoint-backed text decoder. The model
-/// and prompt outlive the request. The sink receives finalized IDs.
+/// Request-local state for the planned text forward. The model, the planned
+/// forward and the prompt outlive the request. The sink receives finalized
+/// IDs.
 pub const TextRequest = struct {
     const ops = @import("../ops/ops.zig");
     pub const Sink = struct {
@@ -399,35 +352,31 @@ pub const TextRequest = struct {
     weights: *const model.TextModel,
     prompt: []const i64,
     vision: ?model.VisionPrompt = null,
-    cache: []model.EncoderLayerCache,
     rng: std.Random.DefaultPrng,
-    signal: []u16,
+    /// The host sampler's conditioning rows, where the backend samples on the host.
+    signal: []f32,
     has_signal: bool = false,
     device_sampling: bool = false,
     device_signal: ?ops.CT = null,
-    block_rotary: ?model.RotaryTableCache = null,
-    /// The planned forward (`diffusion_gemma_ops.Planned`) the session serves
-    /// from; null keeps the resident session's forward.
-    planned: ?*planned_forward.Planned = null,
-    planned_cache: ?planned_forward.Cache = null,
+    planned: *planned_forward.Planned,
+    planned_cache: planned_forward.Cache,
     sink: Sink,
 
-    pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *const model.TextModel, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
+    /// `cb` is the request's view of the backend `planned` wraps (with the
+    /// request's execution control).
+    pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, planned: *planned_forward.Planned, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
+        const weights = planned.text;
         if (prompt.len == 0 or weights.cfg.vocab_size == 0) return error.InvalidShape;
-        const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
-        errdefer allocator.free(cache);
-        @memset(cache, .{});
-        const use_device = @import("build_options").enable_cuda and cudaDeviceSamplingRequested() and
+        var cache = try planned_forward.Cache.init(allocator, weights.layers.len);
+        errdefer cache.deinit(allocator, cb);
+        const use_device = @import("build_options").enable_cuda and
             @import("../ops/cuda/cuda_compute.zig").supportsCategoricalEntropyRows(cb);
-        const signal = try allocator.alloc(u16, if (use_device) 0 else try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
-        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .device_sampling = use_device, .block_rotary = if (cb.kind() == .cuda and reuseBlockRotaryTables()) .{} else null, .sink = sink };
+        const signal = try allocator.alloc(f32, if (use_device) 0 else try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
+        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .planned = planned, .planned_cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .device_sampling = use_device, .sink = sink };
     }
 
     pub fn deinit(self: *TextRequest) void {
-        if (self.planned_cache) |*cache| cache.deinit(self.allocator, self.cb);
-        if (self.block_rotary) |*tables| tables.deinit(self.cb);
-        for (self.cache) |*entry| entry.deinit(self.cb);
-        self.allocator.free(self.cache);
+        self.planned_cache.deinit(self.allocator, self.cb);
         self.allocator.free(self.signal);
         self.clearDeviceSignal();
     }
@@ -439,18 +388,12 @@ pub const TextRequest = struct {
     pub fn encodePrompt(self: *TextRequest) !void {
         model.tracePhase("begin", "prompt_prefill");
         defer model.tracePhase("end", "prompt_prefill");
-        if (self.planned) |planned| {
-            if (self.planned_cache == null) self.planned_cache = try planned_forward.Cache.init(self.allocator, self.weights.layers.len);
-            try self.encodePlannedPrompt(planned);
-            if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
-            return;
-        }
-        try self.weights.encodePrompt(self.cb, self.prompt, self.cache, self.sink.control, self.vision);
+        try self.encodePlannedPrompt(self.planned);
         if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
     }
 
     fn encodePlannedPrompt(self: *TextRequest, planned: *planned_forward.Planned) !void {
-        const vision = self.vision orelse return planned.encode(self.prompt, &self.planned_cache.?, null);
+        const vision = self.vision orelse return planned.encode(self.prompt, &self.planned_cache, null);
         const starts = try vision.offsets(self.allocator, self.prompt);
         defer self.allocator.free(starts);
         const projected = vision.rows;
@@ -461,7 +404,7 @@ pub const TextRequest = struct {
             break :uploaded try self.cb.ensureDeviceResidentOwned(try self.cb.fromFloat32Shape(projected.source.host, &.{ @intCast(total), @intCast(projected.width) }));
         };
         defer if (resident == null) self.cb.free(rows);
-        try planned.encode(self.prompt, &self.planned_cache.?, .{ .rows = rows, .starts = starts, .counts = projected.rows_per_item });
+        try planned.encode(self.prompt, &self.planned_cache, .{ .rows = rows, .starts = starts, .counts = projected.rows_per_item });
     }
 
     fn clearDeviceSignal(self: *TextRequest) void {
@@ -476,11 +419,9 @@ pub const TextRequest = struct {
     }
 
     pub fn encodeBlock(self: *TextRequest, canvas: *const Tokens) !void {
-        if (self.block_rotary) |*tables| tables.deinit(self.cb);
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
-        if (self.planned) |planned| return planned.encode(&ids, &self.planned_cache.?, null);
-        try self.weights.encode(self.cb, &ids, self.cache, self.sink.control);
+        try self.planned.encode(&ids, &self.planned_cache, null);
     }
 
     pub fn emitCommitted(self: *TextRequest, ids: []const u32) !void {
@@ -494,17 +435,15 @@ pub const TextRequest = struct {
         for (&ids, canvas) |*dst, id| dst.* = id;
         model.tracePhase("begin", "refine_logits");
         const logits = logits: {
-            const soft = if (self.device_signal) |signal|
-                try self.weights.projectDeviceSignal(self.cb, signal, canvas_length, self.sink.control)
-            else if (self.has_signal)
-                try self.weights.projectSignalWithControl(self.cb, self.signal, self.sink.control)
+            // The previous pass's conditioning rows; the refinement projects them.
+            const host_soft = if (self.device_signal == null and self.has_signal)
+                try self.cb.fromFloat32Shape(self.signal, &.{ canvas_length, @intCast(self.weights.cfg.vocab_size) })
             else
                 null;
-            defer if (soft) |value| self.cb.free(value);
+            defer if (host_soft) |value| self.cb.free(value);
+            const refined = try self.planned.refine(&ids, &self.planned_cache, self.device_signal orelse host_soft);
             self.clearDeviceSignal();
-            if (self.planned) |planned| break :logits try planned.refine(&ids, &self.planned_cache.?, soft);
-            if (self.block_rotary) |*tables| break :logits try self.weights.refineWithRotaryTables(self.cb, &ids, self.cache, soft, self.sink.control, tables);
-            break :logits try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
+            break :logits refined;
         };
         var logits_live = true;
         defer if (logits_live) self.cb.free(logits);
@@ -556,7 +495,7 @@ pub const TextRequest = struct {
 /// request control, whose callback can borrow thread-local serving state.
 fn sampleCanvas(
     logits: []f32,
-    signal: []u16,
+    signal: []f32,
     vocab: usize,
     temperature_value: f32,
     uniforms: *const [canvas_length]f32,
@@ -568,7 +507,7 @@ fn sampleCanvas(
     const rows_per_worker = canvas_length / workers;
     const Worker = struct {
         logits: []f32,
-        signal: []u16,
+        signal: []f32,
         uniforms: []const f32,
         entropy: []f32,
         argmax: []u32,
@@ -788,26 +727,26 @@ test "step limit commits even with high entropy and invalid entropies do not adv
 
 test "canvas sampling keeps scaled BF16 conditioning and samples the categorical CDF" {
     var scratch: [3]f32 = undefined;
-    var signal: [3]u16 = undefined;
+    var signal: [3]f32 = undefined;
     const logits = [_]f32{ 0, 1, 1 };
     const result = try Position.fromLogits(&logits, 0.5, 0.75, &scratch, &signal);
     try std.testing.expectEqual(1, result.argmax);
     try std.testing.expectEqual(2, result.sampled);
     try std.testing.expectApproxEqAbs(@as(f32, 0.88538155), result.entropy, 1e-6);
-    try std.testing.expectEqualSlices(u16, &.{ 0, 0x4000, 0x4000 }, &signal);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 2, 2 }, &signal);
 
     var owned_row = logits;
-    var in_place_signal: [3]u16 = undefined;
+    var in_place_signal: [3]f32 = undefined;
     const in_place = try Position.fromLogits(&owned_row, 0.5, 0.75, &owned_row, &in_place_signal);
     try std.testing.expectEqual(result, in_place);
     try std.testing.expectEqualSlices(f32, &scratch, &owned_row);
-    try std.testing.expectEqualSlices(u16, &signal, &in_place_signal);
+    try std.testing.expectEqualSlices(f32, &signal, &in_place_signal);
 }
 
 test "canvas sampling partitions preserve every serial decision and conditioning score" {
     const width = 5;
     var logits: [canvas_length * width]f32 = undefined;
-    var signal: [logits.len]u16 = undefined;
+    var signal: [logits.len]f32 = undefined;
     var uniforms: [canvas_length]f32 = undefined;
     var pass: Pass = undefined;
     for (&logits, 0..) |*value, i| value.* = @floatFromInt(@as(i32, @intCast(i % 13)) - 6);
@@ -816,13 +755,13 @@ test "canvas sampling partitions preserve every serial decision and conditioning
     try sampleCanvas(&copy, &signal, width, 0.75, &uniforms, &pass, null);
     for (uniforms, 0..) |uniform, i| {
         var scratch: [width]f32 = undefined;
-        var expected_signal: [width]u16 = undefined;
+        var expected_signal: [width]f32 = undefined;
         const offset = i * width;
         const pos = try Position.fromLogits(logits[offset..][0..width], 0.75, uniform, &scratch, &expected_signal);
         try std.testing.expectEqual(pos.argmax, pass.argmax[i]);
         try std.testing.expectEqual(pos.sampled, pass.sampled[i]);
         try std.testing.expectEqual(pos.entropy, pass.entropy[i]);
-        try std.testing.expectEqualSlices(u16, &expected_signal, signal[offset..][0..width]);
+        try std.testing.expectEqualSlices(f32, &expected_signal, signal[offset..][0..width]);
     }
     logits[width] = std.math.nan(f32);
     try std.testing.expectError(error.InvalidLogits, sampleCanvas(&logits, &signal, width, 0.75, &uniforms, &pass, null));
@@ -843,7 +782,7 @@ test "canvas sampler checks cancellation on the requesting thread" {
     var probe = Probe{ .owner = std.Thread.getCurrentId() };
     const control = Control{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.cancelled } };
     var logits: [canvas_length]f32 = @splat(0);
-    var signal: [canvas_length]u16 = undefined;
+    var signal: [canvas_length]f32 = undefined;
     const uniforms: [canvas_length]f32 = @splat(0.5);
     var pass: Pass = undefined;
     try std.testing.expectError(error.Cancelled, sampleCanvas(&logits, &signal, 1, 1, &uniforms, &pass, &control));
@@ -851,7 +790,7 @@ test "canvas sampler checks cancellation on the requesting thread" {
 }
 
 test "CUDA categorical entropy and BF16 conditioning match ordered host sampling" {
-    if (!@import("build_options").enable_cuda or !cudaDeviceSamplingRequested()) return error.SkipZigTest;
+    if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const allocator = std.testing.allocator;
     var compute = try cuda.CudaCompute.testing.init(allocator);
@@ -871,14 +810,14 @@ test "CUDA categorical entropy and BF16 conditioning match ordered host sampling
     const actual_signal = try cb.toFloat32(signal, allocator);
     defer allocator.free(actual_signal);
     var scratch: [width]f32 = undefined;
-    var expected_signal: [width]u16 = undefined;
+    var expected_signal: [width]f32 = undefined;
     for (uniforms, positions, 0..) |uniform, actual, row| {
         const expected = try Position.fromLogits(values[row * width ..][0..width], 0.73, uniform, &scratch, &expected_signal);
         try std.testing.expectEqual(expected.argmax, actual.argmax);
         try std.testing.expectEqual(expected.sampled, actual.sampled);
         try std.testing.expectApproxEqAbs(expected.entropy, actual.entropy, 1e-6);
-        for (expected_signal, actual_signal[row * width ..][0..width]) |bf16, widened| {
-            try std.testing.expectEqual(@as(u32, bf16) << 16, @as(u32, @bitCast(widened)));
+        for (expected_signal, actual_signal[row * width ..][0..width]) |expected_value, widened| {
+            try std.testing.expectEqual(@as(u32, @bitCast(expected_value)), @as(u32, @bitCast(widened)));
         }
     }
     const invalid = try cb.fromFloat32Shape(&.{std.math.nan(f32)}, &.{ 1, 1 });
@@ -887,7 +826,7 @@ test "CUDA categorical entropy and BF16 conditioning match ordered host sampling
 }
 
 test "CUDA categorical entropy matches full captured refinement logits" {
-    if (!@import("build_options").enable_cuda or !cudaDeviceSamplingRequested()) return error.SkipZigTest;
+    if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_SAMPLE_FIXTURE") orelse return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const allocator = std.testing.allocator;
@@ -908,7 +847,7 @@ test "CUDA categorical entropy matches full captured refinement logits" {
     for (&uniforms) |*u| u.* = random.random().float(f32);
     const scratch = try allocator.alloc(f32, width);
     defer allocator.free(scratch);
-    const expected_signal = try allocator.alloc(u16, width);
+    const expected_signal = try allocator.alloc(f32, width);
     defer allocator.free(expected_signal);
     for ([_]f32{ 0.4, 0.8 }) |temperature| {
         var positions: [canvas_length]cuda.CategoricalPosition = undefined;
@@ -926,7 +865,7 @@ test "CUDA categorical entropy matches full captured refinement logits" {
             argmax_errors += @intFromBool(host.argmax != position.argmax);
             sample_errors += @intFromBool(host.sampled != position.sampled);
             max_entropy_error = @max(max_entropy_error, @abs(host.entropy - position.entropy));
-            for (expected_signal, actual_signal[start..][0..width]) |bits, actual| signal_errors += @intFromBool(@as(u32, bits) << 16 != @as(u32, @bitCast(actual)));
+            for (expected_signal, actual_signal[start..][0..width]) |expected_value, actual| signal_errors += @intFromBool(@as(u32, @bitCast(expected_value)) != @as(u32, @bitCast(actual)));
         }
         std.debug.print("CUDA categorical temperature={d} rows={d} values={d} argmax_errors={d} sample_errors={d} conditioning_errors={d} max_entropy_error={e}\n", .{ temperature, canvas_length, values.len, argmax_errors, sample_errors, signal_errors, max_entropy_error });
         try std.testing.expectEqual(@as(usize, 0), argmax_errors + sample_errors + signal_errors);
@@ -949,7 +888,7 @@ fn benchmarkCapturedSampler(
     const now = @import("antfly_platform").time.monotonicNs;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const allocator = std.testing.allocator;
-    const host_signal = try allocator.alloc(u16, canvas_length * width);
+    const host_signal = try allocator.alloc(f32, canvas_length * width);
     defer allocator.free(host_signal);
     var host: Pass = undefined;
     var device: [canvas_length]cuda.CategoricalPosition = undefined;

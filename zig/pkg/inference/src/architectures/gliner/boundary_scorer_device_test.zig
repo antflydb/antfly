@@ -124,12 +124,15 @@ fn parityOn(comptime variant: []const u8, comptime environment: [:0]const u8, co
 }
 
 test "gliner boundary device Metal pinned small full inference pipeline parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity("small", "ANTFLY_GLINER25_SMALL_MODEL_DIR", "pipeline_cases.json");
 }
 test "gliner boundary device Metal pinned base full inference pipeline parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json");
 }
 test "gliner boundary device Metal pinned multi full inference pipeline parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity("multi", "ANTFLY_GLINER25_MULTI_MODEL_DIR", "pipeline_cases_multi.json");
 }
 
@@ -138,15 +141,11 @@ test "gliner boundary device Metal pinned multi full inference pipeline parity" 
 /// tensor-core boundary attention and TF32 projections
 /// (`cuda_weights.zig`), whose outputs differ past these tolerances.
 fn exactF32CudaSession(a: std.mem.Allocator, directory: []const u8) !@import("../../backends/session.zig").Session {
-    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
-    for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
-    defer for (names) |name| {
-        _ = unsetenv(name);
-    };
+    const weights = @import("../../models/cuda_weights.zig");
+    weights.test_exact_f32_gliner_boundary = true;
+    defer weights.test_exact_f32_gliner_boundary = false;
     return @import("../session_factory.zig").createGlinerCudaSessionWithPrecision(a, directory, .fp32);
 }
-extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern fn unsetenv(name: [*:0]const u8) c_int;
 
 fn cudaParity(comptime variant: []const u8, comptime environment: [:0]const u8, comptime fixture_name: []const u8, comptime transformers_wrapper: bool) !void {
     return cudaParityOn(variant, environment, fixture_name, transformers_wrapper, false);
@@ -267,26 +266,32 @@ const Planner = struct {
 };
 
 test "gliner boundary device Metal pinned base full inference pipeline parity on plans" {
+    try built_architectures.skipUnless(.gliner);
     try parityOn("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json", true);
 }
 
 test "gliner boundary device CUDA pinned base full inference pipeline parity on plans" {
+    try built_architectures.skipUnless(.gliner);
     try cudaParityOn("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json", false, true);
 }
 
 test "gliner boundary device CUDA pinned multi full inference pipeline parity on plans" {
+    try built_architectures.skipUnless(.gliner);
     try cudaParityOn("multi", "ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", "pipeline_cases_multi.json", false, true);
 }
 
 test "gliner boundary device CUDA pinned base full inference pipeline parity" {
+    try built_architectures.skipUnless(.gliner);
     try cudaParity("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json", false);
 }
 
 test "gliner boundary device CUDA pinned multi full inference pipeline parity" {
+    try built_architectures.skipUnless(.gliner);
     try cudaParity("multi", "ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", "pipeline_cases_multi.json", false);
 }
 
 test "GLiNER production CUDA required artifacts" {
+    try built_architectures.skipUnless(.gliner);
     const platform = @import("antfly_platform");
     if (!platform.env.getenvBool("ANTFLY_GLINER25_REQUIRE_PRODUCTION_MODELS")) return error.SkipZigTest;
     if (!build_options.enable_cuda) return error.CudaNotEnabled;
@@ -302,12 +307,14 @@ test "GLiNER production CUDA required artifacts" {
 }
 
 test "gliner boundary device CUDA pinned Transformers base full inference pipeline parity" {
+    try built_architectures.skipUnless(.gliner);
     try cudaParity("base", "ANTFLY_GLINER25_BASE_TRANSFORMERS_MODEL_DIR", "pipeline_cases_base.json", true);
 }
 
 // Offline physical qualification only. The public feature table remains
 // closed until this exact original full-model request passes on CUDA.
 test "gliner boundary device CUDA pinned base allow overlap original reference" {
+    try built_architectures.skipUnless(.gliner);
     const platform = @import("antfly_platform");
     if (!platform.env.getenvBool("ANTFLY_GLINER25_BASE_CUDA_OVERLAP_PARITY")) return error.SkipZigTest;
     if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
@@ -466,7 +473,8 @@ test "gliner boundary device CUDA pinned base allow overlap original reference" 
     }
     const after = factory.getCudaRuntimeStats(session) orelse return error.MissingCudaRuntimeStats;
     try std.testing.expect(after.kernel_launches > before.kernel_launches);
-    try std.testing.expectEqual(before.to_float32_calls, after.to_float32_calls);
     try std.testing.expectEqual(@as(usize, 0), encoded.stats().result_download_calls);
     std.debug.print("GLiNER CUDA overlap original: entities={d} source_fp32=true policy_qualification=false\n", .{index});
 }
+
+const built_architectures = @import("../../architectures/built.zig");

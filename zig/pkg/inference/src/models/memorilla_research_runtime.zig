@@ -72,12 +72,14 @@ fn requireResearch(bundle: *const module.Bundle) !void {
     bundle.config.validate(true) catch return error.UnsupportedMemorillaProfile;
 }
 
+const plans = @import("../plan/root.zig");
 pub const Owner = struct {
     pub const runtime = this_module;
     /// Every pinned research file; a drift in any of them retires the reader.
     pub const identity_files = [_][]const u8{ "manifest.json", "config.json", "memory.safetensors", module.research_copy_head_file, module.research_candidate_file, module.research_protocol_file };
 
     allocator: A,
+    plan_cache: plans.Cache,
     bundle: module.Bundle,
     compute: if (build_options.enable_cuda) *cuda.CudaCompute else void,
     /// Host F32 copy head with the protocol temperature applied.
@@ -136,6 +138,7 @@ pub const Owner = struct {
         try control.check();
         return .{
             .allocator = backing,
+            .plan_cache = .init(backing, .fromEnv()),
             .bundle = bundle,
             .compute = compute,
             .copy_head = copy_head,
@@ -172,6 +175,7 @@ pub const Owner = struct {
     }
 
     pub fn deinit(self: *Owner) void {
+        self.plan_cache.deinit();
         if (self.table_norms) |norms| self.allocator.free(norms);
         if (comptime build_options.enable_cuda) {
             self.compute.deinit();

@@ -296,19 +296,13 @@ var metal_a4b_resident_default_state = std.atomic.Value(u8).init(0);
 
 /// The process's default placement for Metal A4B requests that name none,
 /// decided at the first call and kept: the load plan, the loader and each
-/// request resolve the envelope separately and must agree. Kill switch:
-/// `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident default
-/// whatever the host reports.
+/// request resolve the envelope separately and must agree. The live
+/// admission check alone decides; there is no override.
 pub fn metalA4bResidentDefault(system_memory_bytes: u64) bool {
     if (system_memory_bytes < metal_resident_a4b_min_system_bytes) return false;
     const decided = metal_a4b_resident_default_state.load(.acquire);
     if (decided != 0) return decided == 1;
-    const env = @import("antfly_platform").env;
-    const fallback_enabled = if (env.getenv("ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK")) |value|
-        !std.mem.eql(u8, value, "0")
-    else
-        true;
-    const info = if (fallback_enabled) runtime.tier.memory.currentSystemMemoryInfo() else null;
+    const info = runtime.tier.memory.currentSystemMemoryInfo();
     const fits = metalA4bResidentFitsLive(info);
     const wanted: u8 = if (fits) 1 else 2;
     if (metal_a4b_resident_default_state.cmpxchgStrong(0, wanted, .acq_rel, .acquire)) |previous| return previous == 1;
@@ -1074,10 +1068,6 @@ pub const DecoderRuntimePrepareLinearRequest = struct {
     /// Ordinary preferences retain legacy reuse of any compatible dense slot.
     /// The first policy using this is exact PII DeBERTa F32 Metal mirrors.
     require_preferred_dense_precision: bool = false,
-    /// GLiDE: mirror a native-BF16 checkpoint weight as an F16 slot that
-    /// runs the F32-input TensorOps GEMM at every row count. Other callers
-    /// leave it off.
-    glide_f16_tensor_ops: bool = false,
 };
 
 pub const DecoderRuntimeEnsureLinearSlotRequest = struct {
@@ -1108,16 +1098,6 @@ pub const DecoderRuntimeApplyLinearRequest = struct {
     out_dim: usize,
     /// See DecoderRuntimeApplyRmsNormLinearRequest.use_transformed_lm_head.
     use_transformed_lm_head: bool = false,
-    /// GLiDE (Metal only): `slot` is a packed `[out_dim, in_dim]` GeGLU input
-    /// projection (gate rows, then value rows). Return
-    /// `gelu_exact(gate) * value` as `[rows, out_dim / 2]`, or null when the
-    /// fused route is unavailable. Other backends must not be asked.
-    glide_geglu_exact: bool = false,
-    /// With `glide_geglu_exact`: also apply this `[hidden, out_dim / 2]`
-    /// down-projection slot and add `glide_residual` (`[rows, hidden]`),
-    /// returning the whole MLP block `[rows, hidden]` (or null).
-    glide_down_slot: ?usize = null,
-    glide_residual: ?CT = null,
 };
 
 pub const DecoderRuntimeApplyLinearLayerNormRequest = struct {

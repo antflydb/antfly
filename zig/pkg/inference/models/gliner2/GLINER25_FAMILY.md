@@ -51,7 +51,7 @@ native/Metal sessions, direct calls and in-process HTTP handler dispatch,
 exact file identities, cached session reuse, full decision distributions,
 and idle resource ownership. These fixtures do not bind a socket or establish
 live TCP-server behavior.
-Device workspace, model-load accounting, and live-memory admission stay
+Device scratch, model-load accounting, and live-memory admission stay
 active. Cold loading also reserves the default 512 MiB bounded request
 heap; hosts must have room for these overlapping phases. A resource
 admission refusal is not a numerical-parity result.
@@ -63,18 +63,16 @@ request heap and mandatory emergency reserve, use actual physical telemetry,
 and check the resource ledger after each request. The 1B bound conservatively
 charges the source-weight cache and backend-resident weights as separate
 ownership domains, together with tokenizer/cache, request-heap, and device
-workspace reservations; layer-bounded pins do not imply that the cache maps
+scratch reservations; layer-bounded pins do not imply that the cache maps
 are absent between layers. Its current contract upper bound is about 9.46 GiB;
 the 10 GiB process ceiling retains the 512 MiB emergency reserve and a small
 baseline margin while still binding the fixture to the host's physical-memory
 signal. The worker ceilings include resident model bytes and concurrent
 construction/request reservations. A higher operator-configured process
 envelope applies only when physical host availability can support it;
-otherwise automatic headroom remains authoritative. Cached boundary
-workspace may grow when request geometry grows, but must remain owned by the
-cached session. Both service fixtures require exact model, tokenizer,
-tokenizer-cache, weight-cache, and
-workspace ownership after each request; an identical HTTP replay must
+otherwise automatic headroom remains authoritative. Both service fixtures
+require exact model, tokenizer, tokenizer-cache and weight-cache ownership
+after each request; an identical HTTP replay must
 preserve the complete idle ledger.
 
 The initial family campaign passed both native and physical Metal service
@@ -98,22 +96,18 @@ cannot qualify the HTTP route or replace its request heap.
 
 > **Relocated:** the dated 2026-10-06 Metal performance and 2026-10-07 Decide-1B production-allocator follow-ups (AB/BA measurements, exploratory Python comparison, receipts, and pass counts) → [history](../../../../../docs/design/inference/history/gliner2/gliner25-family-metal-followups-2026-10.md).
 
-Both Metal encoder optimizations below are on by default, keep the scalar
-FP32 numerical contract and cancellation boundaries, and have a diagnostic
-rollback:
+Both Metal encoder optimizations below are always on and keep the scalar
+FP32 numerical contract and cancellation boundaries:
 
 - **Packed boundary QKV** reduces the three attention projections to one
   matrix multiplication plus a split/bias epilogue (about 5–6% lower
   extraction latency in same-binary AB/BA runs). It adds 81 MiB of immutable
   resident storage for the 12-layer, 768-wide base/multilingual geometry,
-  included in model admission. `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV`
-  disables execution but retains the storage, so it compares execution cost
-  rather than the previous memory envelope.
+  included in model admission.
 - **Fused resident FFN** combines bias/exact GELU and
-  bias/residual/centered-LayerNorm epilogues while reusing the admitted
-  product workspace (a further 4–6% median reduction on Decide requests).
-  Missing fused pipelines fall back before acquiring weights or changing
-  scope state. `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN` disables it.
+  bias/residual/centered-LayerNorm epilogues into request-local scratch (a
+  further 4–6% median reduction on Decide requests). Missing fused pipelines
+  fall back before acquiring weights.
 
 Decide-1B serving uses a typed Decide span route that avoids the extraction
 JSON round trip; tokenizer listing projects marker metadata without

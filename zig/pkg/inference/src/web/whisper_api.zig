@@ -17,6 +17,7 @@ const std = @import("std");
 const whisper_arch = @import("../architectures/whisper.zig");
 const whisper_config = @import("../models/whisper.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
+const ops = @import("../ops/ops.zig");
 const web_runtime = @import("runtime_state.zig");
 const safetensors = @import("../models/safetensors.zig");
 
@@ -121,17 +122,9 @@ pub fn encode(
     if (out.len < count) return error.OutputBufferTooSmall;
 
     var cb = model.compute.computeBackend();
-    const mel_ct = try cb.fromFloat32(mel_features);
-    defer cb.free(mel_ct);
-
-    const result = try whisper_arch.encoderForward(
-        &cb,
-        allocator,
-        config,
-        mel_ct,
-        batch,
-        time_steps,
-    );
+    const encoded = try encodeTensor(&cb, allocator, model, config, mel_features, batch, time_steps);
+    defer cb.free(encoded);
+    const result = try cb.toFloat32(encoded, allocator);
     defer allocator.free(result);
 
     if (result.len != count) return error.InvalidOutputShape;
@@ -208,10 +201,8 @@ pub fn createRequest(
     if (enc_seq == 0 or enc_seq > config.max_source_positions or
         mel_features.len != try elements(1, time_steps, config.num_mel_bins)) return error.InvalidInputShape;
 
-    const cb = model.compute.computeBackend();
-    const mel = try cb.fromFloat32(mel_features);
-    defer cb.free(mel);
-    const encoded = try whisper_arch.encoderForwardTensor(&cb, allocator, config, mel, 1, time_steps);
+    var cb = model.compute.computeBackend();
+    const encoded = try encodeTensor(&cb, allocator, model, config, mel_features, 1, time_steps);
     defer cb.free(encoded);
     const cache = try whisper_arch.DecodeCache.init(&cb, allocator, config, encoded, enc_seq);
     const id = runtime.next_whisper_request;
@@ -262,6 +253,17 @@ pub fn freeRequest(model: *web_runtime.Model, request_id: u32) void {
         request.cache.deinit(&cb);
         model.whisper_request = null;
     }
+}
+
+/// The encoder through the model's plans (`whisper_arch.plannedEncoder`),
+/// as the server's transcription sessions run it.
+fn encodeTensor(cb: *ops.ComputeBackend, allocator: std.mem.Allocator, model: *web_runtime.Model, config: whisper_config.Config, mel_features: []const f32, batch: u32, time_steps: u32) !ops.CT {
+    const shape = [3]i32{
+        std.math.cast(i32, batch) orelse return error.InvalidInputShape,
+        std.math.cast(i32, config.num_mel_bins) orelse return error.InvalidInputShape,
+        std.math.cast(i32, time_steps) orelse return error.InvalidInputShape,
+    };
+    return (try whisper_arch.plannedEncoder(cb, try model.whisperPlans(), allocator, config, mel_features, shape)) orelse error.PlanUnsupportedOp;
 }
 
 fn elements(batch: u32, sequence: u32, width: u32) !u32 {

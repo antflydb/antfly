@@ -57,7 +57,18 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
         const started = std.Io.Clock.awake.now(io);
         var result = try pipeline.transcribe(audio);
         defer result.deinit();
-        std.debug.print("whisper: pass={d} transcribe_ms={d:.2} language={s}\n", .{ pass, direct.elapsedMs(io, started), result.language orelse "-" });
+        const t = result.timing;
+        std.debug.print("whisper: pass={d} transcribe_ms={d:.2} mel_ms={d:.2} encoder_ms={d:.2} setup_ms={d:.2} prefill_ms={d:.2} decode_ms={d:.2} steps={d} language={s}\n", .{
+            pass,
+            direct.elapsedMs(io, started),
+            @as(f64, @floatFromInt(t.mel_ns)) / 1e6,
+            @as(f64, @floatFromInt(t.encoder_ns)) / 1e6,
+            @as(f64, @floatFromInt(t.setup_ns)) / 1e6,
+            @as(f64, @floatFromInt(t.prefill_ns)) / 1e6,
+            @as(f64, @floatFromInt(t.decode_ns)) / 1e6,
+            t.decode_steps,
+            result.language orelse "-",
+        });
         if (pass == 0) std.debug.print("text: {s}\n", .{result.text});
     }
 }

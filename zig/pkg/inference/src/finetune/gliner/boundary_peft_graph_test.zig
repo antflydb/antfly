@@ -61,10 +61,12 @@ fn compare(a: Allocator, cb: *const ops.ComputeBackend, tensor: ops.CT, expected
 }
 
 test "GLiNER2.5 PEFT graph matches pinned LoRA DoRA shared use dropout and every VJP" {
+    try built_architectures.skipUnless(.gliner);
     try peftOracle(false);
 }
 
 test "GLiNER2.5 resident Metal PEFT matches all pinned LoRA DoRA shared dropout outputs and VJPs" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     try peftOracle(true);
@@ -204,6 +206,7 @@ fn peftOracle(comptime resident: bool) !void {
 }
 
 test "GLiNER2.5 PEFT admission targets replay and function preserving initialization" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var graph = ml.Graph.init(a);
     defer graph.deinit();
@@ -254,6 +257,7 @@ fn allocationFailure(a: Allocator, graph: *const ml.Graph) !void {
     try peft.fillDropout(result.uses[0], .{ .seed = 1, .optimizer_step = 0, .micro_batch = 0 }, &mask);
 }
 test "GLiNER2.5 PEFT graph and parameter initialization release every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var graph = ml.Graph.init(a);
     defer graph.deinit();
@@ -261,3 +265,5 @@ test "GLiNER2.5 PEFT graph and parameter initialization release every allocation
     _ = try buildToy(&b);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, allocationFailure, .{&graph});
 }
+
+const built_architectures = @import("../../architectures/built.zig");

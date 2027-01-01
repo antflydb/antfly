@@ -729,6 +729,7 @@ pub fn invokeInferenceProviderWithBinaryContext(
 }
 
 pub fn linkedInferenceApi(required_capabilities: u64) !*const inference_bridge.FunctionTable {
+    if (!@import("antfly_build_capabilities").local_inference_runtime) return error.UnsupportedOperation;
     const table = inference_bridge.antfly_standalone_inference_get_function_table();
     if (!inference_bridge.validFunctionTable(table, required_capabilities))
         return error.UnsupportedVersion;

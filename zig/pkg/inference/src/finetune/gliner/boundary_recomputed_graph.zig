@@ -217,13 +217,17 @@ fn cutFixture(a: Allocator) !void {
 }
 
 test "boundary recomputed graph cuts before staged head differentiation and preserves original optimizer IDs" {
+    try built_architectures.skipUnless(.gliner);
     try cutFixture(std.testing.allocator);
 }
 
 test "boundary recomputed graph regional and staged head ownership releases every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer std.debug.assert(allocator_state.deinit() == 0);
     const test_allocator = if (@import("antfly_platform").env.getenvBool("ANTFLY_TEST_ALLOCATOR_TRACES")) std.testing.allocator else allocator_state.allocator();
     try @import("antfly_platform").allocator.checkAllAllocationFailures(test_allocator, cutFixture, .{});
 }
+
+const built_architectures = @import("../../architectures/built.zig");

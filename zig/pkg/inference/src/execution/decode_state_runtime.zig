@@ -386,6 +386,27 @@ pub const NativeDecodeState = struct {
         try storage.reserveDeviceTokenCapacity(self.sequence_id.?, token_capacity, token_limit);
     }
 
+    /// Reserve, before the first prompt row is written, the pages a replayed
+    /// request reaches by its last step: its replay capacity, or the planned
+    /// steps' reserve ahead of the last row where that is more. A device
+    /// layer then takes its whole request in one allocation
+    /// (`CudaKvDeviceStorage.ensureLayer`) instead of doubling through the
+    /// prompt and keeping every retired plane until the sequence ends.
+    /// Returns the reserved tokens, 0 when the request does not replay.
+    pub fn reserveFreshReplayKvCapacity(self: *NativeDecodeState, last_total_tokens: usize) !usize {
+        self.kv_block_ids_synchronized = false;
+        const lock = self.lockPagedKv();
+        defer if (lock) |mutex| mutex.unlock();
+        if (!self.isPaged() or self.total_tokens != 0 or self.sequence_id != null) return 0;
+        if (self.cudaPagedKvReplayCapacityTokens() == null) return 0;
+        const token_capacity = self.reserveCapacityTokens(last_total_tokens);
+        if (token_capacity == 0) return 0;
+        try self.ensureAttachedUnlocked();
+        try self.kv_manager.?.reserveTokenCapacity(self.sequence_id.?, token_capacity);
+        if (self.kv_storage) |storage| try storage.reserveTokenCapacity(self.sequence_id.?, token_capacity);
+        return token_capacity;
+    }
+
     pub fn prepareSelectedGlobalDonors(self: *NativeDecodeState, config: gpt_mod.Config) !void {
         const lock = self.lockPagedKv();
         defer if (lock) |mutex| mutex.unlock();
@@ -576,6 +597,14 @@ pub const NativeDecodeState = struct {
         // nothing; a view that reaches it trims, and holds no growth to get
         // ahead of.
         if (self.kvSlidingWindowTokens()) |window| if (ahead > window) return replay;
+        // A request that reserved its device capacity for its whole length
+        // writes no row past it, and its CUDA layers refuse a table that
+        // covers more (a 9,626-token prompt with 16 tokens to generate
+        // reserves 9,648 rows; reserving to the next 256 asked for 9,728,
+        // and the first planned step after an earlier request failed with
+        // InvalidPagedKvState).
+        if (self.sequence_id) |sequence| if (self.kv_storage) |storage|
+            if (storage.deviceCapacityLimitTokens(sequence)) |limit| return @max(replay, @min(ahead, limit));
         return @max(replay, ahead);
     }
 
@@ -1544,6 +1573,33 @@ test "decode state reserves KV ahead in whole chunks for planned steps" {
         try std.testing.expectEqual(@as(usize, 8), try manager.logicalBlocksWithReservationsCount(sequence));
         if (paired) try std.testing.expectEqual(@as(usize, 8), (try storage.logicalBlocksWithReservations(sequence)).len);
     };
+}
+
+test "decode state reserves KV ahead no further than a request's device capacity limit" {
+    const a = std.testing.allocator;
+    const config = runtime.kv.pool.KvPoolConfig{ .backend = .cuda, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 4, .store_cpu_bytes = false };
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool = try manager.addPool(config);
+    var storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, config);
+    defer storage.deinit();
+    var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+    state.kv_storage = &storage;
+    defer state.deinit();
+    state.kv_reserve_ahead_tokens = 64;
+    // 70 prompt rows and 10 to generate: 80 rows, 5 blocks. The next
+    // 64-row chunk past the prompt would be 128 rows.
+    try state.reserveFreshCudaKvCapacity(80, 80);
+    const sequence = state.sequence_id.?;
+    try state.appendPrefillChunk(70);
+    while (state.total_tokens < 80) {
+        try std.testing.expectEqual(@as(usize, 5), try manager.logicalBlocksWithReservationsCount(sequence));
+        try std.testing.expectEqual(@as(usize, 5), (try storage.logicalBlocksWithReservations(sequence)).len);
+        try std.testing.expectEqual(@as(?usize, 80), storage.deviceCapacityLimitTokens(sequence));
+        try state.appendGeneratedToken();
+    }
+    try std.testing.expectEqual(@as(?usize, 80), storage.tokenCount(sequence));
+    try std.testing.expectEqual(@as(usize, 5), (try storage.logicalBlocksWithReservations(sequence)).len);
 }
 
 test "decode state runtime preserves Qwen3-VL text-only M-RoPE contract" {

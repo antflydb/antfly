@@ -968,6 +968,7 @@ pub fn Graph(comptime Gpu: type) type {
 }
 
 test "Qwen4 decode score workspace spans every head for a short prefill" {
+    try built_architectures.skipUnless(.qwen4);
     const Decode = Graph(void);
     const layout = try Decode.Layout.init(1, max_ctx);
     const bytes = layout.offsets.get(.ple) - layout.offsets.get(.tmp);
@@ -975,6 +976,7 @@ test "Qwen4 decode score workspace spans every head for a short prefill" {
 }
 
 test "Qwen4 independent decode rows fit all nine experts per request" {
+    try built_architectures.skipUnless(.qwen4);
     const Decode = Graph(void);
     const small = try Decode.Layout.init(4, max_ctx);
     const layout = try Decode.Layout.init(5, max_ctx);
@@ -987,6 +989,7 @@ test "Qwen4 independent decode rows fit all nine experts per request" {
 }
 
 test "Qwen4 retain-all admission includes the pooled index and bounds prefill scratch" {
+    try built_architectures.skipUnless(.qwen4);
     const Decode = Graph(void);
     const dense = try Decode.Layout.initCache(2048, 2048, true);
     try std.testing.expectEqual(@as(usize, 2048 * 1056 * 10), dense.state - Decode.stateBytes(0));
@@ -998,3 +1001,5 @@ test "Qwen4 retain-all admission includes the pooled index and bounds prefill sc
     try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(1, 32769, true));
     try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(257, 256, true));
 }
+
+const built_architectures = @import("built.zig");

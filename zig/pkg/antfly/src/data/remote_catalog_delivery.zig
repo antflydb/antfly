@@ -58,67 +58,96 @@ pub fn execute(
     var last_pre_admission_err: anyerror = error.MissingMetadataApi;
     const fallback_indices = try std.heap.page_allocator.alloc(usize, self.base_uris.len);
     defer std.heap.page_allocator.free(fallback_indices);
-    var endpoint_discovery = EndpointDiscovery.init(fallback_indices);
-    endpoint_discovery.needs_worker = delivery.routing == .assigned_worker;
+    var endpoint_discovery: EndpointDiscovery = undefined;
     // Snapshot the starting preference once. Other metadata requests can
-    // update affinity while this discovery is in flight; they must not
-    // make it skip an endpoint or probe the same endpoint twice.
+    // update affinity while this discovery is in flight. Keep each pass
+    // from skipping an endpoint or probing the same endpoint twice.
     const endpoints = self.metadataAuthorityOrder();
-    for (0..self.base_uris.len) |attempt| {
-        if (request) |control| try control.ensureActive();
-        const now_ns = self.awakeNs();
-        if (now_ns >= deadline_ns)
-            return replay_proof_error;
-        const index = endpoints.index(attempt);
-        // A slow or unavailable topology endpoint cannot consume the whole
-        // mutation budget. Give every remaining endpoint a turn and
-        // reserve one share for delivery to the discovered authority.
-        const discovery_budget = antfly.metadata_http_client.RequestBudget{
-            .deadline_ns = attemptDeadline(now_ns, deadline_ns, self.base_uris.len - attempt + 1),
-            .io = self.io,
-            .cancellation = if (request != null) &signal else null,
-        };
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const scratch = arena.allocator();
-        var metadata_client = self.metadataClient(scratch);
-        const status = metadata_client.fetchMutationTopologyWithBudget(self.base_uris[index], discovery_budget) catch |err| {
-            if (self.awakeNs() >= deadline_ns)
+    // A cold voter can serve discovery before an authority is selected.
+    // Direct RPCs can also encounter the new authority before it can
+    // admit work. Reserve the final quarter for the last delivery.
+    const wait_until_ns = deadline_ns -| (deadline_ns -| now) / 4;
+    var backoff_ns: u64 = 25 * std.time.ns_per_ms;
+    var probe_deadline_ns = deadline_ns;
+    while (true) {
+        endpoint_discovery = EndpointDiscovery.init(fallback_indices);
+        endpoint_discovery.needs_worker = delivery.routing == .assigned_worker;
+        var all_unreachable = self.base_uris.len != 0;
+        for (0..self.base_uris.len) |attempt| {
+            if (request) |control| try control.ensureActive();
+            const now_ns = self.awakeNs();
+            if (now_ns >= deadline_ns)
                 return replay_proof_error;
-            last_pre_admission_err = if (err == error.Timeout) error.NotLeader else err;
-            continue;
-        };
-        self.acceptMetadataIdentity(status.metadata_group_id, status.metadata_incarnation) catch |err| {
-            last_pre_admission_err = err;
-            continue;
-        };
-        // A command coordinator can handle the first ordinary mutation.
-        // Worker operations keep probing until they find the assigned node.
-        // Older peers still prefer the elected leader before any follower.
-        const preferred_index = endpoint_discovery.observe(index, status) orelse {
-            last_pre_admission_err = error.NotLeader;
-            continue;
-        };
-        const result = deliver(
-            self,
-            T,
-            callFn,
-            &metadata_client,
-            preferred_index,
-            &mutation_driver,
-            delivery,
-            ctx,
-        ) catch |err| {
-            if (!delivery.canTryNext(err)) return err;
-            if (err == error.MetadataMutationNotApplied) replay_proof_error = err;
-            last_pre_admission_err = if (err == error.RaftMutationRequestNotSent)
-                error.NotLeader
-            else
-                err;
-            continue;
-        };
-        self.noteMetadataAuthoritySuccess(preferred_index);
-        return result;
+            const index = endpoints.index(attempt);
+            // A slow or unavailable topology endpoint cannot consume the whole
+            // mutation budget. Give every remaining endpoint a turn and
+            // reserve one share for delivery to the discovered authority.
+            const discovery_budget = antfly.metadata_http_client.RequestBudget{
+                .deadline_ns = attemptDeadline(now_ns, probe_deadline_ns, self.base_uris.len - attempt + 1),
+                .io = self.io,
+                .cancellation = if (request != null) &signal else null,
+            };
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            var metadata_client = self.metadataClient(scratch);
+            const status = metadata_client.fetchMutationTopologyWithBudget(self.base_uris[index], discovery_budget) catch |err| {
+                if (self.awakeNs() >= deadline_ns)
+                    return replay_proof_error;
+                if (err == error.Canceled) return err;
+                if (err == error.Timeout or err == error.NotLeader or @TypeOf(self.*).retryRoutingRead(err)) {
+                    // A restarting majority may briefly lose every listener.
+                    // Only the topology GET is known to be safe to repeat.
+                    if (all_unreachable) last_pre_admission_err = error.NotLeader;
+                } else {
+                    all_unreachable = false;
+                    last_pre_admission_err = err;
+                }
+                continue;
+            };
+            all_unreachable = false;
+            self.acceptMetadataIdentity(status.metadata_group_id, status.metadata_incarnation) catch |err| {
+                last_pre_admission_err = err;
+                continue;
+            };
+            // A command coordinator can handle the first ordinary mutation.
+            // Worker operations keep probing until they find the assigned node.
+            // Older peers still prefer the elected leader before any follower.
+            const preferred_index = endpoint_discovery.observe(index, status) orelse {
+                last_pre_admission_err = error.NotLeader;
+                continue;
+            };
+            const result = deliver(
+                self,
+                T,
+                callFn,
+                &metadata_client,
+                preferred_index,
+                &mutation_driver,
+                delivery,
+                ctx,
+            ) catch |err| {
+                if (!delivery.canTryNext(err)) return err;
+                if (err == error.MetadataMutationNotApplied) replay_proof_error = err;
+                last_pre_admission_err = if (err == error.RaftMutationRequestNotSent)
+                    error.NotLeader
+                else
+                    err;
+                continue;
+            };
+            self.noteMetadataAuthoritySuccess(preferred_index);
+            return result;
+        }
+        // Every delivery that gets here was either unsent or explicitly
+        // rejected before admission. A superseded conditional operation
+        // keeps its existing one-pass retry policy. Never renew a hop.
+        if (delivery.routing == .forwardable or replay_proof_error == error.MetadataMutationNotApplied) break;
+        if (!all_unreachable and !endpoint_discovery.routing_advertised) break;
+        if (request) |control| try control.ensureActive();
+        if (self.awakeNs() +| backoff_ns >= wait_until_ns) break;
+        probe_deadline_ns = wait_until_ns;
+        try self.io.sleep(.fromNanoseconds(backoff_ns), .awake);
+        backoff_ns = @min(250 * std.time.ns_per_ms, 2 * backoff_ns);
     }
     for (endpoint_discovery.fallbacks()) |index| {
         if (request) |control| try control.ensureActive();
@@ -156,6 +185,7 @@ const EndpointDiscovery = struct {
     fallback_indices: []usize,
     fallback_count: usize = 0,
     needs_worker: bool = false,
+    routing_advertised: bool = false,
 
     fn init(fallback_storage: []usize) EndpointDiscovery {
         return .{ .fallback_indices = fallback_storage };
@@ -168,6 +198,11 @@ const EndpointDiscovery = struct {
         index: usize,
         status: antfly.metadata_api.MetadataRuntimeTopology,
     ) ?usize {
+        // A follower may already know the winner even though the winner
+        // was still a candidate when probed earlier in this pass. Peers
+        // omitting routing information retain their immediate fallback.
+        if (status.catalog_endpoint != null or status.metadata_raft_local_node_id != 0)
+            self.routing_advertised = true;
         if (status.preferred(self.needs_worker)) return index;
         std.debug.assert(self.fallback_count < self.fallback_indices.len);
         self.fallback_indices[self.fallback_count] = index;
@@ -225,8 +260,8 @@ pub fn deliver(
     return result;
 }
 
-// Both data runtime roots import this module. The delivery checks use
-// only the client contract and belong to the consumer test executable.
+// Gateway delivery uses only the catalog contract. The linked storage
+// implementation imports this module too, but owns no delivery tests.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
     test "remote metadata mutation failover preserves ambiguous and deterministic outcomes" {

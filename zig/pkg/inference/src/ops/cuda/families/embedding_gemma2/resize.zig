@@ -254,11 +254,13 @@ pub const Cache = struct {
     }
 };
 test "embeddinggemma2 resize policy keys include native pixel policy and bounded staging" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expect(!std.meta.eql(Key{ .width = 100, .height = 100, .target_width = 96, .target_height = 96, .resident = false }, Key{ .width = 100, .height = 100, .target_width = 96, .target_height = 96, .resident = true }));
     try std.testing.expectEqual(@as(usize, 2), @as(Cache, .{}).sources.len);
 }
 
 test "embeddinggemma2 resize cache reuses uploads and fences only reused source slots" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Mock = struct {
         var next: usize = 256;
         var uploads: usize = 0;
@@ -363,3 +365,5 @@ test "embeddinggemma2 resize cache reuses uploads and fences only reused source 
     try std.testing.expectEqual(memory.AdmissionAmounts{}, controller.snapshot());
     try std.testing.expectEqual(@as(usize, 0), ctx.device_allocations.snapshot().live);
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

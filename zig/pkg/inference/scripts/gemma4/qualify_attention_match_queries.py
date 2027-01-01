@@ -771,7 +771,7 @@ def run_server(args, probe, evidence, label=None):
         "ANTFLY_INFERENCE_PREFERRED_BACKEND": "cuda",
         "ANTFLY_INFERENCE_REQUIRED_BACKEND": "cuda",
         "ANTFLY_SERVER_DECODE_GRAPH_REPLAY": "off",
-        "ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS": "0",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "0",
         "ANTFLY_INFERENCE_ATTENTION_MATCH_REFERENCE_PROBE": str(int(probe)),
         "ANTFLY_INFERENCE_ATTENTION_MATCH_EXACT_PREFILL_PROBE": str(
             int(probe and getattr(args, "exact_prefill_probe", False))

@@ -86,6 +86,7 @@ pub const Registry = struct {
             vt.put_scoped == null or vt.visit_scoped_uploads == null or vt.retire_scoped_uploads == null or vt.scoped_uploads_reclaimed == null or
             vt.retention_witness == null or vt.remember_closure == null or vt.seal_closures == null)
             return error.PgSpoolStorageUnsupported;
+        try self.store.requireSpoolMounted(self.io, id);
         return id;
     }
 
@@ -116,6 +117,7 @@ pub const Registry = struct {
     pub fn newBuildToken(self: Registry, record: control.Record, request: anytype) !feeds.Id {
         try request.ensureActive();
         try record.validate();
+        if (!std.meta.eql(record.scope.namespace, try self.namespace())) return error.PgSpoolStorageUnsupported;
         if (record.phase != .uploading or record.build != null) return error.ChangefeedConflict;
         var token: feeds.Id = undefined;
         while (true) {

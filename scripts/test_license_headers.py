@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
-import hashlib
 import io
 import tempfile
 import unittest
@@ -152,22 +151,6 @@ class LicenseHeaderTests(unittest.TestCase):
         tail = "// Source documentation.\nstruct Example {};\n"
         compact = rendered.replace("// ", "//") + tail
         self.assertEqual(policy.apply_header(compact, path, header), rendered + tail)
-
-    def test_glide_cuda_ptx_source_hashes_match_checked_in_sources(self):
-        root = policy.ROOT / "zig/pkg/inference/src/ops/cuda"
-        for name in ("glide_activation", "glide_attention", "glide_delta"):
-            with self.subTest(kernel=name):
-                source = (root / f"prototypes/{name}.cu").read_bytes()
-                image = (
-                    root
-                    / "families/qwen35/glide"
-                    / f"{name.removeprefix('glide_')}.ptx"
-                )
-                pin = image.read_bytes().split(b"\n", 1)[0]
-                self.assertEqual(
-                    pin,
-                    b"// source-sha256: " + hashlib.sha256(source).hexdigest().encode(),
-                )
 
     def test_preserves_shader_comment_after_single_line_spdx_notice(self):
         path = Path("example.wgsl")

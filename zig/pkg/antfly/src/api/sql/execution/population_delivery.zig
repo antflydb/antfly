@@ -104,21 +104,70 @@ pub const Options = struct {
     readiness_io: ?std.Io = null,
 };
 
-fn observeDestination(a: std.mem.Allocator, destination: Destination, context: operation.RequestContext, readiness_io: ?std.Io) !owners.Response {
-    while (true) {
-        try context.ensureActive();
-        return destination.execute(a, .{ .scope = destination.scope, .action = .status }, context) catch |err| {
-            const io = readiness_io orelse return err;
-            switch (err) {
-                error.GroupLeaderUnavailable, error.RestoreValidationPending, error.StorageBusy, error.NotFound => {},
-                error.SqlRelationRecoveryIncomplete => if (destination.native_execution == null) return err,
-                else => return err,
-            }
-            try io.sleep(.fromMilliseconds(10), .awake);
-            continue;
-        };
+/// Only the live producer holds the immutable request, including the exact
+/// borrowed page. Keep it alive while resolving a lost owner reply. A new
+/// worker cannot reconstruct that page by evaluating the source again.
+const Delivery = struct {
+    alloc: std.mem.Allocator,
+    context: operation.RequestContext,
+    io: ?std.Io,
+
+    fn waitReady(self: Delivery, destination: Destination, failure: anyerror, attempts: *u8) !void {
+        const io = self.io orelse return failure;
+        switch (failure) {
+            error.GroupLeaderUnavailable, error.RestoreValidationPending, error.StorageBusy, error.NotFound => {},
+            error.SqlRelationRecoveryIncomplete => if (destination.native_execution == null) return failure,
+            else => return failure,
+        }
+        // Private placements can still be electing their initial leader.
+        // The original producer and its borrowed page stay live until the
+        // request expires. Only callers without a deadline need a count cap.
+        const remaining = try self.context.remainingTimeoutMs();
+        if (remaining == null and attempts.* >= 24) return failure;
+        const delay_ms = @as(u32, 10) << @intCast(@min(attempts.*, 4));
+        attempts.* +|= 1;
+        try io.sleep(.fromMilliseconds(@min(delay_ms, remaining orelse delay_ms)), .awake);
     }
-}
+
+    fn observe(self: Delivery, destination: Destination, attempts: *u8) !owners.Response {
+        while (true) {
+            try self.context.ensureActive();
+            return destination.execute(self.alloc, .{ .scope = destination.scope, .action = .status }, self.context) catch |err| {
+                try self.waitReady(destination, err, attempts);
+                continue;
+            };
+        }
+    }
+
+    fn acknowledge(self: Delivery, destination: Destination, request: owners.Request, prior: ?contract.Cursor, expected: contract.Cursor) !void {
+        var attempts: u8 = 0;
+        while (true) {
+            try self.context.ensureActive();
+            const response = destination.execute(self.alloc, request, self.context) catch |send_error| blk: {
+                const observed = try self.observe(destination, &attempts);
+                if (std.meta.eql(observed.population, @as(?contract.Cursor, expected))) break :blk observed;
+                // Only an exact, read-indexed predecessor permits another
+                // attempt. The receiver fences BEGIN by capture and each
+                // page/seal by its cursor, including a late first delivery.
+                const unchanged = if (prior) |cursor|
+                    observed.phase == .importing and observed.rows == cursor.rows and std.meta.eql(observed.population, prior)
+                else
+                    observed.phase == .reserved and observed.rows == 0 and observed.population == null;
+                if (!unchanged) return error.RelationPopulationChanged;
+                try self.waitReady(destination, send_error, &attempts);
+                continue;
+            };
+            const phase_matches = if (expected.sealed)
+                response.phase == .imported or response.phase == .validated or response.phase == .published
+            else
+                response.phase == .importing;
+            if (!phase_matches or response.rows != expected.rows or
+                !std.meta.eql(response.population orelse return error.InvalidSqlBackendResponse, expected))
+                return error.RelationPopulationChanged;
+            return;
+        }
+    }
+};
 
 pub fn deliver(a: std.mem.Allocator, destination: Destination, source: catalog.PopulationSource, context: operation.RequestContext) !contract.Cursor {
     const receipts = try deliverCohort(a, &.{destination}, source, context, .{});
@@ -247,9 +296,11 @@ pub fn deliverCohort(a: std.mem.Allocator, destinations: []const Destination, so
     var sealed: usize = 0;
     var fresh: usize = 0;
     const resumable = binding.transaction_rows != null;
+    const delivery: Delivery = .{ .alloc = a, .context = context, .io = options.readiness_io };
     // Inspect the whole cohort before consuming any fresh producer lane.
     for (destinations, cursors, prefixes) |destination, *cursor, *prefix| {
-        const status = try observeDestination(a, destination, context, options.readiness_io);
+        var attempts: u8 = 0;
+        const status = try delivery.observe(destination, &attempts);
         const expected = destination.scope.population.?;
         cursor.* = try contract.Cursor.init(expected);
         if (status.population) |observed| {
@@ -280,8 +331,7 @@ pub fn deliverCohort(a: std.mem.Allocator, destinations: []const Destination, so
     if (!resumable and fresh != destinations.len) return error.SourceSnapshotIncomplete;
     for (destinations, cursors, prefixes) |destination, cursor, prefix| {
         if (!prefix.begin) continue;
-        const begun = try acknowledge(a, destination, .{ .scope = destination.scope, .action = .begin }, cursor, context);
-        if (begun.phase != .importing) return error.RelationPopulationChanged;
+        try delivery.acknowledge(destination, .{ .scope = destination.scope, .action = .begin }, null, cursor);
     }
     var memory: local.sql_memory_budget = .{ .backing = a, .limit = options.buffer_bytes };
     const buffered_alloc = memory.allocator();
@@ -311,31 +361,30 @@ pub fn deliverCohort(a: std.mem.Allocator, destinations: []const Destination, so
             if (row.document.len == 0 or row.json_null_fields.len > contract.max_null_fields) return error.InvalidRelationPopulation;
             const bytes = try BufferedRow.size(row);
             if (bytes >= options.buffer_bytes / 2) {
-                try flush(a, buffered_alloc, destination, &cursors[owner], &pending[owner], context);
-                try send(a, destination, &cursors[owner], &.{row}, context);
+                try flush(delivery, buffered_alloc, destination, &cursors[owner], &pending[owner]);
+                try send(delivery, destination, &cursors[owner], &.{row});
                 continue;
             }
-            if (pending[owner].bytes + bytes > 256 * 1024) try flush(a, buffered_alloc, destination, &cursors[owner], &pending[owner], context);
+            if (pending[owner].bytes + bytes > 256 * 1024) try flush(delivery, buffered_alloc, destination, &cursors[owner], &pending[owner]);
             pending[owner].append(buffered_alloc, row) catch |err| {
                 if (err != error.OutOfMemory) return err;
                 // Allocation failure leaves previous rows intact. Drain their
                 // acknowledged prefix, then copy the SAME still-borrowed row.
-                for (destinations, cursors, pending) |target, *cursor, *buffer| try flush(a, buffered_alloc, target, cursor, buffer, context);
+                for (destinations, cursors, pending) |target, *cursor, *buffer| try flush(delivery, buffered_alloc, target, cursor, buffer);
                 try pending[owner].append(buffered_alloc, row);
             };
-            if (pending[owner].rows.items.len == contract.max_page_rows) try flush(a, buffered_alloc, destination, &cursors[owner], &pending[owner], context);
+            if (pending[owner].rows.items.len == contract.max_page_rows) try flush(delivery, buffered_alloc, destination, &cursors[owner], &pending[owner]);
         }
     }
     if (resumable) for (prefixes) |prefix| try prefix.verify();
     try source.finish(source.ptr);
-    for (destinations, cursors, pending) |destination, *cursor, *buffer| try flush(a, buffered_alloc, destination, cursor, buffer, context);
+    for (destinations, cursors, pending) |destination, *cursor, *buffer| try flush(delivery, buffered_alloc, destination, cursor, buffer);
     if (options.stats) |stats| stats.seals_started = true;
     for (destinations, cursors) |destination, *cursor| {
         if (cursor.sealed) continue;
         const completion = cursor.completionForSource(source_rows);
         const expected = try cursor.seal(completion);
-        const receipt = try acknowledge(a, destination, .{ .scope = destination.scope, .action = .import_page, .population_complete = completion }, expected, context);
-        if (receipt.phase != .imported) return error.RelationPopulationChanged;
+        try delivery.acknowledge(destination, .{ .scope = destination.scope, .action = .import_page, .population_complete = completion }, cursor.*, expected);
         cursor.* = expected;
     }
     try verifyCompletion(cursors);
@@ -362,36 +411,22 @@ fn verifyCompletion(cursors: []const contract.Cursor) !void {
     }
     if (rows != total) return error.SourceSnapshotIncomplete;
 }
-fn flush(a: std.mem.Allocator, buffered_alloc: std.mem.Allocator, destination: Destination, cursor: *contract.Cursor, buffer: *Pending, context: operation.RequestContext) !void {
+fn flush(delivery: Delivery, buffered_alloc: std.mem.Allocator, destination: Destination, cursor: *contract.Cursor, buffer: *Pending) !void {
     if (buffer.rows.items.len != 0) {
         var rows: [contract.max_page_rows]contract.Row = undefined;
         for (buffer.rows.items, rows[0..buffer.rows.items.len]) |owned, *row| row.* = owned.row;
-        try send(a, destination, cursor, rows[0..buffer.rows.items.len], context);
+        try send(delivery, destination, cursor, rows[0..buffer.rows.items.len]);
     }
     buffer.deinit(buffered_alloc);
 }
-fn send(a: std.mem.Allocator, destination: Destination, cursor: *contract.Cursor, rows: []const contract.Row, context: operation.RequestContext) !void {
+fn send(delivery: Delivery, destination: Destination, cursor: *contract.Cursor, rows: []const contract.Row) !void {
     const page: contract.Page = .{ .binding = cursor.binding, .sequence = cursor.pages, .first_row = cursor.rows, .previous = cursor.chain, .rows = rows };
     const next = switch (try cursor.admit(page)) {
         .apply => |value| value,
         .replay => return error.RelationPopulationChanged,
     };
-    const receipt = try acknowledge(a, destination, .{ .scope = destination.scope, .action = .import_page, .population_page = page }, next, context);
-    if (receipt.phase != .importing) return error.RelationPopulationChanged;
+    try delivery.acknowledge(destination, .{ .scope = destination.scope, .action = .import_page, .population_page = page }, cursor.*, next);
     cursor.* = next;
-}
-
-fn acknowledge(a: std.mem.Allocator, destination: Destination, request: owners.Request, expected: contract.Cursor, context: operation.RequestContext) !owners.Response {
-    const response = destination.execute(a, request, context) catch |send_error| blk: {
-        // Never ask the source for another page after an uncertain response.
-        // A read-indexed exact receipt can resolve a lost ACK without redoing
-        // expression evaluation or mutating the receiver again.
-        const observed = destination.execute(a, request.statusRead(), context) catch return send_error;
-        if (!std.meta.eql(observed.population orelse return send_error, expected)) return send_error;
-        break :blk observed;
-    };
-    if (!std.meta.eql(response.population orelse return error.InvalidSqlBackendResponse, expected) or response.rows != expected.rows) return error.RelationPopulationChanged;
-    return response;
 }
 
 const CohortFixture = struct {
@@ -402,6 +437,15 @@ const CohortFixture = struct {
     source_completed: bool = false,
     calls: usize = 0,
     readiness_failures: usize = 0,
+    readiness_error: anyerror = error.StorageBusy,
+    reject_begin: ?anyerror = null,
+    reject_page: bool = false,
+    reject_seal: bool = false,
+    change_before_retry: bool = false,
+    lose_seal_reply: bool = false,
+    begin_calls: usize = 0,
+    page_calls: usize = 0,
+    seal_calls: usize = 0,
     ready_groups: usize = 0,
     producer_calls: usize = 0,
     source_limit: u64 = 4097,
@@ -456,17 +500,29 @@ const CohortFixture = struct {
                 if (state.phase == .reserved and self.readiness_failures != 0) {
                     self.readiness_failures -= 1;
                     try std.testing.expectEqual(@as(usize, 0), self.producer_calls);
-                    return error.StorageBusy;
+                    return self.readiness_error;
                 }
                 if (state.phase == .reserved) self.ready_groups += 1;
             },
             .begin => {
+                self.begin_calls += 1;
                 if (state.phase != .reserved) return error.SourceSnapshotIncomplete;
+                if (self.reject_begin) |failure| {
+                    self.reject_begin = null;
+                    self.readiness_failures = 1;
+                    return failure;
+                }
                 state.cursor = try contract.Cursor.init(request.scope.population.?);
                 state.phase = .importing;
             },
             .import_page => {
                 if (request.population_page) |page| {
+                    self.page_calls += 1;
+                    if (self.reject_page) {
+                        self.reject_page = false;
+                        if (self.change_before_retry) state.cursor = try contract.Cursor.init(self.destinations[(index + 1) % count].scope.population.?);
+                        return error.RestoreValidationPending;
+                    }
                     for (page.rows) |row| {
                         const key = contract.rowKey(request.scope.population.?.capture_id, row.ordinal);
                         try std.testing.expect(self.destinations[index].range.contains(row.key orelse &key));
@@ -482,9 +538,19 @@ const CohortFixture = struct {
                         return error.InjectedPopulationReplyLoss;
                     }
                 } else {
+                    self.seal_calls += 1;
+                    if (self.reject_seal) {
+                        self.reject_seal = false;
+                        return error.GroupLeaderUnavailable;
+                    }
                     if (self.completion_required) try std.testing.expect(self.source_completed);
                     state.cursor = try state.cursor.?.seal(request.population_complete.?);
                     state.phase = .imported;
+                    if (self.lose_seal_reply) {
+                        self.lose_seal_reply = false;
+                        state.phase = .validated;
+                        return error.InjectedPopulationReplyLoss;
+                    }
                 }
             },
             else => return error.UnexpectedMutation,
@@ -492,6 +558,66 @@ const CohortFixture = struct {
         return .{ .phase = state.phase, .rows = if (state.cursor) |cursor| cursor.rows else 0, .receipt = @splat(1), .population = state.cursor };
     }
 };
+
+test "restore owner SQL population reconciles admission page and seal without reevaluating the source" {
+    const a = std.testing.allocator;
+    var fixture: CohortFixture = .{
+        .source_limit = 1,
+        .reject_begin = error.RestoreValidationPending,
+        .reject_page = true,
+        .reject_seal = true,
+        .lose_seal_reply = true,
+    };
+    fixture.init();
+    const receipts = try deliverCohort(a, &fixture.destinations, fixture.source(), .{}, .{ .readiness_io = std.testing.io });
+    defer a.free(receipts);
+    try std.testing.expectEqual(fixture.destinations.len + 1, fixture.begin_calls);
+    // The first page was rejected before apply, the second reply was lost
+    // after apply. The exact durable cursor resolves that second attempt.
+    try std.testing.expectEqual(@as(usize, 2), fixture.page_calls);
+    try std.testing.expectEqual(fixture.destinations.len + 1, fixture.seal_calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.producer_calls);
+    for (receipts) |receipt| try std.testing.expect(receipt.sealed);
+}
+
+test "restore owner SQL population never retries changed progress or a rejected scope" {
+    const a = std.testing.allocator;
+    var changed: CohortFixture = .{ .source_limit = 1, .reject_page = true, .change_before_retry = true };
+    changed.init();
+    try std.testing.expectError(error.RelationPopulationChanged, deliverCohort(a, &changed.destinations, changed.source(), .{}, .{ .readiness_io = std.testing.io }));
+    try std.testing.expectEqual(@as(usize, 1), changed.page_calls);
+    try std.testing.expectEqual(@as(usize, 0), changed.seal_calls);
+
+    var rejected: CohortFixture = .{ .reject_begin = error.RestoreStagingScopeChanged };
+    rejected.init();
+    try std.testing.expectError(error.RestoreStagingScopeChanged, deliverCohort(a, &rejected.destinations, rejected.source(), .{}, .{ .readiness_io = std.testing.io }));
+    try std.testing.expectEqual(@as(usize, 1), rejected.begin_calls);
+    try std.testing.expectEqual(@as(usize, 0), rejected.producer_calls);
+}
+
+test "restore owner SQL population waits for placement within the original request budget" {
+    var fixture: CohortFixture = .{ .readiness_failures = 1, .readiness_error = error.GroupLeaderUnavailable };
+    fixture.init();
+    var delivery: Delivery = .{ .alloc = std.testing.allocator, .io = std.testing.io, .context = .{} };
+    // Start at the old retry boundary. A local producer without a deadline
+    // must still terminate if the target never becomes available.
+    var attempts: u8 = 24;
+    try std.testing.expectError(error.GroupLeaderUnavailable, delivery.observe(fixture.destinations[0], &attempts));
+    delivery.context.deadline_ns = 1;
+    try std.testing.expectError(error.DeadlineExceeded, delivery.observe(fixture.destinations[0], &attempts));
+    try std.testing.expectEqual(1, fixture.calls);
+    // Even a long-running request saturates its backoff counter. The next
+    // status read may succeed without touching the source or issuing BEGIN.
+    fixture.readiness_failures = 1;
+    attempts = std.math.maxInt(u8);
+    delivery.context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
+    const ready = try delivery.observe(fixture.destinations[0], &attempts);
+    try std.testing.expectEqual(.reserved, ready.phase);
+    try std.testing.expectEqual(std.math.maxInt(u8), attempts);
+    try std.testing.expectEqual(3, fixture.calls);
+    try std.testing.expectEqual(0, fixture.producer_calls);
+    try std.testing.expectEqual(0, fixture.begin_calls);
+}
 
 test "restore owner SQL population waits for each target once before consuming the producer" {
     const a = std.testing.allocator;

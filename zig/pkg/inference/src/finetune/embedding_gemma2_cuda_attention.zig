@@ -211,8 +211,11 @@ fn validateBackward(q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, probabili
 }
 
 test "EmbeddingGemma2 training attention shape gates exact official topologies" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try (Shape{ .batch = 2, .sequence = 512, .kv_heads = 2, .head_dim = 256, .local_radius = 512 }).validate();
     try (Shape{ .batch = 1, .sequence = 17, .kv_heads = 1, .head_dim = 512, .local_radius = 0 }).validate();
     try std.testing.expectError(error.InvalidEmbeddingGemma2TrainingAttention, (Shape{ .batch = 1, .sequence = 513, .kv_heads = 2, .head_dim = 256, .local_radius = 512 }).validate());
     try std.testing.expectError(error.InvalidEmbeddingGemma2TrainingAttention, (Shape{ .batch = 1, .sequence = 17, .kv_heads = 2, .head_dim = 512, .local_radius = 0 }).validate());
 }
+
+const built_architectures = @import("../architectures/built.zig");

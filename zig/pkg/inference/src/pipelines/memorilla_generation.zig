@@ -346,12 +346,47 @@ pub const Decoder = struct {
     }
 };
 
-fn compose(cb: *const CB, a: A, config: gpt_model.Config, text: *const PreparedText, rows: MemoryRows) !CT {
+const plans = @import("../plan/root.zig");
+
+/// One plan per live KV sequence. Reuse the step schedule with the current
+/// cache position. A failed forward must never retry against mutated pages.
+pub const DecoderPlan = struct {
+    plan: *plans.PlanCompute,
+    backend: CB,
+    allocator: A,
+
+    pub fn init(a: A, backend: CB, control: Control) !DecoderPlan {
+        // Paged KV and the request's physical budget belong to this call.
+        // Replay the ops without capturing device buffers across steps.
+        const plan = try plans.PlanCompute.create(a, backend, .{ .regions = .hidden, .parallel_row_kernels = false, .profile = plans.stats_requested() });
+        var forward = plan.backend();
+        forward.execution_control = control;
+        return .{ .plan = plan, .backend = forward, .allocator = a };
+    }
+
+    pub fn deinit(self: *DecoderPlan) void {
+        if (plans.stats_requested()) plans.logStats(self.plan);
+        self.plan.destroy();
+    }
+
+    pub fn finish(self: *DecoderPlan, logits: []f32) ![]f32 {
+        errdefer self.allocator.free(logits);
+        try self.plan.end();
+        return logits;
+    }
+
+    pub fn step(self: *DecoderPlan, cfg: gpt_model.Config, ids: []const i64, total: usize, ctx: *const gpt.DecodeContext) ![]f32 {
+        self.plan.beginStep(plans.key("memory-decode", &.{ids.len}), total - ids.len, total);
+        return self.finish(try gpt.forward(&self.backend, self.allocator, cfg, ids, 1, total, ctx));
+    }
+};
+
+fn importRows(cb: *const CB, a: A, config: gpt_model.Config, text: *const PreparedText, rows: MemoryRows) !CT {
     if (try rows.backend.tensorDType(rows.tensor) != .f32) return error.InvalidMemorillaMemoryRows;
     const shape = try rows.backend.tensorShape(rows.tensor, a);
     defer a.free(shape);
     if (shape.len != 2 or shape[0] != text.recipe.memory_rows or shape[1] != config.hidden_size) return error.InvalidMemorillaMemoryRows;
-    const imported = if (cb.kind() == .cuda and rows.backend.kind() == .cuda)
+    return if (cb.kind() == .cuda and rows.backend.kind() == .cuda)
         (try cb.copyTensorFromBackend(rows.backend, rows.tensor)) orelse return error.UnsupportedMemorillaDeviceTransfer
     else if (cb.kind() == rows.backend.kind() and (cb.kind() == .native or cb.kind() == .metal)) blk: {
         const values = try rows.backend.toFloat32(rows.tensor, a);
@@ -359,7 +394,9 @@ fn compose(cb: *const CB, a: A, config: gpt_model.Config, text: *const PreparedT
         const imported_shape = [_]i32{ @intCast(text.recipe.memory_rows), @intCast(config.hidden_size) };
         break :blk try cb.fromFloat32Shape(values, &imported_shape);
     } else return error.UnsupportedMemorillaDeviceTransfer;
-    defer cb.free(imported);
+}
+
+fn compose(cb: *const CB, a: A, config: gpt_model.Config, text: *const PreparedText, imported: CT) !CT {
     const embedding_weight = try gpt.getEmbeddingWeight(cb, config);
     defer cb.free(embedding_weight);
     const base = try cb.embeddingLookup(embedding_weight, text.input_ids, text.input_ids.len, config.hidden_size);
@@ -371,14 +408,28 @@ fn compose(cb: *const CB, a: A, config: gpt_model.Config, text: *const PreparedT
     // Preserve upstream scatter_add(delta), including its rounding.
     const injected = try cb.add(original_memory, delta);
     defer cb.free(injected);
-    const prefix = try cb.sliceRows2D(a, base, 0, text.memory_start, config.hidden_size);
+    return spliceRows(cb, a, base, injected, text.input_ids.len, text.memory_start, text.recipe.memory_rows, config.hidden_size);
+}
+
+/// Splice already scaled memory into flat decoder embeddings. Keep the
+/// surrounding text in the plan, including on the Gemma PLE path.
+pub fn spliceRows(cb: *const CB, a: A, base: CT, rows: CT, total: usize, start: usize, count: usize, width: usize) !CT {
+    if (count == 0 or start > total or count > total - start) return error.InvalidMemorillaMemoryRows;
+    const end = start + count;
+    if (start == 0) {
+        if (end == total) return cb.sliceRows2D(a, rows, 0, count, width);
+        const tail = try cb.sliceRows2D(a, base, end, total - end, width);
+        defer cb.free(tail);
+        return cb.concatRows2D(a, rows, tail, count, total - end, width);
+    }
+    const prefix = try cb.sliceRows2D(a, base, 0, start, width);
     defer cb.free(prefix);
-    const before_tail = try cb.concatRows2D(a, prefix, injected, text.memory_start, text.recipe.memory_rows, config.hidden_size);
+    const before_tail = try cb.concatRows2D(a, prefix, rows, start, count, width);
+    if (end == total) return before_tail;
     defer cb.free(before_tail);
-    const end = text.memory_start + text.recipe.memory_rows;
-    const suffix = try cb.sliceRows2D(a, base, end, text.input_ids.len - end, config.hidden_size);
+    const suffix = try cb.sliceRows2D(a, base, end, total - end, width);
     defer cb.free(suffix);
-    return cb.concatRows2D(a, before_tail, suffix, end, text.input_ids.len - end, config.hidden_size);
+    return cb.concatRows2D(a, before_tail, suffix, end, total - end, width);
 }
 
 fn argmax(values: []const f32) !i64 {
@@ -503,14 +554,21 @@ fn run(a: A, decoder: Decoder, cb: *const CB, text: *const PreparedText, memory_
     state.configureForGptConfig(decoder.config);
     state.kv_storage = &storage;
     defer state.deinit();
-    const input = try compose(cb, a, decoder.config, text, memory_rows);
-    var input_owned = true;
-    defer if (input_owned) cb.free(input);
-    try control.check();
-    try state.notePrefill(input_ids.len);
-    const prefill_context = state.gptDecodeContext(input_ids.len, input_ids.len);
-    input_owned = false; // GPT consumes the tensor on success and error.
-    var logits = try gpt.forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(cb, a, decoder.config, input, .{}, 1, input_ids.len, &prefill_context, null);
+    var planned = try DecoderPlan.init(a, cb.*, control);
+    defer planned.deinit();
+    var logits = prefill: {
+        const imported = try importRows(cb, a, decoder.config, text, memory_rows);
+        defer cb.free(imported);
+        try control.check();
+        try state.notePrefill(input_ids.len);
+        const prefill_context = state.gptDecodeContext(input_ids.len, input_ids.len);
+        planned.plan.begin(plans.key("qwen-memory-prefill", &.{ input_ids.len, text.recipe.memory_rows, text.memory_start }));
+        const bound = try planned.plan.adoptAs(imported, 0);
+        defer planned.backend.free(bound);
+        const input = try compose(&planned.backend, a, decoder.config, text, bound);
+        // GPT consumes the injected rows on both success and error.
+        break :prefill try planned.finish(try gpt.forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(&planned.backend, a, decoder.config, input, .{}, 1, input_ids.len, &prefill_context, null));
+    };
     defer a.free(logits);
     _ = try argmax(logits);
     if (request.trace) |trace| if (trace.logits) |record| try record(trace.context, 0, logits);
@@ -548,7 +606,7 @@ fn run(a: A, decoder: Decoder, cb: *const CB, text: *const PreparedText, memory_
                 try state.appendGeneratedTokens(fed_count);
                 const total = input_ids.len + step + fed_count;
                 const context = state.gptDecodeContext(total, fed_count);
-                const rows = try gpt.forward(cb, a, decoder.config, fed, 1, total, &context);
+                const rows = try planned.step(decoder.config, fed, total, &context);
                 defer a.free(rows);
                 const vocab: usize = decoder.config.vocab_size;
                 if (rows.len != fed_count * vocab) return error.InvalidMemorillaLogits;
@@ -576,7 +634,7 @@ fn run(a: A, decoder: Decoder, cb: *const CB, text: *const PreparedText, memory_
         try state.appendGeneratedToken();
         const total = input_ids.len + step + 1;
         const context = state.gptDecodeContext(total, 1);
-        const next = try gpt.forward(cb, a, decoder.config, &.{token}, 1, total, &context);
+        const next = try planned.step(decoder.config, &.{token}, total, &context);
         a.free(logits);
         logits = next;
         _ = try argmax(logits);
@@ -779,12 +837,28 @@ fn testMetalQwen3(comptime bf16: bool) !void {
     var encoded: [2]gpt.TappedHidden = undefined;
     var encoded_count: usize = 0;
     defer for (encoded[0..encoded_count]) |*result| result.deinit(a);
-    for ([_]*const CB{ &native_cb, &metal_cb }) |cb| {
-        var lora = try gpt.OwnedEncoderLora.upload(cb, a, config, &adapters, 1, 2);
-        defer lora.deinit(cb);
-        encoded[encoded_count] = try gpt.hiddenForwardTappedWithLora(cb, a, config, &encoder_ids, 1, encoder_ids.len, null, 1, &lora.lora);
-        encoded_count += 1;
-    }
+    const Tapped = struct {
+        allocator: A,
+        cfg: gpt_model.Config,
+        ids: []const i64,
+        weights: []const f32,
+        pub fn run(self: @This(), cb: *const CB) !gpt.TappedHidden {
+            var lora = try gpt.OwnedEncoderLora.upload(cb, self.allocator, self.cfg, self.weights, 1, 2);
+            defer lora.deinit(cb);
+            return gpt.hiddenForwardTappedWithLora(cb, self.allocator, self.cfg, self.ids, 1, self.ids.len, null, 1, &lora.lora);
+        }
+        pub fn discard(self: @This(), output: gpt.TappedHidden) void {
+            var result = output;
+            result.deinit(self.allocator);
+        }
+    };
+    const tapped = Tapped{ .allocator = a, .cfg = config, .ids = &encoder_ids, .weights = &adapters };
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    encoded[0] = try tapped.run(&native_cb);
+    encoded_count += 1;
+    encoded[1] = try plans.runOnceUncaptured(a, metal_cb, &cache, plans.key("memory-tapped", &.{encoder_ids.len}), .hidden, Tapped, tapped) orelse return error.PlanUnsupportedOp;
+    encoded_count += 1;
     for (encoded[0].last_hidden_state, encoded[1].last_hidden_state) |want, got|
         try std.testing.expectApproxEqAbs(want, got, 0.001);
     for (encoded[0].tap.?, encoded[1].tap.?) |want, got|

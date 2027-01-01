@@ -203,7 +203,10 @@ __device__ __forceinline__ void tile(
     #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
         if (!valid[r]) continue;
-        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : 0.0f;
+        // A NaN score among the row's visible keys reached its sum: the row is
+        // NaN, as in SDPA (bit test, safe under fast math). A row with no
+        // visible key keeps its zero.
+        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : ((__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f);
         #pragma unroll
         for (unsigned d = 0; d < HeadDim / 8; ++d) {
             const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
@@ -386,7 +389,10 @@ __device__ __forceinline__ void shared_query_tile(
     #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
         if (!valid[r]) continue;
-        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : 0.0f;
+        // A NaN score among the row's visible keys reached its sum: the row is
+        // NaN, as in SDPA (bit test, safe under fast math). A row with no
+        // visible key keeps its zero.
+        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : ((__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f);
         #pragma unroll
         for (unsigned d = 0; d < HeadDim / 8; ++d) {
             const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
@@ -403,6 +409,11 @@ void antfly_paged_causal_prefill_f16_d128_m128n64(
     unsigned rows, unsigned heads, unsigned kv_heads, unsigned capacity, unsigned page_count,
     unsigned query_start, float scale
 ) {
+    const size_t item = blockIdx.z;
+    output += item * rows * heads * 128;
+    query += item * rows * heads * 128;
+    keys += item * capacity * kv_heads * 128;
+    values += item * capacity * kv_heads * 128;
     antfly_paged_causal_prefill_f16::tile<128>(output, query, keys, values, page_ids, rows, heads, kv_heads, capacity, page_count, query_start, scale);
 }
 
@@ -412,5 +423,10 @@ void antfly_paged_causal_prefill_f16_d256_m64n64(
     unsigned rows, unsigned heads, unsigned kv_heads, unsigned capacity, unsigned page_count,
     unsigned query_start, float scale
 ) {
+    const size_t item = blockIdx.z;
+    output += item * rows * heads * 256;
+    query += item * rows * heads * 256;
+    keys += item * capacity * kv_heads * 256;
+    values += item * capacity * kv_heads * 256;
     antfly_paged_causal_prefill_f16::shared_query_tile<256>(output, query, keys, values, page_ids, rows, heads, kv_heads, capacity, page_count, query_start, scale);
 }

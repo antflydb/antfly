@@ -290,6 +290,7 @@ fn testConfig() Config {
 }
 
 test "EG2 training rejects unsupported math and memory admission" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var c = testConfig();
     try validate(c);
     try std.testing.expectEqual(@as(u64, 5_066_752), (try estimate(c, 100_000)).adapter_parameters);
@@ -309,6 +310,7 @@ test "EG2 training rejects unsupported math and memory admission" {
 }
 
 test "EG2 resume fingerprint allows relocation but locks training semantics" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const identity = Identity{ .base_sha256 = @splat(1), .tokenizer_sha256 = @splat(2), .prepared_sha256 = @splat(3), .preprocessing_sha256 = @splat(4) };
     var c = testConfig();
     const original = try fingerprint(c, identity);
@@ -334,6 +336,7 @@ test "EG2 resume fingerprint allows relocation but locks training semantics" {
 }
 
 test "EG2 training rejects nested and symlinked output aliases" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -370,6 +373,7 @@ test "EG2 training rejects nested and symlinked output aliases" {
 }
 
 test "EG2 epoch shuffle is reproducible and a complete permutation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var first: [257]u64 = undefined;
     var replay: [257]u64 = undefined;
     shuffleEpoch(&first, 42, 3);
@@ -385,6 +389,7 @@ test "EG2 epoch shuffle is reproducible and a complete permutation" {
 }
 
 test "EG2 schedule uses completed optimizer steps" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var c = testConfig();
     c.optimizer.warmup_fraction = 0.1;
     try std.testing.expectApproxEqAbs(@as(f64, 1e-5), try learningRate(c, 0, 100), 1e-12);
@@ -392,3 +397,5 @@ test "EG2 schedule uses completed optimizer steps" {
     try std.testing.expectApproxEqAbs(@as(f64, 1e-4), try learningRate(c, 10, 100), 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 1e-4 / 90.0), try learningRate(c, 99, 100), 1e-12);
 }
+
+const built_architectures = @import("../architectures/built.zig");

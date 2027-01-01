@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Explicit CUDA 12.8 activation arithmetic for resident training. The small
+//! Explicit activation arithmetic for resident training, built with NVRTC 13.0. The small
 //! checked-in PTX module needs only the existing CUDA driver at runtime.
 const std = @import("std");
 const driver = @import("driver.zig");
@@ -37,8 +37,8 @@ pub fn artifactHash() [32]u8 {
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = ptx;
 }, .{
-    .gelu = "termite_gliner25_gelu_f32_cuda128",
-    .silu = "termite_gliner25_silu_f32_cuda128",
+    .gelu = "termite_gliner25_gelu_f32_v2",
+    .silu = "termite_gliner25_silu_f32_v2",
     .norm_chunks = "termite_gliner25_norm_chunks_v1",
     .norm_finish = "termite_gliner25_norm_finish_v1",
     .norm_total = "termite_gliner25_norm_total_v1",
@@ -51,7 +51,7 @@ const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     .record_prepare = "termite_gliner25_record_target_exp_v1",
     .record_vjp = "termite_gliner25_record_logp_vjp_v1",
     .record_mask = "termite_gliner25_record_mask_vjp_v1",
-    .sigmoid = "termite_gliner25_sigmoid_f32_cuda128",
+    .sigmoid = "termite_gliner25_sigmoid_f32_v2",
     .scan_outer = "termite_gliner25_scan_outer_v1",
     .scan_inner = "termite_gliner25_scan_inner_v1",
     .scan_vector = "termite_gliner25_scan_vector_v1",

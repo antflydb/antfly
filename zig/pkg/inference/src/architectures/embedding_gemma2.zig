@@ -205,6 +205,12 @@ pub fn taskPrefix(task: []const u8) ![]const u8 {
     return error.UnsupportedEmbeddingTask;
 }
 
+/// Whether this forward runs its own Metal command frames. Under a wrapping
+/// backend (a plan) the executor's segments own submission instead.
+fn modelFrames(cb: *const ComputeBackend) bool {
+    return cb.isDirect(.metal);
+}
+
 fn scaled(cb: *const ComputeBackend, input: CT, scale: f32) !CT {
     return (try cb.multiplyScalar(input, scale)) orelse error.EmbeddingGemma2OperationUnavailable;
 }
@@ -236,6 +242,7 @@ fn reshapeLastUse(cb: *const ComputeBackend, source: *?CT, rows: usize, columns:
 }
 
 test "embeddinggemma2 CPU last use preserves aliases allocation failure retry and independent activations" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     const Budget = @import("../runtime/bounded_allocator.zig").BoundedAllocator;
@@ -310,6 +317,7 @@ test "embeddinggemma2 CPU last use preserves aliases allocation failure retry an
 }
 
 test "embeddinggemma2 CPU last use preserves source ownership after operation failure" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -348,7 +356,9 @@ test "embeddinggemma2 CPU last use preserves source ownership after operation fa
 }
 
 fn weight(cb: *const ComputeBackend, layer: usize, comptime suffix: []const u8) !CT {
-    if (comptime ops.EmbeddingModelWeight.fromSuffix(suffix)) |kind| if (cb.vtable.embeddingModelWeight) |get| {
+    // The backend's prepared weight handles are host lookups a plan runs
+    // eagerly; under one the plan's own weight lookup serves them.
+    if (comptime ops.EmbeddingModelWeight.fromSuffix(suffix)) |kind| if (if (cb.vtable.wraps) null else cb.vtable.embeddingModelWeight) |get| {
         if (get(cb.ptr, layer, kind)) |ct| return ct;
     };
     var buf: [192]u8 = undefined;
@@ -356,7 +366,7 @@ fn weight(cb: *const ComputeBackend, layer: usize, comptime suffix: []const u8) 
 }
 
 fn globalWeight(cb: *const ComputeBackend, comptime kind: ops.EmbeddingModelWeight) !CT {
-    if (cb.vtable.embeddingModelWeight) |get| if (get(cb.ptr, 0, kind)) |ct| return ct;
+    if (if (cb.vtable.wraps) null else cb.vtable.embeddingModelWeight) |get| if (get(cb.ptr, 0, kind)) |ct| return ct;
     return cb.getWeight(kind.suffix());
 }
 
@@ -502,6 +512,7 @@ pub fn windowedRanges(allocator: std.mem.Allocator, vis: Visibility, window: u32
 }
 
 test "embeddinggemma2 sliding ranges preserve positions holes and batch isolation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const vis = try visibility(a, &.{ 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1 }, 2, 9);
     defer vis.deinit();
@@ -530,6 +541,31 @@ test "embeddinggemma2 sliding ranges preserve positions holes and batch isolatio
     for (actual, expected) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-6);
 }
 
+/// The layer's attention half as one backend entry over compact rows (every
+/// row a key, one ordered key interval per row), from the layer's input rows
+/// before its input norm. Null where the backend or the rows do not take it.
+fn compactAttention(cb: *const ComputeBackend, cfg: Config, input: CT, vis: Visibility, batch: usize, seq: usize, layer: usize) !?CT {
+    const run = cb.vtable.embeddingCompactAttention orelse return null;
+    const rows = batch * seq;
+    if (cb.vtable.segmentAttentionGrouped == null or vis.gather.len != rows) return null;
+    if (vis.device_positions == null) for (vis.gather, 0..) |row, i| if (row != i) return null;
+    const windowed_layer = cfg.window(layer) != std.math.maxInt(u32);
+    const host_ranges: []const u32 = (if (windowed_layer) vis.windowed else vis.ranges) orelse return null;
+    const metadata = (if (windowed_layer) vis.window_metadata else vis.global_metadata) orelse return null;
+    if (!singleOrderedRanges(host_ranges, rows)) return null;
+    return run(cb.ptr, layer, input, vis.device_positions, metadata, .{
+        .rows = @intCast(rows),
+        .hidden = @intCast(cfg.hidden_size),
+        .heads = @intCast(cfg.num_attention_heads),
+        .kv_heads = @intCast(cfg.kvHeads(layer)),
+        .dim = @intCast(cfg.headDim(layer)),
+        .sequence = @intCast(seq),
+        .eps = cfg.rms_norm_eps,
+        .theta = cfg.theta(layer),
+        .score_scale = 1,
+    });
+}
+
 fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, input: CT, vis: Visibility, batch: usize, seq: usize, layer: usize) !CT {
     const rows = batch * seq;
     const d = cfg.headDim(layer);
@@ -549,7 +585,7 @@ fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Confi
     const offsets = try allocator.alloc(usize, if (fused) 0 else batch);
     defer allocator.free(offsets);
     @memset(offsets, 0);
-    const grouped = (cb.kind() == .native or cb.kind() == .metal or cb.kind() == .graph) and cb.vtable.segmentAttentionGrouped != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_GROUPED_ATTENTION");
+    const grouped = (cb.kind() == .native or cb.kind() == .metal or cb.kind() == .cuda or cb.kind() == .graph) and cb.vtable.segmentAttentionGrouped != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_GROUPED_ATTENTION");
     const identity = grouped and row_identity;
     const gathered_heads = if (grouped) kv else heads;
     const ids = try allocator.alloc(i64, if (fused) 0 else vis.gather.len * gathered_heads);
@@ -562,7 +598,9 @@ fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Confi
     // copies until attention returns, exceeding the admitted workspace.
     var names: [3][128]u8 = undefined;
     var packed_rows = if (cb.vtable.embeddingModelLinear) |run| try run(cb.ptr, layer, .packed_qkv, input, rows, cfg.hidden_size, (heads + 2 * kv) * d) else null;
-    if (packed_rows == null) packed_rows = try cb.linearPackedNamed(input, &.{
+    // Named packing is a host-side weight lookup a plan cannot defer; a
+    // planned forward without the packed entry projects Q, K and V apart.
+    if (packed_rows == null and !cb.vtable.wraps) packed_rows = try cb.linearPackedNamed(input, &.{
         try std.fmt.bufPrint(&names[0], "language_model.layers.{d}.self_attn.q_proj.weight", .{layer}),
         try std.fmt.bufPrint(&names[1], "language_model.layers.{d}.self_attn.k_proj.weight", .{layer}),
         try std.fmt.bufPrint(&names[2], "language_model.layers.{d}.self_attn.v_proj.weight", .{layer}),
@@ -722,6 +760,28 @@ fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Confi
     return linear(cb, layer, "self_attn.o_proj.weight", result, rows, heads * d, cfg.hidden_size);
 }
 
+/// Each row sees one non-empty key interval (the later pairs of its six
+/// values empty), starts and ends non-decreasing over rows, inside `rows`.
+fn singleOrderedRanges(ranges: []const u32, rows: usize) bool {
+    if (ranges.len < rows * 6) return false;
+    var first: u32 = 0;
+    var end: u32 = 0;
+    for (0..rows) |row| {
+        const r = ranges[row * 6 ..][0..6];
+        if (r[0] >= r[1] or r[1] > rows or r[0] < first or r[1] < end or r[2] != r[3] or r[4] != r[5]) return false;
+        first = r[0];
+        end = r[1];
+    }
+    return true;
+}
+
+test "singleOrderedRanges takes ordered single intervals only" {
+    try std.testing.expect(singleOrderedRanges(&.{ 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 }, 2));
+    try std.testing.expect(!singleOrderedRanges(&.{ 0, 2, 0, 0, 0, 0, 0, 2, 1, 2, 0, 0 }, 2));
+    try std.testing.expect(!singleOrderedRanges(&.{ 1, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 }, 2));
+    try std.testing.expect(!singleOrderedRanges(&.{ 0, 3, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0 }, 2));
+}
+
 const LayerFrameBatch = struct {
     slices: [24]CT = undefined,
     count: usize = 0,
@@ -734,7 +794,7 @@ const LayerFrameBatch = struct {
 };
 
 fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, input: CT, embeddings: CT, pw: CT, vis: Visibility, batch: usize, seq: usize, layer: usize, frame_batch: ?*LayerFrameBatch, packed_ple: ?CT, packed_first: usize) !CT {
-    if (cb.kind() == .metal and cb.decoderRuntimeHasActiveFrame() and frame_batch == null) return error.EmbeddingGemma2ExternalFrame;
+    if (modelFrames(cb) and cb.decoderRuntimeHasActiveFrame() and frame_batch == null) return error.EmbeddingGemma2ExternalFrame;
     const rows = batch * seq;
     const h = cfg.hidden_size;
     if (frame_batch) |owner| if (owner.count >= owner.slices.len) return error.EmbeddingGemma2OperationUnavailable;
@@ -746,92 +806,115 @@ fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Co
     defer if (frame_batch == null) if (slice) |value| {
         // The identity-keyed transient slot expires after the layer's frame
         // completes (or is cancelled), before this address can be reused.
-        cb.freeProjectionInput(value, .transient);
+        // A plan frees by last use and keeps no identity slot.
+        if (cb.vtable.wraps) cb.free(value) else cb.freeProjectionInput(value, .transient);
     };
     // Batch the layer's device operations into one owned frame. A frame per
     // layer bounds retained GPU intermediates and preserves cancellation
     // boundaries, without paying a command-buffer wait for every primitive.
     const Submission = @import("../execution/submission.zig").Scope;
-    const frame_needed = cb.kind() == .metal and frame_batch == null;
+    const frame_needed = modelFrames(cb) and frame_batch == null;
     var frame: Submission = if (frame_needed) try Submission.begin(cb) else .{ .backend = cb };
     if (frame_needed and !frame.owns) return error.EmbeddingGemma2OperationUnavailable;
     defer frame.deinit();
-    const profile = cb.kind() == .metal and @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_PROFILE_ENCODER");
+    const profile = modelFrames(cb) and @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_PROFILE_ENCODER");
     if (profile and frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
     var attention_region = if (profile) try cb.decoderRuntimePushComputeRegion(.attention_project) else ops.DecoderRuntimeComputeRegionScope{};
     defer attention_region.deinit();
-    const n = try norm(cb, layer, "input_layernorm.weight", input, h, cfg.rms_norm_eps);
-    defer cb.free(n);
-    var attn: ?CT = try attention(cb, allocator, cfg, n, vis, batch, seq, layer);
+    var attn: ?CT = try compactAttention(cb, cfg, input, vis, batch, seq, layer) orelse blk: {
+        const n = try norm(cb, layer, "input_layernorm.weight", input, h, cfg.rms_norm_eps);
+        defer cb.free(n);
+        break :blk try attention(cb, allocator, cfg, n, vis, batch, seq, layer);
+    };
     defer if (attn) |value| cb.free(value);
-    const residual = try normResidual(cb, layer, "post_attention_layernorm.weight", &attn, input, h, cfg.rms_norm_eps, 1);
-    defer cb.free(residual);
     attention_region.deinit();
     var ffn_region = if (profile) try cb.decoderRuntimePushComputeRegion(.ffn) else ops.DecoderRuntimeComputeRegionScope{};
     defer ffn_region.deinit();
-    const fnorm = try norm(cb, layer, "pre_feedforward_layernorm.weight", residual, h, cfg.rms_norm_eps);
-    defer cb.free(fnorm);
-    var down: ?CT = blk: {
-        if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, true)) |output| break :blk output;
-        const product = product: {
-            if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, false)) |fused| break :product fused;
-            var names: [2][128]u8 = undefined;
-            const prepared = if (cb.vtable.embeddingModelLinear) |run| try run(cb.ptr, layer, .packed_ffn, fnorm, rows, h, 2 * cfg.intermediate_size) else null;
-            if (prepared orelse try cb.linearPackedNamed(fnorm, &.{
-                try std.fmt.bufPrint(&names[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
-                try std.fmt.bufPrint(&names[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
-            }, &.{ cfg.intermediate_size, cfg.intermediate_size }, rows, h)) |packed_rows| {
-                defer cb.free(packed_rows);
-                if (cb.vtable.packedGeluMultiply) |op| if (try op(cb.ptr, packed_rows, rows, cfg.intermediate_size)) |product| break :product product;
-                const gate = try cb.sliceLastDim(packed_rows, 0, cfg.intermediate_size);
-                defer cb.free(gate);
-                const up = try cb.sliceLastDim(packed_rows, cfg.intermediate_size, cfg.intermediate_size * 2);
+    const ffn = ffn_block: {
+        if (cb.vtable.embeddingFeedForwardBlock) |run| if (try run(cb.ptr, layer, input, attn.?, .{
+            .rows = @intCast(rows),
+            .hidden = @intCast(h),
+            .intermediate = @intCast(cfg.intermediate_size),
+            .eps = cfg.rms_norm_eps,
+        })) |output| break :ffn_block output;
+        const residual = try normResidual(cb, layer, "post_attention_layernorm.weight", &attn, input, h, cfg.rms_norm_eps, 1);
+        defer cb.free(residual);
+        const fnorm = try norm(cb, layer, "pre_feedforward_layernorm.weight", residual, h, cfg.rms_norm_eps);
+        defer cb.free(fnorm);
+        var down: ?CT = blk: {
+            if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, true)) |output| break :blk output;
+            const product = product: {
+                if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, false)) |fused| break :product fused;
+                var names: [2][128]u8 = undefined;
+                const prepared = if (cb.vtable.embeddingModelLinear) |run| try run(cb.ptr, layer, .packed_ffn, fnorm, rows, h, 2 * cfg.intermediate_size) else null;
+                if (prepared orelse if (cb.vtable.wraps) null else try cb.linearPackedNamed(fnorm, &.{
+                    try std.fmt.bufPrint(&names[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
+                    try std.fmt.bufPrint(&names[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
+                }, &.{ cfg.intermediate_size, cfg.intermediate_size }, rows, h)) |packed_rows| {
+                    defer cb.free(packed_rows);
+                    if (cb.vtable.packedGeluMultiply) |op| if (try op(cb.ptr, packed_rows, rows, cfg.intermediate_size)) |product| break :product product;
+                    const gate = try cb.sliceLastDim(packed_rows, 0, cfg.intermediate_size);
+                    defer cb.free(gate);
+                    const up = try cb.sliceLastDim(packed_rows, cfg.intermediate_size, cfg.intermediate_size * 2);
+                    defer cb.free(up);
+                    break :product (try cb.activationMultiply(gate, up, .gelu)) orelse return error.EmbeddingGemma2OperationUnavailable;
+                }
+                var gate: ?CT = try linear(cb, layer, "mlp.gate_proj.weight", fnorm, rows, h, cfg.intermediate_size);
+                defer if (gate) |value| cb.free(value);
+                const up = try linear(cb, layer, "mlp.up_proj.weight", fnorm, rows, h, cfg.intermediate_size);
                 defer cb.free(up);
-                break :product (try cb.activationMultiply(gate, up, .gelu)) orelse return error.EmbeddingGemma2OperationUnavailable;
-            }
-            var gate: ?CT = try linear(cb, layer, "mlp.gate_proj.weight", fnorm, rows, h, cfg.intermediate_size);
-            defer if (gate) |value| cb.free(value);
-            const up = try linear(cb, layer, "mlp.up_proj.weight", fnorm, rows, h, cfg.intermediate_size);
-            defer cb.free(up);
-            if (try cb.activationMultiply(gate.?, up, .gelu)) |fused| break :product fused;
-            const activated = try geluLastUse(cb, &gate);
-            defer cb.free(activated);
-            break :product try cb.multiply(activated, up);
+                if (try cb.activationMultiply(gate.?, up, .gelu)) |fused| break :product fused;
+                const activated = try geluLastUse(cb, &gate);
+                defer cb.free(activated);
+                break :product try cb.multiply(activated, up);
+            };
+            defer cb.free(product);
+            break :blk try linear(cb, layer, "mlp.down_proj.weight", product, rows, cfg.intermediate_size, h);
         };
-        defer cb.free(product);
-        break :blk try linear(cb, layer, "mlp.down_proj.weight", product, rows, cfg.intermediate_size, h);
+        defer if (down) |value| cb.free(value);
+        break :ffn_block try normResidual(cb, layer, "post_feedforward_layernorm.weight", &down, residual, h, cfg.rms_norm_eps, 1);
     };
-    defer if (down) |value| cb.free(value);
-    const ffn = try normResidual(cb, layer, "post_feedforward_layernorm.weight", &down, residual, h, cfg.rms_norm_eps, 1);
     defer cb.free(ffn);
     ffn_region.deinit();
     var ple_region = if (profile) try cb.decoderRuntimePushComputeRegion(.ple) else ops.DecoderRuntimeComputeRegionScope{};
     defer ple_region.deinit();
-    const ple = if (packed_ple) |packed_input|
-        try cb.sliceLastDim(packed_input, (layer - packed_first) * cfg.per_layer_input_dim, (layer - packed_first + 1) * cfg.per_layer_input_dim)
-    else blk: {
-        const projected = try cb.linearNoBias(embeddings, slice.?, rows, h, cfg.per_layer_input_dim);
-        defer cb.free(projected);
-        const ps = try scaled(cb, projected, 1 / @sqrt(@as(f32, @floatFromInt(h))));
-        defer cb.free(ps);
-        const pnw = try globalWeight(cb, .ple_norm);
-        defer cb.free(pnw);
-        break :blk try cb.rmsNorm(ps, pnw, cfg.per_layer_input_dim, cfg.rms_norm_eps);
+    var po: ?CT = ple_block: {
+        if (packed_ple == null) if (cb.vtable.embeddingPerLayerInput) |run| {
+            if (try run(cb.ptr, layer, ffn, embeddings, .{
+                .rows = @intCast(rows),
+                .hidden = @intCast(h),
+                .width = @intCast(cfg.per_layer_input_dim),
+                .eps = cfg.rms_norm_eps,
+                .scale = 1 / @sqrt(@as(f32, @floatFromInt(h))),
+            })) |output| break :ple_block output;
+        };
+        const ple = if (packed_ple) |packed_input|
+            try cb.sliceLastDim(packed_input, (layer - packed_first) * cfg.per_layer_input_dim, (layer - packed_first + 1) * cfg.per_layer_input_dim)
+        else blk: {
+            const projected = try cb.linearNoBias(embeddings, slice.?, rows, h, cfg.per_layer_input_dim);
+            defer cb.free(projected);
+            const ps = try scaled(cb, projected, 1 / @sqrt(@as(f32, @floatFromInt(h))));
+            defer cb.free(ps);
+            const pnw = try globalWeight(cb, .ple_norm);
+            defer cb.free(pnw);
+            break :blk try cb.rmsNorm(ps, pnw, cfg.per_layer_input_dim, cfg.rms_norm_eps);
+        };
+        defer cb.free(ple);
+        var pg: ?CT = try linear(cb, layer, "ple_block.per_layer_input_gate.weight", ffn, rows, h, cfg.per_layer_input_dim);
+        defer if (pg) |value| cb.free(value);
+        const pp = (try cb.activationMultiply(pg.?, ple, .gelu)) orelse blk: {
+            const pga = try geluLastUse(cb, &pg);
+            defer cb.free(pga);
+            break :blk try cb.multiply(pga, ple);
+        };
+        defer cb.free(pp);
+        break :ple_block try linear(cb, layer, "ple_block.per_layer_projection.weight", pp, rows, cfg.per_layer_input_dim, h);
     };
-    defer cb.free(ple);
-    var pg: ?CT = try linear(cb, layer, "ple_block.per_layer_input_gate.weight", ffn, rows, h, cfg.per_layer_input_dim);
-    defer if (pg) |value| cb.free(value);
-    const pp = (try cb.activationMultiply(pg.?, ple, .gelu)) orelse blk: {
-        const pga = try geluLastUse(cb, &pg);
-        defer cb.free(pga);
-        break :blk try cb.multiply(pga, ple);
-    };
-    defer cb.free(pp);
-    var po: ?CT = try linear(cb, layer, "ple_block.per_layer_projection.weight", pp, rows, cfg.per_layer_input_dim, h);
     defer if (po) |value| cb.free(value);
     const graph_scale = if (cb.kind() == .graph) try weight(cb, layer, "layer_scalar") else null;
     defer if (graph_scale) |scalar| cb.free(scalar);
     const scale: f32 = if (graph_scale != null) 1 else cached: {
+        if (cfg.layer_scalars) |scalars| break :cached scalars[layer];
         if (cb.vtable.embeddingModelScalar) |get| if (get(cb.ptr, layer)) |value| break :cached value;
         const scalar = try weight(cb, layer, "layer_scalar");
         defer cb.free(scalar);
@@ -875,7 +958,7 @@ fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Co
 /// owned layer group to avoid a 24-fold activation workspace.
 fn packedPerLayerInputs(cb: *const ComputeBackend, cfg: Config, embeddings: CT, pw: CT, rows: usize, shared_frame: bool) !CT {
     const Submission = @import("../execution/submission.zig").Scope;
-    const frame_needed = cb.kind() == .metal and !shared_frame;
+    const frame_needed = modelFrames(cb) and !shared_frame;
     var frame: Submission = if (frame_needed) try Submission.begin(cb) else .{ .backend = cb };
     if (frame_needed and !frame.owns) return error.EmbeddingGemma2OperationUnavailable;
     defer frame.deinit();
@@ -916,6 +999,7 @@ fn tokenEmbeddingScale(dtype: ops.GraphDType, hidden: usize) f32 {
 }
 
 test "token embedding normalizer retains its scalar storage precision" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(f32, 22.625), tokenEmbeddingScale(.bf16, 512));
     try std.testing.expectEqual(@as(f32, 22.625), tokenEmbeddingScale(.f16, 512));
     try std.testing.expectEqual(@sqrt(@as(f32, 512)), tokenEmbeddingScale(.f32, 512));
@@ -923,8 +1007,8 @@ test "token embedding normalizer retains its scalar storage precision" {
 
 pub fn textEmbeddings(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, batch: usize, seq: usize) !CT {
     _ = allocator;
-    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
-    if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .cuda and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
     const rows = try validateTextInputs(cfg, ids, mask, batch, seq);
     const ew = try cb.getWeight("language_model.embed_tokens.weight");
     defer cb.free(ew);
@@ -939,10 +1023,10 @@ pub fn forwardCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: C
 
 const Tap = struct { layer: usize, rows: []f32 };
 
-/// Native span readers use the pre-projection, final-normalized states and
+/// Span readers use the pre-projection, final-normalized states and
 /// one intermediate residual stream (one-based layer number).
 pub fn tokenStatesCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, layer: usize, intermediate: []f32) !CT {
-    if (cb.kind() != .native or layer == 0 or layer > cfg.num_hidden_layers or
+    if ((cb.kind() != .native and cb.kind() != .cuda) or layer == 0 or layer > cfg.num_hidden_layers or
         intermediate.len != try std.math.mul(usize, ids.len, cfg.hidden_size)) return error.InvalidInputShape;
     return forwardText(cb, allocator, cfg, ids, mask, 1, ids.len, .{ .layer = layer, .rows = intermediate });
 }
@@ -1019,6 +1103,7 @@ pub fn metalProjectionSliceHostBytes(cfg: Config, rows: usize) usize {
 }
 
 test "embeddinggemma2 Metal forwards declare the projection slices they hold" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const cfg = Config{};
     // Up to 1,365 rows the packed inputs fit 64 MiB; up to 4,096 one streamed
     // frame holds all 24 layers. Neither slices the table.
@@ -1033,6 +1118,7 @@ test "embeddinggemma2 Metal forwards declare the projection slices they hold" {
 }
 
 test "embeddinggemma2 video cohorts cross former frame boundaries without singleton fallback" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 4), metalBatchCapacity(386, 4));
     try std.testing.expectEqual(@as(usize, 4), metalBatchCapacity(513, 4));
     try std.testing.expectEqual(@as(usize, 2), metalBatchCapacity(4096, 4));
@@ -1052,17 +1138,27 @@ pub fn forwardEmbeddingsCT(cb: *const ComputeBackend, allocator: std.mem.Allocat
 /// truncate and normalize. Token-level callers retain forwardEmbeddingsCT.
 pub fn forwardPooledEmbeddingsCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: usize) !CT {
     if (!validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
-    if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
-    if (compactRowsEnabled(cb.kind() == .metal) and cb.vtable.embeddingHeadPrepare != null and cb.vtable.maskedMeanSegments != null and cb.vtable.maskedMeanBatch != null) {
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (compactRowsOn(cb)) {
         if (batch == 0 or seq == 0 or seq > max_tokens or mask.len != try std.math.mul(usize, batch, seq)) return error.InvalidEmbeddingInputLength;
         var active: usize = 0;
         for (mask) |value| {
             if (value != 0 and value != 1) return error.InvalidAttentionMask;
             active += @intFromBool(value != 0);
         }
-        if (active < mask.len) return forwardCompactPooled(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions);
+        // CUDA's text forward is the compact one (its head preparation, segment
+        // means and truncating normalize); a cohort without padding runs it too.
+        if (active < mask.len or cb.kind() == .cuda) return forwardCompactPooled(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions);
     }
     return forwardEmbeddingsImpl(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, null);
+}
+
+/// Whether a text cohort runs on its active rows only: Metal by policy, CUDA
+/// whenever it has the compact entries (head preparation at explicit
+/// positions, segment means and the truncating normalize).
+pub fn compactRowsOn(cb: *const ComputeBackend) bool {
+    const entries = cb.vtable.embeddingHeadPrepare != null and cb.vtable.maskedMeanSegments != null and cb.vtable.maskedMeanBatch != null;
+    return entries and (compactRowsEnabled(cb.kind() == .metal) or cb.kind() == .cuda);
 }
 
 pub fn compactRowsEnabled(metal: bool) bool {
@@ -1073,8 +1169,8 @@ pub fn compactRowsEnabled(metal: bool) bool {
 /// Inputs already contain active rows in original item/position order.
 pub fn forwardPackedPooledEmbeddingsCT(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: usize, compact_input: bool) !CT {
     if (!compact_input) return forwardPooledEmbeddingsCT(cb, a, cfg, embeddings, mask, batch, seq, dimensions);
-    if (!validDimension(dimensions) or !compactRowsEnabled(cb.kind() == .metal)) return error.InvalidEmbeddingInputLength;
-    if (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return error.EmbeddingGemma2ExternalFrame;
+    if (!validDimension(dimensions) or !compactRowsOn(cb)) return error.InvalidEmbeddingInputLength;
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
     if (batch == 0 or batch > 64 or seq == 0 or seq > max_tokens or mask.len != try std.math.mul(usize, batch, seq)) return error.InvalidEmbeddingInputLength;
     return forwardCompactInput(cb, a, cfg, embeddings, mask, batch, seq, dimensions, true);
 }
@@ -1085,9 +1181,11 @@ fn forwardCompactPooled(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Co
     return forwardCompactInput(cb, a, cfg, embeddings, mask, batch, seq, dimensions, false);
 }
 fn forwardCompactInput(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: usize, compact_input: bool) !CT {
-    if (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return error.EmbeddingGemma2ExternalFrame;
-    if (cb.vtable.embeddingModelPrepare) |prepare| try prepare(cb.ptr, cfg.num_hidden_layers);
-    if (cb.vtable.embeddingCompactVisibility) |get| if (try get(cb.ptr, mask, batch, seq, cfg.sliding_window)) |cached| {
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (!cb.vtable.wraps) if (cb.vtable.embeddingModelPrepare) |prepare| try prepare(cb.ptr, cfg.num_hidden_layers);
+    // The backend's cached visibility is host metadata a plan cannot defer;
+    // under one the visibility is computed and uploaded below.
+    if (if (cb.vtable.wraps) null else cb.vtable.embeddingCompactVisibility) |get| if (try get(cb.ptr, mask, batch, seq, cfg.sliding_window)) |cached| {
         const v = cached.visibility;
         const vis = Visibility{ .ranges = v.ranges, .positions = v.positions, .key_positions = v.positions, .gather = v.gather, .windowed = v.windowed, .global_metadata = v.global_metadata, .window_metadata = v.window_metadata, .device_positions = cached.device_positions, .allocator = a, .borrowed = true };
         const input = if (compact_input) embeddings else try cb.embeddingLookup(embeddings, cached.source_rows, cached.source_rows.len, cfg.hidden_size);
@@ -1122,6 +1220,7 @@ fn forwardCompactInput(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Con
 }
 
 test "embeddinggemma2 compact visibility preserves holes positions windows and item isolation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var original = try visibility(a, &.{ 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1 }, 2, 6);
     defer original.deinit();
@@ -1309,12 +1408,10 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
     return forwardWithTap(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, compact, null);
 }
 
-fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun, tap: ?Tap) !CT {
-    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
-    if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
-    if (batch == 0 or seq == 0 or seq > max_tokens) return error.InvalidEmbeddingInputLength;
-    const rows = std.math.mul(usize, batch, seq) catch return error.InvalidEmbeddingInputLength;
-    if (mask.len != rows) return error.InvalidEmbeddingInputLength;
+/// The backend's caches for a forward of `rows` rows (rotary tables, model
+/// metadata, workspace), and each layer's scalar into `scalars` when given.
+/// A planned forward calls this on the wrapped backend before recording.
+pub fn prepareBackend(cb: *const ComputeBackend, cfg: Config, rows: usize, scalars: ?*[Config.max_layers]f32) !void {
     if (cb.vtable.embeddingRotaryPrepare) |prepare| {
         for ([_]usize{ 0, 5 }) |layer| try prepare(cb.ptr, .{ .dim = @intCast(cfg.headDim(layer)), .x = max_tokens, .theta = cfg.theta(layer) });
     }
@@ -1325,7 +1422,33 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
         .alternate_qkv_width = (cfg.num_attention_heads + 2 * cfg.kvHeads(5)) * cfg.headDim(5),
         .widths = .{ (cfg.num_attention_heads + 2 * cfg.kvHeads(0)) * cfg.headDim(0), cfg.hidden_size, 2 * cfg.intermediate_size, cfg.hidden_size, cfg.per_layer_input_dim, cfg.hidden_size },
     });
-    const cached = if (compact != null) null else if (cb.vtable.embeddingModelVisibility) |get| try get(cb.ptr, mask, batch, seq, cfg.sliding_window) else null;
+    const out = scalars orelse return;
+    if (cfg.num_hidden_layers > Config.max_layers) return error.InvalidEmbeddingGemma2Config;
+    for (0..cfg.num_hidden_layers) |layer| {
+        if (cb.vtable.embeddingModelScalar) |get| if (get(cb.ptr, layer)) |value| {
+            out[layer] = value;
+            continue;
+        };
+        var name: [96]u8 = undefined;
+        const scalar = try cb.getWeight(try std.fmt.bufPrint(&name, "language_model.layers.{d}.layer_scalar", .{layer}));
+        defer cb.free(scalar);
+        const read = try cb.toFloat32(scalar, std.heap.page_allocator);
+        defer std.heap.page_allocator.free(read);
+        if (read.len != 1 or !std.math.isFinite(read[0])) return error.InvalidEmbeddingGemma2Weight;
+        out[layer] = read[0];
+    }
+}
+
+fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun, tap: ?Tap) !CT {
+    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .cuda and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (batch == 0 or seq == 0 or seq > max_tokens) return error.InvalidEmbeddingInputLength;
+    const rows = std.math.mul(usize, batch, seq) catch return error.InvalidEmbeddingInputLength;
+    if (mask.len != rows) return error.InvalidEmbeddingInputLength;
+    // A planned forward's backend caches are prepared before the plan
+    // (`prepareBackend`); preparing is a host call that ends a segment.
+    if (!cb.vtable.wraps) try prepareBackend(cb, cfg, rows, null);
+    const cached = if (compact != null or cb.vtable.wraps) null else if (cb.vtable.embeddingModelVisibility) |get| try get(cb.ptr, mask, batch, seq, cfg.sliding_window) else null;
     var vis = if (compact) |compact_run| blk: {
         var borrowed = compact_run.visibility;
         borrowed.borrowed = true;
@@ -1340,7 +1463,10 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
             for (vis.gather, ids) |id, *dest| dest.* = @intCast(id);
             vis.device_gather = (try cb.fromInt32Shape(ids, &.{@intCast(ids.len)})) orelse return error.EmbeddingGemma2OperationUnavailable;
         }
-        if (cb.kind() == .metal) {
+        // Token-state forwards keep every row. CUDA's ranged attention
+        // needs the same device ranges here as on the compact pooled path.
+        if (cb.kind() == .metal or cb.kind() == .cuda) {
+            errdefer if (vis.device_gather) |tensor| cb.free(tensor);
             vis.global_metadata = try visibilityMetadata(cb, allocator, vis, vis.ranges);
             vis.window_metadata = visibilityMetadata(cb, allocator, vis, vis.windowed.?) catch |err| {
                 if (vis.global_metadata) |tensor| cb.free(tensor);
@@ -1374,12 +1500,12 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     // while Metal prepared each one. A frame of several layers, streamed
     // layer by layer, keeps the device fed; its layers stay within
     // `streamed_group_row_layers` so retained activations stay bounded.
-    const streamed_groups = cb.kind() == .metal and metalStreamedGroups(rows);
+    const streamed_groups = modelFrames(cb) and metalStreamedGroups(rows);
     const group_layers = if (streamed_groups) metalStreamedGroupLayers(cfg, rows) else metalLayerGroup(cfg, rows);
     // Rolling two-slot schedule: retire only the completed predecessor.
     // Encoded MPS views belong to their frame, keeping two groups within
     // the admitted 128 KiB/row layer envelope without draining the successor.
-    const pipeline = cb.kind() == .metal and rows > metalFrameRows() and !streamed_groups and
+    const pipeline = modelFrames(cb) and rows > metalFrameRows() and !streamed_groups and
         !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_ENCODER") and
         cb.decoderRuntimeSetPipelinedFrames(true);
     var pending_batch: LayerFrameBatch = .{};
@@ -1392,9 +1518,9 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
         if (pipeline) _ = cb.decoderRuntimeSetPipelinedFrames(false);
         if (pending_ple) |tensor| cb.free(tensor);
         pending_batch.deinit(cb);
-        cb.releaseFrameActivationViews() catch {};
+        if (modelFrames(cb)) cb.releaseFrameActivationViews() catch {};
     }
-    if (cb.kind() == .metal and cfg.num_hidden_layers <= frame_batch.slices.len) {
+    if (modelFrames(cb) and cfg.num_hidden_layers <= frame_batch.slices.len) {
         frame = if (pipeline) try submission.Scope.beginPipelined(cb) else try submission.Scope.begin(cb);
         if (!frame.owns) return error.EmbeddingGemma2OperationUnavailable;
         if (@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_PROFILE_ENCODER")) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
@@ -1507,22 +1633,35 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     // A pooled result is read to the host next: the frame carries that copy.
     if (frame.owns and dimensions != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_STAGED_READBACK")) cb.decoderRuntimeStageReadback(result);
     try frame.finish();
-    try cb.releaseFrameActivationViews();
+    if (modelFrames(cb)) try cb.releaseFrameActivationViews();
     try cb.checkExecutionControl();
     return result;
+}
+
+/// Mean rows per segment. Where the backend takes device bounds they are
+/// uploaded here, outside any captured frame.
+fn segmentMeans(cb: *const ComputeBackend, input: CT, offsets: []const usize, width: usize) !CT {
+    if (cb.vtable.maskedMeanSegmentsDevice) |mean| if (offsets.len >= 2 and offsets.len <= 65) {
+        var bounds: [65]i32 = undefined;
+        for (offsets, bounds[0..offsets.len]) |value, *dest| dest.* = std.math.cast(i32, value) orelse return error.InvalidEmbeddingInputLength;
+        const device = (try cb.fromInt32Shape(bounds[0..offsets.len], &.{@intCast(offsets.len)})) orelse return error.EmbeddingGemma2OperationUnavailable;
+        defer cb.free(device);
+        if (try mean(cb.ptr, input, device, offsets.len - 1, width)) |pooled| return pooled;
+    };
+    const mean = cb.vtable.maskedMeanSegments orelse return error.EmbeddingGemma2OperationUnavailable;
+    return (try mean(cb.ptr, input, offsets, width)) orelse error.EmbeddingGemma2OperationUnavailable;
 }
 
 fn poolCompactProjectNormalize(cb: *const ComputeBackend, cfg: Config, normalized: CT, projection: CT, offsets: []const usize, dimensions: usize) !CT {
     if (cb.arithmetic_publication_dtype == .bf16 or cb.arithmetic_publication_dtype == .f16) {
         const projected = try cb.linearNoBias(normalized, projection, offsets[offsets.len - 1], cfg.hidden_size, cfg.embedding_dim);
         defer cb.free(projected);
-        const mean = cb.vtable.maskedMeanSegments orelse return error.EmbeddingGemma2OperationUnavailable;
-        const pooled = (try mean(cb.ptr, projected, offsets, cfg.embedding_dim)) orelse return error.EmbeddingGemma2OperationUnavailable;
+        const pooled = try segmentMeans(cb, projected, offsets, cfg.embedding_dim);
         defer cb.free(pooled);
         const normalize = cb.vtable.maskedMeanBatch orelse return error.EmbeddingGemma2OperationUnavailable;
         return (try normalize(cb.ptr, pooled, null, offsets.len - 1, 1, cfg.embedding_dim, dimensions, true)) orelse error.EmbeddingGemma2OperationUnavailable;
     }
-    const pooled = (try cb.vtable.maskedMeanSegments.?(cb.ptr, normalized, offsets, cfg.hidden_size)) orelse return error.EmbeddingGemma2OperationUnavailable;
+    const pooled = try segmentMeans(cb, normalized, offsets, cfg.hidden_size);
     defer cb.free(pooled);
     const projected = try cb.linearNoBias(pooled, projection, offsets.len - 1, cfg.hidden_size, cfg.embedding_dim);
     defer cb.free(projected);
@@ -1596,6 +1735,7 @@ fn expectBackendParity(a: std.mem.Allocator, cpu: *const ComputeBackend, gpu: *c
 }
 
 test "embeddinggemma2 native Metal layer parity" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const env = @import("antfly_platform").env;
     if (!env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL")) return error.SkipZigTest;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
@@ -1684,6 +1824,7 @@ test "embeddinggemma2 native Metal layer parity" {
 }
 
 test "embeddinggemma2 visibility preserves padding holes and batch boundaries" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const vis = try visibility(std.testing.allocator, &.{ 1, 0, 1, 0, 1, 0 }, 2, 3);
     defer vis.deinit();
     try std.testing.expectEqualSlices(i64, &.{ 0, 2, 4 }, vis.gather);
@@ -1694,6 +1835,7 @@ test "embeddinggemma2 visibility preserves padding holes and batch boundaries" {
 }
 
 test "embeddinggemma2 official task prefixes and matryoshka dimensions" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqualStrings("title: none | text: ", try taskPrefix("RETRIEVAL_DOCUMENT"));
     try std.testing.expectEqualStrings("task: clustering | query: ", try taskPrefix("CLUSTERING"));
     try std.testing.expectError(error.UnsupportedEmbeddingTask, taskPrefix("unknown"));
@@ -1706,6 +1848,7 @@ test "embeddinggemma2 official task prefixes and matryoshka dimensions" {
 }
 
 test "embeddinggemma2 real official checkpoint matches F32 oracle" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const env = @import("antfly_platform").env;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
     const oracle_path = env.getenv("ANTFLY_EMBEDDINGGEMMA2_ORACLE") orelse return error.MissingEmbeddingGemma2Oracle;
@@ -1775,6 +1918,7 @@ test "embeddinggemma2 real official checkpoint matches F32 oracle" {
 }
 
 test "embeddinggemma2 real padded batch is invariant and cancellation permits retry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const env = @import("antfly_platform").env;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
     const oracle_path = env.getenv("ANTFLY_EMBEDDINGGEMMA2_ORACLE") orelse return error.MissingEmbeddingGemma2Oracle;
@@ -1961,6 +2105,7 @@ test "embeddinggemma2 real padded batch is invariant and cancellation permits re
 }
 
 test "embeddinggemma2 rejects incompatible checkpoint semantics" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const fixture = @embedFile("embedding_gemma2_config.json");
     const cfg = try parseConfig(a, fixture);
@@ -2037,9 +2182,11 @@ fn checkPooledProjection(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 native pooled projection preserves masked token reference all dimensions" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkPooledProjection);
 }
 test "embeddinggemma2 Metal pooled projection stays resident across dimensions and independent items" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkPooledProjection);
 }
 
@@ -2106,9 +2253,11 @@ fn checkPreparedHeadFusion(cb: ComputeBackend, _: ComputeBackend) !void {
     };
 }
 test "embeddinggemma2 native fused heads preserve strided slices masks rotary and compact expansion" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkPreparedHeadFusion);
 }
 test "embeddinggemma2 Metal fused heads preserve strided slices masks rotary without downloads" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkPreparedHeadFusion);
 }
 
@@ -2163,16 +2312,19 @@ fn checkGroupedRangeTiles(cb: ComputeBackend, reference: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 Metal disjoint grouped GEMM tiles preserve holes empty queries and window tails" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkGroupedRangeTiles);
 }
 
 test "EmbeddingGemma2 text metadata counts actual indexed RMS roles before backend work" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(u32, 170), try textRmsMetadataEntries(24));
     try std.testing.expectError(error.UnsupportedEmbeddingGemma2Geometry, textRmsMetadataEntries(0));
     try std.testing.expectError(error.UnsupportedEmbeddingGemma2Geometry, textRmsMetadataEntries(23));
 }
 
 test "Gemma projection metadata enumerates actual registered and packed PLE widths" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const cfg = Config{};
     const declaration = try textProjectionMetadata(cfg);
     try std.testing.expectEqual(@as(u32, 242), declaration.linear_entries);
@@ -2193,6 +2345,7 @@ test "Gemma projection metadata enumerates actual registered and packed PLE widt
 }
 
 test "Gemma text metadata and validation share the full exact registered checkpoint inventory" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const declaration = try textWeightMetadata(.{});
     try std.testing.expectEqual(@as(u32, 413), declaration.entries);
     try std.testing.expectEqual(@as(usize, 632), declaration.shape_axes);
@@ -2222,6 +2375,7 @@ test "Gemma text metadata and validation share the full exact registered checkpo
 }
 
 test "projected pooling preserves per-token reduced-precision publication" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const native = @import("../ops/native_compute.zig");
     const round = @import("antfly_tile").fexpr.roundBf16Value;
     const Rounded = struct {
@@ -2282,3 +2436,5 @@ test "projected pooling preserves per-token reduced-precision publication" {
         for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
     }
 }
+
+const built_architectures = @import("built.zig");

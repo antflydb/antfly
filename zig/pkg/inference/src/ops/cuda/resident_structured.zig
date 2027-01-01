@@ -286,36 +286,57 @@ fn kernelInto(self: *Compute, request: boundary.Kernel, output: CT) !void {
     const layout = try request.layout();
     const out = try checkWritable(self, output, .f32, .{});
     if (out.elem_count != layout.output_elements) return error.InvalidBoundaryDeviceShape;
-    self.gliner.relative_cache.invalidateNormForWrite(out.buffer.ptr, out.elem_count * 4);
-    out.gliner_norm_generation = null;
     var inputs: [10]buffer.DeviceBuffer = @splat(.{});
-    var bf16_inputs: u32 = 0;
     for (request.inputs, 0..) |input, i| {
         if (layout.input_elements[i] == 0) {
             if (input != null) return error.InvalidBoundaryDeviceShape;
             continue;
         }
-        const native_bf16 = request.kind == .deberta_attention and i < 5 and self.gliner.deberta_bf16 and tensor(input orelse return error.InvalidBoundaryDeviceShape).dtype == .bf16;
-        if (native_bf16) bf16_inputs |= @as(u32, 1) << @intCast(i);
-        const t = try check(self, input orelse return error.InvalidBoundaryDeviceShape, if (native_bf16) .bf16 else if (request.kind == .cast_half and i == 0) .f16 else if (layout.integer_inputs & (@as(u16, 1) << @intCast(i)) != 0) .i32 else .f32, .{});
+        const t = try check(self, input orelse return error.InvalidBoundaryDeviceShape, if (request.kind == .cast_half and i == 0) .f16 else if (layout.integer_inputs & (@as(u16, 1) << @intCast(i)) != 0) .i32 else .f32, .{});
         if (t.elem_count != layout.input_elements[i]) return error.InvalidBoundaryDeviceShape;
         inputs[i] = t.buffer;
     }
-    if (bf16_inputs != 0 and bf16_inputs != 31) return error.UnsupportedResidentTrainingDType;
     var params = request.params();
-    if (request.kind == .deberta_attention) params.dims[5] = bf16_inputs;
-    if (self.gliner.deberta_bf16 and (request.kind == .norm or (request.kind == .add_norm_centered and request.dims[2] == 0))) {
-        const norm_inputs = if (request.kind == .norm) [4]buffer.DeviceBuffer{ inputs[0], .{}, inputs[1], inputs[2] } else inputs[0..4].*;
-        if (try cuda.gliner25NormMirror(self, out.buffer, norm_inputs, request.dims[0], request.dims[1], request.scalars[0], if (request.kind == .norm) 0 else 1)) |generation| {
-            out.gliner_norm_generation = generation.generation;
-            self.stats.launch_other += 1;
-            self.boundary_scope.stats.dispatches +|= 1;
-            return;
-        }
-    }
+    // Dimension 5 of an attention descriptor is the operands' reduced-type
+    // mask: always F32 here.
+    if (request.kind == .deberta_attention) params.dims[5] = 0;
+    if (self.gliner.boundary_bf16_activations and out.bf16_mirror.ptr == 0 and try mirroredEpilogue(self, request, inputs, out)) return;
     try self.launchGlinerBoundaryKernel(inputs, out.buffer, params, layout.work_items);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
+}
+
+/// With BF16 encoder weights, the norms and the GELU that feed their linears
+/// also store a BF16 copy of their F32 output (`bf16_mirror`), which the next
+/// linear reads instead of converting the activation. The F32 output is the
+/// boundary operator's, bit for bit. False when the epilogue is unavailable.
+fn mirroredEpilogue(self: *Compute, request: boundary.Kernel, inputs: [10]buffer.DeviceBuffer, out: anytype) !bool {
+    const centered_sum = request.kind == .add_norm_centered and request.dims[2] == 0;
+    if (request.kind != .norm and request.kind != .gelu and !centered_sum) return false;
+    const count = out.elem_count;
+    var mirror = cuda.allocDeviceBuffer(self, count * @sizeOf(u16)) catch return false;
+    const launched = blk: {
+        (switch (request.kind) {
+            .gelu => self.kernels.launchGeluErfF32Bf16Mirror(&self.ctx, out.buffer, mirror, inputs[0], count),
+            .norm => self.kernels.launchLayerNormResidualF32Bf16Mirror(&self.ctx, out.buffer, mirror, inputs[0], null, inputs[1], inputs[2], request.dims[0], request.dims[1], request.scalars[0]),
+            else => self.kernels.launchLayerNormResidualF32Bf16Mirror(&self.ctx, out.buffer, mirror, inputs[0], inputs[1], inputs[2], inputs[3], request.dims[0], request.dims[1], request.scalars[0]),
+        }) catch |err| switch (err) {
+            error.CudaKernelUnavailable => break :blk false,
+            else => {
+                cuda.releaseDeviceBuffer(self, &mirror);
+                return err;
+            },
+        };
+        break :blk true;
+    };
+    if (!launched) {
+        cuda.releaseDeviceBuffer(self, &mirror);
+        return false;
+    }
+    out.bf16_mirror = mirror;
+    out.owns_bf16_mirror = true;
+    self.stats.launch_other += 1;
+    self.stats.boundary_bf16_mirror_epilogues += 1;
+    return true;
 }
 
 fn kernel(self: *Compute, request: boundary.Kernel) !CT {
@@ -378,7 +399,6 @@ fn scatter(self: *Compute, values: CT, indices: CT, input_shape: []const i64, ou
     if (reduction != .serial_v1) {
         try self.training_math.?.launchScatter(&self.ctx, tensor(result).buffer, source.buffer, tensor(rows).buffer, tensor(offsets).buffer, tensor(order).buffer, groups.rows.len, @intCast(output_shape[1]), index.elem_count, @intCast(output_shape[0]), reduction, padding_index);
         self.stats.launch_other += 1;
-        self.boundary_scope.stats.dispatches +|= 1;
     } else try kernelInto(self, request, result);
     return setShape(self, result, output_shape, limits);
 }
@@ -434,7 +454,6 @@ pub fn elementwiseLossGradient(ctx: *anyopaque, request: *const ops.elementwise_
     if (request.control) |control| try control.check();
     try math.launchElementwiseVjp(&self.ctx, tensor(result).buffer, tensor(x).buffer, tensor(y).buffer, tensor(seed).buffer, n, request.settings);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     try glinerBoundaryDownload(self, result, request.cotangents);
     for (request.cotangents) |value| if (!std.math.isFinite(value)) return error.NonFiniteElementwiseLossMath;
     if (request.control) |control| try control.check();
@@ -470,7 +489,6 @@ pub fn consistencyLossGradient(ctx: *anyopaque, request: *const ops.consistency_
     if (request.control) |control| try control.check();
     try math.launchConsistencyPrepare(&self.ctx, .{ buffers[14], buffers[15], buffers[0], buffers[1] }, n);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     for (0..2) |d| {
         if (request.control) |control| try control.check();
         const base = 2 + d * 6;
@@ -480,11 +498,9 @@ pub fn consistencyLossGradient(ctx: *anyopaque, request: *const ops.consistency_
         try math.launchScatter(&self.ctx, buffers[17 + d], buffers[15], buffers[base + 3], buffers[base + 4], buffers[base + 5], request.groups[d].rows.len, 1, n, m, .pytorch_gather_v1, null);
         try math.launchConsistencyBoundary(&self.ctx, .{ buffers[19 + d], buffers[21 + d], buffers[17 + d], buffers[base + 1], buffers[base + 2] }, m, request.counts[d], request.weight);
         self.stats.launch_other += 2;
-        self.boundary_scope.stats.dispatches +|= 2;
     }
     try math.launchConsistencyPair(&self.ctx, .{ buffers[16], buffers[14], buffers[19], buffers[20], buffers[2], buffers[8], buffers[1] }, n, m);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     for ([_]usize{ 16, 21, 22 }, request.gradients) |index, output| {
         try glinerBoundaryDownload(self, owned[index].?, output);
         for (output) |value| if (!std.math.isFinite(value)) return error.NonFiniteConsistencyLossMath;
@@ -532,7 +548,6 @@ pub fn listwiseLossGradient(ctx: *anyopaque, request: *const ops.listwise_loss_m
         launches += if (plan.config.ctas > 1) @as(usize, 2) else 1;
     }
     self.stats.launch_other += launches;
-    self.boundary_scope.stats.dispatches +|= launches;
     try glinerBoundaryDownload(self, owned[if (query_plan != null) 10 else 8].?, request.gradient);
     for (request.gradient) |value| if (!std.math.isFinite(value)) return error.NonFiniteListwiseLossMath;
     if (request.control) |control| try control.check();
@@ -570,7 +585,6 @@ pub fn recordLossGradient(ctx: *anyopaque, request: *const ops.record_loss_math.
     try math.launchRecord(&self.ctx, .mask, &.{ buffers[8], buffers[1], buffers[3] }, rows, request.width);
     const launches: usize = 5 + @as(usize, if (plan.row.config.ctas > 1) 2 else 1);
     self.stats.launch_other += launches;
-    self.boundary_scope.stats.dispatches +|= launches;
     try glinerBoundaryDownload(self, owned[8].?, request.gradient);
     try glinerBoundaryDownload(self, owned[9].?, request.losses);
     for (request.gradient) |value| if (!std.math.isFinite(value)) return error.NonFiniteRecordLossMath;
@@ -709,7 +723,6 @@ fn boundaryRequest(ctx: *anyopaque, request: *const boundary.Request) anyerror!C
             errdefer api.freeTensor(self, value);
             const t = try check(self, value, .f32, .{});
             if (!std.mem.eql(i64, t.shape, r.shape)) return error.InvalidGlinerBoundaryWeightShape;
-            self.boundary_scope.stats.resident_weight_acquires +|= 1;
             break :blk value;
         },
         .load_matrix => |r| blk: {
@@ -762,7 +775,6 @@ fn boundaryRequest(ctx: *anyopaque, request: *const boundary.Request) anyerror!C
             const result = try api.linear(ctx, r.input, r.weight, r.bias, r.rows, r.in_dim, r.out_dim);
             tensor(result).resident_owner = self;
             tensor(result).strict_resident_training = true;
-            self.boundary_scope.stats.dispatches +|= 1;
             break :blk result;
         },
         else => error.UnsupportedGlinerBoundaryDevice,
@@ -806,11 +818,9 @@ fn pytorchTrainingNorm(ctx: *anyopaque, inputs: []const resident.NormInput, limi
         const output = buffer.DeviceBuffer{ .ptr = tensor(values).buffer.ptr + i * 4, .len = 4 };
         try math.launchNorm(&self.ctx, .finish, output, tensor(partial).buffer, count);
         self.stats.launch_other += 2;
-        self.boundary_scope.stats.dispatches +|= 2;
     }
     try math.launchNorm(&self.ctx, .total, tensor(result).buffer, tensor(values).buffer, inputs.len);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     var scalar: [1]f32 = undefined;
     try glinerBoundaryDownload(ctx, result, &scalar);
     if (control) |c| try c.check();
@@ -855,7 +865,6 @@ pub fn residentTrainingValidate(ctx: *anyopaque, inputs: []const resident.Valida
         const output = buffer.DeviceBuffer{ .ptr = partials.ptr + offset * 4, .len = blocks * 4 };
         try self.kernels.launchTrainingValidation(&self.ctx, output, &batch, end - start, blocks);
         self.stats.launch_other += 1;
-        self.boundary_scope.stats.dispatches +|= 1;
         offset += blocks;
         start = end;
     }
@@ -863,7 +872,6 @@ pub fn residentTrainingValidate(ctx: *anyopaque, inputs: []const resident.Valida
     if (control) |c| try c.check();
     try self.kernels.finishTrainingValidation(&self.ctx, result, partials, chunks);
     self.stats.launch_other += 1;
-    self.boundary_scope.stats.dispatches +|= 1;
     var flags: u32 = 0;
     try api.copyToHostTracked(self, result, std.mem.asBytes(&flags));
     try api.synchronizeAndDrainDeferredDeviceFrees(self);
@@ -956,7 +964,6 @@ pub fn trainingAdamWManyF32(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBa
                 device_buffer.* = t.buffer;
             }
             try math.launchAdamW(&self.ctx, buffers, input.elem_count, input.adam_step, profile.lr, profile.optimizer);
-            self.boundary_scope.stats.dispatches +|= 1;
         }
     } else try api.trainingAdamWManyF32(ctx, inputs, options);
     if (strict) for (inputs) |input| {
@@ -1055,6 +1062,7 @@ pub fn residentTrainingInstruction(ctx: *anyopaque, instruction: *const program.
         .sqrt => try api.primSqrtOp(ctx, inputs[0]),
         .rsqrt => try api.primRsqrtOp(ctx, inputs[0]),
         .exp => try api.primExpOp(ctx, inputs[0]),
+        .tanh => try api.primTanhOp(ctx, inputs[0]),
         .abs => try api.primAbsOp(ctx, inputs[0]),
         .frozen_span_features_v1 => |attrs| blk: {
             const math = if (self.training_math) |*module| module else return error.CudaKernelUnavailable;
@@ -2216,13 +2224,107 @@ test "CUDA boundary retained forward transposes match pinned head dots and gradi
         switch (device.backend.training_blas.?.version) {
             120804 => "37705bbe694699b897492817adce54dc380c2d1d6d508df43bcc43b20d49abc7",
             // Independently reproduced with the maintained oracle against
-            // the exact GB10 cuBLAS 13.4.1.3 library, with TF32 disabled.
-            130101, 130401 => "92c2c0eb8434b3e68cf0da2e376f41ee853ab66b4a66c5a54b8025c28c64ac78",
-            else => return error.UnqualifiedCublasReference,
+            // the exact GB10 cuBLAS 13.4.1.3 and 13.11.0.59 (CUDA 13.5)
+            // libraries, with TF32 disabled.
+            130101, 130401, 131100 => "92c2c0eb8434b3e68cf0da2e376f41ee853ab66b4a66c5a54b8025c28c64ac78",
+            else => {
+                std.debug.print("unqualified GB10 cuBLAS {d}: digest {s}\n", .{ device.backend.training_blas.?.version, std.fmt.bytesToHex(digest, .lower) });
+                return error.UnqualifiedCublasReference;
+            },
         }
     else
         "493ecb9fe8ba5af61a55eabb753ce5858b96c34507a248a30233d30099008251";
     try std.testing.expectEqualStrings(expected, &std.fmt.bytesToHex(digest, .lower));
+}
+
+test "CUDA BF16 mirror epilogues keep the boundary operators' F32 bits and store RNE BF16" {
+    const a = std.testing.allocator;
+    var device = try @import("../../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    const self = device.backend;
+    const cb = self.computeBackend();
+    if (self.kernels.layer_norm_residual_f32_bf16_mirror == null or self.kernels.gelu_erf_f32_bf16_mirror == null) return error.SkipZigTest;
+    const Rne = struct {
+        fn bf16(value: f32) u16 {
+            const bits: u32 = @bitCast(value);
+            if (std.math.isNan(value)) return @intCast((bits >> 16) | 0x40);
+            const rounded = bits + 0x7fff + ((bits >> 16) & 1);
+            return @intCast(rounded >> 16);
+        }
+    };
+    for ([_][2]usize{ .{ 1, 768 }, .{ 7, 768 }, .{ 9, 100 }, .{ 33, 768 }, .{ 61, 3072 } }) |shape| {
+        const rows = shape[0];
+        const width = shape[1];
+        const count = rows * width;
+        const x = try a.alloc(f32, count);
+        defer a.free(x);
+        const r = try a.alloc(f32, count);
+        defer a.free(r);
+        const g = try a.alloc(f32, width);
+        defer a.free(g);
+        const bt = try a.alloc(f32, width);
+        defer a.free(bt);
+        var prng = std.Random.DefaultPrng.init(rows * 131 + width);
+        const random = prng.random();
+        for (x) |*v| v.* = random.floatNorm(f32) * 3;
+        for (r) |*v| v.* = random.floatNorm(f32);
+        for (g) |*v| v.* = 1 + random.floatNorm(f32) * 0.1;
+        for (bt) |*v| v.* = random.floatNorm(f32) * 0.1;
+        const xt = try upload(self, f32, x, &.{@intCast(count)}, .{});
+        defer cb.free(xt);
+        const rt = try upload(self, f32, r, &.{@intCast(count)}, .{});
+        defer cb.free(rt);
+        const gt = try upload(self, f32, g, &.{@intCast(width)}, .{});
+        defer cb.free(gt);
+        const bt_t = try upload(self, f32, bt, &.{@intCast(width)}, .{});
+        defer cb.free(bt_t);
+        for ([_]boundary.Kind{ .norm, .add_norm_centered, .gelu }) |kind| {
+            var request = boundary.Kernel{ .kind = kind };
+            switch (kind) {
+                .norm => {
+                    request.inputs[0] = xt;
+                    request.inputs[1] = gt;
+                    request.inputs[2] = bt_t;
+                    request.dims[0] = @intCast(rows);
+                    request.dims[1] = @intCast(width);
+                    request.scalars[0] = 1e-7;
+                },
+                .add_norm_centered => {
+                    request.inputs[0] = xt;
+                    request.inputs[1] = rt;
+                    request.inputs[2] = gt;
+                    request.inputs[3] = bt_t;
+                    request.dims[0] = @intCast(rows);
+                    request.dims[1] = @intCast(width);
+                    request.scalars[0] = 1e-7;
+                },
+                else => {
+                    request.inputs[0] = xt;
+                    request.dims[0] = @intCast(count);
+                },
+            }
+            self.gliner.boundary_bf16_activations = false;
+            const plain = try kernel(self, request);
+            defer cb.free(plain);
+            self.gliner.boundary_bf16_activations = true;
+            const mirrored = try kernel(self, request);
+            defer cb.free(mirrored);
+            self.gliner.boundary_bf16_activations = false;
+            const expected = try a.alloc(f32, count);
+            defer a.free(expected);
+            const actual = try a.alloc(f32, count);
+            defer a.free(actual);
+            try cb.boundaryDownload(plain, expected);
+            try cb.boundaryDownload(mirrored, actual);
+            try std.testing.expectEqualSlices(u32, @ptrCast(expected), @ptrCast(actual));
+            const mirror_buffer = tensor(mirrored).bf16_mirror;
+            try std.testing.expect(mirror_buffer.ptr != 0);
+            const halves = try a.alloc(u16, count);
+            defer a.free(halves);
+            try mirror_buffer.copyToHost(&self.ctx, std.mem.sliceAsBytes(halves));
+            for (actual, halves) |value, half| try std.testing.expectEqual(Rne.bf16(value), half);
+        }
+    }
 }
 
 test "CUDA boundary frozen span features match pinned feature bits" {

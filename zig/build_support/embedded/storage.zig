@@ -32,8 +32,8 @@ pub fn makeRootBuildOptions(
     return options;
 }
 
-/// Capability advertising belongs to Lite consumers, not general DB options.
-pub fn createLiteOptions(b: *std.Build, local_inference_runtime: bool) *std.Build.Module {
+/// Share the linked runtime capability across server, storage and Lite consumers.
+pub fn createBuildCapabilities(b: *std.Build, local_inference_runtime: bool) *std.Build.Module {
     const options = b.addOptions();
     options.addOption(bool, "local_inference_runtime", local_inference_runtime);
     return options.createModule();

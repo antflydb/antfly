@@ -31,7 +31,6 @@ const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
 const ParameterIdentity = metal_compute_mod.ParameterIdentity;
 const a4bConfigAllowsPreparedResidentMoe = metal_compute_mod.a4bConfigAllowsPreparedResidentMoe;
-const disableRuntimeElementwise = metal_compute_mod.disableRuntimeElementwise;
 const getenvBool = metal_compute_mod.getenvBool;
 const sameMetalRuntime = metal_compute_mod.sameMetalRuntime;
 const ActiveLayerDeviceResult = MetalCompute.ActiveLayerDeviceResult;
@@ -163,6 +162,7 @@ pub const A4bProjectedArenaTelemetry = struct {
 };
 
 test "metal_compute: projected A4B arenas distinguish cold and warm tokens" {
+    try built_architectures.skipUnless(.gpt);
     var telemetry = A4bProjectedArenaTelemetry{};
     var stats = ops.NativeQuantTimingStats{};
     const route = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -183,6 +183,7 @@ test "metal_compute: projected A4B arenas distinguish cold and warm tokens" {
 }
 
 test "metal_compute: projected A4B arenas expose capacity working set" {
+    try built_architectures.skipUnless(.gpt);
     var telemetry = A4bProjectedArenaTelemetry{};
     var stats = ops.NativeQuantTimingStats{};
     const route_a = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -202,6 +203,7 @@ test "metal_compute: projected A4B arenas expose capacity working set" {
 }
 
 test "metal_compute: projected A4B arena policy matches authoritative directory" {
+    try built_architectures.skipUnless(.gpt);
     const routes = [_][8]u32{
         .{ 0, 1, 2, 3, 4, 5, 6, 7 },
         .{ 4, 5, 6, 7, 8, 9, 10, 11 },
@@ -634,7 +636,6 @@ fn gemma4AudioLocalAttentionOp(
 ) anyerror!?CT {
     if (params.arithmetic != .combined_f32 or params.publication != .f32) return null;
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (disableRuntimeElementwise()) return null;
     var q_mt = (try self.gemma4AudioDeviceOperand(q)) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&q_mt);
     var k_mt = (try self.gemma4AudioDeviceOperand(k)) orelse return null;
@@ -780,7 +781,6 @@ pub fn applyDecodePleLayer(
         request.layer_count,
     )) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&ple_input);
-    try self.maybeDumpDecodeStageTensor("ple-input", layer_index, ple_input, request.ple_hidden_size);
 
     if (try metal_runtime.decoderRuntimeApplyPleResidualDevice(self.provider_impl, .{
         .hidden = hidden,
@@ -803,7 +803,6 @@ pub fn applyDecodePleLayer(
         .out_dim = request.ple_hidden_size,
     })) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&gate_proj);
-    try self.maybeDumpDecodeStageTensor("ple-gate-proj", layer_index, gate_proj, request.ple_hidden_size);
 
     var gate = (try metal_runtime.decoderRuntimeApplyActivation(self.provider_impl, .{
         .input = gate_proj,
@@ -811,7 +810,6 @@ pub fn applyDecodePleLayer(
         .dim = request.ple_hidden_size,
     }, &self.timing_stats)) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&gate);
-    try self.maybeDumpDecodeStageTensor("ple-gate", layer_index, gate, request.ple_hidden_size);
 
     var gated = (try metal_runtime.decoderRuntimeApplyMultiply(
         self.provider_impl,
@@ -820,7 +818,6 @@ pub fn applyDecodePleLayer(
         request.ple_hidden_size,
     )) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&gated);
-    try self.maybeDumpDecodeStageTensor("ple-gated", layer_index, gated, request.ple_hidden_size);
 
     var projected = (try metal_runtime.decoderRuntimeApplyLinear(self.provider_impl, .{
         .slot = ple_proj_linear_slot,
@@ -829,7 +826,6 @@ pub fn applyDecodePleLayer(
         .out_dim = request.hidden_size,
     })) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&projected);
-    try self.maybeDumpDecodeStageTensor("ple-proj", layer_index, projected, request.hidden_size);
 
     var normed = (try metal_runtime.decoderRuntimeApplyRmsNorm(self.provider_impl, .{
         .slot = ple_post_norm_slot,
@@ -838,7 +834,6 @@ pub fn applyDecodePleLayer(
         .eps = request.norm_eps,
     }, &self.timing_stats)) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&normed);
-    try self.maybeDumpDecodeStageTensor("ple-post", layer_index, normed, request.hidden_size);
 
     return metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
         .lhs = hidden,
@@ -876,7 +871,6 @@ pub fn applyDecodePleLayerCt(
         break :blk try sliceLastDimOp(ctx, ple_vectors, ple_offset, ple_offset + request.ple_hidden_size);
     };
     defer freeOp(ctx, ple_input);
-    try self.maybeDumpDecodeStageCt("ple-input", layer_index, ple_input, request.ple_hidden_size);
     const gate_proj = (try decoderRuntimeApplyLinearOp(ctx, &.{
         .slot = ple_gate_linear_slot,
         .input = hidden,
@@ -884,17 +878,14 @@ pub fn applyDecodePleLayerCt(
         .out_dim = request.ple_hidden_size,
     })) orelse return null;
     defer freeOp(ctx, gate_proj);
-    try self.maybeDumpDecodeStageCt("ple-gate-proj", layer_index, gate_proj, request.ple_hidden_size);
     const gate = (try decoderRuntimeApplyActivationOp(ctx, &.{
         .input = gate_proj,
         .kind = request.activation,
         .dim = request.ple_hidden_size,
     })) orelse return null;
     defer freeOp(ctx, gate);
-    try self.maybeDumpDecodeStageCt("ple-gate", layer_index, gate, request.ple_hidden_size);
     const gated = try multiplyOp(ctx, gate, ple_input);
     defer freeOp(ctx, gated);
-    try self.maybeDumpDecodeStageCt("ple-gated", layer_index, gated, request.ple_hidden_size);
     const projected = (try decoderRuntimeApplyLinearOp(ctx, &.{
         .slot = ple_proj_linear_slot,
         .input = gated,
@@ -902,7 +893,6 @@ pub fn applyDecodePleLayerCt(
         .out_dim = request.hidden_size,
     })) orelse return null;
     defer freeOp(ctx, projected);
-    try self.maybeDumpDecodeStageCt("ple-proj", layer_index, projected, request.hidden_size);
     const normed = (try decoderRuntimeApplyRmsNormOp(ctx, &.{
         .slot = ple_post_norm_slot,
         .input = projected,
@@ -910,7 +900,6 @@ pub fn applyDecodePleLayerCt(
         .eps = request.norm_eps,
     })) orelse return null;
     defer freeOp(ctx, normed);
-    try self.maybeDumpDecodeStageCt("ple-post", layer_index, normed, request.hidden_size);
     return addOp(ctx, hidden, normed);
 }
 
@@ -977,7 +966,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         .eps = request.norm_eps,
     }, &self.timing_stats)) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&attn_residual);
-    try self.maybeDumpDecodeStageTensor("attn-residual", layer_index, attn_residual, request.hidden_size);
 
     var ffn_region = metal_runtime.pushComputeRegion(self.provider_impl.raw_decode_runtime, .ffn);
     defer self.retireTemporaryWorkspaceValue(&ffn_region);
@@ -1020,9 +1008,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
     defer pre_norms.first.deinit();
     defer pre_norms.second.deinit();
     defer pre_norms.third.deinit();
-    try self.maybeDumpDecodeStageTensor("a4b-shared-pre", layer_index, pre_norms.first, request.hidden_size);
-    try self.maybeDumpDecodeStageTensor("a4b-routed-pre", layer_index, pre_norms.second, request.hidden_size);
-    try self.maybeDumpDecodeStageTensor("a4b-router-pre", layer_index, pre_norms.third, request.hidden_size);
 
     self.beginA4bRooflineOp(
         request,
@@ -1072,7 +1057,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
             &self.timing_stats,
         )) orelse return null;
         have_shared = true;
-        try self.maybeDumpDecodeStageTensor("a4b-shared", layer_index, shared, request.hidden_size);
     }
 
     self.beginA4bRooflineOp(
@@ -1094,7 +1078,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         .out_dim = moe.num_experts,
     })) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&router_logits);
-    try self.maybeDumpDecodeStageTensor("a4b-router-logits", layer_index, router_logits, moe.num_experts);
     self.beginA4bRooflineOp(
         request,
         .router_topk,
@@ -1131,7 +1114,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
             &self.timing_stats,
         )) orelse return null;
         have_shared = true;
-        try self.maybeDumpDecodeStageTensor("a4b-shared", layer_index, shared, request.hidden_size);
     }
 
     var routed = (try metal_runtime.decoderRuntimeMoeForwardQ4_0MappedDevice(
@@ -1153,7 +1135,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         prepared_ptr.expert_scale,
     )) orelse return null;
     defer self.retireTemporaryWorkspaceValue(&routed);
-    try self.maybeDumpDecodeStageTensor("a4b-routed", layer_index, routed, request.hidden_size);
 
     self.beginA4bRooflineOp(
         request,
@@ -1175,7 +1156,6 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         request.norm_eps,
     )) orelse return null;
     errdefer self.retireTemporaryWorkspaceValue(&current);
-    try self.maybeDumpDecodeStageTensor("a4b-ffn-result", layer_index, current, request.hidden_size);
 
     if (use_a4b_ffn_interleave) {
         try metal_runtime.endA4bConcurrentFfnScope(self.provider_impl.raw_decode_runtime);
@@ -1819,7 +1799,7 @@ pub fn runGemma4MultirowDecode(
             defer self.endActivePlannedComputeScope(scope);
             if (getenvBool("ANTFLY_GEMMA4_METAL_OCR_CANONICAL_BLOCK"))
                 break :blk try ocrRowwiseBlock(ctx, self, &block_request, layer_index, attn_mt, hidden);
-            break :blk (try self.finishGatedDecoderBlockFromAttentionOutputMt(&block_request, layer_index, attn_mt, hidden, null)) orelse return error.NativeBatchedDecodeUnavailable;
+            break :blk (try self.finishGatedDecoderBlockFromAttentionOutputMt(&block_request, layer_index, attn_mt, hidden)) orelse return error.NativeBatchedDecodeUnavailable;
         };
         // finishGatedLayerTailMt consumes the block on both success/error.
         var next_hidden = blk: {
@@ -2044,3 +2024,5 @@ pub fn runCoordinatedGemma4Rows(
     self.timing_stats.active_decode_frame_successes += 1;
     return true;
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

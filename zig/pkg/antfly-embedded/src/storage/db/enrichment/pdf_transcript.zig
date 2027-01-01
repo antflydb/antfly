@@ -23,9 +23,9 @@ const Allocator = std.mem.Allocator;
 const invalid = error.OcrEvidenceRegression;
 
 /// A failed page may keep exactly the same visible text when a reviewer
-/// confirms that the remainder is obscured. The event binds the disposition.
+/// confirms the text is complete or the rest is hidden. The event binds why.
 /// No diagnostic, detector output or model response can assert this by itself.
-pub const Disposition = enum { corrected, obscured, redacted };
+pub const Disposition = enum { corrected, obscured, redacted, complete };
 
 pub const Edit = struct {
     disposition: ?Disposition = null,
@@ -123,7 +123,11 @@ pub const Edit = struct {
         if (failed and ((saved.ocr_failure_retryable orelse true) or saved.ocr_used or !std.mem.eql(u8, saved.method, "pdf_text") or
             !doc.hasMeaningfulOcrContent(saved.text))) return invalid;
         const unchanged = std.mem.eql(u8, e.text, saved.text);
-        if (unchanged != (e.disposition == .obscured or e.disposition == .redacted)) return invalid;
+        const retain = if (e.disposition) |choice| switch (choice) {
+            .corrected => false,
+            .obscured, .redacted, .complete => true,
+        } else false;
+        if (unchanged != retain) return invalid;
         if (@hasField(doc.Unit, "page_review") and saved.page_review != null) return invalid;
         if (evidence.nativeStamp(saved.text)) |stamp| {
             if (!std.mem.eql(u8, stamp, evidence.nativeStamp(e.text) orelse return invalid)) return invalid;
@@ -253,6 +257,14 @@ test "content aware OCR failed page disposition is explicit and preserves obscur
     try std.testing.expectError(invalid, e.apply(a, copy));
     e.text = "Recovered line\n" ++ prior;
     try std.testing.expectError(invalid, e.apply(a, page));
+    e.disposition = .complete;
+    try std.testing.expectError(invalid, e.apply(a, page));
+    var retained = e;
+    retained.text = prior;
+    const confirmed = try retained.apply(a, page);
+    defer a.free(confirmed.ocr_output_quality.?);
+    try std.testing.expectEqualStrings(prior, confirmed.text);
+    try std.testing.expect(try retained.alreadyApplied(a, confirmed));
     e.disposition = .corrected;
     const fixed = try e.apply(a, page);
     defer a.free(fixed.ocr_output_quality.?);

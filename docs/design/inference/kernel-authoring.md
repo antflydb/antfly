@@ -9,7 +9,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 
 | Operation | Existing owner | Static choices to preserve |
 |---|---|---|
-| Causal depthwise stencil | `src/ops/gpu/depthwise_program.h`, `cuda/kernels/causal_depthwise4_f32_train.cu`, `cuda/prototypes/causal_depthwise4_bf16.cu` | Weight order, history, dynamic taps, activation, separate product rounding, and input/tap gradient ownership |
+| Causal depthwise stencil | `src/ops/gpu/depthwise_program.h`, `cuda/prototypes/causal_depthwise4_bf16.cu` (`cuda/kernels/causal_depthwise4_f32_train.cu` is only the ctypes shell the Inkling 2 PyTorch QLoRA reference in `scripts/inkling2/packed_experts.py` builds) | Weight order, history, dynamic taps, activation, separate product rounding, and input/tap gradient ownership |
 | Masked token-major pooling | `src/ops/gpu/masked_pool_program.h` | Mask optionality, independent coordinate/address widths, count ownership and per-term versus post-sum division; callers retain row normalization |
 | Prefix L2 normalization and accumulated VJP | `cuda/prefix_normalization.zig`, `kernels/prefix_normalization_program.cuh` | Explicit input stride, dense output, untouched gradient suffix, four-accumulator reduction, clamp and division boundaries; static 768-stride compatibility schedule |
 | Spatial depthwise residual | `src/ops/cuda/prototypes/vision_f16_programs.cu` | Native 3x3 traversal and explicit FMA/add boundaries |
@@ -24,13 +24,14 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | BF16 × F32 decode projection | Same source (`bf16_f32_shared_rows`, scalar `dense_vector`) | Two to four independent rows reuse 16-byte BF16 weight loads and read aligned F32 vectors. Widths 2,048 and 8,192 use a block reduction, width 256 a warp reduction. Each row retains its scalar FMA order. |
 | Routed and shared Q4_K/Q6_K expert decode | Same source (`group_decode_routes`, `project_group`, scalar `gates`/`down_nine`) | One warp groups the eight selected experts per request into descriptors with up to four destinations. Gate/up and down reuse the same descriptors and packed dot product. Blocks stride over live groups. Down combines two K partials in a warp and writes shared results after all routed rows. |
 | Routed Q4_K/Q6_K × Q8 prefill projections | `src/ops/cuda/kernels/expert_qk_tiles.cuh` | In a 256-row packet, successive CUDA blocks work on the same output tile across 128 routed groups. Each group uses the existing MMA fragments, destination slots and ordered split-K reduction. |
-| Calibrated routed NVFP4 projection | `src/tile/cuda_standalone.zig` / `prototypes/routed_block_scaled_matvec_sm120.cu` | BF16 input, per-expert calibration, E4M3 scales per 16 E2M1 values, and BF16 output. The eight-row histogram and scatter entries build a device-resident route table shared by the gate, up and down Blackwell m16n8k64 projections. |
+| Calibrated routed NVFP4 projection | `src/tile/cuda_standalone.zig` / `prototypes/routed_block_scaled_matvec.cu` | BF16 input, per-expert calibration, E4M3 scales per 16 E2M1 values, and BF16 output. The eight-row histogram and scatter entries build a device-resident route table shared by the gate, up and down Blackwell m16n8k64 projections. |
 | Lossless 2,048-wide BF16 projection and batched shared expert | `src/tile/cuda_standalone.zig` / `prototypes/dense_bf16_matvec.cu` | Adaptive exponent packing preserves every BF16 bit. One through four FP32 activation rows share compact weight reads. Prefill can restore the original bits for cuBLAS. The shared BF16 expert entry handles the 2,048-to-512 and 512-to-2,048 projections with the serial SM121 cuBLAS reduction order. |
 | Retain-all E4M3 grouped attention | `src/ops/cuda/kernels/retained_fp8.cuh` in the hybrid decode image | Scaled D256 KV append, pooled D128 index normalization and E4M3 scoring, stable block selection, split attention with one or eight query heads per block, four lanes per head for the prefill score reduction, and ordered FP32 softmax merge |
 | Resident historical KV fitting | `src/ops/cuda/attention_match_pairs.zig`, `src/ops/cuda/kernels/attention_match_pairs.cu` | Global grouped-query F16 D256 or BF16 D128, held-out mass and attended-value error, exact protected spans, per-head fitted or FP8 storage and a shared decode workspace, or SnapKV observation votes, chronological per-head gather and direct compact decode |
 | Paired value/index maximum | `antfly_tile.native_statistics.Tree` (`indexed`) | Unordered F32 comparisons, exact ties by lower U32 index, caller-owned seeds/suppression, rhs/lhs load order, halving stages and barriers; warp and top-k folds remain separate |
+| Staged Q6_K × q8_1 vocabulary head | `zig/lib/tile/src/q6_q8_head.zig` (tile family `quant_cuda.q6_q8_head`: the argmax stage 1 at up to six and ten Q6_K blocks a row, and `antfly_linear_q6_k_q8_1_f32_rows_staged_rb10`, the F32 logits head the 2560-wide `antfly_linear_q6_k_q8_1_f32_tile8_e4b` launch now takes when the weight is 16-byte aligned) | One eight-column tile copied to shared memory with 16-byte loads, then the direct kernel's lane tasks, shuffle tree and warp-order fold, so every logit and every tile (value, index) is bit-identical to the direct tile8 kernels; the F32 fold starts from the first warp partial |
 | Wide F32 row argmax | `ops/cuda/row_selection_stats.zig`, `kernels/scalar_argmax_fold.cuh` and the existing pair reducer | SM121, 1–32 rows of 248,320 columns, 4,096-column tiles, exact scalar sentinel/ties and suppression. The captured decoder reuses its projection staging after the head GEMM. |
-| Dense attention by KV head | `src/tile/families/native/row_statistics.zig`, `src/ops/cuda/families/qwen35/glide/compute.zig` | Grouped score and value GEMMs reuse one scratch plane pair. Separate 4,096- and 8,192-column programs use the same 256-thread F32 reduction, skip padding and publish F16 probabilities with a zero tail. |
+| Dense attention by KV head | `src/tile/families/native/row_statistics.zig`, `src/ops/cuda/families/qwen35/decider/compute.zig` | Grouped score and value GEMMs reuse one scratch plane pair. Separate 4,096- and 8,192-column programs use the same 256-thread F32 reduction, skip padding and publish F16 probabilities with a zero tail. |
 | Dense grouped SDPA | `src/ops/cuda/cudnn_sdpa.zig`, `src/ops/cuda/cuda_compute.zig` | D256 token-major unmasked F16 self-attention over one complete segment. The caller owns range validation. The graph shares the text plan cache, bounds casts and workspace together, and widens F16 output to F32. |
 | Head normalization and gated output projections | `src/tile/families/native/cuda_normalization_epilogue.zig`, `cuda_reduce_rope.zig`, `src/ops/cuda/gated_projection.zig` | D256 contiguous or interleaved F32 head RMSNorm and partial rotary embedding, interleaved sigmoid or D128 RMSNorm with SiLU at the F16 operand boundary, F32 output GEMM with residual |
 | Dense gated projection panels | `src/ops/cuda/gated_projection.zig`, `dense_ffn_workspace.zig`, `src/tile/families/native/cuda_projection_epilogue.zig` | Equal output-column panels share an exact cuBLASLt plan. Two F32 planes feed the shared SiLU product, with a single F16 conversion into the strided down-projection input. |
@@ -46,7 +47,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | Vision tile attention | `ANTFLY_MSL_VISION64_*` phases in `metal_kernels.m` | Q16/Q32 geometry, half/full staging and Q-storage tail reuse |
 | Segmented inference tile attention | `ANTFLY_MSL_SEGMENT_*` phases in `metal_kernels.m` | Wide/blocked row ownership, 8/16-key MMA and softmax schedules, explicit scales and GQA storage |
 | Range/segment training attention | `range_attention_reference.zig`, `segment_training_attention.zig`, Metal segment fragments | Mask/control layout, replay/dropout, orientation, tile geometry and gradient ownership |
-| Relative training attention | `kernels/relative_attention_training.cuh`, `relative_attention_tensor_*` and the GPU training renderer | Relative terms, bucket layout, deterministic replay and distinct tensor-core schedules |
+| Relative training attention | `kernels/relative_attention_training.cuh`, `relative_attention_tensor_*` and `zig/lib/tile/src/training_attention_replay.zig` | Relative terms, bucket layout, deterministic replay and distinct tensor-core schedules |
 | Causal relative GQA with sinks | `kernels/causal_relative_gqa.cuh`, `prototypes/causal_relative_gqa_training.cu` | Window and distance semantics shared with paged inference, F32 normalizers, query/key ownership and ordered warp reduction, single-tile BF16 weight and context publication with per-query-head value gradients |
 | Metal sequence training and adjoints | `zig/lib/tile/src/sequence_training.zig`, `src/finetune/sequence_metal_tape.zig` | Row-major matrices with explicit transpose flags, FP32 cotangent accumulation, BF16 stores, full-sequence causal grouped attention with sinks and relative bias, stable route IDs, and the serving NVFP4/MXFP8 weight decoder |
 | Frozen residual mix and head normalization adjoints | `prototypes/residual_block_mix_bf16.cu`, `prototypes/head_norm_bf16.cu` | Scaled and normalized source values, softmax and controller-gate cotangents, interleaved RMS pairs, clipping branches, F32 gradient publication and frozen BF16 scales |
@@ -67,9 +68,16 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | BF16 encoder block phases | `src/ops/cuda/encoder_block_bf16.zig` | BF16/F32 publication boundaries, image segmentation, normalization and rotary schedules |
 | BF16 projection epilogues | `src/ops/cuda/projection_epilogues_bf16.zig`, `prototypes/projection_dot_bias_bf16.py` | SM121 tiles, explicit FP32 bias rounding, GELU versus residual epilogue and input/output precision |
 | cuBLASLt tensor-core projections | `src/ops/cuda/cublaslt.zig` | Split-K compute-type reduction policy and shape, workspace, alignment and precision in plan identity |
-| BF16 projection with top-1 reduction | `src/ops/cuda/projection_top1_bf16.zig` | Fixed K1024/N248320 schedule, suppression policy, two-stage reduction and 32768/16-byte shared memory |
+| BF16-weight row projection with top-1 reduction | `zig/lib/tile/src/bf16_weight_rows_mma.zig` (image `bf16_weight_rows_mma.ptx`), host `src/ops/cuda/projection_top1_bf16.zig` | One F32 m16n8k16 accumulator chain per output in ascending K, runtime K, F32 inputs rounded to BF16 nearest-even (in the tile loads, or once beforehand above 32 rows), the suppression policy with lowest-index ties and the 256-feature partial tiles |
 | Embedded CUDA program ownership | `src/ops/cuda/embedded_module.zig` | Transactional entry lookup, lazy per-image ownership and direct caller-owned launches |
 | Q4_0/Q8_1 singleton projections | `src/tile/families/native/cuda/projection_direct.cu`, `src/ops/cuda/kernels.zig` | Exact K/N geometry, single-row admission, column ownership, 4/5/8-warp schedules, F32 publication and immutable ordinary/prepared launch identity |
+| Q4_0 × q8_1 half-block dot helpers | `zig/lib/tile/src/q4_0_q8_1_dot.zig` (centered words and centered pairs; the packed-pair helper is the tile family `quant_cuda.q4_0_q8_1_pair_dot`, the centered-words form is emitted inside the shared CUDA helper region) | Nibble unpacking per form, four `__dp4a` products in low/high order and the scale product |
+| Promoted Q4_0 CUDA gated down projection | `zig/lib/tile/src/q4_0_projection_rows.zig` (tile family `quant_cuda.q4_0_projection_rows`: `antfly_q4_0_down_q8_1_mmv_v1` over the q8_1 down schedule `ffn_schedules`, which it also writes to `zig/lib/tile/src/templates/cuda_q4_q8_projection.cuh`; the quant CUDA renderer reads its format and policy) | The q8_1 down schedule with the legacy zero-sum q8_1 policy: threads, columns per block, warp sums then the shared fold |
+| Runtime-wired Q4_0 CUDA candidate | `zig/lib/tile/src/q4_0_projection_rows.zig` (tile family `quant_cuda.q4_0_q8_1_candidates`: the one-row Q4_0 × q8_1 argmax stage) | Lowest-index argmax ties with suppressed tokens |
+| Metal small-batch quant projections | `zig/lib/tile/src/quant_metal_small_batch.zig` (per-format lane decoders from the shared `quant_recipe` in lib/tile, decode policies, kernel bodies, the `metal_projection_native.metal` schedules it writes, the production route schedules the tile family `quant_metal.small_batch_launch` launch table and the tile family `quant_metal.q4_0_small_batch`, which holds the Q4_0 kernel with its helpers and the native schedules ahead of the quant generator's Metal region; the quant Metal renderer and the runtime JIT call it through a writer) | Recipe arithmetic per format, reduction kind (simd sum, tree, hybrid, register tile, simdgroup matrix), threads/columns/rows per threadgroup and the always-inline decode policy |
+| CPU quant projection regions | `zig/lib/tile/src/quant_cpu/` (the 96 `quant_cpu.*` tile regions of `src/ops/native_compute.zig`: prepared-weight row loops, worker schedules, integer and panel dots, grouped projections and activation pipelines; formerly quant-kernel-codegen). Their text is zig fmt-formatted, so `src/tile/families/rendered.zig` renders them at run time; check, write, inventory and ownership treat them like the compile-time regions | Row tiles (MR 1/2/4), panel widths, SDOT and portable dot forms, worker partitioning and the emitted statement order |
+| GPU boundary operators, training attention replay and Metal attention phase macros | `zig/lib/tile/src/boundary_operators.zig` (tile families `boundary_operators.metal`/`.cuda` in `metal_kernels.m` and `kernels/ragged_boundary_programs.cuh`), `training_attention_replay.zig` (`training_attention_replay.<backend>.<phase>`, nine phases per backend in `metal_kernels.m` and `kernels/relative_attention_training.cuh`), `metal_attention_phases.zig` (`attention.metal_phase_macros`); one Metal-dialect source lowered to CUDA by identifier and phrase spellings, rendered at generator run time through `src/tile/families/rendered.zig` (formerly quant-kernel-codegen) | CUDA `erff` versus Metal's erf approximation and the other intrinsic spellings, address spaces, atomics and barriers lowered before compilation; entry ABI, scratch and execution width stay with the backend shells |
+| Shared CUDA quant helpers and Metal compatibility paged attention | `zig/lib/tile/src/quant_cuda_renderer.zig` (`SharedHelpersOwner`, tile family `quant_cuda.shared_helpers`: one definition per Q4_0/Q4_K/Q6_K/Q8 value, scale and warp-reduction helper the generated CUDA kernels share) and `quant_metal_renderer.zig` (`CompatibilityAttentionOwner`, `attention.metal_paged_compatibility`: the compact-window, KV and 1024-thread decode-1x kernels and the ordered query-pair prefill), rendered at generator run time (formerly quant-kernel-codegen) | Helper bodies and their single definition before the generated attention region; decode-1x thread counts and the threadgroup-tree reduction |
 | CPU packed QKV rotation | `src/ops/native_compute.zig` | F32 packed token rows, shared height/width phase tables, two rotated 12-head planes and a direct value copy |
 | Dense projection admission | `dense_projection_policy.zig` | Workload, rows, output width, quant layout and packed-expert exclusion |
 
@@ -300,13 +308,22 @@ Whisper logits hook is qualified separately from the production library.
 
 `families/native.zig` registers native source specializations. Extend an existing
 operation-named owner, preserving its layout, precision and static schedule.
-`native_program.zig` expands descriptions before native compilation. Keep Tile
-regions disjoint from `quant-kernel-codegen` regions: each has one generator.
-Both freshness checks are required. New Tile files must enter the generated
-`source_inputs.zig` manifest and the enabled backend qualification identities.
+`native_program.zig` expands descriptions before native compilation. There is
+one kernel generator, tile-kernel-codegen, and every native region belongs to
+it. Regions whose text needs run-time formatting (zig fmt) are listed in
+`families/rendered.zig` and rendered when the generator runs. Generated quant
+and attention artifacts have no checked-in copies: tests, tools and the runtime
+JIT render them in memory (`quant_kernel_compiler.renderArtifactSource`,
+`tile-kernel-codegen --emit-cuda-attention <kind> <path>` for candidate cubins).
+New Tile files must enter the generated `source_inputs.zig` manifest and the
+enabled backend qualification identities.
 
-Run `zig build tile-kernel-codegen quant-kernel-codegen test-tile-kernels` and
-`zig build check-tile-whisper` for host checks. The latter compiles the prototype
+Run `zig build tile-kernel-codegen test-tile-kernels` and
+`zig build check-tile-whisper` for host checks; `zig build quant-kernel-metal-check`
+compiles every generated Metal artifact offline with `xcrun metal`. The CUDA
+kernel benchmark and the WebGPU quant fixtures are development commands
+(`antfly-inference-dev bench-cuda`, `antfly-inference-dev wgsl-quant-fixtures`);
+the production `antfly` CLI has neither. `check-tile-whisper` compiles the prototype
 CLI without requiring a model. `scripts/check_metal_tile_programs.m` compiles all
 prototype Metal kernels and checks the actual opt-in catalog hook against an
 independent logits reference, canaries and optional AA/AB/BA timing controls.
@@ -316,8 +333,9 @@ Tile renderer and native specialization sources remain authored production code.
 ## Native source files and offline programs
 
 Direct Metal/CUDA exports belong to a generated region. Freshness checking
-rejects new direct or ABI-macro exports outside generator ownership. Fourteen
-legacy ABI shells contain quant-owned numerical regions and retain that owner.
+rejects new direct or ABI-macro exports outside generator ownership. Nine
+legacy ABI shells contain tile-generated numerical regions: the boundary
+operator and training attention replay shells.
 Do not add a second generator around them.
 
 New native families can keep readable `.cu` or `.metal` source under
@@ -342,8 +360,20 @@ python3 -B zig/pkg/inference/scripts/regen_cuda_standalone.py --report RECEIPT.j
 
 The default checks every catalog image byte-for-byte. `--write` publishes images
 only after every image's export contract passes. Scratch and compiler caches
-stay in the worktree. This path requires NVCC 13.0.88 and Triton 3.7.1; canonical
-multi-architecture fatbin generation separately uses NVCC 13.2.86.
+stay in the worktree. This path requires NVCC 13.0.88 and Triton 3.7.1.
+
+### CUDA toolkit policy
+
+- Native images (the fatbin's SASS for every shipped target, sm_75 through
+  sm_121, and the SM89 cubin) are built with the newest installed toolkit,
+  CUDA 13.5.79 today (`NVCC_NATIVE`, default `/usr/local/cuda-13.5`).
+- Every PTX we ship, bundled in the fatbin, the portable profile or a
+  standalone image, is built with CUDA 13.0.88 (`NVCC_PTX`, PTX ISA 9.0), so
+  it JITs on R580 and newer drivers.
+- The runtime requires Driver API 13.0 for every load path.
+- `regen-cuda-artifacts.sh` and `regen_cuda_standalone.py` pin both versions
+  and refuse any other toolkit. The fatbin joins the native cubins and the
+  13.0 PTX with the native toolkit's `fatbinary`.
 
 ## CUDA artifact size and export ownership
 
@@ -354,10 +384,11 @@ Consolidate identical programs only after checking parameter layouts, native
 instructions and resources on every supported architecture. Preserve public
 model adapters around operation-named launch ownership when needed.
 
-`regen-cuda-artifacts.sh` preserves all seven native targets and compute75 PTX,
-and uses fast compression for every fatbin image. That format requires CUDA
-12.4-compatible or newer drivers at the format level; the canonical runtime
-enforces CUDA Driver API 13.0 for native images and 13.2 for bundled PTX JIT.
+`regen-cuda-artifacts.sh` builds the eight native targets (sm_75, sm_80, sm_89,
+sm_90, sm_100, sm_110, sm_120 and sm_121) and compute75 PTX, and uses fast
+compression for every fatbin image. That format requires CUDA 12.4-compatible
+or newer drivers at the format level; the runtime enforces CUDA Driver API 13.0
+for native images and bundled PTX alike.
 See the inference README for deployment requirements. Compression trades about
 1 ms of measured module
 loading/first-launch time for a substantially smaller packaged image. Validate
@@ -391,7 +422,7 @@ new producer names describe operations and physical schedules.
 
 ## Consumed ownership inventory
 
-`zig build check-kernel-ownership` runs both generator freshness checks, exports
+`zig build check-kernel-ownership` runs the generator freshness check, exports
 an inventory from their actual registries, and verifies every recorded region
 and generated file against the shipped source. CI runs this check and its
 negative controls. An absent, stale, duplicated, overlapping or unregistered
@@ -402,12 +433,12 @@ adding an implementation. Compatibility symbols can retain their historical ABI.
 For a retained report, run from the inference package:
 
 ```sh
-zig build quant-kernel-codegen -- --inventory /tmp/kernel-ownership-inputs.json
+zig build tile-kernel-codegen -- --inventory /tmp/kernel-ownership-inputs.json
 python3 -B scripts/kernel_ownership_inventory.py --root ../../.. \
   --inventory /tmp/kernel-ownership-inputs.json --output /tmp/kernel-ownership.json
 ```
 
-The report includes both registries' regions/files, standalone CUDA producers,
+The report includes the generator's regions and files, standalone CUDA producers,
 Tile source identities and the Q4/Q8 row schedule contracts. Canonical source
 surrounds and recursively included native leaves are hashed and classified as
 retained authored implementation. Include/template/macro references remain

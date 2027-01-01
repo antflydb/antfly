@@ -15,86 +15,13 @@
 
 //! Resume a committed successor reservation using the normal data endpoints.
 const std = @import("std");
-const auth = @import("../api/internal_service_auth.zig");
 const control = @import("../replication/quepaxa_successor_control.zig");
-const authority = @import("../system_catalog/setting_authority.zig");
 const successor = @import("quepaxa_successor_plan.zig");
 const jobs = @import("job_state.zig");
 const http = @import("../common/http/mod.zig");
 const time = @import("antfly_platform").time;
 
-pub const Client = struct {
-    io: std.Io,
-    executor: http.RequestExecutor,
-    service: auth.Config,
-    setting_secret: []const u8,
-    setting_issuer: []const u8,
-
-    fn execute(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !T {
-        const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, endpoint, "/"), path });
-        const body = try std.json.Stringify.valueAlloc(a, command, .{});
-        const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
-        const grant = try authority.sign(a, self.setting_secret, self.setting_issuer, .admin, body, now);
-        const copying = command.action == .prepare_learner or command.action == .copy_learner;
-        var response = try auth.executeRequest(a, self.executor, .{
-            .method = .POST,
-            .uri = uri,
-            .content_type = "application/json",
-            .headers = &.{
-                .{ .name = authority.header_name, .value = grant },
-                .{ .name = "X-Antfly-Timeout-Ms", .value = if (copying) "30000" else "5000" },
-            },
-            .timeout_ms = if (copying) 30_000 else 5_000,
-            .max_response_bytes = if (T == successor.ReadyReceipt) successor.ReadyReceipt.max_response_bytes else control.max_request_bytes,
-            .body = body,
-        }, self.service);
-        defer response.deinit(a);
-        if (response.status == 503 and std.mem.eql(u8, response.body, "TransitionDestinationProvisioningBusy"))
-            return error.TransitionDestinationProvisioningBusy;
-        if (command.action == .seal and response.status == 426 and
-            std.mem.eql(u8, response.body, "ApplicationDecoderUnavailable"))
-            return error.ApplicationDecoderUnavailable;
-        if (response.status != 200) return error.SuccessorControlUnavailable;
-        return std.json.parseFromSliceLeaky(T, a, response.body, .{});
-    }
-
-    fn attempt(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !?T {
-        // A normal inventory refresh shares the data server's admission
-        // mutex with staging. A busy reply is a pre-admission rejection.
-        // Give it a bounded chance to clear before skipping a healthy voter.
-        const delays = [_]u64{ 10, 25, 50, 100, 200 };
-        var retry: usize = 0;
-        while (true) {
-            return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
-                error.Canceled, error.Cancelled, error.OutOfMemory, error.ApplicationDecoderUnavailable => return err,
-                error.TransitionDestinationProvisioningBusy => {
-                    if (retry == delays.len) return null;
-                    try self.io.sleep(.fromMilliseconds(@intCast(delays[retry])), .awake);
-                    retry += 1;
-                    continue;
-                },
-                else => return null,
-            };
-        }
-    }
-    // Any HTTP response proves the address is reachable. Local resource
-    // errors, DNS failures, and certificate errors do not prove a store died.
-    fn failedProbe(self: Client, a: std.mem.Allocator, endpoint: []const u8) !bool {
-        const uri = try std.fmt.allocPrint(a, "{s}/healthz", .{std.mem.trimEnd(u8, endpoint, "/")});
-        var response = self.executor.execute(a, .{
-            .method = .GET,
-            .uri = uri,
-            .timeout_ms = 400,
-            .max_response_bytes = 4096,
-        }) catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
-            error.ConnectionRefused, error.ConnectionTimedOut, error.NetworkUnreachable, error.HostUnreachable, error.Timeout => return true,
-            else => return false,
-        };
-        response.deinit(a);
-        return false;
-    }
-};
+pub const Client = @import("../replication/quepaxa_successor_client.zig").Client;
 
 const Cursor = struct {
     bytes: [successor.PlanPage.max_cursor_bytes]u8 = undefined,
@@ -279,11 +206,7 @@ pub const Reconciler = struct {
         }
         if (try group.store.quepaxaSuccessorActiveCut(cut.group, plan.group, plan.predecessor_epoch) != null) return false;
         const table = (try group.store.getTable(a, cut.group, plan.table_id)) orelse return false;
-        const path = try std.fmt.allocPrint(a, "/internal/v1/groups/{d}/tables/{s}{s}", .{
-            plan.group,
-            try @import("http_client.zig").percentEncodePathComponent(a, table.name),
-            control.suffix,
-        });
+        const path = try Client.pathFor(a, plan.group, table.name);
         var request: control.Command = .{
             .group = plan.group,
             .table = table.name,

@@ -359,6 +359,7 @@ fn parseAllocationFailures(a: Allocator, bytes: []const u8) !void {
 }
 
 test "boundary merge job strict versioned config and exact snapshot ownership" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     const json = try std.json.Stringify.valueAlloc(a, testConfig(), .{});
@@ -401,6 +402,7 @@ test "boundary merge job strict versioned config and exact snapshot ownership" {
 }
 
 test "boundary merge job admission charges source adapter import peak scratch and disk" {
+    try built_architectures.skipUnless(.gliner);
     var config = testConfig();
     const adapter_bytes = try adapterReservation(config);
     const source_bytes = 512 * mib;
@@ -426,6 +428,7 @@ test "boundary merge job admission charges source adapter import peak scratch an
 }
 
 test "boundary merge job adapter descriptors reject receipt presence and changed snapshots" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -467,6 +470,7 @@ fn snapshotAllocationFailures(a: Allocator, bytes: []const u8) !void {
 }
 
 test "boundary merge job bounded setup owner recovers declared and backing OOM without changing snapshot" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const bytes = try std.json.Stringify.valueAlloc(a, testConfig(), .{});
     defer a.free(bytes);
@@ -497,3 +501,5 @@ test "boundary merge job bounded setup owner recovers declared and backing OOM w
     try std.testing.expectEqual(testConfig().schema_sha256, snapshot.parsed.value.schema_sha256);
     try std.testing.expectEqual(config_setup_bytes, snapshot.setupUsage().reserved_bytes);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

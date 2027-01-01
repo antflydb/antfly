@@ -34,7 +34,6 @@ const addLegacyGlinerMpsTestWeight = metal_compute_mod.addLegacyGlinerMpsTestWei
 const auditDeviceTensor = metal_compute_mod.auditDeviceTensor;
 const deinitPrefetchQueue = metal_compute_mod.deinitPrefetchQueue;
 const deinitSharedNativeProvider = metal_compute_mod.deinitSharedNativeProvider;
-const enableGlinerResidentHead = metal_compute_mod.enableGlinerResidentHead;
 const initPrefetchQueue = metal_compute_mod.initPrefetchQueue;
 const legacyGlinerMpsLinearOracle = metal_compute_mod.legacyGlinerMpsLinearOracle;
 const metal_tensor_mod = metal_compute_mod.metal_tensor_mod;
@@ -147,7 +146,6 @@ pub fn boundaryFusedFfnOp(ctx: *anyopaque, request: *const ops.gliner_boundary_d
 
 pub fn glinerWordEmbeddingsOp(ctx: *anyopaque, request: *const ops.GlinerWordEmbeddingsRequest) anyerror!?CT {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (!enableGlinerResidentHead()) return null;
     if (request.batch == 0 or request.seq_len == 0 or request.hidden_size == 0 or request.num_words == 0) return null;
     const token_count = try std.math.mul(usize, request.batch, request.seq_len);
     if (request.words_mask.len < token_count) return error.InvalidTensorShape;
@@ -185,7 +183,6 @@ pub fn glinerWordEmbeddingsOp(ctx: *anyopaque, request: *const ops.GlinerWordEmb
 
 pub fn glinerLabelGruCombinedOp(ctx: *anyopaque, request: *const ops.GlinerLabelGruCombinedRequest) anyerror!?CT {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (!enableGlinerResidentHead()) return null;
     if (request.num_labels == 0 or request.hidden_size == 0) return null;
     var label_mt = try self.ownedDeviceMetalTensorFromCt(request.label_embeddings);
     defer self.retireTemporaryWorkspaceValue(&label_mt);
@@ -273,6 +270,7 @@ fn addNativeGlinerGruTestWeight(store: *NativeWeightStore, name: []const u8, val
 }
 
 test "metal_compute: GLiNER v1 position-zero GRU and projector stay resident and match native" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -579,9 +577,13 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
 }
 
 test "metal_compute: legacy immutable F32 MPS pair and MLP dispatch stays resident across geometry changes" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseLegacyGlinerMps(.parity);
 }
 
 test "metal_compute: legacy immutable F32 MPS allocation failures retire slots and outputs" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseLegacyGlinerMps(.allocation);
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

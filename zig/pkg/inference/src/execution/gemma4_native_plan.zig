@@ -34,10 +34,10 @@ pub fn metalResidentProjectorEnabled(config: ?Config) bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_RESIDENT_PROJECTOR", qualified);
 }
 
-/// A decoder that keeps every routed expert resident has the envelope to keep
-/// its projector's prepared linear slots too: the tower's matrices are bound
-/// in place from the model-owned projector mapping and prepared once, instead
-/// of being copied and prepared again for each media request.
+/// A Gemma 4 model keeps its projector's prepared linear slots: the tower's
+/// matrices are bound in place from the model-owned projector mapping and
+/// prepared once, instead of being copied and prepared again for each media
+/// request (A4B: 191 copies and 1.2 GB of host heap a request).
 ///
 /// The slots live on the model's provider, which is destroyed with the
 /// model's weight store, and are charged to the model's load lease
@@ -46,20 +46,15 @@ pub fn metalResidentProjectorEnabled(config: ?Config) bool {
 /// model whose load plan did not.
 pub fn metalProjectorProviderSlots(config: ?Config) bool {
     const model = config orelse return false;
-    return model.resident_experts and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(model) and metalProjectorProviderSlotsAllowed();
+    return model.usesGemma4Channels() and metalProjectorProviderSlotsAllowed();
 }
 
 pub fn metalProjectorProviderSlotsAllowed() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS", true);
 }
 
-/// Explicit values, including off/invalid values, override automatic policy.
 /// Probe only the same default device used by CudaContext; no context or model
 /// allocation is created. Unknown devices retain the compatibility route.
-pub fn explicitSelection() ?Projection {
-    const value = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") orelse return null;
-    return std.meta.stringToEnum(Projection, value);
-}
 var default_device: std.atomic.Value(u8) = .init(0);
 fn qualifiedDefaultDevice() bool {
     if (comptime !@import("build_options").enable_cuda) return false;
@@ -81,7 +76,6 @@ fn automaticProjection(major: i32, minor: i32) ?Projection {
     return if (major == 12 and minor == 1) .bf16_donors else null;
 }
 pub fn selected() ?Projection {
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") != null) return explicitSelection();
     return if (qualifiedDefaultDevice()) .bf16_donors else null;
 }
 
@@ -147,7 +141,7 @@ pub const Plan = struct {
     /// apply operator overrides last, and retain physical/process admission.
     pub fn generationBudgetFloor(self: Plan, config: Config, backend_residency_bytes: usize, auxiliary: @import("../runtime/tier/memory.zig").Limits) !@import("../runtime/tier/memory.zig").Limits {
         const memory = @import("../runtime/tier/memory.zig");
-        const context_tokens = @min(@as(usize, config.max_position_embeddings), @import("../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens());
+        const context_tokens = @min(@as(usize, config.max_position_embeddings), @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens());
         if (context_tokens < 2) return error.InvalidModelConfig;
         const component = memory.GptGenerationBudgetComponent{
             .backend = .cuda,
@@ -161,27 +155,20 @@ pub const Plan = struct {
 
     pub fn resolve(config: Config) ?Plan {
         const projection = selected() orelse return null;
-        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null and !automaticGeometry(config)) return null;
+        if (!automaticGeometry(config)) return null;
         return .{
             .projection = projection,
-            .automatic = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null,
+            .automatic = true,
             .geometry = Geometry.resolve(config) orelse return null,
-            .wide_f32_vendor = !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_WIDE_F32_VENDOR"),
-            .flash_prefill = !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_PAGED_F16_FLASH"),
-            .capture_prefill = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_PREFILL", platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null and config.num_key_value_heads == 2 and qualifiedDefaultDevice()),
-            .trace_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_PREFILL_PROGRAM"),
-            .warp_decode = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_WARP_DECODE", true),
+            .wide_f32_vendor = true,
+            .flash_prefill = true,
+            .capture_prefill = (config.num_key_value_heads == 2 and qualifiedDefaultDevice()),
+            .trace_prefill = false,
+            .warp_decode = true,
             .vision_f16 = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true),
         };
     }
 };
-
-/// Multi-row Q4_0 projections read the resident GGUF blocks through int8
-/// activation tiles, so no BF16 mirror or tensor-core pack is built or
-/// admitted. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies.
-pub fn quantizedProjections() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES", true);
-}
 
 pub const Geometry = struct {
     donor_layers: usize,
@@ -201,7 +188,7 @@ pub const Geometry = struct {
     /// Bound standalone execution by the installed physical query schedule.
     /// Explicit chunks and scheduler admission remain authoritative.
     pub fn prefillQueryLimit(_: Geometry) usize {
-        return @import("../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxQueryRows();
+        return @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxQueryRows();
     }
 
     /// Rows an idle scheduler gives one prefill chunk. Activations are
@@ -269,6 +256,7 @@ pub const Geometry = struct {
 };
 
 test "native Gemma4 donor mirror inventory excludes the shared suffix and non-projections" {
+    try built_architectures.skipUnless(.gpt);
     const geometry: Geometry = .{ .donor_layers = 24 };
     try std.testing.expect(geometry.mirrorsWeight("blk.23.ffn_gate.weight"));
     try std.testing.expect(geometry.mirrorsWeight("model.layers.0.self_attn.q_proj.weight"));
@@ -279,6 +267,7 @@ test "native Gemma4 donor mirror inventory excludes the shared suffix and non-pr
 }
 
 test "Gemma4 CUDA bounded prefill scratch retains explicit chunks" {
+    try built_architectures.skipUnless(.gpt);
     const geometry: Geometry = .{ .donor_layers = 24 };
     try std.testing.expectEqual(@as(usize, 1024), geometry.idlePrefillRows());
     try std.testing.expectEqual(@as(usize, 8192), geometry.prefillChunkRows(8192, 0));
@@ -290,6 +279,7 @@ test "Gemma4 CUDA bounded prefill scratch retains explicit chunks" {
 }
 
 test "Gemma4 CUDA full window budget floor preserves explicit limits" {
+    try built_architectures.skipUnless(.gpt);
     const memory = @import("../runtime/tier/memory.zig");
     const config = Config{ .family = .gemma, .hidden_size = 2560, .num_hidden_layers = 42, .num_attention_heads = 8, .num_key_value_heads = 2, .attention_head_dim = 256, .global_head_dim = 512, .intermediate_size = 10240, .num_kv_shared_layers = 18, .sliding_window = 512, .sliding_window_pattern = 6, .ple_hidden_size = 256, .vocab_size = 262144, .max_position_embeddings = 131072 };
     const plan = Plan{ .projection = .bf16_donors, .geometry = .{ .donor_layers = 24 } };
@@ -324,12 +314,14 @@ test "Gemma4 CUDA full window budget floor preserves explicit limits" {
 }
 
 test "native plan automatic projection is restricted to the qualified CUDA target" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(?Projection, .bf16_donors), automaticProjection(12, 1));
     for ([_][2]i32{ .{ 8, 0 }, .{ 8, 9 }, .{ 9, 0 }, .{ 12, 0 }, .{ 0, 0 } }) |device|
         try std.testing.expectEqual(@as(?Projection, null), automaticProjection(device[0], device[1]));
 }
 
 test "native plan automatic artifact requires complete unique Q4 donors and exact geometry" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const gguf = @import("../gguf/format.zig");
     const variants = [_]Config{
@@ -373,3 +365,5 @@ test "native plan automatic artifact requires complete unique Q4 donors and exac
         try std.testing.expect(automaticArtifact(cfg, &file));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -79,6 +79,32 @@ pub const RoutingBudget = struct {
     }
 };
 
+/// A routed operation can be canceled by the request or by the admission
+/// that pinned its catalog view. The returned token borrows this pair until
+/// the synchronous dispatch and all of its attempts have finished.
+pub const AdmissionCancellation = struct {
+    const Token = @import("antfly_cancellation").CancellationToken;
+    request: Token,
+    admission: Token,
+
+    pub fn token(self: *const AdmissionCancellation) Token {
+        if (self.admission.ptr == null or std.meta.eql(self.request, self.admission)) return self.request;
+        if (self.request.ptr == null) return self.admission;
+        return .{ .ptr = self, .check_fn = check, .is_cancelled_fn = cancelled };
+    }
+
+    fn check(ptr: *const anyopaque) !void {
+        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
+        try pair.request.check();
+        try pair.admission.check();
+    }
+
+    fn cancelled(ptr: *const anyopaque) bool {
+        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
+        return pair.request.isCancelled() or pair.admission.isCancelled();
+    }
+};
+
 pub const RouteBudget = struct {
     clock: RoutingBudget = .{},
     cancellation: ?@import("antfly_cancellation").CancellationToken = null,
@@ -97,6 +123,14 @@ pub const RouteBudget = struct {
         return .{ .clock = .{ .deadline_ns = if (timeout_ms) |ms| @import("antfly_platform").time.monotonicNs() +| @as(u64, ms) * std.time.ns_per_ms else null } };
     }
 
+    /// Retain the request cancellation when a local projection waits on
+    /// its own mutex using the caller's clock.
+    pub fn routing(self: RouteBudget) RoutingBudget {
+        var result = self.clock;
+        result.cancellation = self.cancellation orelse self.clock.cancellation;
+        return result;
+    }
+
     pub fn remainingTimeoutMs(self: RouteBudget) !?u32 {
         try self.check();
         const deadline = self.clock.deadline_ns orelse return null;
@@ -106,7 +140,7 @@ pub const RouteBudget = struct {
     }
 
     pub fn check(self: RouteBudget) !void {
-        if (self.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+        if (self.routing().cancellation.isCancelled()) return error.Cancelled;
         if (self.clock.deadline_ns) |deadline| if (self.clock.nowNs() >= deadline) return error.Timeout;
     }
 };

@@ -56,30 +56,23 @@ fn traceMetalEncoderPhase(phase: []const u8, started_at: u128) u128 {
 }
 
 fn metalEncoderFrameEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_ENCODER_FRAME");
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 // MPSMatrix is faster than the scalar reduction kernels for NomicBERT's F32
-// projections on Apple GPUs. Keep the exact F32 weights and offer an escape
-// hatch for platforms where the crossover differs.
+// projections on Apple GPUs. Keep the exact F32 weights.
 fn preferF32MpsLinear() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_F32_MPS");
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 // The backend-owned layer executor is an orchestration optimization only: it
 // uses the same prepared projections and exact kernels as the generic path.
-// Keep a one-switch escape hatch so production can immediately fall back to
-// the portable composition on a new Metal driver.
 fn metalEncoderLayerExecutorEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_LAYER_EXECUTOR");
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn metalPoolNormalizeEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_POOL_NORMALIZE");
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn isOptimizedV15Geometry(config: Config) bool {
@@ -647,6 +640,7 @@ fn getLayerWeight(cb: *const ComputeBackend, layer: usize, suffix: []const u8, b
 }
 
 test "NomicBERT config parses the public embed-text architecture" {
+    try built_architectures.skipUnless(.nomic_bert);
     const config = try parseConfig(std.testing.allocator,
         \\{"model_type":"nomic_bert","n_embd":768,"n_layer":12,"n_head":12,"n_inner":3072,"n_positions":8192,"vocab_size":30528,"type_vocab_size":2,"layer_norm_eps":1e-12,"rotary_emb_base":1000}
     );
@@ -656,3 +650,5 @@ test "NomicBERT config parses the public embed-text architecture" {
     try std.testing.expectEqual(@as(u32, 8192), config.max_position_embeddings);
     try std.testing.expectEqual(@as(f32, 1000.0), config.rope_theta);
 }
+
+const built_architectures = @import("built.zig");

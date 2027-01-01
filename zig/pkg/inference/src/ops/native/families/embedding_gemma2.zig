@@ -209,6 +209,7 @@ pub fn cachedEmbeddingGemma2F32Weight(self: *NativeCompute, name: []const u8, so
 }
 
 test "embeddinggemma2 native immutable mirrors survive request teardown and release admission on unload" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const name = "language_model.layers.0.self_attn.q_proj.weight";
     var bits = [_]u16{ 0x3f80, 0xc000, 0x3f00, 0x0001 };
@@ -253,6 +254,7 @@ test "embeddinggemma2 native immutable mirrors survive request teardown and rele
 }
 
 test "embeddinggemma2 native mirror denials and allocation failures preserve fallback and accounting" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const name = "language_model.norm.weight";
     var bits = [_]u16{ 0x3f80, 0xc000 };
@@ -327,6 +329,7 @@ pub fn embeddingGemma2VisionAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, ba
 }
 
 test "embeddinggemma2 native media mirrors cannot be reclaimed while compute borrowers are live" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 128 }) };
     initPrefetchQueue(&store, a);
@@ -349,6 +352,7 @@ test "embeddinggemma2 native media mirrors cannot be reclaimed while compute bor
 }
 
 test "embeddinggemma2 native packed QKV reuses admitted snapshots and preserves independent outputs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 1024 }) };
     initPrefetchQueue(&store, a);
@@ -384,6 +388,7 @@ test "embeddinggemma2 native packed QKV reuses admitted snapshots and preserves 
 }
 
 test "embeddinggemma2 variable packed linears preserve unequal widths cache ownership and pressure fallback" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 1024 }) };
     initPrefetchQueue(&store, a);
@@ -422,6 +427,7 @@ test "embeddinggemma2 variable packed linears preserve unequal widths cache owne
 }
 
 test "embeddinggemma2 canonical projection views share one BF16 snapshot in either warmup order" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!native.useBlas()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const names = [_][]const u8{ "language_model.layers.0.mlp.gate_proj.weight", "language_model.layers.0.mlp.up_proj.weight" };
@@ -469,6 +475,7 @@ test "embeddinggemma2 canonical projection views share one BF16 snapshot in eith
 }
 
 test "embeddinggemma2 prepared constants snapshot shape survive requests and yield under audio pressure" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 16 }) };
     initPrefetchQueue(&store, a);
@@ -501,6 +508,7 @@ test "embeddinggemma2 prepared constants snapshot shape survive requests and yie
 }
 
 test "embeddinggemma2 prepared constants allocation failures never leave unowned snapshots" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 1024 }) };
@@ -520,6 +528,7 @@ test "embeddinggemma2 prepared constants allocation failures never leave unowned
 }
 
 test "embeddinggemma2 prepared constant cancellation releases consumers and permits snapshot retry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Probe = struct {
         checks: usize = 0,
         fail_at: usize,
@@ -556,6 +565,7 @@ test "embeddinggemma2 prepared constant cancellation releases consumers and perm
 }
 
 test "embeddinggemma2 prepared panels share admission pin readers and reclaim atomically" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 49152 }) };
@@ -593,6 +603,7 @@ test "embeddinggemma2 prepared panels share admission pin readers and reclaim at
 }
 
 test "embeddinggemma2 canonical CPU panels own typed grouped weights without dense mirrors" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator, exercise_dispatch: bool) !void {
             const names = [_][]const u8{ "language_model.layers.0.mlp.gate_proj.weight", "language_model.layers.0.mlp.up_proj.weight" };
@@ -660,6 +671,7 @@ test "embeddinggemma2 canonical CPU panels own typed grouped weights without den
 }
 
 test "native origin retained cache tensor blocks reclaim after source compute close" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source_store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer source_store.deinitOwned();
@@ -708,3 +720,5 @@ test "native origin retained cache tensor blocks reclaim after source compute cl
     retained_owned = false;
     try std.testing.expectEqual(@as(usize, 16), reclaimEmbeddingGemma2Weights(&source_store, .language));
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

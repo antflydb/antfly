@@ -521,14 +521,17 @@ fn exerciseDataset(a: Allocator) !void {
 }
 
 test "boundary training dataset resolves named mixed tasks and keeps exact occurrence and missing-label semantics" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseDataset(std.testing.allocator);
 }
 
 test "boundary training dataset allocation failures release snapshots schemas samples and split indexes" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseDataset, .{});
 }
 
 test "boundary training dataset rejects invalid rows duplicates version schema omissions and byte boundaries" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var failure = Failure{};
     try std.testing.expectError(error.DuplicateBoundaryTrainingExample, Dataset.fromBytes(a, simple_row ++ "\n" ++ simple_row, .{}, null, &failure));
@@ -550,6 +553,7 @@ test "boundary training dataset rejects invalid rows duplicates version schema o
 }
 
 test "boundary training dataset owns immutable file bytes and preflights real tokenizer targets" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const compat = @import("../../io/compat.zig");
     var temporary = std.testing.tmpDir(.{});
@@ -575,6 +579,7 @@ test "boundary training dataset owns immutable file bytes and preflights real to
 }
 
 test "boundary training dataset terminal allocation distinguishes declared cap backing failure and cached retry" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var failure = Failure{};
     try std.testing.expectError(error.BoundaryTrainingDatasetMemoryLimitExceeded, Dataset.fromBytes(a, simple_row, .{ .limits = .{ .max_host_bytes = 1 } }, null, &failure));
@@ -608,6 +613,7 @@ test "boundary training dataset terminal allocation distinguishes declared cap b
 }
 
 test "boundary training dataset terminal operation rejects current cancellation without retaining caller controls" {
+    try built_architectures.skipUnless(.gliner);
     var dataset = try Dataset.fromBytes(std.testing.allocator, simple_row, .{}, null, null);
     defer dataset.deinit();
     const Cancel = struct {
@@ -629,6 +635,7 @@ test "boundary training dataset terminal operation rejects current cancellation 
 }
 
 test "boundary dataset carries soft classification probabilities in declared label order" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const soft_row =
         \\{"version":1,"id":"soft-1","text":"Ada paid","schema":{"entities":["person"],"classifications":[{"name":"topic","labels":["meeting","billing"]}]},"classifications":[{"task":"topic","labels":["billing"],"probabilities":[0.25,0.75]}]}
@@ -663,3 +670,5 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     };
     return &result;
 }
+
+const built_architectures = @import("../../architectures/built.zig");

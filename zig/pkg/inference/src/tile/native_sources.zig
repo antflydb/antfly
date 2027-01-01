@@ -83,9 +83,10 @@ test "native source descriptions preserve body bytes order and Metal boundaries"
     try std.testing.expectEqualStrings("  \"kernel void k() {}\\n\"\n", metal[0]);
 }
 
-/// These ABI shells surround regions already owned by the quant generator.
-/// They cannot acquire a second owner. All other direct exports must be in a
-/// generated family; adding an exception requires changing this explicit policy.
+/// These ABI shells surround tile-generated regions (boundary operators and
+/// training attention replay). A region has
+/// one owner. All other direct exports must be in a generated family; adding
+/// an exception requires changing this explicit policy.
 const quant_shells = [_][]const u8{
     "antfly_gliner_boundary_f32",
     "dt_validate_f32",
@@ -96,11 +97,6 @@ const quant_shells = [_][]const u8{
     "dt_dq",
     "dt_dkdv",
     "dt_relative",
-    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
-    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2",
-    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4",
-    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2",
-    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1",
 };
 
 pub fn audit(contents: []const u8) !void {

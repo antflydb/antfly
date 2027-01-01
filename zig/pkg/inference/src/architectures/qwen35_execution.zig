@@ -55,6 +55,7 @@ pub fn apply(cfg: *gpt.Config, compute_major: i32, enabled: bool) Decision {
 }
 
 test "LightOnOCR3 CUDA recurrent placement supports A100 L4 and GB10 without throughput flags" {
+    try built_architectures.skipUnless(.gpt);
     for ([_][]const u8{ @embedFile("../models/testdata/lightonocr3/config.json"), @embedFile("../models/testdata/lightonocr3/config-4b.json") }) |json| {
         const original = try gpt.parseConfig(std.testing.allocator, json);
         for ([_]i32{ 8, 9, 12, 13 }) |major| {
@@ -73,6 +74,7 @@ test "LightOnOCR3 CUDA recurrent placement supports A100 L4 and GB10 without thr
 }
 
 test "LightOnOCR3 CUDA recurrent placement rejects unsupported state geometry before admission" {
+    try built_architectures.skipUnless(.gpt);
     const original = try gpt.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
     var cfg = original;
     cfg.qwen35_linear_key_head_dim = 64;
@@ -88,3 +90,5 @@ test "LightOnOCR3 CUDA recurrent placement rejects unsupported state geometry be
     try std.testing.expectEqual(.unsupported_geometry, resolve(cfg, 8, true).reason);
     try std.testing.expectEqual(.unsupported_geometry, resolve(.{}, 8, true).reason);
 }
+
+const built_architectures = @import("built.zig");

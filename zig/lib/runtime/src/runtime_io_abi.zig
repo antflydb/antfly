@@ -316,6 +316,21 @@ const vtable: std.Io.VTable = blk: {
     break :blk result;
 };
 
+// The receiving archive sees a proxy vtable, so HTTP clients cannot
+// recognize Threaded and apply their native nonblocking connect path.
+// Select that path in the owner, where the original vtable and its error
+// domain are both available. Leave custom and virtual executors untouched.
+inline fn ownerMethod(comptime name: []const u8, table: *const std.Io.VTable) @FieldType(std.Io.VTable, name) {
+    if (comptime std.mem.eql(u8, name, "netConnectIp")) {
+        switch (@import("builtin").os.tag) {
+            .windows, .wasi, .freestanding => {},
+            else => if (table == std.Io.Threaded.global_single_threaded.io().vtable)
+                return @import("threaded_connect.zig").netConnectIp,
+        }
+    }
+    return @field(table, name);
+}
+
 fn dispatchLocal(borrow: *const Borrow, method: u16, raw_args: *const anyopaque, output: *anyopaque, reader_transfer: ?*ReaderTransfer, names: ErrorNames) callconv(.c) void {
     @setEvalBranchQuota(100_000);
     // Qualification roots can compare dispatch strategies in one binary.
@@ -345,7 +360,7 @@ fn dispatchLocal(borrow: *const Borrow, method: u16, raw_args: *const anyopaque,
                 }
                 if (comptime arg_type == *std.Io.Batch) remapBatch(@field(args, arg_name), names);
             }
-            const result = @call(.auto, @field(owner_vtable, field_name), args);
+            const result = @call(.auto, ownerMethod(field_name, owner_vtable), args);
             if (comptime std.mem.eql(u8, field_name, "lockStderr")) {
                 if (result) |locked| locked.file_writer.interface.flush() catch {} else |_| {}
             } else if (comptime std.mem.eql(u8, field_name, "tryLockStderr")) {
@@ -392,7 +407,7 @@ fn dispatchSwitchForQualification(borrow: *const Borrow, method: u16, raw_args: 
                 }
                 if (comptime arg_type == *std.Io.Batch) remapBatch(@field(args, arg_name), names);
             }
-            const result = @call(.auto, @field(owner_vtable, field_name), args);
+            const result = @call(.auto, ownerMethod(field_name, owner_vtable), args);
             if (comptime std.mem.eql(u8, field_name, "lockStderr")) {
                 if (result) |locked| locked.file_writer.interface.flush() catch {} else |_| {}
             } else if (comptime std.mem.eql(u8, field_name, "tryLockStderr")) {

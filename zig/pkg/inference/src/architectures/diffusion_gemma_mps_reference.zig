@@ -64,19 +64,6 @@ pub fn qualifiedOption(name: [:0]const u8) bool {
     return option(name, enabled_by_default);
 }
 
-/// Additional peak workspace for the largest BF16 weight bank conversion,
-/// packed hidden rows and canvas output packing, plus the FP32 ranked expert
-/// contributions. Only a canvas is projected onto the vocabulary: prompt
-/// prefill (`TextModel.encode`) stops at the last layer's hidden rows, so the
-/// output term is the canvas's even when the prompt is longer (it was charged
-/// per prompt row, 1.1 GB too much at 2,370 prompt tokens).
-pub fn reserveWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, width: usize, vocab: usize, ranks: usize) void {
-    const canvas = @import("../pipelines/block_diffusion.zig").canvas_length;
-    const rows = @max(estimate.prompt_tokens, canvas);
-    estimate.scratch_bytes +|= 2 *| (width *| vocab +| rows *| width +| canvas *| vocab);
-    estimate.host_metadata_bytes +|= rows *| width *| ranks *| @sizeOf(f32);
-}
-
 pub const Provider = struct {
     allocator: std.mem.Allocator,
     lib: ?std.DynLib,
@@ -245,20 +232,6 @@ pub fn linearResidentBf16(cb: *const ops.ComputeBackend, input: CT, weight: *con
     return result;
 }
 
-/// Stream an immutable GGUF matrix into the same BF16 buffer consumed by MPS.
-pub fn linearFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !?CT {
-    if (comptime !@import("build_options").enable_metal) return null;
-    if (cb.kind() != .metal or !active() or rows == 0) return null;
-    // Older external providers implement the file ABI only for matrices.
-    if (rows == 1 and (session.?.lib != null or width % 8 != 0 or !qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return null;
-    const run = session.?.file_matrix orelse return null;
-    const result = try runDeviceMatrix(cb, input, .{ .file = .{ .fd = fd, .offset = offset, .run = run } }, rows, width, columns);
-    if (result != null) {
-        if (rows == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
-    }
-    return result;
-}
-
 /// Pass a canonical BF16 projector matrix directly to the MPS matrix path.
 pub fn linearProjectorFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !?CT {
     if (comptime !supports_mps) return null;
@@ -267,83 +240,6 @@ pub fn linearProjectorFile(cb: *const ops.ComputeBackend, input: CT, fd: std.pos
     const result = try runDeviceMatrix(cb, input, .{ .file = .{ .fd = fd, .offset = offset, .run = run } }, rows, width, columns);
     if (result != null) session.?.file_projector_calls += 1;
     return result;
-}
-
-/// Project a compact expert into its contiguous run in the shared layer output.
-pub fn linearFileInto(cb: *const ops.ComputeBackend, input: CT, output: CT, first_row: usize, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !bool {
-    if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return false;
-    if (cb.kind() != .metal or !active() or session.?.lib != null or session.?.file_matrix == null) return false;
-    if (rows == 1 and (width % 8 != 0 or !qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return false;
-    const metal = @import("../ops/metal_compute.zig").MetalCompute;
-    var x = (try metal.retainDenseDeviceTensor(input)) orelse return false;
-    defer x.deinit();
-    var y = (try metal.retainDenseDeviceTensor(output)) orelse return false;
-    defer y.deinit();
-    if (x.dtype != .f32 or y.dtype != .f32 or x.elemCount() != try std.math.mul(usize, rows, width)) return false;
-    const end = try std.math.add(usize, first_row, rows);
-    if (columns == 0 or end > y.elemCount() / columns) return error.InvalidShape;
-    const byte_offset = try std.math.mul(usize, first_row * columns, @sizeOf(f32));
-    const output_offset = try std.math.add(usize, y.deviceByteOffset(), byte_offset);
-    const Run = *const fn (*anyopaque, usize, *anyopaque, usize, c_int, u64, usize, usize, usize) callconv(.c) c_int;
-    const run = @extern(Run, .{ .name = "antfly_bf16_file_projection_f32_views" });
-    try cb.synchronize();
-    if (run(x.deviceHandle().?, x.deviceByteOffset(), y.deviceHandle().?, output_offset, fd, offset, rows, width, columns) != 0) return error.SourceArithmeticUnavailable;
-    y.noteDeviceWrite();
-    if (rows == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
-    session.?.file_view_calls += 1;
-    return true;
-}
-
-/// Submit adjacent expert matrices together. Producers complete before MPS
-/// borrows the layer buffers, and each bounded batch completes before reuse.
-pub fn linearFileBankInto(cb: *const ops.ComputeBackend, input: CT, output: CT, fd: std.posix.fd_t, offset: u64, expert_bytes: usize, ends: []const usize, width: usize, columns: usize, control: ?*const @import("../execution_control.zig").InferenceExecutionControl) !bool {
-    if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return false;
-    if (cb.kind() != .metal or !active() or session.?.lib != null or session.?.file_matrix == null or ends.len == 0) return false;
-    const metal = @import("../ops/metal_compute.zig").MetalCompute;
-    var x = (try metal.retainDenseDeviceTensor(input)) orelse return false;
-    defer x.deinit();
-    var y = (try metal.retainDenseDeviceTensor(output)) orelse return false;
-    defer y.deinit();
-    const rows = ends[ends.len - 1];
-    if (x.dtype != .f32 or y.dtype != .f32 or x.elemCount() != try std.math.mul(usize, rows, width) or y.elemCount() != try std.math.mul(usize, rows, columns)) return false;
-    const vector = width % 8 == 0 and qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR");
-    var prev: usize = 0;
-    for (ends) |end| {
-        if (end < prev or end > rows) return error.InvalidShape;
-        if (end - prev == 1 and !vector) return false;
-        prev = end;
-    }
-    const Run = *const fn (*anyopaque, usize, *anyopaque, usize, c_int, [*]const u64, [*]const usize, usize, usize, usize) callconv(.c) c_int;
-    const run = @extern(Run, .{ .name = "antfly_bf16_file_projection_batch_f32_views" });
-    try cb.synchronize();
-    var begin: usize = 0;
-    while (begin < ends.len) {
-        if (control) |c| try c.check();
-        var offsets: [8]u64 = undefined;
-        var counts: [8]usize = undefined;
-        const batch = ends[begin..][0..@min(ends.len - begin, counts.len)];
-        const first = if (begin == 0) 0 else ends[begin - 1];
-        prev = first;
-        for (batch, 0..) |end, i| {
-            offsets[i] = try std.math.add(u64, offset, try std.math.mul(u64, begin + i, expert_bytes));
-            counts[i] = end - prev;
-            prev = end;
-        }
-        if (prev != first) {
-            const x_offset = try std.math.add(usize, x.deviceByteOffset(), try std.math.mul(usize, first * width, @sizeOf(f32)));
-            const y_offset = try std.math.add(usize, y.deviceByteOffset(), try std.math.mul(usize, first * columns, @sizeOf(f32)));
-            if (run(x.deviceHandle().?, x_offset, y.deviceHandle().?, y_offset, fd, &offsets, &counts, batch.len, width, columns) != 0) return error.SourceArithmeticUnavailable;
-            y.noteDeviceWrite();
-            session.?.file_projection_batches += 1;
-            for (counts[0..batch.len]) |count| {
-                if (count == 0) continue;
-                if (count == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
-                session.?.file_view_calls += 1;
-            }
-        }
-        begin += batch.len;
-    }
-    return true;
 }
 
 fn runDeviceMatrix(cb: *const ops.ComputeBackend, input: CT, weight: MatrixWeight, rows: usize, width: usize, columns: usize) !?CT {
@@ -502,6 +398,7 @@ fn chunkLaneSquareSum(part: []const f32, lane: usize) f32 {
 }
 
 test "split RMS lane keeps the MPS four-accumulator rounding boundary" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     var part: [129]f32 = @splat(1);
     part[0] = 4096;
     try std.testing.expectEqual(@as(f32, 16777216), chunkLaneSquareSum(part[0..96], 0));
@@ -547,10 +444,6 @@ fn headSum(row: []const f32, rows: usize) f32 {
         };
     }
     return lanes[0];
-}
-
-pub fn softmax(cb: *const ops.ComputeBackend, x: CT, width: usize, heads: i64, rows: i64) !CT {
-    return softmaxPaddedWidth(cb, x, width, heads, rows, width);
 }
 
 fn deviceSoftmax(cb: *const ops.ComputeBackend, input: CT, width: usize, heads: i64, rows: i64, physical: usize, run: DeviceSoftmax) !?CT {
@@ -680,55 +573,4 @@ pub fn attentionDot(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, q: [3]i64, 
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(y, &.{ @intCast(grouped[0]), @intCast(grouped[1]), @intCast(columns) }));
 }
 
-pub fn stableTopEight(scores: *const [128]f32) [8]u32 {
-    // The caller checks that every router probability is finite. Strict
-    // comparison retains the earlier expert ID at every tied score.
-    var chosen = [8]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
-    for (1..scores.len) |index| {
-        const expert: u32 = @intCast(index);
-        var rank = @min(index, chosen.len - 1);
-        if (index >= chosen.len and scores[expert] <= scores[chosen[rank]]) continue;
-        while (rank > 0 and scores[expert] > scores[chosen[rank - 1]]) : (rank -= 1) {
-            chosen[rank] = chosen[rank - 1];
-        }
-        chosen[rank] = expert;
-    }
-    return chosen;
-}
-
-test "stable eight-expert selection preserves tied cutoff and rank order" {
-    var scores: [128]f32 = undefined;
-    for ([_]usize{ 1, 2, 7, 8, 9, 31, 127 }, 0..) |modulus, offset| {
-        for (&scores, 0..) |*score, i| score.* = @floatFromInt((i * 37 + offset) % modulus);
-        var expected: [128]u32 = undefined;
-        for (&expected, 0..) |*id, i| id.* = @intCast(i);
-        std.sort.insertion(u32, &expected, &scores, struct {
-            fn descending(p: *const [128]f32, a: u32, b: u32) bool {
-                return p[a] > p[b];
-            }
-        }.descending);
-        try std.testing.expectEqual(expected[0..8].*, stableTopEight(&scores));
-    }
-}
-
-pub fn routeTotal(scores: *const [128]f32, chosen: [8]u32) f32 {
-    @setFloatMode(.strict);
-    var lanes: [8]f32 = undefined;
-    for (chosen, 0..) |expert, i| lanes[i] = scores[expert];
-    inline for (.{ 1, 2, 4 }) |stride| for (0..8 / (2 * stride)) |j| {
-        const k = j * 2 * stride;
-        lanes[k] += lanes[k + stride];
-    };
-    return lanes[0];
-}
-pub fn sumRanked(contributions: []const f32, result: []f32, rows: usize, width: usize, ranks: usize) void {
-    @setFloatMode(.strict);
-    const round = @import("antfly_tile").fexpr.roundBf16Value;
-    for (0..rows) |row| {
-        const dest = result[row * width ..][0..width];
-        for (0..ranks) |rank| for (dest, contributions[(row * ranks + rank) * width ..][0..width]) |*sum, v| {
-            sum.* += v;
-        };
-        for (dest) |*sum| sum.* = round(sum.*);
-    }
-}
+const built_architectures = @import("built.zig");

@@ -22,6 +22,7 @@ const metadata_jobs = @import("job_state.zig");
 const service = @import("service.zig");
 const storage = @import("storage/mod.zig");
 const restore_persistence = @import("restore_job_persistence.zig");
+const catalog_http = @import("quepaxa_catalog_http.zig");
 
 pub fn Store(comptime Group: type) type {
     return struct {
@@ -49,8 +50,8 @@ pub fn Store(comptime Group: type) type {
             return groupFrom(ptr).locallyHoldsWork(generation);
         }
 
-        fn capture(ptr: *anyopaque, generation: u64) !metadata_jobs.WorkToken {
-            const token = try groupFrom(ptr).acquireWork();
+        fn capture(ptr: *anyopaque, generation: u64, request: @import("antfly_local_sources").api_operation.RequestContext) !metadata_jobs.WorkToken {
+            const token = try catalog_http.readWorkOwner(groupFrom(ptr), request);
             if (token.generation != generation) return error.NotLeader;
             return token;
         }
@@ -60,24 +61,24 @@ pub fn Store(comptime Group: type) type {
         }
 
         fn acquireJobWork(ptr: *anyopaque) !metadata_jobs.WorkToken {
-            return groupFrom(ptr).acquireWork();
+            return catalog_http.readWorkOwner(groupFrom(ptr), .{});
         }
 
         fn getJobState(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
             const group = groupFrom(ptr);
-            const token = try group.acquireWork();
+            const token = try acquireJobWork(ptr);
             return group.store.getJobState(a, token.group, key);
         }
 
         fn scanJobState(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u8) ![]u8 {
             const group = groupFrom(ptr);
-            const token = try group.acquireWork();
+            const token = try acquireJobWork(ptr);
             return group.store.scanJobState(a, token.group, after);
         }
 
         fn compareJobState(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64) !bool {
             if (metadata_jobs.isAgentStateKey(key) or std.mem.startsWith(u8, key, "privacy/")) return error.NotLeader;
-            return publishJobState(ptr, try capture(ptr, generation), key, expected, value);
+            return publishJobState(ptr, try capture(ptr, generation, .{}), key, expected, value);
         }
 
         fn publishJobState(ptr: *anyopaque, token: metadata_jobs.WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
@@ -121,11 +122,11 @@ pub fn Store(comptime Group: type) type {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
-                _ = try group.waitForApplied(receipt);
-                const current = (try group.store.getJobState(a, cut.group, key)) orelse
-                    return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, metadata_jobs.delete_sentinel);
-                defer a.free(current);
-                return !deletion and std.mem.eql(u8, current, value);
+                _ = group.waitForApplied(receipt) catch |err| {
+                    if (std.mem.startsWith(u8, key, "privacy/")) return @import("transition_commit.zig").outcomeUnknown(err);
+                    return err;
+                };
+                return metadata_jobs.confirmPublication(a, key, value, group.store.getJobState(a, cut.group, key));
             }
             return error.MetadataMutationNotApplied;
         }
@@ -138,7 +139,7 @@ pub fn Store(comptime Group: type) type {
 
         fn get(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
             const group = groupFrom(ptr);
-            const token = try group.acquireWork();
+            const token = try acquireJobWork(ptr);
             return group.store.getRestoreJobRecord(a, token.group, key);
         }
 
@@ -153,7 +154,7 @@ pub fn Store(comptime Group: type) type {
                 // again at the prefix that proves the captured assignment.
                 if (try @import("catalog_lifecycle.zig").nativeRestoreJobDecoder(a, command)) |version| {
                     if (version != required) return error.TableTopologyProtocolUpgradeRequired;
-                    return @import("quepaxa_catalog_http.zig").activateMaintenanceDecoder(group, token, .{}, version);
+                    return catalog_http.activateMaintenanceDecoder(group, token, .{}, version);
                 }
                 const active = (try group.store.topologyActivation(token.group)) orelse
                     return error.TableTopologyProtocolUpgradeRequired;
@@ -173,7 +174,7 @@ pub fn Store(comptime Group: type) type {
 
             pub fn begin(ptr: *anyopaque, generation: u64, command: storage.TransitionCommand, admission: restore_persistence.Admission) !@This() {
                 const group = groupFrom(ptr);
-                const token = try capture(ptr, generation);
+                const token = try capture(ptr, generation, .{});
                 try requireDecoder(group, token, command, admission);
                 return .{ .group = group, .token = token, .store = group.store, .alloc = group.peer.alloc, .group_id = token.group };
             }

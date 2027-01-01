@@ -22,7 +22,7 @@
 //!    suffix rows dropped) of the final and layer-24 states, each
 //!    L2-normalized, concatenated (`[n, 5120]`) and stored as FP16, aligned to
 //!    the copy-source ids;
-//! 3. `Head.forward`: projection + LayerNorm, document-segment and position
+//! 3. The planned span head: projection + LayerNorm, document-segment and position
 //!    embeddings, a learned no-answer row in front, two pre-norm transformer
 //!    encoder layers (exact GELU), a final LayerNorm and start/end logits
 //!    (index 0 = no answer), as PyTorch computes `SpanHead` at inference;
@@ -34,8 +34,6 @@ const tok = @import("inference_tokenizer");
 const qualified = @import("../models/memorilla_qualification.zig");
 const bundle = @import("../models/memorilla.zig");
 const safetensors = @import("../models/safetensors.zig");
-const native = @import("../backends/native.zig");
-const activations = @import("../backends/activations.zig");
 const c_file = @import("../util/c_file.zig");
 const copy = @import("memorilla_copy.zig");
 const A = std.mem.Allocator;
@@ -792,6 +790,8 @@ pub const Head = struct {
 
 /// Start/end logits `[T + 1]` (index 0 = no answer).
 pub const Logits = struct {
+    // Optional final normalized states, including the no-answer row.
+    context: ?[]f32 = null,
     allocator: A,
     start: []f32,
     end: []f32,
@@ -813,138 +813,12 @@ pub const Logits = struct {
     }
 
     pub fn deinit(self: *Logits) void {
+        if (self.context) |states| self.allocator.free(states);
         self.allocator.free(self.start);
         self.allocator.free(self.end);
         self.* = undefined;
     }
 };
-
-fn sgemmTransB(io: ?std.Io, m: usize, n: usize, k: usize, alpha: f32, x: []const f32, w: []const f32, out: []f32) !void {
-    if (io) |runtime| try native.sgemmTransB(runtime, m, n, k, alpha, x, w, 0, out) else native.sgemmTransBSync(m, n, k, alpha, x, w, 0, out);
-}
-
-fn sgemm(io: ?std.Io, m: usize, n: usize, k: usize, x: []const f32, y: []const f32, out: []f32) !void {
-    if (io) |runtime| try native.sgemm(runtime, m, n, k, 1, x, y, 0, out) else native.sgemmSync(m, n, k, 1, x, y, 0, out);
-}
-
-/// `y = x W^T + b` for row-major `x [rows, in]`, `W [out, in]`.
-fn linear(io: ?std.Io, x: []const f32, rows: usize, in_dim: usize, w: []const f32, b: []const f32, out: []f32) !void {
-    try sgemmTransB(io, rows, b.len, in_dim, 1, x, w, out);
-    for (0..rows) |row| for (out[row * b.len ..][0..b.len], b) |*o, bias| {
-        o.* += bias;
-    };
-}
-
-/// `nn.LayerNorm` (biased variance, eps 1e-5) of each `width`-row of `x`
-/// into `out` (may alias `x`).
-fn layerNorm(x: []const f32, out: []f32, width: usize, weight: []const f32, bias: []const f32) void {
-    var row: usize = 0;
-    while (row * width < x.len) : (row += 1) {
-        const input = x[row * width ..][0..width];
-        var mean: f64 = 0;
-        for (input) |v| mean += v;
-        mean /= @floatFromInt(width);
-        var variance: f64 = 0;
-        for (input) |v| variance += (v - mean) * (v - mean);
-        variance /= @floatFromInt(width);
-        const inv: f32 = @floatCast(1.0 / @sqrt(variance + layer_norm_eps));
-        const m: f32 = @floatCast(mean);
-        const target = out[row * width ..][0..width];
-        for (target, input, weight, bias) |*o, v, g, b| o.* = (v - m) * inv * g + b;
-    }
-}
-
-fn softmaxRow(row: []f32) void {
-    var maximum: f32 = -std.math.inf(f32);
-    for (row) |v| maximum = @max(maximum, v);
-    var sum: f64 = 0;
-    for (row) |*v| {
-        v.* = @exp(v.* - maximum);
-        sum += v.*;
-    }
-    const inv: f32 = @floatCast(1.0 / sum);
-    for (row) |*v| v.* *= inv;
-}
-
-/// One forward over `features [rows, width]` whose documents hold `counts`
-/// tokens each (in order). `io` parallelizes the GEMMs (null: process pool).
-pub fn forward(a: A, io: ?std.Io, head: *const Head, features: []const f32, counts: []const usize) !Logits {
-    var rows: usize = 0;
-    for (counts) |count| rows = try std.math.add(usize, rows, count);
-    if (rows == 0 or features.len != rows * head.width) return error.InvalidMemorillaStates;
-    const h = head.hidden;
-    const n = rows + 1;
-    const x = try a.alloc(f32, n * h);
-    defer a.free(x);
-    // Row 0: the no-answer row plus position 0; rows 1..: projected tokens
-    // plus their document segment and position (both clamped to the tables).
-    try linear(io, features, rows, head.width, head.project_w, head.project_b, x[h..]);
-    layerNorm(x[h..], x[h..], h, head.project_ln_w, head.project_ln_b);
-    for (x[0..h], head.null_row, head.position[0..h]) |*o, z, p| o.* = z + p;
-    {
-        var row: usize = 1;
-        for (counts, 0..) |count, document| {
-            const segment = head.segment[@min(document, head.max_documents - 1) * h ..][0..h];
-            for (0..count) |_| {
-                const position = head.position[@min(row, head.max_positions) * h ..][0..h];
-                for (x[row * h ..][0..h], segment, position) |*o, s, p| o.* += s + p;
-                row += 1;
-            }
-        }
-    }
-    const normed = try a.alloc(f32, n * h);
-    defer a.free(normed);
-    const qkv = try a.alloc(f32, n * 3 * h);
-    defer a.free(qkv);
-    const attended = try a.alloc(f32, n * h);
-    defer a.free(attended);
-    const projected = try a.alloc(f32, n * h);
-    defer a.free(projected);
-    const hidden = try a.alloc(f32, n * 4 * h);
-    defer a.free(hidden);
-    const dh = h / head.heads;
-    const scores = try a.alloc(f32, n * n);
-    defer a.free(scores);
-    const q = try a.alloc(f32, n * dh);
-    defer a.free(q);
-    const k = try a.alloc(f32, n * dh);
-    defer a.free(k);
-    const v = try a.alloc(f32, n * dh);
-    defer a.free(v);
-    const o = try a.alloc(f32, n * dh);
-    defer a.free(o);
-    const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(dh))));
-    for (head.blocks) |block| {
-        // x += SelfAttention(LN1 x)
-        layerNorm(x, normed, h, block.n1_w, block.n1_b);
-        try linear(io, normed, n, h, block.in_w, block.in_b, qkv);
-        for (0..head.heads) |index| {
-            for (0..n) |row| {
-                const base = row * 3 * h + index * dh;
-                @memcpy(q[row * dh ..][0..dh], qkv[base..][0..dh]);
-                @memcpy(k[row * dh ..][0..dh], qkv[base + h ..][0..dh]);
-                @memcpy(v[row * dh ..][0..dh], qkv[base + 2 * h ..][0..dh]);
-            }
-            try sgemmTransB(io, n, n, dh, scale, q, k, scores);
-            for (0..n) |row| softmaxRow(scores[row * n ..][0..n]);
-            try sgemm(io, n, dh, n, scores, v, o);
-            for (0..n) |row| @memcpy(attended[row * h + index * dh ..][0..dh], o[row * dh ..][0..dh]);
-        }
-        try linear(io, attended, n, h, block.out_w, block.out_b, projected);
-        for (x, projected) |*value, delta| value.* += delta;
-        // x += W2 gelu(W1 LN2 x)
-        layerNorm(x, normed, h, block.n2_w, block.n2_b);
-        try linear(io, normed, n, h, block.l1_w, block.l1_b, hidden);
-        activations.geluExact(hidden);
-        try linear(io, hidden, n, 4 * h, block.l2_w, block.l2_b, projected);
-        for (x, projected) |*value, delta| value.* += delta;
-    }
-    layerNorm(x, normed, h, head.norm_w, head.norm_b);
-    const logits = try a.alloc(f32, n * 2);
-    defer a.free(logits);
-    try linear(io, normed, n, h, head.out_w, head.out_b, logits);
-    return Logits.fromInterleaved(a, logits, n);
-}
 
 test "Memorilla span split preserves the null row and checks both channels" {
     const a = std.testing.allocator;
@@ -1242,7 +1116,10 @@ fn tinyHead(a: A, hidden: usize, heads: usize) !Head {
     return head;
 }
 
-test "Memorilla span head forward matches the PyTorch reference on a tiny head" {
+const plans = @import("../plan/root.zig");
+const DeviceHead = @import("gemmarilla_span_device.zig").DeviceHead;
+
+test "Memorilla planned span head matches the PyTorch reference on a tiny head" {
     const a = std.testing.allocator;
     var head = try tinyHead(a, 4, 2);
     defer head.deinit();
@@ -1250,7 +1127,13 @@ test "Memorilla span head forward matches the PyTorch reference on a tiny head" 
     // table (clamped), features i/7 - 0.4.
     var features: [4 * 6]f32 = undefined;
     for (&features, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) / 7.0 - 0.4;
-    var logits = try forward(a, null, &head, &features, &.{ 2, 2 });
+    var cpu = try plans.TestBackend.init(a);
+    defer cpu.deinit(a);
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    var device = try DeviceHead.init(a, &cpu.cb, &head);
+    defer device.deinit();
+    var logits = try device.forward(&cache, a, &head, &features, &.{ 2, 2 });
     defer logits.deinit();
     // PyTorch reference: qwen_span_copy.SpanHead(width=6, hidden=4, layers=1,
     // heads=2, max_positions=3, max_documents=2) in eval mode, F32, with
@@ -1261,7 +1144,42 @@ test "Memorilla span head forward matches the PyTorch reference on a tiny head" 
     for (logits.end, want_end) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-4);
 }
 
-test "Memorilla Metal span head matches the host oracle" {
+test "Gemmarilla cached span plan uses fresh features and document boundaries" {
+    const a = std.testing.allocator;
+    var cpu = try plans.TestBackend.init(a);
+    defer cpu.deinit(a);
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    var head = try tinyHead(a, 4, 2);
+    defer head.deinit();
+    var device = try DeviceHead.init(a, &cpu.cb, &head);
+    defer device.deinit();
+    var features: [4 * 6]f32 = undefined;
+    for ([_][2]usize{ .{ 2, 2 }, .{ 1, 3 } }) |counts| {
+        for (&features, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7 + counts[0])) / 7 - 0.4;
+        var fresh = plans.Cache.init(a, .{});
+        defer fresh.deinit();
+        var expected = try device.forward(&fresh, a, &head, &features, &counts);
+        defer expected.deinit();
+        var actual = try device.forward(&cache, a, &head, &features, &counts);
+        defer actual.deinit();
+        try std.testing.expect(actual.context == null);
+        for (expected.start, actual.start) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
+        for (expected.end, actual.end) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
+        var scored = try device.forwardWithContext(&cache, a, &head, &features, &counts, true);
+        defer scored.deinit();
+        try std.testing.expectEqualSlices(f32, actual.start, scored.start);
+        try std.testing.expectEqualSlices(f32, actual.end, scored.end);
+        const states = try device.states(&fresh, a, &head, &features, &counts);
+        defer cpu.cb.free(states);
+        const values = try cpu.cb.toFloat32(states, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, values, scored.context.?);
+    }
+    try std.testing.expectEqual(2, cache.stats.hits);
+}
+
+test "Memorilla Metal span head matches the native plan" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const device = @import("../models/memorilla_span_head_runtime.zig");
@@ -1269,13 +1187,19 @@ test "Memorilla Metal span head matches the host oracle" {
     const protocol = Protocol{ .window_tokens = 4, .left_fraction = 0.5, .max_span_tokens = 3, .gate_threshold = 0, .gate_policy = .always, .width = 6, .hidden = 128, .layers = 1, .heads = 1, .max_positions = 3, .max_documents = 2 };
     var head = try tinyHead(a, protocol.hidden, protocol.heads);
     defer head.deinit();
+    var cpu = try plans.TestBackend.init(a);
+    defer cpu.deinit(a);
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    var reference = try DeviceHead.init(a, &cpu.cb, &head);
+    defer reference.deinit();
     var owner = try device.Owner.fromHead(a, std.testing.io, &head, device.Geometry.of(protocol), .{}, .metal);
     defer owner.deinit();
     var features: [5 * 6]f32 = undefined;
     for (&features, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 7)) / 7 - 0.4;
     for ([_]usize{ 4, 5 }) |rows| {
         const counts = &.{ 2, rows - 2 };
-        var expected = try forward(a, null, &head, features[0 .. rows * 6], counts);
+        var expected = try reference.forward(&cache, a, &head, features[0 .. rows * 6], counts);
         defer expected.deinit();
         var actual = try owner.forward(a, protocol, features[0 .. rows * 6], counts);
         defer actual.deinit();

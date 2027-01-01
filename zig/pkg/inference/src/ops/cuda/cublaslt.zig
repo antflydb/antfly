@@ -267,7 +267,11 @@ const CandidateSubmission = enum {
 
 // Shape diversity is small for a loaded model, but untrusted request shapes
 // must not be able to grow this process-lifetime cache without bound.
-const default_tensor_core_plans = 256;
+// A planned forward's projections find their plans in its unframed
+// recording; its captured frames then only look them up, and plans a
+// capture used stay pinned. Every distinct row count (a recognizer's
+// windows) is a plan, so the default holds a long request's.
+pub const default_tensor_core_plans = 1024;
 const maximum_tensor_core_plans = 4096;
 
 const maximum_attention_plans = 64;
@@ -363,6 +367,9 @@ pub const CublasLt = struct {
     plan_cache_capacity: usize = default_tensor_core_plans,
     plan_cache_hits: usize = 0,
     plan_cache_misses: usize = 0,
+    /// Plan lookups that missed during a stream capture, where a plan
+    /// cannot be discovered.
+    capture_plan_misses: usize = 0,
     uncached_plans: usize = 0,
     plan_cache_refreshes: usize = 0,
     plan_cache_evictions: usize = 0,
@@ -938,7 +945,7 @@ pub const CublasLt = struct {
 
     fn createTensorCoreDescriptorsFacts(self: *CublasLt, key: TensorCorePlanKey, bias: ?buffer_mod.DeviceBuffer, comptime cold: bool) Error!TensorCorePlan {
         var plan = TensorCorePlan{
-            .algo = undefined,
+            .algo = std.mem.zeroes(MatmulAlgo),
             .workspace_size = 0,
             .op_desc = null,
             .a_desc = null,
@@ -1396,7 +1403,13 @@ pub const CublasLt = struct {
         if (cached_plan) |lease| return lease;
 
         // Discovery and descriptor creation remain forbidden during capture.
-        if (capturing) return error.CublasLtUnsupported;
+        // A plan frame that missed fails instead of keeping the caller's
+        // fallback kernel (`plan_frame.zig`): its segment runs uncaptured,
+        // where the plan is found.
+        if (capturing) {
+            _ = @atomicRmw(usize, &self.capture_plan_misses, .Add, 1, .monotonic);
+            return error.CublasLtUnsupported;
+        }
 
         // An enabled tuning request is useful only when its result can be
         // cached. Otherwise every invocation would repeat synchronous timing.
@@ -1491,7 +1504,9 @@ pub const CublasLt = struct {
         try self.checkDiscovery(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment_c, @sizeOf(u32)), cold);
         try self.checkDiscovery(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignment_d, @sizeOf(u32)), cold);
 
-        var heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = undefined;
+        // Zeroed: cuBLASLt need not write every byte of an algorithm, and
+        // a plan launches with the bytes it copies from here.
+        var heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = @splat(std.mem.zeroes(MatmulHeuristicResult));
         var returned: c_int = 0;
         const lighton_probe = key.canonical_rows != 0 and key.input_type == CUDA_R_16BF;
         const memorilla_probe = key.canonical_rows != 0 and key.input_type == CUDA_R_32F and self.memorilla_f32_prefill;
@@ -1531,7 +1546,7 @@ pub const CublasLt = struct {
             try self.checkDiscovery(self.fns.cublasLtMatmulAlgoGetHeuristic(self.handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.d_desc, pref, requested, &heuristics, &returned), cold);
         }
         const result_count = try checkedHeuristicResultCount(returned, requested, heuristics.len);
-        var checked_heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = undefined;
+        var checked_heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = @splat(std.mem.zeroes(MatmulHeuristicResult));
         var checked_count: usize = 0;
         for (heuristics[0..result_count]) |heuristic| {
             if (cold and heuristic.state != CUBLAS_STATUS_SUCCESS and heuristic.state != CUBLAS_STATUS_NOT_SUPPORTED) try self.checkDiscovery(heuristic.state, cold);
@@ -2084,7 +2099,7 @@ pub const CublasLt = struct {
         try self.check(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignment_b, @sizeOf(u32)));
         try self.check(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment_d, @sizeOf(u32)));
         try self.check(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignment_d, @sizeOf(u32)));
-        var heuristic: MatmulHeuristicResult = undefined;
+        var heuristic = std.mem.zeroes(MatmulHeuristicResult);
         var returned: c_int = 0;
         try self.check(self.fns.cublasLtMatmulAlgoGetHeuristic(self.handle, op, ad, bd, dd, dd, pref, 1, @ptrCast(&heuristic), &returned));
         if (returned != 1) return error.CublasLtUnsupported;
@@ -3017,7 +3032,7 @@ test "cold vendor layout and recipe reject malformed metadata before any CUDA or
     changed = layout;
     changed.alignments[3] = 512;
     try std.testing.expectError(error.CublasLtUnsupported, blas.prepareDenseLayout(&no_driver, changed));
-    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = undefined, .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
+    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = std.mem.zeroes(MatmulAlgo), .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
     var invocation = TensorCoreInvocation{ .input = .{ .ptr = 0x10000, .len = 3 * 32 * 2 }, .weight = .{ .ptr = 0x20000, .len = 16 * 32 * 2 }, .dst = .{ .ptr = 0x30000, .len = 3 * 16 * 4 }, .workspace = .{ .ptr = 0x40000, .len = 4096 } };
     try recipe.validate(invocation);
     invocation.weight.ptr += 2;
@@ -3473,7 +3488,7 @@ test "cold vendor BF16 output recipe validates exact reduced bytes and keeps pre
     blas.florence_canonical_f16_decode = false;
     blas.lighton_projection_profile = .off;
     const layout = CublasLt.DenseLayout{ .request = .{ .precision = .bf16, .output_precision = .bf16, .rows = 3, .in_dim = 32, .out_dim = 16 }, .workspace_bytes = 4096 };
-    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = undefined, .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
+    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = std.mem.zeroes(MatmulAlgo), .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
     var invocation = TensorCoreInvocation{ .input = .{ .ptr = 0x10000, .len = 3 * 32 * 2 }, .weight = .{ .ptr = 0x20000, .len = 16 * 32 * 2 }, .dst = .{ .ptr = 0x30000, .len = 3 * 16 * 2 }, .workspace = .{ .ptr = 0x40000, .len = 4096 } };
     try recipe.validate(invocation);
     var ordinary = layout;
@@ -3551,4 +3566,96 @@ test "attention capture readiness refuses disabled cache without driver access" 
     try std.testing.expect(!try blas.hasBf16AttentionPlan(&ctx, buffer, buffer, buffer, .{}, 1, 64, 64, 64, 64, 64, 1, 64, 64, 64, false, false, false));
     ctx.device = 1;
     try std.testing.expectError(error.CublasLtUnsupported, blas.hasBf16AttentionPlan(&ctx, buffer, buffer, buffer, .{}, 1, 64, 64, 64, 64, 64, 1, 64, 64, 64, false, false, false));
+}
+
+/// Test helpers for "cuBLASLt plans launch the same packed parameters
+/// whatever an earlier host path left on the stack".
+const PlanStackTest = struct {
+    /// Fill the stack the next calls' frames will use with `pattern`, as a
+    /// different host path before a request would.
+    noinline fn dirtyStack(pattern: u8) void {
+        var scratch: [256 * 1024]u8 = undefined;
+        const bytes: []volatile u8 = &scratch;
+        @memset(bytes, pattern);
+    }
+
+    /// Make the matmul's plan afresh over a stack filled with `pattern`,
+    /// record the matmul, and return each kernel node's packed parameter
+    /// bytes, concatenated (library launches pass their arguments packed).
+    fn record(allocator: std.mem.Allocator, ctx: *context_mod.CudaContext, blas: *CublasLt, pattern: u8, bufs: [3]buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) ![]u8 {
+        const graph_mod = @import("graph.zig");
+        blas.clearCachedPlans();
+        dirtyStack(pattern);
+        // Eagerly first: the capture finds the plan made here cached.
+        try blas.matmulBf16WeightF32Out(ctx, bufs[2], bufs[0], bufs[1], .{}, rows, in_dim, out_dim);
+        try ctx.synchronize();
+        try graph_mod.beginCapture(ctx);
+        blas.matmulBf16WeightF32Out(ctx, bufs[2], bufs[0], bufs[1], .{}, rows, in_dim, out_dim) catch |err| {
+            graph_mod.discardRecording(ctx);
+            return err;
+        };
+        var graph = try graph_mod.endRecording(ctx);
+        defer ctx.destroyGraphChecked(&graph) catch {};
+        const fns = &ctx.driver.fns;
+        const get_nodes = fns.cuGraphGetNodes orelse return error.SkipZigTest;
+        const get_type = fns.cuGraphNodeGetType orelse return error.SkipZigTest;
+        const kernel_params = fns.cuGraphKernelNodeGetParams orelse return error.SkipZigTest;
+        var count: usize = 0;
+        if (get_nodes(graph, null, &count) != driver_mod.CUDA_SUCCESS) return error.SkipZigTest;
+        const nodes = try allocator.alloc(driver_mod.CUgraphNode, count);
+        defer allocator.free(nodes);
+        if (get_nodes(graph, nodes.ptr, &count) != driver_mod.CUDA_SUCCESS) return error.SkipZigTest;
+        var packed_bytes: std.ArrayList(u8) = .empty;
+        errdefer packed_bytes.deinit(allocator);
+        for (nodes) |node| {
+            var kind: c_uint = 0;
+            if (get_type(node, &kind) != driver_mod.CUDA_SUCCESS or kind != driver_mod.CU_GRAPH_NODE_TYPE_KERNEL) continue;
+            var params: driver_mod.CUDA_KERNEL_NODE_PARAMS = .{};
+            if (kernel_params(node, &params) != driver_mod.CUDA_SUCCESS) return error.SkipZigTest;
+            const extra = params.extra orelse continue;
+            var buffer: ?[*]const u8 = null;
+            var size: usize = 0;
+            var at: usize = 0;
+            while (at < 16 and @intFromPtr(extra[at]) != 0) : (at += 2) switch (@intFromPtr(extra[at])) {
+                1 => buffer = @ptrCast(extra[at + 1].?),
+                2 => size = @as(*const usize, @ptrCast(@alignCast(extra[at + 1].?))).*,
+                else => {},
+            };
+            if (buffer) |bytes| try packed_bytes.appendSlice(allocator, bytes[0..size]);
+        }
+        return packed_bytes.toOwnedSlice(allocator);
+    }
+};
+
+test "cuBLASLt plans launch the same packed parameters whatever an earlier host path left on the stack" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| {
+        if (platform.env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
+        return error.SkipZigTest;
+    };
+    defer ctx.deinit();
+    var blas = CublasLt.openWithAllocator(allocator, &ctx) catch return error.SkipZigTest;
+    defer blas.deinit();
+    // Gemma 4 E2B audio encoder shapes: a 10-row clip through the conformer
+    // projections. A plan launches with the algorithm bytes copied from the
+    // heuristic results; cuBLASLt leaves some of them unwritten, so an
+    // uninitialized result array put stack bytes into the kernel's packed
+    // parameters (the GB10 BF16 cutlass GEMM's epilogue word).
+    const shapes = [_][3]usize{ .{ 10, 1024, 1024 }, .{ 10, 1024, 4096 }, .{ 10, 4096, 1024 }, .{ 10, 1536, 1536 }, .{ 10, 1024, 1536 } };
+    for (shapes) |shape| {
+        const rows, const in_dim, const out_dim = shape;
+        var input = try buffer_mod.DeviceBuffer.alloc(&ctx, rows * in_dim * 2);
+        defer input.free(&ctx);
+        var weight = try buffer_mod.DeviceBuffer.alloc(&ctx, in_dim * out_dim * 2);
+        defer weight.free(&ctx);
+        var output = try buffer_mod.DeviceBuffer.alloc(&ctx, rows * out_dim * 4);
+        defer output.free(&ctx);
+        const bufs = [3]buffer_mod.DeviceBuffer{ input, weight, output };
+        const first = try PlanStackTest.record(allocator, &ctx, &blas, 0xa5, bufs, rows, in_dim, out_dim);
+        defer allocator.free(first);
+        const second = try PlanStackTest.record(allocator, &ctx, &blas, 0x5a, bufs, rows, in_dim, out_dim);
+        defer allocator.free(second);
+        try std.testing.expectEqualSlices(u8, first, second);
+    }
 }

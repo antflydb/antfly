@@ -216,6 +216,7 @@ pub fn validate(command: Command) !void {
     try command.validateCreationSources();
     if (command.sql_relation) |relation| {
         try relation.validate();
+        if (relation.change == .sql_index_retirement and command.sql_catalog_admission.?.request.command_fence == null) return error.InvalidCatalogMutation;
         const expected = @import("relations.zig").mutation(relation.guard(), relation.action());
         if (command.version != 1 or command.sql_view != null or command.topology != null or command.placement_update != null or command.constraint_name_admission != null or command.column_sequences.len != 0 or !std.mem.eql(u8, &command.sql_catalog_admission.?.incarnation, &relation.guard().incarnation) or !std.mem.eql(u8, &try hash("antfly:sql-catalog-intent:v1", command.mutation), &try hash("antfly:sql-catalog-intent:v1", expected))) return error.InvalidCatalogMutation;
     }

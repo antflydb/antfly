@@ -1185,6 +1185,9 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_dependency_state, .err = error.InvalidDependencyState },
     .{ .status = .unknown_context_source_table, .err = error.UnknownContextSourceTable },
     .{ .status = .unsupported_context_predicate, .err = error.UnsupportedContextPredicate },
+    .{ .status = .invalid_protected_field_policy, .err = error.InvalidProtectedFieldPolicy },
+    .{ .status = .invalid_replica_state, .err = error.InvalidReplicaState },
+    .{ .status = .invalid_encrypted_backup, .err = error.InvalidEncryptedBackup },
     .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
@@ -1737,7 +1740,7 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 96), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 97), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
@@ -1792,6 +1795,16 @@ test "context host grants and source failures survive the storage owner boundary
         error.UnknownContextSourceTable,
         error.UnsupportedContextPredicate,
     }, 1198..) |err, code| {
+        const value = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, code), @backingInt(value));
+        try std.testing.expectError(err, statusToError(value));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
+        try validateFailureEnvelope(value, &failure, abi.abi_version);
+    }
+}
+
+test "managed checkpoint reopen rejections survive the storage owner boundary" {
+    inline for (.{ error.InvalidProtectedFieldPolicy, error.InvalidReplicaState, error.InvalidEncryptedBackup }, 1212..) |err, code| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@as(u32, code), @backingInt(value));
         try std.testing.expectError(err, statusToError(value));

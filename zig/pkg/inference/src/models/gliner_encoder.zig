@@ -131,6 +131,7 @@ pub fn validateDecisionWeights(store: @import("tensor_store.zig").TensorStore, c
 }
 
 test "GLiNER encoder dispatches Ettin independently of span heads" {
+    try built_architectures.skipUnless(.gliner);
     const cfg = try parse(std.testing.allocator,
         \\{"model_type":"modernbert","hidden_size":1792,"intermediate_size":3840,"num_hidden_layers":28,"num_attention_heads":28,"vocab_size":50378,"max_position_embeddings":7999,"rope_parameters":{"full_attention":{"rope_type":"default","rope_theta":160000},"sliding_attention":{"rope_type":"default","rope_theta":160000}}}
     );
@@ -142,3 +143,5 @@ test "GLiNER encoder dispatches Ettin independently of span heads" {
     try std.testing.expectError(error.UnsupportedGlinerEncoder, parse(std.testing.allocator, "{\"model_type\":\"modernbert\",\"is_causal\":true}"));
     try std.testing.expectError(error.InvalidGlinerEncoderConfig, parse(std.testing.allocator, "{\"model_type\":\"modernbert\"}"));
 }
+
+const built_architectures = @import("../architectures/built.zig");

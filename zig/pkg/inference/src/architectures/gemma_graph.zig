@@ -47,6 +47,9 @@ pub const LayerRef = struct {
 
 pub const BuildOptions = struct {
     recursive_shared_block_size: ?u32 = null,
+    /// Frozen per-layer multipliers following the final residual, as in
+    /// gpt.applyLayerOutputScale. Absent on checkpoints without layer_scalar.
+    layer_output_scales: ?[]const f32 = null,
 
     fn layerRef(self: BuildOptions, logical_layer: u32) !LayerRef {
         if (self.recursive_shared_block_size) |shared_block_size| {
@@ -147,6 +150,10 @@ pub fn buildForwardGraphWithOptions(
             ple_full,
         );
         hidden = layer_out.hidden;
+        if (options.layer_output_scales) |scales| {
+            if (scales.len != config.num_hidden_layers) return error.InvalidLayerOutputScales;
+            hidden = try bld.mul(hidden, try bld.scalarConst(.f32, scales[layer_ref.physical]));
+        }
         if (!config.layerSharesKv(layer)) {
             if (config.layerUsesSlidingAttention(layer)) {
                 last_sliding_kv = layer_out.produced_kv;
@@ -752,6 +759,7 @@ fn gqaFanOut(
 }
 
 test "buildForwardGraph: dense gemma4_text config compiles" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -790,6 +798,7 @@ test "buildForwardGraph: dense gemma4_text config compiles" {
 }
 
 test "buildForwardGraphWithOptions: recursive layer mapping reuses physical layer names" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -837,6 +846,7 @@ fn parameterNameCount(graph: *const Graph, name: []const u8) usize {
 }
 
 test "buildForwardGraph: gemma4 sliding and shared-kv config compiles" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -882,3 +892,5 @@ test "buildForwardGraph: gemma4 sliding and shared-kv config compiles" {
     try std.testing.expectEqual(@as(i64, 4), out_shape.dim(1));
     try std.testing.expectEqual(@as(i64, 32), out_shape.dim(2));
 }
+
+const built_architectures = @import("built.zig");

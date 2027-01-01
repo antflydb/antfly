@@ -88,7 +88,7 @@ def main():
                     out = backing[64:-64].view(rows, dim)
                     torch.cuda.synchronize()
                     gpu.launch(
-                        "lighton_vision_learned_positions_f32",
+                        "antfly_learned_positions_bilinear_merge_f32",
                         ((rows * dim + 255) // 256, 1),
                         256,
                         pointer(out),

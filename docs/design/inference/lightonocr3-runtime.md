@@ -21,15 +21,9 @@ projection with SiLU. Their wide decode and attention-head RMS normalizations
 also use parallel F32 reductions instead of scanning each row in one lane.
 Eligible multi-token projections use Metal 4 TensorOps
 on macOS 26.1 or newer. Unsupported shapes, alignment, or shader availability
-retain the existing implementation. The master rollback is
-`ANTFLY_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS=1`.
-Normalization alone can be rolled back with
-`ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARALLEL_NORM=1`.
+retain the existing implementation.
 
-F32 activations, accumulation, and recurrent state remain the default.
-`ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS=1` experiments with BF16 inputs
-only for eligible multi-token TensorOps projections. It preserves F32 outputs
-and recurrent state; it does not convert the whole runtime to BF16.
+Activations, accumulation, and recurrent state are F32.
 
 The 4B model automatically sizes its GPU cache and admission envelope from the
 weight artifact to cover both mapped source weights and prepared device
@@ -67,7 +61,7 @@ and its activation hold one chunk rather than the page, and admission
 charges one chunk. A page whose full size exceeds the scratch budget is
 resized to 4,096 merged tokens.
 
-The tower is one ops forward (`architectures/qwen3vl_vision_ops.zig`) that
+The tower is the shared vision encoder block's F32 rows (`architectures/vision_encoder_ops.zig`, `towerForward` in `qwen3vl_projector.zig`) that
 runs through a plan; CUDA's fused block entries are that plan's rewrites.
 `ANTFLY_QWEN35_VISION_PLAN=0` runs the same forward without a plan. Qualified
 LightOn single-token split attention supports contexts of 192 through 16,384
@@ -84,7 +78,6 @@ memory limits. LightOn's M5 Pro qualification is model-scoped; hardware defaults
 for other models retain their existing device gates.
 
 Qualified LightOn decode also enables prepared frames and bounded frame overlap.
-`ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME=1` restores normal frame preparation;
 `ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME=1` disables overlap and selects
 the conservative reader profile.
 
@@ -162,14 +155,11 @@ attention layers. Each recurrent layer retains its own state. Up to 128 physical
 rows use recurrent and attention packets of at most 64. Client concurrency,
 admitted live pages and physical GPU rows remain separate limits.
 
-The native CUDA runtime automatically selects bounded two-token graph replay
-inside the reader epoch when its driver, artifacts, libraries, arithmetic and
-ownership support capture. `ANTFLY_CUDA_ENABLE_LIGHTON_MODEL_GRAPH=0` disables
-that selection; the benchmark `--decode-graph` switch explicitly requests it. It supports 2–64 pages, or up to 128 when the
-physical-128 reader mode is enabled. Eligibility and available memory determine
-whether a claim replays a graph. It retains the precision of the selected profile
-and independently admits graph metadata and scratch under operator limits.
-Benchmark with `--require-lighton-model-graph` to require actual replay.
+As of 2026-12-31 CUDA reads each page through the planned decode step. The
+CUDA multi-page reader cohort (`ANTFLY_LIGHTONOCR3_CUDA_BATCH`) and its bounded
+two-token decode graph (`ANTFLY_CUDA_ENABLE_LIGHTON_MODEL_GRAPH`) were deleted:
+pages never batched and the cohort was 7% slower. The CUDA presets and graph
+switches described below are historical.
 
 Omitting the profile wrapper's graph option preserves runtime selection; use
 `--decode-graph` or `--no-decode-graph` for an explicit comparison. The concurrency
@@ -206,46 +196,17 @@ Pinned image uploads retain one independently admitted 32 MiB host arena.
 token readback. Operator overrides take precedence over preset defaults.
 
 The optional `--bf16-prefill-ffn` switch uses BF16 FFN intermediates for larger
-prefills. On SM12.1, `--bf16-recurrent-prefill LIBRARY` also selects a native BF16
-recurrent prefill kernel. Both retain F32 residuals, recurrent state and decode;
-they do not match all of vLLM's BF16 activation boundaries.
+prefills. It retains F32 residuals, recurrent state and decode; it does not
+match all of vLLM's BF16 activation boundaries. This mode remains experimental.
+CUDA LightOn throughput is below the installed vLLM reference; the Florence
+canonical GEMM option remains opt-in while an older rare output mismatch is
+investigated.
 
-Build the optional library on the target GPU with CUDA 13 and the pinned
-FlashInfer, CUTLASS DSL and TVM FFI dependencies checked by the build script:
-
-```bash
-python3 zig/pkg/inference/scripts/lightonocr3/build_cuda_bf16_prefill.py \
-  --output-dir zig/pkg/inference/zig-out/lib/lighton-prefill
-python3 zig/pkg/inference/scripts/lightonocr3/check_cuda_bf16_prefill.py \
-  --library zig/pkg/inference/zig-out/lib/lighton-prefill/libantfly_lighton_prefill.so \
-  --output .cache/lighton-prefill-qualification.json
-python3 zig/pkg/inference/scripts/lightonocr3/cuda_ocr_profile.py lighton08 \
-  --bf16-prefill-ffn \
-  --bf16-recurrent-prefill zig/pkg/inference/zig-out/lib/lighton-prefill/libantfly_lighton_prefill.so \
-  -- ./antfly standalone
-```
-
-The SM12.1 library can also include optional paged prefill attention:
-
-```bash
-python3 zig/pkg/inference/scripts/lightonocr3/build_cuda_prefill_attention.py \
-  --recurrent-library zig/pkg/inference/zig-out/lib/lighton-prefill/libantfly_lighton_prefill.so \
-  --output-dir zig/pkg/inference/zig-out/lib/lighton-attention
-```
-
-Select the resulting `lighton-attention/libantfly_lighton_prefill.so` with the
-same `--bf16-recurrent-prefill` option. Keep all three generated shared libraries
-together. This extension uses F16 query/KV operands and F32 attention output for
-eligible prefills. Its device workspace and bounded pinned metadata ring are
-admitted independently. Decode and recurrent state retain F32 precision.
-
-Python is needed for building and qualification; serving loads the native shared
-library. The build manifest records the pinned source, the native page-pointer
-layout patch and generated artifacts. The kernel updates each owned F32 state
-directly. Its extra workspace has an independent memory reservation and does not
-increase operator limits. These modes remain experimental. CUDA LightOn
-throughput is below the installed vLLM reference; the Florence canonical GEMM
-option remains opt-in while an older rare output mismatch is investigated.
+The optional SM12.1 FlashInfer DSO route (`--bf16-recurrent-prefill LIBRARY`,
+`ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY`, its BF16 recurrent prefill kernel and
+paged prefill attention extension, and their build and check scripts) was
+removed on 2026-12-29. Production keeps one route: the built-in batched and
+ragged recurrent kernels and paged attention, selected automatically.
 
 ## Sparse grids with a spanning row
 

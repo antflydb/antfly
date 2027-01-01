@@ -436,7 +436,7 @@ fn executeMultiDeviceImpl(allocator: std.mem.Allocator, graph: *const Graph, pla
         } else if (part.backend == .native or part.backend == .graph) {
             var native_exec = native_partition_executor.NativePartitionExecutor.initBorrowed(allocator, graph, cb);
             try native_exec.partitionExecutor().execute(values, value_device, part.node_ids, dev_id, exec_ctx);
-        } else if (part.backend == .metal) {
+        } else if (build_options.enable_metal and part.backend == .metal) {
             var metal_exec = metal_partition_executor.MetalPartitionExecutor.initBorrowed(allocator, graph, cb);
             try metal_exec.partitionExecutor().execute(values, value_device, part.node_ids, dev_id, exec_ctx);
         } else if (part.backend == .webgpu) {

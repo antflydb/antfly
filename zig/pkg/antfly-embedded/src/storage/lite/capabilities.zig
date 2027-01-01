@@ -14,9 +14,9 @@
 // limitations under the License.
 
 const builtin = @import("builtin");
-const lite_options = @import("antfly_lite_options");
+const build_capabilities = @import("antfly_build_capabilities");
 
-const local_inference_runtime_available = lite_options.local_inference_runtime and builtin.os.tag != .freestanding;
+const local_inference_runtime_available = build_capabilities.local_inference_runtime and builtin.os.tag != .freestanding;
 
 pub const Profile = enum {
     native,

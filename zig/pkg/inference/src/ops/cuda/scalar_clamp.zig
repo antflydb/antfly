@@ -17,9 +17,12 @@ const std = @import("std");
 const context = @import("context.zig");
 const driver = @import("driver.zig");
 
-const Program = @import("embedded_module.zig").EmbeddedModule(struct {
-    pub const image = @embedFile("scalar_clamp.ptx");
-}, .{ .clamp = "scalar_clamp", .widen = "widen_16bit", .nonfinite_f16 = "mark_nonfinite_f16", .split = "split_bf16_terms", .split_rounded = "split_rounded_terms", .finish_projection = "finish_projection" });
+// The `lib/tile` precision boundary family (`precision_boundary_f32`).
+const catalog = @import("../../tile/cuda_standalone.zig");
+const embedded = @import("embedded_module.zig");
+const Program = embedded.EmbeddedModule(struct {
+    pub const image = embedded.profile(catalog.precision_boundary).image;
+}, catalog.precision_boundary_entries);
 
 pub const Kernel = struct {
     program: Program = .{},
@@ -85,6 +88,40 @@ pub const Kernel = struct {
         var bf: u32 = @intFromBool(bf16);
         var args = [_]?*anyopaque{ &src, &dst, &n, &bf };
         try ctx.launchKernel(self.program.function(.widen), @intCast((count + 255) / 256), 1, 1, 256, 1, 1, 0, ctx.stream, &args, null);
+        ctx.noteKernelLaunch();
+    }
+
+    /// `launch` then F16 narrowing (round to nearest even), into `output`
+    /// (`count` F16 values).
+    pub fn narrowF16(self: *Kernel, ctx: *context.CudaContext, input: driver.CUdeviceptr, output: driver.CUdeviceptr, count: usize, lower: ?f32, upper: ?f32) !void {
+        if (count > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        if (count == 0) return;
+        try self.prepare(ctx);
+        var src = input;
+        var dst = output;
+        var n: u32 = @intCast(count);
+        var lo = lower orelse -std.math.inf(f32);
+        var hi = upper orelse std.math.inf(f32);
+        var flags: u32 = @as(u32, @intFromBool(lower != null)) | (@as(u32, @intFromBool(upper != null)) << 1);
+        var args = [_]?*anyopaque{ &src, &dst, &n, &lo, &hi, &flags };
+        try ctx.launchKernel(self.program.function(.clamp_narrow_f16), @intCast((count + 255) / 256), 1, 1, 256, 1, 1, 0, ctx.stream, &args, null);
+        ctx.noteKernelLaunch();
+    }
+
+    /// `launch` then the BF16 narrowing of `antfly_f32_to_bf16` (round to
+    /// nearest even on the bits), into `output` (`count` BF16 values).
+    pub fn narrowBf16(self: *Kernel, ctx: *context.CudaContext, input: driver.CUdeviceptr, output: driver.CUdeviceptr, count: usize, lower: ?f32, upper: ?f32) !void {
+        if (count > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        if (count == 0) return;
+        try self.prepare(ctx);
+        var src = input;
+        var dst = output;
+        var n: u32 = @intCast(count);
+        var lo = lower orelse -std.math.inf(f32);
+        var hi = upper orelse std.math.inf(f32);
+        var flags: u32 = @as(u32, @intFromBool(lower != null)) | (@as(u32, @intFromBool(upper != null)) << 1);
+        var args = [_]?*anyopaque{ &src, &dst, &n, &lo, &hi, &flags };
+        try ctx.launchKernel(self.program.function(.clamp_narrow_bf16), @intCast((count + 255) / 256), 1, 1, 256, 1, 1, 0, ctx.stream, &args, null);
         ctx.noteKernelLaunch();
     }
 

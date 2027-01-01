@@ -1441,6 +1441,7 @@ fn graphHitRetainedBytes(hit: db_mod.types.SearchHit) usize {
     if (hit.column_source) |source| retainedAdd(&total, source.page.retainedBytes());
     if (hit.ancestor_source_data) |data| retainedAdd(&total, data.len);
     if (hit.ancestor_unit_data) |data| retainedAdd(&total, data.len);
+    retainedAdd(&total, hit.unit_metadata_json.len);
     if (hit.artifact_ref) |artifact| retainedAdd(&total, artifactRefRetainedBytes(artifact));
     retainedAdd(&total, retainedBytesForSlice(db_mod.types.ChunkHit, hit.chunk_hits.len));
     for (hit.chunk_hits) |chunk| {
@@ -1457,6 +1458,7 @@ fn graphHitRetainedBytes(hit: db_mod.types.SearchHit) usize {
         if (chunk.stored_data) |data| retainedAdd(&total, data.len);
         if (chunk.ancestor_source_data) |data| retainedAdd(&total, data.len);
         if (chunk.ancestor_unit_data) |data| retainedAdd(&total, data.len);
+        retainedAdd(&total, chunk.unit_metadata_json.len);
         if (chunk.artifact_ref) |artifact| retainedAdd(&total, artifactRefRetainedBytes(artifact));
     }
     return total;

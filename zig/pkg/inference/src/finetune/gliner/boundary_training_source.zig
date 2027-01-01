@@ -795,14 +795,17 @@ fn exerciseSourceParts(a: Allocator) !void {
 }
 
 test "boundary training source immutable canonical views share aligned bytes with exact ownership" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseSourceParts(std.testing.allocator);
 }
 
 test "boundary training source allocation failures release tensor views metadata and stable budget" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseSourceParts, .{});
 }
 
 test "boundary training source rejects non-FP32 metadata invalid ranges nonfinite values and excessive JSON depth" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var blob = try testBlob(a, test_header, &.{ 1, 2, 3, 4 });
     defer blob.deinit(a);
@@ -844,6 +847,7 @@ test "boundary training source rejects non-FP32 metadata invalid ranges nonfinit
 }
 
 test "boundary training source snapshot handles unpadded headers and survives same-path replacement" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const compat = @import("../../io/compat.zig");
     var temporary = std.testing.tmpDir(.{});
@@ -867,6 +871,7 @@ test "boundary training source snapshot handles unpadded headers and survives sa
 }
 
 test "boundary training source cancellation distinguishes allocator denial and frees prior storage" {
+    try built_architectures.skipUnless(.gliner);
     const Cancel = struct {
         fn checkCancelled(_: ?*anyopaque) anyerror!void {
             return error.Cancelled;
@@ -889,6 +894,7 @@ test "boundary training source cancellation distinguishes allocator denial and f
 }
 
 test "boundary training source admission includes tokenizer overhead and validates expected identity before IO" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const pin = bundle.Digest.of("source");
     var identity = bundle.Identity{ .backbone = .small, .precision = .q4_0, .weight = pin, .sidecars = @splat(pin) };
@@ -906,6 +912,7 @@ test "boundary training source admission includes tokenizer overhead and validat
 }
 
 test "boundary training source rejects FIFO artifacts without waiting for a writer" {
+    try built_architectures.skipUnless(.gliner);
     if ((builtin.os.tag != .linux and builtin.os.tag != .macos) or !@import("build_options").link_libc) return error.SkipZigTest;
     const Posix = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -922,6 +929,7 @@ test "boundary training source rejects FIFO artifacts without waiting for a writ
 }
 
 test "boundary training source accepts pinned architecture configs and preflights unsupported head layouts" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("../../architectures/gliner/boundary_parity_test.zig");
     for ([_][]const u8{ "base", "small", "multi" }) |name| {
@@ -944,10 +952,12 @@ test "boundary training source accepts pinned architecture configs and preflight
 }
 
 test {
+    try built_architectures.skipUnless(.gliner);
     _ = @import("boundary_training_source_test.zig");
 }
 
 test "boundary training source accepts the ModernBERT byte-level BPE profile and rejects a prefix space or a missing marker" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("../../architectures/gliner/boundary_parity_test.zig");
     const bytes = try fixtures.fixtureBytes(a, "modernbert_tokenizer/tokenizer.json");
@@ -973,3 +983,5 @@ test "boundary training source accepts the ModernBERT byte-level BPE profile and
     config.encoder.vocab_size = 393; // the embedding no longer covers every token
     try std.testing.expectError(error.InvalidBoundaryTrainingTokenizer, validateModernBertTokenizer(a, bytes, tokenizer_config, config, null));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

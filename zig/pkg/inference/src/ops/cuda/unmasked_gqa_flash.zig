@@ -59,6 +59,8 @@ pub fn supported(major: i32, driver_version: i32, heads: usize, kv_heads: usize,
 pub const Module = struct {
     module: driver.CUmodule = null,
     functions: [widths.len]driver.CUfunction = @splat(null),
+    /// The ranged F16-query, BF16-output entries, by width.
+    compact_functions: [widths.len]driver.CUfunction = @splat(null),
     convert: driver.CUfunction = null,
     calls: usize = 0,
 
@@ -96,7 +98,7 @@ pub const Module = struct {
     fn ensureModule(self: *Module, ctx: *context.CudaContext) !void {
         if (self.module != null) return;
         var loaded: driver.CUmodule = null;
-        const image = @embedFile("unmasked_gqa_flash.ptx") ++ "\x00";
+        const image = @import("embedded_module.zig").profile(@import("../../tile/cuda_standalone.zig").unmasked_gqa_flash).image;
         try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&loaded, image.ptr, 0, null, null));
         self.module = loaded;
     }
@@ -112,6 +114,69 @@ pub const Module = struct {
             self.functions[index] = found;
         }
         return self.functions[index];
+    }
+
+    pub const CompactRequest = struct {
+        /// `rows` rows of `heads * dim` BF16 values.
+        out: Buffer,
+        /// `rows` rows of `heads * dim` F16 values.
+        q: Buffer,
+        /// `keys` rows of `kv_heads * dim` F16 values each.
+        k: Buffer,
+        v: Buffer,
+        rows: usize,
+        keys: usize,
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        scale: f32,
+        /// Device u32s, six per query row, as `Request.ranges`.
+        ranges: Buffer,
+    };
+
+    /// The ranged form of `run` with F16 queries and a BF16 output
+    /// (`antfly_unmasked_gqa_flash_hd*_f16qkv_bf16`): the same schedule and
+    /// arithmetic, so the output is `run`'s F32 output rounded once to BF16
+    /// when the queries are `run`'s F32 queries rounded to F16. Returns false
+    /// when the device or the geometry is not supported, before any launch.
+    pub fn runCompact(self: *Module, ctx: *context.CudaContext, r: CompactRequest) !bool {
+        if (!supported(ctx.info.compute_major, ctx.info.driver_version, r.heads, r.kv_heads, r.dim) or r.rows == 0 or r.keys == 0) return false;
+        const index = widthIndex(r.dim).?;
+        const width = widths[index];
+        const pairs = try std.math.mul(usize, r.rows, r.heads / r.kv_heads);
+        if (pairs > std.math.maxInt(u32) or r.keys > std.math.maxInt(u32) or !std.math.isFinite(r.scale)) return error.InvalidShape;
+        const query_bytes = try std.math.mul(usize, try std.math.mul(usize, r.rows, r.heads * r.dim), @sizeOf(u16));
+        const key_bytes = try std.math.mul(usize, try std.math.mul(usize, r.keys, r.kv_heads * r.dim), @sizeOf(u16));
+        if (r.out.len < query_bytes or r.q.len < query_bytes or r.k.len < key_bytes or r.v.len < key_bytes or
+            r.ranges.len < try std.math.mul(usize, r.rows, 6 * @sizeOf(u32)) or
+            (r.q.ptr | r.k.ptr | r.v.ptr | r.out.ptr) % 16 != 0 or r.ranges.ptr % 4 != 0) return error.InvalidShape;
+        try ctx.makeCurrent();
+        try self.ensureModule(ctx);
+        if (self.compact_functions[index] == null) {
+            const names = [_][*:0]const u8{ "antfly_unmasked_gqa_flash_hd256_f16qkv_bf16", "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16" };
+            var found: driver.CUfunction = null;
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&found, self.module, names[index]));
+            const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return error.CudaKernelUnavailable;
+            try ctx.driver.check(set_attribute(found, 8, @intCast(width.shared_bytes)));
+            self.compact_functions[index] = found;
+        }
+        var output = r.out.ptr;
+        var query = r.q.ptr;
+        var key = r.k.ptr;
+        var value = r.v.ptr;
+        var n: u32 = @intCast(r.rows);
+        var m: u32 = @intCast(r.keys);
+        var h: u32 = @intCast(r.heads);
+        var kvh: u32 = @intCast(r.kv_heads);
+        var s = r.scale;
+        var ranges = r.ranges.ptr;
+        var args = [_]?*anyopaque{ &output, &query, &key, &value, &n, &m, &h, &kvh, &s, &ranges };
+        const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
+        const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
+        try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(self.compact_functions[index], grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));
+        ctx.noteKernelLaunch();
+        self.calls += 1;
+        return true;
     }
 
     pub const Request = struct {
@@ -138,6 +203,16 @@ pub const Module = struct {
         /// position pairs; a row inside a span also sees the span's later
         /// rows (an image's soft tokens attending to each other).
         spans: ?Buffer = null,
+        /// The first `prefix` logical keys come from these dense rows of
+        /// `kv_heads * dim` F16 values (a constant prefix converted once);
+        /// `k`, `v` and `table` then hold the keys after it.
+        k_prefix: ?Buffer = null,
+        v_prefix: ?Buffer = null,
+        prefix: usize = 0,
+        /// Unmasked only: device u32s, six per query row, row r seeing keys
+        /// [ranges[6r], ranges[6r + 1]); starts and ends non-decreasing over
+        /// rows, every interval non-empty and inside `keys`.
+        ranges: ?Buffer = null,
     };
 
     /// Returns false when the device or the geometry is not supported,
@@ -153,10 +228,22 @@ pub const Module = struct {
         const row_bytes = r.kv_heads * r.dim * @sizeOf(u16);
         const query_bytes = try std.math.mul(usize, try std.math.mul(usize, r.rows, r.heads * r.dim), @sizeOf(f32));
         const capacity = @min(r.k.len, r.v.len) / row_bytes;
+        if (r.prefix > r.keys) return error.InvalidShape;
+        const later = r.keys - r.prefix;
+        var prefix_k: driver.CUdeviceptr = 0;
+        var prefix_v: driver.CUdeviceptr = 0;
+        if (r.prefix != 0) {
+            const pk = r.k_prefix orelse return error.InvalidShape;
+            const pv = r.v_prefix orelse return error.InvalidShape;
+            const prefix_bytes = try std.math.mul(usize, r.prefix, row_bytes);
+            if (pk.len < prefix_bytes or pv.len < prefix_bytes or (pk.ptr | pv.ptr) % 16 != 0) return error.InvalidShape;
+            prefix_k = pk.ptr;
+            prefix_v = pv.ptr;
+        }
         if (r.table) |table| {
-            if (table.len < (std.math.divCeil(usize, r.keys, 16) catch unreachable) * @sizeOf(u32) or table.ptr % 4 != 0) return error.InvalidShape;
-        } else if (capacity < r.keys) return error.InvalidShape;
-        if (r.out.len < query_bytes or r.q.len < query_bytes or capacity == 0 or
+            if (table.len < (std.math.divCeil(usize, later, 16) catch unreachable) * @sizeOf(u32) or table.ptr % 4 != 0) return error.InvalidShape;
+        } else if (capacity < later) return error.InvalidShape;
+        if (r.out.len < query_bytes or r.q.len < query_bytes or (capacity == 0 and later != 0) or
             (r.q.ptr | r.k.ptr | r.v.ptr | r.out.ptr) % 16 != 0) return error.InvalidShape;
         try ctx.makeCurrent();
         const entry = try self.function(ctx, index);
@@ -176,7 +263,10 @@ pub const Module = struct {
         var causal: u32 = @intFromBool(r.causal);
         if (r.spans) |spans| if (!r.causal or spans.len < @sizeOf(u32) or spans.ptr % 4 != 0) return error.InvalidShape;
         var spans: driver.CUdeviceptr = if (r.spans) |b| b.ptr else 0;
-        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans };
+        if (r.ranges) |ranges| if (r.causal or ranges.len < try std.math.mul(usize, r.rows, 6 * @sizeOf(u32)) or ranges.ptr % 4 != 0) return error.InvalidShape;
+        var ranges: driver.CUdeviceptr = if (r.ranges) |b| b.ptr else 0;
+        var prefix_rows: u32 = @intCast(r.prefix);
+        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans, &prefix_k, &prefix_v, &prefix_rows, &ranges };
         const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
         const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
         try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(entry, grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));
@@ -195,15 +285,4 @@ test "unmasked GQA flash attention takes widths 256 and 512 on compute 8.0 with 
     try std.testing.expect(!supported(12, 12900, 16, 4, 256));
     try std.testing.expect(!supported(12, 13020, 16, 4, 128));
     try std.testing.expect(!supported(12, 13020, 16, 3, 256));
-}
-
-test "unmasked GQA flash attention artifact matches its CUDA source" {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(@embedFile("unmasked_gqa_flash.cu"), &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    const artifact = @embedFile("unmasked_gqa_flash.ptx");
-    const marker = "// source-sha256: ";
-    const offset = std.mem.indexOf(u8, artifact, marker) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(&hex, artifact[offset + marker.len ..][0..64]);
-    try std.testing.expect(std.mem.indexOf(u8, artifact, ".version 9.0") != null);
 }

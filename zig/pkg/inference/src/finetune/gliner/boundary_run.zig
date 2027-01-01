@@ -88,6 +88,7 @@ fn schedule(config: Config, rate: f64, warmup: u32, total: u32) optimizers.Learn
 }
 
 test "boundary training run retains CUDA optimizer scalar precision across schedules" {
+    try built_architectures.skipUnless(.gliner);
     const parsed = try std.json.parseFromSlice(Config, std.testing.allocator, "{\"mode\":\"full\",\"beta1\":0.900000000123,\"encoder_lr\":0.0000100000000123}", .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(f64, 0.900000000123), parsed.value.beta1);
@@ -299,6 +300,7 @@ fn testSource() bundle.Identity {
 }
 
 test "boundary training run preserves upstream encoder substring groups and explicit training modes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const parameters = [_]Parameter{
         .{ .name = "embeddings.LayerNorm.bias", .canonical_name = "encoder.embeddings.LayerNorm.bias", .dimensions = &.{1}, .values = &.{0}, .kind = .original },
@@ -331,6 +333,7 @@ test "boundary training run preserves upstream encoder substring groups and expl
 }
 
 test "boundary training run resumes ordered examples from optimizer counters across partial epoch flushes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const native = @import("../../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -404,6 +407,7 @@ fn exerciseOrder(a: Allocator) !void {
 }
 
 test "boundary training run bounds memory rejects quantized profiles and replays independent random streams" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseOrder(std.testing.allocator);
     var source = testSource();
     source.precision = .q8_0;
@@ -422,10 +426,12 @@ test "boundary training run bounds memory rejects quantized profiles and replays
 }
 
 test "boundary training run allocation failures reclaim order and fingerprint buffers" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseOrder, .{});
 }
 
 test "boundary training run clipping order resolves canonical aliases" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const plan = try Plan.init(.{ .mode = .full }, testSource(), .{ .examples = 2, .train_sha256 = @splat(1), .schema_sha256 = @splat(2) }, .{});
     const parameters = [_]Parameter{
@@ -439,3 +445,5 @@ test "boundary training run clipping order resolves canonical aliases" {
     defer a.free(order);
     try std.testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, order);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

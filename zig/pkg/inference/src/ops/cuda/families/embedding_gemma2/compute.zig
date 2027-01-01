@@ -160,8 +160,9 @@ pub fn validateEmbeddingGemma2Weights(self: *CudaCompute, config: embedding_gemm
     self.embedding_gemma2.weights_validated = true;
 }
 
+/// The resident encoder's inputs: projected media rows only. Text token
+/// ids run the ops forward through the model's plans.
 pub const EmbeddingGemma2Input = union(enum) {
-    token_ids: []const i64,
     input_embeddings: []const f32,
     /// Borrowed F32 rows produced by this session; caller retains ownership.
     resident_embeddings: CT,
@@ -177,15 +178,6 @@ pub fn evictEmbeddingGemma2Caches(self: *CudaCompute) !void {
     _ = try self.ctx.evictVideoDecoder();
 }
 
-pub fn readTokenRows(self: *CudaCompute, buf: buffer_mod.DeviceBuffer, out: []f32) !void {
-    // CUDA text rows use BF16. Ignore right-padding rows in tiled kernels.
-    const tmp = try self.allocator.alloc(u16, out.len);
-    defer self.allocator.free(tmp);
-    try copyToHostTrackedAndSync(self, buf, std.mem.sliceAsBytes(tmp));
-    noteDownloadBucket(&self.stats, tmp.len * 2);
-    for (out, tmp) |*v, bits| v.* = @bitCast(@as(u32, bits) << 16);
-}
-
 pub fn runEmbeddingGemma2(
     self: *CudaCompute,
     allocator: std.mem.Allocator,
@@ -197,34 +189,11 @@ pub fn runEmbeddingGemma2(
     requested_dim: usize,
     control: ?InferenceExecutionControl,
 ) ![]f32 {
-    return runEmbeddingGemma2WithStates(self, allocator, config, input, attention_mask, batch, sequence, requested_dim, control, null);
-}
-
-pub fn runEmbeddingGemma2WithStates(
-    self: *CudaCompute,
-    allocator: std.mem.Allocator,
-    config: embedding_gemma2_model.Config,
-    input: EmbeddingGemma2Input,
-    attention_mask: []const i64,
-    batch: usize,
-    sequence: usize,
-    requested_dim: usize,
-    control: ?InferenceExecutionControl,
-    states: ?@import("../../../../backends/embedding_gemma2_cuda.zig").TokenStates,
-) ![]f32 {
     const policy = self.embeddingGemma2Policy(.encoder, batch, sequence);
     try config.validate();
     if (!config.isOfficialTextTopology()) return error.UnsupportedEmbeddingGemma2Topology;
-    if (states) |out| {
-        if (batch != 1 or sequence > 8192 or input != .token_ids or std.mem.indexOfScalar(i64, attention_mask, 0) != null) return error.InvalidEmbeddingGemma2Shape;
-        switch (out) {
-            .projected => |v| if (v.len != sequence * config.outputDim()) return error.InvalidEmbeddingGemma2Shape,
-            .dual => |v| if (v.layer == 0 or v.layer > config.num_hidden_layers or v.intermediate.len != sequence * config.hidden_size or v.final.len != v.intermediate.len) return error.InvalidEmbeddingGemma2Shape,
-        }
-    }
     const request = embedding_gemma2_arch.Request{
         .input = switch (input) {
-            .token_ids => |values| .{ .token_ids = values },
             .input_embeddings => |values| .{ .input_embeddings = values },
             .resident_embeddings => .{ .token_ids = &.{} },
         },
@@ -251,8 +220,6 @@ pub fn runEmbeddingGemma2WithStates(
     var encoder_sequence = sequence;
     var encoder_input = input;
     var encoder_attention_mask = attention_mask;
-    var padded_ids: ?[]i64 = null;
-    defer if (padded_ids) |values| allocator.free(values);
     var padded_embeddings: ?[]f32 = null;
     defer if (padded_embeddings) |values| allocator.free(values);
     var padded_mask: ?[]i64 = null;
@@ -278,16 +245,6 @@ pub fn runEmbeddingGemma2WithStates(
         encoder_attention_mask = mask_values;
         switch (input) {
             .resident_embeddings => {}, // Pad the device rows below.
-            .token_ids => |ids| {
-                const values = try allocator.alloc(i64, padded_rows);
-                padded_ids = values;
-                @memset(values, 0);
-                for (0..batch) |bi| @memcpy(
-                    values[bi * candidate ..][0..sequence],
-                    ids[bi * sequence ..][0..sequence],
-                );
-                encoder_input = .{ .token_ids = values };
-            },
             .input_embeddings => |embeddings| {
                 const padded_count = std.math.mul(usize, padded_rows, config.hidden_size) catch return error.InvalidEmbeddingGemma2Shape;
                 const values = try allocator.alloc(f32, padded_count);
@@ -313,7 +270,7 @@ pub fn runEmbeddingGemma2WithStates(
     const module = try self.encoderMultimodalModule();
     try self.validateEmbeddingGemma2Weights(config);
     const stats_before = module.stats();
-    defer if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_STATS", false)) {
+    defer if (false) {
         const after = module.stats();
         std.log.info(
             "embedding_gemma2_stats batch={} sequence={} encoder_sequence={} requested_dim={} cublaslt_matmuls={} classic_bf16_matmuls={} scalar_matmul_fallbacks={} attention_scalar_fallbacks={} attention_launches={} kernel_launches={} output_bytes={} packed_projection_launches_total={} fused_vision_launches_total={} extended_flash_launches_total={} embedding_graph_replays_total={} vision_batched_executes_total={} native_vision_launches_total={} resize_cache_hits_total={} resize_cache_misses_total={} media_batches_total={} fused_backbone_launches_total={} packed_head_launches_total={} packed_gelu_launches_total={} tuned_gemm_calls_total={} gemm_tuning_declines_total={} vision_residual_launches_total={} vision_graph_replays_total={} spatial_pool_launches_total={} short_cudnn_attention_launches_total={} bf16_bshd_prefix_rf_launches_total={} global_gemm_attention_calls_total={}",
@@ -360,9 +317,7 @@ pub fn runEmbeddingGemma2WithStates(
     const prefix_mask = !all_attention_tokens_valid and batch <= host_lengths.len and
         cudnn_sdpa_mod.rightPaddedLengths(encoder_attention_mask, batch, encoder_sequence, host_lengths[0..batch]);
     const source_mask_kind = try encoderSourceMaskKind(attention_mask, batch, sequence);
-    // Tapped requests copy intermediate device rows to caller-owned host buffers.
-    // Never capture these copies or replay an untapped graph in their place.
-    const retainable = states == null and policy.graph_replay and batch <= 4 and rows <= 4096;
+    const retainable = policy.graph_replay and batch <= 4 and rows <= 4096;
     var workspace = (try self.encoderArenaRequest(config, batch, encoder_sequence, sequence, source_mask_kind, retainable)).arena;
     const arena = if (retainable) try self.embedding_gemma2.execution.bindArenaRequest(&self.ctx, workspace) else null;
     defer if (arena) |entry| entry.noteUse(&self.ctx);
@@ -400,12 +355,6 @@ pub fn runEmbeddingGemma2WithStates(
                 if (source_tensor.dtype == .bf16) try copyFromDeviceTracked(self, dst, src, sequence * hidden * 2) else try self.kernels.launchF32ToBf16(&self.ctx, dst, src, sequence * hidden);
             }
         },
-        .token_ids => |ids| {
-            if (ids.len != rows) return error.InvalidEmbeddingGemma2Shape;
-            const idbuf = try buffers[4].borrowRange(0, rows * 8);
-            try copyFromHostTracked(self, idbuf, std.mem.sliceAsBytes(ids));
-            try module.launchLookup(&self.ctx, immutable, try self.embeddingGemma2Bf16Weight(embedding_gemma2_arch.WeightNames.token_embedding), idbuf, @intCast(rows), config.vocab_size, @intCast(hidden), 22.625);
-        },
         .input_embeddings => |values| {
             if (values.len != rows * hidden) return error.InvalidEmbeddingGemma2Shape;
             const f32buf = try buffers[4].borrowRange(0, values.len * 4);
@@ -417,7 +366,6 @@ pub fn runEmbeddingGemma2WithStates(
     const attention_source = @import("../../../../backends/embedding_gemma2_cuda.zig").AttentionSource{ .sequence = sequence, .all_valid = source_mask_kind == 0, .mask_kind = source_mask_kind };
     const logical_metadata = if (arena != null) try mask.borrowRange(rows * 8, 8) else buffer_mod.DeviceBuffer{};
     const invocation = @import("../../../../backends/embedding_gemma2_cuda.zig").EncoderInvocation{
-        .states = states,
         .policy = policy,
         .config = config,
         .batch = batch,
@@ -562,7 +510,7 @@ fn embeddingGemma2TextCudnn(
 
     if (self.capability_profile != .embedding_gemma2 or self.ctx.info.compute_major < 8 or
         self.embedding_gemma2.cudnn_unavailable or
-        !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true)) return false;
+        false) return false;
     if (self.embedding_gemma2.cudnn == null) {
         self.embedding_gemma2.cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
             self.embedding_gemma2.cudnn_unavailable = true;
@@ -1108,6 +1056,7 @@ pub fn sdpaEmbeddingGemma2Vision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, 
 }
 
 test "EmbeddingGemma 2 global flash route uses compiled BF16 support and exact document geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const global = embedding_gemma2_cuda.Attention{ .batch = 32, .seq = 512, .q_heads = 4, .kv_heads = 1, .head_dim = 512, .local_radius = 0 };
     try std.testing.expect(embeddingGemma2GlobalFlashEligible(8, 9, true, global));
     try std.testing.expect(!embeddingGemma2GlobalFlashEligible(8, 9, false, global));
@@ -1122,6 +1071,7 @@ test "EmbeddingGemma 2 global flash route uses compiled BF16 support and exact d
 }
 
 test "embeddinggemma2 CUDA native batched vision matches fallback across partial tiles" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -1152,6 +1102,7 @@ test "embeddinggemma2 CUDA native batched vision matches fallback across partial
 }
 
 test "embeddinggemma2 CUDA extended dispatch matches scalar attention across short queries masks and tails" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -1201,6 +1152,7 @@ test "embeddinggemma2 CUDA extended dispatch matches scalar attention across sho
 }
 
 test "embeddinggemma2 CUDA constant snapshots preserve bits after mutation eviction and warm reuse" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var compute = try CudaCompute.testing.init(std.testing.allocator);
     defer compute.deinit();
@@ -1225,6 +1177,7 @@ test "embeddinggemma2 CUDA constant snapshots preserve bits after mutation evict
 }
 
 test "embeddinggemma2 CUDA active audio plan declines recursion and cache reclamation before GPU access" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var compute = metadataOnlyTestCompute();
 
     compute.runtime_policy = @import("../../runtime_policy.zig").Policy.resolve();
@@ -1246,6 +1199,7 @@ test "embeddinggemma2 CUDA active audio plan declines recursion and cache reclam
 }
 
 test "embeddinggemma2 CUDA generic full batch attention keeps read operands disjoint and repeats exactly" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -1300,4 +1254,260 @@ test "embeddinggemma2 CUDA generic full batch attention keeps read operands disj
         defer a.free(actual);
         for (actual) |value| try std.testing.expectEqual(@as(f32, 0), value);
     }
+}
+
+const built_architectures = @import("../../../../architectures/built.zig");
+
+const compact_ops = @import("../../../ops.zig");
+
+/// Whether the compact attention block projects Q/K/V to BF16 rows (the
+/// checkpoint's own activation precision) rather than F32 rows. The head
+/// preparation reads either.
+const compact_qkv_bf16 = true;
+
+/// `ComputeBackend.embeddingCompactAttention` for EmbeddingGemma 2 text: the
+/// input norm written once as BF16, the packed Q/K/V projection, the packed head preparation to F16 query, key and value
+/// rows in one pass, ranged grouped flash attention writing BF16 rows, and
+/// the output projection from them to F32. Between the projections no row
+/// is written at four bytes, where the separate entries wrote Q/K/V, the
+/// prepared heads and the attention output in F32 and converted K, V and the
+/// attention output again.
+pub fn embeddingCompactAttention(ctx: *anyopaque, layer: usize, input: CT, positions: ?CT, metadata: CT, p: compact_ops.EmbeddingAttentionParams) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    const flash = @import("../../unmasked_gqa_flash.zig");
+    const rows: usize = p.rows;
+    const hidden: usize = p.hidden;
+    const heads: usize = p.heads;
+    const kv: usize = p.kv_heads;
+    const dim: usize = p.dim;
+    if (rows < 2 or hidden == 0 or heads == 0 or kv == 0 or heads % kv != 0 or dim == 0 or dim % 2 != 0 or p.sequence == 0) return null;
+    if (!flash.supported(self.ctx.info.compute_major, self.ctx.info.driver_version, heads, kv, dim)) return null;
+    const blas = if (self.cublaslt) |*value| value else return null;
+    const input_tensor = tensorFromCt(input);
+    try ensureF32(input_tensor);
+    try ensureCount(input_tensor, try checkedMul(rows, hidden));
+    const ranges = tensorFromCt(metadata);
+    if (ranges.buffer.len < try checkedMul(rows, 6 * @sizeOf(u32))) return error.InvalidShape;
+    const position_tensor = if (positions) |t| tensorFromCt(t) else null;
+    if (position_tensor) |t| if (t.dtype != .i32 or t.elem_count < rows) return error.InvalidShape;
+    var name_buffers: [7][128]u8 = undefined;
+    const input_norm = tensorFromCt(try cuda_compute.getWeight(ctx, try std.fmt.bufPrint(&name_buffers[6], "language_model.layers.{d}.input_layernorm.weight", .{layer})));
+    if (input_norm.dtype != .f32) return null;
+    try ensureCount(input_norm, hidden);
+    const names = [_][]const u8{
+        try std.fmt.bufPrint(&name_buffers[0], "language_model.layers.{d}.self_attn.q_proj.weight", .{layer}),
+        try std.fmt.bufPrint(&name_buffers[1], "language_model.layers.{d}.self_attn.k_proj.weight", .{layer}),
+        try std.fmt.bufPrint(&name_buffers[2], "language_model.layers.{d}.self_attn.v_proj.weight", .{layer}),
+    };
+    const widths = [_]usize{ heads * dim, kv * dim, kv * dim };
+    const width = (heads + 2 * kv) * dim;
+    const packed_weights = (try cuda_compute.preparePackedNamedWeights(self, &names, &widths, hidden, width)) orelse return null;
+    const o_weight = try self.embeddingGemma2Bf16Weight(try std.fmt.bufPrint(&name_buffers[3], "language_model.layers.{d}.self_attn.o_proj.weight", .{layer}));
+    if (o_weight.len < try checkedMul(try checkedMul(hidden, heads * dim), 2)) return error.InvalidTensorShape;
+    const q_norm = tensorFromCt(try cuda_compute.getWeight(ctx, try std.fmt.bufPrint(&name_buffers[4], "language_model.layers.{d}.self_attn.q_norm.weight", .{layer})));
+    const k_norm = tensorFromCt(try cuda_compute.getWeight(ctx, try std.fmt.bufPrint(&name_buffers[5], "language_model.layers.{d}.self_attn.k_norm.weight", .{layer})));
+    if (q_norm.dtype != .f32 or k_norm.dtype != .f32) return null;
+    try ensureCount(q_norm, dim);
+    try ensureCount(k_norm, dim);
+    if (!cuda_compute.cudaCublasLtEnabled() or self.ctx.info.compute_major < 8) return null;
+    var normalized = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, hidden), 2));
+    defer releaseDeviceBuffer(self, &normalized);
+    const projected_bytes = try checkedMul(try checkedMul(rows, width), if (compact_qkv_bf16) 2 else 4);
+    var joined = try allocOperationScratch(self, projected_bytes);
+    defer releaseDeviceBuffer(self, &joined);
+    var prepared = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, width), 2));
+    defer releaseDeviceBuffer(self, &prepared);
+    const query_values = try checkedMul(rows, heads * dim);
+    var attention = try allocOperationScratch(self, try checkedMul(query_values, 2));
+    defer releaseDeviceBuffer(self, &attention);
+    var output = try cuda_compute.OwnedF32Output.alloc2(self, rows, hidden, try checkedMul(rows, hidden));
+    defer output.deinit();
+    const workspace = cublasLtWorkspace(self);
+    var out_projection = (try cuda_compute.prepareBf16Projection(self, output.buffer, attention, o_weight, workspace, rows, heads * dim, hidden, false)) orelse return null;
+    defer out_projection.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    var profile_scope = cuda_compute.beginPrefillProfile(self, .attention, rows);
+    defer if (profile_scope) |*scope| scope.end();
+    try self.kernels.compact_rows.normBf16(&self.ctx, normalized, input_tensor.buffer, input_norm.buffer, rows, hidden, p.eps);
+    if (compact_qkv_bf16)
+        _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, normalized, packed_weights, workspace, rows, hidden, width, .{})
+    else
+        _ = try blas.matmulBf16WeightF32OutWithTuning(&self.ctx, joined, normalized, packed_weights, workspace, rows, hidden, width, .{});
+    try self.kernels.compact_rows.packedQkv(&self.ctx, prepared, joined, q_norm.buffer, k_norm.buffer, if (position_tensor) |t| t.buffer else null, .{
+        .rows = p.rows,
+        .heads = p.heads,
+        .kv_heads = p.kv_heads,
+        .dim = p.dim,
+        .sequence = p.sequence,
+        .explicit_positions = @intFromBool(position_tensor != null),
+        .bf16_input = @intFromBool(compact_qkv_bf16),
+        .eps = p.eps,
+        .theta = p.theta,
+    });
+    const key_bytes = try checkedMul(try checkedMul(rows, kv * dim), 2);
+    const query_bytes = try checkedMul(query_values, 2);
+    if (!try self.kernels.grouped_flash.runCompact(&self.ctx, .{
+        .out = attention,
+        .q = .{ .ptr = prepared.ptr, .len = query_bytes },
+        .k = .{ .ptr = prepared.ptr + query_bytes, .len = key_bytes },
+        .v = .{ .ptr = prepared.ptr + query_bytes + key_bytes, .len = key_bytes },
+        .rows = rows,
+        .keys = rows,
+        .heads = heads,
+        .kv_heads = kv,
+        .dim = dim,
+        .scale = p.score_scale,
+        .ranges = ranges.buffer,
+    })) return error.CudaKernelUnavailable;
+    try out_projection.submit(self);
+    self.stats.bf16_cublaslt_linear_calls += 2;
+    self.stats.launch_other += 1;
+    return output.intoTensor();
+}
+
+/// `ComputeBackend.embeddingPerLayerInput` for EmbeddingGemma 2: the layer's
+/// rows of the per-layer model projection over the token embeddings (F32
+/// out), the per-layer input gate over the hidden rows (BF16 out), the
+/// scaled projection norm and tanh-GELU gated product in one pass (BF16),
+/// and the per-layer projection back to F32. The separate entries wrote the
+/// projection, its scaled copy, the norm, the gate and the product in F32 and
+/// converted the product again.
+pub fn embeddingPerLayerInput(ctx: *anyopaque, layer: usize, hidden_rows: CT, embeddings: CT, p: compact_ops.EmbeddingPerLayerParams) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    const rows: usize = p.rows;
+    const hidden: usize = p.hidden;
+    const width: usize = p.width;
+    if (rows < 2 or hidden == 0 or width == 0) return null;
+    const blas = if (self.cublaslt) |*value| value else return null;
+    const hidden_tensor = tensorFromCt(hidden_rows);
+    const embedding_tensor = tensorFromCt(embeddings);
+    try ensureF32(hidden_tensor);
+    try ensureF32(embedding_tensor);
+    try ensureCount(hidden_tensor, try checkedMul(rows, hidden));
+    try ensureCount(embedding_tensor, try checkedMul(rows, hidden));
+    var name_buffers: [2][128]u8 = undefined;
+    const slice_bytes = try checkedMul(try checkedMul(width, hidden), 2);
+    const bank = try self.embeddingGemma2Bf16Weight("language_model.ple.per_layer_model_projection.weight");
+    if (bank.len < try checkedMul(slice_bytes, layer + 1)) return error.InvalidTensorShape;
+    const slice = buffer_mod.DeviceBuffer{ .ptr = bank.ptr + layer * slice_bytes, .len = slice_bytes };
+    const gate_weight = try self.embeddingGemma2Bf16Weight(try std.fmt.bufPrint(&name_buffers[0], "language_model.layers.{d}.ple_block.per_layer_input_gate.weight", .{layer}));
+    const out_weight = try self.embeddingGemma2Bf16Weight(try std.fmt.bufPrint(&name_buffers[1], "language_model.layers.{d}.ple_block.per_layer_projection.weight", .{layer}));
+    if (gate_weight.len < slice_bytes or out_weight.len < slice_bytes) return error.InvalidTensorShape;
+    const norm = tensorFromCt(try cuda_compute.getWeight(ctx, compact_ops.EmbeddingModelWeight.ple_norm.suffix()));
+    if (norm.dtype != .f32) return null;
+    try ensureCount(norm, width);
+    const activation = (try cuda_compute.acquireBf16ActivationForCublasLt(self, hidden_tensor, rows, hidden, rows)) orelse return null;
+    const values = try checkedMul(rows, width);
+    // The embeddings' BF16 rows: the first layer converts them once and
+    // leaves the copy on the embeddings tensor, owned by it, for every later
+    // layer (the embeddings are read-only through the forward).
+    const embedding_bytes = try checkedMul(try checkedMul(rows, hidden), 2);
+    const embedding_mirror = embedding_tensor.bf16_mirror.ptr != 0 and embedding_tensor.bf16_mirror.len >= embedding_bytes;
+    var staged: buffer_mod.DeviceBuffer = .{};
+    errdefer if (staged.ptr != 0) cuda_compute.discardUnpublishedDeviceBuffer(self, &staged);
+    if (!embedding_mirror) staged = try allocDeviceBuffer(self, embedding_bytes);
+    const embedding_rows = if (embedding_mirror) embedding_tensor.bf16_mirror else staged;
+    var projected = try allocOperationScratch(self, try checkedMul(values, 4));
+    defer releaseDeviceBuffer(self, &projected);
+    var gate = try allocOperationScratch(self, try checkedMul(values, 2));
+    defer releaseDeviceBuffer(self, &gate);
+    var product = try allocOperationScratch(self, try checkedMul(values, 2));
+    defer releaseDeviceBuffer(self, &product);
+    var output = try cuda_compute.OwnedF32Output.alloc2(self, rows, hidden, try checkedMul(rows, hidden));
+    defer output.deinit();
+    const workspace = cublasLtWorkspace(self);
+    var bank_projection = (try cuda_compute.prepareBf16Projection(self, projected, embedding_rows, slice, workspace, rows, hidden, width, false)) orelse return null;
+    defer bank_projection.deinit();
+    var out_projection = (try cuda_compute.prepareBf16Projection(self, output.buffer, product, out_weight, workspace, rows, width, hidden, false)) orelse return null;
+    defer out_projection.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    var profile_scope = cuda_compute.beginPrefillProfile(self, .ple_dense, rows);
+    defer if (profile_scope) |*scope| scope.end();
+    if (!embedding_mirror) {
+        try self.kernels.launchF32ToBf16(&self.ctx, staged, embedding_tensor.buffer, rows * hidden);
+        embedding_tensor.bf16_mirror = staged;
+        embedding_tensor.owns_bf16_mirror = true;
+        staged = .{};
+    }
+    try bank_projection.submit(self);
+    try cuda_compute.convertBf16ActivationForCublasLt(self, hidden_tensor, activation, rows);
+    _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, gate, activation.buffer, gate_weight, workspace, rows, hidden, width, .{});
+    try self.kernels.compact_rows.gatedNorm(&self.ctx, product, gate, projected, norm.buffer, rows, width, p.scale, p.eps);
+    try out_projection.submit(self);
+    self.stats.bf16_cublaslt_linear_calls += 3;
+    return output.intoTensor();
+}
+
+/// `ComputeBackend.embeddingFeedForwardBlock` for EmbeddingGemma 2: the
+/// post-attention residual add and the pre-feed-forward norm in one pass
+/// (`r` in F32, the normalized rows in BF16 only), the packed gate/up
+/// projection to BF16, the packed GELU product in BF16, the down projection
+/// to F32 and the post-feed-forward residual add, which carries a BF16 copy
+/// of its sum for the per-layer input gate that reads it next.
+pub fn embeddingFeedForwardBlock(ctx: *anyopaque, layer: usize, input: CT, attention_rows: CT, p: compact_ops.EmbeddingFeedForwardParams) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    const rows: usize = p.rows;
+    const hidden: usize = p.hidden;
+    const intermediate: usize = p.intermediate;
+    if (rows < 2 or hidden == 0 or intermediate == 0) return null;
+    if (!cuda_compute.cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or self.kernels.rms_norm_add_f32_bf16 == null) return null;
+    const blas = if (self.cublaslt) |*value| value else return null;
+    const input_tensor = tensorFromCt(input);
+    const attention_tensor = tensorFromCt(attention_rows);
+    try ensureF32(input_tensor);
+    try ensureF32(attention_tensor);
+    const values = try checkedMul(rows, hidden);
+    try ensureCount(input_tensor, values);
+    try ensureCount(attention_tensor, values);
+    var name_buffers: [6][128]u8 = undefined;
+    const names = [_][]const u8{
+        try std.fmt.bufPrint(&name_buffers[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
+        try std.fmt.bufPrint(&name_buffers[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
+    };
+    const width = try checkedMul(intermediate, 2);
+    const packed_weights = (try cuda_compute.preparePackedNamedWeights(self, &names, &.{ intermediate, intermediate }, hidden, width)) orelse return null;
+    const down_weight = try self.embeddingGemma2Bf16Weight(try std.fmt.bufPrint(&name_buffers[2], "language_model.layers.{d}.mlp.down_proj.weight", .{layer}));
+    if (down_weight.len < try checkedMul(try checkedMul(hidden, intermediate), 2)) return error.InvalidTensorShape;
+    var norms: [3]*CudaTensor = undefined;
+    for (&norms, [_][]const u8{ "post_attention_layernorm.weight", "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight" }, name_buffers[3..6]) |*norm, suffix, *buffer| {
+        norm.* = tensorFromCt(try cuda_compute.getWeight(ctx, try std.fmt.bufPrint(buffer, "language_model.layers.{d}.{s}", .{ layer, suffix })));
+        if (norm.*.dtype != .f32) return null;
+        try ensureCount(norm.*, hidden);
+    }
+    const module = try self.encoderMultimodalModule();
+    var residual = try allocOperationScratch(self, try checkedMul(values, 4));
+    defer releaseDeviceBuffer(self, &residual);
+    var normalized = try allocOperationScratch(self, try checkedMul(values, 2));
+    defer releaseDeviceBuffer(self, &normalized);
+    var joined = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, width), 2));
+    defer releaseDeviceBuffer(self, &joined);
+    var product = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, intermediate), 2));
+    defer releaseDeviceBuffer(self, &product);
+    var down = try allocOperationScratch(self, try checkedMul(values, 4));
+    defer releaseDeviceBuffer(self, &down);
+    const workspace = cublasLtWorkspace(self);
+    var down_projection = (try cuda_compute.prepareBf16Projection(self, down, product, down_weight, workspace, rows, intermediate, hidden, false)) orelse return null;
+    defer down_projection.deinit();
+    const shape = try allocShape2(self.allocator, rows, hidden);
+    errdefer self.allocator.free(shape);
+    var output = try allocDeviceBuffer(self, try checkedMul(values, 4));
+    errdefer cuda_compute.discardUnpublishedDeviceBuffer(self, &output);
+    var mirror = try allocDeviceBuffer(self, try checkedMul(values, 2));
+    errdefer cuda_compute.discardUnpublishedDeviceBuffer(self, &mirror);
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    var profile_scope = cuda_compute.beginPrefillProfile(self, .ffn_block, rows);
+    defer if (profile_scope) |*scope| scope.end();
+    try self.kernels.compact_rows.residualNormPair(&self.ctx, residual, normalized, input_tensor.buffer, attention_tensor.buffer, norms[0].buffer, norms[1].buffer, rows, hidden, p.eps);
+    _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, normalized, packed_weights, workspace, rows, hidden, width, .{});
+    try module.launchPackedGelu(&self.ctx, product, joined, @intCast(rows), @intCast(intermediate));
+    try down_projection.submit(self);
+    try self.kernels.launchRmsNormAddF32Bf16(&self.ctx, output, mirror, down, norms[2].buffer, residual, rows, hidden, p.eps);
+    self.stats.bf16_cublaslt_linear_calls += 2;
+    module.notePackedProjection();
+    const result = try cuda_compute.createTensorWithDTypeAndBf16Mirror(self, output, mirror, shape, values, .f32);
+    tensorFromCt(result).owns_bf16_mirror = true;
+    return result;
 }

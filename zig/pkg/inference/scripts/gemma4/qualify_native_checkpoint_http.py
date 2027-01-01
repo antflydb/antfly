@@ -65,7 +65,10 @@ def server(args, label, evidence):
         "ANTFLY_INFERENCE_PREFERRED_BACKEND": "cuda",
         "ANTFLY_INFERENCE_REQUIRED_BACKEND": "cuda",
         "ANTFLY_SERVER_DECODE_GRAPH_REPLAY": "off",
-        "ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS": "0",
+        # The tuning wrapper otherwise forces a 544-row replay KV capacity,
+        # which checkpoint query collection rejects (it would resize the
+        # shadow KV). Production servers set no forced capacity.
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "0",
         "ANTFLY_SERVER_DISABLE_CONTINUOUS_BATCHING": "1",
     }
     overrides["ANTFLY_INFERENCE_EXPERIMENTAL_ROTATED4_CHECKPOINTS"] = str(

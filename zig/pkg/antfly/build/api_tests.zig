@@ -1302,7 +1302,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn participant fanout is bounded and concurrent",
             "distributed txn scoped follower redelivery",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
-            "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
+            "hosted participant bulk acknowledgements",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
             "distributed txn coordinator abort retries only a confirmed pending decision within one deadline",
             "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery",
@@ -1479,6 +1479,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "query merge rejects exact sorting for hierarchy unit groups",
             "query merge bounds hierarchy unit selection by page instead of shard fanout",
             "encode query request preserves hierarchy unit navigation contract",
+            "hierarchy navigation validates revisions without building a tree for every coordinate",
             "hierarchy navigation hydration validates the planned unit fingerprint",
             "hosted hierarchy navigation routes projection-safe hydration and advances cursors",
             "routed internal reads require an explicit peer fence acknowledgement",
@@ -1491,6 +1492,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "remote scan fails closed without streaming and honors cancellation before transport",
             "remote scan prefers one snapshot-stable streaming request",
             "simple vector shard request lowers to vector worker envelope",
+            "simple vector shard keeps snapshot, index and scoring constraints on the full route",
+            "vector worker preflight annotation tracks eligibility and symbolic filters",
             "api http client forwards internal query controls and maps remote timeout",
             "api http client encodes lookup route and query components",
             "remote credential-filtered lookup requires owner acknowledgement",
@@ -1700,6 +1703,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "external lake native reader pool amortizes",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
+        "captured control reads on a metadata voter require the selected authenticated owner",
     };
     const lib_api_distributed_query_availability_tests = @import("linked_tests.zig").add(b, .{
         .name = "api-distributed-query-availability-tests",
@@ -1748,7 +1752,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_internal_batch_outcome_tests = @import("linked_tests.zig").add(b, .{
         .name = "api-internal-batch-outcome-tests",
         .root_module = api_table_writes_docid_test_mod,
-        .filters = &.{"api http client requires explicit not-proposed marker and tracks delivery phase"},
+        .filters = &.{
+            "api http client requires explicit not-proposed marker and tracks delivery phase",
+            "api http client preserves committed visibility outcomes for forwarded raft batches",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-internal-batch-outcome-test", "Run forwarded batch outcome and admission classification regressions")
@@ -1759,14 +1766,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn coordinator aborts only participants that may have begun",
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator abort retries only",
+            "distributed txn scoped follower redelivery",
+            "distributed txn placement handoff",
             "distributed txn abort fanout preserves",
+            "distributed txn acknowledgement windows",
+            "hosted participant bulk acknowledgements",
+            "distributed txn bulk acknowledgement codec",
             "distributed txn metadata recovery uses the same decision",
             "distributed txn retries an ambiguous coordinator decision",
             "distributed txn bounds unresolved coordinator decision",
             "distributed txn propagates one absolute deadline",
-            "distributed txn retries an ambiguous coordinator decision under the same id",
-            "distributed txn bounds unresolved coordinator decision retries",
-            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -2019,6 +2028,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const follower_recovery_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{
         "distributed txn scoped follower redelivery",
         "distributed txn abort fanout",
+        "distributed txn acknowledgement windows",
+        "hosted participant bulk acknowledgements",
+        "distributed txn bulk acknowledgement codec",
         "distributed txn coordinator never aborts after durable commit decision",
     });
     follower_recovery_run.addArg("--require-no-skips");
@@ -2572,7 +2584,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_rewrite_receipt_tests = @import("linked_tests.zig").add(b, .{
         .name = "sql-rewrite-receipt-tests",
         .root_module = api_backup_restore_test_mod,
-        .filters = &.{ "SQL catalog DDL readiness retries transient observations without replaying the declaration", "SQL rewrite response retains admitted and uncertain restore handles", "SQL DDL receipt status distinguishes unknown admission", "SQL UUID prepared CREATE TABLE commits and replays catalog topology only on execute", "relational UUID preparation canonicalizes before durable row and index extraction", "relational UUID ingress shares canonical typed bytes and semantic hash", "initial foreign-key create distinguishes unknown admission from accepted work", "primary key schema lowering retains deferred timing and rejects empty keys", "relational primary keys retain deferred enforcement timing", "restore immutable rewrite failures are terminal but transport pressure is retryable", "httpx restore owner accepts bounded rewrite source chunks above legacy control limit" },
+        .filters = &.{ "SQL catalog DDL readiness", "SQL rewrite response retains admitted and uncertain restore handles", "SQL DDL receipt status distinguishes unknown admission", "SQL UUID prepared CREATE TABLE commits and replays catalog topology only on execute", "relational UUID preparation canonicalizes before durable row and index extraction", "relational UUID ingress shares canonical typed bytes and semantic hash", "initial foreign-key create distinguishes unknown admission from accepted work", "primary key schema lowering retains deferred timing and rejects empty keys", "relational primary keys retain deferred enforcement timing", "restore immutable rewrite failures are terminal but transport pressure is retryable", "httpx restore owner accepts bounded rewrite source chunks above legacy control limit" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-sql-rewrite-receipt-test", "Run SQL rewrite receipt and unknown-admission response regression")
@@ -2645,6 +2657,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // Compile the expensive linked-control owner once; each gate selects its
     // own runtime campaign and independently requires no skips.
     const sql_owner_lifecycle_tests = b.addTest(.{
+        .name = "api-sql-owner-lifecycle-tests",
         .root_module = sql_owner_lifecycle_test_mod,
         .filters = compileFiltersWithAnchors(b, std.mem.concat(b.allocator, []const u8, &.{ graph_trigger_public_filters, native_explicit_pk_filters, extension_original_filters, trigger_restore_contract_filters, mounted_trigger_restore_filters, preparation_authority_filters }) catch @panic("OOM"), selectTestFilters(b, &.{
             "mounted SQL SECURITY LABEL originals retain real provider policy identity authorization and cold labels",
@@ -2762,6 +2775,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL catalog recovery",
             "mounted SQL original transaction controls preserve independent visibility savepoints and cold postimages",
             "mounted SQL original unique indexes enforce exact postimages across owner restart",
+            "SQL catalog regular UNIQUE admits an owned private build",
             "mounted SQL original native full-text indexes share API lifecycle across cold restart",
             "mounted SQL original GIN indexes",
             "mounted SQL original views preserve identity dependencies and postimages across owner restart",
@@ -2916,7 +2930,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const implicit_abort_tests = b.addTest(.{
         .root_module = options.api_http_runtime_test_mod,
-        .filters = &.{ "SQL implicit abort rejoins exact owned terminal abort", "SQL native lock cleanup rejoins only the exact canonically retired enrollment", "SQL persisted assignment validation contextualizes unknown range and UUID defaults", "SQL implicit lock cleanup preserves uncertain receipts", "SQL implicit lock cleanup population read completion excludes demanded and retained transaction effects", "SQL command producer native population read cancellation retains the parent command through cold and lost replies", "SQL native lock observation retains captured group", "SQL native lock lookup transports captured route", "SQL relation lifetime private lock read dispatch rejects mixed row selectors and route substitution" },
+        .filters = &.{ "SQL implicit abort rejoins exact owned terminal abort", "SQL native lock enrollment rejoins", "SQL native lock cleanup rejoins only the exact canonically retired enrollment", "SQL persisted assignment validation contextualizes unknown range and UUID defaults", "SQL implicit lock cleanup preserves uncertain receipts", "SQL implicit lock cleanup population read completion excludes demanded and retained transaction effects", "SQL command producer native population read cancellation retains the parent command through cold and lost replies", "SQL native lock observation retains captured group", "SQL native lock lookup transports captured route", "SQL relation lifetime private lock read dispatch rejects mixed row selectors and route substitution" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const implicit_abort_run = addFilteredTestRunArtifact(b, implicit_abort_tests);
@@ -3445,7 +3459,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&sql_validation_run.step);
     b.step("antfly-api-sql-nullability-lifecycle-test", "Run original nullability DDL through staged validation, publication, enforcement and cold owner recovery")
         .dependOn(&sql_nullability_run.step);
-    const sql_index_lifecycle_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "mounted SQL original unique indexes enforce exact postimages across owner restart", "mounted SQL original native full-text indexes share API lifecycle across cold restart" });
+    const sql_index_lifecycle_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{
+        "mounted SQL original unique indexes enforce exact postimages across owner restart",
+        "mounted SQL original native full-text indexes share API lifecycle across cold restart",
+        "SQL catalog regular UNIQUE admits an owned private build",
+    });
     sql_index_lifecycle_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-index-lifecycle-test", "Run exact original index DDL, data-owner enforcement and restart qualification")
         .dependOn(&sql_index_lifecycle_run.step);

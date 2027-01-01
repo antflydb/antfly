@@ -30,6 +30,10 @@ pub fn execute(root: *execution.Adapter, allocators: local.sql_catalog.DdlAlloca
     const server = root.server;
     if (server.restore_job_store.replicated == null) return error.SqlSchemaRewriteRequiresMetadataOwner;
     if (server.sharedApiIo() == null) return error.UnsupportedSqlExecution;
+    const control = server.restoreAdmissionControl(root.context) catch |err| switch (err) {
+        error.NotLeader, error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.GroupLeaderUnavailable => return error.RestoreValidationPending,
+        else => return err,
+    };
     var observation = try types.observation(allocators.scratch, request);
     // The receipt owns its identity before the first durable proposal. It is
     // moved out of this scope only after preparation has released all frames.
@@ -103,7 +107,7 @@ pub fn execute(root: *execution.Adapter, allocators: local.sql_catalog.DdlAlloca
         receipt = try recovery.newReceipt(allocators.result, a, observation, cut.revision);
         owns_receipt = true;
         try root.context.ensureActive();
-        const accepted = try server.restore_job_store.startRecoverable(a, start);
+        const accepted = try server.restore_job_store.startControlled(a, start, true, control);
         switch (accepted) {
             .accepted => |bytes| {
                 a.free(bytes);

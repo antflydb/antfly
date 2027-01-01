@@ -28,6 +28,7 @@ const metal = @import("../../ops/metal_compute.zig");
 const gpu_store = @import("../../ops/gpu_hosted_store.zig");
 
 test "gliner boundary device encoder admission and failed allocation cleanup" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var fixture = cpu_engine.TestBatch{};
     var prepared = fixture.prepared();
@@ -46,6 +47,10 @@ test "gliner boundary device encoder admission and failed allocation cleanup" {
     var backend = native.NativeCompute.init(a, &store, null);
     defer backend.deinit();
     var cb = backend.computeBackend();
+    // Native has the boundary entries; a backend without them is refused.
+    var bare = cb.vtable.*;
+    inline for (.{ "boundaryUpload", "boundaryWeight", "boundaryActivation", "boundaryLinear", "boundaryKernel", "relativeBoundaryAttention" }) |field| @field(bare, field) = null;
+    cb.vtable = &bare;
     try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, engine.encodeDevice(&cb, a, &config, &prepared, .{}));
     const MissingDevice = struct {
         fn kind(_: *anyopaque) ops.BackendKind {
@@ -77,6 +82,7 @@ test "gliner boundary device encoder admission and failed allocation cleanup" {
 }
 
 test "gliner boundary optimized encoder separates immutable residency from remaining request admission" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = cpu_engine.TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.deinit();
@@ -91,6 +97,7 @@ test "gliner boundary optimized encoder separates immutable residency from remai
 }
 
 test "gliner boundary device reduced encoder plans include exact storage and slot biases" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = cpu_engine.TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.deinit();
@@ -127,6 +134,7 @@ fn upload(math: *device_math.Context, values: []const f32) !ops.CT {
 }
 
 test "gliner boundary device Metal relative attention and physical integer gathers" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -207,6 +215,7 @@ test "gliner boundary device Metal relative attention and physical integer gathe
 }
 
 test "gliner boundary device Metal pinned small encoder routes and resident head parity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
@@ -303,5 +312,62 @@ test "gliner boundary device Metal pinned small encoder routes and resident head
             try std.testing.expectEqual(std.mem.readInt(i64, indices.data[i * 16 ..][0..8], .little), @as(i64, @intCast(pool.indices[c].start)));
             try std.testing.expectEqual(std.mem.readInt(i64, indices.data[i * 16 + 8 ..][0..8], .little), @as(i64, @intCast(pool.indices[c].end)));
         };
+    }
+}
+
+const built_architectures = @import("../../architectures/built.zig");
+
+test "gliner boundary native planned encoder states match the eager native encoder on the pinned small checkpoint" {
+    try built_architectures.skipUnless(.gliner);
+    const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const path = try std.fs.path.join(a, &.{ directory, "model.safetensors" });
+    defer a.free(path);
+    var weights = parity.TensorFixture{ .allocator = a, .reader = try @import("../../models/safetensors.zig").MMapReader.openFileAbsolute(a, path) };
+    defer weights.deinit();
+    const read = @import("../../util/c_file.zig").readFile;
+    const config_path = try std.fs.path.join(a, &.{ directory, "config.json" });
+    defer a.free(config_path);
+    const config_bytes = try read(a, config_path);
+    defer a.free(config_bytes);
+    const encoder_path = try std.fs.path.join(a, &.{ directory, "encoder_config", "config.json" });
+    defer a.free(encoder_path);
+    const encoder_bytes = try read(a, encoder_path);
+    defer a.free(encoder_bytes);
+    const config = try model.parseConfig(a, config_bytes, encoder_bytes);
+    const tokenizer_path = try std.fs.path.join(a, &.{ directory, "tokenizer.json" });
+    defer a.free(tokenizer_path);
+    const tokenizer_bytes = try read(a, tokenizer_path);
+    defer a.free(tokenizer_bytes);
+    const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(a, tokenizer_bytes);
+    defer tokenizer.tokenizer().deinitTokenizer();
+    var store = try weights.loadWeights();
+    defer store.deinitOwned();
+    var backend = native.NativeCompute.init(a, &store, null);
+    defer backend.deinit();
+    const cb = backend.computeBackend();
+    var schema = try @import("../../pipelines/extraction_schema.zig").compile(a, "{\"entities\":[\"person\",\"organization\",\"location\"]}", .{});
+    defer schema.deinit();
+    const texts = [_][]const u8{
+        "Tim Cook visited Berlin.",
+        "Ada Lovelace worked with Charles Babbage in London on the Analytical Engine, and her notes were published in 1843 by Richard Taylor.",
+    };
+    for (texts) |text| {
+        var prepared = try @import("../../pipelines/gliner_boundary_processor.zig").prepare(a, tokenizer.tokenizer(), &.{.{ .text = text, .schema = &schema }}, .{});
+        defer prepared.deinit();
+        var eager = try cpu_engine.encodeNative(&cb, a, &config, &prepared, .{});
+        defer eager.deinit();
+        var planned = try engine.encodeDevice(&cb, a, &config, &prepared, .{});
+        defer planned.deinit();
+        const states = try cb.toFloat32(planned.text_states, a);
+        defer a.free(states);
+        try std.testing.expectEqual(eager.text_states.len, states.len);
+        var largest: f32 = 0;
+        for (eager.text_states, states) |expected, actual| largest = @max(largest, @abs(expected - actual));
+        const queries = try cb.toFloat32(planned.query_states.?, a);
+        defer a.free(queries);
+        for (eager.query_states, queries) |expected, actual| largest = @max(largest, @abs(expected - actual));
+        std.debug.print("native boundary encoder: tokens={d} largest state difference={e}\n", .{ prepared.input_ids.len, largest });
+        try std.testing.expect(largest <= 1e-4);
     }
 }

@@ -52,7 +52,7 @@ To reproduce the GPU projection checks with PyTorch and safetensors installed, r
 
 ```sh
 (cd zig/pkg/inference && zig build tile-kernel-codegen -- --check)
-python3 zig/pkg/inference/scripts/regen_cuda_standalone.py --family routed_block_scaled_matvec_sm120
+python3 zig/pkg/inference/scripts/regen_cuda_standalone.py --family routed_block_scaled_matvec
 python3 zig/pkg/inference/scripts/regen_cuda_standalone.py --family dense_bf16_matvec
 python3 zig/pkg/inference/scripts/qwen4/check_nvfp4.py --model "$MODEL_DIR"
 ```

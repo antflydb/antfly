@@ -78,6 +78,9 @@ pub fn requiresRestoreSingleAudienceBinding(bytes: []const u8) bool {
 
 pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
+    // A signed settlement still needs its own higher apply and replay
+    // floor. A malformed or oversized envelope never selects a lower one.
+    if (requiresMarker(bytes, "settle_lost_native")) return protocol.lost_native_settlement_version;
     return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) @import("hybrid_proof.zig").Policy.sql_binding.version() else protocol.sql_relation_persistence_version;
 }
 
@@ -85,18 +88,30 @@ pub fn requiresHybridIndexDelivery(bytes: []const u8) bool {
     return requiresMarker(bytes, "@index-delivery");
 }
 
+/// Index and schema receipts share the initialized physical image proof.
+/// A standalone owner or a null pin does not require that decoder.
+pub fn requiresNativeOwnerPin(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_pin");
+}
+
 pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
+    if (requiresNativeOwnerPin(bytes)) return protocol.index_command_fence_version;
     return if (requiresHybridIndexDelivery(bytes)) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaIndexDelivery(bytes)) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
 }
 
 pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
+    if (requiresNativeOwnerPin(bytes)) return protocol.index_command_fence_version;
     return if (requiresMarker(bytes, "@index-owner-ack")) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaPrefix(bytes)) protocol.quepaxa_index_receipt_version else protocol.index_publication_head_version;
 }
 
 pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_restore_mldsa87");
+}
+
+pub fn requiresNativeDropSettlement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_drop_settlement");
 }
 
 test "restore staging metadata selector finds singleton audience bindings" {
@@ -180,8 +195,55 @@ pub fn requiresScopeRetirementAuthority(bytes: []const u8) bool {
         requiresMarker(bytes, "document_source") or requiresMarker(bytes, "document_schema_digest");
 }
 
+// Decoder admission is on the conditional write path. Scan even a large
+// restore plan once for this whole family, including escaped field names.
+const PersistenceField = enum {
+    native_retired,
+    native_retirements,
+    native_participant,
+    schema_only,
+    sql_persistence,
+    sql_temporary_owner,
+    native_pin,
+    native_reset,
+    native_empty_source,
+    native_empty_install,
+    native_loss_generations,
+    lost_generation,
+    temporary_owner,
+    native_loss_requested,
+    native_losses,
+    native_loss,
+    reserve_lost_temporary,
+    source_lost,
+    temporary_abandonment,
+    reserve_abandoned_temporary,
+    native_empty_origin,
+    schema_only_snapshot,
+    native_empty_acceptance,
+    install_native_empty,
+    image_attempt,
+    reserve_empty,
+    initialized_empty,
+    retire_unpublished,
+    unpublished_retirement,
+    recovery_capture,
+};
+
 pub fn requiresSqlRelationPersistence(bytes: []const u8) bool {
-    return requiresMarker(bytes, "native_retired") or requiresMarker(bytes, "native_retirements") or requiresMarker(bytes, "native_participant") or requiresMarker(bytes, "schema_only") or requiresMarker(bytes, "sql_persistence") or requiresMarker(bytes, "sql_temporary_owner") or requiresMarker(bytes, "native_pin") or requiresMarker(bytes, "native_reset") or requiresMarker(bytes, "native_empty_source") or requiresMarker(bytes, "native_empty_install") or requiresMarker(bytes, "native_loss_generations") or requiresMarker(bytes, "lost_generation") or requiresMarker(bytes, "temporary_owner") or requiresMarker(bytes, "native_loss_requested") or requiresMarker(bytes, "native_losses") or requiresMarker(bytes, "native_loss") or requiresMarker(bytes, "reserve_lost_temporary") or requiresMarker(bytes, "source_lost") or requiresMarker(bytes, "temporary_abandonment") or requiresMarker(bytes, "reserve_abandoned_temporary") or requiresMarker(bytes, "native_empty_origin") or requiresMarker(bytes, "schema_only_snapshot") or requiresMarker(bytes, "native_empty_acceptance") or requiresMarker(bytes, "install_native_empty") or requiresMarker(bytes, "image_attempt") or requiresMarker(bytes, "reserve_empty") or requiresMarker(bytes, "initialized_empty") or requiresMarker(bytes, "retire_unpublished") or requiresMarker(bytes, "unpublished_retirement") or requiresMarker(bytes, "recovery_capture");
+    const found = nonNullFields(PersistenceField, bytes) orelse return true;
+    return found.count() != 0;
+}
+
+test "SQL relation persistence projection checks every field and fails closed" {
+    inline for (comptime std.meta.tags(PersistenceField).*) |field| {
+        const prefix = "{\"plan\":[{\"" ++ @tagName(field) ++ "\":";
+        try std.testing.expect(requiresSqlRelationPersistence(prefix ++ "false}]}"));
+        try std.testing.expect(!requiresSqlRelationPersistence(prefix ++ "null}]}"));
+    }
+    try std.testing.expect(requiresSqlRelationPersistence("{\"sql_\\u0070ersistence\":{}}"));
+    try std.testing.expect(requiresSqlRelationPersistence("{\"sql_persistence\":null}{}"));
+    try std.testing.expect(!requiresSqlRelationPersistence("{\"note\":\"sql_persistence\",\"native_pin\":null}"));
 }
 
 pub fn requiresSqlNotifications(bytes: []const u8) bool {
@@ -330,6 +392,22 @@ pub fn requiresSchemaCommandFence(bytes: []const u8) bool {
     return requiresMarker(bytes, "schema_command_fence");
 }
 
+/// Both the Begin envelope and its retained plan are JSON. A user schema
+/// stored as an opaque string must not change the decoder requirement.
+pub fn requiresIndexCommandFence(bytes: []const u8) bool {
+    return requiresMarker(bytes, "index_command_fence");
+}
+
+/// Unscoped UNLOGGED plans also need voters that accept the table's
+/// initialized image as owner. Existing v1 reservations remain readable.
+pub fn requiresScopedIndexAdmission(bytes: []const u8) bool {
+    return requiresIndexCommandFence(bytes) or requiresMarker(bytes, "sql_persistence");
+}
+
+pub fn requiresIndexRetirement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "sql_index_retirement");
+}
+
 pub fn requiresSchemaValidationMldsa87(bytes: []const u8) bool {
     return requiresMarker(bytes, "schema_validation_mldsa87");
 }
@@ -377,6 +455,10 @@ pub const CatalogMarker = enum {
 pub const CatalogMarkers = std.EnumSet(CatalogMarker);
 
 pub fn catalogMarkers(bytes: []const u8) ?CatalogMarkers {
+    return nonNullFields(CatalogMarker, bytes);
+}
+
+fn nonNullFields(comptime Field: type, bytes: []const u8) ?std.EnumSet(Field) {
     if (bytes.len > 64 * 1024 * 1024) return null;
     var buffer: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
@@ -384,13 +466,13 @@ pub fn catalogMarkers(bytes: []const u8) ?CatalogMarkers {
     var scanner = std.json.Scanner.initCompleteInput(alloc, bytes);
     defer scanner.deinit();
     if ((scanner.peekNextTokenType() catch return null) != .object_begin) return null;
-    var result: CatalogMarkers = .empty;
-    walkCatalogMarkers(&scanner, alloc, 0, &result) catch return null;
+    var result: std.EnumSet(Field) = .empty;
+    walkFields(Field, &scanner, alloc, 0, &result) catch return null;
     if ((scanner.next() catch return null) != .end_of_document) return null;
     return result;
 }
 
-fn walkCatalogMarkers(scanner: *std.json.Scanner, alloc: std.mem.Allocator, depth: usize, result: *CatalogMarkers) !void {
+fn walkFields(comptime Field: type, scanner: *std.json.Scanner, alloc: std.mem.Allocator, depth: usize, result: *std.EnumSet(Field)) !void {
     if (depth >= 128) return error.InvalidMetadataTransitionEncoding;
     switch (try scanner.peekNextTokenType()) {
         .object_begin => {
@@ -398,24 +480,24 @@ fn walkCatalogMarkers(scanner: *std.json.Scanner, alloc: std.mem.Allocator, dept
             while (try scanner.peekNextTokenType() != .object_end) {
                 const key = try scanner.nextAllocMax(alloc, .alloc_if_needed, 1024);
                 const marker = switch (key) {
-                    .string => |value| std.meta.stringToEnum(CatalogMarker, value),
+                    .string => |value| std.meta.stringToEnum(Field, value),
                     .allocated_string => |value| blk: {
                         defer alloc.free(value);
-                        break :blk std.meta.stringToEnum(CatalogMarker, value);
+                        break :blk std.meta.stringToEnum(Field, value);
                     },
                     else => return error.InvalidMetadataTransitionEncoding,
                 };
                 if (marker) |name| if (try scanner.peekNextTokenType() != .null) {
                     result.insert(name);
                 };
-                try walkCatalogMarkers(scanner, alloc, depth + 1, result);
+                try walkFields(Field, scanner, alloc, depth + 1, result);
             }
             _ = try scanner.next();
         },
         .array_begin => {
             _ = try scanner.next();
             while (try scanner.peekNextTokenType() != .array_end) {
-                try walkCatalogMarkers(scanner, alloc, depth + 1, result);
+                try walkFields(Field, scanner, alloc, depth + 1, result);
             }
             _ = try scanner.next();
         },
@@ -477,15 +559,67 @@ pub fn requiresRestoreReservationOutcome(bytes: []const u8) bool {
 }
 
 pub fn requiresLogicalRelations(bytes: []const u8) bool {
-    return requiresMarker(bytes, "sql_relation_id") or requiresMarker(bytes, "logical_relation_id");
+    return relationFeatures(bytes).logical;
 }
 
 pub fn requiresSqlTableTriggers(bytes: []const u8) bool {
-    return requiresLogicalRelations(bytes) or requiresMarker(bytes, "sql_triggers") or requiresMarker(bytes, "trigger_handoff") or requiresMarker(bytes, "trigger_source_columns_digest") or requiresMarker(bytes, "routine_mappings") or requiresMarker(bytes, "routine_actor");
+    return relationFeatures(bytes).triggers;
+}
+
+pub const RelationFeatures = struct {
+    logical: bool,
+    triggers: bool,
+    type_retirement: bool,
+    refresh: bool,
+    materialized: bool,
+    population: bool,
+};
+
+pub fn relationFeatures(bytes: []const u8) RelationFeatures {
+    const Field = enum {
+        sql_relation_id,
+        logical_relation_id,
+        sql_triggers,
+        trigger_handoff,
+        trigger_source_columns_digest,
+        routine_mappings,
+        routine_actor,
+        type_retirement,
+        refresh_identity,
+        materialized_view,
+        sql_materialized_view_id,
+        materialized,
+        population,
+    };
+    const fields = nonNullFields(Field, bytes) orelse std.EnumSet(Field).full;
+    const logical = fields.contains(.sql_relation_id) or fields.contains(.logical_relation_id);
+    return .{
+        .logical = logical,
+        .triggers = logical or fields.contains(.sql_triggers) or fields.contains(.trigger_handoff) or
+            fields.contains(.trigger_source_columns_digest) or fields.contains(.routine_mappings) or fields.contains(.routine_actor),
+        .type_retirement = fields.contains(.type_retirement),
+        .refresh = fields.contains(.refresh_identity),
+        .materialized = fields.contains(.materialized_view) or fields.contains(.sql_materialized_view_id) or fields.contains(.materialized),
+        .population = fields.contains(.population),
+    };
 }
 
 pub fn requiresSqlTriggerFunction(bytes: []const u8) bool {
     return requiresSqlRoutine(bytes) and requiresMarker(bytes, "returns_trigger");
+}
+
+test "SQL logical relation projection preserves coexisting restore requirements" {
+    const features = relationFeatures(
+        \\{"targets":[{"table":{"sql_relation_id":12,"type_retirement":{}}},{"popul\u0061tion":{},"sql_materialized_view_id":1}],"refresh_identity":null}
+    );
+    try std.testing.expect(features.logical and features.triggers and features.type_retirement);
+    try std.testing.expect(features.materialized and features.population and !features.refresh);
+    const routine = relationFeatures(
+        \\{"routine_actor":{},"note":"sql_relation_id","population":null}
+    );
+    try std.testing.expect(routine.triggers and !routine.logical and !routine.population);
+    const invalid = relationFeatures("{");
+    try std.testing.expect(invalid.triggers and invalid.logical and invalid.type_retirement and invalid.refresh and invalid.materialized and invalid.population);
 }
 
 pub fn requiresSqlExtension(bytes: []const u8) bool {
@@ -596,6 +730,13 @@ pub fn requiresRetirementRetry(bytes: []const u8) bool {
     return bytes.len != 0 and requiresMarker(bytes, "retry_generation");
 }
 
+pub fn retirementDecoderVersion(table: anytype) u16 {
+    const protocol = @import("topology_protocol.zig");
+    if (table.relational_retirement_json.len == 0) return 0;
+    if (table.sql_persistence != null) return protocol.index_command_fence_version;
+    return if (requiresRetirementRetry(table.relational_retirement_json)) protocol.relational_retirement_retry_version else 0;
+}
+
 fn requiresMarker(bytes: []const u8, comptime marker: []const u8) bool {
     return requiresMarkerProjection(bytes, marker, .marker);
 }
@@ -702,7 +843,20 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             return .none;
                         }
                         if (!std.mem.eql(u8, name, marker_name)) return .none;
-                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87") or std.mem.eql(u8, marker_name, "logical_collection_mldsa87") or std.mem.eql(u8, marker_name, "logical_capture_mldsa87") or std.mem.eql(u8, marker_name, "schema_validation_mldsa87")) .present else .non_null;
+                        // Earlier messages omit these fields. Even an explicit
+                        // null requires a reader that recognizes the new key.
+                        inline for (.{
+                            "sql_binding_mldsa87",
+                            "boot_mldsa87",
+                            "logical_collection_mldsa87",
+                            "logical_capture_mldsa87",
+                            "schema_validation_mldsa87",
+                            "index_command_fence",
+                            "sql_index_retirement",
+                            "settle_lost_native",
+                            "native_drop_settlement",
+                        }) |field| if (comptime std.mem.eql(u8, marker_name, field)) return .present;
+                        return .non_null;
                     }
                 };
                 const marker = switch (key) {

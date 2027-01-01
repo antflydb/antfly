@@ -305,6 +305,7 @@ const ByteTokenizer = struct {
 };
 
 test "Qwen4 image geometry matches the default smart-resize bounds" {
+    try built_architectures.skipUnless(.qwen4);
     const bytes = @embedFile("../models/testdata/lightonocr3/invoice.png");
     const geometry = try imageGeometry(bytes);
     try std.testing.expect(geometry.grid_x % spatial_merge == 0);
@@ -320,6 +321,7 @@ test "Qwen4 image geometry matches the default smart-resize bounds" {
 }
 
 test "Qwen4 buildPrompt expands one placeholder per merged visual token between vision_start/vision_end" {
+    try built_architectures.skipUnless(.qwen4);
     const allocator = std.testing.allocator;
     var byte_tokenizer = ByteTokenizer{};
     const image_bytes = @embedFile("../models/testdata/lightonocr3/invoice.png");
@@ -358,3 +360,5 @@ test "Qwen4 buildPrompt expands one placeholder per merged visual token between 
     const merged_w = geometry.grid_x / spatial_merge;
     if (merged_w > 1) try std.testing.expectEqual(base + 1, prepared.plan.axis(2)[span.token_offset + 1]);
 }
+
+const built_architectures = @import("built.zig");

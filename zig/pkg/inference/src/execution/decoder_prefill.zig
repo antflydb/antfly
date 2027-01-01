@@ -644,6 +644,10 @@ pub const ChunkCursor = struct {
     pending: ?Attempt = null,
     plan_decision: PlanDecision = .none,
     uncoalesced_chunk_size: usize = 0,
+    /// The next chunk takes at least this many rows (a run of rows that must
+    /// prefill together, longer than the chunk size); `next` clears it.
+    /// Ignored under an admitted plan.
+    widen_rows: usize = 0,
 
     pub const Selection = struct {
         configured_plan: ?Plan = null,
@@ -741,7 +745,14 @@ pub const ChunkCursor = struct {
         const chunk = if (self.options.admitted_plan) |plan| blk: {
             if (self.plan_index >= plan.chunks.len) return error.InvalidPrefillChunkPlan;
             break :blk plan.chunks[self.plan_index];
-        } else Chunk{ .rows = @max(@min(self.current_chunk_size, decoder_routes.schedulerChunkForPrefillIteration(scheduler_chunk, self.current_chunk_size, self.options.first_token_coalesced)), 1) };
+        } else unplanned: {
+            var rows = @max(@min(self.current_chunk_size, decoder_routes.schedulerChunkForPrefillIteration(scheduler_chunk, self.current_chunk_size, self.options.first_token_coalesced)), 1, self.widen_rows);
+            // A one-row last chunk would attend as a decode step does: leave
+            // it two rows (`PrefillChunkPlan.init` does the same).
+            if (self.widen_rows == 0 and rows > 2 and self.options.query_tokens - self.processed == rows + 1) rows -= 1;
+            break :unplanned Chunk{ .rows = rows };
+        };
+        self.widen_rows = 0;
         const proposed = std.math.add(usize, self.processed, chunk.rows) catch return error.InvalidPrefillChunkState;
         const end = @min(self.options.query_tokens, proposed);
         if (self.options.admitted_plan != null and end - self.processed != chunk.rows) return error.InvalidPrefillChunkPlan;
@@ -1051,19 +1062,13 @@ pub const EmbeddingPromptPlan = struct {
 const compiled_embedding_chunk_limit = 512;
 
 pub fn firstTokenEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN", true);
+    return true;
 }
 pub fn greedyTokenEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_GREEDY_TOKEN", true);
+    return true;
 }
 pub fn firstTokenCoalesceLimit() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS") orelse 2048;
-}
-
-/// Whether a prefill chunk runs as one command frame (see
-/// `decoder_step_executor.Executor.forward`).
-fn prefillFrameEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_FRAME", true);
+    return 2048;
 }
 
 const PreparedEmbeddingOutput = decoder_routes.PrefillOutputIntent;
@@ -1094,7 +1099,7 @@ pub const Runtime = struct {
         if (exact and ((if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(context.cb) == null else true) or context.kv_dtype != .f16 or
             model.family != .gemma or !model.usesGemma4Channels() or !fit_probe or !typed or
             request.has_draft or request.has_prompt_cache or request.capture_hidden or request.prefilled_tokens != 0 or
-            request.prompt_tokens > 32768 or !self.state.isPaged() or request.selected_kv or decoder_forward.cudaReplayLastLogitsEnabled()))
+            request.prompt_tokens > 32768 or !self.state.isPaged() or request.selected_kv or gpt_arch.cudaDecodeGraphReplayPrefersGraph(context.cb)))
             return error.UnsupportedCompactionQueryRoute;
         const cuda_greedy = !request.checkpoint and !fit_probe and
             (!request.execution_serialized or !request.scheduler_peers) and
@@ -1188,7 +1193,7 @@ pub const Runtime = struct {
         // already active is left to its owner, and a host readback inside
         // the chunk flushes the frame first.
         const cb = self.forward.context.cb;
-        const frame_eligible = prefillFrameEnabled() and cb.traits().command_frames;
+        const frame_eligible = cb.traits().command_frames;
         const framed = if (frame_eligible) cb.decoderRuntimeBeginFrame() catch false else false;
         if (framed) cb.decoderRuntimeSetActiveFrameRegime(.prefill) catch {};
         errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
@@ -1229,8 +1234,7 @@ pub const Runtime = struct {
         const output_intent = request.output_intent;
         const capture_last_hidden = request.capture_hidden;
         const model = self.forward.context.gpt_config;
-        const metal_e2b = self.forward.context.cb.kind() == .metal and model.isGemma4E2bDenseLayout();
-        const allow_shared_kv_prefill = request.shared_kv_pruning and (!metal_e2b or prefilled_tokens == 0);
+        const allow_shared_kv_prefill = request.shared_kv_pruning;
         const use_metal_target_last_logits = request.metal_target_last_logits;
         const prefer_cuda_direct_last_logits = request.cuda_direct_last_logits;
         const can_use_typed_prefill_outputs = request.typed_outputs;
@@ -1253,11 +1257,7 @@ pub const Runtime = struct {
         const shared_prefill = if (allow_shared_kv_prefill and
             !(self.forward.context.cb.kind() == .metal and request.prepared_metal_whole_prompt and output_intent != .kv_only) and
             (output_intent == .kv_only or output_intent == .last_logits or output_intent == .greedy_token))
-            gpt_arch.trySharedKvPrefill(self.forward.context.cb, allocator, model.*, chunk, total_chunk_end, &decode_context, output_intent) catch |err| {
-                if (metal_e2b and try retryAfterMemoryBudgetExceeded(&decode_runtime, chunk.len, request.attempted_chunk_size, &resized_chunk_size, request.allow_resize, err))
-                    return .{ .retry_chunk_size = resized_chunk_size };
-                return err;
-            }
+            try gpt_arch.trySharedKvPrefill(self.forward.context.cb, allocator, model.*, chunk, total_chunk_end, &decode_context, output_intent)
         else
             null;
         const metal_prepared: ?Output = if (shared_prefill == null and request.prepared_metal_whole_prompt)
@@ -1520,8 +1520,7 @@ pub const Runtime = struct {
             !request.has_prompt_cache and !request.prompt_cache_enabled and !request.has_draft and
             !request.speculation_requested and request.prefilled_tokens == 0 and self.state.total_tokens == 0 and
             self.state.sequence_id == null and self.state.isPaged() and self.state.kvSlidingWindowTokens() == null and
-            self.state.cudaPagedKvReplayCapacityTokens() == null and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RESERVE_PREFILL_KV", true))
+            self.state.cudaPagedKvReplayCapacityTokens() == null)
         {
             if (if (request.fresh_cuda_capacity) decoder_routes.cudaE4bPrefillKvCapacity(config, request.prompt_tokens, request.generated_tokens, if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.nativePrefillContextTokens(cb) orelse 32768 else 32768) else null) |capacity| {
                 var execution_scope = try self.setup_execution.acquireScope();
@@ -1530,7 +1529,7 @@ pub const Runtime = struct {
                 try self.state.reserveFreshCudaKvCapacity(capacity, limit);
                 std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, capacity });
             } else if (request.generated_tokens > 0 and decoder_storage.cudaWindowConfig(config) and
-                decoder_storage.cudaWindowEnabled() and !decoder_storage.slidingTrimForced())
+                true)
             {
                 // Admission budgets a global layer once at the request's
                 // length; growing it by doubling keeps every retired plane
@@ -1543,6 +1542,20 @@ pub const Runtime = struct {
                     std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, limit });
                 }
             }
+        } else if (cb.kind() == .cuda and self.forward.context.kv_dtype == .f16 and request.generated_tokens > 0 and
+            !request.has_prompt_cache and !request.prompt_cache_enabled and !request.has_draft and
+            !request.speculation_requested and request.prefilled_tokens == 0)
+        {
+            // A replayed request (`preparePagedReplay`) reserves its pages
+            // as its rows arrive, so without this its global layers grow by
+            // doubling through the prompt and keep every retired plane until
+            // the sequence is released: three times the request's KV at
+            // its peak. Reserving the last step's pages first gives each
+            // layer one allocation.
+            var execution_scope = try self.setup_execution.acquireScope();
+            defer if (execution_scope) |*scope| scope.deinit();
+            const reserved = try self.state.reserveFreshReplayKvCapacity(request.prompt_tokens + @as(usize, @intCast(request.generated_tokens)));
+            if (reserved != 0) std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d} source=replay", .{ request.prompt_tokens, reserved });
         }
         try self.resetRecurrentPrompt();
     }
@@ -1662,10 +1675,10 @@ pub const Runtime = struct {
             } else if (self.usesCompiledEmbeddings(request.route)) {
                 // The whole-model runtime takes the spans with each chunk.
                 debugGenerationStage("prefill visible spans on the compiled runtime count={d}", .{spans.len});
-            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.traits().attention_visible_spans) {
+            } else if (cb.traits().attention_visible_spans) {
                 // Each chunk's attention calls carry them (`DecodeContext.visible_spans`).
                 debugGenerationStage("prefill visible spans with each attention call count={d}", .{spans.len});
-            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
+            } else if (cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
                 spans_on_backend = true;
                 debugGenerationStage("prefill visible spans on backend count={d}", .{spans.len});
             } else {
@@ -1831,12 +1844,6 @@ pub const Runtime = struct {
                 var numerical = Forward{ .forward = self.forward };
                 owns_part = false;
                 return numerical.forwardPreparedEmbeddingsOutput(part, ids, end, &decode, request.plan.output_intent);
-            }
-            if (cb.kind() == .metal and count > 1) {
-                var framed = Forward{ .forward = self.forward };
-                if (try framed.tryMetalPreparedEmbeddingChunk(part, ids, end, &decode, .kv_only)) |_| {
-                    continue;
-                }
             }
             const ple = try gpt_arch.computePleVectors(cb, a, config, ids, part, count);
             defer if (ple) |value| cb.free(value);
@@ -2230,7 +2237,7 @@ pub const Forward = struct {
         // This tail is qualified with the owned native prefix program. The
         // legacy eager prepared decoder is not reset-stable for this route;
         // decline before embedding/PLE/KV work even when its flag is forced.
-        if (!capture_requested or !decoder_routes.cudaCapturedPrefillGreedyEnabled()) return null;
+        if (!capture_requested) return null;
         if (self.forward.context.cb.kind() != .cuda) return null;
         if (decode_context.attention_mode != .paged_prefill or decode_context.query_sequence_len != input_ids.len) return null;
 
@@ -2392,9 +2399,6 @@ pub const Forward = struct {
     ) !Output {
         var owns_input = true;
         defer if (owns_input) self.forward.context.cb.free(input_embeddings);
-        if (try self.tryMetalPreparedEmbeddingChunk(input_embeddings, ple_token_ids, seq_len, decode_context, intent)) |logits| {
-            return logits;
-        }
         if (intent.capturesHidden()) return error.MultimodalMtpPrefillUnavailable;
         const ple_vectors = try gpt_arch.computePleVectors(self.forward.context.cb, self.forward.context.allocator, self.forward.context.gpt_config.*, ple_token_ids, input_embeddings, ple_token_ids.len);
         defer if (ple_vectors) |vectors| self.forward.context.cb.free(vectors);
@@ -2404,80 +2408,6 @@ pub const Forward = struct {
         defer cb.free(hidden.hidden);
         const head = try gpt_arch.projectPrefillHead(cb, self.forward.context.allocator, self.forward.context.gpt_config.*, hidden, intent);
         return .{ .last_logits = head.last_logits, .greedy_token = head.greedy_token };
-    }
-
-    /// The planned Gemma prefill frame for a media prompt: the same route
-    /// the token-id prefill takes, fed with the prepared embeddings, so the
-    /// whole layer stack runs as one command buffer instead of one
-    /// submission per op. Null leaves the embeddings untouched for the
-    /// generic forward.
-    pub fn tryMetalPreparedEmbeddingChunk(
-        self: *Forward,
-        input_embeddings: ops.CT,
-        ple_token_ids: []const i64,
-        seq_len: usize,
-        provided_decode_context: *const gpt_arch.DecodeContext,
-        intent: PreparedEmbeddingOutput,
-    ) !?Output {
-        var current_decode_context = provided_decode_context.*;
-        try self.forward.context.bindDecoderCleanup(&current_decode_context);
-        const decode_context = &current_decode_context;
-        return @import("invocation_observation.zig").callContextOperation(&self.forward.context, .prefill, @This().tryMetalPreparedEmbeddingChunkUnobserved, .{ self, input_embeddings, ple_token_ids, seq_len, decode_context, intent });
-    }
-
-    fn tryMetalPreparedEmbeddingChunkUnobserved(
-        self: *Forward,
-        input_embeddings: ops.CT,
-        ple_token_ids: []const i64,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-        intent: PreparedEmbeddingOutput,
-    ) !?Output {
-        if (self.forward.context.cb.kind() != .metal) return null;
-        if (decode_context.attention_mode != .paged_prefill or decode_context.attn_or_mask != null) return null;
-        if (decode_context.total_sequence_len != seq_len or decode_context.query_sequence_len != ple_token_ids.len or
-            decode_context.kv_sequence_len != seq_len or decode_context.kv_position_offset != 0 or ple_token_ids.len > seq_len) return null;
-        const prepared = self.forward.context.cb.decoderRuntimePrepareOrReuseFamily(
-            self.forward.context.allocator,
-            self.forward.context.gpt_config.*,
-            seq_len,
-            self.forward.context.gpt_config.*.num_hidden_layers,
-        ) catch return null;
-        if (!prepared.prepared) return null;
-        const config = self.forward.context.gpt_config.*;
-        const shared_last = intent != .kv_only and
-            decoder_gated_runtime.metalSharedKvEmbeddingLastRowEligible(self.forward.context.cb, config, seq_len, decode_context);
-        const shared_rows = if (shared_last) try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
-            self.forward.context.cb,
-            self.forward.context.allocator,
-            config,
-            config.num_hidden_layers,
-            input_embeddings,
-            ple_token_ids,
-            seq_len,
-            decode_context,
-            .shared_last,
-        ) else null;
-        var rows = shared_rows orelse (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
-            self.forward.context.cb,
-            self.forward.context.allocator,
-            config,
-            config.num_hidden_layers,
-            input_embeddings,
-            ple_token_ids,
-            seq_len,
-            decode_context,
-            if (intent == .kv_only and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true)) .kv_only else .all,
-        )) orelse return null;
-        defer rows.deinit(self.forward.context.cb);
-        if (intent == .kv_only) return .{};
-        const last_hidden = try self.forward.context.cb.sliceRows2D(self.forward.context.allocator, rows.final_hidden, rows.rows - 1, 1, self.forward.context.gpt_config.*.hidden_size);
-        var owns_last_hidden = true;
-        defer if (owns_last_hidden) self.forward.context.cb.free(last_hidden);
-        const head = try gpt_arch.projectPrefillHead(self.forward.context.cb, self.forward.context.allocator, self.forward.context.gpt_config.*, .{ .hidden = last_hidden, .total_rows = 1 }, intent);
-        debugGenerationStage("multimodal prefill metal_prepared_frame rows={d}", .{rows.rows});
-        if (intent.capturesHidden()) owns_last_hidden = false;
-        return .{ .last_logits = head.last_logits, .greedy_token = head.greedy_token, .last_hidden = if (intent.capturesHidden()) last_hidden else null, .last_hidden_rows = if (intent.capturesHidden()) 1 else 0 };
     }
 };
 pub fn retryAfterMemoryBudgetExceeded(
@@ -3390,7 +3320,6 @@ test "positioned request cancellation preserves actual Native prefix and state b
             const retained = try cb.toFloat32(prefix.?, a);
             defer a.free(retained);
             try std.testing.expectEqualSlices(f32, values, retained);
-            try std.testing.expectEqual(@as(u64, 0), request.executor.lighton_graph_attempts);
             try std.testing.expectEqual(@as(usize, 0), request.executor.tail_steps);
         }
     };

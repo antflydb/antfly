@@ -184,6 +184,7 @@ fn metaI32(view: gguf_metadata.View, key: []const u8) ?i32 {
 // -- Tests --
 
 test "parse t5 config" {
+    try built_architectures.skipUnless(.t5);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "t5", "d_model": 512, "d_kv": 64, "d_ff": 2048, "num_heads": 8, "num_layers": 6, "vocab_size": 32128}
@@ -197,6 +198,7 @@ test "parse t5 config" {
 }
 
 test "parse mt5 config" {
+    try built_architectures.skipUnless(.t5);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "mt5", "d_model": 768, "num_layers": 12, "num_decoder_layers": 12}
@@ -208,6 +210,7 @@ test "parse mt5 config" {
 }
 
 test "parse t5v1.1 gated config" {
+    try built_architectures.skipUnless(.t5);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "t5", "feed_forward_proj": "gated-gelu", "d_model": 512}
@@ -217,6 +220,7 @@ test "parse t5v1.1 gated config" {
 }
 
 test "isT5Model" {
+    try built_architectures.skipUnless(.t5);
     try std.testing.expect(isT5Model("t5"));
     try std.testing.expect(isT5Model("mt5"));
     try std.testing.expect(isT5Model("longt5"));
@@ -224,6 +228,7 @@ test "isT5Model" {
 }
 
 test "parse t5 gguf metadata" {
+    try built_architectures.skipUnless(.t5);
     const allocator = std.testing.allocator;
     const writer = @import("../gguf/writer.zig");
     const metadata = [_]gguf_format.MetadataEntry{
@@ -254,3 +259,5 @@ test "parse t5 gguf metadata" {
     try std.testing.expectEqual(@as(u32, 10), config.effectiveDecoderLayers());
     try std.testing.expect(config.is_gated_act);
 }
+
+const built_architectures = @import("../architectures/built.zig");

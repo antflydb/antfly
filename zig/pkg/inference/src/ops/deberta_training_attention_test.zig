@@ -190,6 +190,7 @@ fn expectClose(expected: []const f32, actual: []const f32, absolute: f32, relati
 }
 
 test "replay DeBERTa training attention scalar five VJPs tails and masked rows" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     for ([_]u32{ 1, 7, 17, 131 }) |sequence| {
         for ([_]f32{ 0, 0.1, 0.125 }) |probability| {
@@ -219,6 +220,7 @@ test "replay DeBERTa training attention scalar five VJPs tails and masked rows" 
 }
 
 test "replay DeBERTa training attention exact counter masks and high limbs" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     for ([_]f32{ 0, 0.1, 0.125 }) |probability| {
         var fixture = try Fixture.init(a, 17, probability);
@@ -252,6 +254,7 @@ fn objective(a: Allocator, fixture: Fixture, options: attention.Options) !f64 {
 }
 
 test "replay DeBERTa training attention independent central finite differences" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     var fixture = try Fixture.init(a, 5, 0.125);
     defer fixture.deinit();
@@ -278,6 +281,7 @@ test "replay DeBERTa training attention independent central finite differences" 
 }
 
 test "replay DeBERTa training attention plan has no quadratic allocation" {
+    try built_architectures.skipUnless(.deberta);
     const base = attention.Attrs{ .batch = 1, .seq_len = 512, .num_heads = 1, .head_dim = 64, .relative_rows = 512, .dropout_probability = 0.1, .dropout_stream_id = 3 };
     const short = try attention.plan(base, .{});
     var long_attrs = base;
@@ -306,6 +310,7 @@ test "replay DeBERTa training attention plan has no quadratic allocation" {
 }
 
 test "replay DeBERTa training attention malformed control alias and finite admission" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     var fixture = try Fixture.init(a, 5, 0.1);
     defer fixture.deinit();
@@ -338,6 +343,7 @@ test "replay DeBERTa training attention malformed control alias and finite admis
 }
 
 test "replay DeBERTa training attention owned OOM cancellation exact scratch and retry" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     var fixture = try Fixture.init(a, 7, 0.125);
     defer fixture.deinit();
@@ -437,6 +443,7 @@ fn backendCase(a: Allocator, fixture: Fixture) !void {
 }
 
 test "replay DeBERTa training attention native hooks retain physical i32 and views through OOM" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     var fixture = try Fixture.init(a, 5, 0.125);
     defer fixture.deinit();
@@ -444,6 +451,7 @@ test "replay DeBERTa training attention native hooks retain physical i32 and vie
 }
 
 test "replay DeBERTa training attention native hooks reject unsupported types and absent profile" {
+    try built_architectures.skipUnless(.deberta);
     const native_compute = @import("native_compute.zig");
     const a = std.testing.allocator;
     var fixture = try Fixture.init(a, 7, 0.1);
@@ -495,3 +503,5 @@ test "replay DeBERTa training attention native hooks reject unsupported types an
     const retry = try cb.debertaTrainingAttentionBackwardV1(qkv, r, words, dout, fixture.attrs);
     cb.free(retry);
 }
+
+const built_architectures = @import("../architectures/built.zig");

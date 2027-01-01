@@ -125,7 +125,9 @@ pub const source_4 =
         \\kernel void antfly_apply_rms_norm_add_scale_rows(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]], uint tpg [[threads_per_threadgroup]]) {
         \\    if (row >= p.rows) return; antfly_rms_norm_tree<true, true>(input, weight, residual, output, shmem, row * p.hidden_size, p.hidden_size, p.eps, p.scale, tid, tpg);
         \\}
-        \\kernel void antfly_apply_rms_norm_add_scale_simd4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
+        \\// One row of (residual + rms_norm(input) * weight) * scale; the scale is
+        \\// a launch constant or, for a scale the device holds, read from a buffer.
+        \\inline void antfly_rms_norm_add_scale_simd4_row(device const float *input, device const float *weight, device const float *residual, device float *output, constant antfly_metal_apply_row_norm_scale_params &p, float scale, threadgroup float *shmem, uint tid, uint tpg, uint simd_group, uint simd_lane, uint row) {
         \\    if (row >= p.rows || p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;
         \\    uint base = row * p.hidden_size;
         \\    uint vectors = p.hidden_size >> 2u;
@@ -144,9 +146,15 @@ pub const source_4 =
         \\        float4 normalized = float4(rounded[i], rounded[i + 1u], rounded[i + 2u], rounded[i + 3u]);
         \\        float4 r = float4(residual[i], residual[i + 1u], residual[i + 2u], residual[i + 3u]);
         \\        float4 y = normalized + r;
-        \\        if (p.scale != 1.0f) y *= p.scale;
+        \\        if (scale != 1.0f) y *= scale;
         \\        output[i] = y.x; output[i + 1u] = y.y; output[i + 2u] = y.z; output[i + 3u] = y.w;
         \\    }
+        \\}
+        \\kernel void antfly_apply_rms_norm_add_scale_simd4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
+        \\    antfly_rms_norm_add_scale_simd4_row(input, weight, residual, output, p, p.scale, shmem, tid, tpg, simd_group, simd_lane, row);
+        \\}
+        \\kernel void antfly_apply_rms_norm_add_device_scale_simd4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], device const float *scale [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
+        \\    antfly_rms_norm_add_scale_simd4_row(input, weight, residual, output, p, scale[0], shmem, tid, tpg, simd_group, simd_lane, row);
         \\}
         \\
     );

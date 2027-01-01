@@ -227,6 +227,158 @@ static __device__ __forceinline__ void antfly_gated_pair_q4_0_i8_tile(
         }
     }
 }
+// A warp owns 16R rows by 8C columns of a Q8_0 weight in the tensor-core
+// layout: scales of every block, then the blocks' 32 values. Lane (n, s)
+// takes words s and 4 + s of column n's block (inputs 4s .. 4s + 3 and
+// 16 + 4s ..) and the two scales of columns 2s and 2s + 1, its sums.
+template <unsigned R, unsigned C>
+static __device__ __forceinline__ void antfly_dense_q8_0_i8_tile(
+    float *dst, const unsigned char *tiles, const unsigned char *weight, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    const unsigned lane = threadIdx.x & 31, n = lane >> 2, s = lane & 3;
+    unsigned col0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 8 * C;
+    if (col0 >= out_dim) return;
+    if (col0 + 8 * C > out_dim) col0 = out_dim - 8 * C;
+    const unsigned tile0 = blockIdx.x * R, row_tiles = (rows + 15) / 16, blocks = in_dim / 32;
+    const unsigned short *scales = reinterpret_cast<const unsigned short *>(weight);
+    const unsigned char *values = weight + (size_t)out_dim * blocks * 2;
+    const unsigned char *records[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r) records[r] = tiles + (size_t)min(tile0 + r, row_tiles - 1) * blocks * 576;
+    const unsigned *columns[C];
+    const unsigned *column_scales[C][2];
+#pragma unroll
+    for (unsigned c = 0; c < C; ++c) {
+        columns[c] = reinterpret_cast<const unsigned *>(values + (size_t)(col0 + c * 8 + n) * blocks * 32);
+        column_scales[c][0] = reinterpret_cast<const unsigned *>(scales + (size_t)(col0 + c * 8 + 2 * s) * blocks);
+        column_scales[c][1] = reinterpret_cast<const unsigned *>(scales + (size_t)(col0 + c * 8 + 2 * s + 1) * blocks);
+    }
+    float acc[R][C][4] = {};
+    for (unsigned kb = 0; kb < blocks; kb += 2) {
+        uint4 a[2][R];
+        float2 input_scale[2][R];
+#pragma unroll
+        for (unsigned step = 0; step < 2; ++step)
+#pragma unroll
+            for (unsigned r = 0; r < R; ++r) {
+                const unsigned char *record = records[r] + (size_t)(kb + step) * 576;
+                a[step][r] = reinterpret_cast<const uint4 *>(record)[lane];
+                input_scale[step][r] = reinterpret_cast<const float2 *>(record + 512)[n];
+            }
+#pragma unroll
+        for (unsigned c = 0; c < C; ++c) {
+            const unsigned *block = columns[c] + (size_t)kb * 8;
+            const unsigned lo[2] = {block[s], block[8 + s]}, hi[2] = {block[4 + s], block[12 + s]};
+            const unsigned even = column_scales[c][0][kb / 2], odd = column_scales[c][1][kb / 2];
+            const float scale[2][2] = {
+                {__half2float(__ushort_as_half((unsigned short)even)), __half2float(__ushort_as_half((unsigned short)odd))},
+                {__half2float(__ushort_as_half((unsigned short)(even >> 16))), __half2float(__ushort_as_half((unsigned short)(odd >> 16)))},
+            };
+#pragma unroll
+            for (unsigned step = 0; step < 2; ++step)
+#pragma unroll
+                for (unsigned r = 0; r < R; ++r) antfly_dense_q4_0_i8_step(acc[r][c], a[step][r], input_scale[step][r], lo[step], hi[step], scale[step]);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r)
+#pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned row = (tile0 + r) * 16 + half * 8 + n;
+            if (row >= rows) continue;
+#pragma unroll
+            for (unsigned c = 0; c < C; ++c) {
+                float *out = dst + (size_t)row * out_dim + col0 + c * 8 + 2 * s;
+                out[0] = acc[r][c][half * 2];
+                out[1] = acc[r][c][half * 2 + 1];
+            }
+        }
+}
+
+// One warp a record: route tile t, block k. Lane (n, s) takes words s and
+// s + 4 of rows n and n + 8 of the tile and the scales of row n (s = 0).
+extern "C" __global__ void antfly_routed_q8_1_records(unsigned char *records, const unsigned char *rows_q8_1, const unsigned *tags,
+                                                      unsigned tile_count, unsigned blocks, unsigned top_k, unsigned per_token) {
+    const unsigned lane = threadIdx.x & 31, record = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const unsigned t = record / blocks, k = record - t * blocks;
+    if (t >= tile_count) return;
+    const unsigned low = tags[t * 16 + lane / 4], high = tags[t * 16 + lane / 4 + 8], s = lane & 3;
+    uint4 w = make_uint4(0u, 0u, 0u, 0u);
+    float scale_low = 0.0f, scale_high = 0.0f;
+    if (low != 0xffffffffu) {
+        const unsigned row = per_token ? (low >> 8) / top_k : (low >> 8);
+        const unsigned char *b = rows_q8_1 + ((size_t)row * blocks + k) * 36;
+        w.x = reinterpret_cast<const unsigned *>(b + 4)[s];
+        w.z = reinterpret_cast<const unsigned *>(b + 4)[s + 4];
+        scale_low = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short *>(b)));
+    }
+    if (high != 0xffffffffu) {
+        const unsigned row = per_token ? (high >> 8) / top_k : (high >> 8);
+        const unsigned char *b = rows_q8_1 + ((size_t)row * blocks + k) * 36;
+        w.y = reinterpret_cast<const unsigned *>(b + 4)[s];
+        w.w = reinterpret_cast<const unsigned *>(b + 4)[s + 4];
+        scale_high = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short *>(b)));
+    }
+    unsigned char *out = records + ((size_t)t * blocks + k) * 576;
+    reinterpret_cast<uint4 *>(out)[lane] = w;
+    if (s == 0) reinterpret_cast<float2 *>(out + 512)[lane / 4] = make_float2(scale_low, scale_high);
+}
+
+// A warp owns R route tiles of one expert by 8C columns. All-padding
+// tiles take no products.
+template <unsigned R, unsigned C>
+static __device__ __forceinline__ void antfly_routed_q4_0_q8_1_records_tile(
+    float *dst, const unsigned char *records, const unsigned char *weight, const unsigned *tags, size_t expert_stride, unsigned blocks, unsigned out_dim) {
+    const unsigned lane = threadIdx.x & 31, n = lane >> 2, s = lane & 3;
+    const unsigned col0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 8 * C;
+    const unsigned tile0 = blockIdx.x * R, first = tags[tile0 * 16];
+    if (col0 >= out_dim || first == 0xffffffffu) return;
+    const unsigned char *bank = weight + (size_t)(first & 255u) * expert_stride;
+    bool live[R];
+    const unsigned char *rec[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+        live[r] = tags[(tile0 + r) * 16] != 0xffffffffu;
+        rec[r] = records + (size_t)(tile0 + r) * blocks * 576;
+    }
+    const unsigned *columns[C];
+#pragma unroll
+    for (unsigned c = 0; c < C; ++c) columns[c] = reinterpret_cast<const unsigned *>(bank + (size_t)(col0 + c * 8 + n) * blocks * 18);
+    float acc[R][C][4] = {};
+    for (unsigned kb = 0; kb < blocks; kb += 2) {
+        uint4 a[2][R];
+        float2 input_scale[2][R];
+#pragma unroll
+        for (unsigned step = 0; step < 2; ++step)
+#pragma unroll
+            for (unsigned r = 0; r < R; ++r) {
+                const unsigned char *record = rec[r] + (size_t)(kb + step) * 576;
+                a[step][r] = live[r] ? reinterpret_cast<const uint4 *>(record)[lane] : make_uint4(0u, 0u, 0u, 0u);
+                input_scale[step][r] = live[r] ? reinterpret_cast<const float2 *>(record + 512)[n] : make_float2(0.0f, 0.0f);
+            }
+#pragma unroll
+        for (unsigned c = 0; c < C; ++c) {
+            const AntflyQ4BlockPair w = antfly_dense_q4_0_block_pair(columns[c] + (size_t)(kb / 2) * 9, s);
+#pragma unroll
+            for (unsigned step = 0; step < 2; ++step)
+#pragma unroll
+                for (unsigned r = 0; r < R; ++r)
+                    if (live[r]) antfly_dense_q4_0_i8_step(acc[r][c], a[step][r], input_scale[step][r], w.lo[step], w.hi[step], w.scale[step]);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r)
+#pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned tag = tags[(tile0 + r) * 16 + half * 8 + n];
+            if (tag == 0xffffffffu) continue;
+#pragma unroll
+            for (unsigned c = 0; c < C; ++c) {
+                float *out = dst + (size_t)(tag >> 8) * out_dim + col0 + c * 8 + 2 * s;
+                out[0] = acc[r][c][half * 2];
+                out[1] = acc[r][c][half * 2 + 1];
+            }
+        }
+}
 extern "C" __global__ void antfly_dense_q4_0_i8_projection_m16n32(
     float *dst, const unsigned char *tiles, const unsigned char *weight, unsigned rows, unsigned in_dim, unsigned out_dim) {
     antfly_dense_q4_0_i8_tile<1, 4>(dst, tiles, weight, rows, in_dim, out_dim);
@@ -256,4 +408,28 @@ extern "C" __global__ void antfly_gated_pair_q4_0_i8_row_tiles_m64(
     unsigned char *dst, const unsigned char *tiles, const unsigned char *gate, const unsigned char *up,
     unsigned rows, unsigned in_dim, unsigned out_dim, unsigned activation) {
     antfly_gated_pair_q4_0_i8_tile<4>(dst, tiles, gate, up, rows, in_dim, out_dim, activation);
+}
+extern "C" __global__ void antfly_dense_q8_0_i8_projection_m16n32(
+    float *dst, const unsigned char *tiles, const unsigned char *weight, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    antfly_dense_q8_0_i8_tile<1, 4>(dst, tiles, weight, rows, in_dim, out_dim);
+}
+extern "C" __global__ void antfly_dense_q8_0_i8_projection_m32n32(
+    float *dst, const unsigned char *tiles, const unsigned char *weight, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    antfly_dense_q8_0_i8_tile<2, 4>(dst, tiles, weight, rows, in_dim, out_dim);
+}
+extern "C" __global__ void antfly_dense_q8_0_i8_projection_m48n64(
+    float *dst, const unsigned char *tiles, const unsigned char *weight, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    antfly_dense_q8_0_i8_tile<3, 8>(dst, tiles, weight, rows, in_dim, out_dim);
+}
+extern "C" __global__ void antfly_dense_q8_0_i8_projection_m64n48(
+    float *dst, const unsigned char *tiles, const unsigned char *weight, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    antfly_dense_q8_0_i8_tile<4, 6>(dst, tiles, weight, rows, in_dim, out_dim);
+}
+extern "C" __global__ void antfly_dense_q8_0_i8_projection_m80n32(
+    float *dst, const unsigned char *tiles, const unsigned char *weight, unsigned rows, unsigned in_dim, unsigned out_dim) {
+    antfly_dense_q8_0_i8_tile<5, 4>(dst, tiles, weight, rows, in_dim, out_dim);
+}
+extern "C" __global__ void antfly_routed_q4_0_q8_1_records_m32n128(
+    float *dst, const unsigned char *records, const unsigned char *weight, const unsigned *tags, size_t expert_stride, unsigned blocks, unsigned out_dim) {
+    antfly_routed_q4_0_q8_1_records_tile<2, 16>(dst, records, weight, tags, expert_stride, blocks, out_dim);
 }

@@ -722,14 +722,17 @@ pub const AntflyClient = struct {
     /// Compare each observation with the accepted job, including after a
     /// worker change. A new attempt may advance without changing admission.
     pub fn verifyRestoreProgress(initial: openapi.types.RestoreJob, observed: openapi.types.RestoreJob) !void {
-        if (!std.mem.eql(u8, initial.job_id, observed.job_id)) return error.InvalidRestoreResponse;
-        const policy = initial.destination_primary_key_policy_id orelse return;
-        try verifyDestinationPolicy(policy, observed);
-        if (!std.mem.eql(u8, initial.backup_id, observed.backup_id) or
+        if (!std.mem.eql(u8, initial.job_id, observed.job_id) or
+            !std.mem.eql(u8, initial.backup_id, observed.backup_id) or
             !std.mem.eql(u8, initial.scope, observed.scope) or
             !std.mem.eql(u8, initial.table_name orelse "", observed.table_name orelse "") or
             !std.mem.eql(u8, initial.idempotency_key orelse "", observed.idempotency_key orelse ""))
             return error.InvalidRestoreResponse;
+        const policy = initial.destination_primary_key_policy_id orelse {
+            if (observed.destination_primary_key_policy_id != null) return error.RestoreDestinationKeyPolicyMismatch;
+            return;
+        };
+        try verifyDestinationPolicy(policy, observed);
         if (initial.manifest_policy_generation != observed.manifest_policy_generation)
             return error.RestoreManifestPolicyMismatch;
         inline for (native_digests ++ .{"manifest_repository_id"}) |name| {
@@ -781,7 +784,30 @@ pub const AntflyClient = struct {
     /// Returns the restore status response without converting non-success
     /// statuses so callers can honor the endpoint's retry contract.
     pub fn getRestoreJobResponse(self: *AntflyClient, job_id: []const u8) !openapi.ApiResponse(openapi.types.RestoreJob) {
-        var resp = try self.inner.getRestoreJob(job_id);
+        return checkedRestoreJob(job_id, try self.inner.getRestoreJob(job_id));
+    }
+
+    /// Keep the same single-request and identity checks as getRestoreJobResponse
+    /// while bounding a waiter's HTTP request by the remaining poll budget.
+    pub fn getRestoreJobResponseWithTimeout(self: *AntflyClient, job_id: []const u8, timeout_ms: u64) !openapi.ApiResponse(openapi.types.RestoreJob) {
+        if (timeout_ms == 0) return error.Timeout;
+        const encoded = try httpx.PercentEncoding.encode(self.allocator, job_id);
+        defer self.allocator.free(encoded);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore/jobs/{s}", .{ self.inner.base_url, encoded });
+        defer self.allocator.free(url);
+        const headers: ?[]const [2][]const u8 = if (self.inner.auth_header) |*header| @as(*const [1][2][]const u8, header) else null;
+        var raw = try self.inner.http.get(url, .{
+            .headers = headers,
+            .timeout_ms = timeout_ms,
+            .max_retries = 0,
+            .follow_redirects = false,
+            .cookies_enabled = false,
+        });
+        return checkedRestoreJob(job_id, try openapi.ApiResponse(openapi.types.RestoreJob).fromResponse(self.allocator, &raw));
+    }
+
+    fn checkedRestoreJob(job_id: []const u8, response: openapi.ApiResponse(openapi.types.RestoreJob)) !openapi.ApiResponse(openapi.types.RestoreJob) {
+        var resp = response;
         errdefer resp.deinit();
         if (resp.data) |parsed| {
             if (!std.mem.eql(u8, parsed.value.job_id, job_id)) return error.InvalidRestoreResponse;

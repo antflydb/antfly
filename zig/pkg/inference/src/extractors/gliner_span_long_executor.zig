@@ -36,6 +36,7 @@ fn planningLimits(options: executor.Options) @import("../models/gliner_span_wind
 }
 
 test "span window limits remain model scoped" {
+    try built_architectures.skipUnless(.gliner);
     const generic = planningLimits(.{ .max_sequences_per_item = 128, .max_request_tokens = 200000 });
     try std.testing.expectEqual(@as(usize, 128), generic.max_windows);
     try std.testing.expectEqual(@as(usize, 200000), generic.max_request_tokens);
@@ -270,7 +271,7 @@ fn extractWindows(cb: *const compute.ComputeBackend, a: A, config: executor.Enco
         defer cb.free(hidden);
         return core.runFromHidden(cb, a, hidden, config.hiddenSize(), batches[0].samples[0], &item.compiled, options, head_options);
     }
-    if (config != .deberta or batches.len == 0 or batches.len > 8) return error.InvalidExtractionInput;
+    if (std.meta.activeTag(config) != .deberta or batches.len == 0 or batches.len > 8) return error.InvalidExtractionInput;
     var sequence_length: usize = 0;
     for (batches) |batch| sequence_length = @max(sequence_length, batch.samples[0].input_ids.len);
     if (sequence_length == 0 or sequence_length > 512) return error.InvalidExtractionInput;
@@ -307,6 +308,7 @@ fn copyRelations(a: A, input: []const pipeline.Relation) ![]pipeline.Relation {
 }
 
 test "windowed relation copies own names and endpoints" {
+    try built_architectures.skipUnless(.gliner);
     var output = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer output.deinit();
     var source = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -326,3 +328,5 @@ test "windowed relation copies own names and endpoints" {
     try std.testing.expectEqualStrings("Alice", copied[0].head.text);
     try std.testing.expectEqualStrings("Antfly", copied[0].tail.text);
 }
+
+const built_architectures = @import("../architectures/built.zig");

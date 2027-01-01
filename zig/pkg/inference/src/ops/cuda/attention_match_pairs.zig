@@ -172,10 +172,12 @@ pub const Plan = struct {
         };
     }
 };
+/// Set only by the `qualify-resident-decode` study tool: serving never
+/// compacts resident KV by attention matching.
+pub var study_mode: ?Mode = null;
+
 pub fn requested(g: Geometry, prefix: usize, capacity: usize, recent: usize) ?Plan {
-    const env = @import("antfly_platform").env;
-    const value = env.getenv("ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH") orelse return null;
-    const mode = std.meta.stringToEnum(Mode, value) orelse if (env.getenvBool("ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH")) Mode.auto else return null;
+    const mode = study_mode orelse return null;
     var plan = Plan.init(g, prefix, capacity, recent) orelse return null;
     plan.mode = mode;
     return plan;

@@ -26,6 +26,7 @@ const boundary_model = @import("../../models/gliner_boundary.zig");
 const head = @import("boundary_head.zig");
 
 test "gliner boundary Python parity typed relation proposals with ragged masks and caps" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const relations = @import("../../pipelines/gliner_boundary_relations.zig");
     const bytes = try fixtureBytes(a, "relations.json");
@@ -55,6 +56,7 @@ test "gliner boundary Python parity typed relation proposals with ragged masks a
 }
 
 test "gliner boundary Python parity rectangular assignment scipy tie profile" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const assignment = @import("../../pipelines/extraction_assignment.zig");
     const bytes = try fixtureBytes(a, "assignment.json");
@@ -217,6 +219,7 @@ pub fn expectFloats(expected: []const f32, actual: []const f32, absolute: f32, r
 }
 
 test "gliner boundary Python parity shared pool quotas masks sentinel and stable ordering" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = try loadPrimitives(a);
     defer fixtures.deinit();
@@ -248,6 +251,7 @@ test "gliner boundary Python parity shared pool quotas masks sentinel and stable
 }
 
 test "gliner boundary Python parity centered inside prefixes and detached mean gradients" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = try loadPrimitives(a);
     defer fixtures.deinit();
@@ -275,6 +279,7 @@ test "gliner boundary Python parity centered inside prefixes and detached mean g
 }
 
 test "gliner boundary Python parity all overlap policies and global scheduling ties" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = try loadPrimitives(a);
     defer fixtures.deinit();
@@ -296,3 +301,5 @@ test "gliner boundary Python parity all overlap policies and global scheduling t
         for (case.expected_ids, result) |expected, actual| try std.testing.expectEqual(expected, actual.source_index);
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

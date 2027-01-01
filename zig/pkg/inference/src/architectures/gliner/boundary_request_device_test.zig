@@ -33,6 +33,7 @@ fn testConfig() model.Config {
 }
 
 test "gliner boundary optimized required outputs preserve only requested record work" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const cases = [_]struct { json: []const u8, records: bool }{
         .{ .json = "{\"entities\":[\"person\"]}", .records = false },
@@ -53,6 +54,7 @@ test "gliner boundary optimized required outputs preserve only requested record 
 }
 
 test "gliner boundary device request preflight validates schemas and combined admission" {
+    try built_architectures.skipUnless(.gliner);
     var compiled = try schema.compile(std.testing.allocator, "{\"entities\":[\"person\"]}", .{});
     defer compiled.deinit();
     var fixture = engine.TestBatch{};
@@ -109,6 +111,7 @@ const MissingDevice = struct {
 };
 
 test "gliner boundary device request without device primitives unwinds failed encoding" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema.compile(a, "{\"entities\":[\"person\"]}", .{});
     defer compiled.deinit();
@@ -141,3 +144,5 @@ test "gliner boundary device request without device primitives unwinds failed en
     try std.testing.expectEqual(@as(usize, 0), context.current_bytes);
     try std.testing.expectEqual(@as(usize, 0), context.stats.device_dispatches);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

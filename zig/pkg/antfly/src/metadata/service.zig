@@ -749,8 +749,8 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     if (normalized_names) |bytes| replacement.sql_native_indexes_json = bytes;
     if (comptime validate_projection) {
         const wire = @import("schema_reader_wire.zig");
-        if (wire.requiresRetirementRetry(expected.relational_retirement_json) or wire.requiresRetirementRetry(replacement.relational_retirement_json))
-            try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.relational_retirement_retry_version);
+        const retirement_decoder = @max(wire.retirementDecoderVersion(expected), wire.retirementDecoderVersion(replacement));
+        if (retirement_decoder != 0) try ensureDurableDecoderActivation(service, context, retirement_decoder);
         if (retained_names.len != 0 or expected.sql_native_indexes_json.len != 0) try ensureSqlNativeIndexNamespaceCapabilityWithContext(service, context);
     }
     try context.ensureActive();
@@ -763,6 +763,7 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
         try ensureCatalogMutationRead(service, context);
         if (!try store.resolverProjectionValid(service.alloc, service.metadata_group_id, replacement)) return error.ResolverCurationConflict;
         try store.validateTableIndexMutation(service.metadata_group_id, expected, replacement);
+        try @import("antfly_local_sources").api_index_metadata.aliases.validateDefaultTextMutation(service.alloc, expected.indexes_json, replacement.indexes_json);
         if (replacement.lake_index_catalog_json.len != 0 or expected.lake_index_catalog_json.len != 0) {
             try ensureCatalogMutationRead(service, context);
             var arena = std.heap.ArenaAllocator.init(service.alloc);
@@ -851,12 +852,13 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     }
 }
 
-const TableDefinitionApplyOutcome = enum { accepted, rejected, unknown };
+const TableDefinitionApplyOutcome = metadata_table_manager.TableDefinitionApplyOutcome;
 
 fn observeTableDefinitionApply(store: anytype, alloc: std.mem.Allocator, group_id: u64, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, receipt: MetadataProposalReceipt) !TableDefinitionApplyOutcome {
     const current = (try store.getTable(alloc, group_id, expected.table_id)) orelse return .unknown;
     defer metadata_table_manager.freeTable(alloc, current);
-    if (try store.tableDefinitionReplacementRejected(alloc, group_id, receipt.term, receipt.index, expected, replacement)) return .rejected;
+    const recorded = try store.tableDefinitionReplacementOutcome(alloc, group_id, receipt.term, receipt.index, expected, replacement);
+    if (recorded != .unknown) return recorded;
     if (try @import("schema_migration_finalization.zig").matchesPublishedDefinition(alloc, current, replacement)) return .accepted;
     if (try store.resolverNamespaceReplacementMatches(alloc, group_id, current, replacement) or
         try metadata_table_manager.privacyPolicyInstallationMatches(alloc, expected, replacement, current)) return .accepted;
@@ -935,11 +937,14 @@ test "privacy table definition stamp distinguishes rejection from all post-admis
         current: metadata_table_manager.TableRecord,
         reads: usize = 0,
         rejected_index: ?u64 = null,
+        accepted_index: ?u64 = null,
         observation_error: ?anyerror = null,
         failure_stage: enum { projection, rejection, comparison } = .projection,
-        pub fn tableDefinitionReplacementRejected(self: *@This(), _: std.mem.Allocator, _: u64, term: u64, index: u64, _: metadata_table_manager.TableRecord, _: metadata_table_manager.TableRecord) !bool {
+        pub fn tableDefinitionReplacementOutcome(self: *@This(), _: std.mem.Allocator, _: u64, term: u64, index: u64, _: metadata_table_manager.TableRecord, _: metadata_table_manager.TableRecord) !TableDefinitionApplyOutcome {
             if (self.failure_stage == .rejection) if (self.observation_error) |err| return err;
-            return term == 7 and self.rejected_index == index;
+            if (term == 7 and self.rejected_index == index) return .rejected;
+            if (term == 7 and self.accepted_index == index) return .accepted;
+            return .unknown;
         }
         pub fn resolverNamespaceReplacementMatches(self: *@This(), _: std.mem.Allocator, _: u64, current: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !bool {
             if (self.failure_stage == .comparison) if (self.observation_error) |err| return err;
@@ -1092,6 +1097,9 @@ test "privacy table definition stamp distinguishes rejection from all post-admis
     // nothing about this proposal, including after an intervening ABA edit.
     superseded.store.rejected_index = 20;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replaceTableDefinitionStampedWithReceipt(&superseded, expected, replacement));
+    superseded.store.accepted_index = 19;
+    const accepted = try replaceTableDefinitionStampedWithReceipt(&superseded, expected, replacement);
+    try std.testing.expectEqual(@as(u64, 19), accepted.index);
     const guard: relation_catalog.RelationMutationGuard = .{ .target = .{ .name = "idx" }, .logical_table = "logical", .owner = .{ .table_id = expected.table_id, .schema_version = 1, .schema_digest = @splat(1), .kind = .index }, .incarnation = @splat(1) };
     const guarded_stamp = try replaceTableDefinitionGuardedWithReceipt(&committed, expected, replacement, guard);
     try std.testing.expectEqual(@as(u64, 19), guarded_stamp.index);
@@ -2834,6 +2842,10 @@ fn onlineMergeCatalog(service: anytype) @import("online_merge_driver.zig").Catal
     };
     return .{
         .ptr = service,
+        .routing = if (Service == MetadataService)
+            api_table_catalog.CatalogSource.fromMetadataService(service)
+        else
+            api_table_catalog.CatalogSource.fromMetadataHttpService(service),
         .vtable = &.{
             .current = Adapter.current,
             .context = Adapter.context,
@@ -3757,7 +3769,13 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
         else => 0,
     };
-    const envelope_version = @max(index_proof_version, audience_version, proof_decoder.envelopeVersion(command));
+    const native_drop = switch (command) {
+        .apply_restore_staging => |bytes| wire.requiresNativeDropSettlement(bytes),
+        .create_restore_job_with_staging => |job| wire.requiresNativeDropSettlement(job.plan_json),
+        else => false,
+    };
+    const drop_version: u16 = if (native_drop) metadata_topology_protocol.lost_native_settlement_version else 0;
+    const envelope_version = @max(index_proof_version, audience_version, drop_version, proof_decoder.envelopeVersion(command));
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -3766,6 +3784,11 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
     }
     var required = @max(envelope_version, schema_validation_floor, try transitionBaseDecoderVersion(a, command));
     switch (command) {
+        .begin_relational_index_publication => |bytes| {
+            // Plan fields and table-reader requirements compose. A lower
+            // table feature must never hide a scoped admission on raw replay.
+            required = @max(required, metadata_topology_protocol.indexPublicationBeginVersion(wire.requiresScopedIndexAdmission(bytes)));
+        },
         .apply_system_catalog => |bytes| {
             const Mutation = struct {
                 kind: @import("antfly_local_sources").system_catalog_domain.Kind,
@@ -3786,6 +3809,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            if (@import("schema_reader_wire.zig").requiresIndexRetirement(bytes))
+                required = @max(required, metadata_topology_protocol.index_command_fence_version);
             // A second catalog capability cannot lower the SELinux floor.
             if (parsed.value.sql_security_label) |label| {
                 if (label.selinux_approval != null) required = @max(required, metadata_topology_protocol.sql_selinux_approval_version);
@@ -3900,6 +3925,53 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
     return required;
 }
 
+test "scoped index admission checks signed native settlement independently of boot signatures" {
+    const a = std.testing.allocator;
+    const protocol = metadata_topology_protocol;
+    try std.testing.expect(protocol.lost_native_settlement_version > protocol.index_command_fence_version);
+    for ([_][]const u8{
+        "{\"command\":{\"settle_lost_native\":{}},\"boot_mldsa87\":{}}",
+        "{\"command\":{\"settle_lost_nativ\\u0065\":null}}",
+        "{",
+    }) |bytes| {
+        try std.testing.expectEqual(protocol.lost_native_settlement_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_relation_boot = bytes }));
+    }
+    try std.testing.expectEqual(protocol.sql_binding_pq_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_relation_boot = "{\"command\":{\"name\":\"settle_lost_native\"},\"boot_mldsa87\":{}}" }));
+}
+
+test "scoped index admission requires its decoder independently of table features" {
+    const a = std.testing.allocator;
+    const protocol = metadata_topology_protocol;
+    try std.testing.expect(protocol.index_command_fence_version > protocol.guarded_vector_merge_version);
+    try std.testing.expect(protocol.current_version >= protocol.index_command_fence_version);
+    const reservation: metadata_storage.TransitionCommand = .{ .apply_system_catalog =
+        \\{"sql_relation":{"change":{"sql_index_retirement":{}}},"sql_catalog_admission":{"request":{"command_fence":{}}}}
+    };
+    try std.testing.expectEqual(protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(a, reservation));
+    const annotation: metadata_storage.TransitionCommand = .{ .apply_system_catalog =
+        \\{"sql_relation":{"change":{"description":{"value":"sql_index_retirement"}}},"sql_catalog_admission":{}}
+    };
+    try std.testing.expectEqual(protocol.sql_catalog_journal_version, try transitionRequiredCoordinatedDecoderVersion(a, annotation));
+    for ([_][]const u8{
+        "{\"plan\":{\"format_version\":1}}",
+        "{\"plan\":{\"before\":{\"sql_persistence\":null},\"schema_json\":\"sql_persistence\"}}",
+        "{\"plan\":{\"schema_json\":\"index_command_fence\"}}",
+        "{\"plan\":{\"schema_json\":\"{\\\"index_command_fence\\\":{}}\"}}",
+    }) |bytes| try std.testing.expectEqual(protocol.index_publication_head_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_relational_index_publication = bytes }));
+    for ([_][]const u8{
+        "{\"plan\":{\"format_version\":2,\"index_command_fence\":{}}}",
+        "{\"plan\":{\"format_version\":1,\"before\":{\"sql_\\u0070ersistence\":{\"kind\":\"unlogged\"}}}}",
+        "{\"plan\":{\"index_command_\\u0066ence\":{},\"before\":{\"sql_persistence\":{}}}}",
+        "{\"plan\":{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":34,\"encoding_version\":34}},\"index_command_fence\":{}}}",
+    }) |bytes| try std.testing.expectEqual(protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_relational_index_publication = bytes }));
+    const pinned = "{\"signed\":{\"proof\":{\"native_\\u0070in\":{}},\"mldsa87\":{}},\"closure_mldsa87\":\"proof\"}";
+    for ([_]metadata_storage.TransitionCommand{
+        .{ .ack_relational_index_publication = pinned },
+        .{ .accept_relational_index_delivery = pinned },
+        .{ .complete_relational_index_source = pinned },
+    }) |command| try std.testing.expectEqual(protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(a, command));
+}
+
 test "SELinux approvals and authority updates require the ML-DSA-87 decoder" {
     const a = std.testing.allocator;
     const version = metadata_topology_protocol.sql_selinux_approval_version;
@@ -3944,6 +4016,7 @@ test "system catalog schema validation inspects framed manifests for decoder cap
 // durable record; unrelated schema/placement payloads remain unmaterialized.
 // Both native table commands and catalog envelopes use tableDecoderVersion.
 const TableDecoderFeatures = struct {
+    sql_persistence: @FieldType(metadata_table_manager.TableRecord, "sql_persistence") = null,
     relational_retirement_json: []const u8 = "",
     indexes_json: @FieldType(metadata_table_manager.TableRecord, "indexes_json") = "{}",
     storage: @FieldType(metadata_table_manager.TableRecord, "storage") = .{},
@@ -3958,9 +4031,7 @@ const CatalogTopologyFeatures = struct {
 // higher decoder requirement, including the prior definition in a CAS.
 fn tableDecoderVersion(a: std.mem.Allocator, table: anytype) !u16 {
     try table.storage.requireServerPrimaryAvailable();
-    var required: u16 = 0;
-    if (@import("schema_reader_wire.zig").requiresRetirementRetry(table.relational_retirement_json))
-        required = metadata_topology_protocol.relational_retirement_retry_version;
+    var required = @import("schema_reader_wire.zig").retirementDecoderVersion(table);
     required = @max(required, try metadata_topology_protocol.indexAliasDecoderVersion(a, table.indexes_json, false));
     if (table.storage.engine == .object) required = @max(required, metadata_topology_protocol.object_table_engine_version);
     if (table.lake_index_catalog_json.len != 0) required = @max(required, metadata_topology_protocol.lake_index_catalog_version);
@@ -4189,7 +4260,7 @@ test "SQL relation persistence decoder leaves incarnation bootstrap unguarded an
         "{\"boot_mldsa87\":null}",
         "{\"boot_mldsa87\":\"proof\"}",
         "{\"sql_binding_mldsa\\u00387\":{}}",
-        "{",
+        "{\"boot_mldsa87\":{},\"name\":\"settle_lost_native\"}",
     }) |bytes| {
         try std.testing.expectEqual(metadata_topology_protocol.sql_binding_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_relation_boot = bytes }));
     }
@@ -4939,11 +5010,13 @@ test "relational index publication admission requires its own coordinated decode
         "{\"cancellation\":{\"predecessor_pq\":null}}",
         "{\"cancellation\":{\"predecessor_pq\":{}}}",
         "{\"signed\":{\"mldsa\\u00387\":{}}}",
-        "{\"signed\":",
     }) |bytes| {
         const hybrid: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = bytes };
         try std.testing.expectEqual(metadata_topology_protocol.index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, hybrid));
     }
+    // An incomplete frame cannot prove the absence of a native pin.
+    const malformed: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = "{\"signed\":" };
+    try std.testing.expectEqual(metadata_topology_protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, malformed));
     const delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));
     const hybrid_delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{\"parts\":[{\"target\":{\"claim_mldsa87\":\"proof\"}}]}" };
@@ -5121,6 +5194,39 @@ test "system catalog schema reader publication durable activation guards ordinar
     const head_admitted = try prepareCoordinatedDecoderAdmission(&service, &.{ ordinary, ordinary });
     try std.testing.expectEqual(metadata_topology_protocol.index_publication_head_version, head_admitted.readiness.?.required_version);
     try validateRelationSourceDecoderFloor(&service, head_admitted);
+
+    // A released plan with reader requirements still fits its original
+    // cohort. A batch containing even one scoped admission needs every voter.
+    const scoped_version = metadata_topology_protocol.index_command_fence_version;
+    const unscoped: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":1,"before":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":31}}}}
+    };
+    const scoped: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":2,"index_command_fence":{},"after":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":31}}}}
+    };
+    const unlogged: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":1,"before":{"sql_persistence":{"kind":"unlogged"}}}}
+    };
+    const invalid: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":2,"index_command_fence":{},"after":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":0}}}}
+    };
+    const old_plan = try prepareCoordinatedDecoderAdmission(&service, &.{unscoped});
+    try std.testing.expectEqual(head_version, old_plan.readiness.?.required_version);
+    service.members = &.{ scoped_version, scoped_version - 1, scoped_version };
+    try std.testing.expectError(error.InvalidSchemaReaderRequirements, prepareCoordinatedDecoderAdmission(&service, &.{invalid}));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&service, scoped, .{}));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&service, unlogged, .{}));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, prepareCoordinatedDecoderAdmission(&service, &.{ unscoped, scoped }));
+    service.members = &.{ scoped_version, scoped_version, scoped_version };
+    const batch = try prepareCoordinatedDecoderAdmission(&service, &.{ scoped, unscoped });
+    try std.testing.expectEqual(scoped_version, batch.readiness.?.required_version);
+    const native_batch = try prepareCoordinatedDecoderAdmission(&service, &.{ unscoped, unlogged });
+    try std.testing.expectEqual(scoped_version, native_batch.readiness.?.required_version);
+    service.source.activation.?.version = scoped_version;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, validateRelationSourceDecoderFloor(&service, old_plan));
+    try validateRelationSourceDecoderFloor(&service, batch);
+    service.members = &.{ scoped_version, scoped_version, scoped_version - 1 };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, prepareCoordinatedDecoderAdmission(&service, &.{ordinary}));
     service.source.incarnation = null;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, schemaReaderDecoderFloor(&service));
     service.source.incarnation = "1123456789abcdef0123456789abcdef".*;
@@ -5164,20 +5270,20 @@ fn relationSourceDecoderFloor(service: anytype) !u16 {
 /// Existing restore/rewrite plans keep their original admission contract.
 pub fn ensureQueryPopulationDecoderWithContext(service: anytype, bytes: []const u8, context: api_operation.RequestContext) !void {
     try context.ensureActive();
-    const wire = @import("schema_reader_wire.zig");
-    var required: u16 = if (wire.requiresTypeRetirement(bytes))
+    const features = @import("schema_reader_wire.zig").relationFeatures(bytes);
+    var required: u16 = if (features.type_retirement)
         metadata_topology_protocol.sql_type_retirement_version
-    else if (wire.requiresMaterializedRefresh(bytes))
+    else if (features.refresh)
         metadata_topology_protocol.sql_materialized_refresh_version
-    else if (wire.requiresMaterializedView(bytes))
+    else if (features.materialized)
         metadata_topology_protocol.sql_materialized_view_version
-    else if (wire.requiresPopulation(bytes))
+    else if (features.population)
         metadata_topology_protocol.sql_population_version
     else
         0;
     // CTAS/SELECT INTO reserve logical relation OIDs in the same immutable
     // Job. Readiness alone does not install the apply-side decoder barrier.
-    if (wire.requiresLogicalRelations(bytes)) required = @max(required, metadata_topology_protocol.sql_table_triggers_version);
+    if (features.logical) required = @max(required, metadata_topology_protocol.sql_table_triggers_version);
     if (required != 0) try ensureDurableDecoderActivation(service, context, required);
 }
 
@@ -5427,7 +5533,8 @@ fn restoreReservationDecoderVersion(a: std.mem.Allocator, command: metadata_stor
 pub fn ensureRestoreStagingDecoderWithContext(service: anytype, action: @import("restore_staging.zig").Command.Action, command_json: []const u8, context: api_operation.RequestContext) !void {
     const guards_replacement = restoreActionRequiresSourceGuard(action);
     const command: metadata_storage.TransitionCommand = .{ .apply_restore_staging = command_json };
-    if (@import("schema_reader_wire.zig").requiresRestoreReservationOutcome(command_json)) {
+    const wire = @import("schema_reader_wire.zig");
+    if (wire.requiresRestoreReservationOutcome(command_json) or wire.requiresNativeDropSettlement(command_json)) {
         try context.ensureActive();
         try metadata_storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
         const required = try restoreReservationDecoderVersion(service.alloc, command, guards_replacement);
@@ -7558,9 +7665,11 @@ fn lockProjectionForBudget(mutex: *std.Io.Mutex, budget: @import("../api/table_c
         mutex.lockUncancelable(std.Options.debug_io);
         return;
     }
-    try budget.checkpoint();
-    while (!mutex.tryLock()) {
+    while (true) {
+        // A release can race with cancellation while the caller sleeps.
+        // Check the budget before every attempt, including the winning one.
         try budget.checkpoint();
+        if (mutex.tryLock()) return;
         try budget.sleepNs(std.time.ns_per_ms);
     }
 }
@@ -15038,7 +15147,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn listProjectedPlacementIntents(self: *MetadataHttpService, alloc: std.mem.Allocator) ![]raft_reconciler.PlacementIntent {
-        self.lockComponents();
+        return self.listProjectedPlacementIntentsWithBudget(alloc, .{});
+    }
+
+    pub fn listProjectedPlacementIntentsWithBudget(self: *MetadataHttpService, alloc: std.mem.Allocator, budget: @import("../api/table_catalog.zig").RoutingBudget) ![]raft_reconciler.PlacementIntent {
+        try lockProjectionForBudget(&self.component_projection_mutex, budget);
         defer self.unlockComponents();
         const snapshot = try self.projectedCoreComponentsLocked(.initMany(&.{.placement_intent}));
         return try cloneProjectedPlacementIntentsOwned(alloc, snapshot.placement_intents);
@@ -15067,7 +15180,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn projectedStoreEndpoint(self: *MetadataHttpService, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
-        self.lockProjection();
+        return self.projectedStoreEndpointWithBudget(alloc, node_id, .{});
+    }
+
+    pub fn projectedStoreEndpointWithBudget(self: *MetadataHttpService, alloc: std.mem.Allocator, node_id: u64, budget: @import("../api/table_catalog.zig").RoutingBudget) !?[]u8 {
+        try lockProjectionForBudget(&self.projection_mutex, budget);
         defer self.unlockProjection();
         const snapshot = try self.projectedCoreComponentsLocked(.initMany(&.{.store}));
         const store_id = snapshot.first_store_by_node.get(node_id) orelse return null;
@@ -15077,7 +15194,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn listProjectedStores(self: *MetadataHttpService, alloc: std.mem.Allocator) ![]metadata_table_manager.StoreRecord {
-        self.lockProjection();
+        return self.listProjectedStoresWithBudget(alloc, .{});
+    }
+
+    pub fn listProjectedStoresWithBudget(self: *MetadataHttpService, alloc: std.mem.Allocator, budget: @import("../api/table_catalog.zig").RoutingBudget) ![]metadata_table_manager.StoreRecord {
+        try lockProjectionForBudget(&self.projection_mutex, budget);
         const view = blk: {
             defer self.unlockProjection();
             const snapshot = try self.projectedCoreComponentsLocked(.initMany(&.{.store}));
@@ -15085,7 +15206,9 @@ pub const MetadataHttpService = struct {
         };
         var owned = view;
         defer owned.deinit(self.alloc);
+        try budget.checkpoint();
         try owned.materialize(self.alloc);
+        try budget.checkpoint();
         return try self.cloneProjectedStoresWithActivityLocked(alloc, owned.stores);
     }
 
@@ -26629,6 +26752,39 @@ test "selected owner readiness transition index cancels while observations are l
     try std.testing.expectError(error.Canceled, lockProjectionForBudget(&mutex, .{ .cancellation = .{ .ptr = &cancellation, .is_cancelled_fn = Cancel.canceled } }));
     try std.testing.expectEqual(@as(usize, 3), cancellation.calls);
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, lockProjectionForBudget(&mutex, .{ .deadline_ns = 0 }));
+
+    // Session and fallback route probes must stop before loading a
+    // projection if their caller has already exhausted its budget.
+    var service: MetadataHttpService = undefined;
+    service.projection_mutex = .init;
+    service.component_projection_mutex = .init;
+    const expired: @import("../api/table_catalog.zig").RoutingBudget = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, service.listProjectedStoresWithBudget(std.testing.allocator, expired));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, service.listProjectedPlacementIntentsWithBudget(std.testing.allocator, expired));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, service.projectedStoreEndpointWithBudget(std.testing.allocator, 1, expired));
+}
+
+test "selected owner readiness transition index rechecks cancellation before taking a released projection" {
+    const Wait = struct {
+        mutex: std.Io.Mutex = .init,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn sleep(ptr: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.cancelled.store(true, .release);
+            self.mutex.unlock(std.Options.debug_io);
+        }
+    };
+    var wait: Wait = .{};
+    try std.testing.expect(wait.mutex.tryLock());
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = Wait.sleep;
+    const io: std.Io = .{ .userdata = &wait, .vtable = &vtable };
+    var budget = @import("../api/table_catalog.zig").RoutingBudget.initIo(null, io);
+    budget.cancellation = .fromAtomic(&wait.cancelled);
+    try std.testing.expectError(error.Canceled, lockProjectionForBudget(&wait.mutex, budget));
+    try std.testing.expect(wait.mutex.tryLock());
+    wait.mutex.unlock(std.Options.debug_io);
 }
 
 test "source control requires its coordinated decoder floor before metadata proposal" {

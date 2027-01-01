@@ -18,48 +18,32 @@ const Context = @import("context.zig").Context;
 const runtime_build = @import("runtime.zig");
 
 pub const CreateCodegenResult = struct {
-    quant_kernel_codegen_exe: *std.Build.Step.Compile,
-    quant_kernel_codegen_check: *std.Build.Step.Run,
-    quant_kernel_codegen_test_check: *std.Build.Step.Run,
+    tile_kernel_codegen_exe: *std.Build.Step.Compile,
+    tile_kernel_codegen_check: *std.Build.Step.Run,
 };
 
+/// The one kernel generator, tile-kernel-codegen: a Debug host tool over the
+/// shared Tile library, independent of the product target and backends.
 pub fn createCodegen(ctx: Context) CreateCodegenResult {
     const b = ctx.b;
-    const quant_kernel_codegen_exe = b.addExecutable(.{
-        .name = "antfly-quant-kernel-codegen",
-        // Measured aarch64 compiler peaks: Linux 2,583,248,896 bytes and
-        // macOS 2,214,363,136 bytes. Reserve 10% headroom rounded up to
-        // 128 MiB. These declarations only bound compiler scheduling.
-        .max_rss = @as(usize, if (b.graph.host.result.cpu.arch == .aarch64)
-            switch (b.graph.host.result.os.tag) {
-                .linux => 2816,
-                .macos => 2432,
-                else => 2048,
-            }
-        else
-            2048) * 1024 * 1024,
+    const tile_kernel_codegen_exe = b.addExecutable(.{
+        .name = "antfly-tile-kernel-codegen",
         .root_module = b.createModule(.{
-            .root_source_file = ctx.path("src/quant_kernel_codegen_main.zig"),
+            .root_source_file = ctx.path("src/tile/codegen_main.zig"),
             .target = b.graph.host,
-            .optimize = .safe,
-            // Both --check and file-generating runs use the same host tool.
-            .strip = false,
-            .link_libc = true,
+            .optimize = .debug,
         }),
     });
-    quant_kernel_codegen_exe.root_module.addImport("antfly_tile", b.createModule(.{
+    tile_kernel_codegen_exe.root_module.addImport("antfly_tile", b.createModule(.{
         .root_source_file = b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/tile/src/mod.zig" })),
         .target = b.graph.host,
-        .optimize = .safe,
+        .optimize = .debug,
     }));
-    const quant_kernel_codegen_check = ctx.addRunArtifact(quant_kernel_codegen_exe);
-    quant_kernel_codegen_check.addPassthruArgs();
-    const quant_kernel_codegen_test_check = ctx.addRunArtifact(quant_kernel_codegen_exe);
-    quant_kernel_codegen_test_check.addArg("--check");
+    const tile_kernel_codegen_check = ctx.addRunArtifact(tile_kernel_codegen_exe);
+    tile_kernel_codegen_check.addArg("--check");
     return .{
-        .quant_kernel_codegen_exe = quant_kernel_codegen_exe,
-        .quant_kernel_codegen_check = quant_kernel_codegen_check,
-        .quant_kernel_codegen_test_check = quant_kernel_codegen_test_check,
+        .tile_kernel_codegen_exe = tile_kernel_codegen_exe,
+        .tile_kernel_codegen_check = tile_kernel_codegen_check,
     };
 }
 
