@@ -85,6 +85,12 @@ sending it. Consent applies to that invocation. An empty ranked window exits 1
 and does not prove absence. Partial results exit 2. JSON reports per-source
 status, consistency and truncation. A stale listing requires a new search.
 
+grepaf sends a ranked search once. A live provider may have received it
+even if the service returned an error. For HTTP 429 or 503, grepaf reports
+a valid `Retry-After` delay of up to one day on stderr. For a partial search,
+check each outcome's `retry_after` in the JSON response before retrying
+that source. The other sources' hits remain available.
+
 ### Questions across sources
 
 ```sh
