@@ -1330,6 +1330,25 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
             local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("provider", ["s3", "gcs"])
+def test_storage_proxy_requires_local_origin_and_identifies_stale_helpers(provider):
+    origin = "https://localhost:65535"
+    assert loopback_storage.proxy_endpoint(provider, "strict", origin + "\n") == origin
+    for line in (
+        "",
+        "https://localhost:0",
+        "https://localhost:65536",
+        "https://localhost:０１",
+        "https://localhost:1234/private",
+        "https://remote.invalid:443",
+    ):
+        with pytest.raises(
+            ValueError, match=f"{provider.upper()} strict.*Rebuild"
+        ) as exc:
+            loopback_storage.proxy_endpoint(provider, "strict", line)
+        assert not line or line not in str(exc.value)
+
+
 @pytest.mark.parametrize(
     "reason", ["EOF", "timeout", "unknown certificate", "bad signature"]
 )

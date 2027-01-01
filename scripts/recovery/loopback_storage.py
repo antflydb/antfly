@@ -48,6 +48,18 @@ _REQUEST = {
 }
 
 
+def proxy_endpoint(provider, profile, line):
+    """Admit only the proxy's local origin. Keep unexpected process output private."""
+    endpoint = line.rstrip("\r\n")
+    match = re.fullmatch(r"https://localhost:([1-9][0-9]{0,4})", endpoint)
+    if not match or int(match[1]) > 65535:
+        raise ValueError(
+            f"{provider.upper()} {profile} proxy did not announce a local TLS endpoint. "
+            "Rebuild zig/e2e/fixtures/s3_tls_proxy/main.go for this branch."
+        )
+    return endpoint
+
+
 def events(provider, trace):
     """Drop socket addresses. A disconnect is not a policy rejection."""
     counts = Counter()
