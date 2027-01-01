@@ -428,6 +428,10 @@ def _managed_enrollment_sql(
                     )
                 if not isinstance(body, dict):
                     raise AssertionError("invalid managed SQL response")
+                if required == 403 and code != "42501":
+                    raise AssertionError(
+                        "expected SQLSTATE 42501 for revoked managed ticket"
+                    )
                 if attempt == action:
                     return body
                 # A successful observation is not the EXECUTE completion.
@@ -511,6 +515,11 @@ def test_managed_enrollment_sql_observes_one_ticket_across_response_loss(monkeyp
         assert "private" not in str(failure.value)
         assert post.call_count == len(history)
 
+    for body in ({}, {"code": "40003"}, {"code": "42501private"}):
+        post = Mock(return_value=reply(403, body))
+        with pytest.raises(AssertionError, match="42501"):
+            run(post, "observe", 403)
+        post.assert_called_once()
     post = Mock(return_value=denied)
     assert run(post, "observe", 403)["code"] == "42501"
     with pytest.raises(AssertionError, match="single-shot"):
