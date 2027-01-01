@@ -421,6 +421,31 @@ _DRILLS = (
 _SCOPE = "local-loopback/encryption-release"
 
 
+def _component_lines(stream, candidate_sha256):
+    """Require one final ladder binding for both live qualification and audit."""
+    bound = False
+    for line in stream:
+        if line.lstrip().startswith(b"antfly-encryption-release"):
+            if bound:
+                raise ValueError("duplicate release candidate binding")
+            match = re.fullmatch(
+                rb"antfly-encryption-release candidate_sha256=([0-9a-f]{64})\n", line
+            )
+            if not match:
+                raise ValueError("malformed release candidate binding")
+            if match[1] != candidate_sha256.encode("ascii"):
+                raise ValueError(
+                    "inconsistent release inputs (candidate digest mismatch)"
+                )
+            bound = True
+        elif bound:
+            raise ValueError("release candidate binding must be final")
+        else:
+            yield line.decode(errors="replace")
+    if not bound:
+        raise ValueError("missing release candidate binding")
+
+
 def _components(binary, component_log):
     inputs = {
         "antfly": binary.resolve(strict=True),
@@ -430,7 +455,7 @@ def _components(binary, component_log):
     pins = {key: local.fingerprint(path) for key, path in inputs.items()}
     log = inputs["components"], pins["components"][0]
     with open_pinned((log,)) as (stream, _):
-        engine = engine_checks(line.decode(errors="replace") for line in stream)
+        engine = engine_checks(_component_lines(stream, pins["antfly"][1]))
     return inputs, pins, engine
 
 

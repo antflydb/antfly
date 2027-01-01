@@ -146,6 +146,14 @@ def test_release_requires_named_engine_results_in_the_statement_ladder():
         if line.strip().startswith('cat "$reports/cli.log"')
         and line.endswith('>> "$reports/component.log"')
     )
+    binding = 'python3 -B - "$prefix/bin/antfly" >> "$reports/component.log"'
+    assert ladder.count(binding) == 1
+    assert (
+        ladder.index(combined)
+        < ladder.index(binding)
+        < ladder.index('require_tests_passed "$reports/component.log"')
+    )
+    assert ladder.count("antfly-encryption-release candidate_sha256=") == 1
     for log in ("cli", "recovery"):
         assert f'"$reports/{log}.log"' in combined
         names.extend(shlex.split(assertions(log)))
@@ -159,6 +167,105 @@ def test_release_requires_named_engine_results_in_the_statement_ladder():
     assert {
         name: names.count(name) for name in required if names.count(name) != 1
     } == {}
+
+
+def test_release_requires_pinned_import_and_split_payload_recovery():
+    root = Path(__file__).resolve().parents[1]
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
+    workflow = (root / ".github/workflows/zig-tests.yml").read_text()
+    assert "antfly-standalone-staged-restore-test" in workflow
+    assert "antfly-standalone-staged-restore-test" in ladder
+    assert '-Dtest-filter="data raft batch forwarding bounds"' in ladder
+    checks = _engine_results()
+    for name in (
+        "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
+        "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation",
+        "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
+    ):
+        assert name in migration.STORAGE_TESTS
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks(
+                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
+            )
+
+
+def test_release_requires_pinned_envelopes_and_borrowed_sql_owners():
+    ladder = (
+        Path(__file__).resolve().parents[1] / "scripts/ci/zig-statement-ladder.sh"
+    ).read_text()
+    checks = _engine_results()
+    for target, name in (
+        (
+            "lite-protected-rows-test",
+            "managed directory key enrollment reopens after crash and rotates only the envelope",
+        ),
+        (
+            "antfly-api-ranked-cohort-test",
+            "protected owner-local statement pins survive SQL forks and release on failed admission",
+        ),
+    ):
+        assert target in ladder
+        assert f'"{name}"' in ladder
+        assert name in migration.STORAGE_TESTS
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks(
+                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
+            )
+
+
+def test_release_requires_distinct_bootstrap_and_active_ha_restore_results():
+    bootstrap = "standalone shared public HA table backup and restore stage a pinned portable copy before publication"
+    active = "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation"
+    checks = _engine_results()
+    complete = "".join(checks.values()) + "Build Summary: 1/1 steps succeeded\n"
+    assert gate.engine_checks(complete.splitlines())["engine_checks"] == sorted(checks)
+    for missing, other in ((active, bootstrap), (bootstrap, active)):
+        # Repeating one phase or skipping the other cannot prove both outcomes.
+        for replacement in (checks[other], checks[missing].replace("OK", "SKIP")):
+            invalid = complete.replace(checks[missing], replacement)
+            with pytest.raises(ValueError, match=missing):
+                gate.engine_checks(invalid.splitlines())
+
+
+def test_release_requires_isolated_embeddings_provider_revocation_and_close_budget():
+    root = Path(__file__).resolve().parents[1]
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
+    workflow = (root / ".github/workflows/zig-tests.yml").read_text()
+    for owner in ("admission-api-test", "antfly-retrieval-test"):
+        assert f"zig build {owner} " in workflow
+        assert f'"${{build[@]}}" {owner} "${{flags[@]}}"' in ladder
+    invocation = ladder.split('"${build[@]}" antfly-retrieval-test ', 1)[1].split(
+        'tee -a "$reports/component.log"', 1
+    )[0]
+    checks = _engine_results()
+    close = "retained read client search cohort preserves idle close slices across lookup timeouts"
+    embedding = "semantic query planning reuses equivalent embeddings across tables and isolates principals"
+    providers = (
+        "retrieval agent revocation while a sink blocks stops further events",
+        "retrieval agent revocation stops remote query, tree and web tools before handoff",
+        "retrieval agent revocation takes precedence over failed model and owner calls",
+        "retrieval agent sse reports generator disconnects in model-directed rounds",
+        "research agent revocation stops report generation on first pass and model fallback",
+        "research job store survives reopen and recovers interrupted attempts",
+    )
+    assert close in migration.STORAGE_TESTS
+    assert embedding in migration.AUTHORIZATION_TESTS
+    prefixes = tuple(
+        arg.removeprefix("-Dtest-filter=")
+        for arg in shlex.split(invocation)
+        if arg.startswith("-Dtest-filter=")
+    )
+    for name in providers:
+        assert name in migration.AUTHORIZATION_TESTS
+        assert name.startswith(prefixes), name
+    for name in (close, embedding, *providers):
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks(
+                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
+            )
 
 
 def test_native_retirement_requires_each_retained_proof_in_catalog_and_release():
@@ -175,6 +282,41 @@ def test_native_retirement_requires_each_retained_proof_in_catalog_and_release()
         incomplete = "".join(row for key, row in checks.items() if key != name)
         with pytest.raises(ValueError, match=name):
             gate.engine_checks((incomplete + summary).splitlines())
+
+
+@pytest.mark.parametrize(
+    "counts",
+    ["", "; 4/4 tests passed", "; 686/696 tests passed (10 skipped)"],
+)
+def test_maker_counts_are_independent_of_required_custom_runner_passes(counts):
+    summary = "Build Summary: 7/7 steps succeeded" + counts
+    assert require_passes(["1/1 owner.test.required...OK", summary], ("required",)) == [
+        "required"
+    ]
+    with pytest.raises(ValueError, match="required engine regression did not pass"):
+        require_passes(["1/1 owner.test.required...SKIP", summary], ("required",))
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        "6/7 steps succeeded (1 failed); 4/4 tests passed",
+        "7/7 steps succeeded; 3/4 tests passed",
+        "7/7 steps succeeded; 3/4 tests passed (2 skipped)",
+        "7/7 steps succeeded; 3/4 tests passed (1 failed)",
+        "7/7 steps succeeded; 3/4 tests passed (1 crashed)",
+        "7/7 steps succeeded; 3/4 tests passed (1 timed out)",
+        "7/7 steps succeeded; 3/4 tests passed (1 skipped, 1 failed)",
+        "7/7 steps succeeded; 3/3 tests passed (1 skipped)",
+        "7/7 steps succeeded; 4/3 tests passed",
+        "7/7 steps succeeded; 0/0 tests passed",
+    ],
+)
+def test_maker_counts_reject_incomplete_or_contradictory_summaries(counts):
+    with pytest.raises(ValueError, match="unsuccessful encryption component build"):
+        require_passes(
+            ["1/1 owner.test.required...OK", "Build Summary: " + counts], ("required",)
+        )
 
 
 def test_recovery_evidence_distinguishes_test_modules_from_text_in_a_name():
@@ -483,9 +625,12 @@ def test_release_checks_archive_independence_before_the_next_drill(
 ):
     binary = tmp_path / "candidate"
     binary.write_bytes(b"offline")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     log = tmp_path / "component.log"
     log.write_text(
-        "".join(_engine_results().values()) + "Build Summary: 1/1 steps succeeded\n"
+        "".join(_engine_results().values())
+        + "Build Summary: 1/1 steps succeeded\n"
+        + f"antfly-encryption-release candidate_sha256={digest}\n"
     )
     records = {node: migration_evidence(node) for node in migration.NODES}
     first, second = (records[node]["observations"] for node in VOTERS[:2])
@@ -974,6 +1119,53 @@ def _save_report(path, report):
     # Pin the exact bytes independently, including non-canonical whitespace.
     path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("absent", "missing release candidate binding"),
+        ("duplicate", "duplicate release candidate binding"),
+        ("malformed", "malformed release candidate binding"),
+        ("uppercase", "malformed release candidate binding"),
+        ("truncated", "malformed release candidate binding"),
+        ("trailing", "release candidate binding must be final"),
+        ("mismatch", "candidate digest mismatch"),
+    ],
+)
+def test_release_requires_native_candidate_before_dispatch_and_audit(
+    tmp_path, monkeypatch, change, reason
+):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    report = gate.qualify(binary, log)
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("ran a drill without matching native evidence")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    monkeypatch.setattr(gate.rolling, "qualify", no_dispatch)
+    digest = report["sha256"]["antfly"]
+    marker = f"antfly-encryption-release candidate_sha256={digest}\n"
+    raw = log.read_text()
+    assert raw.endswith(marker)
+    replacement = {
+        "absent": "",
+        "duplicate": marker * 2,
+        "malformed": marker.replace(digest, digest[:-1]),
+        "uppercase": marker.replace(digest, digest.upper()),
+        "truncated": marker.removesuffix("\n"),
+        "trailing": marker + "Build Summary: 1/1 steps succeeded\n",
+        "mismatch": marker.replace(digest, "0" * 64),
+    }[change]
+    log.write_text(raw.removesuffix(marker) + replacement)
+    with pytest.raises(ValueError, match=reason):
+        gate.qualify(binary, log)
+    # Even a newly pinned report and complete native pass list cannot
+    # associate this log with the binary in the absence of a valid binding.
+    report["sha256"]["components"] = hashlib.sha256(log.read_bytes()).hexdigest()
+    path = tmp_path / "release.json"
+    with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
 
 
 @pytest.mark.parametrize("name", [name for name, _, _ in gate._DRILLS])

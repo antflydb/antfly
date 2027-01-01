@@ -230,14 +230,15 @@ configure a new source identity for different content. Retarget detection does
 not delete or renew a prior accepted catalog. Its existing access deadline still
 applies. URL pins do not replace the normal per-run content and permission audits.
 
-The runner creates a missing destination through the normal table API, writes
-canonical rows with a write barrier, and checks revision, content digest and
-permissions through a query before declaring them searchable. Lite and distributed
-tables can return `live_read`. An empty live result does not prove absence while
-inserts are awaiting indexing. When a cleanup query reads live state, the runner
-uses a scoped merge against primary storage and waits for `full_index` visibility.
-Catalog publication and retirement also use `full_index`. Retained snapshots
-keep the no-op cleanup shortcut.
+The runner creates a missing destination through the normal table API. All
+indexed providers write bounded, non-destructive Linear Merge pages with
+`sync_level: write`. The runner can move on to the next page immediately
+after a durable acknowledgment. Before publishing, it verifies normalized
+rows, rechecks provider permissions and reconciles the exclusive source
+range. Text indexing and other derived work may still be catching up.
+Catalog publication and legacy key retirement retain their separate barriers.
+Live connectors use provider search without this import path.
+
 Multiple sources may share an ingestion destination. The runner never imports
 arbitrary application rows into its ownership ledger. All queries use existing Antfly table endpoints;
 self-hosted grep never invokes `antfly-cloud`.
@@ -568,33 +569,61 @@ most one byte even when an S3-compatible server ignores Range.
 ## Shared LinearMerge synchronization
 
 Colony source jobs and `antfly-source` use the same `SyncWriter`. Provider IDs
-remain stable acquisition/retry identities; destination keys use
+remain stable acquisition and retry identities. Default destination keys use
 `source://job/<source UUID>/records/<SHA-256 of provider ID>`. Each source owns an
 exclusive key range, so reconciling one source cannot remove another source's
 records or unrelated application keys. Hosted deployments still reserve source
 tables to protect their ACL markers.
 
-The writer first queries a bounded list of document identities using
-`{"query":{"doc_id":{"ids":["DOCUMENT_KEY"]}}}` and requires an explicit read source.
-If the server returns a retained snapshot, the writer sends its token on every
-subsequent ID page in that pass, including smaller pages after a budget error.
-Each preflight, post-write check and new visibility poll starts fresh. A changed
-or ambiguous read source fails the pass. Lite can verify positive matches using
-live reads. The writer compares the complete normalized projection and content digest,
-including the outer ownership/filtering fields. Identical rows are verified
-without issuing a content merge, and keep their original `indexed_at`. Input
-text must match its normalized SHA-256 digest. Volatile enumeration positions
-are excluded. Mixed pages merge only the changed rows with deletion disabled.
-Those rows must pass the shared readiness check.
+The writer verifies small sets of IDs with an ordinary, unordered
+`{"query":{"doc_id":{"ids":["DOCUMENT_KEY"]}}}` statement. Sorting can
+allocate a retained table snapshot even on the first page. These checks
+need no cursor. For responses without a read marker, the exact hit count
+must match the returned rows. Each row must belong to the requested set and
+can appear only once. A missing ID cannot count as verified. Only a typed
+candidate or response budget error permits subdivision of a failed positive
+ID request. A successful lookup of existing receipts can omit a just-written
+row during replay. The writer rechecks only the missing keys once on a
+live view. A retained snapshot stays fixed. No miss authorizes deletion.
 
-Only a fully verified authoritative inventory can reconcile missing rows.
-After checking provider access, the writer looks for extra records in the source
-range. If a retained snapshot shows none, the writer verifies every retained ID
-against the same snapshot and skips cleanup. Live reads cannot prove absence.
-If the read is live or finds extra records, a scoped merge keeps all verified
-IDs and a fresh query confirms cleanup. Partial selections, failed reads and
-failed writes never reconcile missing rows. No-op results include verified rows in `Skipped`, with
-no mutation cursor or range acknowledgement.
+A lagging published view can serve a search. It cannot prove an unchanged
+row after an interrupted sync. If the response reports lag, verification
+waits up to 30 seconds for the target observed on that request, within
+the caller's deadline. Later writes do not move the target. Each shard
+must cover its own target. Incomplete evidence, a changed set of shards
+or a retained snapshot behind the required target stops verification.
+
+If the server returns a snapshot, the writer reuses it across the rest of
+that pass. It rejects missing, ambiguous or changed markers mid-pass. Each
+new preflight, post-write check and visibility poll starts fresh. The writer
+checks the normalized projection, content digest and outer ownership fields.
+Identical rows keep their original `indexed_at`. Mixed pages merge only
+changed rows with deletion disabled. Each page may include at most 64
+documents in the standard runner. A large record can occupy a page on its
+own, subject to the serialized request budget.
+
+`SyncWriter.Write` acknowledges durable changes. Checkpoints retain expected
+projection hashes and must recheck the actual rows on recovery. `Verify`
+checks outstanding projections in bounded groups. A retry of this read
+never repeats a content write. `Upsert` combines those two operations for
+callers that need to verify a page immediately. The verified fields include
+the record identity, revision, digest, access policy and any hosted
+`source_pending_for` label. A host using that label must exclude pending
+rows on every read of the preceding publication and revalidate access before
+delivery. A record being query-visible does not guarantee that all its new
+terms or generated members are searchable yet.
+
+Only a complete, verified inventory with current provider access can
+authorize deletion. `Finish` counts the source prefix and submits a scoped
+Linear Merge with the full sorted `retain_ids` to primary storage. An equal
+count starts with deletion disabled. The primary scan must find every
+retained key even on a no-op and can discover extras invisible to the index.
+If necessary, one bounded `delete_missing` operation removes only extras.
+The writer rechecks the scoped count after cleanup and reads back the
+retained projections before completion. The query expression stays small
+regardless of inventory size. Missing keys, incomplete replies and ambiguous
+acknowledgments stop the run. A new writer revalidates durable state before
+retrying. Partial inventories never authorize deletion.
 
 Published queries get one attempt within the read deadline. Other read-only
 data-plane GETs and POST queries retry transient transport failures
@@ -609,8 +638,9 @@ authorize deletion. An ambiguous or invalid merge acknowledgement closes that
 writer to further mutation or cleanup. Resume the durable source run: its
 ownership journal and pinned inventory survive, and a new writer uses fresh
 visibility proofs before deciding which rows or range still need work. A
-committed write or cleanup whose acknowledgement was lost is therefore not
-replayed just to obtain another acknowledgement.
+verified content write need not be repeated after acknowledgement loss.
+A fresh cleanup requires the same retained proof or primary reconciliation
+described above.
 
 The existing `/tables/{table}/merge` endpoint accepts the versioned
 `application/vnd.antfly.scoped-merge.v1+json` envelope (`scoped_merge` with explicit
@@ -1451,7 +1481,7 @@ completion of generated members. The fixture holds the generator until the
 primary write is visible. A retained read must keep its empty lower bound
 after publication, while a fresh read must see the generated summary. Lite
 uses a single shard and checks live statements before and after publication.
-The ordinary publisher continues to request `full_index`.
+The fixture checks derived output separately from the ordinary `write` acknowledgment.
 
 The mixed-PDF checks import identical bytes through SharePoint text
 publication and Drive native publication. The Drive fixture runs Tesseract on

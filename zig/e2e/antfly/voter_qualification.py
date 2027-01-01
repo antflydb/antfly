@@ -344,7 +344,7 @@ def _submit_with_held_voters(operation):
         yield admitted
 
 
-def _drain_index_writers(nodes, writers):
+def drain_index_writers(nodes, writers):
     # Imported posting sidecars may not own mutation authority. Their
     # writer still owns the authenticated extent, even on an idle follower.
     assert nodes and len(nodes) == len(writers)
@@ -373,7 +373,7 @@ def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=
         envelopes = {}
     for path, digest in envelopes.items():
         assert file_sha256(path) == digest, path
-    _drain_index_writers(nodes, tuple(owners.values()))
+    drain_index_writers(nodes, tuple(owners.values()))
 
     # Audit the actual stopped files. A successful close alone does not
     # establish that every posting and vector WAL has a published extent.
@@ -1513,7 +1513,7 @@ class Migration:
             )
             if node != departing
         }
-        _drain_index_writers(tuple(peers), tuple(peers.values()))
+        drain_index_writers(tuple(peers), tuple(peers.values()))
         assert all(proc.poll() is not None for proc in target.data_procs)
         incoming = self.evidence.observations["rejoin"]["node"]
         assert placement == sorted(
@@ -1576,7 +1576,7 @@ class Migration:
                 receiver=(node, target.data_api_urls[index]),
             )
             controller.before = controller.observe()
-            _drain_index_writers((node,), (target.data_procs[index],))
+            drain_index_writers((node,), (target.data_procs[index],))
             backup._assert_group_local_rows(
                 target, topology, rows, voters=live, consistency="read_index"
             )

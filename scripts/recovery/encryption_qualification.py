@@ -101,9 +101,15 @@ CATALOG_RECOVERY_TESTS = (
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "retained read client search cohort preserves idle close slices across lookup timeouts",
+    "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
+    "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
+    "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation",
     "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption",
     "schema validation publication retained query recipes bind exact primary text selection",
     "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",
+    "managed directory key enrollment reopens after crash and rotates only the envelope",
+    "protected owner-local statement pins survive SQL forks and release on failed admission",
     "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry",
     "data runtime managed source worker issues its configured grant and retires after replica removal",
     "data runtime native reset generation two births a real owner under the current recovering Boot",
@@ -226,6 +232,13 @@ STORAGE_TESTS = (
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "semantic query planning reuses equivalent embeddings across tables and isolates principals",
+    "retrieval agent revocation while a sink blocks stops further events",
+    "retrieval agent revocation stops remote query, tree and web tools before handoff",
+    "retrieval agent revocation takes precedence over failed model and owner calls",
+    "retrieval agent sse reports generator disconnects in model-directed rounds",
+    "research agent revocation stops report generation on first pass and model fallback",
+    "research job store survives reopen and recovers interrupted attempts",
     "artifact graph expansion rechecks historical target producers and rejects filtered sources",
     "api http point lookup retries bounded local readiness races",
     "artifact graph expansion pins membership and stored hits to the ranked shard generations",

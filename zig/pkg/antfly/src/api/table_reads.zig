@@ -13988,57 +13988,6 @@ test "retained read client search cohort keeps graph model inputs on the pinned 
     try t.expectEqualStrings("{\"body\":\"public\"}", hits[1].stored_data.?);
 }
 
-test "retained read client search cohort keeps graph model inputs across a physical replacement" {
-    const t = std.testing;
-    const a = t.allocator;
-    var dir = try TestDirectory.init("antfly-api-graph-model-retained");
-    defer dir.cleanup();
-    var database = try db_mod.DB.open(a, dir.path(), .{ .start_index_workers = false });
-    defer database.close();
-    try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}", .coverage_generation = 41 });
-    try database.addIndex(.{ .name = "links", .kind = .graph, .config_json = "{}", .coverage_generation = 47 });
-    try database.batch(.{ .writes = &.{.{ .key = "origin", .value = "{\"body\":\"private comet\",\"title\":\"before\"}" }}, .sync_level = .full_index });
-    var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
-        \\{"full_text_search":{"field":"body","match":"comet"},"fields":["title"],"limit":1,
-        \\ "graph_queries":{"walk":{"index":"links","traverse":{"start":{"result_ref":"$query_results","limit":1},"max_depth":1}}}}
-    );
-    defer parsed.deinit(a);
-    var req = parsed.req;
-    req.index_name = "text";
-    req.primary_text_index_name = "text";
-    req.reranker = .{ .provider = .antfly, .field = "body" };
-    req.reranker_query_text = "comet";
-    req.index_alias_fences = &.{ .{ .name = "text", .incarnation = 41 }, .{ .name = "links", .incarnation = 47 } };
-    req.recorded_context_audience = .{ .artifacts = &.{"edges"}, .allowed_source_ids = &.{"t:1"} };
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const rows = (try graphStatementOwnerRows(arena.allocator(), true, req)) orelse return error.MissingRankedPage;
-    const owner = (try scopedRankedShardRequest(arena.allocator(), rows, true)) orelse return error.MissingRankedPage;
-    const pin = capture: {
-        var fence = (try database.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
-        defer fence.release();
-        break :capture try database.captureRankedReadAtFence(a, &fence, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = owner });
-    };
-    const cohort = @import("search_cohort.zig");
-    var readers = [_]cohort.Reader(RoutedRankedPin){.{
-        .value = .{ .request = owner, .owner = .{ .local = pin } },
-        .proof = .{ .table_id = 7, .group_id = 21, .topology_epoch = 1, .read_revision = pin.read_revision, .target_revision = pin.target_revision, .identity_generation = pin.identity_generation },
-    }};
-    defer readers[0].value.deinit();
-    var pins = cohort.Cohort(RoutedRankedPin){ .alloc = a, .readers = &readers };
-    // A fresh reader would now find neither the match nor its scoring input.
-    try database.batch(.{ .writes = &.{.{ .key = "origin", .value = "{\"body\":\"unrelated\",\"title\":\"after\"}" }}, .sync_level = .full_index });
-    var meta = query_api.QueryResponseMeta{};
-    defer meta.deinit(a);
-    var page = try executeRankedCohort(a, &.{21}, rows, &pins, &meta);
-    defer page.deinit();
-    try t.expectEqual(1, page.hits.len);
-    try t.expect(std.mem.indexOf(u8, page.hits[0].stored_data.?, "private comet") != null);
-    try finishGraphModelPage(true, &req, &page);
-    try t.expectEqualStrings("origin", page.hits[0].id);
-    try t.expectEqualStrings("{\"title\":\"before\"}", page.hits[0].stored_data.?);
-}
-
 test "retained read client search cohort keeps graph model inputs on one primary and one named vector" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -39774,6 +39723,57 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(builtin.is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        test "retained read client search cohort keeps graph model inputs across a physical replacement" {
+            const t = std.testing;
+            const a = t.allocator;
+            var dir = try TestDirectory.init("antfly-api-graph-model-retained");
+            defer dir.cleanup();
+            var database = try db_mod.DB.open(a, dir.path(), .{ .start_index_workers = false });
+            defer database.close();
+            try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}", .coverage_generation = 41 });
+            try database.addIndex(.{ .name = "links", .kind = .graph, .config_json = "{}", .coverage_generation = 47 });
+            try database.batch(.{ .writes = &.{.{ .key = "origin", .value = "{\"body\":\"private comet\",\"title\":\"before\"}" }}, .sync_level = .full_index });
+            var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+                \\{"full_text_search":{"field":"body","match":"comet"},"fields":["title"],"limit":1,
+                \\ "graph_queries":{"walk":{"index":"links","traverse":{"start":{"result_ref":"$query_results","limit":1},"max_depth":1}}}}
+            );
+            defer parsed.deinit(a);
+            var req = parsed.req;
+            req.index_name = "text";
+            req.primary_text_index_name = "text";
+            req.reranker = .{ .provider = .antfly, .field = "body" };
+            req.reranker_query_text = "comet";
+            req.index_alias_fences = &.{ .{ .name = "text", .incarnation = 41 }, .{ .name = "links", .incarnation = 47 } };
+            req.recorded_context_audience = .{ .artifacts = &.{"edges"}, .allowed_source_ids = &.{"t:1"} };
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const rows = (try graphStatementOwnerRows(arena.allocator(), true, req)) orelse return error.MissingRankedPage;
+            const owner = (try scopedRankedShardRequest(arena.allocator(), rows, true)) orelse return error.MissingRankedPage;
+            const pin = capture: {
+                var fence = (try database.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
+                defer fence.release();
+                break :capture try database.captureRankedReadAtFence(a, &fence, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = owner });
+            };
+            const cohort = @import("search_cohort.zig");
+            var readers = [_]cohort.Reader(RoutedRankedPin){.{
+                .value = .{ .request = owner, .owner = .{ .local = pin } },
+                .proof = .{ .table_id = 7, .group_id = 21, .topology_epoch = 1, .read_revision = pin.read_revision, .target_revision = pin.target_revision, .identity_generation = pin.identity_generation },
+            }};
+            defer readers[0].value.deinit();
+            var pins = cohort.Cohort(RoutedRankedPin){ .alloc = a, .readers = &readers };
+            // A fresh reader would now find neither the match nor its scoring input.
+            try database.batch(.{ .writes = &.{.{ .key = "origin", .value = "{\"body\":\"unrelated\",\"title\":\"after\"}" }}, .sync_level = .full_index });
+            var meta = query_api.QueryResponseMeta{};
+            defer meta.deinit(a);
+            var page = try executeRankedCohort(a, &.{21}, rows, &pins, &meta);
+            defer page.deinit();
+            try t.expectEqual(1, page.hits.len);
+            try t.expect(std.mem.indexOf(u8, page.hits[0].stored_data.?, "private comet") != null);
+            try finishGraphModelPage(true, &req, &page);
+            try t.expectEqualStrings("origin", page.hits[0].id);
+            try t.expectEqualStrings("{\"title\":\"before\"}", page.hits[0].stored_data.?);
+        }
+
         test "retained read client search cohort obtains a published generation for an authorized graph-only traversal" {
             const alloc = std.testing.allocator;
             var directory = try TestDirectory.initFast("graph-generation");

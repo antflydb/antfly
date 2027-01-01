@@ -147,7 +147,7 @@ func (f *publicationFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.ScopedMerge.DeleteMissing {
 			f.cleanupMerges++
-		} else {
+		} else if len(request.ScopedMerge.Records) > 0 {
 			f.contentMerges++
 		}
 		result, err := fixtureScopedMerge(records, request.ScopedMerge)
@@ -158,7 +158,7 @@ func (f *publicationFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.deletes += result.Deleted
 		f.upserted += result.Upserted
 		f.skipped += result.Skipped
-		if (!request.ScopedMerge.DeleteMissing && f.dropContentAck) || (request.ScopedMerge.DeleteMissing && f.dropCleanupAck) {
+		if (len(request.ScopedMerge.Records) > 0 && f.dropContentAck) || (request.ScopedMerge.DeleteMissing && f.dropCleanupAck) {
 			if request.ScopedMerge.DeleteMissing {
 				f.dropCleanupAck = false
 			} else {
@@ -246,6 +246,8 @@ func (f *publicationFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	prefix, _ := body["filter_prefix"].(string)
 	hits := []any{}
+	countOnly, _ := body["count"].(bool)
+	total := 0
 	for _, id := range selected {
 		if excluded[id] || prefix != "" && !strings.HasPrefix(id, prefix) {
 			continue
@@ -257,12 +259,19 @@ func (f *publicationFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
+		if countOnly {
+			total++
+			continue
+		}
 		if len(hits) >= limit {
 			break
 		}
 		hits = append(hits, map[string]any{"_id": id, "_sort": []string{id}, "_source": record})
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "remote_snapshot": "snapshot-1", "hits": map[string]any{"hits": hits}}}})
+	if !countOnly {
+		total = len(hits)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "remote_snapshot": "snapshot-1", "hits": map[string]any{"total": map[string]any{"relation": "exact", "value": total}, "hits": hits}}}})
 }
 func runnerFixture(t *testing.T) (*Runner, *fixtureConnector, *publicationFixture) {
 	t.Helper()

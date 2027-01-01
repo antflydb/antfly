@@ -170,15 +170,17 @@ func (h *syncHit) UnmarshalJSON(raw []byte) error {
 		return nil
 	}
 	var identity struct {
-		ID       string          `json:"id"`
-		SourceID string          `json:"source_id"`
-		DocType  string          `json:"doc_type"`
-		Grep     json.RawMessage `json:"grep"`
+		ID         string          `json:"id"`
+		SourceID   string          `json:"source_id"`
+		DocType    string          `json:"doc_type"`
+		PendingFor string          `json:"source_pending_for"`
+		Grep       json.RawMessage `json:"grep"`
 	}
 	if err := json.Unmarshal(hit.Source, &identity); err != nil {
 		return err
 	}
 	h.Source.ID, h.Source.SourceID, h.Source.DocType = identity.ID, identity.SourceID, identity.DocType
+	h.Source.PendingFor = identity.PendingFor
 	value := hit.Source
 	if len(identity.Grep) > 0 {
 		value = identity.Grep

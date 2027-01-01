@@ -85,12 +85,9 @@ def storage_tls(tmp_path, monkeypatch, record_property, provider, control):
             assert select.select([process.stdout], [], [], 30)[0], (
                 "TLS proxy startup timed out"
             )
-            endpoint = process.stdout.readline().strip()
-            assert (
-                endpoint.startswith("https://localhost:")
-                and endpoint.removeprefix("https://localhost:").isdigit()
+            endpoints[profile] = loopback_storage.proxy_endpoint(
+                provider, profile, process.stdout.readline()
             )
-            endpoints[profile] = endpoint
         yield endpoints
 
     # All proxy traces are now complete, including rejected retries.

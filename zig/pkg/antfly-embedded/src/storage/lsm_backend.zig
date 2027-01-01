@@ -15547,6 +15547,11 @@ fn implementationTests() type {
         }
 
         test "managed directory key enrollment reopens after crash and rotates only the envelope" {
+            try checkManagedDirectoryRewrap(.reader_first);
+            try checkManagedDirectoryRewrap(.checkpoints_first);
+        }
+
+        fn checkManagedDirectoryRewrap(release_order: enum { reader_first, checkpoints_first }) !void {
             const a = std.testing.allocator;
             const io = std.testing.io;
             var tmp = std.testing.tmpDir(.{});
@@ -15613,23 +15618,29 @@ fn implementationTests() type {
                     defer db.storage = original;
                     try std.testing.expectError(error.StorageClosed, db.pinNativeCheckpoint());
                 }
+                var pin: Backend.SnapshotRetention = .{};
+                defer pin.deinit();
+                var held_read: ?Backend.NamespaceReadTxn = null;
+                defer if (held_read) |*reader| reader.abort();
                 {
                     var checkpoint = try db.pinNativeCheckpoint();
                     defer checkpoint.deinit();
                     {
                         var another = try db.pinNativeCheckpoint();
                         defer another.deinit();
-                        var pin = db.retainSnapshot();
-                        defer pin.deinit();
+                        pin = db.retainSnapshot();
                         try std.testing.expect(!db.generationReadersDrained());
                         try std.testing.expect(!db.hasVersionReaderPins());
+                        if (release_order == .checkpoints_first) held_read = try db.beginRead();
                         try db.rewrapDirectoryKey(new.provider());
                         const current = db.statementReadStats().?;
                         try std.testing.expectEqual(generation.store_id, current.store_id);
                         try std.testing.expectEqual(generation.readers, current.readers);
                         try std.testing.expect(!db.generationReadersDrained());
-                        pin.deinit();
-                        try std.testing.expect(db.generationReadersDrained());
+                        if (release_order == .reader_first) {
+                            pin.deinit();
+                            try std.testing.expect(db.generationReadersDrained());
+                        }
                         var updated = try db.directoryKeyInventory(a);
                         defer updated.deinit(a);
                         try std.testing.expectEqualStrings("a", previous.dependency.key_id);
@@ -15668,11 +15679,28 @@ fn implementationTests() type {
                     defer single.deinit(a);
                     try std.testing.expectEqual(1, single.pinned_checkpoints.len);
                     try std.testing.expectEqual(1, single.pinned_checkpoints[0].pins);
+                    try std.testing.expectEqualStrings("a", single.pinned_checkpoints[0].registration.value.key_id);
+                    try std.testing.expectEqual(release_order == .reader_first, db.generationReadersDrained());
                 }
                 var released = try db.directoryKeyInventory(a);
                 defer released.deinit(a);
                 try std.testing.expectEqual(0, released.pinned_checkpoints.len);
                 try std.testing.expectEqualStrings("b", released.dependency.key_id);
+                try std.testing.expectEqual(generation.store_id, released.store_id);
+                if (held_read) |*reader| {
+                    // Only checkpoints need the old envelope. The original read
+                    // still uses the open data key after the last checkpoint exits.
+                    try std.testing.expectEqualStrings("row in an encrypted run", try reader.get(.{}, "first"));
+                    try std.testing.expectEqualStrings("row in an encrypted journal", try reader.get(.{}, "second"));
+                    reader.abort();
+                    held_read = null;
+                    try std.testing.expect(!db.hasVersionReaderPins());
+                    try std.testing.expectEqual(1, generation.readers.load(.acquire));
+                    try std.testing.expect(!db.generationReadersDrained());
+                    pin.deinit();
+                }
+                try std.testing.expectEqual(0, generation.readers.load(.acquire));
+                try std.testing.expect(db.generationReadersDrained());
             }
             try std.testing.expectError(error.Unavailable, Backend.open(a, root, opts));
             var ro = opts;

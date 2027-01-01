@@ -16,8 +16,8 @@
 package sources
 
 // queryFreshness distinguishes a retained snapshot from a live page.
-// Either Lite or a distributed table can serve a live page. Source checks
-// require an explicit response marker.
+// Ordered pages require an explicit marker. Ordinary unordered ID statements
+// have no cursor and cannot substitute for a retained range proof.
 type queryFreshness struct {
 	Snapshot string `json:"remote_snapshot"`
 	LiveRead bool   `json:"live_read"`

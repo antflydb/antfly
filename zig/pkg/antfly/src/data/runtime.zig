@@ -13991,13 +13991,9 @@ pub const DataServer = struct {
             const table = visit.table orelse continue;
             if (table.statement_timeline == null or !self.statement_closes.includes(table.name)) continue;
             attempted += 1;
-            try self.visitStatementClose(batch, &retries, &progress, deadline, .{
-                .table = table.name,
-                .table_id = table.table_id,
-                .group = visit.range.group_id,
-                .catalog_until = budget.nowNs() +| operation_ns,
-                .started_ns = self.dataRaftMonotonicNs(),
-            });
+            const route = self.statementCloseRoute(visit.range.group_id);
+            const job = Schedule.Visit.start(table.name, table.table_id, visit.range.group_id, route == .mounted, budget.nowNs(), self.dataRaftMonotonicNs());
+            try self.visitStatementClose(batch, &retries, &progress, deadline, job, route);
 
             // On a stationary clock, a new leader may host none of the
             // participants. Sample the row floor once per range during
@@ -14070,7 +14066,7 @@ pub const DataServer = struct {
                 continue;
             }
             self.statement_stats.add(.close_retries, 1);
-            try self.visitStatementClose(batch, &retries, &progress, deadline, job);
+            try self.visitStatementClose(batch, &retries, &progress, deadline, job, self.statementCloseRoute(job.group));
         }
     }
 
@@ -14154,8 +14150,7 @@ pub const DataServer = struct {
         }
     };
 
-    fn visitStatementClose(self: *DataServer, batch: *StatementCloseProjection, retries: *CloseSchedule.Retries, progress: *CloseProgress, deadline: u64, job: CloseSchedule.Visit) !void {
-        const route = self.statementCloseRoute(job.group);
+    fn visitStatementClose(self: *DataServer, batch: *StatementCloseProjection, retries: *CloseSchedule.Retries, progress: *CloseProgress, deadline: u64, job: CloseSchedule.Visit, route: StatementCloseRoute) !void {
         // The local QuePaxa mount may have retired permanently.
         // A fresh dispatch will recheck the placement.
         if (route == .unavailable) {

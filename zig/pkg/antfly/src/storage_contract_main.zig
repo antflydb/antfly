@@ -16,10 +16,11 @@
 //! Process fixture for the offline storage CLI on memory-limited builders.
 const std = @import("std");
 
+// This executable runs the physical file codecs without the native engine
+// archive. Use the same operation counters and worker state as the codecs.
 comptime {
-    // This offline executable links no storage archive. Its codecs still
-    // record operations, so the fixture owns their process and worker state.
-    @import("antfly_local_sources").api_query_contract.operation_trace.provideState();
+    if (@import("storage_engine_options").shared_storage_core)
+        @import("antfly_local_sources").storage_db_operation_trace.provideState();
 }
 
 pub fn main(init: std.process.Init) !void {

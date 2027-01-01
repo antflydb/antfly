@@ -141,7 +141,7 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
         )
         subprocess.run(
             [
-                "openssl",
+                os.environ.get("ANTFLY_PQ_OPENSSL", "openssl"),
                 "req",
                 "-x509",
                 "-newkey",

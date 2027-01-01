@@ -937,6 +937,7 @@ if __name__ == "__main__":
                 "active vector WAL needs writer recovery",
                 "retained WAL needs independent commit evidence",
                 "missing vector checkpoint member",
+                "unfinished secondary index publication",
             ):
                 if str(exc).startswith(diagnostic + ":"):
                     reason = diagnostic

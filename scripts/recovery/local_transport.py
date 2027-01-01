@@ -361,7 +361,25 @@ S3_FOCUS = "s3-loopback-tls"
 S3_CASES = {"test_local_s3_transport": {"test_local_strict_s3_transport": (None,)}}
 GCS_FOCUS = "gcs-loopback-tls"
 GCS_CASES = {"test_local_gcs_transport": {"test_local_strict_gcs_transport": (None,)}}
-PROXY_FOCUSES = (ISSUER_FOCUS, S3_FOCUS, GCS_FOCUS)
+LAKE_KMS_FOCUS = "lake-kms"
+LAKE_KMS_CASES = {
+    "test_lake_kms_mount_reuses_authenticated_unwrap": ("https", "strict-pq"),
+    "test_lake_cache_kms_rotation": tuple(
+        f"{cache}-{transport}"
+        for cache in ("encrypted-cache", "raft-cache", "quepaxa-cache")
+        for transport in ("https", "strict-pq")
+    ),
+}
+STORAGE_TOOLS = {
+    S3_FOCUS: (("minio", None), ("aws", None)),
+    GCS_FOCUS: (("fake-gcs-server", None),),
+}
+PROXY_ENV = {
+    ISSUER_FOCUS: "ANTFLY_ISSUER_PROXY",
+    S3_FOCUS: "ANTFLY_S3_TEST_TLS_PROXY",
+    GCS_FOCUS: "ANTFLY_GCS_TEST_TLS_PROXY",
+    LAKE_KMS_FOCUS: "ANTFLY_KMS_TEST_TLS_PROXY",
+}
 RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
 RANKED_CASE = "test_standalone_ranked_grant_revocation"
@@ -896,6 +914,7 @@ FOCUSED = {
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
     S3_FOCUS: S3_CASES,
     GCS_FOCUS: GCS_CASES,
+    LAKE_KMS_FOCUS: {"test_lake_sql": LAKE_KMS_CASES},
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
     REMOTE_DOCUMENT_FOCUS: {
         "test_remote_document_revocation": {
@@ -1128,13 +1147,9 @@ SERVER = {
         ),
     },
     **S3_CASES,
+    **GCS_CASES,
     "test_lake_sql": {
-        "test_lake_kms_mount_reuses_authenticated_unwrap": ("https", "strict-pq"),
-        "test_lake_cache_kms_rotation": tuple(
-            f"{cache}-{transport}"
-            for cache in ("encrypted-cache", "raft-cache", "quepaxa-cache")
-            for transport in ("https", "strict-pq")
-        ),
+        **LAKE_KMS_CASES,
         "test_protected_lake_index_survives_rewrap_and_cold_restart": (
             "protected",
             "encrypted-cache",
@@ -3419,15 +3434,15 @@ def qualify_focused(
         )
     if focus == RANKED_FOCUS:
         required = (("go", "ANTFLY_ISSUER_GO"),)
-    if focus in PROXY_FOCUSES:
+    if focus in PROXY_ENV:
         tools["proxy"] = (proxy or OUT / "s3-tls-proxy").resolve(strict=True)
         required = {
             ISSUER_FOCUS: (
                 ("go", "ANTFLY_ISSUER_GO"),
                 ("openssl", "ANTFLY_PQ_OPENSSL"),
             ),
-            S3_FOCUS: (("minio", None), ("aws", None)),
-            GCS_FOCUS: (("fake-gcs-server", None),),
+            **STORAGE_TOOLS,
+            LAKE_KMS_FOCUS: (("openssl", "ANTFLY_PQ_OPENSSL"),),
         }[focus]
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
@@ -3438,13 +3453,10 @@ def qualify_focused(
         env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
     if client_binary is not None:
         env["ANTFLY_TLS_CLIENT_BIN"] = str(tools["antfly_client"])
-    if focus == ISSUER_FOCUS:
-        env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
-    if focus == S3_FOCUS:
-        env["ANTFLY_S3_TEST_TLS_PROXY"] = str(tools["proxy"])
-    if focus == GCS_FOCUS:
-        env["ANTFLY_GCS_TEST_TLS_PROXY"] = str(tools["proxy"])
+    if focus in PROXY_ENV:
+        env[PROXY_ENV[focus]] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
+        LAKE_KMS_FOCUS,
         ROTATION_FOCUS,
         RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,
@@ -3593,16 +3605,12 @@ def qualify(
             *TLS_TOOLS,
             ("go", "ANTFLY_ISSUER_GO"),
             ("psql", "ANTFLY_PSQL"),
-            ("minio", None),
-            ("aws", None),
+            *(tool for provider in STORAGE_TOOLS.values() for tool in provider),
         ),
     )
-    env.update(
-        ANTFLY_E2E_QUEPAXA="1",
-        ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
-        ANTFLY_ISSUER_PROXY=str(tools["proxy"]),
-        ANTFLY_KMS_TEST_TLS_PROXY=str(tools["proxy"]),
-    )
+    env["ANTFLY_E2E_QUEPAXA"] = "1"
+    for setting in PROXY_ENV.values():
+        env[setting] = str(tools["proxy"])
     env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
     embedded_matrix = ARCHIVE
     if embedded_library is not None:
@@ -3693,13 +3701,13 @@ def main():
         if args.focus:
             if any(
                 (
-                    args.proxy and args.focus not in PROXY_FOCUSES,
+                    args.proxy and args.focus not in PROXY_ENV,
                     args.openssl_library and args.focus != SIGNED_NATIVE_FOCUS,
                     args.embedded_library and args.focus not in EMBEDDED_FOCUSES,
                 )
             ):
                 parser.error("focused checks cannot qualify full-suite inputs")
-            writer = {"proxy": args.proxy} if args.focus in PROXY_FOCUSES else {}
+            writer = {"proxy": args.proxy} if args.focus in PROXY_ENV else {}
             if args.focus in RELEASE_FOCUSES:
                 if not args.released or not args.released_sha256:
                     parser.error("upgrade requires --released and --released-sha256")

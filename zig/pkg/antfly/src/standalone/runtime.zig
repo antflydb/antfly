@@ -18307,6 +18307,21 @@ test "standalone shared restore HA policy mirrors mixed publication and durable 
 }
 
 test "standalone shared public HA table backup and restore use one coordinated engine" {
+    try exercisePublicHaTableRestore(.native, .replicating);
+}
+
+test "standalone shared public HA table backup and restore stage a pinned portable copy before publication" {
+    try exercisePublicHaTableRestore(.portable, .bootstrap);
+}
+
+test "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation" {
+    try exercisePublicHaTableRestore(.portable, .replicating);
+}
+
+fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comptime phase: enum { bootstrap, replicating }) !void {
+    // Bootstrap imports the pinned seed before there is a table-scoped WAL.
+    // After activation only a dependency-complete cohort can be restored.
+    const replicating = phase == .replicating;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -18326,6 +18341,24 @@ test "standalone shared public HA table backup and restore use one coordinated e
     const Driver = antfly.public_api.http_server.RestoreWorkerTestDriver;
     var config = try Driver.nodeConfig(alloc);
     defer config.deinit();
+    // Fresh destinations have no predecessor cutover. Yield the actual
+    // worker at import so cancellation and retry do not race publication.
+    const ImportGate = struct {
+        const owner = @import("../api/restore_owner.zig");
+        inner: owner.Port,
+        held: std.atomic.Value(bool) = .init(true),
+        entered: std.atomic.Value(bool) = .init(false),
+
+        fn execute(ptr: *anyopaque, scratch: std.mem.Allocator, name: []const u8, group: u64, request: owner.Request, context: @import("antfly_local_sources").api_operation.RequestContext) anyerror!owner.Response {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (request.action == .import_page and self.held.load(.acquire)) {
+                self.entered.store(true, .release);
+                return error.RestoreStagingWait;
+            }
+            return self.inner.execute(scratch, name, group, request, context);
+        }
+    };
+    var gate: ImportGate = undefined;
     var data = antfly.data.runtime.DataServer.initFromLocalMetadataSources(alloc, .{
         .enable_data_raft = false,
         .replica_root_dir = root,
@@ -18333,8 +18366,8 @@ test "standalone shared public HA table backup and restore use one coordinated e
         .snapshot_root_dir = try std.fmt.allocPrint(a, "{s}/snapshots", .{root}),
         .backend_runtime = runtime.ptr(),
         .store_registration = .{ .node_id = 1, .store_id = 1, .api_url = "http://localhost", .role = "data" },
-        .hot_standby = .{ .admin_context = .{ .primary = &primary }, .internal_primary = &primary },
-        .api_server_cfg = .{ .deployment_mode = .standalone, .node_config = &config, .hot_standby_failover_safe_mutations_only = true },
+        .hot_standby = if (replicating) .{ .admin_context = .{ .primary = &primary }, .internal_primary = &primary } else .{},
+        .api_server_cfg = .{ .deployment_mode = .standalone, .node_config = &config, .hot_standby_failover_safe_mutations_only = replicating },
     }, metadata.catalogSource(), metadata.statusSource());
     defer data.deinit();
     try data.initApiServer();
@@ -18348,12 +18381,31 @@ test "standalone shared public HA table backup and restore use one coordinated e
     try LocalStandaloneMetadata.createTable(&metadata, alloc, "docs", .{ .indexes_json = try a.dupe(u8, "{}") });
     _ = try data.write_source.source().batch(alloc, "docs", .{ .writes = &.{.{ .key = "row", .value = "{\"value\":\"before\"}" }}, .timestamp_ns = 1 });
     const original = metadata.findTableByNameLocked("docs").?.table_id;
-    const request_body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"format\":\"native\",\"location\":\"file://{s}/archive\",\"connection\":\"test-backups\"}}", .{root});
+    const request_body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"format\":\"{s}\",\"location\":\"file://{s}/archive\",\"connection\":\"test-backups\"}}", .{ @tagName(format), root });
     var backup = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs/backup", .content_type = "application/json", .body = request_body });
     defer backup.deinit(alloc);
     if (backup.status != 201) std.debug.print("HA public backup status={d} body={s}\n", .{ backup.status, backup.body });
     try std.testing.expectEqual(@as(u16, 201), backup.status);
     _ = try data.write_source.source().batch(alloc, "docs", .{ .writes = &.{.{ .key = "row", .value = "{\"value\":\"after\"}" }}, .timestamp_ns = 2 });
+    if (format == .portable) {
+        gate = .{ .inner = server.cfg.restore_owner.? };
+        server.cfg.restore_owner = .{ .ptr = &gate, .execute_fn = ImportGate.execute };
+        try exercisePinnedPortableCopy(a, root, server, &metadata, original, &gate, replicating);
+        const copy = try resolvePortableCopy(a, &metadata);
+        try std.testing.expectEqual(original, metadata.findTableByNameLocked("docs").?.table_id);
+        if (replicating) {
+            try std.testing.expect(copy == null);
+            try std.testing.expect(!gate.entered.load(.acquire));
+            return;
+        }
+        const destination = copy orelse return error.MissingPublishedCopy;
+        for ([_][]const u8{ "docs", destination.storage_name }, [_][]const u8{ "after", "before" }) |table, expected| {
+            const row = (try data.read_source.source().lookup(alloc, table, "row", .{}, .read_index)).?;
+            defer alloc.free(row.json);
+            if (std.mem.indexOf(u8, row.json, expected) == null) return error.RestoredCopyRowMismatch;
+        }
+        return;
+    }
     const restore_body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"location\":\"file://{s}/archive\",\"connection\":\"test-backups\"}}", .{root});
     var restore = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs/restore", .content_type = "application/json", .body = restore_body });
     defer restore.deinit(alloc);
@@ -18377,6 +18429,117 @@ test "standalone shared public HA table backup and restore use one coordinated e
         if (entry.record.table_id == 0) metadata_effects += 1 else owner_effects += 1;
     }
     try std.testing.expect(metadata_effects != 0 and owner_effects != 0);
+}
+
+const PortableCopyBinding = struct { table_id: u64, storage_name: []const u8 };
+
+fn resolvePortableCopy(a: std.mem.Allocator, metadata: *LocalStandaloneMetadata) !?PortableCopyBinding {
+    try lockAtomicForRequest(&metadata.mutex, antfly.public_api.operation.RequestContext{});
+    defer metadata.mutex.unlock();
+    const physical = (try metadata.resolveSystemCatalogLocked(.{ .table = "docs_copy" })) orelse return null;
+    return .{ .table_id = physical.table_id, .storage_name = try a.dupe(u8, physical.name) };
+}
+
+fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *ApiHttpServer, metadata: *LocalStandaloneMetadata, original: u64, gate: anytype, comptime replicating: bool) !void {
+    const backups = @import("antfly_local_sources").api_local_backups;
+    const jobs = antfly.public_api.restore_jobs;
+    const staging = @import("../metadata/restore_staging.zig");
+    const Driver = antfly.public_api.http_server.RestoreWorkerTestDriver;
+    const io = std.testing.io;
+    // Reproduce the independent repository of a portable export, preserving
+    // the exact wire pin and sealed shard without the aggregate manifest.
+    const source = try std.fmt.allocPrint(a, "{s}/archive", .{root});
+    const destination = try std.fmt.allocPrint(a, "{s}/independent", .{root});
+    const raw = try readFileAlloc(a, io, try backups.metadataPath(a, source, "daily"), backups.max_backup_manifest_bytes);
+    const manifest = try backups.parseTableBackupManifest(a, raw, "daily");
+    try std.testing.expectEqual(original, manifest.table_id);
+    try std.testing.expectEqual(@as(usize, 1), manifest.shards.len);
+    const shard = manifest.shards[0];
+    const generation = shard.accepted_generation_summary_digest orelse return error.MissingGenerationSummary;
+    for ([_][]const u8{ "daily-metadata.json", shard.snapshot_path }) |relative| {
+        const from = try std.fs.path.join(a, &.{ source, relative });
+        const to = try std.fs.path.join(a, &.{ destination, relative });
+        try @import("../storage/hot_standby/seed_files.zig").copy(io, from, to);
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    const pin = std.fmt.bytesToHex(digest, .lower);
+    const body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"location\":\"file://{s}\",\"connection\":\"test-backups\",\"table_manifest_sha256\":\"{s}\"}}", .{ destination, pin });
+    for ([_]bool{ true, false }) |cancel| {
+        gate.entered.store(false, .release);
+        var restore = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs_copy/restore", .content_type = "application/json", .body = body });
+        defer restore.deinit(server.alloc);
+        if (replicating) {
+            try std.testing.expectEqual(@as(u16, 409), restore.status);
+            try std.testing.expect(std.mem.indexOf(u8, restore.body, "dependency-complete cohort") != null);
+            return;
+        }
+        if (restore.status != 202) std.debug.print("bootstrap restore status={d} body={s}\n", .{ restore.status, restore.body });
+        try std.testing.expectEqual(@as(u16, 202), restore.status);
+        const admitted = try std.json.parseFromSliceLeaky(struct { job_id: []const u8, table_manifest_sha256: []const u8 }, a, restore.body, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqualStrings(&pin, admitted.table_manifest_sha256);
+        const id = try std.fmt.parseUnsigned(u64, admitted.job_id, 10);
+        const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+        while (!gate.entered.load(.acquire)) {
+            if (platform_time.monotonicNs() >= deadline) {
+                const bytes = (try server.restore_job_store.load(a, id)) orelse return error.RestoreJobNotFound;
+                const stalled = try record_reader.parseFromSliceLeaky(jobs.JobState, a, bytes, .{});
+                std.debug.print("pinned portable import timeout phase={s} error={s}\n", .{ @tagName(stalled.phase), stalled.last_error orelse "none" });
+                return error.TestUnexpectedResult;
+            }
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        const record = (try server.restore_job_store.load(a, id)) orelse return error.RestoreJobNotFound;
+        const current = try record_reader.parseFromSliceLeaky(jobs.JobState, a, record, .{});
+        try std.testing.expectEqual(jobs.SourceKind.table_snapshot, current.source_kind);
+        if (current.staging_attempt_id == 0) return error.MissingRestoreStageAttempt;
+        const plan_id = try staging.idForAttempt(id, current.staging_attempt_id);
+        const source_status = metadata.statusSource();
+        const encoded = (try source_status.getRestoreStaging(a, plan_id, .{})) orelse return error.MissingRestoreReservation;
+        const reservation = try std.json.parseFromSliceLeaky(staging.Job, a, encoded, .{});
+        try std.testing.expectEqual(@as(usize, 1), reservation.plan.targets.len);
+        const target = reservation.plan.targets[0];
+        try std.testing.expectEqual(original, target.source_table_id);
+        if (target.table.table_id == original) return error.RestoredCopyReusedSourceId;
+        const binding = target.catalog_binding orelse return error.MissingRestoreCatalogBinding;
+        try std.testing.expectEqualStrings("docs_copy", binding.name);
+        try std.testing.expectEqual(system_catalog.default_namespace_id, binding.parent_id);
+        try std.testing.expectEqualStrings(target.table.name, binding.storage_name);
+        if (std.mem.eql(u8, binding.storage_name, "docs")) return error.RestoredCopyReusedSourceName;
+        if (try resolvePortableCopy(a, metadata) != null) return error.UnpublishedCopyVisible;
+        try std.testing.expectEqual(target.table.table_id, binding.id);
+        try std.testing.expectEqual(1, target.table.desired_replica_count);
+        try std.testing.expectEqual(@as(usize, 1), target.source_generation_admissions.len);
+        try std.testing.expectEqualDeep(generation, target.source_generation_admissions[0].digest);
+        var snapshot = (try source_status.adminSnapshot()).?;
+        defer source_status.freeAdminSnapshot(&snapshot);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.tables.len);
+        try std.testing.expectEqual(original, snapshot.tables[0].table_id);
+        if (cancel) {
+            var cancellation = try server.handlePublicRestoreJob(id, true, null);
+            defer cancellation.deinit(server.alloc);
+            try std.testing.expectEqual(@as(u16, 200), cancellation.status);
+        } else gate.held.store(false, .release);
+        const terminal = try Driver.wait(a, server, restore.body);
+        const finished = try record_reader.parseFromSliceLeaky(jobs.JobState, a, terminal, .{});
+        if (finished.phase != (if (cancel) jobs.Phase.cancelled else jobs.Phase.succeeded))
+            std.debug.print("bootstrap import terminal phase={s} error={s}\n", .{ @tagName(finished.phase), finished.last_error orelse "none" });
+        try std.testing.expectEqualStrings(&pin, finished.table_manifest_sha256.?);
+        try std.testing.expectEqual(current.staging_attempt_id, finished.staging_attempt_id);
+        if (cancel) {
+            try std.testing.expectEqual(jobs.Phase.cancelled, finished.phase);
+            try std.testing.expectEqual(jobs.StagingResolution.canceled, finished.staging_resolution);
+            if (try resolvePortableCopy(a, metadata) != null) return error.CanceledCopyVisible;
+        } else {
+            try std.testing.expectEqual(jobs.Phase.succeeded, finished.phase);
+            try std.testing.expectEqual(jobs.StagingResolution.published, finished.staging_resolution);
+            if (finished.attempt_id <= current.staging_attempt_id)
+                return error.ImportWaitDidNotAdvanceExecutionAttempt;
+            const published = (try resolvePortableCopy(a, metadata)) orelse return error.MissingPublishedCopy;
+            try std.testing.expectEqual(target.table.table_id, published.table_id);
+            try std.testing.expectEqualStrings(binding.storage_name, published.storage_name);
+        }
+    }
 }
 
 test "standalone standby catalog create rejects before contended locks" {

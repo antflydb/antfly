@@ -46,7 +46,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import cycle
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
@@ -10488,12 +10488,22 @@ def _prepare_oversized_split(
 
 
 def _restored_split_statement(
-    session, endpoint, table, groups, rows, *, floor=None, previous=None
+    session,
+    endpoint,
+    table,
+    groups,
+    rows,
+    *,
+    floor=None,
+    previous=None,
+    admission_log=None,
 ):
     """Require one complete, ordered read on the restored parent's timeline."""
     from test_hourly_statement import (
         exact_hourly_total,
+        failure_category,
         hourly_query_result,
+        query_failure_diagnostics,
         statement_read_time,
     )
 
@@ -10507,11 +10517,18 @@ def _restored_split_statement(
     if token is not None:
         body["consistency"] = {"mode": mode, "minimum_revision_token": token}
 
-    def read():
-        reply = session.post(f"{endpoint}/tables/{table}/query", json=body, timeout=30)
-        assert reply.status_code == 200, reply.text[:256]
+    def read(timeout_ms):
+        reply = session.post(
+            f"{endpoint}/tables/{table}/query",
+            json={**body, "timeout_ms": timeout_ms},
+            timeout=timeout_ms / 1000,
+        )
+        assert reply.status_code == 200, failure_category(reply)
         result, issue = hourly_query_result(reply.json())
-        assert issue is None and result["status"] == 200, (issue, reply.text[:256])
+        assert issue is None and result["status"] == 200, (
+            issue or result["status"],
+            failure_category(reply),
+        )
         instant = statement_read_time(result, len(groups), mode, minimum=minimum)
         assert {item["group_id"] for item in result["shard_reads"]} == groups
         hits = [(hit["_id"], hit["_source"]) for hit in result["hits"]["hits"]]
@@ -10525,9 +10542,153 @@ def _restored_split_statement(
             assert instant > minimum
         return instant, result["revision_token"]
 
-    observed = wait_until(read, timeout_s=30, interval_s=0.25)
-    assert observed is not None, "restored split did not expose the cross-range write"
-    return observed
+    # Carry the same sender budget across complete, lagging publications.
+    # wait_until can retry HTTP errors, which must fail the first read here.
+    deadline_ns = time.monotonic_ns() + 30_000_000_000
+    expired = "restored split did not expose the cross-range write within 30s"
+    while True:
+        with query_failure_diagnostics(admission_log, table):
+            remaining_ms = (deadline_ns - time.monotonic_ns()) // 1_000_000
+            assert remaining_ms > 0, expired
+            observed = read(remaining_ms)
+            # requests limits socket inactivity. Reject a late complete body too.
+            remaining_ns = deadline_ns - time.monotonic_ns()
+            assert remaining_ns > 0, expired
+        if observed is not None:
+            return observed
+        time.sleep(min(0.25, remaining_ns / 1_000_000_000))
+
+
+@pytest.mark.parametrize("case", ["lag", "expired", "late", "mixed", "stale"])
+def test_restored_split_statement_shares_one_deadline(monkeypatch, case):
+    previous = {"first": {"rank": 0}}
+    rows = {"first": {"rank": 1}, "last": {"rank": 2}}
+    calls = []
+
+    class Probe:
+        now = 0
+
+        def monotonic_ns(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += round(seconds * 1_000_000_000)
+
+        def post(self, url, *, timeout, **kwargs):
+            body = kwargs["json"]
+            calls.append((timeout, body["timeout_ms"], body["consistency"]))
+            lag = case in ("lag", "expired") and len(calls) == 1
+            self.now += {
+                "late": 30_000_000_001,
+                "expired": 29_999_500_000,
+            }.get(case, 1_500_500_000)
+            visible = previous if lag else rows
+            hits = [{"_id": k, "_source": v} for k, v in visible.items()]
+            if case == "mixed":
+                hits.pop()
+            result = {
+                "status": 200,
+                "profile": {
+                    "statement_read_time": "100" if lag or case == "stale" else "101"
+                },
+                "revision_token": "rev3_observed",
+                "shard_reads": [
+                    {
+                        "group_id": group,
+                        "consistency": {"mode": "at_least", "read_revision": 1},
+                        "freshness": {"target_revision": 1, "caught_up": True},
+                    }
+                    for group in (1, 2)
+                ],
+                "hits": {
+                    "total": {"relation": "exact", "value": len(hits)},
+                    "hits": hits,
+                },
+            }
+            response = requests.Response()
+            response.status_code = 200
+            response._content = json.dumps(result).encode()
+            return response
+
+    probe = Probe()
+    monkeypatch.setattr(sys.modules[__name__], "time", probe)
+    read = partial(
+        _restored_split_statement,
+        probe,
+        "api",
+        "table",
+        {1, 2},
+        rows,
+        floor=(100, "rev3_floor"),
+        previous=previous,
+    )
+    floor = {"mode": "at_least", "minimum_revision_token": "rev3_floor"}
+    if case == "lag":
+        assert read() == (101, "rev3_observed")
+        assert calls == [(30.0, 30000, floor), (28.249, 28249, floor)]
+    else:
+        match = "within 30s" if case in ("expired", "late") else None
+        with pytest.raises(AssertionError, match=match):
+            read()
+        assert calls == [(30.0, 30000, floor)]
+
+
+@pytest.mark.parametrize("failure", ["http", "child", "denied", "timeout", "busy"])
+def test_restored_split_statement_rejects_first_error(tmp_path, capsys, failure):
+    path = tmp_path / "data.log"
+    admission = (
+        "statement admission expired err=Timeout local=false shards=3 "
+        "attempts=2 busy_captures=0 elapsed_ms=5000 queued_polls=0 shared=false offers=0"
+    )
+    path.write_text(admission.replace("shards=3", "shards=9") + "\n")
+
+    class Probe:
+        calls = 0
+
+        def post(self, url, *, json, timeout):
+            self.calls += 1
+            assert self.calls == 1
+            assert 0 < json["timeout_ms"] <= 30000
+            assert timeout == json["timeout_ms"] / 1000
+            if failure == "timeout":
+                raise requests.Timeout
+            response = requests.Response()
+            if failure == "busy":
+                # A response hook can turn a retryable 503 into an HTTPError.
+                response.status_code = 503
+                response._content = b'{"retryable":true}'
+                response.raise_for_status()
+            if failure == "denied":
+                path.unlink()
+                response.status_code = 403
+                response._content = b'{"code":"forbidden","message":"excluded"}'
+                return response
+            with path.open("a") as stream:
+                stream.write(f"{admission} payload=excluded\n")
+            if failure == "child":
+                response.status_code = 200
+                response._content = (
+                    b'{"responses":[{"status":504,"code":"query_timeout",'
+                    b'"message":"excluded"}]}'
+                )
+            else:
+                response.status_code = 504
+                response._content = (
+                    b'{"code":"query_timeout","message":"excluded","retryable":true}'
+                )
+            return response
+
+    probe = Probe()
+    error = {"timeout": requests.Timeout, "busy": requests.HTTPError}
+    with pytest.raises(error.get(failure, AssertionError)) as exc:
+        _restored_split_statement(
+            probe, "api", "table", {1, 2, 3}, {}, previous={}, admission_log=path
+        )
+    assert probe.calls == 1
+    assert "excluded" not in str(exc.value)
+    assert capsys.readouterr().out.strip() == (
+        admission if failure in ("http", "child") else ""
+    )
 
 
 def _exercise_cold_split_writes(
@@ -11580,15 +11741,24 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
         reads.assert_any_call(target, topology, rows, consistency="read_index")
 
 
-def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous):
-    """Require every catalog to see the restarted voter at the same applied cut."""
-    if len(snapshots) != 3 or outgoing not in voters:
+class _RaftOutageCut(NamedTuple):
+    placement: dict
+    reporters: dict[int, int]
+    term: int
+    applied: int
+
+
+def _raft_outage_cut(snapshots, catalog, group, voters, *, offline=None):
+    """Require all catalogs to see the serving voters at one installed cut."""
+    if len(snapshots) != 3 or (offline is not None and offline not in voters):
         return None
     groups = {
         str(group): {"voters": sorted(map(str, voters)), "quorum": len(voters) // 2 + 1}
     }
     try:
-        stable_catalog_placements(catalog, groups, snapshots, backend="raft")
+        placement, _ = stable_catalog_sample(
+            catalog, groups, snapshots, backend="raft", offline=offline
+        )
     except ValueError:
         return None
 
@@ -11600,7 +11770,7 @@ def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous)
     for snapshot in snapshots:
         for store in snapshot["stores"]:
             voter = store["store_id"]
-            if voter not in voters:
+            if voter not in voters or voter == offline:
                 continue
             reporter = store.get("reporter_incarnation")
             generation = store.get("status_generation")
@@ -11625,30 +11795,49 @@ def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous)
             ):
                 return None
             cuts.add((term, row["raft_applied_index"]))
-    if len(cuts) != 1 or reporters[outgoing] == previous:
+    if len(cuts) != 1 or reporters.keys() != set(voters) - {offline}:
         return None
-    return reporters[outgoing]
+    ((term, applied),) = cuts
+    return _RaftOutageCut(placement, reporters, term, applied)
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "aligned",
-        "missing-endpoint",
-        "missing-voter",
-        "stale-reporter",
-        "stale-placement",
-        "no-status",
-        "stale-membership",
-        "behind",
-        "different-term",
-        "learner",
-        "mixed-group",
-        "joint",
-        "replaying",
-    ],
-)
-def test_raft_outage_requires_fresh_aligned_voter_reports(case):
+def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous):
+    cut = _raft_outage_cut(snapshots, catalog, group, voters)
+    if not cut or outgoing not in voters or cut.reporters[outgoing] == previous:
+        return None
+    return cut.reporters[outgoing]
+
+
+def _wait_frozen_quorum(cluster, group, voters, *, before=None, offline=None):
+    """Observe cold data recovery without creating a SQL connection or reading rows."""
+    last = []
+
+    def sample():
+        nonlocal last
+        last = cluster.metadata_snapshots(request_timeout_s=3, annotate_names=False)
+        cut = _raft_outage_cut(
+            last, cluster.catalog_incarnation, group, voters, offline=offline
+        )
+        if not cut or before is None:
+            return cut
+        if (
+            cut.placement != before.placement
+            or cut.term <= before.term
+            or cut.applied < before.applied
+            or any(
+                before.reporters[node] == incarnation
+                for node, incarnation in cut.reporters.items()
+            )
+        ):
+            return None
+        return cut
+
+    cut = wait_until(sample, timeout_s=60, interval_s=0.25)
+    assert cut, _membership_observation(last, group, voters)
+    return cut
+
+
+def _raft_outage_samples():
     voters = {4, 5, 6}
     report = dict(
         group_id=17,
@@ -11696,6 +11885,88 @@ def test_raft_outage_requires_fresh_aligned_voter_reports(case):
         )
         for sample in range(3)
     ]
+    return voters, snapshots
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "all",
+        "replacement",
+        "old_reporter",
+        "old_term",
+        "behind",
+        "missing_vote",
+        "different_placement",
+        "replaying",
+        "missing_catalog",
+    ],
+)
+def test_frozen_checkpoint_requires_a_new_cold_quorum(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    voters, snapshots = _raft_outage_samples()
+    cluster = SimpleNamespace(
+        catalog_incarnation="cluster", metadata_snapshots=Mock(return_value=snapshots)
+    )
+    monkeypatch.setitem(globals(), "wait_until", lambda poll, **kwargs: poll())
+    before = _wait_frozen_quorum(cluster, 17, voters)
+    offline = None if case == "all" else 5
+    for view in snapshots:
+        for store in view["stores"]:
+            node = store["store_id"]
+            if node == offline:
+                # The third reporter remains cached throughout the outage.
+                store["live"] = False
+                continue
+            if case != "old_reporter" or node != 6:
+                store["reporter_incarnation"] += 100
+            row = store["group_statuses"][-1]
+            if case != "old_term":
+                row["raft_term"] += 1
+            if case == "behind":
+                row.update(raft_membership_index=22, raft_applied_index=22)
+            if case == "replaying" and node == 6:
+                row["replay_required"] = True
+            if case == "different_placement":
+                row["relocation_generation"] += 1
+        if case == "different_placement":
+            for intent in view["placement_intents"]:
+                intent["relocation_generation"] += 1
+    if case == "missing_vote":
+        snapshots[1]["stores"].pop()
+    if case == "missing_catalog":
+        snapshots[2] = None
+    ready = case in ("all", "replacement")
+    with nullcontext() if ready else pytest.raises(AssertionError):
+        cut = _wait_frozen_quorum(cluster, 17, voters, before=before, offline=offline)
+    if ready:
+        assert cut.reporters == {v: 200 + v for v in voters - {offline}}
+        assert cut.applied == before.applied
+        assert cut.term == before.term + 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "aligned",
+        "missing-endpoint",
+        "missing-voter",
+        "stale-reporter",
+        "stale-placement",
+        "no-status",
+        "stale-membership",
+        "behind",
+        "different-term",
+        "learner",
+        "mixed-group",
+        "joint",
+        "replaying",
+    ],
+)
+def test_raft_outage_requires_fresh_aligned_voter_reports(case):
+    voters, snapshots = _raft_outage_samples()
     view = snapshots[-1]
     store = view["stores"][-1]
     row = store["group_statuses"][-1]
@@ -11718,7 +11989,7 @@ def test_raft_outage_requires_fresh_aligned_voter_reports(case):
     elif case == "learner":
         row["local_voter"] = False
     elif case == "mixed-group":
-        store["group_statuses"] = [dict(report, group_id=18)]
+        store["group_statuses"] = [dict(row, group_id=18)]
     elif case == "joint":
         row["joint_consensus"] = True
     elif case == "replaying":
@@ -15346,8 +15617,12 @@ def _rotate_raft_snapshots(
 
 def _frozen_statement_detail(exc):
     """Parse the two PGWire receipts accepted by the frozen import fixture."""
+    from recovery.evidence import unique_fields
+
     try:
-        detail = json.loads(exc.diag.message_detail or "{}")
+        detail = json.loads(
+            exc.diag.message_detail or "{}", object_pairs_hook=unique_fields
+        )
     except (ValueError, TypeError):
         return {}
     if not isinstance(detail, dict) or not isinstance(detail.get("retryable"), bool):
@@ -15383,43 +15658,86 @@ def _advance_frozen_checkpoint(db, amount):
     assert result.rowcount == 1
 
 
-def _drive_frozen_compaction(cluster, db, amount):
-    """Observe a lost reply on a fresh connection without issuing another UPDATE."""
+_FROZEN_TRANSFER_ROWS = "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
+_FROZEN_LOST_ACK = (
+    "mutation committed but its acknowledgement failed; do not replay this statement",
+    "mutation committed but its acknowledgement could not be prepared; do not replay",
+)
+
+
+def _drive_frozen_compaction(cluster, db, amount, live):
+    """Start a fresh transaction once only after proving the first one aborted."""
+    assert 54 <= amount <= 94
+    if _try_frozen_update(cluster, db, amount, live):
+        return
+    with closing(cluster.connect()) as replacement:
+        if not _try_frozen_update(cluster, replacement, amount, live):
+            raise AssertionError("two confirmed aborts driving frozen compaction")
+
+
+def _try_frozen_update(cluster, db, amount, live):
+    """Return False only for a durable abort with the exact pre-update row."""
     psycopg = pytest.importorskip("psycopg")
     try:
         _advance_frozen_checkpoint(db, amount)
+        return True
     except psycopg.errors.StatementCompletionUnknown as exc:
-        # This fixture is the only writer. Each amount is assigned once, in
-        # increasing order, after the import commits 53. A stale read or a
-        # different row cannot establish this particular update.
+        state = psycopg.pq.TransactionStatus
+        status = db.info.transaction_status
         detail = _frozen_statement_detail(exc)
         if (
-            db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            status not in (state.IDLE, state.INERROR)
             or detail.get("retryable") is not False
         ):
             raise
+        aborted = False
         if "transaction_id" in detail:
-            _observe_committed_transaction(
-                cluster,
-                cluster.pgwire_ports.index(db.info.port),
-                detail["transaction_id"],
-            )
+            issuer = cluster.pgwire_ports.index(db.info.port)
+            if status == state.INERROR:
+                # An uncertain implicit COMMIT retains its transaction and
+                # reports ReadyForQuery E. Disconnect without sending COMMIT
+                # or ROLLBACK. Only the durable owner can resolve the receipt.
+                db.close()
+                if exc.diag.message_primary != (
+                    "transaction outcome is unknown; do not replay this statement"
+                ):
+                    raise
+                receipt = _observe_transaction_decision(
+                    cluster, issuer, detail["transaction_id"], expected=None
+                )
+                aborted = receipt["disposition"] == "aborted"
+            else:
+                _observe_committed_transaction(
+                    cluster, issuer, detail["transaction_id"]
+                )
+        elif status != state.IDLE or exc.diag.message_primary not in _FROZEN_LOST_ACK:
+            # Only the explicit post-commit acknowledgement diagnostics can
+            # lack an ID. An unidentified unknown outcome is inconclusive.
+            raise
+        # The fixture is the sole writer. Each amount is assigned once and
+        # the random note identifies this import across elections and restarts.
+        expected = amount - 1 if aborted else amount
         with cluster.connect() as observer:
             observed = partial(
-                _frozen_read,
-                observer,
-                "SELECT amount FROM frozen_transfer WHERE id = 1",
-                [(amount,)],
+                _frozen_read, observer, _FROZEN_TRANSFER_ROWS, [(1, expected, live)]
             )
             if not wait_until(observed, timeout_s=30):
                 raise
+        if aborted:
+            print("confirmed a frozen checkpoint abort and its unchanged row")
+            return False
         print("confirmed a frozen checkpoint update after an uncertain reply")
+        return True
 
 
 @pytest.mark.parametrize(
     "case",
     [
         "visible",
+        "ack_preparation",
+        "unidentified",
+        "failed_without_id",
+        "duplicate_id",
         "committed",
         "aborted",
         "committed_stale",
@@ -15443,6 +15761,9 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     identified = case in ("committed", "aborted", "committed_stale")
     tx = "a" * 32
     detail = {
+        "duplicate_id": (
+            f'{{"transaction_id":"{tx}","transaction_id":"{tx}","retryable":false}}'
+        ),
         "retryable": '{"retryable":true}',
         "zero": '{"retryable":0}',
         "receipt": '{"retryable":false,"transaction_id":"abc"}',
@@ -15452,12 +15773,22 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     if identified:
         detail = json.dumps(dict(retryable=False, transaction_id=tx))
 
+    primary = {
+        "unidentified": "transaction outcome is unknown; do not replay this statement",
+        "ack_preparation": "mutation committed but its acknowledgement could not be prepared; do not replay",
+    }.get(
+        case,
+        "mutation committed but its acknowledgement failed; do not replay this statement",
+    )
+
     class Unknown(psycopg.errors.StatementCompletionUnknown):
-        diag = SimpleNamespace(message_detail=detail)
+        diag = SimpleNamespace(message_detail=detail, message_primary=primary)
 
     def lose_reply(statement):
         if case == "active":
             info.transaction_status = state.INTRANS
+        if case == "failed_without_id":
+            info.transaction_status = state.INERROR
         raise Unknown()
 
     writer = SimpleNamespace(
@@ -15467,7 +15798,9 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     )
     observer = Mock(autocommit=True)
     stale = case in ("stale", "committed_stale")
-    observer.execute.return_value.fetchall.return_value = [(53 if stale else 54,)]
+    observer.execute.return_value.fetchall.return_value = [
+        (1, 53 if stale else 54, "live")
+    ]
     cluster = SimpleNamespace(
         connect=lambda: nullcontext(observer), pgwire_ports=[1001, 1002]
     )
@@ -15475,11 +15808,12 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
         side_effect=AssertionError("aborted") if case == "aborted" else None
     )
     monkeypatch.setitem(globals(), "_observe_committed_transaction", decision)
-    if case in ("visible", "committed"):
-        _drive_frozen_compaction(cluster, writer, 54)
+    confirmed = case in ("visible", "ack_preparation", "committed")
+    if confirmed:
+        _drive_frozen_compaction(cluster, writer, 54, "live")
     else:
         with pytest.raises(AssertionError if stale or case == "aborted" else Unknown):
-            _drive_frozen_compaction(cluster, writer, 54)
+            _drive_frozen_compaction(cluster, writer, 54, "live")
     if identified:
         decision.assert_called_once_with(cluster, 1, tx)
     else:
@@ -15487,9 +15821,9 @@ def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
     writer.execute.assert_called_once_with(
         "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
     )
-    if stale or case in ("visible", "committed"):
+    if stale or confirmed:
         observer.execute.assert_called_once_with(
-            "SELECT amount FROM frozen_transfer WHERE id = 1"
+            "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
         )
     else:
         observer.execute.assert_not_called()
@@ -15581,13 +15915,13 @@ def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
         )
 
     update = "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
-    query = "SELECT amount FROM frozen_transfer WHERE id = 1"
+    query = "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
 
     def read(sql):
         assert sql == query
         observe.assert_called_once_with(cluster, 1, tx)
         return SimpleNamespace(
-            fetchall=lambda: [(53 if outcome == "wrong_row" else 54,)]
+            fetchall=lambda: [(1, 53 if outcome == "wrong_row" else 54, "live")]
         )
 
     reader.execute.side_effect = read
@@ -15606,13 +15940,13 @@ def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
     monkeypatch.setattr(time, "sleep", lambda _: None)
     expected = [call(update)] * (2 if outcome == "second_attempt" else 1)
     if outcome in ("committed", "second_attempt"):
-        _drive_frozen_compaction(cluster, db, 54)
+        _drive_frozen_compaction(cluster, db, 54, "live")
     elif outcome in ("aborted", "wrong_row"):
         with pytest.raises(AssertionError):
-            _drive_frozen_compaction(cluster, db, 54)
+            _drive_frozen_compaction(cluster, db, 54, "live")
     else:
         with pytest.raises(Unknown):
-            _drive_frozen_compaction(cluster, db, 54)
+            _drive_frozen_compaction(cluster, db, 54, "live")
         observe.assert_not_called()
     if outcome in ("committed", "second_attempt", "wrong_row"):
         reader.execute.assert_called_once_with(query)
@@ -15621,6 +15955,152 @@ def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
     if outcome == "aborted":
         observe.assert_called_once_with(cluster, 1, tx)
     assert db.execute.call_args_list == expected
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "committed",
+        "aborted",
+        "aborted_twice",
+        "aborted_stale",
+        "aborted_other_import",
+        "aborted_lost_ack",
+        "not_found",
+        "pending",
+        "wrong_id",
+        "duplicate_decision",
+        "volatile",
+        "no_effect",
+        "other_key",
+        "other_import",
+        "extra_row",
+    ],
+)
+def test_frozen_checkpoint_reconciles_failed_implicit_commit(monkeypatch, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    state = psycopg.pq.TransactionStatus
+    tx = "0000000000000002" + "a" * 16
+    info = SimpleNamespace(port=1002, transaction_status=state.IDLE)
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(
+            message_primary=(
+                _FROZEN_LOST_ACK[0]
+                if outcome == "aborted_lost_ack"
+                else "transaction outcome is unknown; do not replay this statement"
+            ),
+            message_detail=json.dumps(dict(transaction_id=tx, retryable=False)),
+        )
+
+    def fail_update(sql):
+        info.transaction_status = state.INERROR
+        raise Unknown()
+
+    writer = SimpleNamespace(
+        autocommit=True, info=info, execute=Mock(side_effect=fail_update), close=Mock()
+    )
+    observer = Mock(autocommit=True)
+    rows = {
+        "committed": [(1, 54, "live")],
+        "aborted": [(1, 53, "live")],
+        "aborted_twice": [(1, 53, "live")],
+        "aborted_stale": [(1, 52, "live")],
+        "aborted_other_import": [(1, 53, "old")],
+        "no_effect": [(1, 53, "live")],
+        "other_key": [(2, 54, "live")],
+        "other_import": [(1, 54, "old")],
+        "extra_row": [(1, 54, "live"), (2, 54, "live")],
+    }
+    observer.execute.return_value.fetchall.return_value = rows.get(outcome)
+    again = outcome in ("aborted", "aborted_twice")
+    replacement = Mock(
+        autocommit=True, info=SimpleNamespace(port=1001, transaction_status=state.IDLE)
+    )
+    replacement.execute.return_value.rowcount = 1
+    replacement_id = "0000000000000001" + "b" * 16
+
+    def retry(sql):
+        observer.execute.assert_called_once_with(_FROZEN_TRANSFER_ROWS)
+        if outcome == "aborted_twice":
+            replacement.info.transaction_status = state.INERROR
+            Unknown.diag.message_detail = json.dumps(
+                dict(transaction_id=replacement_id, retryable=False)
+            )
+            raise Unknown()
+        return replacement.execute.return_value
+
+    replacement.execute.side_effect = retry
+    cluster = SimpleNamespace(
+        backend="raft",
+        pgwire_ports=[1001, 1002],
+        metadata_public_urls=["http://leader", "http://issuer"],
+        metadata_leader_id_once=Mock(side_effect=[None, 1, 1]),
+        connect=Mock(
+            side_effect=[nullcontext(observer), replacement, nullcontext(observer)]
+        ),
+    )
+    receipt = dict(
+        transaction_id="f" * 32 if outcome == "wrong_id" else tx,
+        durable=outcome != "volatile",
+        disposition=(
+            "aborted"
+            if outcome.startswith("aborted")
+            else "committed_pending"
+            if outcome == "pending"
+            else "committed"
+        ),
+    )
+    absent = SimpleNamespace(status_code=404)
+    decision = requests.Response()
+    decision.status_code = 200
+    body = json.dumps(receipt)
+    if outcome == "duplicate_decision":
+        body = '{"disposition":"aborted",' + body[1:]
+    decision._content = body.encode()
+    decisions = [absent, absent if outcome == "not_found" else decision]
+    if outcome == "aborted_twice":
+        second = requests.Response()
+        second.status_code = 200
+        second._content = json.dumps(
+            dict(receipt, transaction_id=replacement_id)
+        ).encode()
+        decisions.append(second)
+    get = Mock(side_effect=decisions)
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setitem(
+        globals(), "wait_until", lambda probe, **kwargs: probe() or probe()
+    )
+    error = ValueError if outcome == "duplicate_decision" else AssertionError
+    if outcome == "aborted_lost_ack":
+        error = Unknown
+    with nullcontext() if outcome in ("committed", "aborted") else pytest.raises(error):
+        _drive_frozen_compaction(cluster, writer, 54, "live")
+    writer.execute.assert_called_once_with(
+        "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+    )
+    writer.close.assert_called_once_with()
+    urls = [f"http://{host}/transactions/{tx}/status" for host in ("issuer", "leader")]
+    if outcome == "aborted_lost_ack":
+        urls = []
+    if outcome == "aborted_twice":
+        urls.append(f"http://leader/transactions/{replacement_id}/status")
+    assert [call.args[0] for call in get.call_args_list] == urls
+    if again:
+        replacement.execute.assert_called_once_with(
+            "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+        )
+        assert replacement.close.called
+    else:
+        replacement.execute.assert_not_called()
+    reads = int(outcome in rows) + int(outcome == "aborted_twice")
+    assert cluster.connect.call_count == reads + int(again)
+    assert [call.args for call in observer.execute.call_args_list] == [
+        (_FROZEN_TRANSFER_ROWS,)
+    ] * reads
 
 
 _FROZEN_ADMISSION = (
@@ -15744,8 +16224,11 @@ def _observe_committed_transaction(cluster, original, tx):
 
 def _observe_transaction_decision(cluster, original, tx, expected):
     """Follow metadata ownership using only the original durable receipt."""
+    from recovery.evidence import unique_fields
+
     assert re.fullmatch("[0-9a-f]{32}", tx)
-    assert expected in ("aborted", "committed")
+    terminal = ("aborted", "committed")
+    assert expected is None or expected in terminal
     observations = {}
 
     def decided():
@@ -15769,20 +16252,28 @@ def _observe_transaction_decision(cluster, original, tx, expected):
             observations[observer] = response.status_code
             return False
         assert response.status_code == 200, response.status_code
-        receipt = response.json()
+        receipt = response.json(object_pairs_hook=unique_fields)
         assert receipt["transaction_id"] == tx
         assert receipt["durable"] is True
         state = receipt["disposition"]
         observations[observer] = state
         if state == "outcome_unknown" or (
-            expected == "committed" and state == "committed_pending"
+            expected in (None, "committed") and state == "committed_pending"
         ):
             return False
-        assert state == expected, state
+        assert state in terminal and (expected is None or state == expected), state
         return receipt
 
-    receipt = wait_until(decided, timeout_s=30)
-    assert receipt, observations
+    # A disconnected implicit commit can cross both a leader change and
+    # adoption of the expired 15-second session lease. Poll the original ID
+    # through those handoffs. A timeout never establishes an abort.
+    receipt = wait_until(decided, timeout_s=60 if expected is None else 30)
+    if not receipt:
+        errors = [
+            _session_probe_errors(_read_log_tail(path))
+            for path in getattr(cluster, "metadata_log_paths", ())
+        ]
+        raise AssertionError((observations, errors))
     return receipt
 
 
@@ -15832,7 +16323,7 @@ def test_frozen_commit_observes_only_original_decision(
             durable=not (final and outcome == "volatile"),
             disposition=state,
         )
-        return SimpleNamespace(status_code=200, headers={}, json=lambda: receipt)
+        return SimpleNamespace(status_code=200, headers={}, json=lambda **_: receipt)
 
     expected = "committed" if statement == "COMMIT" else "aborted"
     end = {"unresolved": "outcome_unknown"}.get(outcome, outcome)
@@ -17959,6 +18450,9 @@ def _session_probe_errors(log):
         ("QuePaxa catalog checkpoint maintenance deferred", "checkpoint"),
         ("catalog session maintenance deferred", "maintenance"),
         ("transaction session proposal outcome unavailable", "publication"),
+        ("stable transaction recovery claim deferred", "claim"),
+        ("stable transaction commit recovery deferred", "commit"),
+        ("stable transaction abort persistence deferred", "abort"),
         ("scoped SQL admission failure", "admission"),
         ("SQL terminal cleanup pending", "cleanup"),
         ("SQL failure cleanup requires connection retirement", "retirement"),
@@ -17979,14 +18473,20 @@ def test_session_probe_errors_omit_query_and_client_data():
         "warn: QuePaxa metadata work ownership deferred err=QuorumUnavailable",
         "warn: transaction session proposal outcome unavailable err=Timeout query=sensitive",
         "warn: SQL terminal cleanup pending outcome=aborted err=Canceled",
+        "stable transaction recovery claim deferred txn_id=private err=NotLeader",
+        "stable transaction commit recovery deferred txn_id=private err=Unavailable",
+        "stable transaction abort persistence deferred txn_id=private err=Timeout",
         "transaction_session_error=Ignored",
         "err=" + "A" * 97,
     ]
     assert _session_probe_errors("\n".join(lines)) == [
-        *(("other", "DeadlineExceeded") for _ in range(5)),
+        *(("other", "DeadlineExceeded") for _ in range(2)),
         ("ownership", "QuorumUnavailable"),
         ("publication", "Timeout"),
         ("cleanup", "Canceled"),
+        ("claim", "NotLeader"),
+        ("commit", "Unavailable"),
+        ("abort", "Timeout"),
     ]
 
 
@@ -18949,7 +19449,10 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             historical, live = secrets.token_hex(32), secrets.token_hex(32)
-            with cluster.connect() as db:
+            # A lost implicit commit can leave a failed transaction attached.
+            # Close writers directly, without psycopg's context-manager finish.
+            with ExitStack() as writers:
+                db = writers.enter_context(closing(cluster.connect()))
                 db.execute(
                     "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
                 )
@@ -19014,7 +19517,9 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 # retired SQL generation. Drive the full compaction window
                 # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
-                    _drive_frozen_compaction(cluster, db, amount)
+                    _drive_frozen_compaction(cluster, db, amount, live)
+                    if db.closed:
+                        db = writers.enter_context(closing(cluster.connect()))
                 assert wait_until(
                     lambda: (
                         counter(leader_index, publications) >= before + 2
@@ -19050,12 +19555,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     assert wait_until(applied, timeout_s=100), cluster.debug_logs()
                 else:
                     cluster.restart_crashed_node(metadata=False, index=receiver)
-                assert (
-                    db.execute(
-                        "UPDATE frozen_transfer SET amount = 94 WHERE id = 1"
-                    ).rowcount
-                    == 1
-                )
+                _drive_frozen_compaction(cluster, db, 94, live)
                 assert wait_until(
                     lambda: (
                         counter(receiver, "directory_checkpoint_installs") > 0
@@ -19137,20 +19637,26 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     finally:
                         link.unlink()
 
-            if replacement:
-                # Require the new member for quorum on the first cold read.
-                voters = {node, leader}
+            # A restarted listener can be ready before the data quorum can
+            # durably enroll a SQL connection. Pin the roster before stopping
+            # all processes and require new reporters in a new term afterward.
+            before = _wait_frozen_quorum(cluster, group, voters)
+            cold = {node, leader} if replacement else voters
+            offline = next(iter(voters - cold), None)
             cluster.restart_cold_majority(
                 metadata=False,
-                voters=tuple(cluster.data_node_ids.index(n) for n in sorted(voters)),
+                voters=tuple(cluster.data_node_ids.index(n) for n in sorted(cold)),
                 inspect_stopped=inspect,
             )
-            with cluster.connect() as db:
+            _wait_frozen_quorum(cluster, group, voters, before=before, offline=offline)
+            with cluster.connect_after_recovery(
+                startup_deadline=time.monotonic() + 45
+            ) as db:
                 recovered = partial(
                     _frozen_read,
                     db,
-                    "SELECT amount FROM frozen_transfer ORDER BY id",
-                    [(94,)],
+                    _FROZEN_TRANSFER_ROWS,
+                    [(1, 94, live)],
                 )
                 assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
         finally:
@@ -24777,7 +25283,7 @@ class _VoterDrain:
     def replace_voter(self, stack, offset, draining):
         from test_scaling import (
             _metadata_mutation_once,
-            _retry_metadata_mutation_until_admitted,
+            _submit_metadata_mutation_if_unobserved,
         )
 
         cluster, groups = self.cluster, self.groups
@@ -24797,15 +25303,6 @@ class _VoterDrain:
             timeout_s=30,
         ), self.diagnostics()
         cluster._enroll_store_roots((replacement,))
-        _retry_metadata_mutation_until_admitted(
-            lambda: _metadata_mutation_once(
-                cluster.metadata_admin_urls,
-                "PUT",
-                shutdown,
-                operation="drain a voter after a topology change",
-                json_body={"type": "remove", "reason": "topology recovery e2e"},
-            )
-        )
         observations = {}
         snapshots = [None] * len(cluster.metadata_admin_urls)
 
@@ -24838,23 +25335,35 @@ class _VoterDrain:
                 pending = snapshot.get("reallocation_request")
                 observations[peer] = (shutdown_status, rosters, pending)
                 if (
-                    shutdown_status["safe_to_terminate"] is True
+                    shutdown_status["node_id"] == draining
+                    and shutdown_status["type"] == "remove"
+                    and shutdown_status["phase"] == "complete"
+                    and shutdown_status["safe_to_terminate"] is True
+                    and shutdown_status["pending_groups"] == []
                     and pending is None
                     and all(nodes == survivors for nodes in rosters.values())
                 ):
                     confirmed.append(rosters)
             if not confirmed or len(confirmed) != len(snapshots):
-                return False
-            self.placements.append(
-                sorted(
-                    [group, node]
-                    for group, nodes in confirmed[0].items()
-                    for node in nodes
-                )
-            )
-            return True
+                return None
+            return confirmed[0]
 
-        if not wait_until(drained, timeout_s=120, interval_s=0.5):
+        # A lifecycle command can commit before its reallocation step loses
+        # authority. Only an explicit pre-admission rejection permits a second
+        # PUT. After an ambiguous response reconcile against every replica.
+        observed, submit_error = _submit_metadata_mutation_if_unobserved(
+            observe=drained,
+            submit=lambda: _metadata_mutation_once(
+                cluster.metadata_admin_urls,
+                "PUT",
+                shutdown,
+                operation="drain a voter after a topology change",
+                json_body={"type": "remove", "reason": "topology recovery e2e"},
+            ),
+        )
+        if observed is None:
+            observed = wait_until(drained, timeout_s=120, interval_s=0.5)
+        if observed is None:
             membership = {
                 group: _membership_observation(snapshots, group, survivors | {draining})
                 for group in groups
@@ -24868,8 +25377,12 @@ class _VoterDrain:
             }
             pytest.fail(
                 f"voter drain did not converge: {observations!r}\n"
+                f"submission error: {submit_error}\n"
                 f"membership: {membership!r}\nrelocation: {relocation!r}\n{self.diagnostics()}"
             )
+        self.placements.append(
+            sorted([group, node] for group, nodes in observed.items() for node in nodes)
+        )
         return frontend
 
 

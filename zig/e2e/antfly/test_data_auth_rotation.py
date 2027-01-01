@@ -216,6 +216,7 @@ def test_data_voter_account_rotation(
 ):
     monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
     from recovery.metadata_auth import DATA_AUTH_KEYRINGS
+    from voter_qualification import drain_index_writers
 
     for name in DATA_AUTH_KEYRINGS:
         monkeypatch.delenv(name, raising=False)
@@ -270,30 +271,37 @@ def test_data_voter_account_rotation(
             backups._seed_cluster_docs_when_writable(cluster, admin, table, documents)
             backups._assert_group_local_rows(cluster, placement, documents)
 
-            def rotate():
-                cluster.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
-                for node in cluster.data_node_ids:
-                    files, provider = _rotate_voter(cluster, node, group, successor)
-                    envelopes.update(files)
-                    inventory[node] = (provider, len(files))
-                assert len(envelopes) == 12
-                cluster.process_env[cluster.primary_setting] = str(successor)
-                cluster.voter_consensus_keyrings[4][AUTH_RING] = str(successor)
-                (work / "PRIMARY.json").rename(work / "withheld.json")
-                if offline is not None:
-                    # A voter still holding a live handle could mask a lost
-                    # account or an unwritten envelope. Drop every process
-                    # and the filesystem before the first successor read.
-                    for proc in cluster.metadata_procs:
-                        proc.kill()
-                    for proc in cluster.metadata_procs:
-                        proc.wait(timeout=10)
-                    cluster.remount_stopped_volume(offline)
-                    cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+            # Crash first and recover every original owner without bootstrap
+            # credentials. A crash may interrupt an index publication. Only a
+            # writer can reconcile it before the stopped-key inventory is safe.
+            cluster.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+            cluster.restart_cold_majority(metadata=False, voters=(0, 1, 2))
+            assert topology() == placement
+            for endpoint, credentials in readers.items():
+                _check_reader(endpoint, credentials, policy)
+            backups._assert_group_local_rows(cluster, placement, documents)
+            drain_index_writers(cluster.data_node_ids, cluster.data_procs)
 
-            cluster.restart_cold_majority(
-                metadata=False, voters=(0, 1, 2), inspect_stopped=rotate
-            )
+            for node in cluster.data_node_ids:
+                files, provider = _rotate_voter(cluster, node, group, successor)
+                envelopes.update(files)
+                inventory[node] = (provider, len(files))
+            assert len(envelopes) == 12
+            cluster.process_env[cluster.primary_setting] = str(successor)
+            cluster.voter_consensus_keyrings[4][AUTH_RING] = str(successor)
+            (work / "PRIMARY.json").rename(work / "withheld.json")
+            if offline is not None:
+                # A voter still holding a live handle could mask a lost
+                # account or an unwritten envelope. Drop every process
+                # and the filesystem before the first successor read.
+                for proc in cluster.metadata_procs:
+                    proc.kill()
+                for proc in cluster.metadata_procs:
+                    proc.wait(timeout=10)
+                cluster.remount_stopped_volume(offline)
+                cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+
+            cluster.restart_crashed_nodes(metadata=False, indices=range(3))
             assert topology() == placement
             for endpoint, credentials in readers.items():
                 _check_reader(endpoint, credentials, policy)

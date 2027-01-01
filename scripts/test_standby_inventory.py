@@ -668,6 +668,29 @@ def test_activation_inventory_rejects_incomplete_generations(tmp_path, fault, ca
         local.inventory(json.dumps(document), key_descriptors=True, mount_pins={})
 
 
+def test_offline_activation_requires_live_siblings_in_the_same_generation(
+    tmp_path, capsys
+):
+    target = tmp_path.resolve() / "target"
+    active = target / "live-generations/restored-document"
+    archived = target / "live-generations/restored-relational"
+    for generation in (active, archived):
+        activated_seed(target, generation.name)
+    # The second immutable generation does not imply a live directory.
+    metadata = stopped_store(active)
+    stopped_store(active, auth=True)
+    main(["--activation-root", str(target)])
+    raw = capsys.readouterr().out
+    assert fleet.local_inventory(raw, key_descriptors=True)
+    # Reassign the metadata envelope and every WAL control together. The
+    # root, seed count and envelope count remain identical.
+    moved = archived / metadata.relative_to(active)
+    with pytest.raises(ValueError, match="incomplete activated directory inventory"):
+        fleet.local_inventory(
+            raw.replace(str(metadata), str(moved)), key_descriptors=True
+        )
+
+
 @pytest.mark.parametrize("explicit", [True, False])
 def test_activation_binds_live_auth_and_both_seeds(tmp_path, capsys, explicit):
     target = tmp_path.resolve() / "target"
@@ -728,6 +751,8 @@ def test_activation_binds_live_auth_and_both_seeds(tmp_path, capsys, explicit):
         missing = json.dumps(
             {**json.loads(text), "copies": [row for row in copies if keep(row)]}
         )
+        with pytest.raises(ValueError):
+            fleet.local_inventory(missing, key_descriptors=True)
         with pytest.raises(ValueError):
             local.inventory(missing, key_descriptors=True, mount_pins={})
     with pytest.raises(ValueError, match="credential owner"):

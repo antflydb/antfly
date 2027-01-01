@@ -966,10 +966,10 @@ def run(
 
         def finish():
             report = cursor.report()
-            # Prepare only the response the caller will actually issue.
-            # A blocked encoder cannot carry a stale approval outside this
-            # lock. A failure here is a lost reply, never a new attempt.
-            if prepare_report is not None and prepare_report(report):
+            # A direct caller receives the report itself. Only an encoder
+            # skipping an intermediate turn may defer the output fence.
+            # Failure after assembly is a lost reply to the durable turn.
+            if prepare_report is None or prepare_report(report):
                 if check_output is not None:
                     check_output()
                 check_invocation()

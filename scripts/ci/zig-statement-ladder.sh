@@ -52,8 +52,9 @@ if [[ "$stage" == release ]]; then
         antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
+        antfly-standalone-staged-restore-test
         antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
-        antfly-storage-db-restore-managed-test
+        antfly-storage-db-restore-managed-test lite-protected-rows-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
@@ -82,6 +83,8 @@ if [[ "$stage" == release ]]; then
         "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption"
         "schema validation publication retained query recipes bind exact primary text selection"
         "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies"
+        "managed directory key enrollment reopens after crash and rotates only the envelope"
+        "protected owner-local statement pins survive SQL forks and release on failed admission"
         "artifact graph expansion rechecks historical target producers and rejects filtered sources"
         "api http point lookup retries bounded local readiness races"
         "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry"
@@ -271,6 +274,16 @@ if [[ "$stage" == release ]]; then
         "hot-standby mutation inventory JSON exactly covers runtime surfaces and dispositions"
         "retained read client search cohort requires a bound ordered statement envelope"
         "retained read client search cohort keeps graph model inputs on the pinned text page"
+        "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback"
+        "standalone shared public HA table backup and restore stage a pinned portable copy before publication"
+        "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation"
+        "semantic query planning reuses equivalent embeddings across tables and isolates principals"
+        "retrieval agent revocation while a sink blocks stops further events"
+        "retrieval agent revocation stops remote query, tree and web tools before handoff"
+        "retrieval agent revocation takes precedence over failed model and owner calls"
+        "retrieval agent sse reports generator disconnects in model-directed rounds"
+        "research agent revocation stops report generation on first pass and model fallback"
+        "research job store survives reopen and recovers interrupted attempts"
         "retained read client search cohort keeps graph model inputs across a physical replacement"
         "retained read client search cohort keeps graph model inputs on one primary and one named vector"
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
@@ -668,6 +681,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
+    -Dtest-filter="data raft batch forwarding bounds" \
     -Dtest-filter="data runtime native reset generation two births" \
     -Dtest-filter="data runtime managed source worker issues its configured grant" \
     -Dtest-filter="remote metadata native report cache neutrality requires a verified report subtype" \
@@ -713,10 +727,30 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
+    # The embedding owner has fixed filters. Keep the provider and sink
+    # cases in their own invocation to avoid filtering other test owners.
+    "${build[@]}" admission-api-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
+    "${build[@]}" antfly-retrieval-test "${flags[@]}" \
+        -Dtest-filter="retrieval agent sse reports generator disconnects in model-directed rounds" \
+        -Dtest-filter="retrieval agent revocation" \
+        -Dtest-filter="research agent revocation" \
+        -Dtest-filter="research job store survives reopen" \
+        2>&1 | tee -a "$reports/component.log"
     # Run the same separately filtered planner and pgwire suites as CI.
     # The engine receipt below requires individual outcomes from this run.
     "${build[@]}" sql-protected-plan-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     cat "$reports/cli.log" "$reports/maintenance.log" "$reports/recovery.log" >> "$reports/component.log"
+    # Bind this native run to the freshly installed executable before any drills.
+    python3 -B - "$prefix/bin/antfly" >> "$reports/component.log" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as binary:
+    for block in iter(lambda: binary.read(1 << 20), b""):
+        digest.update(block)
+print(f"antfly-encryption-release candidate_sha256={digest.hexdigest()}")
+PY
 fi
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.

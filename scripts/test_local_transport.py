@@ -1330,6 +1330,25 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
             local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("provider", ["s3", "gcs"])
+def test_storage_proxy_requires_local_origin_and_identifies_stale_helpers(provider):
+    origin = "https://localhost:65535"
+    assert loopback_storage.proxy_endpoint(provider, "strict", origin + "\n") == origin
+    for line in (
+        "",
+        "https://localhost:0",
+        "https://localhost:65536",
+        "https://localhost:０１",
+        "https://localhost:1234/private",
+        "https://remote.invalid:443",
+    ):
+        with pytest.raises(
+            ValueError, match=f"{provider.upper()} strict.*Rebuild"
+        ) as exc:
+            loopback_storage.proxy_endpoint(provider, "strict", line)
+        assert not line or line not in str(exc.value)
+
+
 @pytest.mark.parametrize(
     "reason", ["EOF", "timeout", "unknown certificate", "bad signature"]
 )
@@ -2031,6 +2050,27 @@ def test_secondary_case_requires_exact_owner_and_protection(tmp_path, change):
         local.verify_results(path, matrix, selection=cases)
 
 
+def test_loopback_storage_and_kms_match_focused_and_combined_inventories():
+    modules = ("test_local_s3_transport", "test_local_gcs_transport", "test_lake_sql")
+    cases = {
+        case
+        for case in collected_ids(*(f"{module}.py" for module in modules))
+        if case.startswith(
+            ("test_local_s3_transport.py::", "test_local_gcs_transport.py::")
+        )
+        or case.startswith("test_lake_sql.py::test_lake_")
+        and "kms" in case
+    }
+    expected = set().union(
+        *(
+            local.expected_cases(local.FOCUSED[focus])
+            for focus in (local.S3_FOCUS, local.GCS_FOCUS, local.LAKE_KMS_FOCUS)
+        )
+    )
+    assert cases == expected
+    assert expected <= local.expected_cases(local.SERVER)
+
+
 def test_checkpoint_replacement_inventory_matches_pytest_collection():
     module = "test_managed_checkpoint_replacement"
     cases = [
@@ -2358,7 +2398,7 @@ def test_managed_checkpoint_inventory_pairs_both_catalogs():
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 91),
+        (local.SERVER, 92),
         (local.SIGNED_NATIVE, 6),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
@@ -2375,9 +2415,10 @@ def test_exact_inventory(tmp_path):
         if matrix is local.SERVER:
             assert len(metrics.pop("relay_sessions")) == 15
             assert len(metrics.pop("issuer_tls")) == 18
-            assert metrics.pop("loopback_s3_tls") == loopback_storage.verify(
-                "s3", storage_events("s3")
-            )
+            for provider in ("s3", "gcs"):
+                assert metrics.pop(
+                    f"loopback_{provider}_tls"
+                ) == loopback_storage.verify(provider, storage_events(provider))
             assert metrics.pop("managed_checkpoint_replacement") == {
                 catalog: replacement_evidence(catalog)
                 for catalog in ("raft", "quepaxa")
@@ -2442,9 +2483,10 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     _, measurements = local.verify_results(path, local.SERVER)
     assert len(measurements.pop("relay_sessions")) == 15
     assert len(measurements.pop("issuer_tls")) == 18
-    assert measurements.pop("loopback_s3_tls") == loopback_storage.verify(
-        "s3", storage_events("s3")
-    )
+    for provider in ("s3", "gcs"):
+        assert measurements.pop(f"loopback_{provider}_tls") == loopback_storage.verify(
+            provider, storage_events(provider)
+        )
     assert measurements.pop("managed_checkpoint_replacement") == {
         catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
     }
@@ -2713,6 +2755,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
             env["ANTFLY_ISSUER_PROXY"]
             == env["ANTFLY_KMS_TEST_TLS_PROXY"]
             == env["ANTFLY_S3_TEST_TLS_PROXY"]
+            == env["ANTFLY_GCS_TEST_TLS_PROXY"]
             == str(tools[2])
         )
         assert env["ANTFLY_E2E_QUEPAXA"] == "1"
@@ -2725,6 +2768,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
     report = local.qualify(*tools, openssl_library=libcrypto)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
+    assert {"minio", "aws", "fake-gcs-server"} <= report["sha256"].keys()
     assert sorted(report["passed"]) == sorted(
         local.expected_cases(local.SERVER) | local.expected_cases(local.ARCHIVE)
     )
@@ -3272,6 +3316,7 @@ def test_sdk_recovery_requires_stable_library(
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("s3-loopback-tls", 1, {"antfly", "proxy", "minio", "aws"}),
         ("gcs-loopback-tls", 1, {"antfly", "proxy", "fake-gcs-server"}),
+        ("lake-kms", 8, {"antfly", "proxy", "openssl"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("cluster-relay", 1, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
@@ -3315,6 +3360,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     expected = local.expected_cases(matrix)
     assert len(expected) == count
     if focus.endswith("checkpoints") or focus in (
+        *local.PROXY_ENV,
         local.PEER_FOCUS,
         local.PEER_DISK_FOCUS,
     ):
@@ -3345,6 +3391,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert env.get("ANTFLY_GCS_TEST_TLS_PROXY") == (
             str(tools[2]) if focus == local.GCS_FOCUS else None
         )
+        assert env.get("ANTFLY_KMS_TEST_TLS_PROXY") == (
+            str(tools[2]) if focus == local.LAKE_KMS_FOCUS else None
+        )
         assert ("ANTFLY_ISSUER_GO" in env) == ("go" in expected_tools)
         if focus == local.ISSUER_FOCUS:
             assert env["ANTFLY_ISSUER_PROXY"] == str(tools[2])
@@ -3370,6 +3419,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             ]
         else:
             whole_test = focus in (
+                local.LAKE_KMS_FOCUS,
                 local.SELECTOR_FOCUS,
                 local.VERIFIER_FOCUS,
                 local.DATA_ACCOUNT_FOCUS,
@@ -3433,6 +3483,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "1"
             if focus
             in (
+                local.LAKE_KMS_FOCUS,
                 local.ROTATION_FOCUS,
                 local.DATA_ACCOUNT_FOCUS,
                 local.REPLICA_FOCUS,
@@ -7020,7 +7071,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 252
+    assert len(_engine_results()) == 265
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
@@ -7463,6 +7514,7 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
     log.write_text(
         "".join(checks[1:] if fault == "absent-reader" else checks)
         + "Build Summary: 15/15 steps succeeded\n"
+        + f"antfly-encryption-release candidate_sha256={digest}\n"
     )
     cases = list(local.migration.NODES)
     auxiliary = list(gate.rolling.CASES)

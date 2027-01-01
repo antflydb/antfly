@@ -520,6 +520,130 @@ A direct job that already recorded an ordinal completes its existing
 protocol. The migration test still requires cancellation before publication,
 a crash, a higher execution attempt on the same job and a cold reopen.
 
+### January 1 UTC strict loopback checks and release gates
+
+The GCS proxy initially exited before startup. The cached helper lacked
+its GCS flag. With the fixture rebuilt on Go 1.27.5 (`7ba1f7ee9214`),
+CLI `016167cd0a44` passed the following checks. These runs used local
+emulators and disposable certificates.
+
+| Local transport | Cases passed | Seconds | Report SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| OAuth issuer | 18 | 402.03 | `56f8afa61ffc` |
+| S3 | 1 | 77.23 | `cfd1501d4764` |
+| GCS | 1 | 82.43 | `6f312d1bd667` |
+
+The offline run started at `66a9dd905a` passed 9,353 checks in
+1,038.36 seconds (log `6d062c1837ca`). The release controller and
+transport checks also passed 2,344 tests (`b165f2b0b7a7`). The subsequent
+254-check contract passed 324 offline tests. The sets overlap. The
+packaged release requires a fresh, complete native build log. A partial
+native run on `38aa51c0e6` found a physical database fixture in the
+interface-only target and an uninitialized Snowball submodule.
+
+### January 1 UTC voter replacement and local transport
+
+On CLI `016167cd0a44`, the initial replica run returned HTTP 503
+during the third QuePaxa voter removal after restore takeover. The
+fixture now observes all three metadata peers after an uncertain
+response. A new PUT requires explicit evidence of non-admission.
+Each peer must confirm the same completed removal, no pending groups
+or placement request, and the exact serving roster in one poll.
+The rerun completed in 61.88 seconds on encrypted APFS. Report
+`8521b5eef13f` includes restore attempt 2, 42 verified directories,
+three replacements, a cold reopen on voters 7 through 9 and HTTP 409
+for the conflicting replay. The live rerun does not establish that
+the original 503 committed. The offline probes simulate both outcomes.
+
+All 536 migration fixture tests passed (log `7728cb284054`). The expanded
+offline workflow includes those tests and the grant, takeover, promotion
+and diagnostic checks. All 674 added cases passed (log `a80a2dc9458a`).
+The 808-case local run used the CLI for checkpoint verifiers and the
+separate storage contract fixture for forced auth-seed creation. The older
+fixture alone rejected a managed checkpoint. Repeat the workflow on
+the rebuilt contract binary.
+
+Eight lake KMS cases passed in 185.15 seconds on the same CLI, proxy
+`7ba1f7ee9214` and OpenSSL `a0ca619bc4a3` (report `21d5126dd7e0`).
+The transport and release controller run passed 2,347 offline tests
+(log `cb811dbccb25`). Both S3 and GCS are now required in the combined
+local server suite. The separate emulator results above do not establish
+that the whole suite passed in one run.
+
+### January 1 UTC frozen checkpoint and release evidence
+
+With CLI `016167cd0a44`, the first cold Raft attempts saw an
+uncertain implicit commit. One transaction was durably aborted.
+Another remained undecided for the entire observation window. The
+fixture now closes a failed session without sending a terminal statement.
+It checks the original transaction ID and reads the full row, including
+the import marker. An unresolved decision still stops the run. A new
+attempt requires both a durable abort and the unchanged previous row.
+
+A replacement subsequently installed the encrypted checkpoint but
+the new SQL connection returned an unknown enrollment result during
+cold restart. The [fixture](../../zig/e2e/antfly/test_backup_restore.py)
+now requires all three catalogs to confirm the same placement, a
+new term, fresh reports from each restarted voter and an applied
+index at least as high as the pre-shutdown cut. The first cold SQL
+read uses the replacement for quorum. Connection retries require a
+definite startup rejection. Both the offline and replacement voter
+cases passed together on encrypted arm64 APFS in 398.14 seconds
+(report `b1c102aafe39`). The run confirms recovery without showing
+which decision paths ran during the successful attempt.
+
+The expanded offline workflow passed 861 cases using the CLI and
+the existing auth-seed helper (log `024fcdaa6077`). The 262-case
+release contract and transport tests passed 2,368 offline checks
+(log `4e653511d191`). Separate native log `62484a51b26e` at
+`38aa51c0e6` recorded 9,037 passes and 13 skips, including successful
+Raft and QuePaxa recovery at 4,096 ranges. The three failed build
+steps described above disqualify it as a release log.
+
+The focused rebuild on `4abc9d7242` passed 1,212 tests along with
+the generated OpenAPI and Snowball checks (log `4f839f3afe55`).
+The offline storage executable still failed to link four operation
+trace symbols. The standalone CLI fixture and LEANN benchmark now
+supply their own operation state through the storage module. Their
+stripped Debug build on `3724e37bd1` completed 41 of 41 steps
+(log `0c38ee4b2f04`) without the database or inference archives.
+The new contract executable `0e3acca15a57` passed all 861 offline
+cases in 12.17 seconds (log `71bbe8bc25cd`), including managed
+checkpoint rollout. With 128 rows, 16 dimensions and eight queries,
+all four local and replicated, plaintext and encrypted LEANN runs
+returned the same ranking digest (report `cbe1abc05225`).
+These numbers describe correctness runs. The throughput gate uses
+stripped ReleaseFast builds.
+
+The 265-case gate passed all 2,370 offline transport and release
+tests (log `4eefe267fbf7`). The gate checks test selection and
+evidence separately from native execution.
+
+The protected Lite suite on `393239f9a6` passed all 58 tests,
+including both orders for closing a reader and two checkpoint handles
+during rewrap. After the last checkpoint, only the successor envelope
+remained in inventory. The reader still returned the run and journal
+rows, and its snapshot continued to block generation reclamation.
+The same run passed the rejection of an independent snapshot on an
+active standby primary. Its bootstrap test failed (log `de4e6f089e1b`).
+The combined result cannot qualify a release.
+
+On CLI `016167cd0a44`, the local and Lite ranked-read revocation cases
+passed together in 41.83 seconds (report `28b37a58e25a`). The first
+account rotation run stopped at an unfinished Raft secondary index
+publication. The fixture now crashes all three owners, recovers their
+accounts and rows without bootstrap credentials and drains the writers
+before rotation. A stopped audit still refuses an unfinished file
+and must leave it untouched. All 910 rotation and migration probe
+checks passed (log `8a52ba0de1ec`).
+
+The new run passed on Raft and QuePaxa in 76.31 seconds, with two
+encrypted APFS remounts (report `55d75efa53a2`). Each backend verified
+four directories on each of three voters, using primary, metadata and
+independent account keys respectively. Each voter recovered the same
+account with the old primary key withheld. This checks those disks,
+without granting permission to retire a key across the fleet.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -544,7 +668,22 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-252 engine regressions and ten packaged drills. Fourteen newly required
+265 engine regressions and ten packaged drills. The ladder records
+the installed CLI's SHA-256 on the last line of the native log.
+Both qualification and audit require this digest to match the CLI.
+It identifies the candidate used in the local run. It does not certify
+build provenance. The standalone bootstrap must import a pinned copy
+before the first table-scoped WAL is active. Once hot standby is
+active, it must refuse that same independent snapshot and require a
+dependency-complete cohort. The gate requires distinct results for both
+phases. A failed SQL admission must release its borrowed resources,
+and retiring an envelope must preserve active snapshots. The gate
+also checks cancellation and timeouts for Raft split payloads
+and a bounded mounted statement close through routing and apply.
+The authorization checks cover principal isolation during embedding
+reuse, revocation during model calls, research and tool use, stalled
+output, generator disconnects
+and restart of interrupted research jobs. Fourteen newly required
 proof checks cover the v0.3.12 verification boundary, key enrollment,
 snapshot and seed recovery, checkpoint approval and proof domains.
 The engine checks include separate 4,096-range proof recovery
