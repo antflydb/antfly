@@ -502,6 +502,16 @@ fn chooseTermBlockEnd(entries_len: usize, start: usize) usize {
     return start + block_len;
 }
 
+/// Both v40 encoders fill every block except the tail. The streaming
+/// writer flushes 48 entries at a time. chooseTermBlockEnd can borrow
+/// from the penultimate block to balance the last pair. Reading just
+/// those two counts keeps a cold status poll from faulting in the
+/// entire dictionary while holding a shard's shared apply guard.
+/// Older layouts and new wire versions keep the general counting path.
+fn fullTermBlockPrefix(version: u8, blocks: u32) u32 {
+    return if (version == wire_version_short_term_fences) blocks -| 2 else 0;
+}
+
 fn estimateTermDictBlockCount(entries_len: usize) usize {
     var count: usize = 0;
     var i: usize = 0;
@@ -2485,10 +2495,10 @@ pub const InvertedIndexReader = struct {
     pub fn layoutStats(self: *const InvertedIndexReader) LayoutStats {
         var stats = self.layoutBytes();
         // Each block starts with a prefix length and an entry count.
-        // Only diagnostics need to visit all the dictionary blocks.
         stats.term_count = count_terms: {
-            var total: u64 = 0;
-            for (0..self.dict_block_count) |block_idx| {
+            const full = fullTermBlockPrefix(self.version, self.dict_block_count);
+            var total: u64 = @as(u64, full) * term_dict_block_max_entries;
+            for (full..self.dict_block_count) |block_idx| {
                 const block_offset = self.termBlockOffset(block_idx);
                 if (block_offset >= self.dict_blocks.len) break :count_terms 0;
                 var block_cursor: usize = block_offset;
@@ -7743,6 +7753,42 @@ test "merge two sections" {
     try std.testing.expectEqual(@as(u32, 1), zig_term.docFreq());
 }
 
+test "v40 term counts agree across packed and rebalanced dictionary tails" {
+    const a = std.testing.allocator;
+    const View = @import("../segment_source.zig").View;
+    for ([_]u8{ wire_version_legacy, wire_version_compact_postings_header, wire_version_streaming_blocks }) |version| {
+        try std.testing.expectEqual(0, fullTermBlockPrefix(version, 8));
+    }
+    // Every possible remainder after at least two full blocks, plus
+    // the small dictionaries where subtracting two would underflow.
+    for (0..term_dict_block_max_entries + 3) |n| {
+        const count = switch (n) {
+            0 => 1,
+            1 => term_dict_block_max_entries,
+            2 => term_dict_block_max_entries + 1,
+            else => term_dict_block_max_entries * 3 + n - 3,
+        };
+        var builder = InvertedIndexBuilder.init(a, .{});
+        defer builder.deinit();
+        for (0..count) |i| {
+            var term: [32]u8 = undefined;
+            try builder.addDocument(@intCast(i), &.{.{ .term = try std.fmt.bufPrint(&term, "word-{d:0>5}", .{i}), .freq = 1 }});
+        }
+        const encoded = try builder.build();
+        defer a.free(encoded);
+        var streamed = MergeMemorySink{ .alloc = a };
+        defer streamed.deinit();
+        try builder.writeToSink(a, &streamed);
+        for ([_][]const u8{ encoded, streamed.output.items }) |bytes| {
+            const reader = try InvertedIndexReader.init(a, bytes);
+            try std.testing.expectEqual(@as(u8, 40), reader.version);
+            try std.testing.expectEqual(@as(u64, count), reader.layoutStats().term_count);
+            const native = try RangeInvertedIndexReader.init(a, try View.init(.{ .contiguous = bytes }, 0, bytes.len), 4096);
+            try std.testing.expectEqual(@as(u64, count), (try native.layoutStats()).term_count);
+        }
+    }
+}
+
 test "streaming merge dictionary spans blocks and rebuilds exact bloom" {
     const alloc = std.testing.allocator;
 
@@ -7770,6 +7816,7 @@ test "streaming merge dictionary spans blocks and rebuilds exact bloom" {
     var reader = try InvertedIndexReader.init(alloc, merged);
 
     try std.testing.expect(reader.dict_block_count >= 3);
+    try std.testing.expectEqual(@as(u64, 140), reader.layoutStats().term_count);
     try std.testing.expect(reader.term_bloom != null);
     try std.testing.expectEqual(@as(u32, 1), (reader.lookup("term-000") orelse return error.TestExpectedEqual).docFreq());
     try std.testing.expectEqual(@as(u32, 2), (reader.lookup("term-075") orelse return error.TestExpectedEqual).docFreq());
@@ -9382,7 +9429,9 @@ pub const RangeInvertedIndexReader = struct {
 
     pub fn layoutStats(self: *const RangeInvertedIndexReader) !InvertedIndexReader.LayoutStats {
         var stats = try self.layoutBytes();
-        for (0..self.block_count) |block| {
+        const full = fullTermBlockPrefix(self.version, self.block_count);
+        stats.term_count = @as(u64, full) * term_dict_block_max_entries;
+        for (full..self.block_count) |block| {
             const offset = try self.blockOffset(@intCast(block));
             if (offset >= self.blocks_length) return error.InvalidData;
             var bytes: [10]u8 = undefined;
