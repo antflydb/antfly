@@ -25844,3 +25844,92 @@ The GGUF bundle takes two routes that the BF16 checkpoint does not:
   result was identical text on 40 pages and 1% faster.
 - The 0.8B repetition on long outputs and the 4,096-row projector cap were
   not investigated.
+
+## Tier 1 encoders on plans only, 2026-12-31
+
+Branch `plan-2106-encoders` from 6977962b81. Goal: every tier 1 encoder
+(GLiNER2.5, the BERT family, Parakeet, the Nemotron 3 diarizer) runs on plans
+only, at least as fast as the old route and the reference, with memory within
+10 to 15%, and the non-plan routes and environment switches go.
+
+### What changed
+
+- **A busy plan queues instead of running eagerly.** `plan.Session.run` ran a
+  forward that found the plan's lock taken on the wrapped backend
+  (`concurrent_eager`). It now waits for the lock. Parakeet's encoder forwards
+  already run under the model's device gate and the served diarizer under its
+  session gate, so on the served paths the eager branch was unreachable in
+  practice; the change removes it without a measured cost. A forward must not
+  call `run` on its own session (it would wait for itself); the test that did
+  so is replaced by one where a second thread queues behind a held plan and
+  then runs through it.
+- **GLiNER's hidden-state forward is planned.** The generic task of a
+  `gliner`/DeBERTa `gliner_boundary` model called `archProgramForward`
+  directly. It now runs through `plan.runOnce` from the model's plan cache,
+  regions hidden, copying the outputs to the host inside the forward (as the
+  served extraction path does). When plans cannot represent the forward the
+  request fails with `PlanUnsupportedOp`; there is no eager branch.
+- **Every BERT forward is planned where its encoder is.** The classifier,
+  extractor and raw hidden-state forwards (`archRunImpl`) used a plan only
+  when `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` or
+  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` named the architecture. Both
+  lists are gone: an architecture on `plan_safe_architectures` runs all of
+  its forwards through plans, with regions hidden.
+- **Environment switches removed** (the default route kept):
+  `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES`/`_MB` (documented, never read;
+  `Cache.Limits.fromEnv` went with them), the two plan architecture lists,
+  `ANTFLY_PARAKEET_DEFERRED_RESIDENCY`, `_FLAT_RELU`, `_POINTWISE_LINEAR`,
+  `_FRAME_SCRATCH_MB`, `_FRAME_SCRATCH_RESIDENT`, `_DEVICE_FRONTEND`,
+  `_ENCODER_BATCH`, `_ENCODE_AHEAD`, `ANTFLY_DIARIZATION_CUDA_TF32`,
+  `_DEVICE_FRONTEND`, `_TILE_ATTENTION` and `_TILE_ATTENTION_MIN_ROWS`.
+  Diagnostics (`ANTFLY_PARAKEET_TDT_TRACE`, `ANTFLY_DIARIZATION_STAGE_TRACE`,
+  `ANTFLY_INFERENCE_PLAN_STATS`) and the global `ANTFLY_INFERENCE_PLAN=0`
+  stay.
+- **Parakeet F16 exports.** `antfly inference quantize <parakeet dir>` sends a
+  Parakeet checkpoint to its GGUF export whatever `--target` says (the default
+  ONNX target answered `UnsupportedQuantizationFormat`). An F16 export keeps
+  `decoder.*`, `joint.*` and `encoder_projector.*` in F32 (20 MB), because F16
+  decode weights changed one window of the 60 min speaker mix (2026-12-27).
+  The dev CLI gained `parakeet export <f16|q8_0|q4_0|q4_k>`.
+- **API wording.** `DictationSegment.words` described every word span as
+  estimated. Parakeet's are measured from the frames of their tokens; only
+  Whisper's are estimated. Regenerated with `make generate`. Its
+  model-explorer step failed on two GLiNER Metal flags the runtime no longer
+  has (`ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS`,
+  `ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2`); they were dropped from the
+  curated spec.
+
+### Parakeet F16 on Metal
+
+stinkbug (M4 Max, 36 GB), ReleaseFast `-Dstrip=true` pruned dev CLI
+(`parakeet transcribe --backend metal --max-chunk-seconds 30`), plan path in
+both columns, F32 = `model.safetensors`, F16 = `model.F16.gguf` (1.29 GB,
+encoder linears F16, decoder F32). Medians of the warm repeats in ms, two
+rounds interleaved F32/F16 in one session; peak = the process's
+`peak memory footprint` (`/usr/bin/time -l`, load included). The 60 min
+speaker mix is sent as FLAC (the CLI rejects the 115 MB WAV).
+
+| Recording | F32 ms | F16 ms | F32 peak MB | F16 peak MB | Transcript |
+|-----------|--------|--------|-------------|-------------|------------|
+| 4.8 s | 24.9 / 24.5 | 25.9 / 26.0 | 2,917 | 1,681 | identical |
+| 29.4 s | 101.1 / 99.9 | 101.2 / 101.2 | 3,284 | 2,004 | identical |
+| 164 s | 397.8 / 397.7 | 385.9 / 386.8 | 3,479 | 2,272 | identical |
+| 595 s | 1,394 / 1,386 | 1,356 / 1,358 | 3,691 | 2,484 | identical |
+| 1,798 s | 4,247 / 4,229 | 4,115 / 4,141 | 3,958 | 2,750 | identical |
+| 3,585 s (FLAC) | 8,391 / 8,397 | 8,144 / 8,130 | 4,346 | 3,137 | one word: F16 has "expanded", as the corpus does; F32 drops it |
+| 2 speakers, 180 s | 445.0 / 442.6 | 431.6 / 435.6 | 3,520 | 2,309 | identical |
+| 4 speakers, 180 s | 443.8 / 443.0 | 437.7 / 433.7 | 3,521 | 2,310 | identical |
+| 4 speakers, 60 s | 284.0 / 167.6 | 165.6 / 165.3 | 3,356 | 2,136 | identical |
+| 4 speakers, 600 s | 1,412 / 1,407 | 1,378 / 1,378 | 3,688 | 2,477 | identical |
+| 4 speakers, 60 min | 8,347 / 8,348 | 8,108 / 8,114 | 4,350 | 3,137 | identical |
+
+F16 takes 1.21 GB off every peak, half of the encoder's 2.4 GB of F32
+linears, so the Metal linears read the F16 weights in place rather than
+widening them (inferred from the footprint; the dense-prepare trace was not
+run). It is 2 to 3% faster from 164 s up, level at 30 s and 1 ms slower at
+5 s. The 60 min speaker mix, the recording F16 decode weights changed, is
+word for word the F32 transcript. whisper.cpp with float16 weights peaked at
+1,427 to 2,896 MB over the same recordings (2026-12-24, wolfspider; its
+`parakeet-cli` is not built on stinkbug, so it was not rerun): F16 brings
+ours from 40 to 80% over it to within about 8% at 60 min and 18% at 5 s,
+where F32 was 2.0 times.
