@@ -53371,7 +53371,8 @@ pub const DB = struct {
             } else if (result.busy != 0 or sweep.invalidated) {
                 sweep.remaining = null;
                 stalled += 1;
-                sleepNs(@min(stalled, 8) * std.time.ns_per_ms);
+                const delay_ms: u64 = @min(stalled, 8);
+                sleepNs(delay_ms * std.time.ns_per_ms);
             } else if (sweep.remaining == 0 or result.inspected == 0) return;
         }
         return error.RunUntilIdleDidNotConverge;
