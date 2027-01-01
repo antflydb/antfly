@@ -21,10 +21,54 @@ Passing subsets on different binaries cannot qualify a release.
 | [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
 | [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Check all four kind reports against one installed binary and one cluster UID. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
 
-The dated entries below record observations on specific builds. The
-[latest checks](#current-follow-up-checks) track the updated acceptance criteria.
+The [latest focused package](#direct-visibility-and-retained-postings-after-2356)
+passed 749 native tests and 16,309 architecture and recovery checks.
+The [v0.3.12 upgrades](#receipt-checks-and-voter-recovery-after-2358)
+and [signed backup rerun](#direct-visibility-and-retained-postings-after-2356)
+used earlier binaries. Only a complete release report can establish that
+one candidate passed the entire release contract.
 
-### Current follow-up checks
+## Current follow-up checks
+
+Each result below identifies its scope and the build or inputs used.
+
+### Direct visibility and retained postings after #2356
+
+The first focused build after the merges aborted in the visibility test
+with 243 of 245 steps complete (log `347bfe2aec54`). The fixture omitted
+the producer label on its direct row. [The corrected fixture](https://github.com/antflydb/antfly/commit/c7f5c0179f)
+covers unlabelled rejection separately for full text, enrichment and
+full index visibility. An admitted ordinary row must distinguish refusal
+before submission from an unknown result after submission.
+
+Another 90 offline checks passed in 3.21 s (log `fd4a5ba80821`).
+They covered the replication evidence matrix, interrupted checkpoint
+and journal publication, split deadlines, voter-specific keyrings,
+binding a merge witness and reconciling an uncertain response without
+resubmitting the change.
+
+The six signed native cases passed on the earlier CLI `35ecea8a23f9`
+in 563.93 s (local receipt `c376cb4109df`). They covered direct and
+cold-worker Raft and QuePaxa backups and a pair of signatures at each
+of the data and metadata entry points. The earlier QuePaxa timeout did
+not recur. These signers and KMS endpoints ran on loopback.
+
+On `c7f5c0179f` the corrected stripped Debug build passed all 245 steps
+and 749 tests in nine suites with no skips, failures or leaks (log
+`f6f9ee511228`). The evidence parser confirmed all 30 selected results.
+The two arm64 hosts matched all 7,344 native inputs (manifest
+`1641bb715a0e`), CLI `b5d192b94ec1` and library `4f1754445f68`.
+Local package signatures verified. This run covers the focused tests,
+including all 353 data-runtime and 98 mounted QuePaxa cases.
+
+The broader local selection passed 16,309 tests in 1,050.65 s (log
+`b3970079f54e`). The 140 selections included storage and signing policy,
+the migration contract across three backends, lifecycle operations,
+retained receipts, provider inventory and recovery fixtures. These checks
+use isolated cloud settings. Live replica drills, kind runs and release qualification have
+separate reports.
+
+### Embedded recovery and admission checks
 
 The [embedded recovery checks](../../scripts/recovery/encryption_qualification.py)
 added at `85ef15b94f` require seven more named engine results. They cover
